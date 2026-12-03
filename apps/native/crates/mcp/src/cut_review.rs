@@ -782,9 +782,32 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             }
         }
     }
+    // On the composition's frames (w227): the media comes back whole, but
+    // the timeline opens up by whole frames and each piece holding the join
+    // runs whole frames (its far end moves under half a frame), so what
+    // follows butts it exactly.
+    let frame = 1. / fps.max(1.);
+    let len_media = len;
+    let len = (len * fps.max(1.)).round() / fps.max(1.);
+    {
+        let keep: HashSet<String> = held
+            .iter()
+            .filter_map(|(i, _)| layers[*i]["id"].as_str().map(str::to_owned))
+            .chain(merges.iter().map(|(s, _)| s.clone()))
+            .collect();
+        for l in next["layers"].as_array_mut().unwrap() {
+            let lid = l["id"].as_str().unwrap_or("");
+            if keep.contains(lid) && !gone.contains(lid) {
+                let d = l["dur"].as_f64().unwrap_or(0.);
+                let whole = ((d * fps.max(1.)).round() / fps.max(1.)).max(frame);
+                if (whole - d).abs() > EPS {
+                    l["dur"] = json!(whole);
+                }
+            }
+        }
+    }
     // Everything after the join opens up; captions and adjustment layers
     // over it stretch (their cues after it move).
-    let frame = 1. / fps.max(1.);
     let mut holding = HashSet::new();
     for (i, _) in &held {
         let mut group = layers[*i]["group"].as_str();
@@ -932,7 +955,7 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         .or_else(|| held.first().and_then(|(i, _)| layers[*i]["id"].as_str().map(str::to_owned)));
     let reply = json!({
         "restored": id,
-        "seconds": round6(len),
+        "seconds": round6(len_media),
         "at": round6(t),
         "layerId": survivor,
         "joined": !merges.is_empty(),

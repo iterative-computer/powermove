@@ -46,7 +46,7 @@
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
         "output": { "type": "boolean" },
         "perceive": { "type": "string", "enum": ["dialogue", "joins"] },
-        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }
+        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }, "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."}
       }
     },
     "media_waveform": {

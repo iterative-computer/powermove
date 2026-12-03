@@ -186,6 +186,12 @@ pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec
                     t.reverse();
                     t.into_iter().collect()
                 };
+                // A replacement that carries its own punctuation keeps it
+                // ("money can." → "money can't." is "can't.", not "can't..").
+                let (lead, trail) = (
+                    if to.starts_with(|c: char| !c.is_alphanumeric()) { String::new() } else { lead },
+                    if to.ends_with(|c: char| !c.is_alphanumeric()) { String::new() } else { trail },
+                );
                 out.push(CaptionWord {
                     text: format!("{lead}{to}{trail}"),
                     start: words[i].start,
@@ -199,6 +205,24 @@ pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec
         i += 1;
     }
     out
+}
+/// Cues inside a composition that ends at `end`: a cue starting past it
+/// goes, and one running past it ends there (with its words).
+pub fn within(mut cues: Vec<CaptionCue>, end: f64) -> Vec<CaptionCue> {
+    if !(end.is_finite() && end > 0.) {
+        return cues;
+    }
+    cues.retain(|c| c.start < end - 0.05);
+    for c in &mut cues {
+        c.end = c.end.min(end);
+        if let Some(words) = c.words.as_mut() {
+            words.retain(|w| w.start < end);
+            for w in words.iter_mut() {
+                w.end = w.end.min(end);
+            }
+        }
+    }
+    cues
 }
 /// Timed words to cues: at most two lines of about 42 characters, at most six
 /// seconds on screen, a new cue after a pause or a sentence's end, and an
@@ -343,6 +367,21 @@ mod tests {
             n += 1;
             format!("c{n}")
         }
+    }
+    /// w227: a replacement with its own punctuation keeps it, not the heard
+    /// word's too; cues end with the composition.
+    #[test]
+    fn replacement_punctuation_is_not_doubled_and_cues_end_with_the_composition() {
+        let heard = [w("money", 0., 0.3), w("can.", 0.35, 0.6), w("So", 1.0, 1.2)];
+        let fixed = replace_words(&heard, &[("money can.".into(), "money can't.".into())]);
+        assert_eq!(fixed[0].text, "money can't.");
+        let fixed = replace_words(&heard, &[("can".into(), "can't".into())]);
+        assert_eq!(fixed[1].text, "can't.");
+        let cues = segment_words(&heard, SegmentOptions::default(), &mut ids());
+        let inside = within(cues, 1.1);
+        assert!(inside.iter().all(|c| c.end <= 1.1 + 1e-9), "{inside:?}");
+        assert!(inside.iter().all(|c| c.start < 1.1), "{inside:?}");
+        assert!(within(inside, 0.02).is_empty());
     }
     #[test]
     fn a_trimmed_faster_clip_places_words_on_the_composition() {

@@ -813,6 +813,8 @@ fn every_edit_lands_on_whole_frames_and_closes_butt_exactly() {
     run("return await pm.timeline.cut(pm.ids.layer(\"three\"), [[9.3337, 9.871], [10.4, 10.9999]], { kind: \"other\", reason: \"test\" });", "a cut with two ranges");
     run("return await pm.timeline.trim(pm.ids.layer(\"one\"), { end: 1.0 + 0.0137 });", "a trim at an off-frame time");
     run("const ls = (await pm.layers.list({ type: \"video\" })).sort((a, b) => a.start - b.start); return await pm.timeline.split(ls[ls.length - 1].id, ls[ls.length - 1].start + 0.517);", "a split");
+    // Restoring a cut whose removed media was no whole number of frames.
+    run("const c = (await pm.cuts.list())[0]; return await pm.cuts.restore(c.id);", "a restore");
     let mut s = f.session();
     ok(s.call("edit_video", json!({"operation":"move","layerId":"one","from":0.0123})));
     ok(s.call("finish_session", json!({"commit":true})));

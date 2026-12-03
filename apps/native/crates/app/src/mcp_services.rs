@@ -2240,6 +2240,45 @@ impl MediaRegistry for EngineJobs {
         }
     }
 }
+
+/// A media file's peak envelope and loudness blocks, decoded once and kept
+/// (the last few files, keyed by file, size, change time, streams and
+/// timing): every waveform read of the same media slices them instead of
+/// decoding the whole file again (w227: up to 4.6 s a read in a reel pass).
+type Measured = Arc<(Vec<f64>, f64, pm_audio::loudness::Blocks)>;
+fn measured_audio(
+    path: &std::path::Path,
+    streams: &[Option<usize>],
+    timing: pm_media::clip::ClipTiming,
+    buckets: f64,
+) -> Result<Measured> {
+    static KEPT: Mutex<Vec<(String, Measured)>> = Mutex::new(Vec::new());
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let key = format!("{path:?}|{stamp:?}|{streams:?}|{timing:?}|{buckets}");
+    if let Some((_, hit)) = KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return Ok(hit.clone());
+    }
+    let (envelope, rate) = pm_audio::waveform::clip_envelope(path, streams, timing, buckets)
+        .map_err(|_| Error::invalid("This media has no audio."))?;
+    let blocks = pm_audio::loudness::clip_blocks(path, streams, timing)
+        .map_err(|_| Error::invalid("This media has no audio."))?;
+    let measured: Measured = Arc::new((envelope.into_iter().map(f64::from).collect(), rate, blocks));
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    if kept.len() >= 6 {
+        kept.remove(0);
+    }
+    kept.push((key, measured.clone()));
+    Ok(measured)
+}
+
 impl EngineHook for EngineJobs {
     fn prepare_definitions(&self, project: &str, document: u64, revision: u64) -> Result<()> {
         let published = self
@@ -2847,14 +2886,9 @@ impl EngineHook for EngineJobs {
         if streams.is_empty() {
             return Err(Error::invalid("This media's audio streams are all off."));
         }
-        let (envelope, rate) = pm_audio::waveform::clip_envelope(
-            &path,
-            &streams,
-            pm_audio::graph::clip_timing(record),
-            BUCKETS_PER_SECOND,
-        )
-        .map_err(|_| Error::invalid("This media has no audio."))?;
-        let envelope: Vec<f64> = envelope.into_iter().map(f64::from).collect();
+        let timing = pm_audio::graph::clip_timing(record);
+        let measured = measured_audio(&path, &streams, timing, BUCKETS_PER_SECOND)?;
+        let (envelope, rate, blocks) = (&measured.0, measured.1, &measured.2);
         let bucket_at = |time: f64| ((time * rate) as usize).min(envelope.len());
         let span = &envelope[bucket_at(request.start)..bucket_at(request.end)];
         let peak = span.iter().copied().fold(0., f64::max);
@@ -2892,9 +2926,6 @@ impl EngineHook for EngineJobs {
         };
         // Programme loudness of the same window, as a mixer reads it
         // (BS.1770 gated integrated loudness and loudness range).
-        let blocks =
-            pm_audio::loudness::clip_blocks(&path, &streams, pm_audio::graph::clip_timing(record))
-                .map_err(|_| Error::invalid("This media has no audio."))?;
         let measured = blocks.loudness(
             (request.start * 10.).floor().max(0.) as usize,
             (request.end * 10.).ceil().max(0.) as usize,

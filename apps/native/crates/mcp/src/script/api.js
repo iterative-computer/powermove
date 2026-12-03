@@ -587,7 +587,10 @@
     };
     const captionBand = (style, H) => {
       const st = { ...CAPTION_BASE, ...(CAPTION_PRESETS[style.preset] ?? {}), ...style };
-      const h = st.size * st.leading * st.maxLines + 2 * st.stroke + (st.box ? 2 * st.boxPadding : 0);
+      // A highlighted word grows by highlightScale (pop: 116%), so the band
+      // the words can reach does too (w227: pop captions touched an inset).
+      const grow = st.highlight ? Math.max(1, (st.highlightScale ?? 100) / 100) : 1;
+      const h = st.size * st.leading * st.maxLines * grow + 2 * st.stroke + (st.box ? 2 * st.boxPadding : 0);
       const safe = (H * st.safeMargin) / 100;
       const y0 = (st.placement === "top" ? safe : st.placement === "middle" ? H / 2 - h / 2 : H - safe - h) + st.offsetY;
       return { y0, y1: y0 + h, style: st };
@@ -644,7 +647,7 @@
       const band = captionBand(stored, H);
       const colW = (W * (band.style.maxWidth ?? 80)) / 100;
       const [cx0, cx1] = [W / 2 - colW / 2, W / 2 + colW / 2];
-      const margin = H * 0.02;
+      const margin = H * 0.03;
       const hits = insets.filter((r) => r.x0 < cx1 && cx0 < r.x1 && r.y0 - margin < band.y1 && band.y0 < r.y1 + margin);
       if (!hits.length) return { insets };
       const [lo, hi] = H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
@@ -949,6 +952,12 @@
         if (mayLimit && applied + applyDb > room0 + 0.05 && limiter !== ceiling) {
           await one({ type: "set_composition", patch: { audioLimit: ceiling } });
           limiter = ceiling;
+          // The limiter takes the peaks down, and the loudness with them:
+          // measure again before deciding (w227: a reel reported −14.1 LUFS
+          // measured before its limiter came on, and played at −15.4).
+          measured = await measureMix(o);
+          if (measured.integratedLufs === null) break;
+          continue;
         }
         if (Math.abs(applyDb) < 0.15) break;
         const scale = Math.pow(10, applyDb / 20);
@@ -965,7 +974,18 @@
         if (Math.abs(measured.integratedLufs - o.target) <= 0.3) break;
         if (peakLimited) break;
       }
+      // Peaks over the ceiling with the limiter allowed: it comes on and the
+      // mix is measured as it will play.
+      const tp = () => measured.truePeakDb ?? measured.peakDb;
+      if (mayLimit && tp() !== null && tp() > ceiling + 0.1 && limiter !== ceiling) {
+        await one({ type: "set_composition", patch: { audioLimit: ceiling } });
+        limiter = ceiling;
+        measured = await measureMix(o);
+      }
       const reached = measured.integratedLufs !== null && Math.abs(measured.integratedLufs - o.target) <= 0.5;
+      if (!reached && !peakLimited && measured.integratedLufs !== null) {
+        note = `Stopped at ${measured.integratedLufs} LUFS, ${Number(Math.abs(o.target - measured.integratedLufs).toFixed(1))} LU ${measured.integratedLufs < o.target ? "under" : "over"} ${o.target}: ${applied >= most - 0.05 ? `the gain this call may add (${Number(most.toFixed(1))} dB with the limiter) is used up` : "six passes didn't settle it (the limiter is working hard)"}. Run it again, or lower the loudest passages (clip gain).`;
+      }
       if (peakLimited && !reached) {
         const short = measured.integratedLufs === null ? null : Number((o.target - measured.integratedLufs).toFixed(1));
         note = mayLimit
@@ -1677,6 +1697,33 @@
         const text = textOf(words.filter((w) => loud.includes(w.i)));
         review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why: `The cut kept "${text}" (word${loud.length === 1 ? "" : "s"} ${loud.join(", ")}): an edge could not reach past ${loud.length === 1 ? "it" : "them"} without cutting into sound. Cut ${loud.length === 1 ? "it" : "them"} with pm.timeline.cut (exact) or leave ${loud.length === 1 ? "it" : "them"}.`, edges: [], keptWords: x.keptWords });
       }
+      // A same-word join is heard before it is kept (w227: Sol's reel joined
+      // "that … that" on r 0.94 and review heard "that" clipped, 5.4 dB
+      // quieter): one that doesn't sound clean is put back, for review.
+      const restoredIds = [];
+      const same = ranges.filter((x) => x.sameWord);
+      if (gated && same.length && o.listen !== false) {
+        const joinNow = (t) => fmt(t - spans.filter(([, y]) => y <= t + 1e-6).reduce((n, [u, v]) => n + v - u, 0));
+        let heardJoins = null;
+        try {
+          heardJoins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: same.map((x) => joinNow(x.start)) })).joins ?? null;
+        } catch { /* no listening here: the joins stay as the gate made them */ }
+        const cutsNow = heardJoins ? call("get_timeline", { limit: 1, cuts: true }).cuts ?? [] : [];
+        for (const x of [...same].sort((a, b) => b.start - a.start)) {
+          if (!heardJoins) break;
+          const t = joinNow(x.start);
+          const j = heardJoins.find((y) => Math.abs(y.at - t) < 0.02);
+          const v = j?.listen?.verdict ?? null;
+          x.sameWord.heard = v;
+          if (!v || v === "clean") continue;
+          const c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
+          if (!c) continue;
+          video({ operation: "restore_cut", cutId: c.id });
+          restoredIds.push(c.id);
+          ranges.splice(ranges.indexOf(x), 1);
+          review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why: `The same-word join on "${x.sameWord.word}" (r ${x.sameWord.r}, offset ${x.sameWord.offset} s) didn't sound clean by ear (${v}${j.listen.heard ? `, heard "${j.listen.heard}"` : ""}), so the cut was put back. Leave it, or cut by hand where you hear the restart.`, sameWord: { ...x.sameWord }, edges: [] });
+        }
+      }
       const now = strips();
       const pieces = (r.pieceIds ?? []).map((id) => now.find((x) => x.id === id)).filter(Boolean).sort((a, b) => a.from - b.from);
       // A cut is a jump unless a shot change (source seconds) falls in what it removed.
@@ -1725,7 +1772,7 @@
       const sameCount = ranges.filter((x) => x.sameWord).length;
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
-        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [],
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).filter((id) => !restoredIds.includes(id)),
         ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken,
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
           (folded.filter((f) => !f.cut).length ? ` ${folded.filter((f) => !f.cut).length} pause${folded.filter((f) => !f.cut).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
@@ -2243,9 +2290,24 @@
           for (const [i, r] of ranges.entries()) {
             if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds).`);
             const name = r.name ?? `Reel ${i + 1}`;
-            const comp = await pm.compositions.add({ name, width, height, duration: r.end - r.start });
+            // On whole sentences unless asked not to (w227: reels ended mid-
+            // sentence): the start on the sentence it falls in, the end on the
+            // last sentence that ends by about a second after it.
+            let [start, end] = [r.start, r.end];
+            let snapped = null;
+            if ((r.snap ?? o.snap) !== false) {
+              const ws = (await dialogueWords(asset).catch(() => [])).map((w) => (Array.isArray(w) ? { text: w[0], start: w[1], end: w[2] } : w));
+              if (ws.length) {
+                try {
+                  const t = snapSentences([start, end], ws);
+                  if (Math.abs(t.start - start) > 1e-3 || Math.abs(t.end - end) > 1e-3) snapped = { asked: [start, end], to: [t.start, t.end], first: t.first, last: t.last };
+                  [start, end] = [t.start, t.end];
+                } catch { /* no sentences: as asked */ }
+              }
+            }
+            const comp = await pm.compositions.add({ name, width, height, duration: end - start });
             out.push(await pm.compositions.with(comp, async (p) => {
-              const [clip] = await p.timeline.assemble([{ media: asset, in: r.start, out: r.end }]);
+              const [clip] = await p.timeline.assemble([{ media: asset, in: start, out: end }]);
               if (o.fill !== false) await p.layers.reframe(clip);
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
                 deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.1 }, punchIn: { scale: 110 },
@@ -2260,7 +2322,7 @@
               }
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
-              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, voices, loudness };
+              return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}), duration, clips, cut, captions, voices, loudness };
             }));
           }
           return out;
@@ -2753,9 +2815,15 @@
           return framesOf(r, () => ({ label: of === "composition" ? "contact sheet of the composition" : "contact sheet", time: null }))[0] ?? fail("The contact sheet came back without an image.");
         },
         source: async (of, times, o = {}) => {
-          const r = call("sample_media_frames", { ...source(of), times: [...times], ...(o.quality ? { quality: o.quality } : {}) });
-          const f = r.frames ?? [];
-          return framesOf(r, (i) => ({ label: `source frame at ${f[i]?.time ?? times[i]} s`, time: f[i]?.time ?? times[i] }));
+          // sample_media_frames takes eight times a call: more go in batches (w227).
+          const out = [];
+          for (let i = 0; i < times.length || (i === 0 && !times.length); i += 8) {
+            const batch = times.slice(i, i + 8);
+            const r = call("sample_media_frames", { ...source(of), times: [...batch], ...(o.quality ? { quality: o.quality } : {}) });
+            const f = r.frames ?? [];
+            out.push(...framesOf(r, (j) => ({ label: `source frame at ${f[j]?.time ?? batch[j]} s`, time: f[j]?.time ?? batch[j] })));
+          }
+          return out;
         },
       },
       markers: {

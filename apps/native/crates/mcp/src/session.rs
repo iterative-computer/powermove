@@ -2085,7 +2085,7 @@ impl McpSession {
         let owner = agent(self.agent_token.as_deref(), &host).map(|(run, _)| run);
         self.script_state = project
             .as_deref()
-            .and_then(|id| host.script_states.get(&state_key(id, owner.as_deref())).cloned())
+            .and_then(|id| host.script_state(&state_key(id, owner.as_deref())))
             .unwrap_or_default();
         // So is the last result too big to hand back (pm.result.page).
         self.script_overflow = project

@@ -987,6 +987,17 @@ impl McpSession {
             }
             self.script_overflow = Some(whole);
         }
+        // pm.state too, after every script: the next turn may come to
+        // another host before this session finishes (w227).
+        if let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.keep_script_state(
+                super::state_key(id, active.owner.as_deref()),
+                self.script_state.clone(),
+            );
+        }
         result["typeCheckMs"] = json!(script.checked_ms);
         // The person opened another composition since the last read, or
         // while the script ran: the result says so, once.
@@ -2118,6 +2129,22 @@ mod tests {
             json!({"script":"return (pm.result.last() as string[]).length;"}),
         );
         assert_eq!(result(&last)["value"], 4000, "{last}");
+    }
+
+    /// w227: pm.state set in one turn is there in the next even when the
+    /// host that ran it stopped before the session finished (each turn of an
+    /// external client is a new connection, often to another host).
+    #[test]
+    fn pm_state_survives_a_host_that_stops_mid_session() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let set = session.call(script::TOOL, json!({"script":"pm.state.set(\"reels\", [\"C1\", \"C2\"]); return 1;"}));
+        assert_eq!(set["isError"], false, "{set}");
+        drop(session);
+        f.host.lock().unwrap().script_states.clear();
+        let mut next = f.session("project");
+        let got = next.call(script::TOOL, json!({"script":"return pm.state.get<string[]>(\"reels\");"}));
+        assert_eq!(result(&got)["value"], json!(["C1", "C2"]), "{got}");
     }
 
     /// w222: an oversized result is read by page in the next agent turn,

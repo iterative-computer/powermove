@@ -756,6 +756,16 @@ impl AgentSpeech {
                 join
             })
             .collect();
+        // Only the joins at these composition times (`at`), when asked:
+        // tighten listens to its same-word joins before keeping them (w227).
+        if let Some(want) = args["at"].as_array() {
+            let want: Vec<f64> = want.iter().filter_map(Value::as_f64).collect();
+            joins.retain(|j| {
+                j["at"]
+                    .as_f64()
+                    .is_some_and(|at| want.iter().any(|t| (at - t).abs() < 0.02))
+            });
+        }
         // Listening: the mix around each join heard again (`listen: true`).
         let listened = (args["listen"] == true).then(|| {
             let words: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings

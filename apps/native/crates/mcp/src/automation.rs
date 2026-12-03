@@ -1373,14 +1373,43 @@ impl Automation {
         key: String,
         state: std::collections::BTreeMap<String, Value>,
     ) {
+        // Also in the profile: each turn of an external client is a new
+        // connection, often to another host process (w227: Sol's reel ids
+        // were gone the next turn). Kept there for an hour of idle.
+        let file = self.script_side_file("state", &key);
         if state.is_empty() {
             self.script_states.remove(&key);
+            let _ = std::fs::remove_file(&file);
             return;
+        }
+        if self.script_states.get(&key) != Some(&state)
+            && let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&state)
+        {
+            let _ = std::fs::write(&file, text);
         }
         if self.script_states.len() >= 64 && !self.script_states.contains_key(&key) {
             self.script_states.clear();
         }
         self.script_states.insert(key, state);
+    }
+    /// A project and run's `pm.state`: this host's, else one a host kept in
+    /// the profile within the last hour.
+    pub(crate) fn script_state(&self, key: &str) -> Option<std::collections::BTreeMap<String, Value>> {
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+        if let Some(state) = self.script_states.get(key) {
+            return Some(state.clone());
+        }
+        let file = self.script_side_file("state", key);
+        let fresh = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < IDLE));
+        if !fresh {
+            let _ = std::fs::remove_file(&file);
+            return None;
+        }
+        serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()
     }
     /// Keeps a session's last oversized result for the next session of its
     /// project and run (at most 16 are kept).
@@ -1391,7 +1420,7 @@ impl Automation {
         }
         // Also on disk, in the profile: a host that stops between two turns
         // (and the one that takes over for the next) still has it (w227).
-        let file = self.script_overflow_file(&key);
+        let file = self.script_side_file("results", &key);
         if let Some(dir) = file.parent()
             && std::fs::create_dir_all(dir).is_ok()
         {
@@ -1408,15 +1437,15 @@ impl Automation {
         self.script_overflows
             .get(key)
             .cloned()
-            .or_else(|| std::fs::read_to_string(self.script_overflow_file(key)).ok())
+            .or_else(|| std::fs::read_to_string(self.script_side_file("results", key)).ok())
     }
-    fn script_overflow_file(&self, key: &str) -> PathBuf {
+    fn script_side_file(&self, kind: &str, key: &str) -> PathBuf {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut h);
         self.profile
             .join("mcp")
-            .join("results")
+            .join(kind)
             .join(format!("{:016x}.json", h.finish()))
     }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {

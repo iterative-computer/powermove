@@ -1702,3 +1702,64 @@ fn a_same_word_join_is_reported_on_its_range_and_a_miss_in_review() {
     assert!(miss["why"].as_str().unwrap().contains("don't match on their sound"), "{t}");
     assert_eq!(r["cuts"][0]["sameWord"]["word"], "is", "{r}");
 }
+
+/// SameGate with a dialogue read (so tighten works on the gate's words) and
+/// listening that answers every join asked about with `verdict`.
+struct HeardSame {
+    verdict: &'static str,
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for HeardSame {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect::<Vec<_>>(), "gaps": []})),
+            Some("joins") => {
+                self.asked.lock().unwrap().push(args.clone());
+                let joins: Vec<Value> = args["at"].as_array().into_iter().flatten()
+                    .map(|t| json!({"at": t, "problems": [], "listen": {"verdict": self.verdict, "heard": "it is is simple"}})).collect();
+                Ok(json!({"joins": joins}))
+            }
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        SameGate.gate_cut(f, args)
+    }
+}
+
+/// w227: a same-word join is listened to before it is kept: one that
+/// doesn't sound clean is put back and goes to review; a clean one stays,
+/// with what was heard on its range.
+#[test]
+fn a_same_word_join_is_heard_before_it_is_kept() {
+    let run = |verdict: &'static str| {
+        let f = Fixture::new();
+        let speech = Arc::new(HeardSame { verdict, asked: Mutex::new(vec![]) });
+        f.host.lock().unwrap().speech = Some(speech.clone());
+        let r = f.script(
+            &json!([]),
+            "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"said again\" }] });\n\
+             return { t, cuts: await pm.cuts.list(), duration: (await pm.compositions.list())[0].duration };",
+        );
+        let asked = speech.asked.lock().unwrap().clone();
+        (r, asked)
+    };
+    let (kept, asked) = run("clean");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["listen"], true);
+    assert_eq!(kept["t"]["ranges"][0]["sameWord"]["heard"], "clean", "{kept}");
+    assert_eq!(kept["cuts"].as_array().unwrap().len(), 1, "{kept}");
+    let (back, _) = run("clipped:is");
+    assert!(back["t"]["ranges"].as_array().unwrap().is_empty(), "{back}");
+    assert!(back["cuts"].as_array().unwrap().is_empty(), "{back}");
+    assert_eq!(back["t"]["cutIds"], json!([]), "{back}");
+    assert!((num(&back["duration"]) - 11.5).abs() < 1e-6, "{back}");
+    let why = back["t"]["review"][0]["why"].as_str().unwrap();
+    assert!(why.contains("didn't sound clean by ear (clipped:is"), "{why}");
+}
