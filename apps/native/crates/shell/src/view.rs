@@ -190,6 +190,8 @@ pub struct Editor {
     extension_slot_heights: Rc<RefCell<HashMap<String, f32>>>,
     hidden_panel_headers: std::collections::HashSet<String>,
     pub chrome: crate::control_plane::EditorChromeState,
+    pub controls: pm_design::ControlStyleRegistry,
+    component_cmd_tx: Option<async_channel::Sender<Command>>,
     #[cfg(test)]
     rendered_tab_labels: HashMap<(usize, usize), Vec<RenderedTabLabel>>,
     deferred_panel_commands: Vec<String>,
@@ -346,6 +348,8 @@ impl Editor {
             extension_slot_heights: Rc::default(),
             hidden_panel_headers: Default::default(),
             chrome: Default::default(),
+            controls: Default::default(),
+            component_cmd_tx: None,
             #[cfg(test)]
             rendered_tab_labels: HashMap::new(),
             deferred_panel_commands: Vec::new(),
@@ -456,7 +460,11 @@ impl Editor {
             }
             self.tokens = tokens;
             if let Some(h) = &self.host {
-                h.borrow_mut().update_tokens(self.tokens.clone());
+                let mut h = h.borrow_mut();
+                h.update_tokens(self.tokens.clone());
+                if !self.controls.is_empty() {
+                    h.apply_control_styles(&self.controls);
+                }
             }
             cx.notify();
         }
@@ -496,7 +504,11 @@ impl Editor {
         self.tokens =
             crate::theme::effective_tokens(self.tokens.scheme, crate::native::settings());
         if let Some(h) = &self.host {
-            h.borrow_mut().update_tokens(self.tokens.clone());
+            let mut h = h.borrow_mut();
+            h.update_tokens(self.tokens.clone());
+            if !self.controls.is_empty() {
+                h.apply_control_styles(&self.controls);
+            }
         }
     }
 
@@ -513,6 +525,15 @@ impl Editor {
             workspaces: self.workspaces.records.clone(),
             active_workspace_id: self.layout.workspace.clone(),
             workspace_trash: self.workspaces.trashed.clone(),
+            controls: self.controls.clone(),
+        }
+    }
+
+    /// Sets the live control style registry and forwards it to the native host.
+    pub fn set_control_styles(&mut self, registry: pm_design::ControlStyleRegistry) {
+        self.controls = registry;
+        if let Some(h) = &self.host {
+            h.borrow_mut().apply_control_styles(&self.controls);
         }
     }
 
@@ -530,6 +551,7 @@ impl Editor {
         self.maximized_panel = plane.maximized_panel.clone();
         self.tool = plane.active_tool.clone();
         self.chrome = plane.chrome.clone();
+        self.controls = plane.controls.clone();
         let store = Rc::make_mut(&mut self.workspaces);
         store.records = plane.workspaces.clone();
         store.current = Some(plane.active_workspace_id.clone());
@@ -541,6 +563,7 @@ impl Editor {
             h.select_tool(&self.tool);
             h.set_shape_variant(&plane.active_shape_variant);
             h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
         }
         self.save();
         cx.notify();
@@ -3455,8 +3478,19 @@ impl Editor {
             }
         }
         self.hidden_panel_headers = hidden_headers;
-        let status_visible = self.chrome.status_bar.visible != Some(false);
-        let status_h = if status_visible { m.status } else { 0. };
+        let status_bar_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else {
+            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar")
+        };
+        let effective_status_h = if status_bar_style.has_override {
+            status_bar_style.height.unwrap_or(m.status)
+        } else {
+            m.status
+        };
+        let status_visible =
+            self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
+        let status_h = if status_visible { effective_status_h } else { 0. };
         // The toolbar band already separates the docks from the window's top
         // edge; the other three sides keep the dock gap.
         self.dock_bounds = Rect {
@@ -4093,7 +4127,61 @@ impl Editor {
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
-        let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
+        let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+            .with_controls(&self.controls);
+        if self.host.is_none()
+            && self.component_cmd_tx.is_none()
+            && !self.controls.components.is_empty()
+        {
+            let (tx, rx) = async_channel::unbounded::<Command>();
+            self.component_cmd_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let host_for_cmd = self.host.clone();
+        let cmd_tx_for_comp = self.component_cmd_tx.clone();
+        let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
+            Rc::new(move |cmd, args| {
+                if pm_design::is_protected_command(&cmd).is_some() {
+                    return;
+                }
+                let args_vec = match args {
+                    None => Vec::new(),
+                    Some(serde_json::Value::Array(arr)) => arr,
+                    Some(other) => vec![other],
+                };
+                if let Some(host) = &host_for_cmd {
+                    host.borrow().send_command(&cmd, args_vec);
+                } else if let Some(tx) = &cmd_tx_for_comp {
+                    let _ = tx.try_send(Command {
+                        name: cmd,
+                        args: args_vec,
+                        token: None,
+                    });
+                }
+            });
+        let component_state = if self.controls.components.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({
+                "activeTool": self.tool,
+                "tool": self.tool,
+                "activeWorkspaceId": self.layout.workspace,
+                "workspace": workspace::record_name(&self.record),
+                "maximizedPanel": self.maximized_panel,
+                "status": self.status,
+            })
+        };
         let above_status = Rect {
             x: 0.,
             y: 0.,
@@ -4183,6 +4271,52 @@ impl Editor {
             } else {
                 header_rect.y - p.rect.y
             };
+            let panel_id_target = format!("panel.{id}");
+            let panel_protected = pm_design::is_protected_ui_target(&id).is_some();
+            let panel_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&panel_id_target) {
+                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
+            } else if self.controls.controls.contains_key("chrome.panel") {
+                self.controls.resolve(&t, "card", "panelHeader", "chrome.panel")
+            } else {
+                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
+            };
+            let panel_explicit_radius = !self.controls.is_empty()
+                && !panel_protected
+                && (crate::kit::has_explicit_radius(
+                    &self.controls,
+                    "card",
+                    "panelHeader",
+                    &panel_id_target,
+                ) || crate::kit::has_explicit_radius(
+                    &self.controls,
+                    "card",
+                    "panelHeader",
+                    "chrome.panel",
+                ));
+            let header_target = format!("panelHeader.{id}");
+            let header_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&header_target) {
+                self.controls.resolve(&t, "tabBar", "panelHeader", &header_target)
+            } else {
+                self.controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
+            };
+            let tab_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else {
+                self.controls.resolve(&t, "tab", "panelHeader", "chrome.tab")
+            };
+            let tab_explicit_radius = !self.controls.is_empty()
+                && !panel_protected
+                && crate::kit::has_explicit_radius(&self.controls, "tab", "panelHeader", "chrome.tab");
+            let header_mount = (!self.controls.is_empty() && !panel_protected)
+                .then(|| self.controls.components.get(&header_target))
+                .flatten();
+            let panel_mount = (!self.controls.is_empty() && !panel_protected)
+                .then(|| self.controls.components.get(&panel_id_target))
+                .flatten();
             // Where the panel shows this frame: its place, plus what is left
             // of its travel there. Its tabs and its extension body follow.
             let shown = self.slides.shown(&id, p.rect);
@@ -4207,6 +4341,27 @@ impl Editor {
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
                     p.overflow_hidden()
                 });
+            if panel_style.has_override {
+                if panel_explicit_radius {
+                    panel = panel.rounded(px(panel_style.radius));
+                }
+                if panel_style.shadow == Some(false) {
+                    panel = panel.shadow_none();
+                }
+                if let Some(bc) = panel_style.border_color {
+                    let bw = if panel_style.border_width > 0.0 {
+                        panel_style.border_width
+                    } else {
+                        1.0
+                    };
+                    panel = panel.border(px(bw)).border_color(rgb(bc));
+                } else if panel_style.border_width > 0.0 {
+                    panel = panel.border(px(panel_style.border_width));
+                }
+                if panel_style.opacity < 1.0 {
+                    panel = panel.opacity(panel_style.opacity);
+                }
+            }
             let native_body_visible = native_id.is_some() && !collapsed;
             if let Some(native_id) = native_id.filter(|_| !collapsed) {
                 // A native body (an extension's web page) takes the pointer
@@ -4272,6 +4427,8 @@ impl Editor {
             } else if !is_viewer || !native {
                 panel = panel.bg(if is_viewer {
                     rgb(c.viewer)
+                } else if panel_style.has_override && let Some(fill) = panel_style.fill {
+                    tint(fill, 1.)
                 } else {
                     tint(c.panel, t.translucency.panel)
                 });
@@ -4341,9 +4498,64 @@ impl Editor {
                         this.tab_menu(&menu_header, e.position, cx);
                     }),
                 );
+            if panel_style.has_override && panel_explicit_radius {
+                header = header.rounded_t(px(panel_style.radius));
+            }
+            if header_style.has_override {
+                if let Some(fill) = header_style.fill {
+                    header = header.bg(rgb(fill));
+                }
+                if let Some(h_val) = header_style.height {
+                    header = header.h(px(h_val));
+                }
+                if let Some(px_val) = header_style.padding_x {
+                    header = header.px(px(px_val));
+                }
+                if let Some(py_val) = header_style.padding_y {
+                    header = header.py(px(py_val));
+                }
+                if let Some(bc) = header_style.border_color {
+                    let bw = if header_style.border_width > 0.0 {
+                        header_style.border_width
+                    } else {
+                        1.0
+                    };
+                    header = header.border_b(px(bw)).border_color(rgb(bc));
+                } else if header_style.border_width > 0.0 {
+                    header = header.border_b(px(header_style.border_width));
+                }
+                if header_style.opacity < 1.0 {
+                    header = header.opacity(header_style.opacity);
+                }
+            }
+            let header_replaced = header_mount
+                .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
+            if let Some(mount) = header_mount
+                && mount.mode == pm_design::UiMountMode::Prepend
+            {
+                header = header.child(kit.render_component(
+                    &mount.component,
+                    &component_state,
+                    &on_component_command,
+                ));
+            }
+            if header_replaced && let Some(mount) = header_mount {
+                header = header.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .child(kit.render_component(
+                            &mount.component,
+                            &component_state,
+                            &on_component_command,
+                        )),
+                );
+            }
             // Scopes keeps the shell title: its own header overflowed to "S" (PM-668).
-            let shell_title = multi || custom.is_none() || id == "scopes" || custom_title;
-            if !shell_title {
+            let shell_title = !header_replaced && (multi || custom.is_none() || id == "scopes" || custom_title);
+            if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }
             // The strip stands as far in from the panel's edge as its tabs
@@ -4508,6 +4720,11 @@ impl Editor {
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
+                    let eff_tab_radius = if tab_style.has_override && tab_explicit_radius {
+                        tab_style.radius
+                    } else {
+                        tab_radius
+                    };
                     let mut cell = div()
                         .id(format!("tab-{tab}"))
                         .role(Role::Tab)
@@ -4536,7 +4753,7 @@ impl Editor {
                         .items_center()
                         .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
-                            s.rounded(px(tab_radius)).when(fill > 0.004, |s| {
+                            s.rounded(px(eff_tab_radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
@@ -4544,14 +4761,74 @@ impl Editor {
                         .text_color(if ghost {
                             tint(c.text, 0.4)
                         } else if selected || !multi {
-                            tint(c.text, 1.)
+                            if tab_style.has_override
+                                && let Some(tc) = tab_style.active_text_color.or(tab_style.text_color)
+                            {
+                                tint(tc, 1.)
+                            } else if !multi
+                                && header_style.has_override
+                                && let Some(tc) = header_style.text_color
+                            {
+                                tint(tc, 1.)
+                            } else {
+                                tint(c.text, 1.)
+                            }
+                        } else if tab_style.has_override
+                            && let Some(tc) = tab_style.text_color
+                        {
+                            tint(tc, 1.)
                         } else {
                             tint(c.secondary, 1.)
                         })
-                        .text_size(px(label_size))
+                        .text_size(px(if tab_style.has_override {
+                            tab_style.font_size.unwrap_or(label_size)
+                        } else {
+                            label_size
+                        }))
                         .font_family(pm_design::TEXT_FONT)
-                        .font_weight(label_weight)
+                        .font_weight(if tab_style.has_override
+                            && let Some(fw) = tab_style.font_weight
+                        {
+                            FontWeight(fw)
+                        } else {
+                            label_weight
+                        })
                         .whitespace_nowrap();
+                    if tab_style.has_override {
+                        if multi {
+                            if selected {
+                                if let Some(sf) = tab_style.selected_fill.or(tab_style.fill) {
+                                    cell = cell.bg(rgb(sf));
+                                }
+                            } else {
+                                if let Some(f) = tab_style.fill {
+                                    cell = cell.bg(rgb(f));
+                                }
+                                if let Some(hf) = tab_style.hover_fill {
+                                    cell = cell.hover_style(move |s| s.bg(rgb(hf)));
+                                }
+                            }
+                            if let Some(bc) = tab_style.border_color {
+                                let bw = if tab_style.border_width > 0.0 {
+                                    tab_style.border_width
+                                } else {
+                                    1.0
+                                };
+                                cell = cell.border(px(bw)).border_color(rgb(bc));
+                            } else if tab_style.border_width > 0.0 {
+                                cell = cell.border(px(tab_style.border_width));
+                            }
+                            if let Some(px_val) = tab_style.padding_x {
+                                cell = cell.px(px(px_val));
+                            }
+                        }
+                        if let Some(h_val) = tab_style.height {
+                            cell = cell.h(px(h_val));
+                        }
+                        if tab_style.opacity < 1.0 {
+                            cell = cell.opacity(tab_style.opacity);
+                        }
+                    }
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
@@ -4820,41 +5097,46 @@ impl Editor {
                         })),
                 );
             }
-            let ext_actions = self
-                .integration
-                .as_ref()
-                .map(|i| i.panel_header_actions(&id, cx))
-                .unwrap_or_default();
-            let [viewer_left, viewer_right] = if is_viewer && !hide_header {
+            let ext_actions = if header_replaced {
+                Vec::new()
+            } else {
+                self.integration
+                    .as_ref()
+                    .map(|i| i.panel_header_actions(&id, cx))
+                    .unwrap_or_default()
+            };
+            let [viewer_left, viewer_right] = if !header_replaced && is_viewer && !hide_header {
                 ["viewer.controls.left", "viewer.controls.right"].map(|id| slot(id, w, cx))
             } else {
                 [vec![], vec![]]
             };
             let has_custom = custom.is_some();
-            header = header.children(viewer_left);
-            if let Some(custom) = custom {
-                header = header.child(
-                    div()
-                        .when(multi, |d| {
-                            let widths = self.header_tools_widths.clone();
-                            let id = id.clone();
-                            d.flex_none()
-                                .ml_auto()
-                                .on_children_prepainted(move |children, w, _| {
-                                    if let Some(bounds) = children.first() {
-                                        let width = f32::from(bounds.size.width).ceil();
-                                        if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
-                                            w.on_next_frame(|w, _| w.refresh());
+            if !header_replaced {
+                header = header.children(viewer_left);
+                if let Some(custom) = custom {
+                    header = header.child(
+                        div()
+                            .when(multi, |d| {
+                                let widths = self.header_tools_widths.clone();
+                                let id = id.clone();
+                                d.flex_none()
+                                    .ml_auto()
+                                    .on_children_prepainted(move |children, w, _| {
+                                        if let Some(bounds) = children.first() {
+                                            let width = f32::from(bounds.size.width).ceil();
+                                            if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
+                                                w.on_next_frame(|w, _| w.refresh());
+                                            }
                                         }
-                                    }
-                                })
-                        })
-                        .when(!multi, |d| d.flex_1().min_w(px(0.)))
-                        .h_full()
-                        .child(custom),
-                );
+                                    })
+                            })
+                            .when(!multi, |d| d.flex_1().min_w(px(0.)))
+                            .h_full()
+                            .child(custom),
+                    );
+                }
+                header = header.children(viewer_right);
             }
-            header = header.children(viewer_right);
             if !ext_actions.is_empty() {
                 let mut strip = div()
                     .flex()
@@ -4918,7 +5200,7 @@ impl Editor {
                 }
                 header = header.child(strip);
             }
-            if !has_custom && !is_viewer {
+            if !header_replaced && !has_custom && !is_viewer {
                 // The original app's “…” button: this panel's menu (Add Panel
                 // as Tab is in it).
                 let options_group: SharedString = format!("options-{}-{}", p.dock, p.group).into();
@@ -4970,6 +5252,15 @@ impl Editor {
                         ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
+            }
+            if let Some(mount) = header_mount
+                && mount.mode == pm_design::UiMountMode::Append
+            {
+                header = header.child(kit.render_component(
+                    &mount.component,
+                    &component_state,
+                    &on_component_command,
+                ));
             }
             // A folded panel says so: an unfold button at the header's
             // trailing edge (a double-click on the header does the same).
@@ -5106,6 +5397,49 @@ impl Editor {
                         .children(bottom_slot)
                         .into_any_element(),
                 )
+            } else {
+                content
+            };
+            let content = if let Some(mount) = panel_mount {
+                let mounted = kit.render_component(
+                    &mount.component,
+                    &component_state,
+                    &on_component_command,
+                );
+                let body_h = (p.rect.h - header_height).max(0.);
+                match mount.mode {
+                    pm_design::UiMountMode::Replace => Some(
+                        div()
+                            .w_full()
+                            .h(px(body_h))
+                            .p(px(t.space.md))
+                            .overflow_hidden()
+                            .child(mounted)
+                            .into_any_element(),
+                    ),
+                    pm_design::UiMountMode::Prepend => Some(
+                        div()
+                            .w_full()
+                            .h(px(body_h))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                            .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                            .into_any_element(),
+                    ),
+                    pm_design::UiMountMode::Append => Some(
+                        div()
+                            .w_full()
+                            .h(px(body_h))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                            .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                            .into_any_element(),
+                    ),
+                }
             } else {
                 content
             };
@@ -5263,6 +5597,21 @@ impl Editor {
             self.native_clip_rects = native_panels.clips.clone();
         }
         let _ = native_geometry.set(native_panels);
+        let splitter_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else {
+            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter")
+        };
+        let splitter_accent = if splitter_style.has_override {
+            splitter_style.accent.unwrap_or(c.accent)
+        } else {
+            c.accent
+        };
+        let splitter_line_color = if splitter_style.has_override {
+            splitter_style.border_color.or(splitter_style.fill)
+        } else {
+            None
+        };
         for (i, d) in self.geometry.dividers.clone().into_iter().enumerate() {
             let divd = d.clone();
             let key_divider = d.clone();
@@ -5291,8 +5640,8 @@ impl Editor {
                         let angle = if d.horizontal { 90. } else { 180. };
                         div().flex_1().bg(linear_gradient(
                             angle,
-                            linear_color_stop(crate::kit::ink(c.accent, from), 0.),
-                            linear_color_stop(crate::kit::ink(c.accent, to), 1.),
+                            linear_color_stop(crate::kit::ink(splitter_accent, from), 0.),
+                            linear_color_stop(crate::kit::ink(splitter_accent, to), 1.),
                         ))
                     };
                     let bar = div()
@@ -5315,6 +5664,18 @@ impl Editor {
                             .w(px(thick))
                     }
                 });
+            let splitter_line = splitter_line_color.map(|line_col| {
+                let reach = m.splitter_reach;
+                let thick = splitter_style.border_width.max(1.);
+                let across = if d.horizontal { d.rect.h } else { d.rect.w };
+                let offset = reach + (across - thick) / 2.;
+                let line = div().absolute().bg(rgb(line_col));
+                if d.horizontal {
+                    line.left_0().right_0().top(px(offset)).h(px(thick))
+                } else {
+                    line.top_0().bottom_0().left(px(offset)).w(px(thick))
+                }
+            });
             // As in Final Cut and After Effects, the splitter is the gap
             // itself: nothing is drawn on it, the resize cursor says it can
             // be dragged, along its whole length and a few points into the
@@ -5389,6 +5750,7 @@ impl Editor {
                         cx.notify();
                     }
                 }))
+                .children(splitter_line)
                 .children(glow)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -5732,9 +6094,44 @@ impl Editor {
             .child(Self::titlebar_band(native_top))
             .children(toolbar_strip);
         for (float_id, float_rect) in &self.chrome.floating_panels {
-            if !float_rect.visible {
+            if !float_rect.visible || pm_design::is_protected_ui_target(float_id).is_some() {
                 continue;
             }
+            let float_target = format!("floating.{float_id}");
+            let floating_style = if self.controls.is_empty() {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&float_target) {
+                self.controls.resolve(&t, "card", "floating", &float_target)
+            } else if self.controls.controls.contains_key("chrome.floatingPanel") {
+                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
+            } else if self.controls.controls.contains_key("glass.floating") {
+                self.controls.resolve(&t, "card", "floating", "glass.floating")
+            } else {
+                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
+            };
+            if floating_style.hidden {
+                continue;
+            }
+            let floating_explicit_radius = !self.controls.is_empty()
+                && (crate::kit::has_explicit_radius(&self.controls, "card", "floating", &float_target)
+                    || crate::kit::has_explicit_radius(
+                        &self.controls,
+                        "card",
+                        "floating",
+                        "chrome.floatingPanel",
+                    )
+                    || crate::kit::has_explicit_radius(
+                        &self.controls,
+                        "card",
+                        "floating",
+                        "glass.floating",
+                    ));
+            let float_header_style = if self.controls.is_empty() {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else {
+                self.controls
+                    .resolve(&t, "panelHeader", "floating", "chrome.panelHeader")
+            };
             let header_mod = panel_header_mod(&header_mods, float_id);
             let hide_header = header_mod.and_then(|p| p.hidden) == Some(true)
                 || self.hidden_panel_headers.contains(float_id.as_str());
@@ -5746,7 +6143,13 @@ impl Editor {
             let badge = header_mod
                 .and_then(|p| p.badge.as_deref())
                 .filter(|b| !b.is_empty());
-            let header_h = if hide_header { 0. } else { m.header };
+            let header_h = if hide_header {
+                0.
+            } else if float_header_style.has_override {
+                float_header_style.height.unwrap_or(m.header)
+            } else {
+                m.header
+            };
             let body = self
                 .integration
                 .as_ref()
@@ -5764,89 +6167,180 @@ impl Editor {
                     )
                 })
                 .unwrap_or_else(|| div().flex_1().into_any_element());
+            let body = if !self.controls.is_empty()
+                && let Some(mount) = self.controls.components.get(&float_target)
+            {
+                let mounted = kit.render_component(
+                    &mount.component,
+                    &component_state,
+                    &on_component_command,
+                );
+                match mount.mode {
+                    pm_design::UiMountMode::Replace => div()
+                        .size_full()
+                        .p(px(t.space.md))
+                        .overflow_hidden()
+                        .child(mounted)
+                        .into_any_element(),
+                    pm_design::UiMountMode::Prepend => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                        .into_any_element(),
+                    pm_design::UiMountMode::Append => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                        .into_any_element(),
+                }
+            } else {
+                body
+            };
             let dock_target_id = float_id.clone();
-            root = root.child(
-                positioned(Rect {
-                    x: float_rect.x,
-                    y: float_rect.y,
-                    w: float_rect.width,
-                    h: float_rect.height,
-                })
-                .id(SharedString::from(format!("floating-{float_id}")))
-                .accessibility_id(format!("shell.floating.{float_id}"))
-                .role(Role::Group)
-                .aria_label(title.clone())
-                .flex()
-                .flex_col()
-                .corner(&t, m.panel_radius)
-                .elevated(&t, pm_design::Elevation::Sheet)
-                .bg(rgb(c.floating))
-                .overflow_hidden()
-                .when(!hide_header, |panel| {
-                    panel.child(
+            let mut float_panel = positioned(Rect {
+                x: float_rect.x,
+                y: float_rect.y,
+                w: float_rect.width,
+                h: float_rect.height,
+            })
+            .id(SharedString::from(format!("floating-{float_id}")))
+            .accessibility_id(format!("shell.floating.{float_id}"))
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .flex()
+            .flex_col()
+            .corner(&t, m.panel_radius)
+            .elevated(&t, pm_design::Elevation::Sheet)
+            .bg(rgb(c.floating))
+            .overflow_hidden();
+            if floating_style.has_override {
+                if floating_explicit_radius {
+                    float_panel = float_panel.rounded(px(floating_style.radius));
+                }
+                if floating_style.shadow == Some(false) {
+                    float_panel = float_panel.shadow_none();
+                }
+                if let Some(fill) = floating_style.fill {
+                    if floating_style.material.is_glass()
+                        && let Some(alpha) = floating_style.glass_opacity
+                    {
+                        float_panel = float_panel.bg(crate::kit::ink(fill, alpha));
+                    } else {
+                        float_panel = float_panel.bg(rgb(fill));
+                    }
+                } else if floating_style.material.is_glass()
+                    && let Some(gt) = floating_style.glass_tint
+                {
+                    float_panel = float_panel.bg(crate::kit::ink(
+                        gt,
+                        floating_style.glass_opacity.unwrap_or(0.75),
+                    ));
+                }
+                if let Some(bc) = floating_style.border_color {
+                    let bw = if floating_style.border_width > 0.0 {
+                        floating_style.border_width
+                    } else {
+                        1.0
+                    };
+                    float_panel = float_panel.border(px(bw)).border_color(rgb(bc));
+                } else if floating_style.border_width > 0.0 {
+                    float_panel = float_panel.border(px(floating_style.border_width));
+                }
+                if floating_style.opacity < 1.0 {
+                    float_panel = float_panel.opacity(floating_style.opacity);
+                }
+            }
+            if !hide_header {
+                let mut float_hdr = div()
+                    .h(px(header_h))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(m.inset))
+                    .border_b_1()
+                    .border_color(rgb(if floating_style.has_override
+                        && let Some(bc) = floating_style.border_color
+                    {
+                        bc
+                    } else {
+                        c.separator
+                    }));
+                if float_header_style.has_override {
+                    if let Some(fill) = float_header_style.fill {
+                        float_hdr = float_hdr.bg(rgb(fill));
+                    }
+                    if let Some(bc) = float_header_style.border_color {
+                        float_hdr = float_hdr.border_color(rgb(bc));
+                    }
+                }
+                let title_color = if floating_style.has_override {
+                    floating_style.text_color.unwrap_or(c.text)
+                } else {
+                    c.text
+                };
+                float_hdr = float_hdr
+                    .child(
                         div()
-                            .h(px(m.header))
-                            .flex_none()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .px(px(m.inset))
-                            .border_b_1()
-                            .border_color(rgb(c.separator))
+                            .gap(px(t.space.xs))
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .children(icon.map(|icon| {
+                                crate::symbol::symbol(
+                                    icon,
+                                    m.symbol_inline,
+                                    crate::symbol::Weight::Medium,
+                                    c.secondary,
+                                    w,
+                                )
+                            }))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(t.space.xs))
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .children(icon.map(|icon| {
-                                        crate::symbol::symbol(
-                                            icon,
-                                            m.symbol_inline,
-                                            crate::symbol::Weight::Medium,
-                                            c.secondary,
-                                            w,
-                                        )
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(t.typography.title))
-                                            .font_weight(FontWeight(t.typography.medium_weight))
-                                            .text_color(rgb(c.text))
-                                            .child(title),
-                                    )
-                                    .children(badge.map(|badge| {
-                                        div()
-                                            .px(px(t.space.xs))
-                                            .rounded(px(m.control_radius))
-                                            .bg(rgb(c.selected_fill))
-                                            .text_color(rgb(c.accent))
-                                            .text_size(px(t.typography.minimum))
-                                            .child(badge.to_owned())
-                                    })),
+                                    .text_size(px(t.typography.title))
+                                    .font_weight(FontWeight(t.typography.medium_weight))
+                                    .text_color(rgb(title_color))
+                                    .child(title),
                             )
-                            .child(
+                            .children(badge.map(|badge| {
                                 div()
-                                    .id(SharedString::from(format!("floating-dock-{float_id}")))
-                                    .role(Role::Button)
-                                    .aria_label("Dock panel")
-                                    .px(px(m.gap))
-                                    .h(px(m.hit))
-                                    .flex()
-                                    .items_center()
+                                    .px(px(t.space.xs))
                                     .rounded(px(m.control_radius))
+                                    .bg(rgb(c.selected_fill))
+                                    .text_color(rgb(c.accent))
                                     .text_size(px(t.typography.minimum))
-                                    .text_color(rgb(c.secondary))
-                                    .hover_style(|s| s.bg(rgb(c.hover)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        let _ = this.dock_floating(&dock_target_id, "right", cx);
-                                    }))
-                                    .child("Dock"),
-                            ),
+                                    .child(badge.to_owned())
+                            })),
                     )
-                })
-                .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("floating-dock-{float_id}")))
+                            .role(Role::Button)
+                            .aria_label("Dock panel")
+                            .px(px(m.gap))
+                            .h(px(m.hit))
+                            .flex()
+                            .items_center()
+                            .rounded(px(m.control_radius))
+                            .text_size(px(t.typography.minimum))
+                            .text_color(rgb(c.secondary))
+                            .hover_style(|s| s.bg(rgb(c.hover)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let _ = this.dock_floating(&dock_target_id, "right", cx);
+                            }))
+                            .child("Dock"),
+                    );
+                float_panel = float_panel.child(float_hdr);
+            }
+            root = root.child(
+                float_panel.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
             );
         }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
@@ -5855,112 +6349,288 @@ impl Editor {
         if !status_visible {
             return root.into_any_element();
         }
-        root.child(
-            positioned(Rect {
-                x: 0.,
-                y: f32::from(viewport.height) - m.status,
-                w: f32::from(viewport.width),
-                h: m.status,
-            })
-            .id("status-bar")
-            .when(extension_menus, |d| d.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if let Some(i) = this.integration.clone() {
-                        i.surface_context_menu("statusBar:context", (e.position.x.into(), e.position.y.into()), cx);
-                    }
-                }),
-            ))
-            .accessibility_id("shell.status")
-            .role(Role::Status)
-            .aria_label("Status")
-            .aria_value(left.clone().unwrap_or_default())
-            .flex()
-            .items_center()
-            .gap(px(m.inset))
-            .px(px(m.inset + m.gap))
-            .text_size(px(t.typography.minimum))
-            .text_color(rgb(c.muted))
-            .child(
-                div()
+        let status_left = status_zones.next().flatten();
+        let status_center = status_zones.next().flatten();
+        let status_right = status_zones.next().flatten();
+        let sb_leading_mount = (!self.controls.is_empty())
+            .then(|| self.controls.components.get("statusBar.leading"))
+            .flatten();
+        let sb_trailing_mount = (!self.controls.is_empty())
+            .then(|| self.controls.components.get("statusBar.trailing"))
+            .flatten();
+        let ws_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else if self.controls.controls.contains_key("status.workspace") {
+            self.controls.resolve(&t, "select", "statusBar", "status.workspace")
+        } else {
+            self.controls.resolve(&t, "select", "statusBar", "chrome.statusWorkspace")
+        };
+        let ws_explicit_radius = !self.controls.is_empty()
+            && (crate::kit::has_explicit_radius(
+                &self.controls,
+                "select",
+                "statusBar",
+                "chrome.statusWorkspace",
+            ) || crate::kit::has_explicit_radius(
+                &self.controls,
+                "select",
+                "statusBar",
+                "status.workspace",
+            ));
+        let status_explicit_radius = !self.controls.is_empty()
+            && crate::kit::has_explicit_radius(
+                &self.controls,
+                "banner",
+                "statusBar",
+                "chrome.statusBar",
+            );
+        let leading_el = if let Some(mount) = sb_leading_mount {
+            let mounted = kit.render_component(
+                &mount.component,
+                &component_state,
+                &on_component_command,
+            );
+            match mount.mode {
+                pm_design::UiMountMode::Replace => div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .items_center()
                     .gap(px(m.gap))
-                    .children(left.map(|text| div().truncate().child(text)))
-                    .children(status_zones.next().flatten()),
-            )
-            .children(status_zones.next().flatten())
-            .child(
-                div()
-                    .when(has_center, |d| d.flex_1())
+                    .child(mounted),
+                pm_design::UiMountMode::Prepend => div()
+                    .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .justify_end()
                     .gap(px(m.gap))
-                    .children(status_zones.next().flatten())
-                    .children(offline.filter(|s| !s.is_empty()).map(|alert| {
-                        div()
-                            .id("status-alert")
-                            .accessibility_id("shell.status.alert")
-                            .role(Role::Button)
-                            .aria_label(alert.clone())
-                            .flex_none()
-                            .px(px(m.gap))
-                            .h(px(m.hit))
-                            .flex()
-                            .items_center()
-                            .rounded(px(m.control_radius))
-                            .text_color(rgb(c.danger))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if let Some(i) = this.integration.clone() {
-                                    i.status_alert_pressed(window, cx);
-                                }
-                            }))
-                            .child(alert)
-                    }))
-                    .children(dimensions.filter(|s| !s.is_empty()).map(|facts| {
-                        div()
-                            .flex_none()
-                            .font_features(FontFeatures(std::sync::Arc::new(vec![(
-                                "tnum".into(),
-                                1,
-                            )])))
-                            .child(facts)
-                    }))
-                    .children(workspace.map(|workspace| {
-                        div()
-                            .id("status-workspace")
-                            .track_focus(&self.workspace_focus)
-                            .tab_index(2000)
-                            .on_click(cx.listener(|this, e: &ClickEvent, _, _| {
-                                this.workspace_menu(e.position())
-                            }))
-                            .role(Role::Button)
-                            .aria_label(format!("Workspace: {workspace}"))
-                            .flex()
-                            .items_center()
-                            .gap(px(m.border * 2.))
-                            .px(px(m.gap))
-                            .h(px(m.hit))
-                            .rounded(px(m.control_radius))
-                            // A control among the bar's quiet facts: the primary
-                            // ink, so it never reads as a disabled one.
-                            .text_color(rgb(c.text))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .child(workspace.to_string())
-                            .child(crate::symbol::symbol(
-                                "chevron.up.chevron.down",
-                                m.symbol_inline - 2.,
-                                crate::symbol::Weight::Medium,
-                                c.muted,
-                                w,
-                            ))
-                    })),
-            ),
+                    .child(mounted)
+                    .children(left.clone().map(|text| div().truncate().child(text)))
+                    .children(status_left),
+                pm_design::UiMountMode::Append => div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(px(m.gap))
+                    .children(left.clone().map(|text| div().truncate().child(text)))
+                    .children(status_left)
+                    .child(mounted),
+            }
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(m.gap))
+                .children(left.clone().map(|text| div().truncate().child(text)))
+                .children(status_left)
+        };
+        let trailing_el = if let Some(mount) = sb_trailing_mount
+            && mount.mode == pm_design::UiMountMode::Replace
+        {
+            div()
+                .when(has_center, |d| d.flex_1())
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(m.gap))
+                .child(kit.render_component(
+                    &mount.component,
+                    &component_state,
+                    &on_component_command,
+                ))
+        } else {
+            let prepended = sb_trailing_mount
+                .filter(|m| m.mode == pm_design::UiMountMode::Prepend)
+                .map(|mount| {
+                    kit.render_component(
+                        &mount.component,
+                        &component_state,
+                        &on_component_command,
+                    )
+                });
+            let appended = sb_trailing_mount
+                .filter(|m| m.mode == pm_design::UiMountMode::Append)
+                .map(|mount| {
+                    kit.render_component(
+                        &mount.component,
+                        &component_state,
+                        &on_component_command,
+                    )
+                });
+            div()
+                .when(has_center, |d| d.flex_1())
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(m.gap))
+                .children(prepended)
+                .children(status_right)
+                .children(offline.filter(|s| !s.is_empty()).map(|alert| {
+                    div()
+                        .id("status-alert")
+                        .accessibility_id("shell.status.alert")
+                        .role(Role::Button)
+                        .aria_label(alert.clone())
+                        .flex_none()
+                        .px(px(m.gap))
+                        .h(px(m.hit))
+                        .flex()
+                        .items_center()
+                        .rounded(px(m.control_radius))
+                        .text_color(rgb(c.danger))
+                        .hover_style(|s| s.bg(rgb(c.hover)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            if let Some(i) = this.integration.clone() {
+                                i.status_alert_pressed(window, cx);
+                            }
+                        }))
+                        .child(alert)
+                }))
+                .children(dimensions.filter(|s| !s.is_empty()).map(|facts| {
+                    div()
+                        .flex_none()
+                        .font_features(FontFeatures(std::sync::Arc::new(vec![(
+                            "tnum".into(),
+                            1,
+                        )])))
+                        .child(facts)
+                }))
+                .children(workspace.map(|workspace| {
+                    let ws_hover = if ws_style.has_override {
+                        ws_style.hover_fill.unwrap_or(c.hover)
+                    } else {
+                        c.hover
+                    };
+                    let ws_text = if ws_style.has_override {
+                        ws_style.text_color.unwrap_or(c.text)
+                    } else {
+                        c.text
+                    };
+                    let ws_chevron = if ws_style.has_override {
+                        ws_style
+                            .muted_text_color
+                            .or(ws_style.text_color)
+                            .unwrap_or(c.muted)
+                    } else {
+                        c.muted
+                    };
+                    let mut ws_btn = div()
+                        .id("status-workspace")
+                        .track_focus(&self.workspace_focus)
+                        .tab_index(2000)
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, _| {
+                            this.workspace_menu(e.position())
+                        }))
+                        .role(Role::Button)
+                        .aria_label(format!("Workspace: {workspace}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(m.border * 2.))
+                        .px(px(m.gap))
+                        .h(px(m.hit))
+                        .rounded(px(m.control_radius))
+                        // A control among the bar's quiet facts: the primary
+                        // ink, so it never reads as a disabled one.
+                        .text_color(rgb(ws_text))
+                        .hover_style(move |s| s.bg(rgb(ws_hover)))
+                        .child(workspace.to_string())
+                        .child(crate::symbol::symbol(
+                            "chevron.up.chevron.down",
+                            m.symbol_inline - 2.,
+                            crate::symbol::Weight::Medium,
+                            ws_chevron,
+                            w,
+                        ));
+                    if ws_style.has_override {
+                        if ws_explicit_radius {
+                            ws_btn = ws_btn.rounded(px(ws_style.radius));
+                        }
+                        if let Some(fill) = ws_style.fill {
+                            ws_btn = ws_btn.bg(rgb(fill));
+                        }
+                        if let Some(bc) = ws_style.border_color {
+                            ws_btn = ws_btn
+                                .border(px(ws_style.border_width.max(1.0)))
+                                .border_color(rgb(bc));
+                        } else if ws_style.border_width > 0.0 {
+                            ws_btn = ws_btn.border(px(ws_style.border_width));
+                        }
+                        if let Some(h_val) = ws_style.height {
+                            ws_btn = ws_btn.h(px(h_val));
+                        }
+                        if let Some(px_val) = ws_style.padding_x {
+                            ws_btn = ws_btn.px(px(px_val));
+                        }
+                        if ws_style.opacity < 1.0 {
+                            ws_btn = ws_btn.opacity(ws_style.opacity);
+                        }
+                    }
+                    ws_btn
+                }))
+                .children(appended)
+        };
+        let mut status_bar = positioned(Rect {
+            x: 0.,
+            y: f32::from(viewport.height) - effective_status_h,
+            w: f32::from(viewport.width),
+            h: effective_status_h,
+        })
+        .id("status-bar")
+        .when(extension_menus, |d| d.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                if let Some(i) = this.integration.clone() {
+                    i.surface_context_menu("statusBar:context", (e.position.x.into(), e.position.y.into()), cx);
+                }
+            }),
+        ))
+        .accessibility_id("shell.status")
+        .role(Role::Status)
+        .aria_label("Status")
+        .aria_value(left.unwrap_or_default())
+        .flex()
+        .items_center()
+        .gap(px(m.inset))
+        .px(px(m.inset + m.gap))
+        .text_size(px(t.typography.minimum))
+        .text_color(rgb(c.muted));
+        if status_bar_style.has_override {
+            if let Some(fill) = status_bar_style.fill {
+                status_bar = status_bar.bg(rgb(fill));
+            }
+            if let Some(tc) = status_bar_style.text_color {
+                status_bar = status_bar.text_color(rgb(tc));
+            }
+            if let Some(bc) = status_bar_style.border_color {
+                let bw = if status_bar_style.border_width > 0.0 {
+                    status_bar_style.border_width
+                } else {
+                    1.0
+                };
+                status_bar = status_bar.border_t(px(bw)).border_color(rgb(bc));
+            } else if status_bar_style.border_width > 0.0 {
+                status_bar = status_bar.border_t(px(status_bar_style.border_width));
+            }
+            if status_explicit_radius {
+                status_bar = status_bar.rounded(px(status_bar_style.radius));
+            }
+            if let Some(px_val) = status_bar_style.padding_x {
+                status_bar = status_bar.px(px(px_val));
+            }
+            if status_bar_style.opacity < 1.0 {
+                status_bar = status_bar.opacity(status_bar_style.opacity);
+            }
+        }
+        root.child(
+            status_bar
+                .child(leading_el)
+                .children(status_center)
+                .child(trailing_el),
         )
         .into_any_element()
     }

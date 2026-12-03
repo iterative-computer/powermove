@@ -6,7 +6,11 @@ use crate::{
     layout::{Dock, DropTarget, Group, Layout, PANELS, Panels, VIEWER},
     theme, workspace,
 };
-use pm_design::{Accessibility, Scheme, ThemeOverride, TokenSchemaEntry};
+use pm_design::{
+    Accessibility, ControlInventory, ControlStyle, ControlStyleRegistry, Scheme, ThemeOverride,
+    TokenSchemaEntry, Tokens, UiComponentSpec, UiMountMode, is_protected_command,
+    is_protected_ui_target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -80,16 +84,60 @@ fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> 
         .collect()
 }
 
+fn validate_toolbar_custom_item(item: &Value) -> Result<(), String> {
+    if let Some(raw) = item.as_str() {
+        if let Some(reason) = is_protected_ui_target(raw).or_else(|| is_protected_command(raw)) {
+            return Err(format!("Toolbar custom item {raw:?} is rejected: {reason}"));
+        }
+        return Ok(());
+    }
+    if let Some(obj) = item.as_object() {
+        for key in ["id", "target", "panel", "route"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && let Some(reason) = is_protected_ui_target(val)
+            {
+                return Err(format!(
+                    "Toolbar custom item {key}={val:?} is rejected: {reason}"
+                ));
+            }
+        }
+        for key in ["command", "action", "cmd"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && let Some(reason) =
+                    is_protected_command(val).or_else(|| is_protected_ui_target(val))
+            {
+                return Err(format!(
+                    "Toolbar custom item {key}={val:?} is rejected: {reason}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ToolbarOverride {
     /// Validates toolbar override fields against supported AppKit options and
-    /// `"settings"` protection.
+    /// `"settings"` / protected surface exclusions.
     pub fn validate(&self) -> Result<(), String> {
-        if self
-            .hidden
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case("settings"))
-        {
-            return Err("settings toolbar item is protected and cannot be hidden".into());
+        for id in &self.hidden {
+            if id.eq_ignore_ascii_case("settings") {
+                return Err("settings toolbar item is protected and cannot be hidden".into());
+            }
+            if let Some(reason) = is_protected_ui_target(id) {
+                return Err(format!("Toolbar item {id:?} cannot be hidden: {reason}"));
+            }
+        }
+        if let Some(centered) = &self.centered {
+            for id in centered {
+                if id.eq_ignore_ascii_case("settings") || is_protected_ui_target(id).is_some() {
+                    return Err(format!(
+                        "Toolbar item {id:?} is protected and cannot be moved"
+                    ));
+                }
+            }
+        }
+        for item in &self.custom_items {
+            validate_toolbar_custom_item(item)?;
         }
         if let Some(style) = self.style.as_deref()
             && !VALID_TOOLBAR_STYLES.contains(&style)
@@ -259,7 +307,7 @@ impl EditorChromeState {
         if id.is_empty() {
             return Err("Panel id cannot be empty".into());
         }
-        if id.eq_ignore_ascii_case("settings") {
+        if id.eq_ignore_ascii_case("settings") || is_protected_ui_target(id).is_some() {
             return Err("settings panel header is protected".into());
         }
         self.panel_headers.insert(id.to_owned(), patch);
@@ -321,6 +369,8 @@ pub struct EditorControlPlane {
     pub active_workspace_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_trash: Vec<String>,
+    #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
+    pub controls: ControlStyleRegistry,
 }
 
 impl Default for EditorControlPlane {
@@ -341,17 +391,20 @@ impl Default for EditorControlPlane {
             workspaces,
             active_workspace_id,
             workspace_trash: Vec::new(),
+            controls: ControlStyleRegistry::default(),
         }
     }
 }
 
-/// Atomic snapshot of all UI state (layout, chrome, theme, keymap, tools, workspaces)
-/// for script transaction rollback and Undo.
+/// Atomic snapshot of all UI state (layout, chrome, theme, keymap, controls,
+/// tools, workspaces) for script transaction rollback and Undo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub control_plane: EditorControlPlane,
     pub theme_dark_patch: Vec<(String, f64)>,
     pub theme_light_patch: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
+    pub controls: ControlStyleRegistry,
 }
 
 thread_local! {
@@ -368,6 +421,7 @@ pub fn current() -> EditorControlPlane {
 pub fn replace_current(plane: EditorControlPlane) -> Result<(), String> {
     plane.layout.validate().map_err(|e| e.to_string())?;
     plane.chrome.toolbar.validate()?;
+    plane.controls.validate()?;
     theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
     keymap::set_active_keymap(plane.keymap.clone())?;
     CONTROL_PLANE.with(|c| *c.borrow_mut() = plane);
@@ -406,7 +460,8 @@ pub fn restore_ui_snapshot(snapshot: &UiSnapshot) -> Result<(), String> {
 }
 
 impl EditorControlPlane {
-    /// Captures a full atomic UI snapshot (layout, chrome, theme, keymap, tools, workspaces).
+    /// Captures a full atomic UI snapshot (layout, chrome, theme, keymap, controls,
+    /// tools, workspaces).
     pub fn capture_ui_snapshot(&self) -> UiSnapshot {
         let theme_dark_patch = self.theme.to_patch(Scheme::Dark).unwrap_or_default();
         let theme_light_patch = self.theme.to_patch(Scheme::Light).unwrap_or_default();
@@ -414,10 +469,12 @@ impl EditorControlPlane {
             control_plane: self.clone(),
             theme_dark_patch,
             theme_light_patch,
+            controls: self.controls.clone(),
         }
     }
 
-    /// Restores a [`UiSnapshot`] atomically, including theme & keymap globals.
+    /// Restores a [`UiSnapshot`] atomically, including theme, keymap, and control
+    /// style / component mount state.
     pub fn restore_ui_snapshot(&mut self, snapshot: &UiSnapshot) -> Result<(), String> {
         snapshot
             .control_plane
@@ -425,6 +482,8 @@ impl EditorControlPlane {
             .validate()
             .map_err(|e| e.to_string())?;
         snapshot.control_plane.chrome.toolbar.validate()?;
+        snapshot.control_plane.controls.validate()?;
+        snapshot.controls.validate()?;
         theme::set_override(snapshot.control_plane.theme.clone()).map_err(|e| e.0)?;
         theme::set_schemes(
             snapshot.theme_dark_patch.clone(),
@@ -432,7 +491,13 @@ impl EditorControlPlane {
         )
         .map_err(|e| e.0)?;
         keymap::set_active_keymap(snapshot.control_plane.keymap.clone())?;
+        let restored_controls = if !snapshot.controls.is_empty() {
+            snapshot.controls.clone()
+        } else {
+            snapshot.control_plane.controls.clone()
+        };
         *self = snapshot.control_plane.clone();
+        self.controls = restored_controls;
         Ok(())
     }
 
@@ -864,6 +929,14 @@ impl EditorControlPlane {
             layout.validate().map_err(|e| e.to_string())?;
             let theme_preset = ThemeOverride::preset(preset_id)
                 .ok_or_else(|| format!("Unknown theme preset: {preset_id}"))?;
+            let mut next_controls = self.controls.clone();
+            match preset_id {
+                "after-effects" => next_controls.apply_preset("after-effects")?,
+                "powermove" | "default" | "premiere-pro" | "davinci-resolve" => {
+                    next_controls.apply_preset("default")?;
+                }
+                _ => {}
+            }
             theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
             let km = keymap::apply_preset(preset_id)?;
 
@@ -871,6 +944,7 @@ impl EditorControlPlane {
             self.maximized_panel = None;
             self.theme = theme_preset;
             self.keymap = km;
+            self.controls = next_controls;
             self.chrome.panel_headers = headers;
             self.chrome.set_toolbar(toolbar)?;
             self.chrome.floating_panels.clear();
@@ -985,6 +1059,136 @@ impl EditorControlPlane {
         Ok(km)
     }
 
+    // --- Control Styling, Liquid Glass & Component Authorship ---
+
+    /// Returns the full truthful inventory of stylable controls, protected
+    /// surfaces, and valid target/component namespaces.
+    pub fn controls_inventory(&self) -> Value {
+        serde_json::to_value(ControlInventory::catalog()).unwrap_or(Value::Null)
+    }
+
+    /// Returns either the full [`ControlStyleRegistry`] state (`None`) or the
+    /// resolved style, raw override, protection status, and mounted component
+    /// for a specific `target` (`Some`).
+    pub fn controls_get(&self, target: Option<&str>) -> Value {
+        match target {
+            None => json!({
+                "isEmpty": self.controls.is_empty(),
+                "global": self.controls.global,
+                "classes": self.controls.classes,
+                "surfaces": self.controls.surfaces,
+                "controls": self.controls.controls,
+                "components": self.controls.components,
+            }),
+            Some(raw_target) => {
+                let target = raw_target.trim();
+                let protected_reason = is_protected_ui_target(target);
+                let scheme = self.theme.effective_scheme(Scheme::Dark);
+                let tokens = self
+                    .theme
+                    .resolve(scheme, Accessibility::default())
+                    .unwrap_or_else(|_| Tokens::new(scheme, Accessibility::default()));
+                let (class, surface, id) = infer_target_triple(target);
+                let resolved = self.controls.resolve(&tokens, &class, &surface, &id);
+                let raw_override = if target == "global" {
+                    (!self.controls.global.is_empty()).then_some(&self.controls.global)
+                } else if let Some(cls) = target.strip_prefix("class:") {
+                    self.controls.classes.get(cls)
+                } else if let Some(surf) = target.strip_prefix("surface:") {
+                    self.controls.surfaces.get(surf)
+                } else {
+                    self.controls.controls.get(target)
+                };
+                let component = self.controls.components.get(target);
+                json!({
+                    "target": target,
+                    "protected": protected_reason.is_some(),
+                    "protectedReason": protected_reason,
+                    "resolved": resolved,
+                    "override": raw_override,
+                    "component": component,
+                })
+            }
+        }
+    }
+
+    /// Validates and applies a partial [`ControlStyle`] JSON patch onto `target`.
+    pub fn controls_set(&mut self, target: &str, style: &Value) -> Result<Value, String> {
+        if let Some(reason) = is_protected_ui_target(target) {
+            return Err(reason.to_owned());
+        }
+        let parsed = ControlStyle::from_json_value(style)?;
+        let mut next = self.controls.clone();
+        next.set(target, parsed)?;
+        self.controls = next;
+        Ok(self.controls_get(Some(target)))
+    }
+
+    /// Atomically validates and applies a JSON object map of `{ target: stylePatch }`.
+    pub fn controls_set_many(&mut self, map: &Value) -> Result<Value, String> {
+        let obj = map
+            .as_object()
+            .ok_or_else(|| "controls.setMany requires a JSON object mapping target -> style".to_owned())?;
+        let mut entries = BTreeMap::new();
+        for (target, style_val) in obj {
+            if let Some(reason) = is_protected_ui_target(target) {
+                return Err(reason.to_owned());
+            }
+            let parsed = ControlStyle::from_json_value(style_val)?;
+            entries.insert(target.clone(), parsed);
+        }
+        self.controls.set_many(&entries)?;
+        Ok(self.controls_get(None))
+    }
+
+    /// Applies a control style preset (`"default"`, `"after-effects"`,
+    /// `"flat-square"`, `"liquid-glass"`).
+    pub fn controls_preset(&mut self, name: &str) -> Result<Value, String> {
+        self.controls.apply_preset(name)?;
+        Ok(json!({
+            "preset": name,
+            "registry": self.controls_get(None),
+        }))
+    }
+
+    /// Validates and mounts a sanctioned [`UiComponentSpec`] JSON tree onto `target`.
+    pub fn controls_mount(
+        &mut self,
+        target: &str,
+        spec: &Value,
+        mode: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(reason) = is_protected_ui_target(target) {
+            return Err(reason.to_owned());
+        }
+        let mount_mode = match mode {
+            Some(m) => UiMountMode::parse(m)?,
+            None => UiMountMode::default(),
+        };
+        let parsed_spec: UiComponentSpec = serde_json::from_value(spec.clone())
+            .map_err(|e| format!("Invalid UiComponentSpec: {e}"))?;
+        let mut next = self.controls.clone();
+        next.mount(target, mount_mode, parsed_spec)?;
+        self.controls = next;
+        Ok(self.controls_get(Some(target)))
+    }
+
+    /// Unmounts any component bound to `target`.
+    pub fn controls_unmount(&mut self, target: &str) -> Result<Value, String> {
+        let removed = self.controls.unmount(target)?;
+        Ok(json!({
+            "target": target.trim(),
+            "removed": removed,
+        }))
+    }
+
+    /// Resets a specific control style / mount target (`Some`) or all control
+    /// overrides (`None`).
+    pub fn controls_reset(&mut self, target: Option<&str>) -> Result<Value, String> {
+        self.controls.reset(target)?;
+        Ok(self.controls_get(target))
+    }
+
     fn upsert_record(&mut self, record: Value) {
         let id = workspace::record_id(&record).map(str::to_owned);
         if let Some(id) = id {
@@ -1020,6 +1224,36 @@ impl EditorControlPlane {
     }
 }
 
+fn infer_target_triple(target: &str) -> (String, String, String) {
+    if target == "global" {
+        return (String::new(), String::new(), String::new());
+    }
+    if let Some(cls) = target.strip_prefix("class:") {
+        return (cls.to_owned(), String::new(), String::new());
+    }
+    if let Some(surf) = target.strip_prefix("surface:") {
+        return (String::new(), surf.to_owned(), String::new());
+    }
+    let catalog = ControlInventory::catalog();
+    if let Some(entry) = catalog.controls.iter().find(|c| c.id == target) {
+        return (entry.class.clone(), entry.surface.clone(), entry.id.clone());
+    }
+    let surface = if target.starts_with("toolbar.") {
+        "toolbar"
+    } else if target.starts_with("statusBar.") {
+        "statusBar"
+    } else if target.starts_with("panelHeader.") {
+        "panelHeader"
+    } else if target.starts_with("floating.") {
+        "floating"
+    } else if target.starts_with("webkit.") {
+        "webkit"
+    } else {
+        ""
+    };
+    (String::new(), surface.to_owned(), target.to_owned())
+}
+
 fn validate_floating_target(panel_id: &str, rect: &FloatingPanelRect) -> Result<(), String> {
     if panel_id.trim().is_empty() {
         return Err("Floating panel id cannot be empty".into());
@@ -1027,7 +1261,7 @@ fn validate_floating_target(panel_id: &str, rect: &FloatingPanelRect) -> Result<
     if panel_id == VIEWER {
         return Err("The viewer cannot be popped out into a floating window".into());
     }
-    if panel_id.eq_ignore_ascii_case("settings") {
+    if panel_id.eq_ignore_ascii_case("settings") || is_protected_ui_target(panel_id).is_some() {
         return Err("settings panel is protected".into());
     }
     if !(rect.x.is_finite()
@@ -1370,5 +1604,245 @@ mod tests {
         // Snapshot restore reverts toolbar state atomically.
         plane.restore_ui_snapshot(&before).unwrap();
         assert_eq!(plane.chrome.toolbar, ToolbarOverride::default());
+    }
+
+    #[test]
+    fn controls_styling_presets_mounts_and_snapshot_rollback() {
+        let mut plane = EditorControlPlane::default();
+        assert!(plane.controls.is_empty());
+        let before = plane.capture_ui_snapshot();
+
+        // Inventory exposes real backends and protected entries.
+        let inv = plane.controls_inventory();
+        assert!(inv["controls"].as_array().unwrap().len() >= 50);
+        assert!(inv["protected"].as_array().unwrap().len() >= 10);
+
+        // Style toolbar.tools flat/square + glass.popover solid + class:button + surface:inspector.
+        let tools_res = plane
+            .controls_set(
+                "toolbar.tools",
+                &json!({
+                    "material": "flat",
+                    "shape": "square",
+                    "radius": 2.0,
+                    "fill": "#232323",
+                    "selectedFill": "#2D8CEB",
+                    "borderColor": "#383838",
+                    "borderWidth": 1.0,
+                    "shadow": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(tools_res["resolved"]["hasOverride"], json!(true));
+        assert_eq!(tools_res["resolved"]["material"], json!("flat"));
+        assert_eq!(tools_res["resolved"]["shape"], json!("square"));
+        assert_eq!(tools_res["resolved"]["radius"], json!(2.0));
+        assert_eq!(tools_res["resolved"]["fill"], json!("#232323"));
+
+        plane
+            .controls_set_many(&json!({
+                "glass.popover": { "material": "solid", "fill": "#1F1F1F" },
+                "class:button": { "hoverFill": "#2F2F2F" },
+                "surface:inspector": { "paddingX": 8.0 }
+            }))
+            .unwrap();
+
+        // Mount sanctioned component tree on toolbar.ext.
+        let mounted = plane
+            .controls_mount(
+                "toolbar.ext",
+                &json!({
+                    "id": "custom.renderGroup",
+                    "kind": "row",
+                    "children": [
+                        {
+                            "id": "custom.quickRender",
+                            "kind": "button",
+                            "label": "Quick Render",
+                            "command": "export.quick",
+                            "stateKey": "export.running"
+                        }
+                    ]
+                }),
+                Some("replace"),
+            )
+            .unwrap();
+        assert_eq!(mounted["component"]["target"], json!("toolbar.ext"));
+        assert_eq!(mounted["component"]["mode"], json!("replace"));
+
+        // Preset switching works.
+        plane.controls_preset("after-effects").unwrap();
+        let ae_tools = plane.controls_get(Some("toolbar.tools"));
+        assert_eq!(ae_tools["resolved"]["material"], json!("flat"));
+        assert_eq!(ae_tools["resolved"]["shape"], json!("square"));
+        assert_eq!(ae_tools["resolved"]["fill"], json!("#232323"));
+
+        // Toolbar.* glob in AE preset NEVER touches toolbar.settings.
+        let settings_state = plane.controls_get(Some("toolbar.settings"));
+        assert_eq!(settings_state["protected"], json!(true));
+        assert_eq!(settings_state["resolved"]["hasOverride"], json!(false));
+
+        plane.controls_preset("liquid-glass").unwrap();
+        let glass_pop = plane.controls_get(Some("glass.popover"));
+        assert_eq!(glass_pop["resolved"]["material"], json!("liquidGlass"));
+        assert_eq!(glass_pop["resolved"]["shape"], json!("capsule"));
+
+        // Unmount & targeted reset.
+        let unmounted = plane.controls_unmount("toolbar.ext").unwrap();
+        assert_eq!(unmounted["removed"], json!(true));
+        plane.controls_reset(Some("glass.*")).unwrap();
+        plane.controls_reset(None).unwrap();
+        assert!(plane.controls.is_empty());
+
+        // Re-mutate and verify UiSnapshot restores both controls and component mounts atomically.
+        plane
+            .controls_set("toolbar.tools", &json!({ "material": "flat", "radius": 2.0 }))
+            .unwrap();
+        plane
+            .controls_mount(
+                "statusBar.custom",
+                &json!({ "id": "sb.badge", "kind": "badge", "label": "PRO" }),
+                None,
+            )
+            .unwrap();
+        assert!(!plane.controls.is_empty());
+
+        plane.restore_ui_snapshot(&before).unwrap();
+        assert!(plane.controls.is_empty());
+        assert!(plane.controls_get(None)["isEmpty"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn controls_and_toolbar_reject_settings_system_and_security_mutations() {
+        let mut plane = EditorControlPlane::default();
+        plane
+            .controls_set("toolbar.tools", &json!({ "material": "flat" }))
+            .unwrap();
+        let snap = plane.capture_ui_snapshot();
+
+        // All protected targets rejected on controls_set / controls_mount / controls_unmount / controls_reset.
+        for target in [
+            "settings",
+            "toolbar.settings",
+            "settings.general",
+            "settings:account",
+            "panel:settings",
+            "route.settings",
+            "menu.settings",
+            "system.trafficLights",
+            "auth.signIn",
+            "security.consent",
+            "security.approval",
+            "security.recovery",
+        ] {
+            assert!(
+                plane
+                    .controls_set(target, &json!({ "material": "flat", "hidden": true }))
+                    .is_err(),
+                "controls_set({target}) must fail"
+            );
+            assert!(
+                plane
+                    .controls_mount(
+                        target,
+                        &json!({ "id": "hijack", "kind": "button", "label": "X" }),
+                        None,
+                    )
+                    .is_err(),
+                "controls_mount({target}) must fail"
+            );
+            assert!(
+                plane.controls_unmount(target).is_err(),
+                "controls_unmount({target}) must fail"
+            );
+            assert!(
+                plane.controls_reset(Some(target)).is_err(),
+                "controls_reset({target}) must fail"
+            );
+        }
+
+        // Batch containing a protected target fails atomically without modifying existing styles.
+        assert!(
+            plane
+                .controls_set_many(&json!({
+                    "toolbar.export": { "fill": "#2D8CEB" },
+                    "toolbar.settings": { "hidden": true }
+                }))
+                .is_err()
+        );
+        assert!(
+            plane.controls.controls.get("toolbar.export").is_none(),
+            "failed batch must not apply partial mutations"
+        );
+
+        // Mounting a component targeting openSettings / app.settings / settings.open fails.
+        for cmd in ["openSettings", "settings.open", "app.settings"] {
+            assert!(
+                plane
+                    .controls_mount(
+                        "toolbar.ext",
+                        &json!({
+                            "id": "btn.bad",
+                            "kind": "button",
+                            "label": "Prefs",
+                            "command": cmd
+                        }),
+                        None,
+                    )
+                    .is_err(),
+                "command {cmd} must be rejected"
+            );
+        }
+
+        // ToolbarOverride rejects Settings in hidden, centered, and custom_items.
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({ "centered": ["settings"] }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({
+                    "customItems": [{ "id": "hijack", "label": "S", "command": "openSettings" }]
+                }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({
+                    "customItems": [{ "id": "toolbar.settings", "label": "S" }]
+                }))
+                .is_err()
+        );
+
+        // Invalid styles fail cleanly.
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "fill": "notacolor" }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "radius": 999.0 }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "opacity": 0.01 }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "unknownField": 123 }))
+                .is_err()
+        );
+
+        assert_eq!(plane.capture_ui_snapshot(), snap);
     }
 }

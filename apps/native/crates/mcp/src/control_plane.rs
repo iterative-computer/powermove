@@ -279,8 +279,34 @@ impl McpSession {
             return Ok(json!({ "text": text }));
         }
 
-        if self.script_ui.is_none() && is_mutating_control_op(op) {
-            self.script_ui = Some(self.capture_ui_snapshot());
+        self.wait_for_pause()?;
+
+        if is_mutating_control_op(op) {
+            if let Some(token) = self.agent_token.as_deref() {
+                let host = self
+                    .host
+                    .lock()
+                    .map_err(|_| Error::unavailable("headless host stopped"))?;
+                let access = host
+                    .agent_grants
+                    .as_ref()
+                    .and_then(|grants| grants(token))
+                    .map(|(_, access)| access);
+                match access.as_deref() {
+                    None if host.agent_grants.is_some() => {
+                        return Err(Error::invalid("This agent run is no longer active."));
+                    }
+                    Some("editor") => {
+                        return Err(Error::invalid(
+                            "This run has Composition-only access. Switch Approvals to Supervised, Auto, or Full access to use this tool.",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if self.script_ui.is_none() {
+                self.script_ui = Some(self.capture_ui_snapshot());
+            }
         }
 
         // Delegate to live host services when attached and the service handles this op.
@@ -1494,6 +1520,58 @@ fn dispatch_local_control(
             }))
         }
 
+        // --- Controls & Liquid Glass ---
+        "controls.inventory" => Ok(cp.editor.controls_inventory()),
+        "controls.get" => {
+            let target = opt_str(args, "target")?;
+            Ok(cp.editor.controls_get(target.as_deref()))
+        }
+        "controls.set" => {
+            let target = req_str(args, "target")?;
+            let style = args
+                .get("style")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| Error::invalid("controls.set requires style object"))?;
+            cp.editor
+                .controls_set(&target, style)
+                .map_err(Error::invalid)
+        }
+        "controls.setMany" => {
+            let styles = args
+                .get("styles")
+                .or_else(|| args.get("map"))
+                .unwrap_or(args);
+            cp.editor
+                .controls_set_many(styles)
+                .map_err(Error::invalid)
+        }
+        "controls.preset" => {
+            let name = req_str_any(args, &["name", "preset", "id"])?;
+            cp.editor.controls_preset(&name).map_err(Error::invalid)
+        }
+        "controls.mount" => {
+            let target = req_str(args, "target")?;
+            let spec = args
+                .get("spec")
+                .or_else(|| args.get("component"))
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| Error::invalid("controls.mount requires component spec"))?;
+            let mode = opt_str(args, "mode")?;
+            cp.editor
+                .controls_mount(&target, spec, mode.as_deref())
+                .map_err(Error::invalid)
+        }
+        "controls.unmount" => {
+            let target = req_str(args, "target")?;
+            cp.editor.controls_unmount(&target).map_err(Error::invalid)
+        }
+        "controls.reset" => {
+            let target = opt_str(args, "target")?;
+            cp.editor
+                .controls_reset(target.as_deref())
+                .map_err(Error::invalid)
+        }
+
         _ => Err(Error::invalid(format!("Unknown control plane op: {op}"))),
     }
 }
@@ -1780,6 +1858,14 @@ fn measure_font(args: &Value) -> Result<Value> {
     }))
 }
 
+fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(Error::invalid(format!("{key} must be a string"))),
+    }
+}
+
 fn req_str(v: &Value, key: &str) -> Result<String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -1836,6 +1922,7 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "fonts.measure"
                 | "panels.slots"
                 | "panels.listRegistered"
+                | "controls.inventory"
                 | "media.wait"
                 | "script.help"
         )

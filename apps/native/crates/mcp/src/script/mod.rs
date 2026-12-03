@@ -237,7 +237,7 @@ pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
         "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "markers", "scene3d", "exports", "commands", "extensions", "change", "context"],
-        "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "ui"],
+        "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
 
@@ -249,7 +249,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
 Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, look, markers, scene3d, exports(video/status/project), commands, extensions, change, context.\n\
-Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), ui.\n\
+Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic)."
     )
 }
@@ -295,8 +295,8 @@ pub fn overview(registry: &Registry) -> String {
                  pm.panels: layout, setLayout, open, state, interact, pointer, begin, build, workspace, inspect*, slots, listRegistered, replace, restore\n\
                  pm.edit(commands, opts?)\n\
                  pm.ui: surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
-                 Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"]):\n\
-                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts}\n",
+                 Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"|\"controls\"]):\n\
+                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls}\n",
             );
             in_control = true;
             continue;
@@ -433,7 +433,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
             let secs = sections();
             let joined: Vec<&str> = [
                 "tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport",
-                "timelineUi", "fonts",
+                "timelineUi", "fonts", "controls",
             ]
             .iter()
             .filter_map(|t| secs.iter().find(|(n, _)| n == t).map(|(_, b)| *b))
@@ -639,7 +639,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

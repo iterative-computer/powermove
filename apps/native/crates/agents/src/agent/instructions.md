@@ -17,6 +17,7 @@ UI & editor control (run_script; read customize-editor first; user view changes 
 - pm.workspace (CRUD, reset, exportJson, importJson, applyPreset: "after-effects"|"premiere-pro"|"davinci-resolve"|"powermove"), pm.layout (get, set/fullWidthBottom, movePanel, tabWith, setSizes, collapse, maximize, open, close, popout, dockFloating).
 - pm.theme (get, setMode, patch, applyCss, reset), pm.chrome (toolbar, panelHeaders, statusBar, timeline), pm.keymap (get, presets, setPreset, bind, unbind, conflicts, set), pm.viewport, pm.timelineUi, pm.fonts.list().
 - pm.panels (begin, build, listRegistered, replace, restore, slots, state, interact, pointer) & inline slots.inspectorSection (inspector.section:*).
+- pm.controls (inventory, get, set, setMany, preset: "default"|"after-effects"|"flat-square"|"liquid-glass", mount, unmount, reset): restyle unprotected controls & Liquid Glass surfaces or mount sanctioned UI components; Settings, system chrome, and sign-in/consent/recovery UI are strictly protected.
 Panels: pm.panels.begin(placement, planned), pm.panels.build(plan/commit), then ready(panelId) (or cancel/error); state placement.
 If a tool is unavailable, report the blocked step; read before retrying timed-out changes.
 Report changes, checks and open items. Mention extensions only if this run staged, published or failed to publish one.

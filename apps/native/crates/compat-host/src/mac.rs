@@ -1676,7 +1676,25 @@ impl MacDomHost {
         dark: &pm_design::Tokens,
         scheme: pm_design::Scheme,
     ) -> Result<()> {
-        self.set_native_style(&crate::native_style::stylesheet(light, dark), scheme)
+        self.update_native_style_with_controls(
+            light,
+            dark,
+            scheme,
+            &pm_design::ControlStyleRegistry::default(),
+        )
+    }
+    /// Resolved theme tokens and control style overrides from the owning shell.
+    pub fn update_native_style_with_controls(
+        &self,
+        light: &pm_design::Tokens,
+        dark: &pm_design::Tokens,
+        scheme: pm_design::Scheme,
+        controls: &pm_design::ControlStyleRegistry,
+    ) -> Result<()> {
+        self.set_native_style(
+            &crate::native_style::stylesheet_with_controls(light, dark, controls),
+            scheme,
+        )
     }
     pub fn update_renderer_style(&mut self, css: &str, scheme: pm_design::Scheme) {
         if let Some(renderers) = self.renderers.as_mut() {

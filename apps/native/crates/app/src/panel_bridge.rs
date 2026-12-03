@@ -81,6 +81,102 @@ static SERVING: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub struct Bridge(async_channel::Sender<Call>);
 
+pub type AppPanelBridge = Bridge;
+
+impl Bridge {
+    fn forward_controls(
+        &self,
+        op: &str,
+        args: Value,
+        fallback: impl FnOnce() -> std::result::Result<Value, String>,
+    ) -> std::result::Result<Value, String> {
+        match self.control_call(None, op, &args) {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(e.message),
+            None => fallback(),
+        }
+    }
+
+    pub(crate) fn controls_inventory(&self) -> std::result::Result<Value, String> {
+        self.forward_controls("controls.inventory", json!({}), || {
+            Ok(pm_shell::control_plane::current().controls_inventory())
+        })
+    }
+
+    pub(crate) fn controls_get(
+        &self,
+        target: Option<&str>,
+    ) -> std::result::Result<Value, String> {
+        let args = match target {
+            Some(t) => json!({ "target": t }),
+            None => json!({}),
+        };
+        self.forward_controls("controls.get", args, || {
+            Ok(pm_shell::control_plane::current().controls_get(target))
+        })
+    }
+
+    pub(crate) fn controls_set(
+        &self,
+        target: &str,
+        style: &Value,
+    ) -> std::result::Result<Value, String> {
+        self.forward_controls(
+            "controls.set",
+            json!({ "target": target, "style": style }),
+            || pm_shell::control_plane::update_current(|cp| cp.controls_set(target, style)),
+        )
+    }
+
+    pub(crate) fn controls_set_many(&self, map: &Value) -> std::result::Result<Value, String> {
+        self.forward_controls(
+            "controls.setMany",
+            json!({ "styles": map }),
+            || pm_shell::control_plane::update_current(|cp| cp.controls_set_many(map)),
+        )
+    }
+
+    pub(crate) fn controls_preset(&self, name: &str) -> std::result::Result<Value, String> {
+        self.forward_controls("controls.preset", json!({ "name": name }), || {
+            pm_shell::control_plane::update_current(|cp| cp.controls_preset(name))
+        })
+    }
+
+    pub(crate) fn controls_mount(
+        &self,
+        target: &str,
+        spec: &Value,
+        mode: Option<&str>,
+    ) -> std::result::Result<Value, String> {
+        let mut args = json!({ "target": target, "spec": spec });
+        if let Some(m) = mode {
+            args["mode"] = json!(m);
+        }
+        self.forward_controls("controls.mount", args, || {
+            pm_shell::control_plane::update_current(|cp| cp.controls_mount(target, spec, mode))
+        })
+    }
+
+    pub(crate) fn controls_unmount(&self, target: &str) -> std::result::Result<Value, String> {
+        self.forward_controls("controls.unmount", json!({ "target": target }), || {
+            pm_shell::control_plane::update_current(|cp| cp.controls_unmount(target))
+        })
+    }
+
+    pub(crate) fn controls_reset(
+        &self,
+        target: Option<&str>,
+    ) -> std::result::Result<Value, String> {
+        let args = match target {
+            Some(t) => json!({ "target": t }),
+            None => json!({}),
+        };
+        self.forward_controls("controls.reset", args, || {
+            pm_shell::control_plane::update_current(|cp| cp.controls_reset(target))
+        })
+    }
+}
+
 impl Bridge {
     fn send_optional<T>(
         &self,
@@ -407,6 +503,15 @@ fn target_opt(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Opt
                     == project
             })
             .map(|(controller, window)| Target { controller, window })
+    })
+}
+
+fn first_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
+    let list = windows.borrow().list.clone();
+    cx.update(|_| {
+        list.iter()
+            .filter_map(|(c, w)| Some(Target { controller: c.upgrade()?, window: *w }))
+            .next()
     })
 }
 
@@ -2141,7 +2246,11 @@ async fn handle_control(
     windows: &Shared,
     cx: &mut AsyncApp,
 ) -> Option<Result<Value>> {
-    let target = target_opt(windows, call.project.as_deref(), cx)?;
+    let target = target_opt(windows, call.project.as_deref(), cx).or_else(|| {
+        (call.project.is_none() && op.starts_with("controls."))
+            .then(|| first_live_target(windows, cx))
+            .flatten()
+    })?;
     let mutating = is_mutating_control_op(op);
     let result = match op {
         "timelineUi.set" => handle_timeline_ui_set(call, &target, windows, args, cx).await,
@@ -2278,6 +2387,7 @@ async fn handle_extension_ready_health(
 fn is_mutating_control_op(op: &str) -> bool {
     !op.ends_with(".get")
         && !op.ends_with(".list")
+        && !op.ends_with(".inventory")
         && !matches!(
             op,
             "tools.getDefaults"
@@ -2288,6 +2398,8 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "fonts.measure"
                 | "panels.slots"
                 | "panels.listRegistered"
+                | "controls.inventory"
+                | "controls.get"
         )
 }
 
@@ -2329,9 +2441,14 @@ fn sync_editor_to_controller(
     editor: &Entity<Editor>,
     cx: &mut App,
 ) {
-    let next_tokens = editor.read(cx).tokens.clone();
+    let (next_tokens, next_controls) = {
+        let e = editor.read(cx);
+        (e.tokens.clone(), e.controls.clone())
+    };
     c.update(cx, |c, cx| {
-        c.host.borrow_mut().tokens = next_tokens;
+        c.host.borrow_mut().tokens = next_tokens.clone();
+        c.sync_extension_control_styles(&next_controls);
+        c.sync_surface_control_styles(&next_tokens, &next_controls, cx);
         c.sync_extension_custom_css();
         c.update_builtins(cx);
         cx.notify();
@@ -2460,6 +2577,14 @@ fn dispatch_control_sync(
         "panels.slots" | "panels.listRegistered" | "panels.replace" | "panels.restore" => {
             dispatch_panels_control(c, editor, op, args, cx)
         }
+        "controls.inventory"
+        | "controls.get"
+        | "controls.set"
+        | "controls.setMany"
+        | "controls.preset"
+        | "controls.mount"
+        | "controls.unmount"
+        | "controls.reset" => dispatch_controls_control(c, editor, op, args, cx),
         _ => Err(Error::invalid(format!("Unknown control plane op: {op}"))),
     }
 }
@@ -3177,9 +3302,8 @@ fn dispatch_workspace_control(
                 .map_err(Error::invalid)?;
             if changed_keymap {
                 persist_keymap_sync(c, &km, cx);
-            } else {
-                sync_editor_to_controller(c, editor, cx);
             }
+            sync_editor_to_controller(c, editor, cx);
             let e = editor.read(cx);
             let p = e.control_plane();
             Ok(json!({
@@ -4721,6 +4845,100 @@ fn dispatch_panels_control(
     }
 }
 
+fn dispatch_controls_control(
+    c: &Entity<Controller>,
+    editor: &Entity<Editor>,
+    op: &str,
+    args: &Value,
+    cx: &mut App,
+) -> Result<Value> {
+    match op {
+        "controls.inventory" => Ok(editor.read(cx).control_plane().controls_inventory()),
+        "controls.get" => {
+            let target = args.get("target").and_then(Value::as_str);
+            Ok(editor.read(cx).control_plane().controls_get(target))
+        }
+        "controls.set" => {
+            let target = req_str_any(args, &["target"])?;
+            let style = args.get("style").unwrap_or(args);
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane.controls_set(&target, style).map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "controls.setMany" => {
+            let map = args
+                .get("styles")
+                .or_else(|| args.get("map"))
+                .unwrap_or(args);
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane.controls_set_many(map).map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "controls.preset" => {
+            let name = req_str_any(args, &["name", "preset", "id"])?;
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane.controls_preset(&name).map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "controls.mount" => {
+            let target = req_str_any(args, &["target"])?;
+            let spec = args
+                .get("spec")
+                .or_else(|| args.get("component"))
+                .ok_or_else(|| Error::invalid("spec is required"))?;
+            let mode = args.get("mode").and_then(Value::as_str);
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane
+                .controls_mount(&target, spec, mode)
+                .map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "controls.unmount" => {
+            let target = req_str_any(args, &["target"])?;
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane.controls_unmount(&target).map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "controls.reset" => {
+            let target = args.get("target").and_then(Value::as_str);
+            let mut plane = editor_plane_with_controller(c, editor, cx);
+            let out = plane.controls_reset(target).map_err(Error::invalid)?;
+            editor.update(cx, |e, cx| {
+                e.set_control_styles(plane.controls);
+                cx.notify();
+            });
+            sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        _ => unreachable!(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct LiveKernelUi {
     tool: Value,
@@ -4731,6 +4949,8 @@ struct LiveKernelUi {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct LiveUiSnapshot {
     editor: UiSnapshot,
+    #[serde(default, skip_serializing_if = "pm_design::ControlStyleRegistry::is_empty")]
+    controls: pm_design::ControlStyleRegistry,
     tool: String,
     shape_variant: String,
     ui_state: Option<LiveKernelUi>,
@@ -4780,6 +5000,7 @@ fn capture_live_snapshot(
         .map(model_to_json);
     Ok(LiveUiSnapshot {
         editor: plane.capture_ui_snapshot(),
+        controls: editor.read(cx).controls.clone(),
         tool: ctrl.tool.clone(),
         shape_variant: ctrl.shape_variant.clone(),
         ui_state,
@@ -4985,11 +5206,17 @@ fn restore_live_snapshot(
         }
     }
 
-    // Ensure Editor's active_tool/shape_variant match restored Controller state
+    // Ensure Editor's active_tool/shape_variant/controls match restored Controller state
     let mut plane = editor_plane_with_controller(c, editor, cx);
     plane.active_tool = snap.tool.clone();
     plane.active_shape_variant = snap.shape_variant.clone();
-    let _ = editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx));
+    plane.controls = snap.controls.clone();
+    let _ = editor.update(cx, |e, cx| {
+        let res = e.apply_control_plane(&plane, cx);
+        e.set_control_styles(snap.controls.clone());
+        cx.notify();
+        res
+    });
     sync_editor_to_controller(c, editor, cx);
 
     // Restore live playhead / playback if changed.

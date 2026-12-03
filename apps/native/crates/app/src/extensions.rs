@@ -365,6 +365,8 @@ pub struct Extensions {
     /// `(compat_revision, native_effects_revision, native_loading)` last
     /// pinned, so `drain_builtins` skips redundant JSON cloning on every wake.
     native_effects_key: Option<(u64, u64, usize)>,
+    /// Live control style overrides propagated into WebKit compat stylesheets.
+    pub(crate) control_styles: Rc<RefCell<pm_design::ControlStyleRegistry>>,
 }
 impl Default for Extensions {
     fn default() -> Self {
@@ -434,6 +436,7 @@ impl Default for Extensions {
             native_loading: 0,
             native_epoch: Arc::new(()),
             native_seen: false,
+            control_styles: Rc::default(),
             forks: BTreeMap::new(),
             panel_replacements: BTreeMap::new(),
             replaced_dock_tabs: BTreeMap::new(),
@@ -2887,6 +2890,24 @@ impl Controller {
             page.borrow_mut().set_custom_css(custom_css.as_deref());
         }
     }
+    /// Syncs `ControlStyleRegistry` overrides and resolved theme tokens into
+    /// all live WebKit extension pages and their panel renderers.
+    pub(crate) fn sync_extension_control_styles(
+        &self,
+        controls: &pm_design::ControlStyleRegistry,
+    ) {
+        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        let tokens = self.host.borrow().tokens.clone();
+        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, controls);
+        let custom_css = pm_shell::theme::current_override().custom_css;
+        for page in self.extensions.views.borrow().values() {
+            let mut page = page.borrow_mut();
+            page.update_renderer_style(&css, tokens.scheme);
+            page.set_custom_css(custom_css.as_deref());
+        }
+    }
     /// The trusted realm's document, or a Store extension's own.
     fn ensure_page(&mut self, id: &str, cx: &mut Context<Self>) {
         let key = self
@@ -3079,7 +3100,14 @@ impl Controller {
                     .map(|p| (p.snapshot.doc_id, p.snapshot.revision)),
             );
         }
-        let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+        let controls = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            .unwrap_or_else(|| self.extensions.control_styles.borrow().clone());
+        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
         host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());
         let _ = host.add_fonts(&self.extensions.faces);
@@ -3102,11 +3130,16 @@ impl Controller {
         )));
         let themed_fill = fill.clone();
         let themed_views = self.extensions.views.clone();
+        let themed_controls = self.extensions.control_styles.clone();
         shell.native_style = Some(Rc::new(move |tokens| {
             themed_fill.set(pm_compat_host::native_style::panel_backing(tokens));
             let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
             let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
-            let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+            let css = pm_compat_host::native_style::stylesheet_with_controls(
+                &light,
+                &dark,
+                &themed_controls.borrow(),
+            );
             let custom_css = pm_shell::theme::current_override().custom_css;
             for page in themed_views.borrow().values() {
                 let mut page = page.borrow_mut();

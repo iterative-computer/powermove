@@ -622,6 +622,198 @@ declare namespace pm {
     function list(): Promise<string[]>;
     function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<JsonObject>;
   }
+
+  // #topic controls
+  /** Surface material for a UI control or Liquid Glass container (Settings, system chrome, and auth/consent/recovery UI are strictly protected). */
+  type ControlMaterial = "auto" | "flat" | "solid" | "raised" | "glass" | "liquidGlass" | "tintedGlass" | "transparent";
+  /** Geometry shape for a UI control or container. */
+  type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
+  /** Color accepted by control style fields (`#RGB`, `#RRGGBB`, `0xRRGGBB`, or 24-bit integer). */
+  type ControlColor = Color | `0x${string}` | number;
+  /** Semantic style variant for controls and sanctioned components. */
+  type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle";
+  /** Named control-style presets. */
+  type ControlPresetName = "default" | "after-effects" | "flat-square" | "liquid-glass";
+  /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
+  interface ControlStylePatch {
+    material?: ControlMaterial;
+    shape?: ControlShape;
+    radius?: number;
+    fill?: ControlColor;
+    background?: ControlColor;
+    hoverFill?: ControlColor;
+    activeFill?: ControlColor;
+    selectedFill?: ControlColor;
+    disabledFill?: ControlColor;
+    textColor?: ControlColor;
+    activeTextColor?: ControlColor;
+    mutedTextColor?: ControlColor;
+    borderColor?: ControlColor;
+    borderWidth?: number;
+    accent?: ControlColor;
+    glassTint?: ControlColor;
+    glassOpacity?: number;
+    opacity?: number;
+    shadow?: boolean;
+    height?: number;
+    paddingX?: number;
+    paddingY?: number;
+    gap?: number;
+    fontSize?: number;
+    fontWeight?: number;
+    variant?: ControlVariant;
+    hidden?: boolean;
+    disabled?: boolean;
+  }
+  /** Sanctioned component kinds for developer-authored UI replacement and mounting. */
+  type UiComponentKind =
+    | "row"
+    | "column"
+    | "stack"
+    | "group"
+    | "card"
+    | "section"
+    | "divider"
+    | "spacer"
+    | "button"
+    | "iconButton"
+    | "segmented"
+    | "toggle"
+    | "switch"
+    | "checkbox"
+    | "slider"
+    | "input"
+    | "select"
+    | "menuButton"
+    | "tabBar"
+    | "label"
+    | "badge"
+    | "icon"
+    | "progress";
+  /** How a sanctioned component tree mounts onto a host slot. */
+  type UiMountMode = "replace" | "append" | "prepend";
+  /** Option entry for `segmented`, `select`, `menuButton`, or `tabBar` components. */
+  interface UiComponentOption {
+    id: string;
+    label: string;
+    icon?: string;
+    tooltip?: string;
+    command?: string;
+    shortcut?: string;
+    active?: boolean;
+  }
+  /** Recursive specification for a sanctioned UI component tree (depth <= 8, nodes <= 128). */
+  interface UiComponentSpec {
+    id: string;
+    kind: UiComponentKind;
+    label?: string;
+    icon?: string;
+    tooltip?: string;
+    accessibilityLabel?: string;
+    command?: string;
+    commandArgs?: Json;
+    stateKey?: string;
+    value?: Json;
+    options?: readonly UiComponentOption[];
+    variant?: ControlVariant;
+    style?: ControlStylePatch;
+    children?: readonly UiComponentSpec[];
+  }
+  /** Mounted component binding stored in the control registry. */
+  interface UiComponentMount {
+    target: string;
+    mode: UiMountMode;
+    component: UiComponentSpec;
+  }
+  /** Truthful inventory entry for a real Powermove UI control or surface. */
+  interface ControlInventoryEntry {
+    id: string;
+    backend: string;
+    class: string;
+    surface: string;
+    description: string;
+    supportsLiquidGlass: boolean;
+    supportsReplacement: boolean;
+  }
+  /** Explicit non-mutable protected surface entry reported by `pm.controls.inventory()`. */
+  interface ProtectedSurfaceEntry {
+    target: string;
+    mutable: boolean;
+    reason: string;
+  }
+  /** Full catalog of stylable controls, protected surfaces, and valid namespaces. */
+  interface ControlInventory {
+    controls: ControlInventoryEntry[];
+    protected: ProtectedSurfaceEntry[];
+    validClasses: string[];
+    validSurfaces: string[];
+    validPresets: string[];
+    validComponentKinds: string[];
+    validMountPrefixes: string[];
+  }
+  /** Concrete resolved style values after cascade inheritance and accessibility clamps. */
+  interface ResolvedControlStyle {
+    hasOverride: boolean;
+    material: ControlMaterial;
+    shape: ControlShape;
+    radius: number;
+    fill: Color | null;
+    hoverFill: Color | null;
+    activeFill: Color | null;
+    selectedFill: Color | null;
+    disabledFill: Color | null;
+    textColor: Color | null;
+    activeTextColor: Color | null;
+    mutedTextColor: Color | null;
+    borderColor: Color | null;
+    borderWidth: number;
+    accent: Color | null;
+    glassTint: Color | null;
+    glassOpacity: number | null;
+    opacity: number;
+    shadow: boolean | null;
+    height: number | null;
+    paddingX: number | null;
+    paddingY: number | null;
+    gap: number | null;
+    fontSize: number | null;
+    fontWeight: number | null;
+    variant: string | null;
+    hidden: boolean;
+    disabled: boolean;
+    reduceMotion: boolean;
+    reduceTransparency: boolean;
+    increaseContrast: boolean;
+  }
+  /** Control style state for a single target or the whole control registry. */
+  interface ControlStyleState {
+    target?: string;
+    protected?: boolean;
+    protectedReason?: string | null;
+    resolved?: ResolvedControlStyle;
+    override?: ControlStylePatch | null;
+    component?: UiComponentMount | null;
+    isEmpty?: boolean;
+    global?: ControlStylePatch;
+    classes?: Record<string, ControlStylePatch>;
+    surfaces?: Record<string, ControlStylePatch>;
+    controls?: Record<string, ControlStylePatch>;
+    components?: Record<string, UiComponentMount>;
+    preset?: string;
+    registry?: ControlStyleState;
+    removed?: boolean;
+  }
+  /** Developer-level control styling, Liquid Glass material overrides, and sanctioned UI component mounting (Settings/system/auth protected). */
+  namespace controls {
+    function inventory(): Promise<ControlInventory>;
+    function get(target?: string): Promise<ControlStyleState>;
+    function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
+    function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
+    function preset(name: ControlPresetName): Promise<ControlStyleState>;
+    function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
+    function unmount(target: string): Promise<ControlStyleState>;
+    function reset(target?: string): Promise<ControlStyleState>;
+  }
 }
 
 // #topic results

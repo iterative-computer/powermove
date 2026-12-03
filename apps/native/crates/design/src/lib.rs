@@ -11,6 +11,7 @@
 //! [`Elevation`]); motion is springs ([`motion`]); the timeline's strips are a
 //! drawn material ([`Strip`]).
 pub mod color;
+pub mod control_style;
 pub mod corner;
 pub mod dots;
 pub mod motion;
@@ -21,6 +22,14 @@ mod strip;
 pub mod theme_override;
 pub use color::mix;
 use color::oklch;
+pub use control_style::{
+    ControlInventory, ControlInventoryEntry, ControlMaterial, ControlShape, ControlStyle,
+    ControlStyleRegistry, MAX_COMPONENT_DEPTH, MAX_COMPONENT_NODES, ProtectedSurfaceEntry,
+    ResolvedControlStyle, UiComponentKind, UiComponentMount, UiComponentOption, UiComponentSpec,
+    UiMountMode, VALID_CONTROL_CLASSES, VALID_CONTROL_PRESETS, VALID_CONTROL_STYLE_KEYS,
+    VALID_CONTROL_SURFACES, VALID_CONTROL_VARIANTS, VALID_MOUNT_PREFIXES, format_hex_color,
+    is_protected_command, is_protected_ui_target, parse_hex_color,
+};
 pub use recipe::{Elevation, Shadow, Text, TextStyle};
 use serde::{Deserialize, Serialize};
 pub use settings::{Ink, PickerPalette, Settings, TextSize, TilePalette, Welcome, css, with_alpha};

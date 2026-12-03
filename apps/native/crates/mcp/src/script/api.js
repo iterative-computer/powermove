@@ -4981,6 +4981,16 @@
         list: async () => control("fonts.list", {}),
         measure: async (spec) => control("fonts.measure", spec),
       },
+      controls: {
+        inventory: async () => control("controls.inventory", {}),
+        get: async (target) => control("controls.get", target !== undefined ? { target } : {}),
+        set: async (target, style) => control("controls.set", { target, style }),
+        setMany: async (styles) => control("controls.setMany", { styles }),
+        preset: async (name) => control("controls.preset", { name }),
+        mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
+        unmount: async (target) => control("controls.unmount", { target }),
+        reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
+      },
       ui: (() => {
         const layout = () => call("get_panel_layout", {});
         const docked = (l) => {

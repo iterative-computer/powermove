@@ -1,7 +1,7 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
-use pm_design::Tokens;
+use pm_design::{ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens};
 use pm_surface::{
     Id, Node, Surface,
     kit::{Component, Decoration, Panel},
@@ -12,10 +12,14 @@ use std::{collections::HashMap, sync::Arc};
 /// One flattened lookup per token set. Rebuilt only when the theme changes.
 pub struct TokenTable {
     pub tokens: Tokens,
+    pub controls: ControlStyleRegistry,
     values: HashMap<String, Value>,
 }
 impl TokenTable {
     pub fn new(tokens: Tokens) -> Self {
+        Self::with_controls(tokens, ControlStyleRegistry::default())
+    }
+    pub fn with_controls(tokens: Tokens, controls: ControlStyleRegistry) -> Self {
         fn flatten(prefix: String, value: Value, out: &mut HashMap<String, Value>) {
             if let Value::Object(map) = value {
                 for (key, value) in map {
@@ -36,7 +40,11 @@ impl TokenTable {
             serde_json::to_value(&tokens).expect("finite pm-design tokens"),
             &mut values,
         );
-        Self { tokens, values }
+        Self {
+            tokens,
+            controls,
+            values,
+        }
     }
     fn resolve<'a>(&'a self, value: &'a Value) -> &'a Value {
         value
@@ -300,6 +308,7 @@ pub struct NodeView {
     /// `metadata.runs`: one wrapped paragraph whose words differ in style
     /// (prose with bold, italic, code and links), drawn as one text.
     pub rich: Option<Rich>,
+    pub control_style: Option<ResolvedControlStyle>,
 }
 /// A paragraph of styled runs. Each range carries [`Rich`] style bits.
 #[derive(Clone, Debug, PartialEq)]
@@ -422,6 +431,9 @@ impl NumberFacts {
 }
 impl Prepared {
     pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
+        Self::new_for_panel(surface, "", table)
+    }
+    pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -453,7 +465,7 @@ impl Prepared {
         let mut anchors = vec![];
         let mut has_keydown = false;
         for node in surface.nodes().values() {
-            let view = compile(&surface, node, &panel, table, axes.remove(&node.id));
+            let view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }
@@ -573,8 +585,69 @@ fn popup_title(node: &Node) -> Option<SharedString> {
         .map(|s| s.to_owned().into())
 }
 
+fn v4_control_surface(panel_name: &str) -> &str {
+    match panel_name {
+        "inspector" | "layer-effects" => "inspector",
+        "timeline" => "timeline",
+        "viewer" => "viewer",
+        "settings" => "settings",
+        _ => "panel",
+    }
+}
+
+fn resolve_v4_control_style(
+    panel_name: &str,
+    node: &Node,
+    component: Option<Component>,
+    table: &TokenTable,
+) -> Option<ResolvedControlStyle> {
+    if table.controls.is_empty()
+        || panel_name.eq_ignore_ascii_case("settings")
+        || pm_design::is_protected_ui_target(panel_name).is_some()
+    {
+        return None;
+    }
+    if let Some(node_id) = node.props.get("id").and_then(Value::as_str)
+        && pm_design::is_protected_ui_target(node_id).is_some()
+    {
+        return None;
+    }
+    let panel_surface = v4_control_surface(panel_name);
+    let resolve = |class: &str, surface: &str, id: &str| -> Option<ResolvedControlStyle> {
+        let r = table.controls.resolve(&table.tokens, class, surface, id);
+        r.has_override.then_some(r)
+    };
+    match component? {
+        Component::PushButton => resolve("button", panel_surface, "v4.button"),
+        Component::SegmentedControl => resolve("segmented", panel_surface, "v4.segmented"),
+        Component::Segment => resolve("segmented", panel_surface, "v4.segmented")
+            .or_else(|| resolve("tab", panel_surface, "v4.segmented")),
+        Component::Slider => resolve("slider", panel_surface, "v4.slider"),
+        Component::Switch => resolve("switch", panel_surface, "v4.switch"),
+        Component::Checkbox => resolve("checkbox", panel_surface, "v4.checkbox"),
+        Component::Toggle => resolve("toggle", panel_surface, "v4.checkbox")
+            .or_else(|| resolve("checkbox", panel_surface, "v4.checkbox")),
+        Component::TextField | Component::SecureField | Component::NumberField => {
+            resolve("input", panel_surface, "v4.input")
+        }
+        Component::PopUpButton => resolve("select", panel_surface, "v4.select")
+            .or_else(|| resolve("popup", panel_surface, "v4.select")),
+        Component::DisclosureButton => resolve("disclosure", panel_surface, "v4.disclosure"),
+        Component::ListItem | Component::TreeItem => resolve("listItem", panel_surface, "v4.listItem"),
+        Component::ToolbarItem => resolve("button", panel_surface, "v4.toolbarItem")
+            .or_else(|| resolve("button", "panelHeader", "v4.toolbarItem")),
+        Component::Banner => resolve("banner", panel_surface, "v4.banner"),
+        Component::PopoverAnchor | Component::SheetAnchor | Component::ColourPopover => {
+            resolve("popover", "popover", "v4.popover")
+                .or_else(|| resolve("popover", panel_surface, "v4.popover"))
+        }
+        _ => None,
+    }
+}
+
 fn compile(
     surface: &Surface,
+    panel_name: &str,
     node: &Node,
     panel: &Panel,
     table: &TokenTable,
@@ -586,7 +659,7 @@ fn compile(
         && node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true));
     let mut style = surface.computed_style(node.id).unwrap_or_default();
     native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
-    let hidden = style.get("display").and_then(Value::as_str) == Some("none");
+    let mut hidden = style.get("display").and_then(Value::as_str) == Some("none");
     let mut sheet = StyleRefinement::default().flex().flex_col().min_w(px(0.));
     // `data-pm-variant="code"`: a command, a path, a tool's output, in the
     // monospaced face the app's code editors draw. "SF Mono" is no installed
@@ -947,11 +1020,80 @@ fn compile(
     }
     let selected = node.props.get("aria-selected") == Some(&Value::Bool(true))
         || node.props.get("state").and_then(|s| s.get("selected")) == Some(&Value::Bool(true));
+    let segment_selected = component == Some(Component::Segment)
+        && (selected
+            || node.props.get("aria-checked") == Some(&Value::Bool(true))
+            || node.props.get("aria-pressed") == Some(&Value::Bool(true))
+            || node.props.get("selected") == Some(&Value::Bool(true)));
+    let is_selected = selected || segment_selected;
     if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
         compiled.sheet = compiled.sheet.bg(rgb(t.colors.selected_fill));
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
-    let disabled = node.props.get("disabled") == Some(&Value::Bool(true));
+    let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
+    let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
+    let control_style = resolve_v4_control_style(panel_name, node, component, table);
+    if let Some(ref cs) = control_style {
+        hidden |= cs.hidden;
+        disabled |= cs.disabled;
+        compiled.sheet = compiled.sheet.rounded(px(cs.radius));
+        if is_selected {
+            if let Some(sf) = cs.selected_fill {
+                compiled.sheet = compiled.sheet.bg(rgb(sf));
+            }
+        } else if !bare {
+            if let Some(fill) = cs.fill {
+                compiled.sheet = compiled.sheet.bg(rgb(fill));
+            } else if matches!(cs.material, ControlMaterial::Transparent) {
+                compiled.sheet.background = None;
+            } else if cs.material.is_glass() {
+                let tint = cs.glass_tint.unwrap_or(t.colors.floating);
+                if cs.reduce_transparency {
+                    compiled.sheet = compiled.sheet.bg(rgb(tint));
+                } else {
+                    let alpha = cs.glass_opacity.unwrap_or(0.62);
+                    compiled.sheet = compiled.sheet.bg(pm_shell::kit::ink(tint, alpha));
+                }
+            }
+        }
+        if let Some(tc) = if is_selected {
+            cs.active_text_color.or(cs.text_color)
+        } else {
+            cs.text_color
+        } {
+            compiled.sheet = compiled.sheet.text_color(rgb(tc));
+        }
+        if let Some(bc) = cs.border_color {
+            compiled.sheet = compiled.sheet.border_color(rgb(bc));
+        }
+        if cs.border_width > 0.0 {
+            compiled.sheet = compiled.sheet.border(px(cs.border_width));
+        }
+        if let Some(h) = cs.height {
+            compiled.sheet = compiled.sheet.h(px(h)).min_h(px(h));
+        }
+        if let Some(px_val) = cs.padding_x {
+            compiled.sheet = compiled.sheet.px(px(px_val));
+        }
+        if let Some(py_val) = cs.padding_y {
+            compiled.sheet = compiled.sheet.py(px(py_val));
+        }
+        if let Some(g) = cs.gap {
+            compiled.sheet = compiled.sheet.gap(px(g));
+        }
+        if let Some(fs) = cs.font_size {
+            compiled.sheet = compiled.sheet.text_size(px(fs));
+        }
+        if let Some(fw) = cs.font_weight {
+            compiled.sheet = compiled.sheet.font_weight(FontWeight(fw));
+        }
+        if (cs.opacity - 1.0).abs() > f32::EPSILON {
+            compiled.sheet = compiled.sheet.opacity(cs.opacity);
+        }
+        if cs.shadow == Some(false) {
+            compiled.sheet.box_shadow = None;
+        }
+    }
     let symbol = node
         .props
         .get("metadata")
@@ -1013,7 +1155,7 @@ fn compile(
                 component,
                 Some(Component::PopUpButton | Component::SegmentedControl)
             ),
-        bare: inline_rename || (component == Some(Component::TextField) && in_colour),
+        bare,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
         hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)),
@@ -1249,6 +1391,7 @@ fn compile(
             })
             .map(|u| SharedString::from(u.to_owned())),
         number: (component == Some(Component::NumberField)).then(|| number_facts(node)),
+        control_style,
     }
 }
 /// Characters a split value well shows at `body` size (half the value

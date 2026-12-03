@@ -16,8 +16,10 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CATransaction;
+use pm_design::{ControlMaterial, ControlShape, ResolvedControlStyle, Tokens};
 use serde_json::{Value, json};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 /// The slider is normalized to 0..1. Its target translates this position
 /// into the panel's value only when the left button releases it.
@@ -924,6 +926,126 @@ fn srgb(rgb: u32) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.)
 }
 
+#[derive(Clone, Copy)]
+struct NativeControlBaseline {
+    bordered: bool,
+    bezeled: bool,
+    draws_background: bool,
+    bezel_style: Option<NSBezelStyle>,
+    border_shape: Option<NSControlBorderShape>,
+}
+
+fn capture_baseline(control: &Control) -> NativeControlBaseline {
+    match control {
+        Control::Button(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: Some(v.bezelStyle()),
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Popup(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: Some(v.bezelStyle()),
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Segmented(v) => NativeControlBaseline {
+            bordered: true,
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Search(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: v.isBezeled(),
+            draws_background: v.drawsBackground(),
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Text(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: v.isBezeled(),
+            draws_background: v.drawsBackground(),
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Well(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Slider(_) | Control::Switch(_) => NativeControlBaseline {
+            bordered: true,
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: None,
+        },
+    }
+}
+
+fn target_border_shape(shape: ControlShape) -> Option<NSControlBorderShape> {
+    match shape {
+        ControlShape::Square | ControlShape::Rounded => {
+            Some(NSControlBorderShape::RoundedRectangle)
+        }
+        ControlShape::Capsule | ControlShape::Pill => Some(NSControlBorderShape::Capsule),
+        ControlShape::Auto => None,
+    }
+}
+
+fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, default_fill: Option<u32>) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setCornerRadius(f64::from(resolved.radius));
+        layer.setMasksToBounds(resolved.shadow != Some(true));
+        let fill = if resolved.material == ControlMaterial::Transparent {
+            None
+        } else {
+            resolved.fill.or(default_fill)
+        };
+        layer.setBackgroundColor(fill.map(|rgb| srgb(rgb).CGColor()).as_deref());
+        if resolved.border_width > 0.0
+            && let Some(border_rgb) = resolved.border_color
+        {
+            layer.setBorderWidth(f64::from(resolved.border_width));
+            layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
+        } else {
+            layer.setBorderWidth(0.0);
+            layer.setBorderColor(None);
+        }
+        if resolved.shadow == Some(false) {
+            layer.setShadowOpacity(0.0);
+        }
+        CATransaction::commit();
+    }
+}
+
+fn clear_flat_layer(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setBackgroundColor(None);
+        layer.setBorderWidth(0.0);
+        layer.setBorderColor(None);
+        layer.setCornerRadius(0.0);
+        CATransaction::commit();
+    }
+}
+
 pub struct NativeControl {
     /// A push button's accent, worn only while it is enabled.
     tint: Option<u32>,
@@ -962,6 +1084,8 @@ pub struct NativeControl {
     pub alpha: f32,
     /// A push button at work: its title, kept while a spinner stands in it.
     busy: Option<(Retained<NSString>, Retained<NSProgressIndicator>)>,
+    style_baseline: RefCell<Option<NativeControlBaseline>>,
+    last_control_style: RefCell<Option<ResolvedControlStyle>>,
 }
 impl EventEmitter<Value> for NativeControl {}
 
@@ -1540,6 +1664,8 @@ impl NativeControl {
             search_value: None,
             alpha: 1.,
             busy: None,
+            style_baseline: RefCell::new(None),
+            last_control_style: RefCell::new(None),
         }
     }
     /// Puts the keyboard in a search field (⌘F), with its text selected;
@@ -2007,6 +2133,242 @@ impl NativeControl {
                 .max(self.control.view().fittingSize().width as f32);
         }
         cx.notify();
+    }
+
+    /// Applies a developer-level [`ResolvedControlStyle`] override (or restores
+    /// stock AppKit appearance when `!resolved.has_override`).
+    pub fn apply_resolved_style(&self, resolved: &ResolvedControlStyle, t: &Tokens) {
+        if !resolved.has_override && self.last_control_style.borrow().is_none() {
+            return;
+        }
+        if self.last_control_style.borrow().as_ref() == Some(resolved) {
+            return;
+        }
+        if !resolved.has_override {
+            let baseline = self.style_baseline.borrow_mut().take();
+            *self.last_control_style.borrow_mut() = None;
+            let view = self.control.view();
+            clear_flat_layer(view);
+            view.setAlphaValue(1.0);
+            if let Some(base) = baseline {
+                match &self.control {
+                    Control::Button(v) => {
+                        v.setBordered(base.bordered);
+                        if let Some(bezel) = base.bezel_style {
+                            v.setBezelStyle(bezel);
+                        }
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                        v.setContentTintColor(None);
+                        if matches!(self._target.ivars().kind, Kind::Push) {
+                            v.setBezelColor(
+                                self.tint.filter(|_| v.isEnabled()).map(srgb).as_deref(),
+                            );
+                        }
+                    }
+                    Control::Popup(v) => {
+                        v.setBordered(base.bordered);
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                        v.setContentTintColor(None);
+                    }
+                    Control::Segmented(v) => {
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                        v.setSelectedSegmentBezelColor(None);
+                    }
+                    Control::Slider(v) => {
+                        if v.respondsToSelector(sel!(setTrackFillColor:)) {
+                            v.setTrackFillColor(None);
+                        }
+                    }
+                    Control::Search(v) => {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                        v.setBackgroundColor(None);
+                        v.setTextColor(Some(&NSColor::labelColor()));
+                    }
+                    Control::Text(v) => {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                        v.setBackgroundColor(None);
+                        v.setTextColor(Some(&NSColor::labelColor()));
+                    }
+                    Control::Well(v) => {
+                        v.setBordered(base.bordered);
+                    }
+                    Control::Switch(_) => {}
+                }
+            }
+            return;
+        }
+
+        if self.style_baseline.borrow().is_none() {
+            *self.style_baseline.borrow_mut() = Some(capture_baseline(&self.control));
+        }
+        let baseline = *self.style_baseline.borrow();
+        *self.last_control_style.borrow_mut() = Some(resolved.clone());
+
+        let view = self.control.view();
+        view.setAlphaValue(f64::from(resolved.opacity));
+        if resolved.disabled {
+            self.control.enabled(false);
+        }
+
+        let flat = resolved.wants_flat_native_replacement();
+        let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+
+        match &self.control {
+            Control::Button(v) => {
+                let is_push = matches!(self._target.ivars().kind, Kind::Push);
+                if is_push && flat {
+                    v.setBordered(false);
+                    apply_flat_layer(v.as_ref(), resolved, Some(t.colors.field));
+                    if let Some(rgb) = resolved.text_color {
+                        v.setContentTintColor(Some(&srgb(rgb)));
+                    } else {
+                        v.setContentTintColor(None);
+                    }
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                        if resolved.material.is_glass() && glass_avail && is_push {
+                            v.setBezelStyle(NSBezelStyle::Glass);
+                        } else if let Some(bezel) = base.bezel_style {
+                            v.setBezelStyle(bezel);
+                        }
+                    }
+                    if let Some(shape) = target_border_shape(resolved.shape)
+                        && v.respondsToSelector(sel!(setBorderShape:))
+                    {
+                        v.setBorderShape(shape);
+                    }
+                    if is_push {
+                        if let Some(rgb) = resolved.accent.or(resolved.fill) {
+                            v.setBezelColor(Some(&srgb(rgb)));
+                        }
+                    }
+                    if let Some(rgb) = resolved.text_color {
+                        v.setContentTintColor(Some(&srgb(rgb)));
+                    }
+                }
+            }
+            Control::Popup(v) => {
+                if let Some(shape) = target_border_shape(resolved.shape)
+                    && v.respondsToSelector(sel!(setBorderShape:))
+                {
+                    v.setBorderShape(shape);
+                }
+                if flat && !self.inline {
+                    v.setBordered(false);
+                    apply_flat_layer(v.as_ref(), resolved, Some(t.colors.field));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                    }
+                }
+                if let Some(rgb) = resolved.text_color {
+                    v.setContentTintColor(Some(&srgb(rgb)));
+                }
+            }
+            Control::Segmented(v) => {
+                if let Some(shape) = target_border_shape(resolved.shape)
+                    && v.respondsToSelector(sel!(setBorderShape:))
+                {
+                    v.setBorderShape(shape);
+                }
+                if flat {
+                    apply_flat_layer(v, resolved, Some(t.colors.field));
+                } else {
+                    clear_flat_layer(v);
+                }
+                let sel_rgb = resolved
+                    .selected_fill
+                    .or(resolved.active_fill)
+                    .or(resolved.accent);
+                v.setSelectedSegmentBezelColor(sel_rgb.map(srgb).as_deref());
+            }
+            Control::Slider(v) => {
+                if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
+                    && v.respondsToSelector(sel!(setTrackFillColor:))
+                {
+                    v.setTrackFillColor(Some(&srgb(rgb)));
+                }
+                if flat && resolved.border_width > 0.0 {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+            Control::Search(v) => {
+                if flat {
+                    v.setBezeled(false);
+                    v.setDrawsBackground(true);
+                    let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
+                    v.setBackgroundColor(Some(&srgb(fill_rgb)));
+                    if let Some(rgb) = resolved.text_color {
+                        v.setTextColor(Some(&srgb(rgb)));
+                    }
+                    apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                    }
+                    v.setBackgroundColor(None);
+                    v.setTextColor(Some(&NSColor::labelColor()));
+                }
+            }
+            Control::Text(v) => {
+                let was_borderless = baseline.is_some_and(|b| !b.bezeled && !b.bordered);
+                if flat && !was_borderless {
+                    v.setBezeled(false);
+                    v.setDrawsBackground(true);
+                    let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
+                    v.setBackgroundColor(Some(&srgb(fill_rgb)));
+                    if let Some(rgb) = resolved.text_color {
+                        v.setTextColor(Some(&srgb(rgb)));
+                    }
+                    apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                    }
+                    v.setBackgroundColor(None);
+                    v.setTextColor(Some(&NSColor::labelColor()));
+                }
+            }
+            Control::Well(v) => {
+                if flat {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+            Control::Switch(v) => {
+                if flat && (resolved.fill.is_some() || resolved.border_color.is_some()) {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+        }
     }
 }
 impl Render for NativeControl {

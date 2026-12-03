@@ -725,9 +725,32 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_controls(
+            runtime,
+            publication,
+            tokens,
+            pm_design::ControlStyleRegistry::default(),
+            natives,
+            window,
+            cx,
+        )
+    }
+    pub fn new_with_controls(
+        runtime: Arc<Builtins>,
+        publication: Publication,
+        tokens: pm_design::Tokens,
+        controls: pm_design::ControlStyleRegistry,
+        natives: Natives,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         use raw_window_handle::HasWindowHandle;
-        let table = Arc::new(TokenTable::new(tokens));
-        let prepared = Rc::new(Prepared::new(publication.surface.clone(), &table));
+        let table = Arc::new(TokenTable::with_controls(tokens, controls));
+        let prepared = Rc::new(Prepared::new_for_panel(
+            publication.surface.clone(),
+            &publication.panel,
+            &table,
+        ));
         if publication.panel == "timeline" {
             *natives.outline.layout.borrow_mut() =
                 TimelineOutline::from_surface(&publication, &prepared);
@@ -1056,6 +1079,9 @@ impl SurfaceView {
     pub fn tokens(&self) -> &pm_design::Tokens {
         &self.table.tokens
     }
+    pub fn controls(&self) -> &pm_design::ControlStyleRegistry {
+        &self.table.controls
+    }
     /// How many publications this view has shown; it grows when the panel's
     /// tree changes.
     pub fn shown(&self) -> u64 {
@@ -1095,7 +1121,16 @@ impl SurfaceView {
         self.compile(publication, table, cx);
     }
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
-        let table = Arc::new(TokenTable::new(tokens));
+        let controls = self.table.controls.clone();
+        self.retheme_with_controls(tokens, controls, cx);
+    }
+    pub fn retheme_with_controls(
+        &mut self,
+        tokens: pm_design::Tokens,
+        controls: pm_design::ControlStyleRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        let table = Arc::new(TokenTable::with_controls(tokens, controls));
         // The newest tree handed over, wherever it is: its compile is
         // superseded by this one (only the newest ticket installs), and a
         // later commit equal to it is not published again (PM-698 review).
@@ -1132,7 +1167,11 @@ impl SurfaceView {
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
-                    let prepared = Prepared::new(source.surface.clone(), &worker);
+                    let prepared = Prepared::new_for_panel(
+                        source.surface.clone(),
+                        &source.panel,
+                        &worker,
+                    );
                     let outline = TimelineOutline::from_surface(&source, &prepared);
                     if crate::diag::enabled() {
                         crate::diag::line(serde_json::json!({"ui": "prepared",
@@ -1926,7 +1965,23 @@ impl SurfaceView {
             .and_then(|m| m.get("composerSending"))
             .and_then(Value::as_str);
         if let Some(field) = self.fields.get(&id) {
-            let tokens = self.table.tokens.clone();
+            let mut tokens = self.table.tokens.clone();
+            let mut ink = Self::ink(view);
+            let mut bare_override = None;
+            if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
+                tokens.metrics.control_radius = cs.radius;
+                tokens.metrics.inner_radius = cs.radius;
+                if let Some(h) = cs.height {
+                    tokens.metrics.field = h;
+                }
+                if let Some(px_val) = cs.padding_x {
+                    tokens.metrics.gap = px_val;
+                }
+                ink = cs.text_color.or(ink);
+                if cs.fill.is_some() {
+                    bare_override = Some(true);
+                }
+            }
             // A value the panel's host set (`metadata.hostValue`) replaces
             // the text even mid-edit; nothing else does.
             let host = node
@@ -1934,11 +1989,13 @@ impl SurfaceView {
                 .get("metadata")
                 .and_then(|m| m.get("hostValue"))
                 .and_then(Value::as_u64);
-            let ink = Self::ink(view);
             let input_in_flight = self.in_flight_inputs.get(&id).copied().unwrap_or(0) > 0;
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
+                if let Some(bare) = bare_override {
+                    f.set_bare(bare);
+                }
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -1982,17 +2039,33 @@ impl SurfaceView {
         } else {
             TextKind::DenseText
         };
-        let tokens = self.table.tokens.clone();
+        let mut tokens = self.table.tokens.clone();
+        let mut ink = Self::ink(view);
+        let mut field_bare = kind == TextKind::Composer || view.bare;
+        if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
+            tokens.metrics.control_radius = cs.radius;
+            tokens.metrics.inner_radius = cs.radius;
+            if let Some(h) = cs.height {
+                tokens.metrics.field = h;
+            }
+            if let Some(px_val) = cs.padding_x {
+                tokens.metrics.gap = px_val;
+            }
+            ink = cs.text_color.or(ink);
+            if cs.fill.is_some() {
+                field_bare = true;
+            }
+        }
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
-            field.set_bare(kind == TextKind::Composer || view.bare);
+            field.set_bare(field_bare);
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
             }
-            field.set_ink(Self::ink(view));
+            field.set_ink(ink);
             field.set_placeholder(&placeholder);
             field.set_unit(unit);
             field.set_stepper(stepper);
@@ -4977,6 +5050,12 @@ impl SurfaceView {
                 div().flex_none()
             };
             let mut slot = slot.id(("v4-control", id));
+            if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+                slot = slot.rounded(px(cs.radius));
+                if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                    slot = slot.opacity(cs.opacity);
+                }
+            }
             if self.publication.surface.node(id).is_some_and(|n| {
                 n.props
                     .get("metadata")
@@ -5689,7 +5768,36 @@ impl SurfaceView {
             0.
         };
         let pressed = self.pressed == Some(id) && own_wash;
-        if (wash > 0. || pressed) && !node.disabled {
+        if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+            if pressed && let Some(atc) = cs.active_text_color {
+                element = element.text_color(rgb(atc));
+            }
+            if cs.shadow == Some(false) {
+                element.style().box_shadow = None;
+            }
+            if (wash > 0. || pressed) && !node.disabled {
+                let mut layer = div().absolute().inset_0();
+                layer.style().corner_radii = node.style.corner_radii.clone();
+                if pressed && let Some(af) = cs.active_fill {
+                    children.push(layer.bg(rgb(af)).into_any_element());
+                } else if wash > 0. && let Some(hf) = cs.hover_fill {
+                    let alpha = if cs.reduce_motion { 1.0 } else { wash };
+                    children.push(layer.bg(pm_shell::kit::ink(hf, alpha)).into_any_element());
+                } else {
+                    let t = &self.table.tokens;
+                    let alpha = if pressed {
+                        (t.translucency.selected * 255.).round() as u32
+                    } else {
+                        (t.translucency.hover * wash * 255.).round() as u32
+                    };
+                    children.push(
+                        layer
+                            .bg(rgba(t.colors.text << 8 | alpha))
+                            .into_any_element(),
+                    );
+                }
+            }
+        } else if (wash > 0. || pressed) && !node.disabled {
             let t = &self.table.tokens;
             let alpha = if pressed {
                 (t.translucency.selected * 255.).round() as u32
@@ -6748,6 +6856,20 @@ impl SurfaceView {
         }
         match &node.kit {
             Kit::Check(on) => {
+                let color = if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+                    if *on {
+                        cs.selected_fill
+                            .or(cs.accent)
+                            .or(cs.text_color)
+                            .unwrap_or(t.colors.secondary)
+                    } else {
+                        cs.text_color
+                            .or(cs.muted_text_color)
+                            .unwrap_or(t.colors.secondary)
+                    }
+                } else {
+                    t.colors.secondary
+                };
                 element = element.child(pm_shell::symbol::symbol(
                     if *on {
                         "checkmark.square.fill"
@@ -6756,7 +6878,7 @@ impl SurfaceView {
                     },
                     t.metrics.symbol_panel,
                     pm_shell::symbol::Weight::Regular,
-                    t.colors.secondary,
+                    color,
                     window,
                 ));
             }
@@ -7000,6 +7122,19 @@ impl SurfaceView {
         }
         if let Some(text) = &node.text {
             if node.component == Some(Component::PopUpButton) {
+                let chevron_color = if node.disabled {
+                    node.control_style
+                        .as_ref()
+                        .filter(|cs| cs.has_override)
+                        .and_then(|cs| cs.muted_text_color)
+                        .unwrap_or(t.colors.muted)
+                } else {
+                    node.control_style
+                        .as_ref()
+                        .filter(|cs| cs.has_override)
+                        .and_then(|cs| cs.muted_text_color.or(cs.text_color))
+                        .unwrap_or(t.colors.secondary)
+                };
                 // Native slots return before decoration. This is the kit's
                 // real non-AppKit rendering, using the same published title.
                 element = element
@@ -7009,7 +7144,7 @@ impl SurfaceView {
                         "chevron.up.chevron.down",
                         t.metrics.symbol_inline,
                         pm_shell::symbol::Weight::Regular,
-                        if node.disabled { t.colors.muted } else { t.colors.secondary },
+                        chevron_color,
                         window,
                     ));
             } else {
@@ -7071,6 +7206,28 @@ impl SurfaceView {
             .when(in_row && own.is_none(), |d| d.flex_1())
             .when(!in_row, |d| d.flex_none().w_full())
             .min_w(px(0.))
+            .when_some(
+                node.control_style.as_ref().filter(|cs| cs.has_override),
+                |mut d, cs| {
+                    d = d.rounded(px(cs.radius));
+                    if let Some(fill) = cs.fill {
+                        d = d.bg(rgb(fill));
+                    }
+                    if let Some(bc) = cs.border_color {
+                        d = d.border_color(rgb(bc));
+                    }
+                    if cs.border_width > 0.0 {
+                        d = d.border(px(cs.border_width));
+                    }
+                    if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                        d = d.opacity(cs.opacity);
+                    }
+                    if cs.shadow == Some(false) {
+                        d.style().box_shadow = None;
+                    }
+                    d
+                },
+            )
             .child(field.clone())
             .children(self.probe(id));
         if let Some(ax) = &node.ax {

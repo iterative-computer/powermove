@@ -2331,11 +2331,27 @@ impl Controller {
             let surface = self.extensions.v1_timeline[scheme].clone();
             t = timeline_chrome(t, &p.workspace, &surface);
         }
+        let controls = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            .unwrap_or_default();
         if let Some(publication) = self.builtins.pending.remove(id) {
             let (tokens, natives) = (t.clone(), self.builtins.natives.clone());
             let outline = natives.outline.clone();
-            let view =
-                cx.new(|cx| SurfaceView::new(runtime, publication, tokens, natives, window, cx));
+            let controls_for_view = controls.clone();
+            let view = cx.new(|cx| {
+                SurfaceView::new_with_controls(
+                    runtime,
+                    publication,
+                    tokens,
+                    controls_for_view,
+                    natives,
+                    window,
+                    cx,
+                )
+            });
             // Side panels' bodies scroll (`panel_body`): the panel grows
             // with its content. These panels size to their slot and own their scroll.
             if !matches!(id, "viewer" | "timeline" | "agent") {
@@ -2375,8 +2391,8 @@ impl Controller {
             .cloned();
         view.update(cx, |v, cx| {
             v.attach(window, cx);
-            if *v.tokens() != t {
-                v.retheme(t.clone(), cx);
+            if *v.tokens() != t || v.controls() != &controls {
+                v.retheme_with_controls(t.clone(), controls.clone(), cx);
             }
             v.set_panel_build(build, cx);
         });
@@ -2677,6 +2693,12 @@ impl Controller {
             key.split_once(pm_builtins::SLOT_PREFIX)
                 .is_some_and(|(_, slot)| is_inspector_section_slot(slot))
         };
+        let controls = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            .unwrap_or_default();
         let ready_keys: Vec<String> = self
             .builtins
             .pending_slots
@@ -2690,7 +2712,10 @@ impl Controller {
                     let natives = self.builtins.natives.clone();
                     let t = tokens.clone();
                     let rt = runtime.clone();
-                    let view = cx.new(|cx| SurfaceView::new(rt, publication, t, natives, window, cx));
+                    let c = controls.clone();
+                    let view = cx.new(|cx| {
+                        SurfaceView::new_with_controls(rt, publication, t, c, natives, window, cx)
+                    });
                     view.update(cx, |v, _| v.grows = true);
                     self.builtins.slots.insert(key, view);
                 }
@@ -2718,8 +2743,8 @@ impl Controller {
             view.update(cx, |v, cx| {
                 v.attach(window, cx);
                 v.scrolls_in(scroll);
-                if v.tokens() != tokens {
-                    v.retheme(tokens.clone(), cx);
+                if v.tokens() != tokens || v.controls() != &controls {
+                    v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
                 }
             });
             if inspector_section_slot_order(&slot).0 == 0 {
@@ -2817,6 +2842,12 @@ impl Controller {
             key.split_once(pm_builtins::SLOT_PREFIX)
                 .is_some_and(|(_, slot)| slot == slot_id)
         };
+        let controls = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            .unwrap_or_default();
         let ready_keys: Vec<String> = self
             .builtins
             .pending_slots
@@ -2830,7 +2861,10 @@ impl Controller {
                     let natives = self.builtins.natives.clone();
                     let t = tokens.clone();
                     let rt = runtime.clone();
-                    let view = cx.new(|cx| SurfaceView::new(rt, publication, t, natives, window, cx));
+                    let c = controls.clone();
+                    let view = cx.new(|cx| {
+                        SurfaceView::new_with_controls(rt, publication, t, c, natives, window, cx)
+                    });
                     view.update(cx, |v, _| v.grows = true);
                     self.builtins.slots.insert(key, view);
                 }
@@ -2848,8 +2882,8 @@ impl Controller {
             .map(|view| {
                 view.update(cx, |v, cx| {
                     v.attach(window, cx);
-                    if v.tokens() != tokens {
-                        v.retheme(tokens.clone(), cx);
+                    if v.tokens() != tokens || v.controls() != &controls {
+                        v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
                     }
                 });
                 div()
@@ -5746,6 +5780,111 @@ impl Controller {
                 "inspectorSections": self.active_inspector_section_slots(),
             })),
 
+            // ---- Control Styling, Liquid Glass & Component Mounts -----------
+            "ext.controls.inventory" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_inventory()))
+            }
+            "ext.controls.get" => {
+                let target = input.get("target").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_get(target)))
+            }
+            "ext.controls.set" => {
+                let target = req_str(input, "target")?;
+                let style = input.get("style").unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_set(target, style)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.setMany" => {
+                let map = input
+                    .get("styles")
+                    .or_else(|| input.get("map"))
+                    .unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_set_many(map)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.preset" => {
+                let name = input
+                    .get("name")
+                    .or_else(|| input.get("preset"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required string field: name".to_owned())?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_preset(name)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.mount" => {
+                let target = req_str(input, "target")?;
+                let spec = input
+                    .get("spec")
+                    .or_else(|| input.get("component"))
+                    .ok_or_else(|| "Missing required field: spec".to_owned())?;
+                let mode = input.get("mode").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_mount(target, spec, mode)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.unmount" => {
+                let target = req_str(input, "target")?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_unmount(target)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.reset" => {
+                let target = input.get("target").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_reset(target)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+
             _ => Err(format!("Native service unavailable: {operation}")),
         }
     }
@@ -5757,13 +5896,43 @@ impl Controller {
             .ok_or_else(|| "Shell editor is unavailable".to_owned())
     }
 
+    pub(crate) fn sync_surface_control_styles(
+        &self,
+        tokens: &pm_design::Tokens,
+        controls: &pm_design::ControlStyleRegistry,
+        cx: &mut App,
+    ) {
+        for (id, view) in &self.builtins.views {
+            let view_tokens = if id == "timeline" {
+                view.read(cx).tokens().clone()
+            } else {
+                tokens.clone()
+            };
+            view.update(cx, |v, cx| {
+                if *v.tokens() != view_tokens || v.controls() != controls {
+                    v.retheme_with_controls(view_tokens, controls.clone(), cx);
+                }
+            });
+        }
+        for view in self.builtins.slots.values() {
+            view.update(cx, |v, cx| {
+                if v.tokens() != tokens || v.controls() != controls {
+                    v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+                }
+            });
+        }
+    }
+
     fn sync_shell_after_control_plane(
         &mut self,
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let next_tokens = shell.read_with(cx, |editor, _| editor.tokens.clone());
-        self.host.borrow_mut().tokens = next_tokens;
+        let (next_tokens, next_controls) =
+            shell.read_with(cx, |editor, _| (editor.tokens.clone(), editor.controls.clone()));
+        self.host.borrow_mut().tokens = next_tokens.clone();
+        self.sync_extension_control_styles(&next_controls);
+        self.sync_surface_control_styles(&next_tokens, &next_controls, cx);
         self.update_builtins(cx);
         cx.notify();
     }
@@ -5805,6 +5974,7 @@ pub(crate) fn is_control_plane_ext_op(op: &str) -> bool {
         || op.starts_with("ext.chrome.")
         || op.starts_with("ext.keymap.")
         || op.starts_with("ext.panels.")
+        || op.starts_with("ext.controls.")
 }
 
 pub(crate) fn ensure_mutable_panel(panel_id: &str) -> Result<&str, String> {
