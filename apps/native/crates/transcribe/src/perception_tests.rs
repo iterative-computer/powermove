@@ -675,14 +675,14 @@ fn a_tight_edge_never_enters_the_word_it_keeps() {
     };
     let mut c = clip(&words, &levels, &quiet, &same);
     c.pcm = Some(&slice);
-    // Where "today" begins (the um is cut): not past the middle of their gap.
+    // Where "today" begins (the um is cut): not past 1.47.
     match place_edge(&c, 1.47, false) {
-        Placed::Tight { to, .. } | Placed::Snapped { to, .. } => assert!(to <= 1.465 + 1e-6, "{to}"),
+        Placed::Tight { to, .. } | Placed::Snapped { to, .. } => assert!(to <= 1.47 + 1e-6, "{to}"),
         _ => {}
     }
     // Where a kept "um" ends (today is cut): free to go to 1.50.
     match place_edge(&c, 1.47, true) {
-        Placed::Tight { to, .. } => assert!(to >= 1.465 - 1e-6, "{to}"),
+        Placed::Tight { to, .. } => assert!(to >= 1.46 - 1e-6, "{to}"),
         other => panic!("{other:?}"),
     }
 }

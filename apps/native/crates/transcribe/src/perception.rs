@@ -1245,23 +1245,14 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     // Never into the word the cut keeps, by its timing (aligned to the
     // sound): where a piece ends, not before the kept word's end; where one
     // begins, not past the kept word's start. A word's quiet onset (an "s")
-    // is the lowest point between two words, and cutting it clips the word;
-    // a soft onset is often timed a little late, so `KEEP_GUARD` more.
-    const KEEP_GUARD: f64 = 0.03;
+    // is the lowest point between two words, and cutting it clips the word.
     let mut keep = (f64::NEG_INFINITY, f64::INFINITY);
     if let Some((a, b)) = clip.touching(s)
         && ((a + b) / 2. - s).abs() <= DIP_REACH + 1e-6
     {
         zones.push((a - DIP_REACH, b + DIP_REACH));
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
-        // Never past the middle of the gap between them, though: words
-        // timed touching meet where their timing says.
-        let middle = (a + b) / 2.;
-        keep = if out {
-            ((a + KEEP_GUARD).min(middle), f64::INFINITY)
-        } else {
-            (f64::NEG_INFINITY, (b - KEEP_GUARD).max(middle))
-        };
+        keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
     }
     let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
     let zones: Vec<(f64, f64)> = zones
