@@ -1987,6 +1987,7 @@
           time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId,
           joins: { out: c.joins?.out ?? null, in: c.joins?.in ?? null }, approved: c.state === "kept",
           ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}),
+          ...(c.tight?.sameWord ? { sameWord: { word: c.tight.sameWord.word, r: c.tight.sameWord.r, offset: c.tight.sameWord.offset } } : {}),
         })),
         record: async (cut) => {
           if (!isObj(cut) || typeof cut.at !== "number") fail("pm.cuts.record({ at, kind, reason }): at is the join's composition time.");

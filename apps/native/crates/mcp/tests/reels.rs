@@ -1484,3 +1484,56 @@ fn a_gap_under_dead_air_is_never_cut_by_the_dialogue_words() {
     // "It" ends at source 6.55 (composition 6.05), "simple." starts at 6.80 (6.30).
     assert!((num(&notes[0]["keep"][0]) - 6.05).abs() < 1e-6 && (num(&notes[0]["keep"][1]) - 6.3).abs() < 1e-6, "{notes}");
 }
+
+/// A gate that joins the first range on the same word (as the app's does for
+/// "that that") and holds the second with a same-word miss.
+struct SameGate;
+impl pm_mcp::services::Speech for SameGate {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let ranges = args["ranges"].as_array()?;
+        let (a, b) = (ranges[0][0].as_f64()?, ranges[0][1].as_f64()?);
+        let (x, y) = ((a * 30.).round() / 30., b + 0.0123);
+        let found = json!({"word": "is", "r": 0.83, "offset": y - x});
+        let mut held = vec![];
+        if let Some(r) = ranges.get(1) {
+            held.push(json!({"range": r, "edge": "start", "at": r[0], "sounding": "“is”", "db": -20.0, "quietBefore": null, "quietAfter": null,
+                "note": "held for the test", "sameWord": {"word": "it", "r": 0.31, "offset": 0.2, "note": "“it” is said twice, but the two deliveries don't match on their sound (r 0.31 under 0.6), so no same-word join was made."}}));
+        }
+        Some(json!({"ranges": [[x, y]], "snapped": [], "held": held, "edges": [],
+            "tight": [{"at": y, "crossfade": 0.008, "dipDb": null, "belowDb": null, "sameWord": found}],
+            "sameWord": [{"range": ranges[0], "to": [x, y], "crossfade": 0.008, "word": "is", "r": 0.83, "offset": y - x, "note": "joined for the test"}]}))
+    }
+}
+
+/// A restart said on the same word with no quiet between, joined on that
+/// word by the gate, comes back as `sameWord` on its range (and in the
+/// summary and the cut's record, crossfaded); one whose deliveries don't
+/// match goes to review saying so.
+#[test]
+fn a_same_word_join_is_reported_on_its_range_and_a_miss_in_review() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(SameGate));
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"said again\" }, { from: 12, to: 12, kind: \"retake\", reason: \"said again\" }] });\n\
+         return { t, cuts: await pm.cuts.list() };",
+    );
+    let t = &r["t"];
+    let c = &t["ranges"][0];
+    assert_eq!(c["sameWord"]["word"], "is", "{t}");
+    assert_eq!(c["sameWord"]["r"], 0.83, "{t}");
+    assert!(t["summary"].as_str().unwrap().contains("joined on that word (sameWord)"), "{t}");
+    let miss = t["review"].as_array().unwrap().iter().find(|x| x["sameWord"].is_object()).expect("miss in review");
+    assert_eq!(miss["sameWord"]["capable"], false, "{t}");
+    assert!(miss["why"].as_str().unwrap().contains("don't match on their sound"), "{t}");
+    assert_eq!(r["cuts"][0]["sameWord"]["word"], "is", "{r}");
+}

@@ -658,7 +658,9 @@ interface Join {
   doubled: string | null;
   problems: string[];
   /** A tight join: cut at the lowest point between words said in one breath and crossfaded (its edge in those words is not a problem). */
-  tight?: { crossfade: Seconds; dipDb: number | null; belowDb: number | null; note: string };
+  tight?: { crossfade: Seconds; dipDb?: number | null; belowDb?: number | null; note: string; sameWord?: { word: string; r: number; offset: Seconds } };
+  /** Joined on the same word said twice with no quiet between: the first delivery cut at its onset, the second played whole from the matching onset (`r` how well their loudness curves match, `offset` seconds apart). Its edges are inside that word by design. */
+  sameWord?: { word: string; r: number; offset: Seconds; first: [Seconds, Seconds]; second: [Seconds, Seconds] };
   /** What the join sounds like, to judge it without hearing it (null when the sound can't be read). Its problems are in `problems` too. */
   audio: JoinAudio | null;
   /** With review({ listen: true }): the join as the speech model hears it in the rendered mix. A verdict that isn't clean is in `problems` and review's findings ("heard-join"). */
@@ -704,7 +706,9 @@ interface Trimmed { start: Seconds; end: Seconds; clamped?: true; note?: string 
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */
-interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[] }
+interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[];
+  /** Joined on the same word said twice with no quiet between (first delivery's onset to the matching onset of the second; r, offset s apart). */
+  sameWord?: { word: string; r: number; offset: Seconds } }
 /** A composition-time range rippleDelete removes, described like any cut. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** One word the edit plays: composition times, the dialogue read's word index, source seconds and the clip playing it. */
