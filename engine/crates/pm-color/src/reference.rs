@@ -109,7 +109,7 @@ fn pm_reference_sdr(signal: vec3<f32>, hlg: bool, to_709: mat3x3<f32>) -> vec3<f
     var l: vec3<f32>;
     var n: f32;
     var v: f32;
-    var black = 0.0;
+    var black: f32 = 0.0;
     if (hlg) {{
         l = to_709 * pm_hlg_inverse_oetf(s);
         n = {hw} * dot(l, vec3<f32>(0.2126, 0.7152, 0.0722)) + (1.0 - {hw}) * max(l.r, max(l.g, l.b));
@@ -125,8 +125,8 @@ fn pm_reference_sdr(signal: vec3<f32>, hlg: bool, to_709: mat3x3<f32>) -> vec3<f
         return vec3<f32>(0.0);
     }}
     let c = clamp(l * (v / n), vec3<f32>(0.0), vec3<f32>(1.0));
-    let code = clamp(pow(c, vec3<f32>(1.0 / 2.4)) * (1.0 + black) - black, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pm_e_decode3(code);
+    let encoded = clamp(pow(c, vec3<f32>(1.0 / 2.4)) * (1.0 + black) - black, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pm_e_decode3(encoded);
 }}
 "#,
         a = f(HLG_A),
