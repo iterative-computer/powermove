@@ -2255,3 +2255,22 @@ fn reels_make_survives_one_failed_reel_and_reports_split_words() {
     let comps: Vec<&str> = r["comps"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(comps.contains(&"One") && !comps.contains(&"Past the media"), "{r}");
 }
+
+/// w230: a held restart's candidate (review[i].alternatives[k], w229) is
+/// applied the same way: cut exactly at its source range as a retake.
+#[test]
+fn a_restart_candidate_is_applied_by_its_source_range() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(DipHold));
+    let r = f.script(
+        &talk(),
+        "const alt: RestartTry = { alt: \"b\", does: \"cuts the first delivery\", cuts: \"I got\", source: [4.0, 4.35], verdict: \"held\" };\n\
+         const a = await pm.cuts.apply(alt);\n\
+         return { a, cuts: await pm.cuts.list() };",
+    );
+    assert_eq!(r["a"]["applied"], true, "{r}");
+    let c = &r["cuts"][0];
+    assert_eq!(c["kind"], "retake", "{r}");
+    assert_eq!(c["words"], "I got", "{r}");
+    assert!((num(&c["source"][1]) - 4.35).abs() < 1e-3, "{r}");
+}

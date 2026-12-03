@@ -162,8 +162,8 @@ declare namespace pm {
     function restore(id: CutId): Promise<Restored>;
     /** Nudge a cut's edges in place; the cut keeps its id, kind, reason and review state. `outEdge` moves where the piece before it ends, `inEdge` where the next begins (seconds, + later in the media, ±1 s); `leave` sets the join's air. Only the edge you move moves (the other stays exactly), through the cut gate (`exact` places it as asked); everything after ripples, end to end on frames. An edge may cross a kept word's transcript edge when you hear the word leak there: it is placed exactly and `crossed` names the word. A gate that pulls a moved edge back says so (`stillClipped`, `pulledBack`); held, the cut stays where it was (`adjusted: false`, why). */
     function adjust(id: CutId, c: CutChange): Promise<CutAdjusted>;
-    /** Settle a held cut with one of the options its review item lists (tighten's or reels.make's `review[i].options[k]`, passed as it came back): an exact cut at the option's lowest point, or its word cut through tighten on the piece holding those words. One call; no mapping of source times to clips. */
-    function apply(option: HeldOption): Promise<CutApplied>;
+    /** Settle a held cut with one of the options its review item lists (`review[i].options[k]`, or a held restart's `review[i].alternatives[k]`, passed as it came back): an exact cut at the option's lowest point or the candidate's source range, or its word cut through tighten on the piece holding those words. One call; no mapping of source times to clips. */
+    function apply(option: HeldOption | RestartTry): Promise<CutApplied>;
   }
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */

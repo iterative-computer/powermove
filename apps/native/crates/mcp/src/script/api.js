@@ -1459,7 +1459,7 @@
     // option's source range on whatever clip plays it now, or the option's
     // word cut through tighten on the piece that holds those words.
     const applyOption = async (opt) => {
-      const usage = "pm.cuts.apply(option): pass one of a held review item's options as it came back (tighten's or reels.make's review[i].options[k]).";
+      const usage = "pm.cuts.apply(option): pass one of a held review item's options or restart alternatives as it came back (review[i].options[k] or review[i].alternatives[k]).";
       if (!isObj(opt) || (!Array.isArray(opt.source) && !isObj(opt.cut))) fail(usage);
       const asset = opt.asset ?? (() => { const all = [...new Set(playing().map((x) => x.assetId))]; return all.length === 1 ? all[0] : fail(`${usage} This option names no media and ${all.length} play here.`); })();
       const covering = (a, b) => playing(asset).find((x) => x.sourceIn <= a + 1e-3 && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) >= b - 1e-3);
@@ -1469,8 +1469,11 @@
         const host = covering(a, b) ?? fail(`No clip plays ${a}–${b} s of this media now (cut or trimmed since): nothing to apply.`);
         const speed = host.speed ?? 1;
         const comp = (t) => host.from + (t - host.sourceIn) / speed;
-        const r = await cutClip(host.id, [{ start: comp(a), end: comp(b), kind: opt.kind ?? "filler", reason: opt.reason ?? `held cut settled: ${opt.take ?? "exact"}`, ...(opt.words ? { words: opt.words } : {}), exact: true }], undefined, false);
-        return { applied: (r.cutIds ?? []).length > 0, take: opt.take ?? null, cutIds: r.cutIds ?? [], source: [a, b], at: Number(comp(a).toFixed(3)), removed: r.removed, ...(r.edges?.length ? { edges: r.edges } : {}), ...(r.held?.length ? { held: r.held } : {}), duration: r.duration };
+        // A restart's candidate (review[i].alternatives[k], w229): its source
+        // range, cut exactly, recorded as the retake it removes.
+        const restart = typeof opt.alt === "string";
+        const r = await cutClip(host.id, [{ start: comp(a), end: comp(b), kind: opt.kind ?? (restart ? "retake" : "filler"), reason: opt.reason ?? (restart ? `restart (${opt.alt}): ${opt.does ?? "chosen candidate"}` : `held cut settled: ${opt.take ?? "exact"}`), ...(opt.words ?? opt.cuts ? { words: opt.words ?? opt.cuts } : {}), exact: true }], undefined, false);
+        return { applied: (r.cutIds ?? []).length > 0, take: opt.take ?? opt.does ?? null, cutIds: r.cutIds ?? [], source: [a, b], at: Number(comp(a).toFixed(3)), removed: r.removed, ...(r.edges?.length ? { edges: r.edges } : {}), ...(r.held?.length ? { held: r.held } : {}), duration: r.duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
