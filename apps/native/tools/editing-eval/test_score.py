@@ -260,5 +260,54 @@ class Scoreboard(unittest.TestCase):
         self.assertIn("| yes |", lines[-1])
 
 
+
+class PhoneBoundary(unittest.TestCase):
+    """A filler that runs straight into the next word's "s" (no quiet between): an in edge on that boundary leaves the
+    word whole (w231, "uh sometimes" on IMG_6254); an edge inside the "s" still clips it."""
+
+    @staticmethod
+    def setup(keep, with_samples=True):
+        import math, random
+        rate, dur = 16000, 4.0
+        rnd = random.Random(7)
+        x = [0.0] * int(rate * dur)
+        for k in range(len(x)):
+            t = k / rate
+            if 0.2 <= t < 0.5 or 1.0 <= t < 1.31 or 1.4 <= t < 1.8:  # voiced: "so", "uh", the vowel of "sometimes"
+                x[k] = 3000 * math.sin(2 * math.pi * 150 * t)
+            elif 1.31 <= t < 1.4:  # the "s"
+                x[k] = 1500 * (rnd.random() * 2 - 1)
+            else:
+                x[k] = 3 * (rnd.random() * 2 - 1)
+        samples = [int(v) for v in x]
+        audio = score.Audio.from_samples(samples, rate)
+        if not with_samples:
+            audio = score.Audio(audio.levels)
+        ref = score.Reference.build({
+            "media": {"name": "clip.mov", "duration": dur},
+            "words": [{"text": "so", "start": 0.2, "end": 0.5}, {"text": "uh", "start": 1.0, "end": 1.28},
+                      {"text": "sometimes", "start": 1.32, "end": 1.8}],
+            "sentenceEnds": [2], "marks": [{"kind": "filler", "from": 1}],
+        })
+        d = doc(keep)
+        d["assets"]["A"]["dur"] = dur
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.json"
+            p.write_text(json.dumps(d))
+            return score.score(p, ref, audio)["comps"][0]
+
+    def test_edge_on_the_boundary_is_clean(self):
+        c = self.setup([(0.0, 0.7), (1.30, 3.0)])
+        self.assertEqual(c["edgeInWord"], 0)
+        self.assertEqual(len(c["edgeDetail"]["atPhoneBoundary"]), 1)
+
+    def test_edge_inside_the_s_is_clipped(self):
+        c = self.setup([(0.0, 0.7), (1.345, 3.0)])
+        self.assertEqual(c["edgeInWord"], 1)
+        self.assertEqual(c["detail"]["edgeInWord"][0]["word"], "sometimes")
+
+    def test_levels_alone_keep_the_old_rule(self):
+        self.assertEqual(self.setup([(0.0, 0.7), (1.30, 3.0)], with_samples=False)["edgeInWord"], 1)
+
 if __name__ == "__main__":
     unittest.main()

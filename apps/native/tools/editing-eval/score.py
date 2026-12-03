@@ -42,6 +42,14 @@ EDGE_NEAR_WORD = 0.06  # an audio-sounding edge counts when a word is this close
 EDGE_WINDOW = 0.015  # ±s of audio read at an edge
 EDGE_SIDE = 0.025  # s of audio read on each side of an edge: sound on both sides means the cut chops a sound
 SOUNDING_BELOW_SPEECH = 12  # dB under the clip's typical speech level that still counts as a sounding word
+# A sounding edge at a phone boundary: sound runs on across the edge, but its character changes there (the brightness of
+# the 15 ms either side differs by PHONE_CHANGE or more, e.g. a voiced "uh" running into the "s" of "sometimes", w231).
+# The edge is no clipped word when it sits on the kept side of that boundary by no more than PHONE_LEAD (only a sliver of
+# the cut word plays) and the word it drops toward is one the edit removes.
+PHONE_CHANGE = 4.0
+PHONE_SIDE = 0.015
+PHONE_LEAD = 0.03
+PHONE_ONSET = 0.015  # the boundary is within this of the kept word's transcript start (end)
 JOIN_MEETS = 0.2  # pieces this close on the timeline make a join
 FILLER_RECALL_GOAL = 0.9
 PACE_INSIDE = (0.06, 0.14)  # about 0.10 s inside a sentence
@@ -217,8 +225,9 @@ class Audio:
 
     HOP = 0.01
 
-    def __init__(self, levels: list):
+    def __init__(self, levels: list, samples=None, rate=16000):
         self.levels = levels
+        self.samples, self.rate = samples, rate
         srt = sorted(levels) or [-120.0]
         self.floor = srt[int(0.15 * (len(srt) - 1))]
         self.speech = srt[int(0.85 * (len(srt) - 1))]
@@ -234,7 +243,7 @@ class Audio:
             for x in samples[i:i + n]:
                 s += x * x
             out.append(10 * math.log10(s / n / (32768.0 * 32768.0) + 1e-12))
-        return Audio(out)
+        return Audio(out, samples, rate)
 
     @staticmethod
     def load(path: Path):
@@ -280,6 +289,33 @@ class Audio:
         i, j = self.frame(min(a, b)), self.frame(max(a, b))
         span = self.levels[max(0, i):max(0, j) + 1]
         return min(span) if span else -120.0
+
+    def brightness(self, a: float, b: float) -> float | None:
+        """Energy of the sample-to-sample difference over the energy of the sound, a to b: about 0.1 in a voiced vowel,
+        1-3 in a fricative ("s", "f", "sh"). None without samples."""
+        if self.samples is None:
+            return None
+        i, j = max(1, int(a * self.rate)), min(len(self.samples), int(b * self.rate))
+        x = self.samples
+        e = d = 0.0
+        for k in range(i, j):
+            e += x[k] * x[k]
+            d += (x[k] - x[k - 1]) * (x[k] - x[k - 1])
+        return d / e if e > 0 else None
+
+    def phone_boundary(self, t: float, side: str) -> float | None:
+        """Where the sound changes character near an edge at t, on the kept side (after t for an in edge, before it for an
+        out edge, up to PHONE_LEAD; or within 5 ms on the cut side). None when there is no such change."""
+        step = 0.0025
+        lo, hi = (t - 0.005, t + PHONE_LEAD) if side == "in" else (t - PHONE_LEAD, t + 0.005)
+        best = None
+        b = lo
+        while b <= hi + 1e-9:
+            l, r = self.brightness(b - PHONE_SIDE, b), self.brightness(b, b + PHONE_SIDE)
+            if l and r and max(l / r, r / l) >= PHONE_CHANGE and (best is None or abs(b - t) < abs(best - t)):
+                best = b
+            b += step
+        return best
 
     def sounding(self, t: float) -> bool:
         """Sound continues across t: the quietest frame on each side (EDGE_SIDE) is still at speech level."""
@@ -401,9 +437,9 @@ def text_of(words):
     return " ".join(w.text for w in words)
 
 
-def edge_flags(pieces, ref: Reference, audio: Audio | None, duration: float):
+def edge_flags(pieces, ref: Reference, audio: Audio | None, duration: float, played_ids=None):
     """Every piece edge that is a cut into the recording (not its very start or end)."""
-    flags, transcript_only, audio_only, edges = [], 0, 0, 0
+    flags, transcript_only, audio_only, edges, boundaries = [], 0, 0, 0, []
     for p in pieces:
         for side, at in (("in", p.src0), ("out", p.src1)):
             if at <= 0.01 or at >= duration - 0.01:
@@ -413,13 +449,42 @@ def edge_flags(pieces, ref: Reference, audio: Audio | None, duration: float):
             near = next((w for w in ref.words if w.start - EDGE_NEAR_WORD < at < w.end + EDGE_NEAR_WORD), None)
             sounding = audio.sounding(at) if audio else None
             hit = (sounding and near is not None) if audio else inside is not None
+            if hit and inside is None and played_ids is not None:
+                at_phone = phone_boundary_edge(at, side, ref, audio, played_ids)
+                if at_phone is not None:
+                    boundaries.append({"source": round(at, 3), "side": side, "boundary": round(at_phone, 4)})
+                    hit = False
             transcript_only += inside is not None and not hit
             audio_only += bool(sounding) and near is None
             if hit:
                 w = inside or near
                 flags.append({"source": round(at, 3), "timeline": round(p.to_tl(at), 3), "side": side, "word": w.text,
                               "levelDb": round(audio.quietest(at - EDGE_SIDE, at + EDGE_SIDE), 1) if audio else None})
-    return flags, {"edges": edges, "transcriptOnly": transcript_only, "soundingAwayFromWords": audio_only}
+    return flags, {"edges": edges, "transcriptOnly": transcript_only, "soundingAwayFromWords": audio_only,
+                   "atPhoneBoundary": boundaries}
+
+
+def phone_boundary_edge(at: float, side: str, ref: Reference, audio: Audio, played_ids) -> float | None:
+    """A sounding edge between a word the edit removes and a kept word that it leaves whole: the sound changes character
+    within PHONE_LEAD on the kept side, and the edge sits before the kept word's own sound. Returns the boundary."""
+    if audio is None or audio.samples is None:
+        return None
+    if side == "in":
+        kept = next((w for w in ref.words if w.end > at and w.start + IN_WORD >= at), None)
+        dropped = next((w for w in reversed(ref.words) if w.start < at and w.end > at - 0.1), None)
+    else:
+        kept = next((w for w in reversed(ref.words) if w.start < at and w.end - IN_WORD <= at), None)
+        dropped = next((w for w in ref.words if w.end > at and w.start < at + 0.1), None)
+    if kept is None or dropped is None or kept is dropped or dropped.i in played_ids or kept.i not in played_ids:
+        return None
+    b = audio.phone_boundary(at, side)
+    if b is None:
+        return None
+    # The kept word's sound begins (ends) at the boundary: it is not cut, and the sliver of the dropped word is short.
+    # ... and the boundary is the kept word's onset (end), not a change between two of its own sounds.
+    if side == "in":
+        return b if at - 0.005 <= b <= kept.start + PHONE_ONSET else None
+    return b if kept.end - PHONE_ONSET <= b <= at + 0.005 else None
 
 
 def repeat_flags(played: list) -> list:
@@ -624,7 +689,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         if la and fb and norm(la[-1].word.text) and norm(la[-1].word.text) == norm(fb[0].word.text):
             doubled.append({"timeline": round(b.tl0, 2), "word": fb[0].word.text})
 
-    edges, edge_info = edge_flags(pieces, ref, audio, duration)
+    edges, edge_info = edge_flags(pieces, ref, audio, duration, played_ids)
     # Cuts outside the scope: an edit asked for "here" changed something elsewhere (only for a selection scope).
     within = lambda x: scope[0] - 0.2 <= x <= scope[1] + 0.2
     outside = [round(a.src1, 2) for a, b in joins if ":" in scope_mode and not (within(a.src1) and within(b.src0))]
