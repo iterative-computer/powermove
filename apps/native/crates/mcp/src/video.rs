@@ -792,12 +792,16 @@ fn pieces(
                 piece["transitionIn"] = Value::Null;
                 if audio {
                     piece["d"]["fadeIn"] = prop(0.);
+                } else if let Some(d) = piece["d"].as_object_mut() {
+                    d.remove("audioFadeIn");
                 }
             }
             if stop < end - 1e-6 {
                 piece["transitionOut"] = Value::Null;
                 if audio {
                     piece["d"]["fadeOut"] = prop(0.);
+                } else if let Some(d) = piece["d"].as_object_mut() {
+                    d.remove("audioFadeOut");
                 }
             }
             if piece["editLink"].is_object() {
@@ -892,8 +896,45 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let described = crate::cut_review::describe_spans(a, &spans, 1. / fps, now)?;
+    let mut described = crate::cut_review::describe_spans(a, &spans, 1. / fps, now)?;
+    // A join whose edge the gate put at the dip between words said in one
+    // breath (`tight`, edge times) gets a short centred fade: each side
+    // fades half of it, out to the join and in from it.
+    let tight: Vec<(f64, &Value)> = a["tight"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t["at"].as_f64()?, t)))
+        .collect();
+    let joins: Vec<Option<f64>> = spans
+        .iter()
+        .zip(described.iter_mut())
+        .map(|(&(sa, sb), record)| {
+            let (_, t) = tight
+                .iter()
+                .find(|(at, _)| (at - sb).abs() < 1e-4 || (at - sa).abs() < 1. / fps + 1e-6)?;
+            let fade = t["crossfade"].as_f64().filter(|f| *f > 0. && *f <= 0.05)?;
+            record["tight"] = json!({"crossfade": fade, "dipDb": t["dipDb"], "belowDb": t["belowDb"]});
+            Some(fade)
+        })
+        .collect();
     for (clip, kept) in &mut cut_layers {
+        let (fade_in, fade_out) = if clip["type"] == "audio" {
+            ("fadeIn", "fadeOut")
+        } else {
+            ("audioFadeIn", "audioFadeOut")
+        };
+        for (&(sa, sb), fade) in spans.iter().zip(&joins) {
+            let Some(fade) = fade else { continue };
+            for (piece, start, stop) in kept.iter_mut() {
+                if (*stop - sa).abs() < 1e-6 {
+                    piece["d"][fade_out] = prop(fade / 2.);
+                }
+                if (*start - sb).abs() < 1e-6 {
+                    piece["d"][fade_in] = prop(fade / 2.);
+                }
+            }
+        }
         crate::cut_review::place(clip, kept, &spans, &described);
     }
     // Pair the pieces again, one video with one audio by the time they

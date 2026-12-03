@@ -273,6 +273,58 @@ fn the_cut_gate_moves_edges_onto_quiet_and_holds_what_it_cannot_place() {
     );
 }
 
+/// A gate that put the end edge of the filler range at the lowest point
+/// between words said in one breath (3.0105 s, between frames).
+struct Tight;
+impl Speech for Tight {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn gate_cut(&self, _: &FrozenProject, _: &Value) -> Option<Value> {
+        Some(json!({"ranges": [[2.0, 3.0105]],
+            "snapped": [{"range": [2.0, 3.0], "edge": "end", "from": 3.0, "to": 3.0105, "crossfade": 0.008,
+                         "dipDb": -38.2, "belowDb": 11.5, "note": "end moved"}],
+            "held": [], "tight": [{"at": 3.0105, "crossfade": 0.008, "dipDb": -38.2, "belowDb": 11.5}]}))
+    }
+}
+
+/// A tight join: the cut lands where the gate put it (between frames), the
+/// piece before the join fades its sound out over half the crossfade and the
+/// piece after fades in over the other half, and the cut's record keeps the
+/// dip's measurement.
+#[test]
+fn a_tight_join_is_cut_at_its_dip_and_crossfaded() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Tight));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0]],
+               "notes":[{"kind":"filler","reason":"um"}]}),
+    ));
+    assert_eq!(result["clip"]["cut"], json!([[2, 3.011]]), "{result}");
+    assert_eq!(result["clip"]["snapped"][0]["crossfade"], 0.008, "{result}");
+    let layers = f.read()["layers"].as_array().unwrap().clone();
+    let fade = |l: &Value, key: &str| l["d"][key]["v"].as_f64().or(l["d"][key].as_f64());
+    let before = layers.iter().find(|l| l["id"] == "clip").unwrap();
+    let after = layers
+        .iter()
+        .find(|l| l["id"] != "clip" && l["type"] == "video")
+        .unwrap();
+    assert_eq!(fade(before, "audioFadeOut"), Some(0.004), "{before}");
+    assert_eq!(fade(before, "audioFadeIn"), None, "{before}");
+    assert_eq!(fade(after, "audioFadeIn"), Some(0.004), "{after}");
+    assert_eq!(fade(after, "audioFadeOut"), None, "{after}");
+    let record = &after["cuts"][0];
+    assert_eq!(record["tight"]["dipDb"], -38.2, "{after}");
+    assert_eq!(record["tight"]["crossfade"], 0.008, "{after}");
+    assert!((after["d"]["trim"]["v"].as_f64().unwrap_or(after["d"]["trim"].as_f64().unwrap_or(0.)) - 4.0105).abs() < 1e-9, "{after}");
+}
+
 /// Every range held: nothing is cut, and the refusal says why.
 struct AllHeld;
 impl Speech for AllHeld {

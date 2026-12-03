@@ -672,6 +672,7 @@ impl AgentSpeech {
                 if !b.1 {
                     join["voiceIn"] = Value::Null;
                 }
+                tight_join(&mut join, &layers, &a.0, &b.0);
                 join
             })
             .collect();
@@ -736,6 +737,7 @@ impl AgentSpeech {
         let sound = crate::dialogue::sound(&path, &self.profile).ok()?;
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
         let source = |t: f64| clip.source(t);
+        let pcm = |a: f64, b: f64| crate::dialogue::pcm(&path, a, b);
         let gate = p::Clip {
             words: &words,
             levels: &sound.levels,
@@ -745,8 +747,9 @@ impl AgentSpeech {
             from: clip.from,
             end: clip.from + clip.dur,
             fps,
+            pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held) = (vec![], vec![], vec![]);
+        let (mut kept, mut snapped, mut held, mut tight) = (vec![], vec![], vec![], vec![]);
         for r in args["ranges"].as_array().into_iter().flatten() {
             let Some(r) = r.as_array() else { continue };
             let at = r.len().saturating_sub(2);
@@ -759,8 +762,21 @@ impl AgentSpeech {
             let mut range = [a, b];
             let mut hold = None;
             for (side, edge) in [("start", 0), ("end", 1)] {
-                match p::place_edge(&gate, range[edge]) {
+                match p::place_edge(&gate, range[edge], edge == 0) {
                     p::Placed::Kept => {}
+                    p::Placed::Tight {
+                        to,
+                        word,
+                        dip_db,
+                        below_db,
+                    } => {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("{side} moved {:.3} s to {word} ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), on a zero crossing, with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[edge] = to;
+                    }
                     p::Placed::Snapped { to, word } => {
                         snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
                             "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
@@ -787,7 +803,54 @@ impl AgentSpeech {
                 kept.push(json!([range[0], range[1]]));
             }
         }
-        Some(json!({"ranges": kept, "snapped": snapped, "held": held}))
+        Some(json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight}))
+    }
+}
+/// A join the cut gate put at the lowest point between words said in one
+/// breath, faded either side: reported as a crossfaded tight join with its
+/// dip depth, and its edge in the run-together words is not a problem.
+fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
+    let layer = |id: &str| layers.iter().find(|l| l["id"] == id);
+    let fade = |l: &Value, edge: &str| {
+        let key = match (l["type"] == "audio", edge) {
+            (true, "in") => "fadeIn",
+            (true, _) => "fadeOut",
+            (false, "in") => "audioFadeIn",
+            (false, _) => "audioFadeOut",
+        };
+        let v = &l["d"][key];
+        v.as_f64().or_else(|| v["v"].as_f64()).filter(|f| *f > 0.)
+    };
+    let (Some(a), Some(b)) = (layer(out), layer(into)) else {
+        return;
+    };
+    let (Some(fade_out), Some(fade_in)) = (fade(a, "out"), fade(b, "in")) else {
+        return;
+    };
+    let record = |l: &Value, edge: &str| {
+        l["cuts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|r| r["edge"] == edge && r["tight"].is_object())
+            .map(|r| r["tight"].clone())
+    };
+    let measured = record(b, "in").or_else(|| record(a, "out"));
+    let crossfade = fade_out + fade_in;
+    join["tight"] = json!({
+        "crossfade": round(crossfade),
+        "dipDb": measured.as_ref().map(|m| m["dipDb"].clone()),
+        "belowDb": measured.as_ref().map(|m| m["belowDb"].clone()),
+        "note": format!("Cut at the lowest point between words said in one breath{}, crossfaded {:.0} ms.",
+            measured.as_ref().and_then(|m| m["belowDb"].as_f64()).map(|d| format!(", {d:.1} dB under the speech either side")).unwrap_or_default(),
+            crossfade * 1000.),
+    });
+    if let Some(problems) = join["problems"].as_array_mut() {
+        problems.retain(|p| {
+            let p = p.as_str().unwrap_or("");
+            !p.contains("edge cuts into") && p != "sound stops abruptly at the cut"
+        });
     }
 }
 impl pm_mcp::services::Speech for AgentSpeech {
