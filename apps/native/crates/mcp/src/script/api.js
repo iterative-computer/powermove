@@ -662,7 +662,7 @@
     };
     const framingOf = (s, content, props, comp) => {
       if (s.type !== "video" && s.type !== "image") return undefined;
-      comp = comp ?? openComp();
+      comp = typeof comp === "function" ? comp() : comp ?? openComp();
       const sx = props.find((p) => p.path === "scale.x")?.value;
       if (!comp?.width || !comp?.height || typeof sx !== "number") return undefined;
       try {
@@ -708,10 +708,11 @@
         const r = call("get_project_state", { layerIds: chunk, layerLimit: chunk.length, propertyOffset: 0, propertyLimit: 200, keyframeLimit: 200 });
         for (const item of r.layers ?? []) byId.set(item.id, item);
       }
-      const comp = openComp();
+      let comp;
+      const compOnce = () => (comp ??= openComp());
       return wanted.map((id) => {
         const item = byId.get(id) ?? fail(`No layer "${id}".`);
-        return detailOf(allStrips.get(id), item, comp);
+        return detailOf(allStrips.get(id), item, compOnce);
       });
     };
     const handle = (layerId, instance, effect) => {
@@ -1947,9 +1948,14 @@
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
               const captions = o.captions === false ? null : await p.captions.generate(clips, { style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              // Two voices (an interview) at one level before the mix is set.
+              let voices = null;
+              if (o.evenSpeakers !== false) {
+                try { voices = await p.audio.evenSpeakers(clips); } catch { voices = null; }
+              }
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
-              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, loudness };
+              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, voices, loudness };
             }));
           }
           return out;

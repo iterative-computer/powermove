@@ -67,7 +67,7 @@ declare namespace pm {
     /** Shipped skills ("edited" when the person changed one) and their own ("added"). */
     function list(): SkillInfo[];
     /** One skill's full text; several (`["reels", "add-captions"]`) or `"all"` come a page at a time (each about 10 KB, whole skills, so a read fits a script's return): the text ends with how to read the next page. */
-    function read(name: string | string[], options?: { page?: number }): string;
+    function read(name: string | string[], options?: SkillPage): string;
     /** Add a lasting preference ("keep the laughs") to their copy, only after they agree. */
     function learn(name: string, preference: string): void;
   }
@@ -110,7 +110,7 @@ declare namespace pm {
   };
 
   namespace reels {
-    /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (reel pauses, the range's word `cuts`, punch-ins), captioned (pop, 3 words) and at -14 LUFS; options override or skip (false) each step. Returns what tighten cut (`cut.ranges`, `cut.review`). */
+    /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (reel pauses, the range's word `cuts`, punch-ins), captioned (pop, 3 words), voices evened (evenSpeakers) and at -14 LUFS; options override or skip (false) each step. Returns what tighten cut (`cut.ranges`, `cut.review`). */
     function make(asset: MediaId, reels: readonly ReelRange[], options?: ReelOpts): Promise<Reel[]>;
   }
 
@@ -169,7 +169,7 @@ declare namespace pm {
     /** The call for "clean this up" on talking footage: dead air, fillers, restarts, asides, by words (one Undo); the dialogue-pass skill (pm.skills.read("dialogue-pass")) is how to choose them. `cuts` name words to drop by index into the dialogue read's words (pm.media.understand(…, { dialogue: true }).dialogue.words; from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge goes through the cut gate, the same as cut()'s: onto measured quiet or the local room tone (snapped at most 0.12 s), or the deepest dip where words run together, crossfaded; one it can't place safely comes back in `review` with the nearest quiet either side; `exact: true` (on a cut or for all) cuts where asked and reports the level at each edge. Cuts that meet keep their own kinds and reasons (`parts`). Cuts only: `punchIn` adds an alternating punch-in on jump cuts when asked for (pass `shots` so real shot changes aren't jumps). Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
     function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>; // choose its cuts with pm.skills.read("dialogue-pass")
     /** Delete composition time [start, end] exactly (no snapping): the clip playing there is cut, everything after closes up, the composition shortens with it, and the cut is recorded with its kind and reason. Returns the level at each edge (`edges`). */
-    function rippleDelete(range: { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }): Promise<Omit<CutResult, "snapped" | "held">>;
+    function rippleDelete(range: RippleRange): Promise<Omit<CutResult, "snapped" | "held">>;
     /** Trim or extend a clip within its source: new composition start and/or end. An edge past what the media holds stops at the media's own start or end (`clamped`, with a note). */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<Trimmed>;
     /** Change which part of the source plays, without moving the clip. */
@@ -268,7 +268,7 @@ declare namespace pm {
   // #topic text
   namespace text {
     /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. */
-    function title(content: string, options?: { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string }): Promise<Title>;
+    function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Add a text layer. Position is in composition pixels from the top-left. */
     function add(content: string, options?: TextOptions): Promise<LayerId>;
     /** Change a text layer's words or style. */
@@ -280,7 +280,7 @@ declare namespace pm {
     /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. */
     function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** As generate, timed to the media's kept dialogue read (the same aligned words the cuts were made on) with no transcription; refused when the media has no dialogue read yet. Both never let a cue run across a cut, and keep the captions clear of a picture-in-picture inset in the footage (`insets`, `moved`; `avoidInsets: false` leaves them where the style puts them). */
-    function fromWords(clips: LayerId | readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
+    function fromWords(clips: Clips, options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
     /** A captions layer's cues (paged reads are done for you). */
@@ -341,7 +341,7 @@ declare namespace pm {
     /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result). Rare transients take any limiting; the loudest 1% of the speech (`peakP99Db`, its 10 ms peaks) takes at most 4 dB, so speech reaches −14 and −16 LUFS at −1 dBTP. `reached` says whether the target was met; when not, `peakLimited` and a `note` say why and what to do. */
     function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
     /** Even the voices of an interview or call: each speaker the dialogue read tells apart (Dialogue.speakers) comes to the mean of their speech levels (or `targetDb`), at most ±12 dB. A piece one person speaks gets one gain; a piece where the speaker changes gets a short ramp in the gap between turns (c.gain / c.audioGain keys). Then set loudness with mixLoudness. */
-    function evenSpeakers(clips: LayerId | readonly LayerId[], options?: { targetDb?: number }): Promise<{ speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; note?: string }>;
+    function evenSpeakers(clips: Clips, options?: EvenSpeakers): Promise<VoicesEvened>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
     /** Not yet built: constant-power audio crossfades between adjacent clips. */
@@ -719,8 +719,18 @@ interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readon
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
 interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string }; avoidInsets?: boolean }
-interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; loudness?: number | false }
-interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
+/** A range rippleDelete takes out, with its cut's kind and reason. */
+interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
+interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string }
+interface SkillPage { page?: number }
+/** One clip or several. */
+type Clips = LayerId | readonly LayerId[];
+/** `targetDb`: the speech level every voice comes to (default: the mean of theirs). */
+interface EvenSpeakers { targetDb?: number }
+/** What pm.audio.evenSpeakers set: each speaker's measured level and gain, the clips it set and how many got ramps at speaker changes. */
+interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; note?: string }
+interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; /** false leaves two voices as recorded. */ evenSpeakers?: boolean; loudness?: number | false }
+interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; voices: VoicesEvened | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
 type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;

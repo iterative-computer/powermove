@@ -563,9 +563,11 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     assert_eq!(framing[0][0], 100, "{r}");
     assert_eq!(framing[1][0], 110, "{r}");
     assert_eq!(framing[2][0], 100, "{r}");
-    // Layer details say the punch-in relative to the scale that fills the
-    // frame (a 9:16 fill reads 100, not 177.78).
-    assert_eq!(r["punch"], json!([100.0, 110.0, 100.0]), "{r}");
+    // Layer details say the scale relative to the one that fills the frame
+    // (this clip isn't reframed: 100% of its size is 56% of a fill), so the
+    // punch-in reads 10% in.
+    let punch: Vec<f64> = r["punch"].as_array().unwrap().iter().map(num).collect();
+    assert!((punch[1] / punch[0] - 1.1).abs() < 0.01 && punch[0] == punch[2], "{r}");
     // Scaled about (0.5, 0.4) of the frame: that point stays put.
     let (fx, fy) = (540., 768.);
     assert!((num(&framing[1][1]) - (fx + (x - fx) * 1.1)).abs() < 1e-2);
