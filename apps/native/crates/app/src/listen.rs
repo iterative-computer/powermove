@@ -36,8 +36,7 @@ const CONTEXT: f64 = 0.3;
 /// nobody touched flipped clean and clipped between reviews).
 const HEARING: &str = "listen-3";
 /// Words heard this near the composition's start (seconds) have little sound
-/// before them: the ear alone doesn't call one clipped there (w233: "today"
-/// at 0.63 s was heard "hegos" at three different edges).
+/// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
 
 /// A clip whose words can be expected: its media and timing.
@@ -414,42 +413,29 @@ pub fn joins(
         v["window"] = json!([r2(a), r2(b)]);
         // One verdict per join (w231): the ear, the second ear, the levels
         // and the words, each said, with whether they agree.
-        let mut ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
-        // A word in the composition's first second has little sound before
-        // it to be heard against: the ear alone doesn't call it clipped (the
-        // second ear or the levels must say so too).
-        if let Some(word) = ear.strip_prefix("clipped:").map(str::to_owned) {
-            let early = played.iter().any(|w| {
-                w.said.start < START_CONTEXT
-                    && w.said.end > a
-                    && w.said.start < b
-                    && p::token(&w.said.text) == p::token(&word)
-            });
-            let side = ["out", "in"]
-                .into_iter()
-                .find(|s| p::token(v["secondEar"][s]["word"].as_str().unwrap_or("")) == p::token(&word));
-            let second = side.and_then(|s| v["secondEar"][s]["verdict"].as_str()).unwrap_or("unheard");
-            if early {
-                if matches!(second, "part" | "missing") {
-                    v["confidence"] = json!(v["confidence"].as_f64().unwrap_or(0.6).min(0.5));
-                } else {
-                    v["unsure"] = json!(format!(
-                        "{ear}: by the ear alone, {} s from the composition's start, where it hears too little before the word; the second ear hears it {second}",
-                        r2(played.iter().find(|w| p::token(&w.said.text) == p::token(&word)).map_or(0., |w| w.said.start))
-                    ));
-                    v["confidence"] = json!(0.35);
-                    ear = "clean".to_owned();
-                }
-            }
-        }
+        let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
         // A join cut at a dip or on the same word sits in sound by design:
         // the levels don't judge it.
         let tight = join["tight"].is_object();
         let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
         let (out_w, in_w) = (edge("out"), edge("in"));
         let doubled = join["doubled"].as_str().map(str::to_owned);
-        let (one, judges) = l::one_verdict(&ear, &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
+        let (one, judges) = l::one_verdict(&ear, &v["words"], &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
         v["ear"] = json!(ear);
+        if let Some(u) = judges["unsure"].as_str() {
+            v["unsure"] = json!(format!("{u}: by the letter fits alone; the speech model hears the word and the levels don't put the edge in it"));
+            v["confidence"] = json!(0.35);
+        }
+        // A word in the composition's first second has little sound before it
+        // to be heard against (w233: "today" at 0.63 s): a clip there that
+        // only the speech model heard, with the levels clean, is a weak call.
+        if let Some(word) = one.strip_prefix("clipped:") {
+            let first = played.iter().find(|w| w.said.start < START_CONTEXT && w.said.end > a && w.said.start < b && p::token(&w.said.text) == p::token(word));
+            if let Some(w) = first.filter(|_| judges["levels"] == "clean") {
+                v["confidence"] = json!(v["confidence"].as_f64().unwrap_or(0.6).min(0.5));
+                v["nearStart"] = json!(format!("{} s from the composition's start: the ear hears little before it", r2(w.said.start)));
+            }
+        }
         v["verdict"] = json!(one);
         v["judges"] = judges;
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();

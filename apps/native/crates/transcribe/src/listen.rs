@@ -489,20 +489,38 @@ pub fn discontinuity(pcm: &[f32], at: f64) -> Value {
         "brightness": [r2(bright_before), r2(bright_after)]})
 }
 /// One verdict for a join from every judge: the ear (the speech model and
-/// the letter fits, [`verdict`]), the second ear ([`second_ear`]), the
-/// levels (an edge that cuts into a word while it sounds) and the words (the
-/// same word played on both sides). A clipped, doubled or garbled word by
-/// ear stands; then a word doubled across the cut; then an edge the levels
-/// say cuts a sounding word, which is clipped unless the second ear hears
-/// that word whole and the sound doesn't step across the cut by
-/// [`STEP_DB`] or more. Otherwise the ear's. Returns the verdict and the
-/// judges, with whether they agree.
+/// the letter fits, [`verdict`], with `ear_words` its words either side),
+/// the second ear ([`second_ear`]), the levels (an edge that cuts into a
+/// word while it sounds) and the words (the same word played on both
+/// sides). A doubled or garbled word by ear stands, and a clipped one when
+/// the speech model itself lost the word (missing, or heard a fragment) or
+/// the levels put an edge in a sounding word: the letter fits alone don't
+/// call a word the speech model hears clipped (w233, calibrated on 221
+/// labelled joins from rounds 5–7 and the same joins clipped 150 ms: false
+/// alarms 11.2% to 1.6%, precision 0.84 to 0.97, recall 0.78 to 0.74; the
+/// second ear only added false alarms). Then a word doubled across the cut;
+/// then an edge the levels say cuts a sounding word, which is clipped unless
+/// the second ear hears that word whole and the sound doesn't step across
+/// the cut by [`STEP_DB`] or more. Otherwise the ear's. Returns the verdict
+/// and the judges, with whether they agree (and `unsure`: an ear's clip the
+/// other judges don't bear out).
 pub const STEP_DB: f64 = 12.;
-pub fn one_verdict(ear: &str, second: &Value, edge_in_word: [Option<&str>; 2], doubled: Option<&str>, step: &Value) -> (String, Value) {
-    let ear_fault = ["clipped:", "doubled:", "garbled"].iter().any(|p| ear.starts_with(p));
+pub fn one_verdict(ear: &str, ear_words: &Value, second: &Value, edge_in_word: [Option<&str>; 2], doubled: Option<&str>, step: &Value) -> (String, Value) {
     let second_of = |side: &str| second[side]["verdict"].as_str().unwrap_or("unheard");
     let step_db = step["stepDb"].as_f64();
     let levels = edge_in_word.iter().zip(["out", "in"]).find_map(|(w, side)| w.map(|w| (side, w)));
+    let lost = |word: &str| {
+        ["out", "in"].iter().any(|side| {
+            compared(ear_words[side]["word"].as_str().unwrap_or("")) == compared(word)
+                && matches!(ear_words[side]["asr"].as_str(), Some("missing" | "fragment"))
+        })
+    };
+    let unsure = ear
+        .strip_prefix("clipped:")
+        .filter(|w| !lost(w) && levels.is_none())
+        .map(|_| ear.to_owned());
+    let ear_fault = unsure.is_none() && ["clipped:", "doubled:", "garbled"].iter().any(|p| ear.starts_with(p));
+    let ear = if unsure.is_some() { "clean" } else { ear };
     let (verdict, why) = if ear_fault {
         (ear.to_owned(), "by ear")
     } else if let Some(w) = doubled {
@@ -528,7 +546,12 @@ pub fn one_verdict(ear: &str, second: &Value, edge_in_word: [Option<&str>; 2], d
     let agree = [ear, second_says.as_str(), levels_says.as_str(), words_says.as_str()]
         .iter()
         .all(|v| flagged(v) == flagged(&verdict));
-    (verdict, json!({"ear": ear, "secondEar": second_says, "levels": levels_says, "words": words_says, "agree": agree, "why": why}))
+    let mut judges = json!({"ear": ear, "secondEar": second_says, "levels": levels_says, "words": words_says, "agree": agree, "why": why});
+    if let Some(u) = unsure {
+        judges["unsure"] = json!(u);
+        judges["why"] = json!("the letters at the cut score low, but the speech model hears the word and the levels don't put the edge in it");
+    }
+    (verdict, judges)
 }
 
 #[cfg(test)]
@@ -785,23 +808,34 @@ mod tests {
         let whole = json!({"out": {"word": "uh", "verdict": "whole"}, "in": {"word": "sometimes", "verdict": "whole"}});
         let part = json!({"out": {"word": "uh", "verdict": "whole"}, "in": {"word": "sometimes", "verdict": "part"}});
         let calm = json!({"stepDb": -3.0});
-        // The ear's fault stands.
-        assert_eq!(one_verdict("clipped:today", &whole, [None, None], None, &calm).0, "clipped:today");
+        let heard = json!({"out": {"word": "guys.", "asr": "heard"}, "in": {"word": "today", "asr": "heard"}});
+        let lost = json!({"out": {"word": "guys.", "asr": "heard"}, "in": {"word": "today", "asr": "fragment"}});
+        // The ear's clip stands when the speech model lost the word...
+        assert_eq!(one_verdict("clipped:today", &lost, &whole, [None, None], None, &calm).0, "clipped:today");
+        // ... or the levels put the edge in it.
+        assert_eq!(one_verdict("clipped:today", &heard, &whole, [None, Some("today")], None, &calm).0, "clipped:today");
+        // The letter fits alone don't (w233: "today" at 0.63 s, heard whole): clean, unsure.
+        let (v, j) = one_verdict("clipped:today", &heard, &part, [None, None], None, &calm);
+        assert_eq!(v, "clean");
+        assert_eq!(j["unsure"], "clipped:today");
+        assert_eq!(j["ear"], "clean");
+        // A doubled word by ear stands.
+        assert_eq!(one_verdict("doubled:so", &heard, &whole, [None, None], None, &calm).0, "doubled:so");
         // The levels say an edge in "sometimes": the second ear hears it whole, no step: clean, overruled.
-        let (v, j) = one_verdict("clean", &whole, [None, Some("sometimes")], None, &calm);
+        let (v, j) = one_verdict("clean", &Value::Null, &whole, [None, Some("sometimes")], None, &calm);
         assert_eq!(v, "clean");
         assert_eq!(j["agree"], false);
         assert_eq!(j["levels"], "sounding:sometimes");
         // ... heard only in part: clipped.
-        assert_eq!(one_verdict("clean", &part, [None, Some("sometimes")], None, &calm).0, "clipped:sometimes");
+        assert_eq!(one_verdict("clean", &Value::Null, &part, [None, Some("sometimes")], None, &calm).0, "clipped:sometimes");
         // ... or a hard step across the cut: clipped.
-        assert_eq!(one_verdict("clean", &whole, [None, Some("sometimes")], None, &json!({"stepDb": 18.0})).0, "clipped:sometimes");
+        assert_eq!(one_verdict("clean", &Value::Null, &whole, [None, Some("sometimes")], None, &json!({"stepDb": 18.0})).0, "clipped:sometimes");
         // The words say doubled though the ear heard it clean (w231: "them. So become").
-        let (v, j) = one_verdict("clean", &whole, [None, None], Some("so"), &calm);
+        let (v, j) = one_verdict("clean", &Value::Null, &whole, [None, None], Some("so"), &calm);
         assert_eq!(v, "doubled:so");
         assert_eq!(j["words"], "doubled:so");
         // All clean: agree.
-        assert_eq!(one_verdict("clean", &whole, [None, None], None, &calm).1["agree"], true);
+        assert_eq!(one_verdict("clean", &Value::Null, &whole, [None, None], None, &calm).1["agree"], true);
     }
     #[test]
     fn discontinuity_measures_the_step_and_brightness() {

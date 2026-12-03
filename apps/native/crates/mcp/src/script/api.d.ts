@@ -746,9 +746,13 @@ interface JoinListen {
   words: { out?: JoinHeardWord; in?: JoinHeardWord };
   nearCutMismatches: number; nearCutScore: number | null; window: [Seconds, Seconds];
   /** One verdict from every judge (`verdict` is it): the ear (the speech model and letter fits, `ear`), the second ear (the aligner's own model given no words), the levels (an edge cutting a sounding word) and the words (the same word on both sides). `agree` is false when they differ; `why` says which decided. */
-  judges?: { ear: string; secondEar: string; levels: string; words: string; agree: boolean; why: string };
+  judges?: { ear: string; secondEar: string; levels: string; words: string; agree: boolean; why: string; unsure?: string };
   /** The ear's own verdict, before the other judges. */
   ear?: string;
+  /** A clip by the letter fits alone that the speech model and the levels don't bear out: the verdict is clean, at low confidence (the same audio always gets the same verdict: verdicts are kept by the window's sound). */
+  unsure?: string;
+  /** A clipped word in the composition's first second, where the ear hears little before it: lower confidence. */
+  nearStart?: string;
   /** The second ear on the words either side: whole, part or missing, with what it heard over each word's time. */
   secondEar?: { heard: string; out?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null; in?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null };
   /** The 10 ms either side of the cut: levels (dBFS), the step across it, and each side's brightness (~0.1 a vowel, 1–3 a hiss). */
