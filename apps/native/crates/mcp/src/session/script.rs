@@ -36,6 +36,11 @@ const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
 const STATE_MAX_BYTES: usize = 64 * 1024;
 const STATE_MAX_KEYS: usize = 128;
+/// A `pm.state` value over this is kept whole beside the state, which holds
+/// a reference to it (`STORED`); one value keeps at most `STATE_VALUE_MAX_BYTES`.
+const STATE_INLINE_BYTES: usize = 8 * 1024;
+const STATE_VALUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const STORED: &str = "$pmStored";
 /// Byte and entry caps for `KEPT_READS` (LRU).
 const KEPT_MAX_BYTES: usize = 32 * 1024 * 1024;
 const KEPT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
@@ -292,27 +297,27 @@ impl McpSession {
             Error::invalid("Show frames that pm.look or pm.media returned.")
         })?;
         let labels = args["labels"].as_array();
+        // Past the cap the rest are left out with a warning: showing never
+        // fails the script (w242: a 17th frame rolled back a whole edit).
+        let mut dropped = 0;
         for (k, id) in ids.iter().enumerate() {
             if self.script_shown.len() >= SHOWN_MAX {
-                return Err(Error::invalid(format!(
-                    "A script hands back at most {SHOWN_MAX} images."
-                )));
+                dropped += 1;
+                continue;
             }
-            let Some(id) = id.as_str() else {
-                return Err(Error::invalid(
-                    "Show frames that pm.look or pm.media returned.",
-                ));
-            };
-            let Some(image) = frames.get(id) else {
-                return Err(Error::invalid(
-                    "Show frames that pm.look or pm.media returned.",
-                ));
+            let Some(image) = id.as_str().and_then(|id| frames.get(id)) else {
+                dropped += 1;
+                continue;
             };
             let mut image = image;
             if let Some(label) = labels.and_then(|l| l.get(k)).and_then(Value::as_str) {
                 image["__label"] = json!(label);
             }
             self.script_shown.push(image);
+        }
+        if dropped > 0 {
+            return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
+                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
         }
         Ok(json!({"shown": self.script_shown.len()}))
     }
@@ -326,43 +331,72 @@ impl McpSession {
                     .as_str()
                     .ok_or_else(|| Error::invalid("pm.state.get requires a string key."))?;
                 match self.script_state.get(key) {
+                    // A value kept by reference: read back whole.
+                    Some(value) if value[STORED].is_string() => {
+                        let id = value[STORED].as_str().unwrap_or_default();
+                        match self.host.lock().ok().and_then(|h| h.state_value(id)) {
+                            Some(whole) => Ok(json!({"found": true, "value": whole})),
+                            None => Ok(json!({"found": false, "warning": format!("pm.state.get(\"{key}\"): the large value kept for it is gone (kept in the profile for this run); read it again.")})),
+                        }
+                    }
                     Some(value) => Ok(json!({"found": true, "value": value})),
                     None => Ok(json!({"found": false})),
                 }
             }
             Some("set") => {
-                let key = args["key"]
-                    .as_str()
-                    .filter(|k| !k.is_empty() && k.len() <= 128)
-                    .ok_or_else(|| {
-                        Error::invalid("pm.state.set requires a nonempty key up to 128 bytes.")
-                    })?;
-                let value = args
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| Error::invalid("pm.state.set requires a JSON value."))?;
+                // A bookkeeping call never fails the script it is in (w242:
+                // a set over the cap rolled back three reels): what cannot
+                // be kept comes back as a warning, and the edits stay.
+                let soft = |m: String| Ok(json!({"ok": false, "warning": m}));
+                let Some(key) = args["key"].as_str().filter(|k| !k.is_empty() && k.len() <= 128) else {
+                    return soft("pm.state.set requires a nonempty key up to 128 bytes; nothing was kept.".into());
+                };
+                let Some(mut value) = args.get("value").cloned() else {
+                    return soft(format!("pm.state.set(\"{key}\") requires a JSON value; nothing was kept."));
+                };
+                let text = value.to_string();
+                let mut by_reference = false;
+                // A large value (a whole read, a reel) is kept whole beside
+                // the state, which holds its reference.
+                if text.len() > STATE_INLINE_BYTES {
+                    if text.len() > STATE_VALUE_MAX_BYTES {
+                        return soft(format!(
+                            "pm.state.set(\"{key}\"): the value is {} KB, more than the {} MB one key keeps; nothing was kept for it. Keep ids and your decisions: media reads are kept by the host, so read them again when needed.",
+                            text.len().div_ceil(1024),
+                            STATE_VALUE_MAX_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    let run = self
+                        .active
+                        .as_ref()
+                        .and_then(|a| Some(super::state_key(a.project.as_ref()?, a.owner.as_deref())));
+                    let id = run.and_then(|run| self.host.lock().ok()?.keep_state_value(&run, key, &text));
+                    let Some(id) = id else {
+                        return soft(format!("pm.state.set(\"{key}\"): a value over {} KB is kept beside the project, and no project is open; nothing was kept.", STATE_INLINE_BYTES / 1024));
+                    };
+                    value = json!({ STORED: id, "bytes": text.len() });
+                    by_reference = true;
+                }
                 let mut next = self.script_state.clone();
                 next.insert(key.to_owned(), value);
                 if next.len() > STATE_MAX_KEYS {
-                    return Err(Error::invalid(format!(
-                        "pm.state holds at most {STATE_MAX_KEYS} keys."
-                    )));
+                    return soft(format!("pm.state holds at most {STATE_MAX_KEYS} keys; \"{key}\" was not kept (pm.state.remove frees one)."));
                 }
-                let size = serde_json::to_string(&next)
-                    .map_err(|e| Error::invalid(e.to_string()))?
-                    .len();
+                let size = serde_json::to_string(&next).map(|t| t.len()).unwrap_or(usize::MAX);
                 if size > STATE_MAX_BYTES {
-                    // Reads are kept by the host (a second read answers at
-                    // once): what to keep instead of a whole read (w234: the
-                    // full dialogue read is 238 KB).
-                    return Err(Error::invalid(format!(
-                        "pm.state is limited to {} KB (got {} KB). Keep ids, indices and your decisions there, not whole reads: media reads are kept by the host, so read them again when needed (pm.media.dialogue(asset, {{ compact: true, cursor }}) pages the dialogue read; pm.media.words(asset, {{ dialogue: true, start, end }}) reads a span).",
+                    return soft(format!(
+                        "pm.state keeps {} KB of small values (it would be {} KB), so \"{key}\" was not kept. Values over {} KB are kept by reference and do not count; pm.state.remove frees room.",
                         STATE_MAX_BYTES / 1024,
-                        size.div_ceil(1024)
-                    )));
+                        size.div_ceil(1024),
+                        STATE_INLINE_BYTES / 1024
+                    ));
                 }
                 self.script_state = next;
-                Ok(json!({"ok": true}))
+                Ok(if by_reference {
+                    json!({"ok": true, "byReference": true, "bytes": text.len()})
+                } else {
+                    json!({"ok": true})
+                })
             }
             Some("remove") => {
                 let key = args["key"]
@@ -398,6 +432,33 @@ impl McpSession {
                 "next": pages.get(1).and_then(|p| p.words).map(|(a, _)| a),
                 "pages": pages.len(),
             }));
+        }
+        // The run's kept results by id (w242: two-step slicing broke when
+        // the second script's value replaced the first's).
+        if matches!(args["op"].as_str(), Some("get" | "ids")) {
+            let kept = self
+                .active
+                .as_ref()
+                .and_then(|a| Some(super::state_key(a.project.as_ref()?, a.owner.as_deref())))
+                .and_then(|run| Some(self.host.lock().ok()?.script_results(&run)))
+                .unwrap_or_default();
+            if args["op"] == "ids" {
+                return Ok(json!({"ids": kept.iter().map(|(n, _)| n).collect::<Vec<_>>()}));
+            }
+            let want = args["id"].as_i64().unwrap_or(-1);
+            let found = if want < 0 {
+                kept.len().checked_sub(want.unsigned_abs() as usize).and_then(|i| kept.get(i))
+            } else {
+                kept.iter().find(|(n, _)| *n as i64 == want)
+            };
+            let Some((_, text)) = found else {
+                let ids: Vec<String> = kept.iter().map(|(n, _)| n.to_string()).collect();
+                return Err(Error::invalid(format!(
+                    "pm.result.get({want}): no kept result has that id (kept: {}).",
+                    if ids.is_empty() { "none yet".to_owned() } else { ids.join(", ") }
+                )));
+            };
+            return Ok(json!({"value": serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text))}));
         }
         let Some(whole) = &self.script_overflow else {
             return match args["op"].as_str() {
@@ -1025,6 +1086,11 @@ impl McpSession {
     /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
         let overflow = run.overflow.take();
+        // Every returned value is kept by id for later scripts (pm.result.get).
+        let kept_value = overflow
+            .clone()
+            .or_else(|| run.value.clone())
+            .filter(|v| v != "null" && v != "undefined" && run.failure.is_none());
         // A script that read pm.result (a page of it) leaves it in place.
         let run_value = run
             .value
@@ -1151,6 +1217,14 @@ impl McpSession {
                 super::state_key(id, active.owner.as_deref()),
                 self.script_state.clone(),
             );
+        }
+        if let Some(value) = kept_value
+            && let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            let n = host.keep_script_result(&super::state_key(id, active.owner.as_deref()), &value);
+            result["resultId"] = json!(n);
         }
         result["typeCheckMs"] = json!(script.checked_ms);
         // The person opened another composition since the last read, or
@@ -2155,19 +2229,31 @@ mod tests {
         );
         assert_eq!(s2["isError"], false, "{s2}");
         assert_eq!(result(&s2)["value"], 3);
-        // Oversized write is rejected.
+        // w242: a big value is kept by reference, and nothing a set cannot
+        // keep fails the script or takes back its edits.
         let big = session.call(
             script::TOOL,
-            json!({"script":"pm.state.set('huge', 'x'.repeat(70000));"}),
+            json!({"script":"await pm.layers.add('solid');\nconst r = pm.state.set('huge', 'x'.repeat(70000));\nconst out = [];\nfor (let i = 0; i < 10; i++) out.push(pm.state.set('k' + i, 'y'.repeat(7000)).ok);\nreturn { r, out };"}),
         );
-        assert_eq!(big["isError"], true, "{big}");
-        assert!(
-            result(&big)["error"]
-                .as_str()
-                .unwrap()
-                .contains("pm.state is limited to 64 KB"),
-            "{big}"
+        assert_eq!(big["isError"], false, "{big}");
+        let v = &result(&big)["value"];
+        assert_eq!(v["r"]["byReference"], true, "{big}");
+        assert_eq!(v["out"][0], true, "{big}");
+        assert_eq!(v["out"][9], false, "{big}");
+        assert_eq!(result(&big)["changed"], true, "the edit stays: {big}");
+        assert!(result(&big)["text"].as_str().unwrap_or_default().contains("pm.state keeps 64 KB"), "{big}");
+        let back = session.call(
+            script::TOOL,
+            json!({"script":"const n = pm.state.get<string>('huge')?.length;\nfor (let i = 0; i < 10; i++) pm.state.remove('k' + i);\npm.state.remove('huge');\nreturn n;"}),
         );
+        assert_eq!(result(&back)["value"], 70000, "{back}");
+        // pm.show past what it can hand back is a warning, not a failure.
+        let shown = session.call(
+            script::TOOL,
+            json!({"script":"return pm.show({} as any);"}),
+        );
+        assert_eq!(shown["isError"], false, "{shown}");
+        assert_eq!(result(&shown)["value"]["dropped"], 1, "{shown}");
         // State change in a failing script rolls back with the script.
         let fail_state = session.call(
             script::TOOL,
@@ -2203,6 +2289,24 @@ mod tests {
         let mut cleared = f.session("project");
         let keys = cleared.call(script::TOOL, json!({"script":"return pm.state.keys();"}));
         assert_eq!(result(&keys)["value"], json!([]));
+    }
+
+    /// w242: every returned value is kept by id, so a later script reads
+    /// any of the last ones (two-step slicing), not only the last.
+    #[test]
+    fn pm_result_get_reads_earlier_results_by_id() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let a = session.call(script::TOOL, json!({"script":"return { first: [1, 2, 3] };"}));
+        let id = result(&a)["resultId"].as_u64().expect("a resultId");
+        session.call(script::TOOL, json!({"script":"return 'second';"}));
+        let got = session.call(
+            script::TOOL,
+            json!({"script":format!("return [pm.result.get({id}), pm.result.get(-1), pm.result.ids().length];")}),
+        );
+        assert_eq!(result(&got)["value"][0], json!({"first": [1, 2, 3]}), "{got}");
+        assert_eq!(result(&got)["value"][1], "second", "{got}");
+        assert_eq!(result(&got)["value"][2], 2, "{got}");
     }
 
     /// pm.state carries across connections exactly as an external client's
@@ -2489,6 +2593,22 @@ mod tests {
             "{ran}"
         );
         assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+
+        // w242: wait: false returns the job at once; pm.exports.status reads
+        // it, done with its file once the export finished.
+        let started = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.exports.video({ format: 'mp4', wait: false });"}),
+        );
+        let job = result(&started)["value"]["jobId"].as_str().expect("a jobId").to_owned();
+        assert_eq!(result(&started)["value"]["status"], "running", "{started}");
+        std::thread::sleep(Duration::from_millis(2600));
+        let read = session.call(
+            script::TOOL,
+            json!({"script":format!("let r = await pm.exports.status('{job}');\nwhile (r.status === 'running') r = await pm.exports.status('{job}');\nreturn r;"),"timeoutSeconds":20}),
+        );
+        assert_eq!(read["isError"], false, "{read}");
+        assert!(result(&read)["value"]["path"].as_str().is_some_and(|p| p.ends_with(".mp4")), "{read}");
 
         // Slow export hitting script deadline cancels the job instead of blocking 20 min.
         let f2 = Fixture::new();

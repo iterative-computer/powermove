@@ -713,6 +713,116 @@ pub fn greedy(emissions: &Emissions) -> Vec<Word> {
     close(&mut text, start, end, &mut out);
     out
 }
+/// Contractions a speech model writes without their "n't" when the t is
+/// soft (w242: "money can't." came out "money can."): the word heard and
+/// what may have been said.
+const DROPPED_NOT: &[(&str, &str)] = &[
+    ("can", "can't"), ("do", "don't"), ("does", "doesn't"), ("did", "didn't"), ("is", "isn't"),
+    ("are", "aren't"), ("was", "wasn't"), ("were", "weren't"), ("could", "couldn't"),
+    ("would", "wouldn't"), ("should", "shouldn't"), ("have", "haven't"), ("has", "hasn't"),
+    ("had", "hadn't"), ("will", "won't"), ("ain", "ain't"),
+];
+/// A contraction's last letters heard at least this well (mean log-probability).
+const NOT_HEARD: f32 = -2.0;
+/// The second decode's words must fit the sound this much better than the
+/// word the speech model wrote (mean log-probability per letter).
+const REHEARD_BETTER: f32 = 1.0;
+/// What the short-word recovery pass heard instead of a word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reheard {
+    pub words: Vec<Word>,
+    pub why: &'static str,
+}
+/// Whether a word looks misheard: a run of three or more capitals that is
+/// no acronym the speech model knows how to say (w242: "I interview" came
+/// out "INEV"), or one the model was unsure of.
+pub fn looks_misheard(word: &Word) -> bool {
+    let core: String = word.text.trim().chars().filter(|c| c.is_alphabetic()).collect();
+    let caps = core.chars().count() >= 3 && core.chars().all(|c| c.is_uppercase());
+    caps || word.confidence.is_some_and(|c| c < 0.4)
+}
+/// Whether the recovery pass reads a word again: one that looks misheard,
+/// or a word whose "n't" a speech model drops, before quiet or at a
+/// sentence's end (where a soft t goes unwritten).
+pub fn worth_rehearing(word: &Word, quiet_after: f64) -> bool {
+    let text = word.text.trim();
+    let core: String = text.chars().take_while(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase();
+    looks_misheard(word)
+        || (DROPPED_NOT.iter().any(|(w, _)| *w == core) && (quiet_after >= 0.08 || text.ends_with(['.', '!', '?', ','])))
+}
+/// The short-word recovery pass, on the aligner's own emissions `em` over
+/// `said`'s sound and the quiet after it (`said`'s times in seconds from
+/// frame 0): a contraction whose "n't" is in the sound, or, for a word that
+/// looks misheard, what the aligner's free decode hears there when it fits
+/// the sound clearly better. `None` keeps the word.
+pub fn rehear(em: &Emissions, said: &Word) -> Option<Reheard> {
+    let text = said.text.trim();
+    let core: String = text.chars().take_while(|c| c.is_alphanumeric() || *c == '\'').collect();
+    let tail = &text[core.len()..];
+    let lower = core.to_lowercase();
+    if let Some((_, contraction)) = DROPPED_NOT.iter().find(|(w, _)| *w == lower) {
+        // The apostrophe is often not voiced in the model's letters: the
+        // better of the two spellings.
+        let bare = contraction.replace('\'', "");
+        let full = [letter_fits(em, &[contraction])[0], letter_fits(em, &[&bare])[0]]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.tail.total_cmp(&b.tail));
+        if let (Some(base), Some(full)) = (letter_fits(em, &[&lower])[0], full)
+            && full.tail > NOT_HEARD
+            && full.score > base.score - 0.25
+        {
+            let mut cased: String = contraction.to_string();
+            if core.chars().next().is_some_and(char::is_uppercase) {
+                cased = cased[..1].to_uppercase() + &cased[1..];
+            }
+            return Some(Reheard {
+                words: vec![Word { text: format!("{cased}{tail}"), start: said.start, end: said.end.max(full.end), confidence: None }],
+                why: "its \"n't\" is in the sound",
+            });
+        }
+        return None;
+    }
+    if !looks_misheard(said) {
+        return None;
+    }
+    let heard: Vec<Word> = greedy(em)
+        .into_iter()
+        .filter(|w| w.end > said.start - 0.05 && w.start < said.end + 0.05)
+        .collect();
+    let plausible = |w: &Word| w.text == "i" || w.text == "a" || (w.text.chars().count() >= 2 && w.text.chars().any(|c| "aeiouy".contains(c)));
+    if heard.is_empty() || !heard.iter().all(plausible) {
+        return None;
+    }
+    let joined: String = heard.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    if joined == lower || joined.replace(' ', "").len() < lower.len() {
+        return None;
+    }
+    let texts: Vec<&str> = heard.iter().map(|w| w.text.as_str()).collect();
+    let theirs = letter_fits(em, &texts);
+    let ours = letter_fits(em, &[&lower])[0]?;
+    if theirs.iter().any(Option::is_none) {
+        return None;
+    }
+    let mean = theirs.iter().flatten().map(|f| f.score).sum::<f32>() / theirs.len() as f32;
+    if mean < ours.score + REHEARD_BETTER {
+        return None;
+    }
+    let last = heard.len() - 1;
+    Some(Reheard {
+        words: heard
+            .iter()
+            .enumerate()
+            .map(|(k, w)| Word {
+                text: format!("{}{}", if w.text == "i" { "I".to_string() } else { w.text.clone() }, if k == last { tail } else { "" }),
+                start: w.start,
+                end: w.end,
+                confidence: None,
+            })
+            .collect(),
+        why: "the aligner's own decode hears these words there, and they fit the sound far better",
+    })
+}
 /// 10 ms energy in dB, frame `i` centred on `i × 10 ms` (as [`Stream`] keeps it).
 #[cfg(test)]
 fn energy_db(samples: &[f32]) -> Vec<f32> {
@@ -813,6 +923,47 @@ mod tests {
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["hi", "ihh"]);
         assert!((words[0].start - 0.02).abs() < 1e-9 && (words[0].end - 0.1).abs() < 1e-9, "{words:?}");
+    }
+    /// Emissions spelling `text` (blank between letters, the delimiter
+    /// between words), each letter `frames` frames, with `pad` blanks after.
+    fn spoken(text: &str, frames: usize, pad: usize) -> Vec<usize> {
+        let mut plan = vec![0];
+        for (k, word) in text.split(' ').enumerate() {
+            if k > 0 {
+                plan.extend([4, 4]);
+            }
+            for c in spell(word) {
+                plan.extend(std::iter::repeat_n(c, frames));
+                plan.push(0);
+            }
+        }
+        plan.extend(std::iter::repeat_n(0, pad));
+        plan
+    }
+    /// w242: a contraction whose n't is in the sound comes back whole; one
+    /// whose t isn't stays as heard.
+    #[test]
+    fn a_dropped_nt_in_the_sound_is_heard_again() {
+        let e = Emissions { probs: sure(&spoken("cant", 3, 10)), db: vec![] };
+        let said = Word { text: "can.".into(), start: 0.02, end: 0.3, confidence: None };
+        let r = rehear(&e, &said).expect("can't");
+        assert_eq!(r.words[0].text, "can't.");
+        let e = Emissions { probs: sure(&spoken("can", 3, 10)), db: vec![] };
+        assert_eq!(rehear(&e, &said), None);
+    }
+    /// w242: "I interview" written "INEV": the aligner's own decode hears
+    /// the words, which fit the sound far better; a word that doesn't look
+    /// misheard is left alone.
+    #[test]
+    fn a_misheard_run_of_capitals_is_read_again() {
+        let e = Emissions { probs: sure(&spoken("i interview", 2, 6)), db: vec![] };
+        let frames = e.frames() as f64 * FRAME_SECONDS;
+        let said = Word { text: "INEV".into(), start: 0.0, end: frames, confidence: None };
+        let r = rehear(&e, &said).expect("reheard");
+        let texts: Vec<&str> = r.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["I", "interview"]);
+        let fine = Word { text: "Interview".into(), start: 0.0, end: frames, confidence: None };
+        assert_eq!(rehear(&e, &fine), None);
     }
     #[test]
     fn spelling_keeps_letters_and_apostrophes() {

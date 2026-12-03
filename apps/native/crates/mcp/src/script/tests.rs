@@ -219,8 +219,11 @@ fn the_overview_is_short_and_names_the_catalog() {
     // at 16.95k before pm.look.join and pm.captions.fit / corrections (w232),
     // and under 17.2k before pm.cuts.held / dismiss and
     // pm.media.assignSpeaker (w233), and under 17.5k before
-    // pm.progress, pm.layers.isClip and the clip list (w238).
-    assert!(text.len() < 17_700, "{}", text.len());
+    // pm.progress, pm.layers.isClip and the clip list (w238), and under
+    // 17.7k before pm.isClip, pm.result.get and the fail-soft state/show
+    // returns (w242).
+    assert!(text.len() < 18_300, "{}", text.len());
+    assert!(text.contains("isClip"), "{text}");
     for expected in [
         "Color:",
         "colorWheels — Lift",

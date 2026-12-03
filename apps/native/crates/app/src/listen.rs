@@ -305,6 +305,26 @@ pub fn joins(
     let hear_ms = ms(lap);
     let lap = Instant::now();
     let aligner = transcription::word_aligner();
+    // Each new window's emissions, six windows at a time (w242: the
+    // aligner ran window after window, about 1 s a join, 90% of a review
+    // with listen).
+    let mut ems: Vec<Option<pm_transcribe::align::Emissions>> = Vec::with_capacity(sound.len());
+    if let Some(a) = aligner.as_deref() {
+        for (chunk, base) in sound.chunks(6).zip((0..).step_by(6)) {
+            let part: Vec<Option<pm_transcribe::align::Emissions>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(j, pcm)| {
+                        let need = cached[base + j].is_none();
+                        s.spawn(move || need.then(|| a.emissions(pcm)))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+            });
+            ems.extend(part);
+        }
+    }
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (k, join) in joins.iter_mut().enumerate() {
         let (a, b) = windows[k];
@@ -343,7 +363,10 @@ pub fn joins(
                 let mut fits = vec![None; expected.len()];
                 let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
                 if let Some(aligner) = &aligner {
-                    let em = aligner.emissions(&sound[k]);
+                    let em = match ems.get_mut(k).and_then(Option::take) {
+                        Some(em) => em,
+                        None => aligner.emissions(&sound[k]),
+                    };
                     // The second ear: what the aligner's own model hears here, given no words.
                     second = align::greedy(&em);
                     align::refine(&em, &mut heard);

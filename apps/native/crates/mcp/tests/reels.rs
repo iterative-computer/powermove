@@ -2811,6 +2811,56 @@ impl pm_mcp::EngineHook for PieceFaces {
     }
 }
 
+/// Footage with a guest's picture-in-picture baked into its lower right
+/// (as this 16:9 picture sits in the 9:16 frame: its right edge at 1078 of 1080 px).
+struct BakedInset;
+impl pm_mcp::EngineHook for BakedInset {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1920,"height":1080,"fps":30})], audio: vec![], other_streams: 0 })
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.55, 0.6, 0.78, 0.95]])
+    }
+    fn faces(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.3, 0.15, 0.5, 0.45]])
+    }
+}
+
+/// w242 (open since w236): a punch-in scales about a point that keeps an
+/// inset baked into the footage whole, rather than cropping it at the edge.
+#[test]
+fn punch_ins_keep_a_baked_in_inset_whole() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(BakedInset));
+    let r = f.script(
+        &talk(),
+        "const tight = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, leave: {}, audio: false });\n\
+         const pieces = await Promise.all(tight.clips.map((id) => pm.layers.get(id)));\n\
+         const c = (await pm.project.state()).composition;\n\
+         return { punched: tight.punchedIn.length, W: c.width, H: c.height, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)) };",
+    );
+    let (w, h) = (num(&r["W"]), num(&r["H"]));
+    let mut punched = 0;
+    for fr in r["framing"].as_array().unwrap() {
+        let (sc, px, py) = (num(&fr[0]) / 100., num(&fr[1]), num(&fr[2]));
+        if sc > 1.0001 {
+            punched += 1;
+        }
+        // The inset's corners where this piece draws them.
+        let (x0, x1) = (px + (0.55 - 0.5) * 1920. * sc, px + (0.78 - 0.5) * 1920. * sc);
+        let (y0, y1) = (py + (0.6 - 0.5) * 1080. * sc, py + (0.95 - 0.5) * 1080. * sc);
+        assert!(x0 >= -0.5 && x1 <= w + 0.5 && y0 >= -0.5 && y1 <= h + 0.5, "inset cropped: {x0},{y0}–{x1},{y1} in {w}×{h}: {r}");
+    }
+    assert!(punched >= 1, "a punch-in still happens: {r}");
+}
+
 /// w238: captions keep one band, and only a cue playing while a face is in
 /// that band moves (hold keys on the layer's position.y): per cue, not per
 /// layer.
@@ -2837,6 +2887,53 @@ fn only_cues_over_a_face_move_off_the_band() {
     assert!(keys.len() >= 2, "{r}");
     let last = keys.last().unwrap();
     assert!((num(&last["value"]) - num(&r["placed"]["baseY"])).abs() < 0.5, "{r}");
+}
+
+/// w242: a cue over a face glides off the band and back (eased keys, no
+/// hold jumps); `lock` keeps every cue in one band; `band: "upper"` puts it
+/// above the middle; a restyle keeps the placement.
+#[test]
+fn captions_glide_off_a_face_lock_in_one_band_and_keep_it_through_a_restyle() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(PieceFaces));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: 1.5, end: 2.4, text: \"what I mean\" }, { start: 5.2, end: 6, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const y = async () => (await pm.layers.get(cap)).properties.find((p) => p.path === \"position.y\")!;\n\
+         const free = await pm.captions.place(cap);\n\
+         const glide = (await y()).keyframes;\n\
+         await pm.captions.style(cap, { size: 60 });\n\
+         const restyled = (await y()).keyframes;\n\
+         await pm.captions.place(cap);\n\
+         const replaced = (await y()).keyframes;\n\
+         const locked = await pm.captions.place(cap, { lock: true });\n\
+         const still = await y();\n\
+         const upper = await pm.captions.place(cap, { band: \"upper\", lock: true });\n\
+         const H = (await pm.project.state()).composition.height;\n\
+         return { free, glide, restyled, replaced, locked, still: { keys: still.keyframes.length, value: still.value }, upper, H };",
+    );
+    let glide = r["glide"].as_array().unwrap();
+    assert!(r["free"]["movedCues"].as_array().unwrap().len() >= 1, "{r}");
+    assert!(glide.len() >= 3, "{r}");
+    assert!(glide.iter().all(|k| k["hold"] != true), "no hold jumps: {r}");
+    // Every change of height takes a glide, never one instant.
+    for w in glide.windows(2) {
+        if (num(&w[1]["value"]) - num(&w[0]["value"])).abs() > 0.5 {
+            assert!(num(&w[1]["time"]) - num(&w[0]["time"]) >= 0.1, "a jump: {r}");
+        }
+    }
+    // A restyle places the cues as placing the restyled layer does.
+    assert_eq!(r["restyled"], r["replaced"], "{r}");
+    assert_eq!(r["locked"]["locked"], true, "{r}");
+    assert_eq!(r["locked"]["movedCues"], json!([]), "{r}");
+    assert_eq!(r["still"]["keys"], 0, "{r}");
+    let h = num(&r["H"]);
+    assert!((num(&r["still"]["value"]) - h / 2.).abs() < 0.5, "{r}");
+    let lower = &r["locked"]["band"];
+    assert!((num(&lower[0]) + num(&lower[1])) / 2. >= h / 2., "{r}");
+    let upper = &r["upper"]["band"];
+    assert!((num(&upper[0]) + num(&upper[1])) / 2. < h / 2., "{r}");
 }
 
 /// A speech service whose join audit hears one join clipped among clean ones.
@@ -2897,6 +2994,60 @@ fn review_compacts_clean_joins_and_draws_a_card_for_a_join_heard_clipped() {
     assert_eq!(r["heard"], 1, "{r}");
     assert!(r["label"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
     assert!(r["card"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
+}
+
+/// A speech service whose join audit flags every one of 20 joins, each with
+/// the full sound measures and listen details a real audit carries.
+struct FlaggedJoins;
+impl pm_mcp::services::Speech for FlaggedJoins {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => {
+                let word = json!({"kept": 0.6, "heardAs": "people", "asr": "fragment", "edgeScore": -3.4, "recordedEdgeScore": -0.4, "text": "people", "start": 1.0, "end": 1.4});
+                let joins: Vec<Value> = (0..20)
+                    .map(|k| json!({"at": 0.2 + 0.3 * k as f64, "outLayer": "clip", "inLayer": "clip", "outSource": 1.0 + k as f64, "inSource": 1.5 + k as f64,
+                        "pause": 0.1, "airAfter": 0.05, "airBefore": 0.05,
+                        "outWords": "asking all the people", "inWords": "because like I said", "edgeInWord": {"out": "people", "in": null}, "voiceIn": 0.12, "doubled": null,
+                        "problems": ["the out edge cuts into “people” while it sounds", "a breath is cut in two (−32 dB at the edge)", "heard: clipped \"people\""],
+                        "audio": {"outLevelDb": -18.2, "inLevelDb": -21.9, "stepDb": 3.7, "roomOutDb": -52.1, "roomInDb": -49.3, "roomStepDb": 2.8, "breath": {"side": "out", "db": -32.0, "split": true}, "click": null, "tone": {"outHz": 182.0, "inHz": 176.0}, "curve": (0..40).map(|i| -40.0 + i as f64 * 0.5).collect::<Vec<_>>()},
+                        "listen": {"verdict": "clipped:people", "confidence": 0.81, "heard": "asking all the peop because like I said", "expected": "asking all the people because like I said", "flags": ["fragment", "edge"],
+                            "words": {"out": word, "in": word}, "nearCutMismatches": 2, "nearCutScore": -2.9, "window": [0.0, 2.0],
+                            "judges": {"ear": "clipped:people", "secondEar": "clipped:people", "levels": "clipped:people", "words": "clean", "agree": false, "why": "the ear and the levels agree"}}}))
+                    .collect();
+                json!({"joins": joins, "listened": {"joins": 20, "verdicts": {"clipped": 20}}})
+            }
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w242: a compact review of 20 joins that all have problems fits what one
+/// script returns (it passed 16 KB even compact), each join with what to act on.
+#[test]
+fn a_compact_review_of_twenty_flagged_joins_fits_one_return() {
+    let (_, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(FlaggedJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const rv = await pm.review({ listen: true, frames: false, loudness: false, cards: false, compact: true });\n\
+         return { bytes: JSON.stringify(rv).length, joins: rv.joins.length, first: rv.joins[0] };",
+    );
+    assert_eq!(r["joins"], 20, "{r}");
+    assert!(num(&r["bytes"]) < 14_000.0, "{r}");
+    assert_eq!(r["first"]["listen"]["verdict"], "clipped:people", "{r}");
+    assert_eq!(r["first"]["problems"].as_array().unwrap().len(), 3, "{r}");
 }
 
 /// w234: the dialogue read a speech service gives, from (text, start, end)
