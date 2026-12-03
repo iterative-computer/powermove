@@ -34,10 +34,7 @@ fn edge_near(layers: &[Value], moving: &HashSet<String>, t: f64, fps: f64) -> Op
 /// end follows the content in (and its work area with it), so it never
 /// ends on black. One that ran on past its content (a length the person
 /// set) keeps it.
-pub(crate) fn follow_content(
-    before: &Value,
-    scratch: &mut DocumentStore,
-) -> Result<Option<f64>> {
+pub(crate) fn follow_content(before: &Value, scratch: &mut DocumentStore) -> Result<Option<f64>> {
     let fps = before["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
     let frame = 1. / fps;
     let comp = before["dur"].as_f64().unwrap_or(0.);
@@ -346,7 +343,11 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
             if operation == "sequence" {
                 let mut end = at;
                 for (k, l) in selected.iter().enumerate() {
-                    end = if k == 0 { at } else { ((end + gap) * fps).round() / fps } + dur(l);
+                    end = if k == 0 {
+                        at
+                    } else {
+                        ((end + gap) * fps).round() / fps
+                    } + dur(l);
                 }
                 if end > length.get() + 1e-7 {
                     length.set(end);
@@ -388,7 +389,10 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
             // A gap edge on a strip's edge is that edge, not the frame near it.
             let none = HashSet::new();
             let edge = |key: &str| -> Result<f64> {
-                match a[key].as_f64().and_then(|t| edge_near(layers, &none, t, fps)) {
+                match a[key]
+                    .as_f64()
+                    .and_then(|t| edge_near(layers, &none, t, fps))
+                {
                     Some(e) => Ok(e),
                     None => frame(key, None, false),
                 }

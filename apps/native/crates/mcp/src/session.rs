@@ -1598,31 +1598,32 @@ impl McpSession {
                                 "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
                         })
                     } else {
-                    // Without the gate a cut removes exactly the ranges asked
-                    // (PM-768: the app's transcript words once grew cuts).
-                    let cut = gate.as_ref().map(|gate| {
-                        let mut with = args.clone();
-                        with["ranges"] = gate["ranges"].clone();
-                        // Each gated range keeps its note (kind, reason,
-                        // words) for the cut's record.
-                        if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
-                            with["notes"] = notes;
-                        }
-                        with["words"] = json!([]);
-                        // Edges at a tight join's dip get its crossfade.
-                        with["tight"] = gate["tight"].clone();
-                        with
-                    });
-                    let mut plan = crate::video::plan(
-                        &p,
-                        &id,
-                        cut.as_ref().unwrap_or(args),
-                        host.media_registry.as_deref(),
-                    )?;
-                    if let Some(gate) = gate {
-                        for key in ["snapped", "held", "edges"] {
-                            if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
-                                plan.clip[key] = gate[key].clone();
+                        // Without the gate a cut removes exactly the ranges asked
+                        // (PM-768: the app's transcript words once grew cuts).
+                        let cut = gate.as_ref().map(|gate| {
+                            let mut with = args.clone();
+                            with["ranges"] = gate["ranges"].clone();
+                            // Each gated range keeps its note (kind, reason,
+                            // words) for the cut's record.
+                            if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                                with["notes"] = notes;
+                            }
+                            with["words"] = json!([]);
+                            // Edges at a tight join's dip get its crossfade.
+                            with["tight"] = gate["tight"].clone();
+                            with
+                        });
+                        let mut plan = crate::video::plan(
+                            &p,
+                            &id,
+                            cut.as_ref().unwrap_or(args),
+                            host.media_registry.as_deref(),
+                        )?;
+                        if let Some(gate) = gate {
+                            for key in ["snapped", "held", "edges"] {
+                                if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                    plan.clip[key] = gate[key].clone();
+                                }
                             }
                         }
                     }

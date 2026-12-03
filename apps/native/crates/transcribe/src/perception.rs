@@ -698,7 +698,13 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
         // came back: maybe a clarification, not a retake.
         let ran_on = r.next - (r.at + r.length) > 3
             || order[r.at..r.next].iter().any(|&i| closes(&words[i].text));
-        let kind = if ran_on { "repeat" } else if r.length == 1 { "stumble" } else { "restart" };
+        let kind = if ran_on {
+            "repeat"
+        } else if r.length == 1 {
+            "stumble"
+        } else {
+            "restart"
+        };
         groups.push((
             Retake {
                 kind,

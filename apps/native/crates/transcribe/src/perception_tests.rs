@@ -234,15 +234,28 @@ fn restarts_retakes_stumbles_and_cues_are_located() {
     assert_eq!(restart.confidence, "high");
     // A phrase that comes back after its sentence finished is a repeat,
     // possibly deliberate: "…in the kitchen. Like it charges in the kitchen."
-    let clarified: Vec<Word> = ["it", "sits", "in", "the", "kitchen.", "Like", "it", "charges", "in", "the", "kitchen."]
-        .iter()
-        .enumerate()
-        .map(|(i, t)| w(t, i as f64 * 0.4, i as f64 * 0.4 + 0.3))
-        .collect();
+    let clarified: Vec<Word> = [
+        "it", "sits", "in", "the", "kitchen.", "Like", "it", "charges", "in", "the", "kitchen.",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| w(t, i as f64 * 0.4, i as f64 * 0.4 + 0.3))
+    .collect();
     let g = retakes(&clarified, &levels);
-    let kitchen = g.iter().find(|g| g.phrase.contains("the kitchen")).expect("found");
-    assert_eq!((kitchen.kind, kitchen.confidence), ("repeat", "low"), "{g:#?}");
-    assert!(kitchen.note.is_some_and(|n| n.contains("possibly deliberate")));
+    let kitchen = g
+        .iter()
+        .find(|g| g.phrase.contains("the kitchen"))
+        .expect("found");
+    assert_eq!(
+        (kitchen.kind, kitchen.confidence),
+        ("repeat", "low"),
+        "{g:#?}"
+    );
+    assert!(
+        kitchen
+            .note
+            .is_some_and(|n| n.contains("possibly deliberate"))
+    );
     // Phrases far apart are not restarts.
     let far: Vec<Word> = ["we", "can", "go", "x", "we", "can", "go"]
         .iter()
@@ -604,7 +617,12 @@ fn a_word_timed_late_or_short_takes_its_sound_up_to_its_neighbours() {
     // reach (sound from 3.00, read at 3.30) keeps its start.
     let pcm = sound(
         5.,
-        &[(0.2, 0.6, "voice"), (1.0, 1.4, "voice"), (1.6, 2.0, "voice"), (3.0, 3.6, "voice")],
+        &[
+            (0.2, 0.6, "voice"),
+            (1.0, 1.4, "voice"),
+            (1.6, 2.0, "voice"),
+            (3.0, 3.6, "voice"),
+        ],
     );
     let (levels, _, quiet) = read(&pcm);
     let words = [

@@ -354,7 +354,10 @@ fn a_cut_whose_every_range_is_held_cuts_nothing() {
     );
     assert_eq!(held["isError"], false, "{held}");
     assert!(held.to_string().contains("Nothing was cut"), "{held}");
-    assert!(held.to_string().contains("[5.0,6.0]") || held.to_string().contains("[5,6]"), "{held}");
+    assert!(
+        held.to_string().contains("[5.0,6.0]") || held.to_string().contains("[5,6]"),
+        "{held}"
+    );
     assert_eq!(f.layer("clip"), before);
 }
 

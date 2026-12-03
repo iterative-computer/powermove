@@ -409,9 +409,14 @@ fn member(name: &str) -> Option<String> {
     let last = name.rsplit('.').next().filter(|n| !n.is_empty())?;
     let lines: Vec<&str> = API_DTS.lines().collect();
     let starts = |t: &str| {
-        t.strip_prefix("namespace ").or_else(|| t.strip_prefix("function ")).or_else(|| t.strip_prefix("interface "))
-            .or_else(|| t.strip_prefix("type ")).or_else(|| t.strip_prefix("const "))
-            .is_some_and(|r| r.starts_with(last) && r[last.len()..].starts_with([' ', '(', '<', ':', '{', '=']))
+        t.strip_prefix("namespace ")
+            .or_else(|| t.strip_prefix("function "))
+            .or_else(|| t.strip_prefix("interface "))
+            .or_else(|| t.strip_prefix("type "))
+            .or_else(|| t.strip_prefix("const "))
+            .is_some_and(|r| {
+                r.starts_with(last) && r[last.len()..].starts_with([' ', '(', '<', ':', '{', '='])
+            })
     };
     let mut out = vec![];
     for (i, line) in lines.iter().enumerate() {
@@ -422,7 +427,9 @@ fn member(name: &str) -> Option<String> {
         let mut top = i;
         while top > 0 && {
             let t = lines[top - 1].trim();
-            t.starts_with("/**") || t.starts_with('*') || t.starts_with("//") && !t.starts_with("// #topic")
+            t.starts_with("/**")
+                || t.starts_with('*')
+                || t.starts_with("//") && !t.starts_with("// #topic")
         } {
             top -= 1;
         }

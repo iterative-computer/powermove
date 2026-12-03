@@ -749,7 +749,8 @@ impl AgentSpeech {
             fps,
             pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held, mut tight, mut edges) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut kept, mut snapped, mut held, mut tight, mut edges) =
+            (vec![], vec![], vec![], vec![], vec![]);
         for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
             let Some(r) = r.as_array() else { continue };
             let at = r.len().saturating_sub(2);
@@ -815,7 +816,9 @@ impl AgentSpeech {
                 kept.push(json!([range[0], range[1]]));
             }
         }
-        Some(json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges}))
+        Some(
+            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges}),
+        )
     }
 }
 /// A join the cut gate put at the lowest point between words said in one

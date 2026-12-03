@@ -374,15 +374,29 @@ fn join_source(p: &Value, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
     let half = 0.5 / fps;
     let rate = rate_of(l);
     let layers = p["layers"].as_array()?;
-    let same = |n: &&Value| n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"];
+    let same = |n: &&Value| {
+        n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"]
+    };
     if edge_in {
         let at = from_of(l);
-        let n = layers.iter().filter(same).find(|n| (end_of(n) - at).abs() <= half)?;
-        Some((trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate_of(n), trim_of(l)))
+        let n = layers
+            .iter()
+            .filter(same)
+            .find(|n| (end_of(n) - at).abs() <= half)?;
+        Some((
+            trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate_of(n),
+            trim_of(l),
+        ))
     } else {
         let at = end_of(l);
-        let n = layers.iter().filter(same).find(|n| (from_of(n) - at).abs() <= half)?;
-        Some((trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate, trim_of(n)))
+        let n = layers
+            .iter()
+            .filter(same)
+            .find(|n| (from_of(n) - at).abs() <= half)?;
+        Some((
+            trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate,
+            trim_of(n),
+        ))
     }
 }
 
