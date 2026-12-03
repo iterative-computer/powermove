@@ -349,11 +349,27 @@ pub fn reading(
     let cues = p::cues(&words);
     // Who says each word (speaker separation on the file's own sound).
     let speakers = pm_transcribe::speakers::speakers(&words, &pcm, RATE);
+    // A gap whose sound was read again as a hole (above) and still has no
+    // words holds no speech the transcript missed: music, a b-roll bed, noise
+    // (w248: a 4.5 s music interlude between answers was held as "words the
+    // transcript missed" in every cut and reel).
+    let read_again = |g: &p::Gap| {
+        let (Some(a), Some(b)) = (g.sound.runs.first(), g.sound.runs.last()) else {
+            return false;
+        };
+        transcript.timing == "word" && holes.iter().take(MOST_HOLES).any(|h| h.start <= a.start + 1e-6 && b.end <= h.end + 1e-6)
+    };
     let gaps: Vec<Value> = gaps
         .iter()
         .map(|g| {
+            let again = read_again(g);
             let says = if g.sound.runs.is_empty() {
                 "quiet".to_owned()
+            } else if again {
+                format!(
+                    "{:.2} s of it sound at speaking level, read again with no words in it: music or noise, not speech",
+                    g.sound.seconds
+                )
             } else {
                 format!(
                     "{:.2} s of it sound at speaking level that no word explains",
@@ -361,7 +377,7 @@ pub fn reading(
                 )
             };
             json!({"afterWord": g.after_word, "beforeWord": g.before_word, "start": g.start, "end": g.end,
-                "quiet": g.sound.runs.is_empty(), "says": says,
+                "quiet": g.sound.runs.is_empty(), "says": says, "noSpeech": again,
                 "sound": g.sound.runs.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>()})
         })
         .collect();

@@ -740,7 +740,7 @@ interface DialogueCompact {
   recoveredWords: number;
   /** Words read again on their own sound (a dropped "n't", a word that looked misheard): what the transcript had, what is now in words, and why. */
   reheard?: { was: string; now: string; start: Seconds; end: Seconds; why: string }[];
-  /** [afterWord, beforeWord, start, end, "quiet" | "sound <s> s"]: gaps of 0.4 s or more. afterWord is the index of the word the gap follows (null before the first), beforeWord the word it ends at (tighten's `pauses: [{ after: afterWord, leave }]`). Sound in a gap is words the transcript missed: don't cut it as a pause. */
+  /** [afterWord, beforeWord, start, end, "quiet" | "sound <s> s" | "no speech, sound <s> s"]: gaps of 0.4 s or more. afterWord is the index of the word the gap follows (null before the first), beforeWord the word it ends at (tighten's `pauses: [{ after: afterWord, leave }]`). Sound in a gap is words the transcript missed: don't cut it as a pause. "no speech": the sound was read again and holds no words (music, a bed, noise); tighten trims it as dead air. */
   gaps: [number | null, number | null, Seconds, Seconds, string][];
   /** [word (null when heard with no word), text, start, end, "transcript" | "sound" | "sound, written as a word" | "sound, not written"]: times are where each sounds (a filler the aligner timed wrong is moved onto its sound: `relocated`). "sound, written as a word": the transcript wrote a hesitation as a word ("and uh follow" as "and I'll follow"); cutting that word index cuts the filler. "sound, not written": a hesitation the transcript dropped, heard among the speech and put into `words` as "uh" (`heardFillers` counts them); cut its index like any filler. */
   fillers: [number | null, string | null, Seconds, Seconds, "transcript" | "sound" | "sound, written as a word" | "sound, not written"][];
@@ -789,7 +789,7 @@ interface Dialogue {
   /** Word indices said over another voice (the speaker changes with no pause, or a word sits at the other voice's level): their times and speaker are a weak read. */
   overlapped?: number[];
   /** Each gap of 0.4 s or more: quiet, or sound at speaking level that no word explains (a word the transcript missed). Don't cut sound as a pause. `afterWord` is the index of the word the gap follows (null before the first word), `beforeWord` the word it ends at (null after the last): tighten's `pauses: [{ after: gap.afterWord, leave }]` sets its air. */
-  gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; sound: [Seconds, Seconds][] }[];
+  gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; /** its sound was read again with no words in it: music, a bed, noise, not missed speech (tighten trims it as dead air) */ noSpeech?: boolean; sound: [Seconds, Seconds][] }[];
   /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
   holes: { start: Seconds; end: Seconds; words: Word[] }[];
   /** Fillers, at the times they sound: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, a short word drawn out, or a short word whose sound is a level hum like this speaker's fillers: `note` says which word the transcript wrote). */

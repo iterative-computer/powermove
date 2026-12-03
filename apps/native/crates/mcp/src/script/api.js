@@ -2767,8 +2767,8 @@
       const out = {
         asset, words: tuples, lines,
         room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...(d.heardFillers ? { heardFillers: d.heardFillers } : {}), ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
-        // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
-        gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
+        // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound ("no speech": read again, no words).
+        gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `${g.noSpeech ? "no speech, sound" : "sound"} ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
         fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note?.startsWith("heard, not written") ? "sound, not written" : f.note ? "sound, written as a word" : f.by]),
         ...((d.relocated ?? []).length ? { relocated: d.relocated.map((r) => [r.word, r.text, c2(r.was[0]), c2(r.now[0]), c2(r.now[1])]) } : {}),
@@ -3629,9 +3629,12 @@
         // A blip under BLIP_SOUND (a "mm", a lip smack) in a long gap is no
         // missed word: the gap is trimmed, and its reason says what it held
         // (w233: a 1.7 s pause holding 0.11 s of voicing stayed in a reel).
-        if (!asked && gap >= deadAir && voiced >= 0.05 && voiced < BLIP_SOUND) {
+        // A gap the read heard again with no words in it (a music bed, b-roll
+        // sound, noise: `noSpeech`) holds no speech either: dead air (w248).
+        const noSpeech = L && !asked && gapAfter.get(L.i)?.noSpeech === true;
+        if (!asked && gap >= deadAir && voiced >= 0.05 && (voiced < BLIP_SOUND || noSpeech)) {
           plan.push({
-            asked: false, kind: "pause", reason: `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
+            asked: false, kind: "pause", reason: noSpeech ? `${sec(gap)} s with no speech (its ${voiced.toFixed(2)} s of sound read again with no words: music or noise)` : `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
             parts: null, exact: !!o.exact, a: la + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
