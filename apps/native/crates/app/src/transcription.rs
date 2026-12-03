@@ -677,6 +677,7 @@ fn transcribe_in_cloud(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_transcribe::store::catalog;
     fn model(id: &str) -> pm_transcribe::store::Model {
         catalog().into_iter().find(|m| m.id == id).unwrap()
     }
