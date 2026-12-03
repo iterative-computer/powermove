@@ -36,6 +36,8 @@ use std::{
 pub struct MediaDrop {
     pub at: f64,
     pub index: Option<usize>,
+    /// Tracks mode: optional target `(is_audio, lane)` under the pointer.
+    pub target_track: Option<(bool, u32)>,
     pub what: Dropped,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -395,6 +397,109 @@ impl WorkDragMapping {
     }
 }
 
+/// Start-of-drag track lane snapshot for vertical clip drags in Tracks mode.
+/// Mapping against the frozen start geometry prevents oscillation when a new
+/// track (V2, A2) appears or disappears mid-drag.
+#[derive(Clone, Debug)]
+struct TrackDragOrigin {
+    bands: Vec<(pm_panel_timeline::tracks::Area, usize, f64, f64)>,
+    grabbed: (pm_panel_timeline::tracks::Area, usize),
+    video_count: usize,
+    audio_count: usize,
+    captions_count: usize,
+    row_height: f64,
+}
+impl TrackDragOrigin {
+    fn delta_for(&self, content_y: f64) -> (pm_panel_timeline::tracks::LaneDelta, Option<String>) {
+        use pm_panel_timeline::tracks::{Area, LaneDelta};
+        let (area, start_lane) = self.grabbed;
+        let area_bands: Vec<(usize, f64, f64)> = self
+            .bands
+            .iter()
+            .filter(|(a, ..)| *a == area)
+            .map(|&(_, lane, top, bottom)| (lane, top, bottom))
+            .collect();
+        let Some(&(first_lane, first_top, _)) = area_bands.first() else {
+            return (LaneDelta::default(), None);
+        };
+        let &(_, _, last_bottom) = area_bands.last().unwrap();
+        let threshold = self.row_height * 0.25;
+        let target_lane = match area {
+            Area::Video => {
+                if content_y < first_top - threshold {
+                    self.video_count
+                } else if content_y >= last_bottom {
+                    0
+                } else {
+                    area_bands
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| content_y >= *top)
+                        .map_or(first_lane, |(lane, _, _)| *lane)
+                }
+            }
+            Area::Audio => {
+                if content_y > last_bottom + threshold {
+                    self.audio_count
+                } else if content_y < first_top {
+                    0
+                } else {
+                    area_bands
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| content_y >= *top)
+                        .map_or(first_lane, |(lane, _, _)| *lane)
+                }
+            }
+            Area::Captions => {
+                if content_y < first_top {
+                    self.captions_count.saturating_sub(1)
+                } else if content_y >= last_bottom {
+                    0
+                } else {
+                    area_bands
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| content_y >= *top)
+                        .map_or(first_lane, |(lane, _, _)| *lane)
+                }
+            }
+        };
+        let diff = target_lane as isize - start_lane as isize;
+        let delta = match area {
+            Area::Video => LaneDelta {
+                video: diff,
+                ..Default::default()
+            },
+            Area::Audio => LaneDelta {
+                audio: diff,
+                ..Default::default()
+            },
+            Area::Captions => LaneDelta {
+                captions: diff,
+                ..Default::default()
+            },
+        };
+        let pill = (diff != 0).then(|| {
+            let prefix = match area {
+                Area::Video => "V",
+                Area::Audio => "A",
+                Area::Captions => "C",
+            };
+            let is_new = match area {
+                Area::Video => target_lane >= self.video_count,
+                Area::Audio => target_lane >= self.audio_count,
+                Area::Captions => false,
+            };
+            if is_new {
+                format!("+ {prefix}{} (New Track)", target_lane + 1)
+            } else {
+                format!("{prefix}{}", target_lane + 1)
+            }
+        });
+        (delta, pill)
+    }
+}
 struct TransitionDrag {
     layer: String,
     edge: String,
@@ -439,6 +544,8 @@ enum Gesture {
         quick_limits: Vec<(f64, f64)>,
         /// A handle drag: its key's `(layer_from, key_id, side)`.
         handle: Option<(f64, String, pm_kernel::commands::keyframes::EaseSide)>,
+        /// Tracks mode: frozen start-of-drag track lanes for vertical moves.
+        track_drag: Option<TrackDragOrigin>,
     },
     /// A ruler scrub and the frame time it last sought.
     Scrub {
@@ -658,6 +765,8 @@ pub struct TimelineSurface {
     media_over: Option<Point<Pixels>>,
     /// An effect from the Effects panel over the timeline: the pointer.
     effect_over: Option<Point<Pixels>>,
+    /// Tracks mode: live target-track badge shown beside pointer during a vertical clip drag.
+    track_pill: Option<(String, f64, f64)>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
 /// How often a growing render bar is read again (PM-431).
@@ -794,6 +903,7 @@ impl TimelineSurface {
             tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
             media_over: None,
             effect_over: None,
+            track_pill: None,
             late: None,
         };
         cx.on_release(|s, cx| {
@@ -1167,11 +1277,11 @@ impl TimelineSurface {
             });
         }
     }
-    /// Escape also leaves the split tool, even when no pointer gesture is active.
+    /// Escape leaves any non-Selection edit tool, even when no pointer gesture is active.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
         let cancelled = self.cancel_pointer_gesture(cx);
         self.suppress_left_up |= cancelled;
-        if self.tool.get() != EditTool::Split {
+        if self.tool.get() == EditTool::Selection {
             return cancelled;
         }
         self.command("timeline.tool:selection", 0., None, false, cx);
@@ -1192,6 +1302,7 @@ impl TimelineSurface {
     fn cancel_pointer_gesture(&mut self, cx: &mut Context<Self>) -> bool {
         self.pointer_timeout = None;
         self.row_scroll = None;
+        self.track_pill = None;
         let cancelled_audio = self.audio_cancel(cx);
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         let before_view = self.gesture_view.take();
@@ -2776,9 +2887,13 @@ impl TimelineSurface {
         (f32::from(at.x) as f64, f32::from(at.y) as f64)
     }
     /// Where media dropped at `position` lands: the frame under the pointer
-    /// (the layer column counts as the first time shown), and its place in
-    /// the stack ([`Scene::drop_before`], v1.2.0's rule).
-    fn media_slot(&self, position: Point<Pixels>) -> (f64, Option<usize>, f64) {
+    /// (the layer column counts as the first time shown), its place in
+    /// the stack ([`Scene::drop_before`], v1.2.0's rule), visual indicator
+    /// `(top_y, band_height_opt)`, and in Tracks mode the target `(is_audio, lane)`.
+    fn media_slot(
+        &self,
+        position: Point<Pixels>,
+    ) -> (f64, Option<usize>, f64, Option<f64>, Option<(bool, u32)>) {
         let (x, y) = self.local(position);
         let at = frame_time(
             &self.model,
@@ -2786,6 +2901,49 @@ impl TimelineSurface {
         );
         let ruler = self.tokens.metrics.ruler as f64;
         let content = y.max(ruler) - ruler + self.view.scroll_y;
+        if self.model.mode == TimelineMode::Tracks
+            && let Some(scene) = self.scene.as_ref()
+        {
+            use pm_panel_timeline::tracks::Area;
+            let bands = scene.track_bands();
+            if !bands.is_empty() {
+                let layout = self.model.track_layout();
+                if let Some(&(area, lane, top, bottom)) =
+                    bands.iter().find(|&&(_, _, t, b)| content >= t && content < b)
+                {
+                    let target = match area {
+                        Area::Video => Some((false, lane as u32)),
+                        Area::Audio => Some((true, lane as u32)),
+                        Area::Captions => None,
+                    };
+                    return (
+                        at,
+                        None,
+                        ruler + top - self.view.scroll_y,
+                        Some((bottom - top).max(2.)),
+                        target,
+                    );
+                }
+                let last_bottom = bands.last().map_or(0., |b| b.3);
+                if content >= last_bottom {
+                    // Below the bottommost track: target a new Audio track if audio
+                    // exists, else V1/new track at the bottom.
+                    let target = if layout.audio > 0 {
+                        Some((true, layout.audio as u32))
+                    } else {
+                        Some((false, layout.video as u32))
+                    };
+                    return (
+                        at,
+                        None,
+                        ruler + last_bottom - self.view.scroll_y,
+                        None,
+                        target,
+                    );
+                }
+            }
+            return (at, None, ruler, None, Some((false, 0)));
+        }
         let layers = self.model.index.layers.len();
         let (index, top) = match self.scene.as_ref().map(|s| (s.drop_before(content), s)) {
             Some((pm_panel_timeline::render::DropSlot::Top, _)) | None => (Some(0), 0.),
@@ -2801,7 +2959,7 @@ impl TimelineSurface {
                 (Some(layers), scene.content_height())
             }
         };
-        (at, index, ruler + top - self.view.scroll_y)
+        (at, index, ruler + top - self.view.scroll_y, None, None)
     }
     fn media_moved(&mut self, bounds: Bounds<Pixels>, at: Point<Pixels>, cx: &mut Context<Self>) {
         let over = bounds.contains(&at).then_some(at);
@@ -2959,8 +3117,16 @@ impl TimelineSurface {
     }
     fn drop_media(&mut self, what: Dropped, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.media_over = None;
-        let (at, index, _) = self.media_slot(position);
-        self.delegate.drop_media(MediaDrop { at, index, what }, cx);
+        let (at, index, _, _, target_track) = self.media_slot(position);
+        self.delegate.drop_media(
+            MediaDrop {
+                at,
+                index,
+                target_track,
+                what,
+            },
+            cx,
+        );
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
@@ -4227,6 +4393,7 @@ impl TimelineSurface {
             acquire_tolerance: radius,
             release_tolerance: radius,
             playhead: self.delegate.time(cx),
+            lane_delta: Default::default(),
         }
     }
     /// Electron strip/scrub crossing radius in seconds, at any zoom.
@@ -4650,6 +4817,27 @@ impl TimelineSurface {
                     pm_mcp::coedit::touch_field(&self.project, &id, true);
                     self.agent_drag_touch = Some(id);
                 }
+                let track_drag = (self.model.mode == TimelineMode::Tracks
+                    && matches!(spec, Spec::Layers | Spec::Duplicate))
+                .then(|| {
+                    let bands = self.scene.as_ref()?.track_bands();
+                    let layout = self.model.track_layout();
+                    let grabbed_id = self
+                        .focused_layer
+                        .as_ref()
+                        .map(|(_, _, id)| id.as_str())
+                        .or_else(|| self.model.selection.layers().first().map(String::as_str))?;
+                    let item = layout.item(grabbed_id)?;
+                    Some(TrackDragOrigin {
+                        bands,
+                        grabbed: (item.area, item.lane),
+                        video_count: layout.video,
+                        audio_count: layout.audio,
+                        captions_count: layout.captions,
+                        row_height: self.tokens.metrics.track_row as f64,
+                    })
+                })
+                .flatten();
                 self.queue.push_back(Job::Begin(spec, time));
                 self.drag_scene = self.scene.clone().map(|scene| (scene, self.model.index.clone()));
                 self.gesture = Gesture::Dragging {
@@ -4663,6 +4851,7 @@ impl TimelineSurface {
                     quick,
                     quick_limits,
                     handle,
+                    track_drag,
                 };
             }
             _ => {}
@@ -4679,6 +4868,7 @@ impl TimelineSurface {
                 quick,
                 quick_limits,
                 handle,
+                track_drag,
             } => {
                 if let Some((at, total, _)) = quick {
                     *at = event.position;
@@ -4717,16 +4907,28 @@ impl TimelineSurface {
                         )
                     }
                 });
-                let (origin, proedit, keys, work, marker_origin_time, handle) = (
+                let (origin, proedit, keys, work, marker_origin_time, handle, track_drag) = (
                     *origin,
                     *proedit,
                     *keys,
                     *work,
                     *marker_origin_time,
                     handle.clone(),
+                    track_drag.clone(),
                 );
                 let mut sample = self.sample(origin, event.position, event.modifiers, cx);
                 let (lx, ly) = self.local(event.position);
+                if let Some(drag) = track_drag.as_ref() {
+                    let content_y = ly - self.tokens.metrics.ruler as f64 + self.view.scroll_y;
+                    let (lane_delta, pill) = drag.delta_for(content_y);
+                    sample.lane_delta = lane_delta;
+                    let next_pill = pill.map(|text| (text, lx, ly));
+                    if self.track_pill != next_pill {
+                        self.track_pill = next_pill;
+                        cx.notify();
+                    }
+                    self.autoscroll_rows(event.position, cx);
+                }
                 if let Some(work) = work {
                     sample.time_delta =
                         work.delta(lx, f32::from(event.position.x - origin.x) as f64);
@@ -4978,6 +5180,7 @@ impl TimelineSurface {
         self.transform = None;
         self.graph_active_handle = None;
         self.readout = None;
+        self.track_pill = None;
         match std::mem::replace(&mut self.gesture, Gesture::Idle) {
             Gesture::Idle => return false,
             Gesture::Transition(drag) => {
@@ -5262,11 +5465,17 @@ impl TimelineSurface {
         // the playhead, Paste, Remove All, Separate Dimensions).
         let mut column_track = None;
         if x < self.view.layer_column {
-            let row = self
+            let hit = self
                 .scene
                 .as_ref()
-                .and_then(|s| s.row_at(y - ruler + self.view.scroll_y))
-                .and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
+                .and_then(|s| s.row_at(y - ruler + self.view.scroll_y));
+            if let Some(hit) = hit
+                && let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&hit.id)
+            {
+                self.track_header_menu(area, lane, window, cx);
+                return;
+            }
+            let row = hit.and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
             match row {
                 Some(RowId::Layer(id)) => {
                     self.layer_menu(id, window, cx);
@@ -5292,6 +5501,7 @@ impl TimelineSurface {
                 serde_json::json!({"kind":kind,"layerId":layer,"time":time}),
             )]
         };
+        let mut track_gap: Option<(pm_panel_timeline::tracks::Area, usize, f64)> = None;
         let context = if let Some(track) = column_track {
             track
         } else if y < ruler {
@@ -5335,11 +5545,18 @@ impl TimelineSurface {
             self.layer_menu(layer, window, cx);
             return;
         } else {
-            let row = self
+            let hit = self
                 .scene
                 .as_ref()
-                .and_then(|s| s.row_at(y - ruler + self.view.scroll_y))
-                .and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
+                .and_then(|s| s.row_at(y - ruler + self.view.scroll_y));
+            if self.model.mode == TimelineMode::Tracks
+                && let Some(hit) = hit
+                && let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&hit.id)
+                && self.model.track_gap(area, lane, time).is_some()
+            {
+                track_gap = Some((area, lane, time));
+            }
+            let row = hit.and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
             match row {
                 Some(RowId::Property { layer_id, channel }) => MenuContext::Track {
                     layer: layer_id,
@@ -5377,7 +5594,7 @@ impl TimelineSurface {
         // numbers them with (submenu rows counted, in order).
         let mut commands: std::collections::HashMap<usize, String> = Default::default();
         let mut next = rows.len();
-        let mut host_row = |rows: &mut Vec<serde_json::Value>, row: serde_json::Value| {
+        let mut host_row = |rows: &mut Vec<serde_json::Value>, row: serde_json::Value| -> usize {
             let at = next;
             next += 1;
             if let Some(command) = row["command"].as_str() {
@@ -5390,11 +5607,22 @@ impl TimelineSurface {
                 next += 1;
             }
             rows.push(row);
+            at
         };
         let preset_index = matches!(context, MenuContext::Track { .. }).then_some(ids.len());
         if preset_index.is_some() {
             host_row(&mut rows, serde_json::json!({"id":"saveAnimationPreset","label":"Save Animation Preset…"}));
         }
+        let gap_index = if track_gap.is_some() {
+            let at = host_row(
+                &mut rows,
+                serde_json::json!({"id":"closeGap","label":"Ripple Delete Gap"}),
+            );
+            host_row(&mut rows, serde_json::json!({"separator":true}));
+            Some(at)
+        } else {
+            None
+        };
         if matches!(context, MenuContext::Empty) {
             host_row(&mut rows, empty_new_menu());
             host_row(&mut rows, serde_json::json!({
@@ -5417,6 +5645,22 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
+                if index.is_some()
+                    && index == gap_index
+                    && let Some((area, lane, click_time)) = track_gap
+                {
+                    let _ = weak.update(cx, |s, cx| {
+                        match s.model.ripple_delete_gap(area, lane, click_time) {
+                            Ok(plan) if !plan.calls.is_empty() => {
+                                s.queue.push_back(Job::Apply(plan));
+                                s.pump(cx);
+                            }
+                            Err(err) => s.delegate.report(err.to_string(), cx),
+                            _ => {}
+                        }
+                    });
+                    return;
+                }
                 if index.is_some() && index == preset_index && matches!(context, MenuContext::Track { .. }) {
                     let _ = weak.update(cx, |s, cx| {
                         s.delegate.run(
@@ -5440,6 +5684,167 @@ impl TimelineSurface {
                     return;
                 };
                 let _ = weak.update(cx, |s, cx| s.choose_menu(context, action, cx));
+            }),
+        );
+    }
+    /// Right-click context menu on a Tracks-mode header (`V1`, `A1`, `C1`).
+    fn track_header_menu(
+        &mut self,
+        area: pm_panel_timeline::tracks::Area,
+        lane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use pm_panel_timeline::tracks::Area;
+        use serde_json::json;
+        let layout = self.model.track_layout();
+        let clips: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == area && i.lane == lane)
+            .filter_map(|i| self.model.index.layer(&i.id))
+            .collect();
+        let prefix = match area {
+            Area::Video => "V",
+            Area::Audio => "A",
+            Area::Captions => "C",
+        };
+        let track_name = format!("{prefix}{}", lane + 1);
+        let header = match clips.len() {
+            0 => format!("{track_name} — Empty"),
+            1 => format!("{track_name} — 1 clip"),
+            n => format!("{track_name} — {n} clips"),
+        };
+        let empty = clips.is_empty();
+        let has_unlocked = clips.iter().any(|l| !l.effectively_locked);
+        let locked = !empty && clips.iter().all(|l| l.effectively_locked);
+        let solo = !empty && clips.iter().all(|l| l.solo);
+        let enabled = clips.iter().all(|l| l.visible);
+        let can_open = self.model.rows().iter().any(|row| {
+            matches!(
+                &row.id,
+                RowId::Property { layer_id, .. } | RowId::Path { layer_id, .. }
+                    if layout
+                        .item(layer_id)
+                        .is_some_and(|item| item.area == area && item.lane == lane)
+            )
+        });
+        let collapsed = self.model.track_collapsed(area, lane);
+
+        let mut rows: Vec<serde_json::Value> = vec![json!({"header": true, "label": header})];
+        let mut actions: Vec<Option<&'static str>> = vec![None];
+        let push = |rows: &mut Vec<serde_json::Value>,
+                    actions: &mut Vec<Option<&'static str>>,
+                    id: &'static str,
+                    label: &str,
+                    enabled_item: bool| {
+            rows.push(json!({"id": id, "label": label, "disabled": !enabled_item}));
+            actions.push(Some(id));
+        };
+        push(&mut rows, &mut actions, "select", "Select All Clips on Track", !empty);
+        let toggle_label = if area == Area::Audio {
+            if enabled { "Mute Track" } else { "Unmute Track" }
+        } else if enabled {
+            "Hide Track"
+        } else {
+            "Show Track"
+        };
+        push(&mut rows, &mut actions, "toggle", toggle_label, has_unlocked);
+        push(
+            &mut rows,
+            &mut actions,
+            "solo",
+            if solo { "Unsolo Track" } else { "Solo Track" },
+            has_unlocked,
+        );
+        push(
+            &mut rows,
+            &mut actions,
+            "lock",
+            if locked { "Unlock Track" } else { "Lock Track" },
+            !empty,
+        );
+        if can_open {
+            push(
+                &mut rows,
+                &mut actions,
+                "disclosure",
+                if collapsed {
+                    "Expand Properties"
+                } else {
+                    "Collapse Properties"
+                },
+                true,
+            );
+        }
+        rows.push(json!({"separator": true}));
+        actions.push(None);
+        push(
+            &mut rows,
+            &mut actions,
+            "delete",
+            "Delete All Clips on Track",
+            has_unlocked,
+        );
+
+        let weak = cx.entity().downgrade();
+        let time = self.delegate.time(cx);
+        let track_id = json!(["track", format!("{area:?}"), lane]).to_string();
+        self.delegate.menu(
+            rows,
+            window,
+            cx,
+            Box::new(move |index, cx| {
+                let Some(action) = index.and_then(|i| actions.get(i)).copied().flatten() else {
+                    return;
+                };
+                let _ = weak.update(cx, |s, cx| match action {
+                    "select" => {
+                        let mut model = (*s.model).clone();
+                        let plan = model.track_select(area, lane, Mods::default());
+                        s.queue.push_back(Job::Apply(plan));
+                        s.pump(cx);
+                    }
+                    "toggle" | "solo" | "lock" => {
+                        let switch = match action {
+                            "toggle" => {
+                                if area == Area::Audio {
+                                    "mute"
+                                } else {
+                                    "visibility"
+                                }
+                            }
+                            other => other,
+                        };
+                        match s.model.track_switch(area, lane, switch, time) {
+                            Ok(plan) if !plan.calls.is_empty() => {
+                                s.queue.push_back(Job::Apply(plan));
+                                s.pump(cx);
+                            }
+                            Err(err) => s.delegate.report(err.to_string(), cx),
+                            _ => {}
+                        }
+                    }
+                    "disclosure" => {
+                        if let Some(runtime) = s.outline_runtime.upgrade() {
+                            let _ = runtime.timeline_action(json!({
+                                "type": "disclosure",
+                                "id": track_id,
+                                "open": collapsed,
+                                "all": false,
+                            }));
+                        }
+                    }
+                    "delete" => match s.model.delete_track_clips(area, lane, time) {
+                        Ok(plan) if !plan.calls.is_empty() => {
+                            s.queue.push_back(Job::Apply(plan));
+                            s.pump(cx);
+                        }
+                        Err(err) => s.delegate.report(err.to_string(), cx),
+                        _ => {}
+                    },
+                    _ => {}
+                });
             }),
         );
     }
@@ -5903,13 +6308,18 @@ impl TimelineSurface {
             } else {
                 CursorStyle::OpenHand
             }
-        } else if let Some((id, Some(_))) = &clip
+        } else if let Some((id, edge)) = &clip
                 // A locked layer's ends offer no trim.
                 && !self.frame.as_ref().is_some_and(|f| {
                     f.ops.iter().any(|o| {
                         o.id.strip_prefix("clip:") == Some(id.as_str()) && o.detail["cursor"] == "notAllowed"
                     })
                 })
+                && (edge.is_some()
+                    || matches!(
+                        self.tool.get(),
+                        EditTool::Ripple | EditTool::Roll | EditTool::Slip | EditTool::Slide
+                    ))
         {
             CursorStyle::ResizeLeftRight
         } else if clip.as_ref().is_some_and(|(id, _)| {
@@ -7254,25 +7664,38 @@ impl Render for TimelineSurface {
                 .border_color(rgb(accent))
         });
         let landing = self.media_over.filter(|_| !empty).map(|position| {
-            let (at, _, y) = self.media_slot(position);
+            let (at, _, y, band_h, _) = self.media_slot(position);
             let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
             let (width, height) = (self.bounds.size.width, self.bounds.size.height);
-            let accent = rgb(self.tokens.colors.accent);
-            [
+            let accent = self.tokens.colors.accent;
+            let track_cue = if let Some(h) = band_h {
+                div()
+                    .absolute()
+                    .left(px(self.view.layer_column as f32))
+                    .top(px(y as f32))
+                    .w(width - px(self.view.layer_column as f32))
+                    .h(px(h as f32))
+                    .bg(rgba((accent << 8) | 0x22))
+                    .border(px(self.tokens.metrics.border))
+                    .border_color(rgb(accent))
+            } else {
                 div()
                     .absolute()
                     .left(px(self.view.layer_column as f32))
                     .top(px(y as f32 - 1.))
                     .w(width - px(self.view.layer_column as f32))
                     .h(px(2.))
-                    .bg(accent),
+                    .bg(rgb(accent))
+            };
+            [
+                track_cue,
                 div()
                     .absolute()
                     .left(px(x as f32))
                     .top(px(self.tokens.metrics.ruler))
                     .w(px(1.))
                     .h(height - px(self.tokens.metrics.ruler))
-                    .bg(accent),
+                    .bg(rgb(accent)),
             ]
         });
         // v1's reorder cue: an accent line with a dot at its depth, or a
@@ -7513,7 +7936,7 @@ impl Render for TimelineSurface {
                     cx.stop_propagation();
                     s.effect_over = None;
                     if let Some(reason) = s.transition_drop_refusal(definition,window.mouse_position()) { s.delegate.report(reason,cx); return; }
-                    let (x, y) = s.local(window.mouse_position());
+                    let (x, _y) = s.local(window.mouse_position());
                     let transition = definition.starts_with("transition:");
                     let (layer, edge, across) = if definition.starts_with("transition:") {
                         s.transition_target(window.mouse_position())
@@ -7944,8 +8367,51 @@ impl Render for TimelineSurface {
                                     .border_color(rgb(tokens.colors.secondary)),
                             );
                         }
-                        if let Some(surface) = this.upgrade() {
-                            let surface = surface.read(cx);
+                        if let Some(surface_handle) = this.upgrade() {
+                            let pill = {
+                                let surface = surface_handle.read(cx);
+                                surface.track_pill.as_ref().map(|(label, lx, ly)| {
+                                    (label.clone(), *lx, *ly, surface.view.layer_column)
+                                })
+                            };
+                            if let Some((label, lx, ly, layer_column)) = pill {
+                                let runs = [TextRun {
+                                    len: label.len(),
+                                    font: window.text_style().font(),
+                                    color: rgb_to_hsla(rgb(tokens.colors.text)),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                    letter_spacing: None,
+                                }];
+                                let text = window.text_system().shape_line(
+                                    label.into(),
+                                    px(tokens.typography.minimum),
+                                    &runs,
+                                );
+                                let pill_w = (f32::from(text.width) + 12.).max(32.);
+                                let pill_h = 20f32;
+                                let x = (lx as f32 + 14.)
+                                    .clamp(layer_column as f32 + 4., (f32::from(bounds.size.width) - pill_w - 4.).max(4.));
+                                let y = (ly as f32 - pill_h - 6.).max(2.);
+                                let pos = bounds.origin + point(px(x), px(y));
+                                window.paint_quad(
+                                    PaintQuad::new(Bounds::new(pos, size(px(pill_w), px(pill_h))))
+                                        .background(rgb(tokens.colors.floating))
+                                        .border_widths(tokens.metrics.border)
+                                        .border_color(rgb(tokens.colors.accent))
+                                        .corner_radii(px(tokens.metrics.control_radius)),
+                                );
+                                let _ = text.paint(
+                                    pos + point(px(6.), px(2.)),
+                                    px(16.),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            let surface = surface_handle.read(cx);
                             if let Some((id, at, cut_x)) = surface.split_preview(cx) {
                                 // An explicit foreground paint layer keeps these hairlines
                                 // above the independently composited clip fills.

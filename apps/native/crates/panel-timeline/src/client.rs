@@ -618,13 +618,13 @@ impl TimelineClient {
         {
             return Err(ClientError::ConcurrentRelativeGesture);
         }
-        let commands = drag.commands(sample)?;
+        let body = drag.step_body(sample)?;
         let id = *id;
         let ack = self
             .call(
                 GestureCall::Step {
                     gesture: id,
-                    body: WriteBody::Commands(commands),
+                    body,
                     replace: true,
                 }
                 .into(),

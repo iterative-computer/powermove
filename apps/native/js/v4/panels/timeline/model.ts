@@ -118,6 +118,12 @@ export interface TrackRow extends RowBase {
   summary?: string;
   audio: boolean;
   enabled: boolean;
+  /** Every clip on this track is soloed. */
+  solo?: boolean;
+  /** True when the track currently holds no clips (e.g. an empty V1 under V2). */
+  empty?: boolean;
+  /** First Audio track directly beneath Video/Captions tracks (V/A divider). */
+  sectionStart?: boolean;
   /** The lane has property rows to show; without it no chevron is drawn. */
   canOpen: boolean;
   expanded: boolean;
