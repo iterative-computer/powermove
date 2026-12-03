@@ -640,7 +640,9 @@
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
-        if (visual && o.shots !== false) {
+        // Shots (frames sampled across the file, seconds of decoding) only
+        // when asked for: pm.media.shots, or { shots: true }.
+        if (visual && o.shots === true) {
           try { shots = shotsOf(m); } catch { shots = []; }
         }
         const width = v?.width ?? 0, height = v?.height ?? 0, rotation = v?.rotation ?? 0;
@@ -1154,7 +1156,10 @@
         const edge = !L || !R;
         const leave = asked ? asked.leave : edge ? between : fallback;
         const voiced = L && !asked ? (gapAfter.get(L.i)?.sound ?? []).reduce((n, [x, y]) => n + y - x, 0) : 0;
-        if (!asked && gap >= deadAir && voiced >= 0.2) {
+        // A gap the dialogue read hears speaking-level sound in (words the
+        // transcript missed, a laugh) is never trimmed as a pause, however
+        // short: it goes to review.
+        if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           plan.push({

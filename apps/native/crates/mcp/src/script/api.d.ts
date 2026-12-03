@@ -295,7 +295,7 @@ declare namespace pm {
 
   // #topic media
   namespace media {
-    /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. A long transcript with dialogue can pass the 16 KB a script returns: return the parts you need, or pm.media.words for compact words (pm.result reads an oversized return). */
+    /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, thumbnails, and shots with a frame each when asked (shots: true; seconds of decoding). Runs in parallel; a second call on the same files answers at once. A long transcript with dialogue can pass the 16 KB a script returns: return the parts you need, or pm.media.words for compact words (pm.result reads an oversized return). */
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
