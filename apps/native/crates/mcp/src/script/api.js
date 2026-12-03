@@ -2153,9 +2153,22 @@
       if (typeof id !== "string") return;
       try { video({ operation: "settle_held", heldIds: [id] }); } catch { /* settled already */ }
     };
+    // Each item and option carries the composition it is held in (w241: an
+    // option read from a reel's composition and applied from Main cut Main's
+    // clip, and dismissing it threw): apply and dismiss act there.
     const heldList = (composition) => {
-      const t = call("get_timeline", { limit: 1, cuts: true, ...(composition ? { compositionId: composition } : {}) });
-      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, ...(h.options ? { options: h.options.map((o) => ({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => ({ ...o, held: h.id })) } : {}) }));
+      const comp = composition ? pm.ids.composition(composition) : currentCompId();
+      if (comp !== currentCompId()) return makePm(comp).cuts.held();
+      const t = call("get_timeline", { limit: 1, cuts: true });
+      const tag = (o) => ({ ...o, held: o.held ?? null, composition: comp });
+      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, ...(h.options ? { options: h.options.map((o) => tag({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
+    };
+    // The composition a held id is kept in: this one first, then the others.
+    const heldHome = (id) => {
+      const has = (comp) => (call("get_timeline", { limit: 1, cuts: true, ...(comp ? { compositionId: comp } : {}) }).held ?? []).some((h) => h.id === id);
+      const here = currentCompId();
+      if (has()) return here;
+      return compositions().map((c) => c.id).find((c) => c !== here && has(c)) ?? null;
     };
     // Every review item that leaves a cut undone (held by the gate or put
     // back by listening, too short to cut, a gap with sound in it) is kept
@@ -2187,7 +2200,8 @@
         const id = r.held?.[k];
         if (!id) return;
         x.it.held = id;
-        for (const o of [...(x.it.options ?? []), ...(x.it.alternatives ?? [])]) o.held = id;
+        const comp = currentCompId();
+        for (const o of [...(x.it.options ?? []), ...(x.it.alternatives ?? [])]) { o.held = id; o.composition = comp; }
       });
     };
 
@@ -4856,12 +4870,28 @@
           return video({ operation: "record_cut", layerId: clip, notes: [note] }).cutId;
         },
         adjust: async (id, o) => withReflow(await adjustCut(id, o)),
-        apply: async (option) => withReflow(await applyOption(option)),
+        // A held option applies in the composition it is held in, whichever
+        // is current (w241).
+        apply: async (option) => {
+          const home = isObj(option) ? (typeof option.composition === "string" && compositions().some((c) => c.id === option.composition) ? option.composition : typeof option.held === "string" ? heldHome(option.held) : null) : null;
+          if (home && home !== currentCompId()) return { ...(await makePm(home).cuts.apply({ ...option, composition: home })), composition: home };
+          return { ...(await withReflow(await applyOption(option))), composition: currentCompId() };
+        },
         held: async (composition) => heldList(composition),
+        // Each id is dismissed in the composition that holds it.
         dismiss: async (ids) => {
-          const list = (Array.isArray(ids) ? ids : [ids]).filter((x) => typeof x === "string" && x);
+          const list = (Array.isArray(ids) ? ids : [ids]).map((x) => (isObj(x) && typeof x.id === "string" ? x.id : x)).filter((x) => typeof x === "string" && x);
           if (!list.length) fail("pm.cuts.dismiss(id | ids): give held ids from pm.cuts.held(); a dismissed one stays as it plays.");
-          return { dismissed: video({ operation: "settle_held", heldIds: list }).settled ?? [] };
+          const by = new Map(), missing = [];
+          for (const id of list) {
+            const home = heldHome(id);
+            if (home === null) { missing.push(id); continue; }
+            by.set(home, [...(by.get(home) ?? []), id]);
+          }
+          if (!by.size) fail(`pm.cuts.dismiss: no composition holds ${missing.join(", ")} (settled or dismissed already). pm.cuts.held(composition) lists what is held.`);
+          const dismissed = [];
+          for (const [comp, heldIds] of by) dismissed.push(...(call("edit_video", { operation: "settle_held", heldIds, compositionId: comp }).clip?.settled ?? []));
+          return { dismissed, ...(missing.length ? { already: missing } : {}) };
         },
         restore: async (id) => {
           if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");

@@ -3380,3 +3380,57 @@ fn an_adjusted_cut_keeps_its_words_and_reason() {
     assert_eq!(r["after"][2], true, "{r}");
     assert_eq!(r["adj"][1], "asking, said twice", "{r}");
 }
+
+/// w241: held cuts carry their composition. Read from a reel while Main is
+/// open, three options applied in a row (earliest first, so each later one
+/// must map through the cuts before it) cut the reel's clip exactly where
+/// their source ranges say, Main is untouched, and dismiss settles a held id
+/// in the composition that holds it.
+#[test]
+fn held_cuts_apply_and_dismiss_in_their_own_composition() {
+    let f = Fixture::new();
+    let reel = f.script(
+        &json!([]),
+        "const id = await pm.compositions.add({ name: \"Reel\", width: 1080, height: 1920, duration: 30 });\n\
+         const clips = await pm.compositions.with(id, (p) => p.timeline.assemble([{ media: pm.ids.media(\"a\"), in: 10, out: 40 }]));\n\
+         return { id, clip: clips[0] } as unknown as Json;",
+    );
+    let (comp, clip) = (reel["id"].as_str().unwrap().to_owned(), reel["clip"].as_str().unwrap().to_owned());
+    let item = |a: f64, b: f64, w: &str| {
+        json!({"kind":"filler","reason":w,"text":w,"words":null,"source":[a,b],"why":"held for the test",
+            "options":[{"take":format!("{w} only"),"source":[a,b],"exact":true,"asset":"a","kind":"filler","reason":w}]})
+    };
+    let mut s = f.session();
+    let held = ok(s.call("edit_video", json!({"operation":"hold","compositionId":comp,"layerId":clip,
+        "items":[item(12.0, 12.4, "uh"), item(15.0, 15.6, "um"), item(20.0, 20.3, "like"), item(25.0, 25.2, "er")]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_eq!(held["clip"]["held"].as_array().map(Vec::len), Some(4), "{held}");
+    // Main is the open composition throughout.
+    let r = f.script(
+        &json!([]),
+        &format!(
+            "const reel = pm.ids.composition({comp:?});\n\
+             const items = await pm.cuts.held(reel);\n\
+             const applied = [];\n\
+             for (const h of items.slice(0, 3)) applied.push(await pm.cuts.apply(h.options![0]));\n\
+             const dismissed = await pm.cuts.dismiss(items[3].id);\n\
+             const cuts = await pm.compositions.with(reel, (p) => p.cuts.list());\n\
+             return {{ items, applied, dismissed, cuts: cuts.map((c) => c.source), main: (await pm.cuts.list()).length, left: (await pm.cuts.held(reel)).length }} as unknown as Json;"
+        ),
+    );
+    assert!(r["items"].as_array().unwrap().iter().all(|h| h["composition"] == comp.as_str() && h["options"][0]["composition"] == comp.as_str()), "{r}");
+    for (k, x) in r["applied"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(x["applied"], true, "{k}: {r}");
+        assert_eq!(x["composition"], comp.as_str(), "{k}: {r}");
+    }
+    let want = [(12.0, 12.4), (15.0, 15.6), (20.0, 20.3)];
+    let cuts = r["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 3, "{r}");
+    for (c, (a, b)) in cuts.iter().zip(want) {
+        // Exactly where asked, to the frame (cuts sit on whole frames).
+        assert!((num(&c[0]) - a).abs() <= 0.5 / 30. + 1e-3 && (num(&c[1]) - b).abs() <= 0.5 / 30. + 1e-3, "{c} vs {a}–{b}: {r}");
+    }
+    assert_eq!(r["main"], 0, "Main untouched: {r}");
+    assert_eq!(r["dismissed"]["dismissed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["left"], 0, "{r}");
+}
