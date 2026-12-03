@@ -236,10 +236,13 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
         result(session.call("start_session", json!({"prompt":"Corpus project workflow"})));
         for tool in ["get_project_state", "get_timeline"] {
             let mut actual = result(session.call(tool, json!({})));
-            // Keep the historical digest comparison; composition discovery is
-            // additive and covered by composition_target integration tests.
+            // Keep the historical digest comparison; composition discovery
+            // and the project's own id and name are additive and covered by
+            // composition_target integration tests.
             if tool == "get_project_state" {
-                actual.as_object_mut().unwrap().remove("compositions");
+                for added in ["compositions", "projectId", "projectName"] {
+                    actual.as_object_mut().unwrap().remove(added);
+                }
             }
             let mut child = Process::new("node")
                 .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/source-pairs.mjs"))
@@ -266,6 +269,13 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
             );
             let mut expected: Value = serde_json::from_slice(&output.stdout).unwrap();
             if tool == "get_project_state" {
+                // v1 labelled the project's id and name as the composition's;
+                // a read now names the open composition (projectId and
+                // projectName carry the project's).
+                assert_eq!(actual["composition"]["id"], before["compId"]);
+                assert_eq!(actual["composition"]["name"], before["compName"]);
+                expected["composition"]["id"] = before["compId"].clone();
+                expected["composition"]["name"] = before["compName"].clone();
                 let operations = expected["availableOperations"].as_array_mut().unwrap();
                 let index = operations
                     .iter()
