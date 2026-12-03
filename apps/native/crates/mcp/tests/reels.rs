@@ -3525,3 +3525,67 @@ fn a_dip_snap_stays_inside_the_air_asked() {
     assert!(num(&out["at"]) <= 2.7 + 1e-6 && num(&out["at"]) >= 2.64, "out snaps earlier: {r}");
     assert!(num(&inn["at"]) >= 3.8 - 1e-6 && num(&inn["at"]) <= 3.86, "in snaps later: {r}");
 }
+
+/// A join audit with three joins the ear hears clean or a breath cut (or,
+/// `clipped`, the first heard clipped), each with static problems.
+struct RankedJoins {
+    clipped: bool,
+}
+impl pm_mcp::services::Speech for RankedJoins {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        let join = |at: f64, edge: Value, problems: Value, verdict: &str| json!({"at": at, "outLayer": "clip", "inLayer": "clip", "pause": 0.1, "airAfter": 0.05, "airBefore": 0.05,
+            "outWords": "it is", "inWords": "simple", "edgeInWord": {"out": edge, "in": null}, "voiceIn": null, "doubled": null, "problems": problems, "audio": null,
+            "listen": {"verdict": verdict, "confidence": 0.8, "heard": "it is simple", "expected": "it is simple", "window": [0.0, 2.0]}});
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => json!({"joins": [
+                join(2.0, json!("is"), json!(["the out edge cuts into “is” while it sounds"]), if self.clipped { "clipped:is" } else { "clean" }),
+                join(4.0, Value::Null, json!(["the cut splits a breath", "the room tone steps 9.4 dB up at the cut"]), "clean"),
+                join(6.0, Value::Null, json!(["heard: a breath plays cut off at the cut"]), "breath-cut"),
+            ], "listened": {"joins": 3, "verdicts": {"clean": 2, "breath-cut": 1}}}),
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w241: one verdict. Each join's problems are ranked; the ear's clean
+/// verdict settles a static edge-in-word flag (no cut-in-word finding); a
+/// breath cut by ear is worth a listen, not blocking; `ok` means nothing
+/// blocking. A join heard clipped blocks.
+#[test]
+fn review_ranks_join_problems_and_ok_means_nothing_blocking() {
+    let run = |clipped: bool| {
+        let (_, heard) = rough();
+        let f = measured(heard);
+        f.host.lock().unwrap().speech = Some(Arc::new(RankedJoins { clipped }));
+        let mut s = f.session();
+        ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        f.script(
+            &json!([]),
+            "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2.0, end: 2.4, kind: \"pause\", reason: \"air\", exact: true }]);\n\
+             return await pm.review({ listen: true, frames: false, loudness: false, compact: false, rubric: { jumpCuts: false } }) as unknown as Json;",
+        )
+    };
+    let r = run(false);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["blocking"], 0, "{r}");
+    assert!(r["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "cut-in-word" && f["rank"] == "listen"), "{r}");
+    let joins = r["joins"].as_array().unwrap();
+    assert_eq!(joins[0]["rank"], "info", "{r}");
+    assert!(joins[0]["settled"].is_string(), "{r}");
+    assert_eq!(joins[1]["rank"], "listen", "{r}");
+    assert_eq!(joins[2]["rank"], "listen", "{r}");
+    assert!(r["verdict"].as_str().unwrap().starts_with("nothing blocking"), "{r}");
+    let r = run(true);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["joins"][0]["rank"], "blocking", "{r}");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "cut-in-word" && f["rank"] == "blocking"), "{r}");
+}

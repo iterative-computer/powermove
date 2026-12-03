@@ -545,16 +545,22 @@ interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcr
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 /** sentence-start: a sentence's first word or two play and the edit cuts away or ends; back-reference: the edit opens on "like I said" or the like, pointing at something it doesn't play. */
-interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; /** "blocking": fix it; "listen": worth a listen (a breath cut or click by ear). ok means no blocking finding. */ rank: "blocking" | "listen"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
 interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number; /** false keeps the master limiter off: the gain then stops where the peaks reach the ceiling. */ limit?: boolean }
 /** BS.1770-4 rendered composition mix loudness: integrated LUFS, 4× true peak (dBTP), loudness range (LRA), sample peak and clipping. */
 interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; /** The 95th percentile of the mix's sounding 10 ms peaks (dBFS): how loud its body peaks, past rare transients. */ peakP95Db: number | null; clipping: boolean; audioGain: number; /** The master limiter's true-peak ceiling (dBTP) when it is on (set_composition audioLimit; null turns it off). */ limiter: number | null; adjusted?: boolean; /** With a target: whether the mix reached it (within 0.5 LU). */ reached?: boolean; /** The target was out of reach: `note` says why and what to do. */ peakLimited?: boolean; note?: string | null }
-/** What pm.review found. ok is true when nothing needs fixing. */
+/** What pm.review found. ok is true when nothing blocking is left (findings ranked "listen" may remain). */
 interface Review {
   ok: boolean;
+  /** One line: what blocks, or what is worth a listen. */
+  verdict: string;
+  /** How many findings block. */
+  blocking: number;
+  /** Joins by their worst problem's rank (with `transcript`). */
+  joinRanks?: { blocking: number; listen: number; info: number; clean: number };
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
@@ -770,6 +776,12 @@ interface Join {
   /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
   doubled: string | null;
   problems: string[];
+  /** Each problem ranked: "blocking" (a word cut while it sounds, words doubled or heard wrong), "listen" (a breath split, a click, an abrupt stop, a level or room step of 6 dB or more), "info"; the ear's clean verdict settles the static ones. */
+  ranked?: { problem: string; rank: "blocking" | "listen" | "info" }[];
+  /** The join's worst rank ("clean": no problem). */
+  rank?: "blocking" | "listen" | "info" | "clean";
+  /** Why a static problem doesn't count: the ear heard the join clean. */
+  settled?: string;
   /** A tight join: cut at the lowest point between words said in one breath and crossfaded (its edge in those words is not a problem). */
   tight?: { crossfade: Seconds; dipDb?: number | null; belowDb?: number | null; note: string; sameWord?: { word: string; r: number; offset: Seconds } };
   /** Joined on the same word said twice with no quiet between: the first delivery cut at its onset, the second played whole from the matching onset (`r` how well their loudness curves match, `offset` seconds apart). Its edges are inside that word by design. */

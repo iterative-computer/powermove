@@ -4141,8 +4141,11 @@
           : measureMix({}).then((m) => { took.loudness = Date.now() - started; if (revision !== null) safeStateSet(mixKey, { revision, mix: m }); return m; }))
         : null;
       const findings = [];
-      const add = (kind, message, time, layerId, measured, target) =>
-        findings.push({ kind, message, time: time ?? null, layers: Array.isArray(layerId) ? layerId : layerId ? [layerId] : [], measured: measured ?? null, target: target ?? null, frames: [] });
+      // Each finding is ranked (w241: review said ok with problems listed,
+      // and flagged joins the ear called clean): "blocking" must be fixed,
+      // "listen" is worth a listen. ok means nothing blocking.
+      const add = (kind, message, time, layerId, measured, target, rank = "blocking") =>
+        findings.push({ kind, rank, message, time: time ?? null, layers: Array.isArray(layerId) ? layerId : layerId ? [layerId] : [], measured: measured ?? null, target: target ?? null, frames: [] });
       const check = call("check_project", {});
       const KIND = {
         "no-visuals": "blank", "empty-frames": "blank",
@@ -4292,19 +4295,23 @@
           // A join that doesn't sound clean, by ear.
           for (const j of joins) {
             const v = j.listen?.verdict;
-            if (v && v !== "clean") add("heard-join", `The join at ${j.at.toFixed(2)} s, by ear: ${(j.problems.find((x) => x.startsWith("heard: ")) ?? v).replace(/^heard: /, "")}. Move the edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore).`, j.at, j.inLayer, j.listen.confidence, null);
+            if (v && v !== "clean") add("heard-join", `The join at ${j.at.toFixed(2)} s, by ear: ${(j.problems.find((x) => x.startsWith("heard: ")) ?? v).replace(/^heard: /, "")}. Move the edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore).`, j.at, j.inLayer, j.listen.confidence, null, HEARD_BLOCKS.has(String(v).split(":")[0]) ? "blocking" : "listen");
           }
           if (listened.error) add("other", `Couldn't listen to the joins: ${listened.error}`, null, null);
         }
         for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
         const atJoin = (c, edge) => joins.find((j) => (edge === "out" ? j.outLayer : j.inLayer) === c.id);
         for (const j of joins) {
+          // The ear settles the static read: a join heard clean (a
+          // deliberate same-word join, a dip) is no cut in a word.
+          if (j.listen?.verdict === "clean") continue;
           for (const [edge, layer, t] of [["out", j.outLayer, j.at], ["in", j.inLayer, j.at]]) {
             const word = j.edgeInWord?.[edge];
             const c = speechClips.find((x) => x.id === layer);
             if (word && c) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${word}".`, t, c.id);
           }
         }
+        for (const j of joins) rankJoin(j);
         const suspects = [];
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
@@ -4404,9 +4411,14 @@
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
       const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > 12000);
       const shown = compact ? joins.filter(flaggedJoin) : joins;
+      const blocking = findings.filter((f) => f.rank === "blocking").length;
+      const byRank = (r) => joins.filter((j) => j.rank === r).length;
       return {
         ...(cached.length ? { cached } : {}),
-        ok: findings.length === 0,
+        ok: blocking === 0,
+        verdict: blocking ? `${blocking} blocking finding${blocking === 1 ? "" : "s"} to fix` : findings.length || byRank("listen") ? `nothing blocking; ${findings.length + byRank("listen")} worth a listen` : "nothing to fix",
+        blocking,
+        ...(joins.length ? { joinRanks: { blocking: byRank("blocking"), listen: byRank("listen"), info: byRank("info"), clean: byRank("clean") } } : {}),
         composition: currentCompId(),
         duration: compDur,
         findings,
@@ -4427,6 +4439,31 @@
       };
     };
 
+    // Heard verdicts that block (the words come out wrong); a breath cut or
+    // a click is worth a listen.
+    const HEARD_BLOCKS = new Set(["clipped", "doubled", "garbled"]);
+    // One join's problems ranked (w241): "blocking" (a word cut while it
+    // sounds, words doubled or heard wrong), "listen" (a breath split, a
+    // click, an abrupt stop, a level or room step of ROOM_LISTEN_DB or more,
+    // a breath cut or click by ear) or "info" (the rest). The ear settles
+    // the static ones: a join heard clean has no blocking static problem.
+    const ROOM_LISTEN_DB = 6;
+    const rankJoin = (j) => {
+      const heard = j.listen?.verdict;
+      const clean = heard === "clean";
+      const db = (x) => Number((String(x).match(/([\d.]+) dB/) ?? [])[1] ?? 0);
+      const rankOf = (x) => {
+        if (/^heard: /.test(x)) return /clipped|both sides|come out as/.test(x) ? "blocking" : "listen";
+        if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
+        if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
+        if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
+        return "info";
+      };
+      j.ranked = (j.problems ?? []).map((x) => ({ problem: x, rank: rankOf(x) }));
+      j.rank = j.ranked.some((x) => x.rank === "blocking") ? "blocking" : j.ranked.some((x) => x.rank === "listen") ? "listen" : j.ranked.length ? "info" : "clean";
+      if (clean && j.ranked.some((x) => /cuts into/.test(x.problem))) j.settled = "the ear hears the join clean: the edge in the word is by design (a same-word or dip join) or the word's time runs long";
+      return j;
+    };
     const variant = async (o) => {
       const from = o.from ?? compositions().find((c) => c.open)?.id ?? fail("No composition is open.");
       const srcComp = compositions().find((c) => c.id === from) ?? fail(`No composition "${from}".`);
