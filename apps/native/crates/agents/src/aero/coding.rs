@@ -127,7 +127,7 @@ pub fn coding_tools(access: Access) -> Vec<Tool<'static>> {
         ),
         (
             "skill",
-            "List or read skills: the editing skills (the person's editable taste, as pm.skills) and installed ones (action: list|read, name, path).",
+            "List or read skills, editing skills first (action: list|read, name, path).",
             r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","read"]},"name":{"type":"string"},"path":{"type":"string"}}}"#,
             true,
             false,

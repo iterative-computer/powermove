@@ -27,11 +27,12 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
 
 ## How
-- One script, one call: `pm.timeline.cut(clip, ranges, { words })` with every range described as `{ start, end, kind, reason }` (kind: filler, retake, aside, pause). The person reviews them, keeps them or puts any back (`pm.cuts.list()`, `pm.cuts.restore(id)`). Times are composition seconds: add the clip's start minus its `sourceIn` to source times.
-- For a quiet gap from word A's end to word B's start, cut `[A.end + 0.05, B.start - 0.05]` inside a sentence, a little less between sentences, so the beat left matches the numbers above.
-- A retake: cut the earlier deliveries the dialogue read lists, from where each begins to where the next begins.
+- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { transcript: { words: dialogue.words }, cuts, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`. Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); dead air of 1 s or more comes down to `leave` on its own, and `pauses: [{ after, leave }]` sets a particular pause.
+- A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays.
 - When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
-- An edge that would split a sounding word snaps onto quiet or comes back `held` in the result: settle each held range (move the edge to its `quietBefore`/`quietAfter`, or keep it).
+- Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
+- What tighten couldn't place safely comes back in `review` with the measurement: settle each one, or leave it and say so.
+- A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way.
 
 ## Check
 - `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.

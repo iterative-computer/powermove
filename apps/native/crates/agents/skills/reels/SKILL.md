@@ -18,11 +18,11 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 - **One idea**, start to finish. A second topic is a second reel.
 - **Standalone:** no "as I said", no unnamed "this one".
 - **Payoff:** end on the answer, the punchline or the result, never on the line that leads into the next topic.
-- Start and end each range on whole sentences (a sentence ends at . ? ! or a pause of 0.7 s or more), with about 0.12 s of air either side. `pm.media.query(clip, pattern)` finds a line by its words.
+- Snap each range to whole sentences: `pm.media.snapToSentences([start, end], words)` starts on a sentence and ends on a complete thought. `pm.media.query(clip, pattern)` finds a line by its words.
 
 ## Cutting
 - Tighter than the long edit: every filler, restart, aside and breath goes; pauses inside the reel come down to about 0.05–0.10 s; keep a beat only before a reveal.
-- `pm.timeline.cut(clip, ranges, { words })` on each reel's clip, each range described (`kind`, `reason`): quiet gaps of 0.4 s or more come down to about 0.08 s of air either side, with the fillers and retakes from `pm.media.understand(asset, { dialogue: true })` in the same call.
+- `pm.timeline.tighten(clip, { cuts, deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.10 }, punchIn: { scale: 110, focus } })` on each reel's clip, with the fillers and retakes from `pm.media.understand(asset, { dialogue: true })` as word cuts.
 - Every kept word plays whole: tight never means a clipped word.
 
 ## Picture
