@@ -532,7 +532,8 @@ type CaptionEdit =
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
-type MediaSource = { asset: MediaId } | { clip: LayerId };
+/** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
+type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */

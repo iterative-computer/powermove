@@ -2198,4 +2198,57 @@ mod tests {
         assert!((removed - 2.0).abs() < 0.1, "expected 2s removed across both clips: {val}");
         assert!((duration - 8.0).abs() < 0.1, "expected 8s composition remaining: {val}");
     }
+
+    /// A media read given the wrong shape (a MediaAsset from pm.media.list(),
+    /// `{ asset: undefined }`) once reached the host as `{times, quality}`
+    /// with no id ("Supply assetId or layerId"). A MediaAsset is now taken
+    /// as its asset; a wrong shape throws before any tool call and says what
+    /// the function expects.
+    #[test]
+    fn media_sources_are_checked_before_the_call_and_a_media_asset_is_taken() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut sampled = vec![];
+        let run = |session: &mut McpSession, script: &str, sampled: &mut Vec<Value>| {
+            session.call_script_with(&json!({ "script": script }), |_session, name, args| match name {
+                "list_media" => Ok(json!({"assets":[{"id":"clip-1","name":"IMG_0001.MOV","kind":"video","references":[]}],"nextOffset":null})),
+                "sample_media_frames" => {
+                    sampled.push(args.clone());
+                    if args["assetId"].is_null() && args["layerId"].is_null() {
+                        return Err(Error::invalid("Supply assetId or layerId."));
+                    }
+                    Ok(json!([
+                        {"type":"text","text":json!({"frames":[{"time":1},{"time":2}]}).to_string()},
+                        {"type":"image","data":"AAAA","mimeType":"image/jpeg"},
+                        {"type":"image","data":"AAAA","mimeType":"image/jpeg"}
+                    ]))
+                }
+                _ => Err(Error::invalid(format!("unexpected {name}"))),
+            })
+        };
+        let ran = run(
+            &mut session,
+            "const m = (await pm.media.list())[0];\nconst f = await pm.look.source(m, [1, 2], { quality: 'small' });\nreturn f.map((x) => x.time);",
+            &mut sampled,
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(result(&ran)["value"], json!([1, 2]), "{ran}");
+        assert_eq!(sampled, [json!({"assetId":"clip-1","times":[1, 2],"quality":"small"})]);
+        sampled.clear();
+        let ran = run(
+            &mut session,
+            "const m = (await pm.media.list())[0];\nawait pm.look.source({ asset: (m as any).asset }, [10, 90, 180, 300], { quality: 'small' });",
+            &mut sampled,
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert!(
+            out["error"].as_str().unwrap().contains(
+                "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { asset: undefined }."
+            ),
+            "{out}"
+        );
+        assert!(sampled.is_empty(), "no tool call with a wrong shape: {sampled:?}");
+        assert!(out["failedCall"].is_null(), "{out}");
+    }
 }
