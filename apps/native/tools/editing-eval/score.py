@@ -568,6 +568,14 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
             fillers_removed += len(ws) - len(on)
             left["filler"] += [{"source": round(w.start, 2), "text": w.text} for w in on]
             continue
+        # A restart said again word for word right after it ("and and", "the only the only") is gone when
+        # either copy is cut whole: the other plays once (an editor may keep the first delivery).
+        n = m["to"] - m["from"] + 1
+        again = ref.words[m["to"] + 1:m["to"] + 1 + n]
+        if (m["kind"] == "restart" and on and len(again) == n
+                and [norm(w.text) for w in again] == [norm(w.text) for w in ref.words[m["from"]:m["to"] + 1]]
+                and not any(w.i in played_ids for w in again)):
+            continue
         if len(on) >= 2 or (len(ws) <= 2 and on):
             left[m["kind"]].append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on), "note": m.get("note")})
 

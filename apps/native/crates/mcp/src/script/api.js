@@ -1225,7 +1225,7 @@
       const cutsAt = () => call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
       // Latest first, so a later cut done again moves no earlier join.
       for (const it of [...items].sort((x, y) => y.item.s - x.item.s)) {
-        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - it.item.s) < 2e-3 && Math.abs(x.range[1] - it.item.e) < 2e-3);
+        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - it.item.s) < 6e-3 && Math.abs(x.range[1] - it.item.e) < 6e-3);
         if (!e) continue;
         const byAlt = (alt) => it.cands.find((c) => c.alt === (alt === "a" ? "b" : alt));
         const rows = (e.tried ?? []).filter((t) => byAlt(t.alt)).map((t) => ({ ...restartRow(byAlt(t.alt), t.placed ? "placed" : `held: ${String(t.why ?? "the gate held it").replace(/\.+$/, "")}`), ...(t.alt === "a" ? { alt: "a", does: RESTART_DOES.a } : {}), placed: !!t.placed }));
@@ -1234,14 +1234,14 @@
         if (!e.won) continue;
         const wonRow = rows.find((x) => x.alt === e.won);
         const placedAt = (e.tried.find((t) => t.alt === e.won) ?? {}).placed;
-        const span = placedAt && spans.find(([a]) => Math.abs(a - placedAt[0]) < 2e-3);
+        const span = placedAt && spans.find(([a, b]) => a < placedAt[1] - 1e-3 && b > placedAt[0] + 1e-3);
         if (!span) continue;
         let c = cutsAt().find((x) => Math.abs(x.time - now(span[0])) < 0.02);
         const heard = c && (await hear([c.time]));
         if (!heard) continue;
         const v = heard.find((x) => Math.abs(x.at - c.time) < 0.02)?.listen?.verdict ?? null;
         if (wonRow && v) wonRow.verdict = `cut; heard ${v}`;
-        if (!v || v === "clean") continue;
+        if (!/^(clipped|doubled|garbled)/.test(v ?? "clean")) continue;
         let cutId = c.id, won = null;
         const was = c.id;
         for (const row of rows.slice(rows.indexOf(wonRow) + 1).filter((x) => x.placed && x.alt !== "a")) {
@@ -1257,7 +1257,7 @@
           c = cutsAt().find((x) => x.id === cutId);
           const vk = c ? ((await hear([c.time])) ?? []).find((x) => Math.abs(x.at - c.time) < 0.02)?.listen?.verdict ?? null : null;
           row.verdict = vk ? `cut; heard ${vk}` : "cut; not heard";
-          if (!vk || vk === "clean") { won = row.alt; break; }
+          if (!/^(clipped|doubled|garbled)/.test(vk ?? "clean")) { won = row.alt; break; }
         }
         if (won) {
           Object.assign(entry, { won, does: RESTART_DOES[won], replaced: [was, cutId] });
@@ -1860,7 +1860,7 @@
       // Which candidate each restart's gate placed (the rest stay behind it
       // for listening), and every candidate's verdict.
       for (const p of placed.filter((p) => p.cands)) {
-        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - toComp(p.a)) < 2e-3 && Math.abs(x.range[1] - toComp(p.b)) < 2e-3);
+        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - toComp(p.a)) < 6e-3 && Math.abs(x.range[1] - toComp(p.b)) < 6e-3);
         if (!e) continue;
         const byAlt = (alt) => p.cands.find((c) => c.alt === (alt === "a" ? "b" : alt));
         const rows = [];
@@ -2042,6 +2042,15 @@
             const rp = restartOf.get(x);
             const row = rp && x.restart.tried.find((y) => y.alt === rp.wonAlt);
             if (row && v) row.verdict = `cut; heard ${v}`;
+            // A restart fails by ear when a word is clipped, doubled or
+            // garbled, or when a word it names still sounds (keptWords); a
+            // breath or a click at its join doesn't send it back.
+            const keptLoud = rp && x.keptWords?.sounding?.length ? x.keptWords : null;
+            if (rp && keptLoud) {
+              v = `kept:${words.find((w) => w.i === keptLoud.sounding[0])?.text ?? "word"}`;
+              row.verdict = `cut; "${textOf(words.filter((w) => keptLoud.sounding.includes(w.i)))}" still sounds`;
+            }
+            if (rp && !/^(clipped|doubled|garbled|kept)/.test(v ?? "clean")) continue;
             if (!v || v === "clean") continue;
             let c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
             if (!c) continue;
@@ -2090,12 +2099,13 @@
                 try { heardK = cNow ? (await hear([cNow.time])).find((z) => Math.abs(z.at - cNow.time) < 0.02) : null; } catch { /* unheard */ }
                 const vk = heardK?.listen?.verdict ?? null;
                 row2.verdict = vk ? `cut; heard ${vk}` : "cut; not heard";
-                if (!vk || vk === "clean") {
+                if (!/^(clipped|doubled|garbled)/.test(vk ?? "clean")) {
                   won = { y, got, vk };
                   break;
                 }
               }
               if (won) {
+                if (keptLoud) review.splice(0, review.length, ...review.filter((y) => y.keptWords !== keptLoud));
                 adopt(rp, won.y.cand);
                 rp.wonAlt = won.y.alt;
                 Object.assign(x, { text: rp.text, words: rp.words, reason: rp.reason, source: won.got.source, heard: won.vk });
@@ -2115,6 +2125,7 @@
               ranges.splice(ranges.indexOf(x), 1);
               const primary = rp.cands.find((k) => k.alt === "b");
               if (primary && primary !== rp.won) adopt(rp, primary);
+              if (keptLoud) review.splice(0, review.length, ...review.filter((y) => y.keptWords !== keptLoud));
               listening.restored.push({ text: rp.text || x.kind, heard: first });
               review.push({ kind: x.kind, reason: rp.reason, words: rp.words, text: rp.text, heard: first, edges: [], alternatives: x.restart.tried,
                 why: `No way to cut this restart sounded clean, so it was put back: ${x.restart.tried.map((y) => `(${y.alt}) ${y.does}: ${y.verdict}`).join("; ")} (alternatives). Pick one (each has its source range), or cut by hand where you hear the restart.` });

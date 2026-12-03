@@ -961,6 +961,20 @@ impl AgentSpeech {
                             "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
                         range[edge] = to;
                     }
+                    // A restart's dip candidate takes the dip at its other
+                    // edge too, at the same depth (w229: "mean the the only"
+                    // ran together at the start).
+                    p::Placed::Held { dip: Some((to, dip_db, below_db)), .. }
+                        if note["dipJoin"].is_array() && below_db >= p::RESTART_DIP_BELOW_DB && (to - range[1 - edge]).abs() > 1. / fps =>
+                    {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("{side} moved {:.3} s to the lowest point where the words run together ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[edge] = to;
+                        tight_edge[edge] = true;
+                    }
                     p::Placed::Held {
                         word,
                         db,
@@ -1184,7 +1198,7 @@ impl AgentSpeech {
                     // The asked range tries the same-word join itself when it is held.
                     let joined = o.same.is_some();
                     tried.push(json!({"alt": if joined { json!("a") } else { alt.clone() }, "range":[round(r[0]), round(r[1])],
-                        "placed": o.hold.is_none().then(|| json!([round(o.range[0]), round(o.range[1])])),
+                        "placed": o.hold.is_none().then(|| json!([o.range[0], o.range[1]])),
                         "why": o.hold.as_ref().map(|h| h["note"].clone()).unwrap_or(Value::Null),
                         "dip": o.hold.as_ref().map(|h| h["dip"].clone()).unwrap_or(Value::Null)}));
                     if let Some(miss) = o.hold.as_ref().map(|h| &h["sameWord"]).filter(|m| m.is_object()) {
@@ -1192,7 +1206,7 @@ impl AgentSpeech {
                     }
                 }
                 listed = Some(Value::Array(tried.clone()));
-                alternatives.push(json!({"range":[round(a), round(b)],"won": win.map(|k| tried_alt(&outcomes[k])),"tried":tried}));
+                alternatives.push(json!({"range":[a, b],"won": win.map(|k| tried_alt(&outcomes[k])),"tried":tried}));
             }
             match win {
                 Some(k) => {
