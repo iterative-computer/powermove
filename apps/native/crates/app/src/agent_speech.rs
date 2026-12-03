@@ -836,6 +836,9 @@ impl AgentSpeech {
                 continue;
             }
             let mut hold = None;
+            // What this range's edges add to the reports (undone if it is
+            // joined on the same word instead).
+            let (tight_from, snapped_from) = (tight.len(), snapped.len());
             // Where the words this range names begin and end (composition
             // seconds): its edges never move past them into the words.
             let named = args["notes"][i]["named"].as_array().map(|n| {
@@ -960,6 +963,8 @@ impl AgentSpeech {
                 );
                 match same_word_join(&gate, &clip, &words, span) {
                     Some(Ok((x, y, found))) => {
+                        tight.truncate(tight_from);
+                        snapped.truncate(snapped_from);
                         let fade = 2. * p::JOIN_FADE;
                         tight.push(json!({"at":y,"crossfade":fade,"dipDb":null,"belowDb":null,"sameWord":found}));
                         same_word.push(json!({"range":[round(a), round(b)],"to":[round(x), round(y)],"crossfade":fade,
@@ -1022,10 +1027,9 @@ fn same_word_join(
             second.text.trim(), m.r, p::SAME_WORD_R));
         return Some(Err(miss));
     }
-    // The first delivery's onset on a frame (the piece before ends on one),
-    // never more than 5 ms early: from there on both deliveries match.
-    let k = (clip.composition(m.first) - clip.from) * gate.fps;
-    let k = if k.round() < k - 0.005 * gate.fps { k.ceil() } else { k.round() };
+    // The first delivery's onset on the nearest frame (the piece before
+    // ends on one): later would skip the start of both deliveries.
+    let k = ((clip.composition(m.first) - clip.from) * gate.fps).round();
     let x = clip.from + k / gate.fps;
     let y_source = p::zero_crossing(read, clip.source(x) + m.lag);
     let y = clip.composition(y_source);
@@ -1034,7 +1038,13 @@ fn same_word_join(
         && clip.source(x) < mid(first)
         && y_source < mid(second)
         && y - x >= 1. / gate.fps - 1e-6;
-    ok.then_some(Ok((x, y, found)))
+    if ok {
+        return Some(Ok((x, y, found)));
+    }
+    let mut miss = found;
+    miss["note"] = json!(format!("“{}” is said twice and the deliveries match (r {}), but the matched onsets don't fit a cut here (on the frame grid they would skip into the second delivery or reach past the clip).",
+        second.text.trim(), m.r));
+    Some(Err(miss))
 }
 /// A join the cut gate put at the lowest point between words said in one
 /// breath, faded either side: reported as a crossfaded tight join with its
