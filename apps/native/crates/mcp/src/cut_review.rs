@@ -66,6 +66,10 @@ struct Note {
     /// tighten join that takes an aside, a retake and a filler at once):
     /// each with its own kind, reason and words.
     parts: Vec<Value>,
+    /// The id of the cut this range re-makes (pm.cuts.adjust): a cut keeps
+    /// its id for life, and when it was first made (`at`).
+    id: Option<String>,
+    made: Option<u64>,
 }
 fn notes(a: &Value) -> Result<Vec<Note>> {
     let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
@@ -130,6 +134,8 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
                         "check": if p["check"].is_string() { p["check"].clone() } else { Value::Null }})
                 })
                 .collect(),
+            id: n["id"].as_str().filter(|id| id.starts_with("cut") && id.len() <= 64).map(str::to_owned),
+            made: n["cutAt"].as_u64(),
         });
     }
     Ok(out)
@@ -205,6 +211,8 @@ fn heard(a: &Value, span: (f64, f64)) -> String {
 /// One record per removed span, from the notes of the ranges it came from.
 pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u64) -> Result<Vec<Value>> {
     let notes = notes(a)?;
+    // A kept id goes on one span only (the first that takes its range).
+    let mut taken_ids: HashSet<String> = HashSet::new();
     Ok(spans
         .iter()
         .map(|&(sa, sb)| {
@@ -250,14 +258,21 @@ pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u
             } else {
                 reasons.join("; ")
             };
+            let kept_id = mine
+                .iter()
+                .find_map(|n| n.id.clone().filter(|id| !taken_ids.contains(id)));
+            let made = mine.iter().find_map(|n| n.made);
+            if let Some(id) = &kept_id {
+                taken_ids.insert(id.clone());
+            }
             let mut record = json!({
-                "id": pm_kernel::new_id("cut"),
+                "id": kept_id.unwrap_or_else(|| pm_kernel::new_id("cut")),
                 "kind": kind,
                 "reason": reason,
                 "words": words,
                 "check": mine.iter().find_map(|n| n.check.clone()),
                 "length": round6(sb - sa),
-                "at": now,
+                "at": made.unwrap_or(now),
                 "state": if mine.iter().any(|n| n.kept) { json!("kept") } else { Value::Null },
             });
             if mixed {

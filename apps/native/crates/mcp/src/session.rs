@@ -1615,10 +1615,31 @@ impl McpSession {
                         // (PM-768: the app's transcript words once grew cuts).
                         let cut = gate.as_ref().map(|gate| {
                             let mut with = args.clone();
-                            with["ranges"] = gate["ranges"].clone();
+                            // Inside the clip: an edge the gate put on a word
+                            // that starts before the clip (or ends after it)
+                            // stops at the clip's edge (w230: a reel whose
+                            // first word was cut failed the whole batch).
+                            let clip = p["layers"]
+                                .as_array()
+                                .and_then(|ls| ls.iter().find(|l| l["id"] == args["layerId"]));
+                            let from = clip.and_then(|l| l["from"].as_f64()).unwrap_or(f64::NEG_INFINITY);
+                            let end = clip
+                                .and_then(|l| Some(l["from"].as_f64()? + l["dur"].as_f64()?))
+                                .unwrap_or(f64::INFINITY);
+                            let inside: Vec<Value> = gate["ranges"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|r| {
+                                    let (a, b) = (r[0].as_f64()?, r[1].as_f64()?);
+                                    let (a, b) = (a.max(from), b.min(end));
+                                    (b > a).then(|| json!([a, b]))
+                                })
+                                .collect();
+                            with["ranges"] = json!(inside);
                             // Each gated range keeps its note (kind, reason,
                             // words) for the cut's record.
-                            if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            if let Some(notes) = crate::cut_review::realign(args, &with["ranges"]) {
                                 with["notes"] = notes;
                             }
                             with["words"] = json!([]);

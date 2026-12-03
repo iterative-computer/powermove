@@ -879,9 +879,12 @@ impl AgentSpeech {
                 continue;
             };
             let mut range = [a, b];
+            // A pinned edge stays exactly where asked (pm.cuts.adjust moving
+            // the other edge of a cut: the one not asked about never moves).
+            let pin = [args["notes"][i]["pin"][0] == true, args["notes"][i]["pin"][1] == true];
             // An exact range is cut where asked; the level at each edge
             // says what the agent chose to cut through.
-            if args["exact"] == true || args["notes"][i]["exact"] == true {
+            if args["exact"] == true || args["notes"][i]["exact"] == true || pin == [true, true] {
                 for (side, at) in [("start", a), ("end", b)] {
                     let s = clip.source(at);
                     edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
@@ -904,7 +907,18 @@ impl AgentSpeech {
             // after starts): no edge moves into them.
             let keep = &args["notes"][i]["keep"];
             let mut tight_edge = [false; 2];
+            for (side, at) in [("start", a), ("end", b)] {
+                if pin[usize::from(side == "end")] {
+                    let s = clip.source(at);
+                    edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                        "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
+                        "sounding":gate.sounding(s),"pinned":true}));
+                }
+            }
             for (side, edge) in [("start", 0), ("end", 1)] {
+                if pin[edge] {
+                    continue;
+                }
                 let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
                 match p::place_edge_within(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
                     p::Placed::Kept => {}
@@ -953,6 +967,9 @@ impl AgentSpeech {
             let mut dipped = [false; 2];
             if hold.is_none() {
                 for (side, edge) in [("start", 0), ("end", 1)] {
+                    if pin[edge] {
+                        continue;
+                    }
                     let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
                     if let Some((to, here, low)) = p::onto_dip(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
                         // A tight join's crossfade goes with its edge (round
@@ -972,6 +989,23 @@ impl AgentSpeech {
             }
             // A join takes a breath whole or leaves it whole, never half.
             let mode = args["notes"][i]["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
+            let mut breathed = [false; 2];
+            // The words this range takes don't cover a breath (w230: a
+            // breath under a cut filler's timing read as a word here and as
+            // a breath in the join audit, so take left it split).
+            let taken = (
+                named.and_then(|n| n.0).map_or(a, |n| n.min(a)),
+                named.and_then(|n| n.1).map_or(b, |n| n.max(b)),
+            );
+            let (ta, tb) = (clip.source(taken.0), clip.source(taken.1));
+            let breath_words: Vec<Word> = words
+                .iter()
+                .filter(|w| {
+                    let m = (w.start + w.end) / 2.;
+                    !(m > ta && m < tb)
+                })
+                .cloned()
+                .collect();
             if hold.is_none()
                 && let Some(mode) = mode
             {
@@ -982,11 +1016,11 @@ impl AgentSpeech {
                     clip.from + k * frame
                 };
                 for edge in [0, 1] {
-                    if tight_edge[edge] || dipped[edge] {
+                    if tight_edge[edge] || dipped[edge] || pin[edge] {
                         continue;
                     }
                     let s = clip.source(range[edge]);
-                    let Some((x, y)) = p::breath_around(&sound.levels, &sound.room, &words, s) else {
+                    let Some((x, y)) = p::breath_around(&sound.levels, &sound.room, &breath_words, s) else {
                         continue;
                     };
                     // Out edge (a kept piece ends): take moves it to the
@@ -1002,6 +1036,7 @@ impl AgentSpeech {
                             "breath":[round(x), round(y)],
                             "note":format!("{side} moved {:.2} s to {} the {:.2} s breath whole", (to - range[edge]).abs(), if mode == "take" { "take" } else { "keep" }, y - x)}));
                         range[edge] = to;
+                        breathed[edge] = true;
                     }
                 }
             }
@@ -1016,7 +1051,8 @@ impl AgentSpeech {
                     let (Some(k), Some(min)) = (keep[edge].as_f64(), air[edge].as_f64()) else {
                         continue;
                     };
-                    if dipped[edge] || min <= 0. {
+                    // A breath taken or kept whole is not split again for air.
+                    if dipped[edge] || pin[edge] || breathed[edge] || min <= 0. {
                         continue;
                     }
                     let target = if edge == 0 { k + min } else { k - min };
@@ -1029,6 +1065,10 @@ impl AgentSpeech {
                     let other = range[1 - edge];
                     let too_short = if edge == 0 { other - target } else { target - other } < 2. / fps;
                     if past_words || too_short || sound.levels.db_at_time(clip.source(target)) >= sound.room.sound_db {
+                        continue;
+                    }
+                    // Air never puts an edge back into a breath a take removes.
+                    if mode == Some("take") && p::breath_around(&sound.levels, &sound.room, &breath_words, clip.source(target)).is_some() {
                         continue;
                     }
                     snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(target),
@@ -1046,8 +1086,9 @@ impl AgentSpeech {
                     named.and_then(|n| n.1).map_or(clip.source(range[1]), |n| clip.source(n).max(clip.source(range[1]))),
                 );
                 for (side, edge) in [("start", 0), ("end", 1)] {
-                    // A tight join's dip was measured against speaking level already.
-                    if tight_edge[edge] {
+                    // A tight join's dip was measured against speaking level
+                    // already; a pinned edge is the agent's call.
+                    if tight_edge[edge] || pin[edge] {
                         continue;
                     }
                     let x = clip.source(range[edge]);

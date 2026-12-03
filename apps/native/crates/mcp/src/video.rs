@@ -1030,6 +1030,18 @@ fn cut(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let mut described = crate::cut_review::describe_spans(a, &spans, 1. / fps, now)?;
+    // A kept id (pm.cuts.adjust re-making its cut) never doubles one still
+    // in the composition.
+    let held_ids: HashSet<String> = layers
+        .iter()
+        .flat_map(|l| l["cuts"].as_array().into_iter().flatten())
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    for record in &mut described {
+        if record["id"].as_str().is_some_and(|id| held_ids.contains(id)) {
+            record["id"] = json!(pm_kernel::new_id("cut"));
+        }
+    }
     // A join whose edge the gate put at the dip between words said in one
     // breath (`tight`, edge times) gets a short centred fade: each side
     // fades half of it, out to the join and in from it.

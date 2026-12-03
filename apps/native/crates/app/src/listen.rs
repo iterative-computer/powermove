@@ -57,7 +57,13 @@ fn played(
         };
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
-        for w in reading.words.iter().filter(|w| p::spoken(w)) {
+        let recording = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            piece.path.hash(&mut h);
+            h.finish()
+        };
+        for (index, w) in reading.words.iter().enumerate().filter(|(_, w)| p::spoken(w)) {
             if w.end <= s0 || w.start >= s1 {
                 continue;
             }
@@ -80,6 +86,7 @@ fn played(
                     end: c.composition(b),
                     kept,
                     cut,
+                    order: Some((recording, index)),
                 },
                 path: piece.path.clone(),
                 source: (w.start, w.end),

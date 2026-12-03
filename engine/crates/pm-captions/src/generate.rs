@@ -192,11 +192,36 @@ pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec
                     if to.starts_with(|c: char| !c.is_alphanumeric()) { String::new() } else { lead },
                     if to.ends_with(|c: char| !c.is_alphanumeric()) { String::new() } else { trail },
                 );
-                out.push(CaptionWord {
-                    text: format!("{lead}{to}{trail}"),
-                    start: words[i].start,
-                    end: words[i + n - 1].end,
-                });
+                // One caption word per word of the replacement, so cue
+                // lengths (maxWords) still count words (w230: a 3-word
+                // replacement counted as one and a cue ran to 6 words): each
+                // takes the time of the word it replaces when the counts
+                // match, else a share of the span by its letters.
+                let parts: Vec<&str> = to.split_whitespace().collect();
+                let k = parts.len().max(1);
+                let (start, end) = (words[i].start, words[i + n - 1].end);
+                let letters: Vec<f64> = parts.iter().map(|p| p.chars().count().max(1) as f64).collect();
+                let total: f64 = letters.iter().sum::<f64>().max(1.);
+                let mut at = start;
+                for (j, part) in parts.iter().enumerate() {
+                    let (a, b) = if k == n {
+                        (words[i + j].start, words[i + j].end)
+                    } else {
+                        let b = if j + 1 == k { end } else { at + (end - start) * letters[j] / total };
+                        (at, b)
+                    };
+                    at = b;
+                    let text = match (j == 0, j + 1 == k) {
+                        (true, true) => format!("{lead}{part}{trail}"),
+                        (true, false) => format!("{lead}{part}"),
+                        (false, true) => format!("{part}{trail}"),
+                        _ => (*part).to_owned(),
+                    };
+                    out.push(CaptionWord { text, start: a, end: b });
+                }
+                if parts.is_empty() {
+                    out.push(CaptionWord { text: format!("{lead}{to}{trail}"), start, end });
+                }
                 i += n;
                 continue 'words;
             }
@@ -377,7 +402,8 @@ mod tests {
     fn replacement_punctuation_is_not_doubled_and_cues_end_with_the_composition() {
         let heard = [w("money", 0., 0.3), w("can.", 0.35, 0.6), w("So", 1.0, 1.2)];
         let fixed = replace_words(&heard, &[("money can.".into(), "money can't.".into())]);
-        assert_eq!(fixed[0].text, "money can't.");
+        assert_eq!((fixed[0].text.as_str(), fixed[1].text.as_str()), ("money", "can't."));
+        assert_eq!((fixed[1].start, fixed[1].end), (0.35, 0.6));
         let fixed = replace_words(&heard, &[("can".into(), "can't".into())]);
         assert_eq!(fixed[1].text, "can't.");
         let cues = segment_words(&heard, SegmentOptions::default(), &mut ids());
@@ -473,6 +499,20 @@ mod tests {
         let texts: Vec<_> = fixed.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["I", "used", "Powermove,", "Chike."]);
         assert_eq!((fixed[2].start, fixed[2].end), (0.3, 0.9));
+    }
+    /// w230: a replacement of more words than it replaces still counts its
+    /// words against maxWords (one 6-word cue came out of maxWords 3).
+    #[test]
+    fn a_longer_replacement_keeps_cue_lengths() {
+        let words = [w("We", 0., 0.2), w("use", 0.25, 0.5), w("pm", 0.55, 0.9), w("daily.", 0.95, 1.4)];
+        let fixed = replace_words(&words, &[("pm".into(), "the Powermove app".into())]);
+        let texts: Vec<_> = fixed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["We", "use", "the", "Powermove", "app", "daily."]);
+        assert!((fixed[2].start - 0.55).abs() < 1e-9 && (fixed[4].end - 0.9).abs() < 1e-9);
+        assert!(fixed[2].end <= fixed[3].start + 1e-9 && fixed[3].end <= fixed[4].start + 1e-9);
+        let options = SegmentOptions { max_words: 3, ..SegmentOptions::default() };
+        let cues = segment_words(&fixed, options, &mut ids());
+        assert!(cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3), "{cues:?}");
     }
     #[test]
     fn pauses_and_sentences_start_cues_and_short_cues_linger() {

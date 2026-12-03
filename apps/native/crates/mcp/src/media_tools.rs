@@ -746,8 +746,12 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
         // frames, instead of the frames themselves.
         if a["insets"] == true {
             let found = engine.insets(&request)?;
+            // Faces too: captions keep clear of both (w230).
+            let faces = engine.faces(&request).unwrap_or_default();
+            let rect = |r: &[f64; 4]| json!({"x0":round(r[0],3),"y0":round(r[1],3),"x1":round(r[2],3),"y1":round(r[3],3)});
             let mut result = json!({"asset":asset(&source),"timeBase":time_base,"frames":frame_digest(&frames),
-                "insets": found.iter().map(|r| json!({"x0":round(r[0],3),"y0":round(r[1],3),"x1":round(r[2],3),"y1":round(r[3],3)})).collect::<Vec<_>>(),
+                "insets": found.iter().map(rect).collect::<Vec<_>>(),
+                "faces": faces.iter().map(rect).collect::<Vec<_>>(),
                 "note":"Fractions of the source frame (0–1, from the top left)."});
             if let Some(l) = layer(&source) {
                 result["layer"] = l;

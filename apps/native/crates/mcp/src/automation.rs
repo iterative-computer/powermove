@@ -97,6 +97,11 @@ pub trait EngineHook: Send + Sync {
     fn insets(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
         Err(Error::unavailable("engine inset detection"))
     }
+    /// Faces in the frames (the union of where each sat): `[x0, y0, x1, y1]`
+    /// as fractions of the source frame. None found when unavailable.
+    fn faces(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
     fn sheet(&self, _: &crate::media_tools::SheetRequest) -> Result<crate::services::Image> {
         Err(Error::unavailable(
             "engine labelled contact-sheet assembler",

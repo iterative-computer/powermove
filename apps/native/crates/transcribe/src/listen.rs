@@ -28,6 +28,9 @@ pub struct Said {
     /// The share of the word that plays (1 when whole), by its transcript times.
     pub kept: f64,
     pub cut: Cut,
+    /// Where the word sits in its recording: (which recording, word index).
+    /// Two words said one after the other there are the speaker's own.
+    pub order: Option<(u64, usize)>,
 }
 /// One join as listened to, all times window seconds.
 pub struct Join<'a> {
@@ -302,6 +305,19 @@ pub fn verdict(j: &Join) -> Value {
     // Doubled: the same word heard (or forced and found) on both sides of
     // the cut, or a cut-off start of the word the next side says whole.
     let near_cut = |a: f64, b: f64| b >= j.at - NEAR_CUT && a <= j.at + NEAR_CUT;
+    // A repeat the speaker made across the join is theirs, not the cut's
+    // (w230: "right people. People will take"): the two words follow each
+    // other in the recording, or the first ends a sentence.
+    let own = |x: &Said, y: &Said| {
+        let consecutive = matches!((x.order, y.order), (Some((p, i)), Some((q, k))) if p == q && k == i + 1);
+        consecutive || x.text.trim_end_matches(['"', '\'', ')', '”', '’']).ends_with(['.', '?', '!'])
+    };
+    let own_across = |t: &str| {
+        said.windows(2).any(|q| {
+            let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
+            compared(&x.text) == t && compared(&y.text) == t && mid(x) < j.at && mid(y) > j.at && own(x, y)
+        })
+    };
     let mut doubled = None;
     for p in heard.windows(2) {
         let (a, b) = (&j.heard[p[0]], &j.heard[p[1]]);
@@ -316,7 +332,7 @@ pub fn verdict(j: &Join) -> Value {
                     && ((x.end <= j.at && y.end <= j.at + 0.02)
                         || (x.start >= j.at - 0.02 && y.start >= j.at))
             });
-            if !one_side {
+            if !one_side && !(ta == tb && own_across(&ta)) {
                 doubled = Some((b.text.trim().to_owned(), 0.85));
                 break;
             }
@@ -326,7 +342,7 @@ pub fn verdict(j: &Join) -> Value {
         for q in said.windows(2) {
             let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
             let (tx, ty) = (compared(&x.text), compared(&y.text));
-            if tx == ty && mid(x) < j.at && mid(y) > j.at && near_cut(x.start, y.end) {
+            if tx == ty && mid(x) < j.at && mid(y) > j.at && near_cut(x.start, y.end) && !own(x, y) {
                 let found = |e: usize| {
                     j.fits
                         .get(e)
@@ -420,6 +436,7 @@ mod tests {
     use super::*;
     fn said(text: &str, start: f64, end: f64) -> Said {
         Said {
+            order: None,
             text: text.into(),
             start,
             end,
@@ -559,6 +576,22 @@ mod tests {
         let v = judge(&e, &h, &f, &[None, None, None]);
         assert_eq!(v["verdict"], "clean", "{v}");
         assert_eq!(v["words"]["in"]["word"], "follow");
+    }
+    /// w230: the speaker's own repeat across a join is not doubled: the
+    /// first ends a sentence ("people. People"), or the two words follow
+    /// each other in the recording.
+    #[test]
+    fn a_repeat_the_speaker_made_across_a_join_is_not_doubled() {
+        let e = [said("people.", 0.6, 0.9), said("People", 1.1, 1.4), said("will", 1.45, 1.6)];
+        let h = [word("people.", 0.6, 0.9), word("People", 1.1, 1.4), word("will", 1.45, 1.6)];
+        let f = [fit(0.6, 0.9, -0.2, -0.2), fit(1.1, 1.4, -0.2, -0.2), fit(1.45, 1.6, -0.2, -0.2)];
+        let v = judge(&e, &h, &f, &[None, None, None]);
+        assert_eq!(v["verdict"], "clean", "{v}");
+        let mut e = [said("the", 0.6, 0.8), said("the", 1.1, 1.25), said("plan", 1.3, 1.6)];
+        (e[0].order, e[1].order) = (Some((7, 40)), Some((7, 41)));
+        let h = [word("the", 0.6, 0.8), word("the", 1.1, 1.25), word("plan", 1.3, 1.6)];
+        let f = [fit(0.6, 0.8, -0.2, -0.2), fit(1.1, 1.25, -0.2, -0.2), fit(1.3, 1.6, -0.2, -0.2)];
+        assert_eq!(judge(&e, &h, &f, &[None, None, None])["verdict"], "clean");
     }
     #[test]
     fn a_word_heard_on_both_sides_is_doubled() {

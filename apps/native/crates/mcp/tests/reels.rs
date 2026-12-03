@@ -1812,8 +1812,10 @@ fn the_edit_transcript_leaves_out_a_word_listening_did_not_hear() {
          return { before: before.text, after: after.text, unheard: after.unheard ?? [], um: after.words.find((w) => w.text === \"Um\"), changed: changed.text };",
     );
     assert!(r["before"].as_str().unwrap().contains("crazy. Um"), "{r}");
-    assert!(!r["after"].as_str().unwrap().contains("Um"), "{r}");
+    // w230: a word in the kept audio stays in the text, low-confidence.
+    assert!(r["after"].as_str().unwrap().contains("crazy. Um"), "{r}");
     assert_eq!(r["um"]["heard"], false, "{r}");
+    assert_eq!(r["um"]["confidence"], "low", "{r}");
     assert_eq!(r["unheard"][0]["text"], "Um", "{r}");
     assert!(r["changed"].as_str().unwrap().contains("crazy. Um"), "{r}");
 }
@@ -1878,7 +1880,25 @@ fn a_join_heard_clipped_is_widened_or_put_back() {
     assert_eq!(flagged["t"]["ranges"][0]["heard"], "clipped:asking", "{flagged}");
     assert!((num(&flagged["cuts"][0]["source"][1]) - num(&widened_or_first(&flagged)[1])).abs() < 1e-3, "{flagged}");
     let why = flagged["t"]["review"][0]["why"].as_str().unwrap();
-    assert!(why.contains("by up to 0.08 s") && why.contains("The cut stays"), "{why}");
+    assert!(why.contains("up to 0.08 s") && why.contains("Still clipped"), "{why}");
+    assert_eq!(flagged["t"]["review"][0]["stillClipped"], true, "{flagged}");
+    // w230: with the sound measured, the edge goes first onto the quiet
+    // before the clipped word's sound ("asking" starts 0.15 s before its
+    // transcript time), exactly, and is heard again.
+    let mut voice: Vec<(f64, f64, f32)> = talk().as_array().unwrap().iter().map(|w| (num(&w["start"]), num(&w["end"]), -20.)).collect();
+    voice[9].0 = 4.85;
+    let f = measured(Heard { voice });
+    f.host.lock().unwrap().speech = Some(Arc::new(Ear { verdicts: Mutex::new(vec!["clipped:asking"]) }));
+    let quiet = f.script(
+        &json!([]),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"said again\" }] });\n\
+         return { t, cuts: await pm.cuts.list() };",
+    );
+    let c = &quiet["t"]["ranges"][0];
+    assert_eq!(c["widened"]["onto"], "quiet", "{quiet}");
+    assert_eq!(c["heard"], "clean", "{quiet}");
+    assert!(num(&quiet["cuts"][0]["source"][1]) < 4.85, "{quiet}");
+    assert!(num(&quiet["cuts"][0]["source"][1]) > 4.70, "{quiet}");
 }
 fn widened_or_first(r: &Value) -> Value {
     r["t"]["ranges"][0]["source"].clone()
@@ -1909,4 +1929,182 @@ fn a_caption_only_tail_is_flagged_and_captions_trim() {
     assert_eq!(r["t"]["end"], 11.5, "{r}");
     assert!(r["after"].as_array().unwrap().is_empty(), "{r}");
     assert!(r["cues"].as_array().unwrap().iter().all(|c| c["end"].as_f64().unwrap() <= 11.5 + 1e-9), "{r}");
+}
+
+/// w230: a cut keeps its id for life. pm.cuts.adjust moves only the edge
+/// asked about (exact: true too), keeps the pieces end to end on the
+/// composition's frames, and a second adjust finds the cut by the same id.
+#[test]
+fn an_adjusted_cut_keeps_its_id_and_its_other_edge() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const before = (await pm.cuts.list())[0];\n\
+         const a = await pm.cuts.adjust(before.id, { inEdge: -0.1 });\n\
+         const mid = (await pm.cuts.list())[0];\n\
+         const b = await pm.cuts.adjust(before.id, { outEdge: 0.05, exact: true });\n\
+         const after = await pm.cuts.list();\n\
+         return { before, a, mid, b, after, duration: (await pm.compositions.list())[0].duration };",
+    );
+    let id = r["before"]["id"].clone();
+    assert_eq!(r["a"]["id"], id, "{r}");
+    assert_eq!(r["b"]["id"], id, "{r}");
+    assert_eq!(r["after"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["after"][0]["id"], id, "{r}");
+    assert_eq!(r["after"][0]["reason"], "retake", "{r}");
+    let src = |k: &str, i: usize| num(&r[k]["source"][i]);
+    // In edge 0.1 s earlier; the out edge exactly where it was.
+    assert!((src("mid", 0) - src("before", 0)).abs() < 1e-3, "{r}");
+    assert!((src("before", 1) - src("mid", 1) - 0.1).abs() < 1e-3, "{r}");
+    // Out edge later by 0.05 s (to its frame); the in edge stays.
+    let after = &r["after"][0]["source"];
+    assert!((num(&after[1]) - src("mid", 1)).abs() < 1e-3, "{r}");
+    let moved = num(&after[0]) - src("mid", 0);
+    assert!(moved > 0.04 && moved < 0.05 + 1. / 30. + 1e-3, "{r}");
+    // Contiguous, on frames, and the composition ends with the last piece.
+    let mut clips: Vec<(f64, f64)> = f
+        .layers()
+        .iter()
+        .filter(|l| l["type"] == "video")
+        .map(|l| (num(&l["from"]), num(&l["from"]) + num(&l["dur"])))
+        .collect();
+    clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(clips.len(), 2, "{clips:?}");
+    assert!((clips[1].0 - clips[0].1).abs() < 1e-6, "{clips:?}");
+    for (a, b) in &clips {
+        assert!(((a * 30.) - (a * 30.).round()).abs() < 1e-4 && ((b * 30.) - (b * 30.).round()).abs() < 1e-4, "{clips:?}");
+    }
+    assert!((num(&r["duration"]) - clips[1].1).abs() < 1e-6, "{r} {clips:?}");
+}
+
+/// w230: an edge moved past a kept word's transcript edge is placed exactly
+/// where asked ("So" leaks there by ear) and the result says which word.
+#[test]
+fn an_adjust_may_cross_a_word_edge_and_says_so() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const c = (await pm.cuts.list())[0];\n\
+         const a = await pm.cuts.adjust(c.id, { outEdge: -0.6 });\n\
+         return { c, a, after: await pm.cuts.list() };",
+    );
+    assert_eq!(r["a"]["adjusted"], true, "{r}");
+    assert_eq!(r["a"]["id"], r["c"]["id"], "{r}");
+    assert_eq!(r["a"]["crossed"][0]["word"], "am?", "{r}");
+    assert!((num(&r["after"][0]["source"][1]) - num(&r["c"]["source"][1])).abs() < 1e-3, "{r}");
+}
+
+/// Holds every range that isn't exact, with a clean dip beside its start.
+struct DipHold;
+impl pm_mcp::services::Speech for DipHold {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for (i, r) in args["ranges"].as_array()?.iter().enumerate() {
+            let (a, b) = (r[0].as_f64()?, r[1].as_f64()?);
+            if args["notes"][i]["exact"] == true {
+                kept.push(r.clone());
+            } else {
+                held.push(json!({"range": r, "edge": "start", "at": a, "sounding": "“is” and “um”", "db": -21.0,
+                    "quietBefore": a - 0.3, "quietAfter": b + 0.2, "dip": {"at": a + 0.04, "db": -38.0, "belowDb": 9.0}, "note": "held for the test"}));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// w230: a held cut is settled by passing one of its options to
+/// pm.cuts.apply: one call, the cut lands where the option says, recorded
+/// with the held cut's kind and reason.
+#[test]
+fn a_held_cut_is_settled_by_applying_an_option() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(DipHold));
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] });\n\
+         const option = t.review[0].options![0];\n\
+         const a = await pm.cuts.apply(option);\n\
+         return { t, option, a, cuts: await pm.cuts.list() };",
+    );
+    assert_eq!(r["t"]["cuts"], 0, "{r}");
+    assert_eq!(r["a"]["applied"], true, "{r}");
+    assert_eq!(r["a"]["cutIds"].as_array().unwrap().len(), 1, "{r}");
+    let cuts = r["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 1, "{r}");
+    assert_eq!(cuts[0]["kind"], "filler", "{r}");
+    assert!((num(&cuts[0]["source"][0]) - num(&r["option"]["source"][0])).abs() < 1. / 30. + 1e-3, "{r}");
+    assert!((num(&cuts[0]["source"][1]) - num(&r["option"]["source"][1])).abs() < 1e-3, "{r}");
+}
+
+/// A gate that puts every edge a second further out (onto a word that
+/// starts before the clip, as a reel's first word does).
+struct Widens;
+impl pm_mcp::services::Speech for Widens {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let kept: Vec<Value> = args["ranges"].as_array()?.iter().map(|r| json!([r[0].as_f64().unwrap() - 1., r[1].as_f64().unwrap() + 1.])).collect();
+        Some(json!({"ranges": kept, "snapped": [], "held": []}))
+    }
+}
+
+/// w230: an edge the gate puts before the clip's start (or after its end)
+/// stops at the clip's edge instead of failing the call ("Range [-0.567,
+/// 2.155] is outside the clip").
+#[test]
+fn a_cut_at_the_clips_ends_stays_inside_it() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Widens));
+    let r = f.script(
+        &json!([]),
+        "const a = await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 0.2, end: 0.5, kind: \"filler\", reason: \"first word\" }]);\n\
+         const b = await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 9.6, end: 9.8, kind: \"filler\", reason: \"last word\" }]);\n\
+         return { a, b, cuts: await pm.cuts.list() };",
+    );
+    assert_eq!(r["a"]["cuts"], 1, "{r}");
+    assert_eq!(r["b"]["cuts"], 1, "{r}");
+    assert_eq!(r["cuts"].as_array().unwrap().len(), 2, "{r}");
+}
+
+/// w230: a batch of reels stands reel by reel: one that fails is taken out
+/// and reported, the others are made; a reel end that splits a word says so.
+#[test]
+fn reels_make_survives_one_failed_reel_and_reports_split_words() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(
+        &talk(),
+        "await pm.compositions.set({ duration: 20 });\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 5.6, snap: false, name: \"One\" }, { start: 70, end: 80, name: \"Past the media\" }], { fill: false, tighten: false, captions: false, loudness: false, evenSpeakers: false });\n\
+         return { reels: reels.map((x) => ({ name: x.name, composition: x.composition, failed: x.failed ?? false, error: x.error ?? null, trimmed: x.trimmed ?? [] })), comps: (await pm.compositions.list()).map((c) => c.name) };",
+    );
+    let reels = r["reels"].as_array().unwrap();
+    assert_eq!(reels.len(), 2, "{r}");
+    assert_eq!(reels[0]["failed"], false, "{r}");
+    assert_eq!(reels[0]["trimmed"][0]["text"], "people.", "{r}");
+    assert_eq!(reels[0]["trimmed"][0]["edge"], "end", "{r}");
+    assert_eq!(reels[1]["failed"], true, "{r}");
+    assert!(reels[1]["error"].as_str().unwrap().len() > 5, "{r}");
+    assert_eq!(reels[1]["composition"], Value::Null, "{r}");
+    let comps: Vec<&str> = r["comps"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(comps.contains(&"One") && !comps.contains(&"Past the media"), "{r}");
 }
