@@ -1294,6 +1294,9 @@
           const [text, start, end] = Array.isArray(w) ? w : [w.text, w.start, w.end];
           const mid = (start + end) / 2;
           if (!String(text).trim() || mid <= p.sourceIn || mid >= out_) return;
+          // A sliver under 50 ms at a piece's very edge is what a cut left of a
+          // word, not a word that plays (w227: a 0.02 s "uh," captioned).
+          if (end - start < 0.05 && (start - p.sourceIn < 0.01 || out_ - end < 0.01)) return;
           const at = p.from + (start - p.sourceIn) / speed;
           if (out.some((x) => x.asset === p.assetId && x.index === i && Math.abs(x.start - at) < 0.5 / fps)) return;
           out.push({ text: String(text).trim(), start: Number(at.toFixed(3)), end: Number((p.from + (end - p.sourceIn) / speed).toFixed(3)), index: i, source: [start, end], clip: p.id, asset: p.assetId });
@@ -1576,7 +1579,7 @@
           const drop = [x, y].filter(foldable).sort((u, v) => (u.b - u.a) - (v.b - v.a))[0];
           if (drop) {
             const lo = drop === x ? x.a : x.b, hi = drop === x ? y.a : y.b;
-            folded.push({ at: fmt(drop.a), pause: fmt((drop.b - drop.a) / speed), piece: fmt(piece), text: textOf(kept_words(x.b, y.a)), joined: textOf(kept_words(lo, hi)) });
+            folded.push({ source: fmt(drop.a), at: fmt(drop.a), pause: fmt((drop.b - drop.a) / speed), piece: fmt(piece), text: textOf(kept_words(x.b, y.a)), joined: textOf(kept_words(lo, hi)) });
             placed.splice(placed.indexOf(drop), 1);
             again = true;
             break;
@@ -1604,7 +1607,7 @@
             parts: parts.length > 1 ? parts : null,
             reason: kinds.size > 1 ? parts.map((q) => `${q.kind}: ${q.reason}`).join("; ") : [...new Set(parts.map((q) => q.reason))].join("; "),
           };
-          folded.push({ at: fmt(x.b), piece: fmt(piece), text: textOf(inPiece), into: merged.kind, cut: true });
+          folded.push({ source: fmt(x.b), at: fmt(x.b), piece: fmt(piece), text: textOf(inPiece), into: merged.kind, cut: true });
           placed.splice(k, 2, merged);
           again = true;
           break;
@@ -1627,6 +1630,9 @@
           ...(p.gone ? { named: [toComp(p.gone[0].start), toComp(p.gone[p.gone.length - 1].end)] } : {}),
           // …and never moves an edge into the words either side it keeps.
           keep: [p.L ? toComp(p.L.end) : null, p.R ? toComp(p.R.start) : null],
+          // …and leaves at least the air asked beside them (w227: pauses
+          // trimmed to 0.06 / 0.10 s came out "left 0.00").
+          air: [p.L ? (p.R ? p.leave / 2 : p.leave) / speed : null, p.R ? (p.L ? p.leave / 2 : p.leave) / speed : null],
           // A pause trimmed to the air asked for keeps that air: no breath
           // move takes it (w227: leave 0.35 came out 0.16).
           ...(breaths && !p.asked ? { breaths } : {}),
@@ -1704,6 +1710,7 @@
           before: p.L ? textOf(kept.filter((w) => w.i <= p.L.i && !cutAt.has(w.i)).slice(-3)) : "", after: p.R ? textOf(kept.filter((w) => w.i >= p.R.i && !cutAt.has(w.i)).slice(0, 3)) : "",
           left: fmt((p.L ? Math.max(0, a - p.L.end) : 0) + (p.R ? Math.max(0, p.R.start - b) : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
           ...(p.parts ? { parts: p.parts } : {}),
+          ...(p.L && p.R && (Math.max(0, a - p.L.end) + Math.max(0, p.R.start - b)) < p.leave - 0.015 ? { airShort: fmt(p.leave) } : {}),
           ...(p.exact ? { exact: true, edges: exactEdges(sa, sb, a, b) } : {}),
           ...(same ? { sameWord: { word: same.word, r: same.r, offset: same.offset } } : {}),
           ...(() => {
@@ -1721,31 +1728,74 @@
         const text = textOf(words.filter((w) => loud.includes(w.i)));
         review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why: `The cut kept "${text}" (word${loud.length === 1 ? "" : "s"} ${loud.join(", ")}): an edge could not reach past ${loud.length === 1 ? "it" : "them"} without cutting into sound. Cut ${loud.length === 1 ? "it" : "them"} with pm.timeline.cut (exact) or leave ${loud.length === 1 ? "it" : "them"}.`, edges: [], keptWords: x.keptWords });
       }
-      // A same-word join is heard before it is kept (w227: Sol's reel joined
-      // "that … that" on r 0.94 and review heard "that" clipped, 5.4 dB
-      // quieter): one that doesn't sound clean is put back, for review.
+      // Every join is heard before tighten returns (w227: the gate called all
+      // 18 of a reel's edges safe and listening heard 9 clipped). A same-word
+      // join that doesn't sound clean is put back; a join heard clipping a
+      // word is widened on that word's side (pm.cuts.adjust, through the
+      // gate) and heard again, up to twice, else put back. Each range says
+      // what was heard; the ones changed or put back go to review.
       const restoredIds = [];
-      const same = ranges.filter((x) => x.sameWord);
-      if (gated && same.length && o.listen !== false) {
+      const swapped = new Map();
+      const listening = { joins: 0, widened: [], restored: [], heard: {} };
+      if (gated && ranges.length && o.listen !== false) {
         const joinNow = (t) => fmt(t - spans.filter(([, y]) => y <= t + 1e-6).reduce((n, [u, v]) => n + v - u, 0));
+        const hear = async (at) => (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at })).joins ?? [];
+        const cutsAt = () => call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
+        const tok = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9']/g, "");
         let heardJoins = null;
-        try {
-          heardJoins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: same.map((x) => joinNow(x.start)) })).joins ?? null;
-        } catch { /* no listening here: the joins stay as the gate made them */ }
-        const cutsNow = heardJoins ? call("get_timeline", { limit: 1, cuts: true }).cuts ?? [] : [];
-        for (const x of [...same].sort((a, b) => b.start - a.start)) {
-          if (!heardJoins) break;
-          const t = joinNow(x.start);
-          const j = heardJoins.find((y) => Math.abs(y.at - t) < 0.02);
-          const v = j?.listen?.verdict ?? null;
-          x.sameWord.heard = v;
-          if (!v || v === "clean") continue;
-          const c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
-          if (!c) continue;
-          video({ operation: "restore_cut", cutId: c.id });
-          restoredIds.push(c.id);
-          ranges.splice(ranges.indexOf(x), 1);
-          review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why: `The same-word join on "${x.sameWord.word}" (r ${x.sameWord.r}, offset ${x.sameWord.offset} s) didn't sound clean by ear (${v}${j.listen.heard ? `, heard "${j.listen.heard}"` : ""}), so the cut was put back. Leave it, or cut by hand where you hear the restart.`, sameWord: { ...x.sameWord }, edges: [] });
+        try { heardJoins = await hear(ranges.map((x) => joinNow(x.start))); } catch { /* no listening here: the joins stay as the gate made them */ }
+        if (heardJoins) {
+          listening.joins = heardJoins.length;
+          let cutsNow = cutsAt();
+          for (const x of [...ranges].sort((a, b) => b.start - a.start)) {
+            const t = joinNow(x.start);
+            const j = heardJoins.find((y) => Math.abs(y.at - t) < 0.02);
+            let v = j?.listen?.verdict ?? null;
+            x.heard = v;
+            if (v) listening.heard[v.split(":")[0]] = (listening.heard[v.split(":")[0]] ?? 0) + 1;
+            if (x.sameWord) x.sameWord.heard = v;
+            if (!v || v === "clean") continue;
+            let c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
+            if (!c) continue;
+            const putBack = (why) => {
+              video({ operation: "restore_cut", cutId: c.id });
+              restoredIds.push(c.id);
+              ranges.splice(ranges.indexOf(x), 1);
+              listening.restored.push({ text: x.text || x.kind, heard: v });
+              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why, ...(x.sameWord ? { sameWord: { ...x.sameWord } } : {}), heard: v, edges: [] });
+              cutsNow = cutsAt();
+            };
+            if (x.sameWord) {
+              putBack(`The same-word join on "${x.sameWord.word}" (r ${x.sameWord.r}, offset ${x.sameWord.offset} s) didn't sound clean by ear (${v}${j.listen.heard ? `, heard "${j.listen.heard}"` : ""}), so the cut was put back. Leave it, or cut by hand where you hear the restart.`);
+              continue;
+            }
+            if (!v.startsWith("clipped:")) continue;
+            // Widen on the clipped word's side: an in edge earlier, an out edge later.
+            const word = tok(v.slice(8));
+            const inSide = tok(j.listen.words?.in?.word) === word || (tok(j.listen.words?.out?.word) !== word && tok(j.inWords?.split(" ")[0]) === word);
+            const first = v;
+            let tries = 0, fixed = false;
+            for (; tries < 2 && !fixed; tries++) {
+              let a;
+              try { a = await adjustCut(c.id, inSide ? { inEdge: -0.04 } : { outEdge: 0.04 }); } catch { break; }
+              if (!a.adjusted || !a.id) break;
+              swapped.set(c.id, a.id);
+              cutsNow = cutsAt();
+              c = cutsNow.find((y) => y.id === a.id) ?? c;
+              Object.assign(x, { source: a.source, left: a.left ?? x.left });
+              let again;
+              try { again = (await hear([c.time])).find((y) => Math.abs(y.at - c.time) < 0.02); } catch { break; }
+              v = again?.listen?.verdict ?? v;
+              fixed = !v.startsWith("clipped:");
+            }
+            x.heard = v;
+            if (fixed) {
+              listening.widened.push({ text: x.text || x.kind, side: inSide ? "in" : "out", by: Number((0.04 * tries).toFixed(2)), heard: v });
+              x.widened = { side: inSide ? "in" : "out", by: Number((0.04 * tries).toFixed(2)), was: first };
+            } else {
+              putBack(`Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${tries ? `, still after widening the ${inSide ? "in" : "out"} edge by ${(0.04 * tries).toFixed(2)} s` : ""}, so the cut was put back. Cut it by hand where you hear the gap, or leave it.`);
+            }
+          }
         }
       }
       const now = strips();
@@ -1793,10 +1843,12 @@
       const what = `${pauses.length ? `trimmed ${pauses.length} pause${pauses.length === 1 ? "" : "s"} of dead air (${sec(total(pauses))} s of ${sec(s.duration)} s)` : "trimmed no pauses"}` +
         (others.length ? ` and cut ${kinds} (${sec(total(others))} s)` : "");
       const near = ranges.filter((x) => x.nearSpeech !== undefined).length;
+      const airShort = ranges.filter((x) => x.airShort !== undefined).length;
       const sameCount = ranges.filter((x) => x.sameWord).length;
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
-        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).filter((id) => !restoredIds.includes(id)),
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; while (swapped.has(k)) k = swapped.get(k); return k; }).filter((id) => !restoredIds.includes(id)),
+        ...(listening.joins ? { listened: listening } : {}),
         ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken,
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
           (folded.filter((f) => !f.cut).length ? ` ${folded.filter((f) => !f.cut).length} pause${folded.filter((f) => !f.cut).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
@@ -1805,7 +1857,9 @@
           (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
           (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
           (sameCount ? ` ${sameCount} restart${sameCount === 1 ? " said" : "s said"} on the same word with no quiet between ${sameCount === 1 ? "was" : "were"} joined on that word (sameWord).` : "") +
-          (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") + reviewNote() + audioNote,
+          (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") +
+          (listening.joins ? ` Heard every join: ${Object.entries(listening.heard).map(([k, n]) => `${n} ${k}`).join(", ")}${listening.widened.length ? `; ${listening.widened.length} widened after a clipped word (${listening.widened.map((w) => `"${w.text}"`).join(", ")})` : ""}${listening.restored.length ? `; ${listening.restored.length} put back (${listening.restored.map((w) => `"${w.text}"`).join(", ")})` : ""} (listened).` : "") +
+          (airShort ? ` ${airShort} join${airShort === 1 ? " has" : "s have"} less air than asked: the words beside ${airShort === 1 ? "it" : "them"} leave no room (airShort).` : "") + reviewNote() + audioNote,
       };
     };
 
@@ -2029,6 +2083,18 @@
         }
       }
       mark("captions");
+      // The end: picture until the composition ends, never black or
+      // captions alone after the last frame of footage (w227: reels'
+      // captions ran 0.3–0.6 s on black).
+      {
+        const dur = t.duration ?? 0, fpsT = t.fps ?? 30;
+        const pictures = t.strips.filter((x) => (x.type === "video" || x.type === "image" || x.type === "solid" || x.type === "text" || x.type === "shape") && x.visible !== false);
+        const lastPicture = pictures.reduce((m, x) => Math.max(m, x.end), 0);
+        const caps = t.strips.filter((x) => x.type === "captions" && x.visible !== false && x.end > lastPicture + 1e-6);
+        if (pictures.length && dur - lastPicture >= 1 / fpsT - 1e-6) {
+          add("tail", `${caps.length ? "Captions alone" : "Black"} for ${(dur - lastPicture).toFixed(2)} s after the last frame of footage (${lastPicture.toFixed(3)}–${dur.toFixed(3)} s). End the composition there (pm.compositions.set({ duration: ${Number(lastPicture.toFixed(6))} })) and trim what runs past it (pm.timeline.trim takes captions too).`, lastPicture, caps[0]?.id ?? null, Number((dur - lastPicture).toFixed(3)), 0);
+        }
+      }
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
@@ -2352,6 +2418,13 @@
                 ...(o.tighten ?? {}), ...(r.cuts ? { cuts: r.cuts } : {}),
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
+              // The reel ends on its last frame of footage: nothing after it
+              // on black, and the captions end there too (w227).
+              {
+                const lastPicture = (await p.layers.list({ type: "video" })).reduce((m, x) => Math.max(m, x.end), 0);
+                const now = (await p.project.state()).composition.duration;
+                if (lastPicture > 0 && now - lastPicture > 1e-6) await p.compositions.set({ duration: lastPicture });
+              }
               const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
               // Two voices (an interview) at one level before the mix is set.
               let voices = null;
@@ -2488,6 +2561,25 @@
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+          // A layer without media (captions, text, a solid): its start and end
+          // on the composition's frames; captions' cues stay inside it (w227).
+          if (!s.assetId || (s.type !== "video" && s.type !== "audio")) {
+            const fpsT = call("get_timeline", { limit: 1 }).fps ?? 30;
+            const on = (t) => Math.round(t * fpsT) / fpsT;
+            const a = on(e.start ?? s.from), b = on(e.end ?? s.end);
+            if (!(b - a >= 1 / fpsT - 1e-6)) fail(`pm.timeline.trim: ${s.name} must keep at least one frame (asked ${a}–${b} s).`);
+            const commands = [{ type: "set_layer", target: clip, patch: { from: a, duration: Number((b - a).toFixed(6)) } }];
+            await edit(commands, "Trim layer");
+            if (s.type === "captions") {
+              const cues = await pm.captions.cues(clip);
+              const fix = cues.filter((c) => c.end > b - 1e-6 || c.start < a - 1e-6).map((c) => ({ id: c.id, start: Math.max(c.start, a), end: Math.min(c.end, b) }));
+              const gone = fix.filter((c) => !(c.end - c.start > 0.05)).map((c) => c.id);
+              const keep = fix.filter((c) => c.end - c.start > 0.05).map((c) => ({ ...c }));
+              if (gone.length) await pm.captions.edit(clip, { op: "delete", ids: gone });
+              if (keep.length) await pm.captions.edit(clip, { op: "update", cues: keep });
+            }
+            return { start: a, end: b };
+          }
           const r = video({ operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
           const now = strips().find((x) => x.id === clip);
           return { start: now?.from ?? e.start ?? s.from, end: now?.end ?? e.end ?? s.end, ...(r.clamped ? { clamped: true, note: r.note } : {}) };

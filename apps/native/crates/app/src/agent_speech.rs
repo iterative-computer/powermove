@@ -1005,6 +1005,37 @@ impl AgentSpeech {
                     }
                 }
             }
+            // The air asked is a minimum (w227: pauses trimmed to 0.06 / 0.10 s
+            // came out "left 0.00" after quiet snaps and breath moves): an edge
+            // closer to its kept word than that goes back out to it, unless
+            // that is at speaking level (a word's own sound) or past the cut's
+            // words. A dip edge between close words keeps its place.
+            if hold.is_none() {
+                let air = &args["notes"][i]["air"];
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    let (Some(k), Some(min)) = (keep[edge].as_f64(), air[edge].as_f64()) else {
+                        continue;
+                    };
+                    if dipped[edge] || min <= 0. {
+                        continue;
+                    }
+                    let target = if edge == 0 { k + min } else { k - min };
+                    let short = if edge == 0 { range[edge] < target - 1e-3 } else { range[edge] > target + 1e-3 };
+                    if !short {
+                        continue;
+                    }
+                    let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                    let past_words = limit.is_some_and(|n| if edge == 0 { target > n } else { target < n });
+                    let other = range[1 - edge];
+                    let too_short = if edge == 0 { other - target } else { target - other } < 2. / fps;
+                    if past_words || too_short || sound.levels.db_at_time(clip.source(target)) >= sound.room.sound_db {
+                        continue;
+                    }
+                    snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(target),
+                        "note":format!("{side} moved {:.3} s to keep the {min:.2} s of air asked beside the kept word", (target - range[edge]).abs())}));
+                    range[edge] = target;
+                }
+            }
             // Every applied edge is checked once more where it landed: inside
             // a sounding word that the range doesn't take whole, it is held.
             if hold.is_none() {

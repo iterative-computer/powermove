@@ -624,6 +624,7 @@ fn reels_make_builds_one_named_composition_per_range_and_reports_its_cuts() {
     let r = f.script(
         &talk(),
         "const before = (await pm.project.state()).composition.name;\n\
+         await pm.compositions.set({ duration: 20 });\n\
          const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, name: \"Who I am\" }, { start: 8.0, end: 11.5 }], { fill: false, tighten: { transcript: { words } }, captions: false, loudness: false });\n\
          const comps = await pm.compositions.list();\n\
          return { before, after: (await pm.project.state()).composition.name, reels: reels.map((x) => ({ name: x.name, composition: x.composition, duration: x.duration, removed: x.cut?.removed ?? null, ranges: x.cut?.ranges.length ?? null })), comps: comps.map((c) => ({ id: c.id, name: c.name, width: c.width, height: c.height })) };",
@@ -1815,4 +1816,91 @@ fn the_edit_transcript_leaves_out_a_word_listening_did_not_hear() {
     assert_eq!(r["um"]["heard"], false, "{r}");
     assert_eq!(r["unheard"][0]["text"], "Um", "{r}");
     assert!(r["changed"].as_str().unwrap().contains("crazy. Um"), "{r}");
+}
+
+/// A dialogue read (talk()), a gate that cuts where asked, and listening
+/// that answers each join from `verdicts` in turn (then "clean"), hearing
+/// "asking" on the in side.
+struct Ear {
+    verdicts: Mutex<Vec<&'static str>>,
+}
+impl pm_mcp::services::Speech for Ear {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect::<Vec<_>>(), "gaps": []})),
+            Some("joins") => {
+                let mut q = self.verdicts.lock().unwrap();
+                let joins: Vec<Value> = args["at"].as_array().into_iter().flatten().map(|t| {
+                    let v = if q.is_empty() { "clean" } else { q.remove(0) };
+                    json!({"at": t, "problems": [], "inWords": "asking people.", "listen": {"verdict": v, "heard": "rich sking people", "words": {"out": {"word": "am?"}, "in": {"word": "asking"}}}})
+                }).collect();
+                Ok(json!({"joins": joins}))
+            }
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        Some(json!({"ranges": args["ranges"].clone(), "snapped": [], "held": []}))
+    }
+}
+
+/// w227: tighten hears every join it made before returning: one heard
+/// clipping a word is widened on that word's side and heard again; one
+/// still clipped after two tries is put back, for review.
+#[test]
+fn a_join_heard_clipped_is_widened_or_put_back() {
+    let run = |verdicts: Vec<&'static str>| {
+        let f = Fixture::new();
+        f.host.lock().unwrap().speech = Some(Arc::new(Ear { verdicts: Mutex::new(verdicts) }));
+        f.script(
+            &json!([]),
+            "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"said again\" }] });\n\
+             return { t, cuts: await pm.cuts.list() };",
+        )
+    };
+    let widened = run(vec!["clipped:asking"]);
+    let c = &widened["t"]["ranges"][0];
+    assert_eq!(c["widened"]["side"], "in", "{widened}");
+    assert_eq!(c["heard"], "clean", "{widened}");
+    assert_eq!(widened["cuts"].as_array().unwrap().len(), 1, "{widened}");
+    assert_eq!(widened["t"]["cutIds"][0], widened["cuts"][0]["id"], "{widened}");
+    assert!(widened["t"]["summary"].as_str().unwrap().contains("1 widened"), "{widened}");
+    let back = run(vec!["clipped:asking"; 3]);
+    assert!(back["t"]["ranges"].as_array().unwrap().is_empty(), "{back}");
+    assert!(back["cuts"].as_array().unwrap().is_empty(), "{back}");
+    let why = back["t"]["review"][0]["why"].as_str().unwrap();
+    assert!(why.contains("still after widening the in edge by 0.08 s"), "{why}");
+}
+
+/// w227: review flags captions running on after the last frame of footage,
+/// pm.timeline.trim takes the captions layer (its cues end with it), and a
+/// composition ended on the last frame has no tail.
+#[test]
+fn a_caption_only_tail_is_flagged_and_captions_trim() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_composition","patch":{"duration":12.5}},
+        {"type":"add_captions","id":"caps","name":"Captions","from":0,"cues":[
+            {"id":"c1","start":10.0,"end":11.0,"text":"almost done"},{"id":"c2","start":11.0,"end":12.4,"text":"on black"}]}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const before = (await pm.review({ frames: false, loudness: false, transcript: false })).findings.filter((x) => x.kind === \"tail\");\n\
+         const t = await pm.timeline.trim(pm.ids.layer(\"caps\"), { end: 11.5 });\n\
+         await pm.compositions.set({ duration: 11.5 });\n\
+         const after = (await pm.review({ frames: false, loudness: false, transcript: false })).findings.filter((x) => x.kind === \"tail\");\n\
+         return { before, t, after, cues: await pm.captions.cues(pm.ids.layer(\"caps\")) };",
+    );
+    assert_eq!(r["before"].as_array().unwrap().len(), 1, "{r}");
+    assert!(r["before"][0]["message"].as_str().unwrap().starts_with("Captions alone for 1.00 s"), "{r}");
+    assert_eq!(r["t"]["end"], 11.5, "{r}");
+    assert!(r["after"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["cues"].as_array().unwrap().iter().all(|c| c["end"].as_f64().unwrap() <= 11.5 + 1e-9), "{r}");
 }
