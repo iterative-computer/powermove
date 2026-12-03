@@ -18,6 +18,7 @@ pub mod effect_lab;
 pub mod export_jobs;
 pub mod extensions;
 pub mod inspection;
+pub mod join_card;
 pub mod media;
 pub mod media_tools;
 pub mod memory;

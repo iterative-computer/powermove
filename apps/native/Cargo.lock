@@ -6171,6 +6171,7 @@ dependencies = [
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
+ "png",
  "regex",
  "serde",
  "serde_json",

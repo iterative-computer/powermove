@@ -25,6 +25,7 @@ icu_collator = "2"
 async-channel = "2"
 sha2 = "0.10"
 base64 = "0.22"
+png = "0.18"
 
 [dev-dependencies]
 pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }

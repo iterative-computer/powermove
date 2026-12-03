@@ -665,10 +665,24 @@ pub(crate) fn timing_hand_edited(l: &Value) -> bool {
 /// between frames is fine) and runs on to the first whole frame at or after
 /// where the next range starts. The clip's last piece drops the part of a
 /// frame left at its end (unless a word is there), so the pieces stay on
-/// the composition's frames.
+/// the composition's frames. `taken` are the words the cuts themselves take:
+/// when running on to the next whole frame would play more of the first of
+/// them than stopping a frame earlier clips off the kept words, the piece
+/// stops a frame earlier (w232: a reel's cut started 35 ms into "Blood").
 pub fn cut_spans(
     ranges: &[(f64, f64)],
     words: &[(f64, f64)],
+    from: f64,
+    end: f64,
+    fps: f64,
+) -> Result<(Vec<(f64, f64)>, usize)> {
+    cut_spans_taking(ranges, words, &[], from, end, fps)
+}
+/// [`cut_spans`] knowing the words the cuts take.
+pub fn cut_spans_taking(
+    ranges: &[(f64, f64)],
+    words: &[(f64, f64)],
+    taken: &[(f64, f64)],
     from: f64,
     end: f64,
     fps: f64,
@@ -733,7 +747,19 @@ pub fn cut_spans(
         // A thousandth of a frame is rounding (a cut's source times are kept
         // to the microsecond), never a frame more (w230: re-cutting an edge
         // read back from its record moved it a whole frame, 0.034 s).
-        let frames = ((qa - kept) * fps - 1e-3).ceil().max(0.);
+        let mut frames = ((qa - kept) * fps - 1e-3).ceil().max(0.);
+        // Of a span, the seconds that words cover.
+        let covered = |list: &[(f64, f64)], a: f64, b: f64| -> f64 {
+            list.iter().map(|(w0, w1)| (b.min(*w1) - a.max(*w0)).max(0.)).sum()
+        };
+        if qa > from + EPS && frames > 2. {
+            let up = kept + frames / fps;
+            let down = kept + (frames - 1.) / fps;
+            let plays = covered(taken, qa, up);
+            if plays > TOUCH && covered(&words, down, qa) < plays {
+                frames -= 1.;
+            }
+        }
         let sliver = qa > from + EPS && frames < 2.;
         if sliver && !speaks(kept, qa) {
             // Nothing is said in it: the sliver goes with the cut.
@@ -983,7 +1009,15 @@ fn cut(
     let id = l["id"].as_str().unwrap_or("").to_owned();
     let from = l["from"].as_f64().unwrap_or(0.);
     let end = from + l["dur"].as_f64().unwrap_or(0.);
-    let (spans, moved) = cut_spans(&ranges, &words, from, end, fps)?;
+    let taken: Vec<(f64, f64)> = pairs(&a["words"])
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(s, e)| {
+            let mid = (s + e) / 2.;
+            taking.iter().any(|(ra, rb)| mid > *ra && mid < *rb)
+        })
+        .collect();
+    let (spans, moved) = cut_spans_taking(&ranges, &words, &taken, from, end, fps)?;
     if spans.is_empty() {
         return Err(Error::invalid(
             "Every range is shorter than one frame once kept off the words around it, so nothing was cut.",
@@ -1555,6 +1589,23 @@ mod cut_tests {
         let words = [(0.95, 1.02), (1.02, 1.10)];
         let (cut, _) = cut_spans(&[(1.02, 2.)], &words, 0., 10., 30.).unwrap();
         assert_eq!(round3(cut[0].0), 1.1);
+    }
+
+    /// w232: a kept word ends 20 ms before the word the cut takes, with no
+    /// frame between: the piece stops on the frame before (12 ms off the
+    /// kept word's tail) instead of the one after (35 ms of the cut word).
+    #[test]
+    fn a_cut_never_starts_a_frame_into_its_own_word() {
+        let kept = [(20.5, 21.09)];
+        let taken = [(21.11, 21.4)];
+        let (cut, _) = cut_spans_taking(&[(21.11, 22.)], &kept, &taken, 0., 30., 30.).unwrap();
+        assert_eq!(round3(cut[0].0), 21.1, "{cut:?}");
+        // Without the taken words it runs on to the next frame, as before.
+        let (cut, _) = cut_spans(&[(21.11, 22.)], &kept, 0., 30., 30.).unwrap();
+        assert_eq!(round3(cut[0].0), 21.133, "{cut:?}");
+        // A frame earlier would clip more of the kept word: it runs on.
+        let (cut, _) = cut_spans_taking(&[(21.11, 22.)], &[(20.5, 21.105)], &[(21.13, 21.4)], 0., 30., 30.).unwrap();
+        assert_eq!(round3(cut[0].0), 21.133, "{cut:?}");
     }
 
     /// Any ranges, any words: no cut overlaps a word, and every kept piece

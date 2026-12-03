@@ -1523,11 +1523,13 @@
     // the 16 KB a script returns for every agent). compact: words as
     // [i, text, start, end, speaker?] (times to 0.01 s, speaker only with
     // two voices or more), sentences as lines, and gaps, fillers, restarts and
-    // cues by word index. A long clip's word tuples give way to the lines
-    // when they would pass the return (pm.media.words reads any span).
+    // cues by word index. A long clip's words come a page at a time (w232:
+    // the 5.6-minute clip returned none): the first page has everything
+    // else and as many words as fit; `nextCursor` reads the next page.
     const COMPACT_BUDGET = 13500;
     const dialogueOf = async (asset, o = {}) => {
-      if (typeof asset !== "string" || !asset) fail("pm.media.dialogue(asset, { compact? }): a media asset id (pm.media.list()).");
+      if (typeof asset !== "string" || !asset) fail("pm.media.dialogue(asset, { compact?, cursor? }): a media asset id (pm.media.list()).");
+      if (o.cursor !== undefined && !(Number.isInteger(o.cursor) && o.cursor >= 0)) fail(`pm.media.dialogue: cursor is the word index to read from (the last page's nextCursor); got ${JSON.stringify(o.cursor)}.`);
       const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
       const word = ([text, start, end, speaker]) => ({ text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), ...(typeof speaker === "number" ? { speaker } : {}) });
       if (o.compact === false) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
@@ -1558,12 +1560,31 @@
         cues: (d.cues ?? []).map((c) => [c.fromWord, c.toWord, c.text]),
         holes: (d.holes ?? []).length,
       };
-      if (JSON.stringify(out).length > COMPACT_BUDGET) {
-        const n = out.words.length;
-        out.words = [];
-        out.note = `${n} words: their tuples would pass the 16 KB a script returns, so read them by line (lines: [first word, start, end, text]; word k of a line is first + k) or a span at a time with pm.media.words(asset, { dialogue: true, start, end }).`;
+      // Words a page at a time: from the cursor, as many as fit beside the
+      // rest (a later page carries the words alone).
+      const from = Math.min(o.cursor ?? 0, tuples.length);
+      const page = from > 0 ? { asset, words: [], speakers: voices } : { ...out, words: [] };
+      let room = COMPACT_BUDGET - JSON.stringify(page).length - 400;
+      // At least a page of words, whatever the rest takes (lines first make
+      // way: the words hold the same text).
+      if (room < 4000 && from === 0) {
+        page.lines = [];
+        page.linesLeftOut = out.lines.length;
+        room = COMPACT_BUDGET - JSON.stringify(page).length - 400;
       }
-      return out;
+      let k = from;
+      for (; k < tuples.length; k++) {
+        const size = JSON.stringify(tuples[k]).length + 1;
+        if (room - size < 0) break;
+        room -= size;
+        page.words.push(tuples[k]);
+      }
+      page.wordsTotal = tuples.length;
+      if (k < tuples.length) {
+        page.nextCursor = k;
+        page.note = `Words ${from}–${k - 1} of ${tuples.length} (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${k} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).${page.linesLeftOut ? " lines were left out to make room: the words hold the same text." : ""}`;
+      }
+      return page;
     };
     // The edit as heard: every word the composition's clips play, in
     // playback order with composition times (the dialogue read's words,

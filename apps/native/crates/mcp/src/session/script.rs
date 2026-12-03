@@ -13,7 +13,7 @@ const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 pub const SHOW: &str = "script.show";
 /// The pseudo-call `pm.state` makes: a small scratchpad kept per project and agent run.
 pub const STATE: &str = "script.state";
-/// The pseudo-call `pm.result` makes: the last oversized returned value.
+/// The pseudo-call `pm.result` makes: the last returned value.
 pub const RESULT: &str = "script.result";
 /// One page of an oversized returned value, leaving room for logs.
 const RESULT_PAGE_BYTES: usize = 12 * 1024;
@@ -25,6 +25,9 @@ pub const UI: &str = "script.ui";
 const PRESENT_MAX: usize = 32;
 /// The pseudo-call `pm.skills` makes: the editing skills every agent shares.
 pub const SKILLS: &str = "script.skills";
+/// The pseudo-call a join card makes: a PNG drawn from the levels and words
+/// the script read (see `crate::join_card`), kept as a frame.
+pub const CARD: &str = "script.card";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -359,14 +362,14 @@ impl McpSession {
         }
     }
 
-    /// `pm.result`: the last script's returned value that was too big to
-    /// hand back whole, parsed (`last`) or as text pages (`page`).
+    /// `pm.result`: the last value a script returned (whole, even when it was
+    /// too big to hand back), parsed (`last`) or as text pages (`page`).
     pub(crate) fn script_result_call(&mut self, args: &Value) -> Result<Value> {
         let Some(whole) = &self.script_overflow else {
             return match args["op"].as_str() {
                 Some("last") => Ok(json!({"value": null})),
                 _ => Err(Error::invalid(
-                    "No earlier script in this agent run on this project returned more than fits, so there are no pages to read.",
+                    "No earlier script in this agent run on this project returned a value, so there are no pages to read.",
                 )),
             };
         };
@@ -540,6 +543,17 @@ impl McpSession {
         }
         if name == SKILLS {
             return script_skills_call(args).map(Ok);
+        }
+        if name == CARD {
+            let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(png);
+            let id = self
+                .script_frames
+                .lock()
+                .unwrap()
+                .insert(json!({"type":"image","data":data,"mimeType":"image/png"}));
+            return Ok(Ok(json!({"__images":[{"id":id,"mimeType":"image/png"}]})));
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -795,7 +809,12 @@ impl McpSession {
                 if self.agent_token.is_none() {
                     interface = Some(host.view(id)?.selection.layers().to_vec());
                 }
-                Some((host.history_mark(id, self.writer)?, host.revision(id)?))
+                let view = host.view(id)?;
+                Some((
+                    host.history_mark(id, self.writer)?,
+                    view.revision,
+                    view.snapshot.clone(),
+                ))
             }
             None => None,
         };
@@ -903,10 +922,35 @@ impl McpSession {
         Ok(true)
     }
 
+    /// Takes back the Undo step of a script whose edits cancelled out (the
+    /// document is as it started): the history keeps no empty step, and
+    /// pm.state and the session's focus stay as the script left them.
+    fn undo_unchanged_step(
+        &mut self,
+        project: &str,
+        document: Option<u64>,
+        before_tx_changed: bool,
+    ) -> Result<bool> {
+        let mut host = Automation::fenced(&self.host, document)?;
+        let revision = host.undo(project, Origin::Mcp, self.writer)?.revision;
+        drop(host);
+        if let Some(session) = self.active.as_mut() {
+            session.baseline = revision;
+            session.observed_revision = revision;
+            if let Some(tx) = session.transaction.as_mut() {
+                tx.revision = revision;
+                tx.changed = before_tx_changed;
+            }
+        }
+        Ok(true)
+    }
+
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
         let overflow = run.overflow.take();
+        // A script that read pm.result (a page of it) leaves it in place.
+        let run_value = run.value.clone().filter(|_| !run.trace.iter().any(|c| c.tool == RESULT));
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
@@ -919,10 +963,22 @@ impl McpSession {
         let mut rollback_blocked = false;
         let mut grouping = Grouping::None;
         let failed = run.failure.is_some();
-        if let (Some(id), Some((mark, before))) = (&script.project, script.start) {
+        let mut unchanged_step = false;
+        if let (Some(id), Some((mark, before, before_doc))) = (&script.project, script.start) {
             let mut host = Automation::fenced(&self.host, script.document)?;
             let now = host.revision(id)?;
             changed = now != before;
+            // Edits that cancel out (w232: pm.look.frames' preview overlay
+            // adds layers and takes them away) change nothing: no Undo step.
+            if changed && !failed {
+                let same = host.view(id).ok().and_then(|v| {
+                    Some(
+                        crate::automation::working_document(&before_doc).ok()?
+                            == crate::automation::working_document(&v.snapshot).ok()?,
+                    )
+                });
+                unchanged_step = same == Some(true);
+            }
             if changed {
                 let label = format!("Agent · {}", script.label);
                 // `None` when the mark left the history (it is full) or the
@@ -953,6 +1009,13 @@ impl McpSession {
                     } else {
                         rollback_blocked = true;
                     }
+                } else if unchanged_step
+                    && grouping == Grouping::One
+                    && self
+                        .undo_unchanged_step(id, script.document, script.before_tx_changed)
+                        .unwrap_or(false)
+                {
+                    changed = false;
                 } else if !script.had_transaction
                     && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
                 {
@@ -986,6 +1049,19 @@ impl McpSession {
                 );
             }
             self.script_overflow = Some(whole);
+        } else if let Some(value) = run_value.filter(|v| v != "null" && v != "undefined") {
+            // Every returned value, not only an oversized one (w232: the
+            // next script read undefined after a smaller report).
+            if let Some(active) = &self.active
+                && let Some(id) = &active.project
+                && let Ok(mut host) = self.host.lock()
+            {
+                host.keep_script_overflow(
+                    super::state_key(id, active.owner.as_deref()),
+                    Some(value.clone()),
+                );
+            }
+            self.script_overflow = Some(value);
         }
         // pm.state too, after every script: the next turn may come to
         // another host before this session finishes (w227).
@@ -1074,7 +1150,8 @@ pub(crate) struct Script {
     had_transaction: bool,
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
-    start: Option<(ActorHistoryMark, u64)>,
+    /// The history mark, revision and document as the script started.
+    start: Option<(ActorHistoryMark, u64, pm_kernel::Snapshot)>,
     /// The open composition at the session's last read before the script.
     seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
@@ -3013,13 +3090,19 @@ mod tests {
         let past = session.call(script::TOOL, json!({"script":"return pm.result.page(99);"}));
         assert_eq!(past["isError"], true, "{past}");
         assert!(result(&past)["error"].as_str().unwrap().contains("page(s)"), "{past}");
-        // A small return keeps the last oversized value readable.
-        session.call(script::TOOL, json!({"script":"return 1;"}));
+        // Every returned value is kept, a small one too (w232: the next
+        // script read undefined after a smaller report), and pages.
+        session.call(script::TOOL, json!({"script":"return { name: 'small', n: 1 };"}));
         let again = session.call(
             script::TOOL,
             json!({"script":"return (pm.result.last() as { name: string }).name;"}),
         );
-        assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
+        assert_eq!(result(&again)["value"], "small", "{again}");
+        // Reading it (a page, or last) leaves it in place.
+        let one = session.call(script::TOOL, json!({"script":"return pm.result.page(1);"}));
+        assert_eq!(result(&one)["value"], r#"{"name":"small","n":1}"#, "{one}");
+        // A script that returns nothing leaves it.
+        session.call(script::TOOL, json!({"script":"const x = 1;"}));
         // The next session of the run still reads it (w222: each agent turn
         // is a new session).
         session.finish(true).unwrap();
@@ -3028,8 +3111,31 @@ mod tests {
             json!({"prompt":"Next","access":"project","context":"project"}),
         );
         assert_eq!(started["isError"], false, "{started}");
-        let after = session.call(script::TOOL, json!({"script":"return (pm.result.last() as { name: string }).name;"}));
-        assert_eq!(result(&after)["value"], "IMG_6254", "{after}");
+        let after = session.call(script::TOOL, json!({"script":"return pm.result.last();"}));
+        assert_eq!(result(&after)["value"], json!({"name":"small","n":1}), "{after}");
+    }
+
+    /// w232: a script whose edits cancel out (layers added and taken away,
+    /// as pm.look.frames' preview overlay does) changed nothing: no Undo
+    /// step, changed: false.
+    #[test]
+    fn edits_that_cancel_out_leave_no_undo_step() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let undo_before = f.host.lock().unwrap().undo_label(&f.project).unwrap();
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const id = await pm.layers.add('solid', { name: 'Preview' });\nawait pm.layers.remove(id);\nreturn 1;","label":"Inspect"}),
+        );
+        let out = result(&ran);
+        assert_eq!(out["changed"], false, "{out}");
+        assert!(out["undo"].is_null(), "{out}");
+        assert_eq!(f.host.lock().unwrap().undo_label(&f.project).unwrap(), undo_before);
+        assert_eq!(f.layers(), 0);
+        // A real change still makes its step.
+        let ran = session.call(script::TOOL, json!({"script":"await pm.layers.add('solid');","label":"Add"}));
+        assert_eq!(result(&ran)["changed"], true, "{ran}");
+        assert_eq!(f.layers(), 1);
     }
 
     /// The engine a test measures with: a speech recording at −19.3 LUFS whose
