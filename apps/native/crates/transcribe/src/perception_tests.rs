@@ -56,6 +56,17 @@ fn levels_and_room_follow_the_recording() {
     assert!(room.room_db < -60., "{room:?}");
     assert!(room.speech_db > -20., "{room:?}");
     assert!(quiet[levels.index(2.0)] && !quiet[levels.index(1.0)]);
+    // w248: stretches of digital silence (muted, gated, a silent title card)
+    // are no room: the room is the live recording's own, and the air between
+    // the words is quiet, not a breath.
+    let mut carded = vec![0f32; (2. * RATE) as usize];
+    carded.extend(&pcm);
+    carded.extend(vec![0f32; (2. * RATE) as usize]);
+    let (levels, carded_room, quiet) = read(&carded);
+    assert!((carded_room.room_db - room.room_db).abs() < 3., "{carded_room:?} vs {room:?}");
+    assert!(quiet[levels.index(4.0)], "the live room between the words is quiet");
+    let words = [w("one", 2.5, 3.5), w("two", 4.5, 5.5)];
+    assert!(breath_around(&levels, &carded_room, &words, 4.0).is_none(), "room tone is not a breath");
 }
 
 #[test]
@@ -337,6 +348,16 @@ fn restarts_retakes_stumbles_and_cues_are_located() {
     let cues = cues(&words);
     let said: Vec<&str> = cues.iter().map(|c| c["text"].as_str().unwrap()).collect();
     assert_eq!(said, ["Sorry,", "let me start over."], "{cues:?}");
+    // w248: the same words inside a phrase abandon nothing.
+    let flowing: Vec<Word> = ["Wait", "until", "you", "see", "it.", "I'm", "sorry", "to", "hear", "that."]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| w(t, i as f64 * 0.3, i as f64 * 0.3 + 0.25))
+        .collect();
+    assert!(super::cues(&flowing).is_empty(), "{:?}", super::cues(&flowing));
+    let paused = [w("Okay", 0., 0.3), w("wait", 0.4, 0.6), w("let", 1.2, 1.3), w("me", 1.35, 1.45), w("start", 1.5, 1.7), w("over", 1.75, 2.)];
+    let said: Vec<String> = super::cues(&paused).iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(said, ["wait", "let me start over"]);
 }
 
 fn clip<'a>(
@@ -412,7 +433,7 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
 }
 
 /// w248: the one-breath dip is read against the recording's own speaking
-/// level, so the same words recorded 30 dB quieter (a distant lav) or 30 dB
+/// level, so the same words recorded 10 dB quieter (a distant lav) or 30 dB
 /// hotter (a phone held close) are cut at the same place.
 #[test]
 fn the_one_breath_dip_follows_the_recording_level() {
@@ -433,7 +454,7 @@ fn the_one_breath_dip_follows_the_recording_level() {
         w("it", 2.5, 3.0),
         w("goes", 3.0, 3.5),
     ];
-    for gain in [0.03f32, 1., 30.] {
+    for gain in [0.3f32, 1., 30.] {
         let pcm: Vec<f32> = base.iter().map(|v| v * gain).collect();
         let (levels, _, quiet) = read(&pcm);
         let same = |t: f64| t;

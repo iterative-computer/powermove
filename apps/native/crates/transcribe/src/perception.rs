@@ -144,11 +144,20 @@ pub struct Room {
     pub quiet_rms: f32,
     pub quiet_peak: f32,
 }
+/// Steps this quiet (RMS) are digital silence (a muted or gated stretch, a
+/// title card with no sound), not a room: no microphone's room sits under
+/// −80 dBFS. The room is read from the recording's live steps (w248: a
+/// studio answer with silent question cards read its room as −80 dBFS, so
+/// its real −57 dB room counted as breaths and never as quiet).
+pub const DIGITAL_SILENCE: f32 = 1e-4;
 /// Quiet sits at most a studio's −40 dBFS, at most 20 dB above the room, and
 /// on a noisy recording up to 3–6 dB above the room (more as the room's own
 /// level moves), never as loud as speech.
 pub fn room(levels: &Levels) -> Room {
-    let mut sorted = levels.rms.clone();
+    let mut sorted: Vec<f32> = levels.rms.iter().copied().filter(|v| *v > DIGITAL_SILENCE).collect();
+    if sorted.len() < levels.rms.len() / 20 {
+        sorted = levels.rms.clone();
+    }
     sorted.sort_by(f32::total_cmp);
     let at = |q: f64| {
         sorted
@@ -1152,18 +1161,29 @@ const CUES: &[&str] = &[
     "sorry",
     "wait",
 ];
+/// A cue stands as its own phrase when it ends on a mark ("sorry,", "start
+/// over.") or a pause this long (s), or ends the recording: "wait until you
+/// see" or "I'm sorry to hear that" say the words without abandoning anything.
+pub const CUE_PAUSE: f64 = 0.25;
 /// Where a speaker says they are starting over or stopping ("let me start
-/// over", "sorry, hold on"): a retake often begins after one.
+/// over", "sorry, hold on"): a retake often begins after one. Only where the
+/// words stand as their own phrase (`CUE_PAUSE`, w248).
 pub fn cues(words: &[Word]) -> Vec<Value> {
     let order = timeline(words);
     let keys: Vec<String> = order.iter().map(|&i| token(&words[i].text)).collect();
     let mut out = vec![];
     let mut k = 0;
     while k < keys.len() {
+        let alone = |len: usize| {
+            let last = &words[order[k + len - 1]];
+            let marked = last.text.trim_end().ends_with([',', '.', '!', '?', ';', ':', '…', '-', '—']);
+            marked || order.get(k + len).is_none_or(|&n| words[n].start - last.end >= CUE_PAUSE)
+        };
         let hit = CUES.iter().find_map(|cue| {
             let parts: Vec<&str> = cue.split(' ').collect();
             (k + parts.len() <= keys.len()
-                && parts.iter().enumerate().all(|(j, p)| keys[k + j] == *p))
+                && parts.iter().enumerate().all(|(j, p)| keys[k + j] == *p)
+                && alone(parts.len()))
             .then_some(parts.len())
         });
         match hit {
