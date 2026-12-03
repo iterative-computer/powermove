@@ -3609,7 +3609,8 @@
           const overlay = o.overlay ? await previewOverlay(o.overlay) : null;
           try {
             const frames = await renderLook(times, o);
-            return overlay ? frames.map((f) => ({ ...f, label: `${f.label} with ${overlay.legend}` })) : frames;
+            // Relabelled frames stay frames pm.show takes (same image).
+            return overlay ? frames.map((f) => { const g = Object.freeze({ ...f, label: `${f.label} with ${overlay.legend}` }); frameIds.set(g, frameIds.get(f)); return g; }) : frames;
           } finally {
             if (overlay?.ids.length) await pm.layers.remove(overlay.ids);
           }
