@@ -56,6 +56,17 @@ fn levels_and_room_follow_the_recording() {
     assert!(room.room_db < -60., "{room:?}");
     assert!(room.speech_db > -20., "{room:?}");
     assert!(quiet[levels.index(2.0)] && !quiet[levels.index(1.0)]);
+    // w248: stretches of digital silence (muted, gated, a silent title card)
+    // are no room: the room is the live recording's own, and the air between
+    // the words is quiet, not a breath.
+    let mut carded = vec![0f32; (2. * RATE) as usize];
+    carded.extend(&pcm);
+    carded.extend(vec![0f32; (2. * RATE) as usize]);
+    let (levels, carded_room, quiet) = read(&carded);
+    assert!((carded_room.room_db - room.room_db).abs() < 3., "{carded_room:?} vs {room:?}");
+    assert!(quiet[levels.index(4.0)], "the live room between the words is quiet");
+    let words = [w("one", 2.5, 3.5), w("two", 4.5, 5.5)];
+    assert!(breath_around(&levels, &carded_room, &words, 4.0).is_none(), "room tone is not a breath");
 }
 
 #[test]
@@ -194,6 +205,49 @@ fn fillers_are_found_by_word_and_by_sound() {
 }
 
 #[test]
+fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
+    // w248: "I was, [uhh] really excited" with no "uh" written: the hum goes
+    // into the words. A held tone in a long stretch with other sound (a music
+    // bed between answers) and one before the first word stay unexplained.
+    let pcm = sound(
+        16.,
+        &[
+            (0.6, 1.0, "hum"),
+            (1.3, 1.7, "voice"),
+            (2.0, 2.4, "voice"),
+            (2.8, 3.3, "hum"),
+            (3.6, 4.1, "voice"),
+            (4.6, 5.0, "voice"),
+            // A long gap holding several held tones: not a hesitation.
+            (6.0, 6.8, "hum"),
+            (7.4, 8.2, "hum"),
+            (9.0, 9.8, "hum"),
+            (11.0, 11.4, "voice"),
+            (11.8, 12.2, "voice"),
+        ],
+    );
+    let (levels, room, _) = read(&pcm);
+    let words = [
+        w("I", 1.3, 1.7),
+        w("was,", 2.0, 2.4),
+        w("really", 3.6, 4.1),
+        w("excited.", 4.6, 5.0),
+        w("So", 11.0, 11.4),
+        w("yeah.", 11.8, 12.2),
+    ];
+    let heard = heard_filler_words(&gaps(&words, &levels, &room, 0.15), &pcm, RATE);
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert_eq!(heard[0].text, "uh");
+    assert!(heard[0].start >= 2.7 && heard[0].end <= 3.4, "{heard:?}");
+    // Put in, the hum is a filler by its word.
+    let mut all = words.to_vec();
+    all.extend(heard);
+    all.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let found = fillers(&all, &gaps(&all, &levels, &room, 0.15), &levels, &pcm, RATE);
+    assert!(found.iter().any(|f| f.word == Some(2) && f.start <= 3.0 && 3.0 <= f.end), "{found:?}");
+}
+
+#[test]
 fn a_word_dropped_before_its_clause_restarts_is_a_stumble() {
     // w237: "So just like never, [pause] I never stop going." Only the first
     // "never" goes; "I" plays once, before the second.
@@ -294,6 +348,16 @@ fn restarts_retakes_stumbles_and_cues_are_located() {
     let cues = cues(&words);
     let said: Vec<&str> = cues.iter().map(|c| c["text"].as_str().unwrap()).collect();
     assert_eq!(said, ["Sorry,", "let me start over."], "{cues:?}");
+    // w248: the same words inside a phrase abandon nothing.
+    let flowing: Vec<Word> = ["Wait", "until", "you", "see", "it.", "I'm", "sorry", "to", "hear", "that."]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| w(t, i as f64 * 0.3, i as f64 * 0.3 + 0.25))
+        .collect();
+    assert!(super::cues(&flowing).is_empty(), "{:?}", super::cues(&flowing));
+    let paused = [w("Okay", 0., 0.3), w("wait", 0.4, 0.6), w("let", 1.2, 1.3), w("me", 1.35, 1.45), w("start", 1.5, 1.7), w("over", 1.75, 2.)];
+    let said: Vec<String> = super::cues(&paused).iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(said, ["wait", "let me start over"]);
 }
 
 fn clip<'a>(
@@ -366,6 +430,43 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(place_edge(&c, 1.95, false), Placed::Snapped { .. }));
+}
+
+/// w248: the one-breath dip is read against the recording's own speaking
+/// level, so the same words recorded 10 dB quieter (a distant lav) or 30 dB
+/// hotter (a phone held close) are cut at the same place.
+#[test]
+fn the_one_breath_dip_follows_the_recording_level() {
+    let base = sound(
+        4.,
+        &[
+            (0.0, 0.4, "voice"),
+            (1.0, 1.5, "voice"),
+            (1.53, 1.9, "hum"),
+            (2.5, 3.0, "voice"),
+            (3.0, 3.5, "voice"),
+        ],
+    );
+    let words = [
+        w("Okay", 0.0, 0.4),
+        w("but", 1.0, 1.5),
+        w("um", 1.53, 1.9),
+        w("it", 2.5, 3.0),
+        w("goes", 3.0, 3.5),
+    ];
+    for gain in [0.3f32, 1., 30.] {
+        let pcm: Vec<f32> = base.iter().map(|v| v * gain).collect();
+        let (levels, _, quiet) = read(&pcm);
+        let same = |t: f64| t;
+        let c = clip(&words, &levels, &quiet, &same);
+        match place_edge(&c, 1.52, false) {
+            Placed::Snapped { to, word } => {
+                assert!((to - 1.5).abs() < 1e-6, "gain {gain}: {to}");
+                assert!(word.starts_with("the dip between “but” and “um”"), "gain {gain}: {word}");
+            }
+            other => panic!("gain {gain}: {other:?}"),
+        }
+    }
 }
 
 /// Words said in one breath: "but" runs into "um" with only a 30 ms dip of

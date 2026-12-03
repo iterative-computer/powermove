@@ -21,8 +21,12 @@ pub const REACH: f64 = 0.75;
 /// Words said in one breath: the cut goes at the deepest step within this
 /// many seconds of their junction...
 pub const DIP_REACH: f64 = 0.05;
-/// ...when it is this quiet or quieter (dBFS RMS).
-pub const DIP_DB: f64 = -44.;
+/// ...when it is this far (dB) under the clip's speaking level
+/// (`Clip::sound_db`) or quieter. Relative to the recording's own levels
+/// (w248): the fixed −44 dBFS it replaces was 20 dB under the speech of the
+/// clip it was set on, only 12 dB under a quiet studio lav's (inside words),
+/// and under the room of a phone or a street interview (never reached).
+pub const DIP_UNDER_SOUND_DB: f64 = 8.;
 /// Words said in one breath rarely dip that deep: the cut then goes at the
 /// lowest-energy point between them (this RMS window, seconds), on a zero
 /// crossing, when it sits at least `DIP_BELOW_DB` under the speech either
@@ -140,11 +144,20 @@ pub struct Room {
     pub quiet_rms: f32,
     pub quiet_peak: f32,
 }
+/// Steps this quiet (RMS) are digital silence (a muted or gated stretch, a
+/// title card with no sound), not a room: no microphone's room sits under
+/// −80 dBFS. The room is read from the recording's live steps (w248: a
+/// studio answer with silent question cards read its room as −80 dBFS, so
+/// its real −57 dB room counted as breaths and never as quiet).
+pub const DIGITAL_SILENCE: f32 = 1e-4;
 /// Quiet sits at most a studio's −40 dBFS, at most 20 dB above the room, and
 /// on a noisy recording up to 3–6 dB above the room (more as the room's own
 /// level moves), never as loud as speech.
 pub fn room(levels: &Levels) -> Room {
-    let mut sorted = levels.rms.clone();
+    let mut sorted: Vec<f32> = levels.rms.iter().copied().filter(|v| *v > DIGITAL_SILENCE).collect();
+    if sorted.len() < levels.rms.len() / 20 {
+        sorted = levels.rms.clone();
+    }
     sorted.sort_by(f32::total_cmp);
     let at = |q: f64| {
         sorted
@@ -1201,18 +1214,29 @@ const CUES: &[&str] = &[
     "sorry",
     "wait",
 ];
+/// A cue stands as its own phrase when it ends on a mark ("sorry,", "start
+/// over.") or a pause this long (s), or ends the recording: "wait until you
+/// see" or "I'm sorry to hear that" say the words without abandoning anything.
+pub const CUE_PAUSE: f64 = 0.25;
 /// Where a speaker says they are starting over or stopping ("let me start
-/// over", "sorry, hold on"): a retake often begins after one.
+/// over", "sorry, hold on"): a retake often begins after one. Only where the
+/// words stand as their own phrase (`CUE_PAUSE`, w248).
 pub fn cues(words: &[Word]) -> Vec<Value> {
     let order = timeline(words);
     let keys: Vec<String> = order.iter().map(|&i| token(&words[i].text)).collect();
     let mut out = vec![];
     let mut k = 0;
     while k < keys.len() {
+        let alone = |len: usize| {
+            let last = &words[order[k + len - 1]];
+            let marked = last.text.trim_end().ends_with([',', '.', '!', '?', ';', ':', '…', '-', '—']);
+            marked || order.get(k + len).is_none_or(|&n| words[n].start - last.end >= CUE_PAUSE)
+        };
         let hit = CUES.iter().find_map(|cue| {
             let parts: Vec<&str> = cue.split(' ').collect();
             (k + parts.len() <= keys.len()
-                && parts.iter().enumerate().all(|(j, p)| keys[k + j] == *p))
+                && parts.iter().enumerate().all(|(j, p)| keys[k + j] == *p)
+                && alone(parts.len()))
             .then_some(parts.len())
         });
         match hit {
@@ -1398,30 +1422,70 @@ pub fn fillers(
         }
     }
     // Sound no word explains, held on one voiced, level pitch.
-    if !pcm.is_empty() {
-        for g in gaps {
-            for r in &g.sound.runs {
-                let d = r.end - r.start;
-                if !(0.12..=1.6).contains(&d) {
-                    continue;
-                }
-                let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
-                if voiced >= 0.5 && wander <= 3. {
-                    out.push(Filler {
-                        start: r.start,
-                        end: r.end,
-                        by: "sound",
-                        text: None,
-                        word: None,
-                        confidence: r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)),
-                        pitch_hz: hz.map(r2),
-                        level_db: level(r.start, r.end),
-                        note: None,
-                    });
-                }
+    for (_, r, confidence, hz) in gap_hums(gaps, pcm, rate) {
+        out.push(Filler {
+            start: r.start,
+            end: r.end,
+            by: "sound",
+            text: None,
+            word: None,
+            confidence,
+            pitch_hz: hz.map(r2),
+            level_db: level(r.start, r.end),
+            note: None,
+        });
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+/// Each run of sound in a gap held on one voiced, level pitch (a hesitation
+/// no word explains): the gap's index, the run, a confidence and its pitch.
+fn gap_hums(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<(usize, Run, f64, Option<f64>)> {
+    let mut out = vec![];
+    if pcm.is_empty() {
+        return out;
+    }
+    for (k, g) in gaps.iter().enumerate() {
+        for r in &g.sound.runs {
+            let d = r.end - r.start;
+            if !(0.12..=1.6).contains(&d) {
+                continue;
+            }
+            let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
+            if voiced >= 0.5 && wander <= 3. {
+                out.push((k, *r, r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)), hz));
             }
         }
     }
+    out
+}
+/// A hum heard in a gap is a filler said there (rather than music or a room
+/// sound) when it sits among the speech: the gap is a hesitation's length,
+/// or the hum leans on a word and is the only sound in its gap.
+pub const HEARD_FILLER_GAP: f64 = 3.;
+pub const HEARD_FILLER_LEAN: f64 = 0.6;
+/// Fillers the speech model dropped (w248): a voiced, level hum in a gap
+/// between words, among the speech, as a word ("uh") at its sound, so a cut
+/// can name it by index like a filler the transcript wrote. `gaps` are the
+/// words' gaps (0.15 s or more, `gaps(words, …, 0.15)`); returns the new
+/// words in time order (put them into the words and sort).
+pub fn heard_filler_words(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<Word> {
+    let mut out: Vec<Word> = gap_hums(gaps, pcm, rate)
+        .into_iter()
+        .filter(|(k, r, confidence, _)| {
+            let g = &gaps[*k];
+            let alone = g.sound.runs.len() == 1;
+            let leans = r.start - g.start <= HEARD_FILLER_LEAN || g.end - r.end <= HEARD_FILLER_LEAN;
+            let among = g.after_word.is_some() && g.before_word.is_some();
+            *confidence >= 0.5 && among && (g.end - g.start <= HEARD_FILLER_GAP || (alone && leans))
+        })
+        .map(|(_, r, confidence, _)| Word {
+            text: "uh".into(),
+            start: r.start,
+            end: r.end,
+            confidence: Some(confidence),
+        })
+        .collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
     out
 }
@@ -1989,8 +2053,8 @@ pub fn place_edge_within(
         };
     }
     // Words said in one breath have no quiet between them: cut at the
-    // deepest frame within `DIP_REACH` of their junction if it dips to
-    // `DIP_DB` or below.
+    // deepest frame within `DIP_REACH` of their junction if it dips
+    // `DIP_UNDER_SOUND_DB` under the speaking level or deeper.
     if let Some((j, words)) = clip.junction(s) {
         let dip = frames
             .iter()
@@ -1999,7 +2063,7 @@ pub fn place_edge_within(
             .map(|t| (t, clip.levels.db_at(clip.levels.index((clip.source)(t)))))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((t, db)) = dip
-            && db <= DIP_DB
+            && db <= clip.sound_db - DIP_UNDER_SOUND_DB
         {
             return Placed::Snapped {
                 to: r3(t),

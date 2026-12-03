@@ -3030,11 +3030,11 @@
       }
       const out = {
         asset, words: tuples, lines,
-        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
-        // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
-        gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
+        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...(d.heardFillers ? { heardFillers: d.heardFillers } : {}), ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
+        // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound ("no speech": read again, no words).
+        gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `${g.noSpeech ? "no speech, sound" : "sound"} ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
-        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note ? "sound, written as a word" : f.by]),
+        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note?.startsWith("heard, not written") ? "sound, not written" : f.note ? "sound, written as a word" : f.by]),
         ...((d.relocated ?? []).length ? { relocated: d.relocated.map((r) => [r.word, r.text, c2(r.was[0]), c2(r.now[0]), c2(r.now[1])]) } : {}),
         // Each restart: its kind, the phrase, and its deliveries as [fromWord, toWord] (usually keep the last).
         restarts: (d.retakes ?? []).map((r) => ({ kind: r.kind, phrase: r.phrase, deliveries: (r.deliveries ?? []).map((x) => [x.fromWord, x.toWord]), ...(r.sameWord?.some((x) => x.capable) ? { sameWord: true } : {}) })),
@@ -3914,17 +3914,23 @@
         // A blip under BLIP_SOUND (a "mm", a lip smack) in a long gap is no
         // missed word: the gap is trimmed, and its reason says what it held
         // (w233: a 1.7 s pause holding 0.11 s of voicing stayed in a reel).
-        if (!asked && gap >= deadAir && voiced >= 0.05 && voiced < BLIP_SOUND) {
+        // A gap the read heard again with no words in it (a music bed, b-roll
+        // sound, noise: `noSpeech`) holds no speech either: dead air (w248).
+        // Its edges sit in that sound, where no word is: cut where asked
+        // (exact), not held for a quiet the bed never has, and the energy
+        // guard doesn't keep its sound (it is no word).
+        const noSpeech = !asked && gapAfter.get(L ? L.i : null)?.noSpeech === true;
+        if (!asked && gap >= deadAir && voiced >= 0.05 && (voiced < BLIP_SOUND || noSpeech)) {
           let [ba, bb] = [la + leave / 2, hi - leave / 2];
-          const kept = keepSound(ba, bb, leave);
+          const kept = noSpeech ? null : keepSound(ba, bb, leave);
           if (kept && !kept.cut) {
             review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" sounds at speaking level at ${kept.sound[0]}–${kept.sound[1]} s (source): a word timed elsewhere or missed, not a breath. Its quiet is too short to trim beside it; listen, then cut it by time if it should go.`, edges: [], source: [Number(ba.toFixed(3)), Number(bb.toFixed(3))], sounding: kept.sound });
             return;
           }
           if (kept) [ba, bb] = kept.cut;
           plan.push({
-            asked: false, kind: "pause", reason: kept ? `${sec(bb - ba)} s of dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` : `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
-            parts: null, exact: !!o.exact, a: ba, b: bb, spanA: [lo, hi], spanB: [lo, hi], ...(kept ? { soundKept: kept.sound } : {}),
+            asked: false, kind: "pause", reason: noSpeech ? `${sec(gap)} s with no speech (its ${voiced.toFixed(2)} s of sound read again with no words: music or noise)` : kept ? `${sec(bb - ba)} s of dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` : `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
+            parts: null, exact: !!o.exact || noSpeech, a: ba, b: bb, spanA: [lo, hi], spanB: [lo, hi], ...(kept ? { soundKept: kept.sound } : {}),
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
@@ -3957,7 +3963,7 @@
           }
           // A release that fills the gap leaves nothing to trim.
           if (L && R && pb - pa < 0.04) { shorter.push(gap); return; }
-          const kept = asked ? null : keepSound(pa, pb, leave);
+          const kept = asked || noSpeech ? null : keepSound(pa, pb, leave);
           if (kept && !kept.cut) {
             review.push({ kind: "pause", reason: "", words: [L ? L.i : R.i, L ? L.i : R.i], text: "", why: `The ${sec(gap)} s gap ${L ? `after "${L.text}"` : `before "${R.text}"`} sounds at speaking level at ${kept.sound[0]}–${kept.sound[1]} s (source): a word timed elsewhere or missed. Its quiet is too short to trim beside it; listen, then cut it by time if it should go.`, edges: [], source: [Number(pa.toFixed(3)), Number(pb.toFixed(3))], sounding: kept.sound });
             return;
@@ -3965,9 +3971,9 @@
           if (kept) [pa, pb] = kept.cut;
           plan.push({
             asked: !!asked,
-            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : kept ? `${sec(pb - pa)} s of dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave, ...(kept ? { soundKept: kept.sound } : {}),
+            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : noSpeech ? `${sec(gap)} s with no speech (its sound read again with no words: music or noise)` : kept ? `${sec(pb - pa)} s of dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave, ...(kept ? { soundKept: kept.sound } : {}),
             ...(pacedWhy ? { paced: pacedWhy } : {}),
-            parts: null, exact: !!(o.exact || asked?.exact),
+            parts: null, exact: !!(o.exact || asked?.exact || noSpeech),
             a: pa, b: pb, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (L && R && gap >= 0.15) shorter.push(gap);
