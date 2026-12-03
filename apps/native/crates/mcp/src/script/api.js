@@ -2766,11 +2766,11 @@
       }
       const out = {
         asset, words: tuples, lines,
-        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
+        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...(d.heardFillers ? { heardFillers: d.heardFillers } : {}), ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
         // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
         gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
-        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note ? "sound, written as a word" : f.by]),
+        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note?.startsWith("heard, not written") ? "sound, not written" : f.note ? "sound, written as a word" : f.by]),
         ...((d.relocated ?? []).length ? { relocated: d.relocated.map((r) => [r.word, r.text, c2(r.was[0]), c2(r.now[0]), c2(r.now[1])]) } : {}),
         // Each restart: its kind, the phrase, and its deliveries as [fromWord, toWord] (usually keep the last).
         restarts: (d.retakes ?? []).map((r) => ({ kind: r.kind, phrase: r.phrase, deliveries: (r.deliveries ?? []).map((x) => [x.fromWord, x.toWord]), ...(r.sameWord?.some((x) => x.capable) ? { sameWord: true } : {}) })),

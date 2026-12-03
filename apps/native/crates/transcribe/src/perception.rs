@@ -1345,30 +1345,70 @@ pub fn fillers(
         }
     }
     // Sound no word explains, held on one voiced, level pitch.
-    if !pcm.is_empty() {
-        for g in gaps {
-            for r in &g.sound.runs {
-                let d = r.end - r.start;
-                if !(0.12..=1.6).contains(&d) {
-                    continue;
-                }
-                let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
-                if voiced >= 0.5 && wander <= 3. {
-                    out.push(Filler {
-                        start: r.start,
-                        end: r.end,
-                        by: "sound",
-                        text: None,
-                        word: None,
-                        confidence: r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)),
-                        pitch_hz: hz.map(r2),
-                        level_db: level(r.start, r.end),
-                        note: None,
-                    });
-                }
+    for (_, r, confidence, hz) in gap_hums(gaps, pcm, rate) {
+        out.push(Filler {
+            start: r.start,
+            end: r.end,
+            by: "sound",
+            text: None,
+            word: None,
+            confidence,
+            pitch_hz: hz.map(r2),
+            level_db: level(r.start, r.end),
+            note: None,
+        });
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+/// Each run of sound in a gap held on one voiced, level pitch (a hesitation
+/// no word explains): the gap's index, the run, a confidence and its pitch.
+fn gap_hums(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<(usize, Run, f64, Option<f64>)> {
+    let mut out = vec![];
+    if pcm.is_empty() {
+        return out;
+    }
+    for (k, g) in gaps.iter().enumerate() {
+        for r in &g.sound.runs {
+            let d = r.end - r.start;
+            if !(0.12..=1.6).contains(&d) {
+                continue;
+            }
+            let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
+            if voiced >= 0.5 && wander <= 3. {
+                out.push((k, *r, r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)), hz));
             }
         }
     }
+    out
+}
+/// A hum heard in a gap is a filler said there (rather than music or a room
+/// sound) when it sits among the speech: the gap is a hesitation's length,
+/// or the hum leans on a word and is the only sound in its gap.
+pub const HEARD_FILLER_GAP: f64 = 3.;
+pub const HEARD_FILLER_LEAN: f64 = 0.6;
+/// Fillers the speech model dropped (w248): a voiced, level hum in a gap
+/// between words, among the speech, as a word ("uh") at its sound, so a cut
+/// can name it by index like a filler the transcript wrote. `gaps` are the
+/// words' gaps (0.15 s or more, `gaps(words, …, 0.15)`); returns the new
+/// words in time order (put them into the words and sort).
+pub fn heard_filler_words(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<Word> {
+    let mut out: Vec<Word> = gap_hums(gaps, pcm, rate)
+        .into_iter()
+        .filter(|(k, r, confidence, _)| {
+            let g = &gaps[*k];
+            let alone = g.sound.runs.len() == 1;
+            let leans = r.start - g.start <= HEARD_FILLER_LEAN || g.end - r.end <= HEARD_FILLER_LEAN;
+            let among = g.after_word.is_some() && g.before_word.is_some();
+            *confidence >= 0.5 && among && (g.end - g.start <= HEARD_FILLER_GAP || (alone && leans))
+        })
+        .map(|(_, r, confidence, _)| Word {
+            text: "uh".into(),
+            start: r.start,
+            end: r.end,
+            confidence: Some(confidence),
+        })
+        .collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
     out
 }

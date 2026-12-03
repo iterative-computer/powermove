@@ -194,6 +194,49 @@ fn fillers_are_found_by_word_and_by_sound() {
 }
 
 #[test]
+fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
+    // w248: "I was, [uhh] really excited" with no "uh" written: the hum goes
+    // into the words. A held tone in a long stretch with other sound (a music
+    // bed between answers) and one before the first word stay unexplained.
+    let pcm = sound(
+        16.,
+        &[
+            (0.6, 1.0, "hum"),
+            (1.3, 1.7, "voice"),
+            (2.0, 2.4, "voice"),
+            (2.8, 3.3, "hum"),
+            (3.6, 4.1, "voice"),
+            (4.6, 5.0, "voice"),
+            // A long gap holding several held tones: not a hesitation.
+            (6.0, 6.8, "hum"),
+            (7.4, 8.2, "hum"),
+            (9.0, 9.8, "hum"),
+            (11.0, 11.4, "voice"),
+            (11.8, 12.2, "voice"),
+        ],
+    );
+    let (levels, room, _) = read(&pcm);
+    let words = [
+        w("I", 1.3, 1.7),
+        w("was,", 2.0, 2.4),
+        w("really", 3.6, 4.1),
+        w("excited.", 4.6, 5.0),
+        w("So", 11.0, 11.4),
+        w("yeah.", 11.8, 12.2),
+    ];
+    let heard = heard_filler_words(&gaps(&words, &levels, &room, 0.15), &pcm, RATE);
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert_eq!(heard[0].text, "uh");
+    assert!(heard[0].start >= 2.7 && heard[0].end <= 3.4, "{heard:?}");
+    // Put in, the hum is a filler by its word.
+    let mut all = words.to_vec();
+    all.extend(heard);
+    all.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let found = fillers(&all, &gaps(&all, &levels, &room, 0.15), &levels, &pcm, RATE);
+    assert!(found.iter().any(|f| f.word == Some(2) && f.start <= 3.0 && 3.0 <= f.end), "{found:?}");
+}
+
+#[test]
 fn a_word_dropped_before_its_clause_restarts_is_a_stumble() {
     // w237: "So just like never, [pause] I never stop going." Only the first
     // "never" goes; "I" plays once, before the second.

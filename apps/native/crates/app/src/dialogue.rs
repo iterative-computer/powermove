@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -263,14 +263,14 @@ pub fn reading(
         words = out;
     }
     // A word the aligner timed implausibly short, re-timed from the sound (w231).
-    let lengthened: Vec<Value> = p::lengthen_short(&mut words, levels)
+    let mut lengthened: Vec<Value> = p::lengthen_short(&mut words, levels)
         .into_iter()
         .map(|(i, (a, b))| json!({"word": i, "text": words[i].text.trim(), "was": [a, b], "now": [words[i].start, words[i].end]}))
         .collect();
     // Fillers where they sound, not where the aligner put them (w244: "Um"
     // timed inside "crazy"'s tail sounds a second later, inside the time
     // given "anyways"): the neighbour gives that part up.
-    let relocated: Vec<Value> = loc::relocate_fillers(&mut words, &pcm, RATE)
+    let mut relocated: Vec<Value> = loc::relocate_fillers(&mut words, &pcm, RATE)
         .into_iter()
         .map(|l| json!({"word": l.word, "text": l.text, "was": l.was, "now": [l.start, l.end], "confidence": l.confidence, "note": l.note}))
         .collect();
@@ -305,11 +305,39 @@ pub fn reading(
             });
         }
     }
+    // A filler the speech model dropped (w248: most models write few "uh"s;
+    // only some clips' transcripts carry them): a level, voiced hum in a gap
+    // among the speech goes into the words as "uh", so a cut names it by
+    // index like any filler. Indices read above move past the words put in.
+    let heard_words = p::heard_filler_words(&p::gaps(&words, levels, room, 0.15), &pcm, RATE);
+    if !heard_words.is_empty() {
+        let shift = |i: usize| i + heard_words.iter().filter(|h| h.start < words[i].start).count();
+        for v in lengthened.iter_mut().chain(relocated.iter_mut()) {
+            if let Some(i) = v["word"].as_u64() {
+                v["word"] = json!(shift(i as usize));
+            }
+        }
+        for f in &mut heard_as {
+            f.word = f.word.map(shift);
+        }
+        words.extend(heard_words.iter().cloned());
+        words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
     fillers.retain(|f| !heard_as.iter().any(|h| h.word == f.word));
     fillers.extend(heard_as);
+    for f in &mut fillers {
+        if let Some(i) = f.word
+            && heard_words.iter().any(|h| h.start == words[i].start && h.end == words[i].end)
+        {
+            f.by = "sound";
+            f.note = Some(format!(
+                "heard, not written: a level hum the transcript has no word for, put in as word {i} (\"uh\"); cutting word {i} cuts it"
+            ));
+        }
+    }
     fillers.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut retakes = p::retakes(&words, levels);
     let read = |a: f64, b: f64| -> Option<Vec<f32>> {
@@ -345,6 +373,8 @@ pub fn reading(
         // read (cut edges there say so).
         "overlapped": speakers.overlapped.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect::<Vec<_>>(),
         "recoveredWords": recovered.len(),
+        // Fillers heard in gaps with no word, put into `words` as "uh" (w248).
+        "heardFillers": heard_words.len(),
         // Words read again on their own sound (the recovery pass): was, now, why.
         "reheard": reheard,
         "wordsOnSound": on_sound,

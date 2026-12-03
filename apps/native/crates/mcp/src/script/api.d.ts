@@ -742,8 +742,10 @@ interface DialogueCompact {
   reheard?: { was: string; now: string; start: Seconds; end: Seconds; why: string }[];
   /** [afterWord, beforeWord, start, end, "quiet" | "sound <s> s"]: gaps of 0.4 s or more. afterWord is the index of the word the gap follows (null before the first), beforeWord the word it ends at (tighten's `pauses: [{ after: afterWord, leave }]`). Sound in a gap is words the transcript missed: don't cut it as a pause. */
   gaps: [number | null, number | null, Seconds, Seconds, string][];
-  /** [word (null when heard with no word), text, start, end, "transcript" | "sound" | "sound, written as a word"]: times are where each sounds (a filler the aligner timed wrong is moved onto its sound: `relocated`). "sound, written as a word": the transcript wrote a hesitation as a word ("and uh follow" as "and I'll follow"); cutting that word index cuts the filler. */
-  fillers: [number | null, string | null, Seconds, Seconds, "transcript" | "sound" | "sound, written as a word"][];
+  /** [word (null when heard with no word), text, start, end, "transcript" | "sound" | "sound, written as a word" | "sound, not written"]: times are where each sounds (a filler the aligner timed wrong is moved onto its sound: `relocated`). "sound, written as a word": the transcript wrote a hesitation as a word ("and uh follow" as "and I'll follow"); cutting that word index cuts the filler. "sound, not written": a hesitation the transcript dropped, heard among the speech and put into `words` as "uh" (`heardFillers` counts them); cut its index like any filler. */
+  fillers: [number | null, string | null, Seconds, Seconds, "transcript" | "sound" | "sound, written as a word" | "sound, not written"][];
+  /** Fillers heard where the transcript wrote no word, put into `words` as "uh" (each listed in `fillers` as "sound, not written"). */
+  heardFillers?: number;
   /** Fillers moved onto where they sound: [word, text, transcript start, start, end]. pm.media.locate(asset, word) says how. */
   relocated?: [number, string, Seconds, Seconds, Seconds][];
   /** Phrases said again: deliveries as [fromWord, toWord] (usually keep the last); sameWord: the cut gate can join them on the repeated word. */
@@ -770,6 +772,8 @@ interface RestartChoice { won: RestartTry["alt"] | null; does: string | null; tr
 interface Dialogue {
   /** How many of `words` were recovered from holes in the transcript (read again on their own). */
   recoveredWords: number;
+  /** How many of `words` are fillers heard in a gap where the transcript wrote none (a level, voiced hum among the speech), put in as "uh". */
+  heardFillers?: number;
   /** Words read again on their own sound (a dropped "n't", a word that looked misheard): what the transcript had, what is now in words, and why. */
   reheard?: { was: string; now: string; start: Seconds; end: Seconds; why: string }[];
   /** How many words were moved onto the measured sound. */
