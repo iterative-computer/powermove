@@ -758,7 +758,7 @@ impl Shape {
         let layers = comp.layers();
         let level_keys: &[&str] = match plan.kind {
             VoiceKind::Audio => &["gain", "fadeIn", "fadeOut"],
-            VoiceKind::Embedded => &["audioGain"],
+            VoiceKind::Embedded => &["audioGain", "audioFadeIn", "audioFadeOut"],
         };
         let stepping = last
             .groups
@@ -847,6 +847,15 @@ impl Shape {
         let d = node::member(Some(layer), "d");
         let (name, value) = match (self.kind, key) {
             (VoiceKind::Embedded, "gain") => ("audioGain", node::member(d, "audioGain")),
+            // A cut's join fades (seconds); none when absent.
+            (VoiceKind::Embedded, "fadeIn" | "fadeOut") => {
+                let name = if key == "fadeIn" { "audioFadeIn" } else { "audioFadeOut" };
+                let v = node::member(d, name);
+                if node::is_nullish(v) {
+                    return Ok(JsValue::Number(0.0));
+                }
+                (name, v)
+            }
             (VoiceKind::Embedded, "trim") => {
                 // Shape::new freezes this at audioLayers' index playhead.
                 // This branch remains for field evaluation outside that shape.

@@ -915,3 +915,49 @@ fn the_master_limiter_holds_peaks_under_its_ceiling() {
     assert_eq!(rig.graph(&off, "C").limit, None);
     assert!(peak(off, "C") > 4.0, "without a ceiling the gain plays as it is");
 }
+
+/// A cut's join fades on a video's own soundtrack (`audioFadeIn`,
+/// `audioFadeOut`, seconds): the piece before the join fades out to it, the
+/// piece after fades in from it, and a piece without them plays at full
+/// level to its edge.
+#[test]
+fn a_videos_soundtrack_fades_at_a_cuts_join() {
+    let dir = temp_dir("join-fade");
+    let dc = dir.join("dc.wav");
+    write_wav(&dc, SR, &[vec![0.5; SR as usize * 3]]);
+    let video = |id: &str, from: f64, d: &str| {
+        layer(
+            id,
+            "video",
+            from,
+            0.5,
+            &format!(r#"{{"asset":"dc","embeddedAudio":true{d}}}"#),
+            "",
+        )
+    };
+    let doc = project(
+        30.0,
+        1.5,
+        &[
+            video("A", 0.0, r#","audioFadeOut":0.004"#),
+            video("B", 0.5, r#","trim":1.0,"audioFadeIn":{"v":0.004,"kf":[],"expr":null}"#),
+            video("C", 1.0, r#","trim":2.0"#),
+        ],
+        &[],
+        "",
+    );
+    let rig = Rig::new(&[("dc", &dc)]);
+    let mut m = rig.mixer(doc, "C", MixFormat::stereo(SR));
+    let out = rig.render(&mut m, 0, SR as i64 * 3 / 2, 4096);
+    let at = |t: f64| out[0][(t * SR as f64).round() as usize];
+    let full = at(0.25);
+    assert!(full > 0.1, "{full}");
+    for t in [0.494, 0.506, 0.994, 1.006, 1.25] {
+        assert!((at(t) - full).abs() < 1e-3, "{t}: {} vs {full}", at(t));
+    }
+    for t in [0.4995, 0.5005] {
+        assert!(at(t) < full * 0.2, "{t}: {} vs {full}", at(t));
+    }
+    // The join between B and C has no fades: full level either side.
+    assert!((at(0.9995) - full).abs() < 1e-3 && (at(1.0005) - full).abs() < 1e-3);
+}

@@ -158,6 +158,17 @@ pub fn sound(path: &Path, profile: &Path) -> Result<Arc<Sound>, String> {
     save(profile, &id);
     Ok(sound)
 }
+/// The file's sound from `a` to `b` source seconds at the rate levels are
+/// read at (16 kHz mono), its first sample at `a`; read now, not kept.
+pub fn pcm(path: &Path, a: f64, b: f64) -> Option<Vec<f32>> {
+    // A little before, so the resampler has settled by `a`.
+    const LEAD: f64 = 0.05;
+    let from = (a - LEAD).max(0.);
+    let mut pcm = transcription::listen(path, &[(from, b)]).ok()??;
+    let skip = (((a - from) * RATE).round() as usize).min(pcm.len());
+    pcm.drain(..skip);
+    Some(pcm)
+}
 /// The reading of a finished transcript of the whole file, kept, else
 /// worked out now (blocking: it decodes the file and reads its holes again
 /// on the transcription worker).

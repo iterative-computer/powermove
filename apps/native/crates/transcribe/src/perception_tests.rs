@@ -270,6 +270,7 @@ fn clip<'a>(
         from: 0.,
         end: levels.duration(),
         fps: 30.,
+        pcm: None,
     }
 }
 
@@ -282,10 +283,10 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
     // Inside the word's timing but on measured quiet: kept.
-    assert_eq!(place_edge(&c, 1.62), Placed::Kept);
-    assert_eq!(place_edge(&c, 3.3), Placed::Kept);
+    assert_eq!(place_edge(&c, 1.62, false), Placed::Kept);
+    assert_eq!(place_edge(&c, 3.3, false), Placed::Kept);
     // 1.46 s is in "alpha" while it sounds; quiet starts a frame or two on.
-    match place_edge(&c, 1.46) {
+    match place_edge(&c, 1.46, false) {
         Placed::Snapped { to, word } => {
             assert_eq!(word, "“alpha”");
             assert!(to > 1.5 && to - 1.46 <= SNAP_LIMIT + 1e-6, "{to}");
@@ -294,7 +295,7 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
         other => panic!("{other:?}"),
     }
     // The middle of "beta": quiet is over half a second away either side.
-    match place_edge(&c, 2.3) {
+    match place_edge(&c, 2.3, false) {
         Placed::Held {
             word,
             quiet_before,
@@ -318,11 +319,11 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     let missed = sound(4., &[(1.0, 2.0, "voice")]);
     let (levels, _, quiet) = read(&missed);
     let c = clip(&[], &levels, &quiet, &same);
-    match place_edge(&c, 1.5) {
+    match place_edge(&c, 1.5, false) {
         Placed::Held { word, .. } => assert_eq!(word, "sound at speaking level no word explains"),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(place_edge(&c, 1.95), Placed::Snapped { .. }));
+    assert!(matches!(place_edge(&c, 1.95, false), Placed::Snapped { .. }));
 }
 
 /// Words said in one breath: "but" runs into "um" with only a 30 ms dip of
@@ -352,19 +353,95 @@ fn an_edge_between_words_said_in_one_breath_goes_at_their_dip() {
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
     assert!(!c.quiet_at(1.51), "no quiet run at the junction");
-    match place_edge(&c, 1.52) {
+    match place_edge(&c, 1.52, false) {
         Placed::Snapped { to, word } => {
             assert!((to - 1.5).abs() < 1e-6, "{to}");
             assert!(word.starts_with("the dip between “but” and “um”"), "{word}");
         }
         other => panic!("{other:?}"),
     }
-    match place_edge(&c, 3.0) {
+    match place_edge(&c, 3.0, false) {
         Placed::Held { word, .. } => assert_eq!(word, "“it” and “goes” where they run together"),
         other => panic!("{other:?}"),
     }
     // The clip's very first word starts at the media's first moment.
-    assert_eq!(place_edge(&c, 0.0), Placed::Kept);
+    assert_eq!(place_edge(&c, 0.0, false), Placed::Kept);
+}
+
+/// "um" runs into "today" in one breath: the voice dips about 12 dB between
+/// them and never near room tone (the old -44 dBFS rule can't fire). The
+/// edge goes at the lowest point, on a zero crossing (an out edge on the
+/// frame there), and the joined sound
+/// (each side faded `JOIN_FADE`) has no step a click would make. Inside a
+/// steady vowel there is no such dip and the edge is held.
+#[test]
+fn words_said_in_one_breath_are_cut_at_their_lowest_point_without_a_click() {
+    let n = (3. * RATE) as usize;
+    let mut seed = 11u32;
+    let mut phase = 0f64;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let room = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) * 0.0008;
+            let t = k as f64 / RATE;
+            if !(1.0..2.0).contains(&t) {
+                return room as f32;
+            }
+            let hz = if t < 1.5 { 118. } else { 150. + 50. * ((t - 1.5) * 7.).sin() };
+            phase += 2. * std::f64::consts::PI * hz / RATE;
+            let ramp = ((t - 1.0) / 0.01).min((2.0 - t) / 0.01).min(1.);
+            let dip = 0.12 + 0.88 * ((t - 1.5).abs() / 0.012).min(1.);
+            (room + 0.25 * ramp * dip * (phase.sin() + 0.3 * (2. * phase).sin())) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("um", 1.0, 1.5), w("today", 1.5, 2.0)];
+    let same = |t: f64| t;
+    let slice = |a: f64, b: f64| {
+        let (i, j) = ((a * RATE).round() as usize, ((b * RATE).round() as usize).min(n));
+        (j > i).then(|| pcm[i..j].to_vec())
+    };
+    let mut c = clip(&words, &levels, &quiet, &same);
+    // Levels only: no quiet in reach, no -44 dBFS dip, so held as before.
+    assert!(matches!(place_edge(&c, 1.53, false), Placed::Held { .. }));
+    c.pcm = Some(&slice);
+    let (to, dip_db, below_db) = match place_edge(&c, 1.53, false) {
+        Placed::Tight { to, word, dip_db, below_db } => {
+            assert_eq!(word, "the lowest point between “um” and “today”");
+            (to, dip_db, below_db)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!((to - 1.5).abs() < 0.006, "{to}");
+    assert!(below_db >= DIP_BELOW_DB && dip_db > -44., "{dip_db} {below_db}");
+    // On a zero crossing.
+    let i = (to * RATE).round() as usize;
+    assert!((pcm[i - 1] <= 0.) != (pcm[i] <= 0.), "{} {}", pcm[i - 1], pcm[i]);
+    // The cut joins the quiet before "um" to `to`, each side faded.
+    let fade = (JOIN_FADE * RATE) as usize;
+    let a = (0.95 * RATE) as usize;
+    let mut out: Vec<f32> = pcm[..a].to_vec();
+    for k in 0..fade {
+        let g = (fade - k) as f32 / fade as f32;
+        let at = out.len() - fade + k;
+        out[at] *= g;
+    }
+    let seam = out.len();
+    out.extend(pcm[i..].iter().enumerate().map(|(k, v)| v * (k as f32 / fade as f32).min(1.)));
+    let natural = pcm[i..i + 160].windows(2).map(|p| (p[1] - p[0]).abs()).fold(0f32, f32::max);
+    let step = out[seam - 3..seam + 3].windows(2).map(|p| (p[1] - p[0]).abs()).fold(0f32, f32::max);
+    assert!(step < 0.01 && step <= natural, "a step of {step} at the join ({natural} in the voice)");
+    // The same cut straight in at the asked moment steps far more.
+    let raw = (1.53 * RATE) as usize;
+    assert!((pcm[raw] - pcm[a - 1]).abs() > 0.05, "{}", pcm[raw]);
+    // An out edge lands on a frame (the piece before it ends on one): here
+    // the dip is on a frame.
+    match place_edge(&c, 1.5, true) {
+        Placed::Tight { to, .. } => assert!(((to * 30.).round() - to * 30.).abs() < 1e-6 && (to - 1.5).abs() < 0.06, "{to}"),
+        other => panic!("{other:?}"),
+    }
+    // Mid-vowel: nothing dips under the voice either side; held.
+    assert!(matches!(place_edge(&c, 1.75, false), Placed::Held { .. }), "{:?}", place_edge(&c, 1.75, false));
 }
 
 #[test]

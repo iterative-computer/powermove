@@ -593,9 +593,9 @@ interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
   /** The recorded cuts (pm.cuts.list() reads them back). */
   cutIds: CutId[];
-  /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word. */
-  snapped: { range: [Seconds, Seconds]; edge: "start" | "end"; from: Seconds; to: Seconds; note: string }[];
-  /** Ranges not cut: an edge would split a sounding word, no quiet is within 0.12 s and the words don't dip to -44 dBFS where they meet. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
+  /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word, or (with `crossfade`) to the lowest point between words said in one breath, on a zero crossing, with a short centred audio crossfade at the join: `dipDb` is that point's level, `belowDb` how far under the speech either side. */
+  snapped: { range: [Seconds, Seconds]; edge: "start" | "end"; from: Seconds; to: Seconds; note: string; crossfade?: Seconds; dipDb?: number; belowDb?: number }[];
+  /** Ranges not cut: an edge would split a sounding word, no quiet is within 0.12 s and the voice doesn't dip at least 6 dB under the speech either side where they meet. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
   held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string;
     /** The same range in source seconds (stable across cuts), and in composition time now that every cut has closed up. */
     source: [Seconds | null, Seconds | null]; atSource: Seconds | null; now: [Seconds, Seconds]; atNow: Seconds; quietNow: [Seconds | null, Seconds | null] }[];
@@ -634,6 +634,8 @@ interface Join {
   /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
   doubled: string | null;
   problems: string[];
+  /** A tight join: cut at the lowest point between words said in one breath and crossfaded (its edge in those words is not a problem). */
+  tight?: { crossfade: Seconds; dipDb: number | null; belowDb: number | null; note: string };
   /** What the join sounds like, to judge it without hearing it (null when the sound can't be read). Its problems are in `problems` too. */
   audio: JoinAudio | null;
 }

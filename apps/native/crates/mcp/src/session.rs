@@ -1609,6 +1609,8 @@ impl McpSession {
                             with["notes"] = notes;
                         }
                         with["words"] = json!([]);
+                        // Edges at a tight join's dip get its crossfade.
+                        with["tight"] = gate["tight"].clone();
                         with
                     });
                     let mut plan = crate::video::plan(
