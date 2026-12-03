@@ -171,7 +171,7 @@ declare namespace pm {
     /** The edit as heard: every word the composition's clips play, in playback order, with composition times, the dialogue read's word index and source seconds. Read your result like a viewer hears it. */
     function transcript(options?: { composition?: CompositionId }): Promise<EditTranscript>;
     /** Delete composition time [start, end] exactly (no snapping): the clip playing there is cut, everything after closes up, the composition shortens with it, and the cut is recorded with its kind and reason. Returns the level at each edge (`edges`). */
-    function rippleDelete(range: { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }): Promise<Omit<CutResult, "snapped" | "held">>;
+    function rippleDelete(range: RippleRange): Promise<Omit<CutResult, "snapped" | "held">>;
     /** Trim or extend a clip within its source: new composition start and/or end. An edge past what the media holds stops at the media's own start or end (`clamped`, with a note). */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<Trimmed>;
     /** Change which part of the source plays, without moving the clip. */
@@ -683,6 +683,8 @@ interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: Layer
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */
 interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[] }
+/** A composition-time range rippleDelete removes, described like any cut. */
+interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** One word the edit plays: composition times, the dialogue read's word index, source seconds and the clip playing it. */
 interface EditWord { text: string; start: Seconds; end: Seconds; index: number; source: [Seconds, Seconds]; clip: LayerId; asset: MediaId }
 interface EditTranscript { words: EditWord[]; text: string; duration: Seconds }
