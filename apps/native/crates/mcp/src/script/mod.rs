@@ -218,7 +218,7 @@ pub fn roadmap() -> String {
 
 /// pm.review's result as the overview names it (every field is in api.d.ts's
 /// `Review`; a test keeps the two together).
-pub const REVIEW_FIELDS: &str = "→ Review { ok, verdict, blocking, joinRanks, findings: { kind, rank, message, at }[], joins: Join[], loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target, targetFrom, unmeasured } } (LUFS and dBTP; there is no loudness.lufs or .integrated)";
+pub const REVIEW_FIELDS: &str = "→ { ok, verdict, findings, joins, loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target } }";
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
