@@ -1353,7 +1353,7 @@
         return {
           kind: p.kind, reason: p.reason, words: p.words, text: p.text, start: fmt(sa), end: fmt(sb), seconds: fmt(sb - sa), source: [fmt(a), fmt(b)],
           before: p.L ? textOf(kept.filter((w) => w.i <= p.L.i).slice(-3)) : "", after: p.R ? textOf(kept.filter((w) => w.i >= p.R.i).slice(0, 3)) : "",
-          left: fmt((p.L ? a - p.L.end : 0) + (p.R ? p.R.start - b : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
+          left: fmt((p.L ? Math.max(0, a - p.L.end) : 0) + (p.R ? Math.max(0, p.R.start - b) : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
           ...(p.parts ? { parts: p.parts } : {}),
           ...(p.exact ? { exact: true, edges: exactEdges(sa, sb, a, b) } : {}),
           ...(same ? { sameWord: { word: same.word, r: same.r, offset: same.offset } } : {}),

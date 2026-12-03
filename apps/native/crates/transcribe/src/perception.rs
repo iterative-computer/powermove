@@ -1670,8 +1670,9 @@ pub fn same_word(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, first: &Word, seco
     let time = |k: usize| from + k as f64 * SAME_WORD_HOP;
     let n = env.len() as isize;
     // The second delivery's onset: the lowest point within 0.06 s of the
-    // junction (between the two words' middles), at the end of its low
-    // stretch, where the level rises into the word.
+    // junction (between the two words' middles). Not where the level rises
+    // into the vowel: a soft start ("th", "s") sits on the low stretch, and
+    // an edge past it played "that" without its "th" (w226, snaptik 244.9).
     let (mid_a, mid_b) = ((first.start + first.end) / 2., (second.start + second.end) / 2.);
     let junction = (first.end + second.start) / 2.;
     let lo = at((junction - 0.06).max(mid_a)).clamp(0, n - 1);
@@ -1679,13 +1680,9 @@ pub fn same_word(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, first: &Word, seco
     if hi <= lo {
         return None;
     }
-    let (dip, low) = (lo..=hi)
+    let (onset, _) = (lo..=hi)
         .map(|k| (k, env[k as usize]))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let mut onset = dip;
-    while onset < hi && env[onset as usize + 1] <= low + 2. {
-        onset += 1;
-    }
     let onset = onset as usize;
     // The second delivery from its onset, as much as the match reads.
     let span = (SAME_WORD_SPAN.min(second.end - time(onset)) / SAME_WORD_HOP).floor() as usize;
@@ -1790,6 +1787,15 @@ impl Side<'_> {
     /// the measured sound) the dialogue read's gaps and tighten's `left`
     /// measure. With no word that near, sound under speaking level.
     fn air(&self, ahead: bool) -> f64 {
+        // An edge inside a word's timing has no air on that side (tighten's
+        // `left` counts it the same way).
+        if self
+            .words
+            .iter()
+            .any(|w| spoken(w) && w.start < self.edge - 1e-6 && self.edge < w.end - 1e-6)
+        {
+            return 0.;
+        }
         if let Some(w) = self.played(ahead).first() {
             let gap = if ahead {
                 w.start - self.edge
