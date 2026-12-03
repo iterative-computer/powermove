@@ -1757,6 +1757,13 @@ impl MacDomHost {
     /// script (nothing an extension or caller supplies runs). Password and
     /// file inputs are left out. Invoke on AppKit and poll the ticket.
     pub fn read_contribution(&self, panel: &str) -> Result<CaptureTicket<Value>> {
+        if let Some(renderers) = &self.renderers
+            && let Some(mirror) = renderers.views.get(panel)
+            && mirror.page.shared.ready.get()
+            && mirror.page.panel_is_attached()
+        {
+            return mirror.page.read_contribution(panel);
+        }
         let generation = self.generation();
         if !self.shared.ready.get() {
             return Err(Error::Backpressure);
@@ -1824,6 +1831,35 @@ impl MacDomHost {
             configuration.setRect(NSRect::new(origin, NSSize::new(rect.w, rect.h)));
         }
         self.snapshot(self.generation(), Some(&configuration))
+    }
+    /// One panel's pixels inside `rect` (window points, top-left origin):
+    /// captures the per-panel renderer when panel renderers are active (the
+    /// primary stage page hides contributions at `opacity: 0`), otherwise
+    /// crops the shared page at `rect`.
+    pub fn capture_panel_png(&self, panel: &str, rect: Rect) -> Result<CaptureTicket<Vec<u8>>> {
+        if let Some(renderers) = &self.renderers {
+            let mirror = renderers.views.get(panel).ok_or(Error::Backpressure)?;
+            if !mirror.page.panel_is_attached() {
+                return Err(Error::Backpressure);
+            }
+            return mirror.page.capture_rect_png(rect);
+        }
+        self.capture_rect_png(rect)
+    }
+    /// Whether `capture_panel_png(panel, rect)` has an attached, painted,
+    /// current renderer for `panel` at `rect`.
+    pub fn panel_capture_ready(&self, panel: &str, rect: Rect) -> bool {
+        if let Some(renderers) = &self.renderers {
+            return renderers.views.get(panel).is_some_and(|mirror| {
+                mirror.page.shared.ready.get()
+                    && mirror.page.panel_is_attached()
+                    && mirror.batches.is_empty()
+                    && mirror.page.shared.slot_applied.get() >= renderers.document.sequence()
+                    && mirror.page.shared.slot_theme_applied.get() == renderers.snapshots.theme
+                    && mirror.page.web.frame().size == NSSize::new(rect.w, rect.h)
+            });
+        }
+        self.shared.ready.get()
     }
     fn snapshot(
         &self,
