@@ -2186,7 +2186,9 @@
     // size) shows the jump; under JOIN_FACE_SMALL on a static frame a short
     // dissolve hides it. With no face, the picture's slide and its 8×8 grid
     // change (the scorer's natural section uses the same numbers).
-    const JOIN_FACE_SEEN = 0.05, JOIN_FACE_SMALL = 0.15, JOIN_SHIFT_SEEN = 1 / 24, JOIN_CHANGE_SEEN = 0.02, JOIN_CHANGE_SMALL = 0.04, JOIN_NEW_SHOT = 0.15;
+    // The slide is read on 64×36 pictures: one pixel (1/64) already shows
+    // on a still shot (w236: a ceiling light moving 1 px showed as a bump).
+    const JOIN_FACE_SEEN = 0.05, JOIN_FACE_SMALL = 0.15, JOIN_SHIFT_SEEN = 0.015, JOIN_SHIFT_SMALL = 0.05, JOIN_CHANGE_SEEN = 0.015, JOIN_CHANGE_SMALL = 0.04, JOIN_NEW_SHOT = 0.15;
     // A framing held under this long reads as a flash: that join dissolves.
     const JOIN_MIN_SHOT = 1.2;
     const faceJumpOf = (fa, fb) => {
@@ -2262,7 +2264,7 @@
         else if (change !== null && change >= JOIN_NEW_SHOT && (fj === null || fj >= 1)) why = `the picture changes wholesale (change ${r3(change)}): a new shot, no jump`;
         else if (change !== null && (fj ?? 0) < JOIN_FACE_SEEN && (shift ?? 0) < JOIN_SHIFT_SEEN && change < JOIN_CHANGE_SEEN) why = `the jump is invisible (${fj !== null ? `face moves ${r3(fj)} of its width, ` : ""}change ${r3(change)})`;
         else {
-          const small = change !== null && (fj === null || fj < JOIN_FACE_SMALL) && (shift ?? 0) <= JOIN_SHIFT_SEEN + 1e-6 && change < JOIN_CHANGE_SMALL;
+          const small = change !== null && (fj === null || fj < JOIN_FACE_SMALL) && (shift ?? 0) <= JOIN_SHIFT_SMALL && change < JOIN_CHANGE_SMALL;
           const held = p.b.from - lastChange;
           const what = change === null ? "the picture could not be read, so the jump counts as showing" : fj !== null ? `the face jumps ${r3(fj)} of its width` : `the picture slides ${r3(shift)} of the frame (change ${r3(change)})`;
           // A dissolve runs each piece on past the cut by half its length:
@@ -2275,11 +2277,11 @@
             row.frames = frames;
           } else if (allowPunch) {
             did = level ? "punch-out" : "punch-in";
-            why = did === "punch-in" ? `${what}: a ${scale}% punch-in on the face` : `${what}: back out to the wide framing`;
+            const face = (m?.faces?.[1] ?? [])[0];
+            why = did === "punch-in" ? `${what}: a ${scale}% punch-in${face ? " on the face" : ""}` : `${what}: back out to the wide framing`;
             level = 1 - level;
             lastChange = p.b.from;
             // Framed on the face the incoming piece opens on, kept for its run.
-            const face = (m?.faces?.[1] ?? [])[0];
             if (level) focus = face ? [(face[0] + face[2]) / 2, (face[1] + face[3]) / 2] : opts.focus ?? [0.5, 0.4];
           } else why = `${what}; no punch-ins asked and no dissolve installed, so it shows`;
         }
@@ -2457,17 +2459,19 @@
         const lt = String(L.text).trim(), next = sayKey(R.text);
         const gap = R.start - L.end;
         if (ends.has(L.end)) {
-          let leave = between, why = "the end of a sentence";
-          if (/\?["'”’)]*$/.test(lt)) [leave, why] = [between + 0.05, "a question lands"];
-          else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.03, "a line that lands"];
-          if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.03, `${why}, then a breath before a new thought`];
-          if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.06;
-          return { leave: Number(Math.min(between + 0.1, Math.max(between - 0.03, leave)).toFixed(3)), why };
+          // Measured edges sit on quiet past the words, so the air heard runs
+          // a little over the leave: centred under 0.15 (w236 scored 0.18).
+          let leave = between - 0.02, why = "the end of a sentence";
+          if (/\?["'”’)]*$/.test(lt)) [leave, why] = [between + 0.03, "a question lands"];
+          else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.02, "a line that lands"];
+          if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.02, `${why}, then a breath before a new thought`];
+          if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.04;
+          return { leave: Number(Math.min(between + 0.06, Math.max(between - 0.04, leave)).toFixed(3)), why };
         }
-        let leave = within - 0.02, why = "mid-thought";
-        if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within + 0.02, "a clause ends"];
-        if (pauseOnly) leave += (rankIn(own.inside, gap) - 0.5) * 0.04;
-        return { leave: Number(Math.min(within + 0.06, Math.max(within - 0.04, leave)).toFixed(3)), why };
+        let leave = within - 0.03, why = "mid-thought";
+        if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within, "a clause ends"];
+        if (pauseOnly) leave += (rankIn(own.inside, gap) - 0.5) * 0.03;
+        return { leave: Number(Math.min(within + 0.03, Math.max(within - 0.05, leave)).toFixed(3)), why };
       };
       // The kept words that play between two source moments.
       const kept_words = (lo, hi) => words.filter((w) => !cutAt.has(w.i) && (w.start + w.end) / 2 > lo && (w.start + w.end) / 2 < hi);

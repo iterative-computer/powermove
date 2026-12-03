@@ -662,11 +662,11 @@ fn the_air_at_each_join_follows_the_speech() {
     let natural = leaves("");
     assert_eq!(natural.len(), 4, "{natural:?}");
     // "know?" → "So": a question, then a new thought.
-    assert!(natural[0].0 > 0.18 && natural[0].1.contains("question") && natural[0].1.contains("new thought"), "{natural:?}");
+    assert!(natural[0].0 > 0.15 && natural[0].1.contains("question") && natural[0].1.contains("new thought"), "{natural:?}");
     // "here" → "is": mid-thought, under the usual 0.10.
     assert!(natural[1].0 < 0.1 && natural[1].1 == "mid-thought", "{natural:?}");
     // "thing." → "It": a sentence end.
-    assert!((0.12..=0.2).contains(&natural[2].0), "{natural:?}");
+    assert!((0.1..=0.2).contains(&natural[2].0), "{natural:?}");
     // "works," → "mostly.": a clause ends, more than mid-thought.
     assert!(natural[3].0 > natural[1].0 && natural[3].1 == "a clause ends", "{natural:?}");
     let even = leaves(", rhythm: \"even\"");
