@@ -1,0 +1,562 @@
+//! Reels from talking footage through `run_script`: pm.timeline.tighten cuts
+//! by transcript words, trims dead air to a leave, places every edge on
+//! measured quiet (or hands it back for review), records each cut for review
+//! and punches in on jump cuts; pm.media.snapToSentences keeps reel ranges on
+//! whole sentences;
+//! pm.review flags jump cuts and captions outside the vertical safe zone.
+use pm_kernel::{MediaCommand, Origin};
+use pm_mcp::{Automation, McpSession};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+struct Fixture {
+    root: PathBuf,
+    host: Arc<Mutex<Automation>>,
+    id: String,
+}
+impl Fixture {
+    /// A 1080×1920 composition 11.5 s long holding one clip of a 60 s
+    /// talking video, from source 0.5 s (composition = source − 0.5).
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-reels"));
+        let mut host = Automation::new(root.clone(), root.join("exports")).unwrap();
+        let id: String = host
+            .create_project(
+                &json!({"name":"Synthetic reel","width":1080,"height":1920,"duration":11.5}),
+            )
+            .unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .into();
+        let r = host.revision(&id).unwrap();
+        host.apply_commands(
+            &id,
+            vec![MediaCommand::AddAsset{asset_id:"a".into(),asset:pm_model::json::parse(r#"{"id":"a","name":"Synthetic talk","kind":"video","dur":60,"w":1080,"h":1920,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()],
+            "Synthetic fixture",
+            Origin::Mcp,
+            r,
+            1,
+        )
+        .unwrap();
+        let f = Self {
+            root,
+            host: Arc::new(Mutex::new(host)),
+            id,
+        };
+        let mut s = f.session();
+        ok(s.call("apply_commands", json!({"commands":[
+            {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":11.5,
+             "content":{"asset":"a","trim":0.5,"speed":1,"embeddedAudio":false}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        f
+    }
+    fn session(&self) -> McpSession {
+        let mut s = McpSession::new(self.host.clone());
+        ok(s.call("start_session", json!({"prompt":"Synthetic reel"})));
+        s
+    }
+    /// Runs a script with `words` (the transcript, source seconds) in scope.
+    fn script(&self, words: &Value, body: &str) -> Value {
+        let mut s = self.session();
+        let out = ok(s.call(
+            "run_script",
+            json!({"script": format!("const words: Word[] = {words};\n{body}")}),
+        ));
+        assert_eq!(out["ok"], true, "{out}");
+        ok(s.call("finish_session", json!({"commit":true})));
+        out["value"].clone()
+    }
+    fn layers(&self) -> Vec<Value> {
+        self.host.lock().unwrap().read_document(&self.id).unwrap()["layers"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+fn ok(v: Value) -> Value {
+    assert_eq!(v["isError"], false, "{v}");
+    serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// Source-second words: four sentences with a 1.5 s and a 0.9 s pause
+/// between them, delivery pauses of 0.3, 0.5 and 0.65 s, and 1.6 s of air
+/// after the last word before the clip ends (source 12 s).
+fn talk() -> Value {
+    let w = [
+        ("Do", 1.00, 1.20),
+        ("you", 1.25, 1.40),
+        ("know", 1.45, 1.70),
+        ("who", 1.75, 1.95),
+        ("I", 2.00, 2.10),
+        ("am?", 2.15, 2.50),
+        ("I", 4.00, 4.10),
+        ("got", 4.15, 4.35),
+        ("rich", 4.40, 4.70),
+        ("asking", 5.00, 5.40),
+        ("people.", 5.45, 5.90),
+        ("It", 6.40, 6.55),
+        ("is", 6.60, 6.75),
+        ("simple.", 6.80, 7.30),
+        ("Work", 8.20, 8.50),
+        ("hard,", 8.55, 8.90),
+        ("stay", 9.55, 9.80),
+        ("humble.", 9.85, 10.40),
+    ];
+    json!(
+        w.iter()
+            .map(|(t, s, e)| json!({"text":t,"start":s,"end":e}))
+            .collect::<Vec<_>>()
+    )
+}
+/// The engine's audio as the app measures it: a 10 ms peak envelope (dBFS)
+/// built from voiced spans, over a digital-silence floor.
+struct Heard {
+    voice: Vec<(f64, f64, f32)>,
+}
+impl Heard {
+    fn level(&self, t: f64) -> f32 {
+        self.voice
+            .iter()
+            .find(|(a, b, _)| t >= a - 1e-9 && t < b - 1e-9)
+            .map_or(-90., |v| v.2)
+    }
+}
+impl pm_mcp::EngineHook for Heard {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(
+        &self,
+        _: &pm_mcp::services::MediaRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource {
+            asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}),
+            duration: Some(60.),
+            proxy: false,
+            layer: None,
+        })
+    }
+    fn probe(
+        &self,
+        _: &pm_mcp::services::MediaRequest,
+        _: &pm_mcp::media_tools::MediaSource,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe {
+            format: Some("mov/mp4".into()),
+            duration: Some(60.),
+            start: 0.,
+            bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1080,"height":1920,"fps":30})],
+            audio: vec![json!({"index":1,"codec":"aac","sampleRate":48000,"channels":2})],
+            other_streams: 0,
+        })
+    }
+    fn waveform(
+        &self,
+        r: &pm_mcp::media_tools::WaveformRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Waveform> {
+        let slots = ((r.end - r.start) * 100.).round() as usize;
+        let at = |i: usize| r.start + i as f64 / 100.;
+        let mut silences = vec![];
+        let mut from = None;
+        for i in 0..=slots {
+            let quiet = i < slots && f64::from(self.level(at(i))) < r.threshold_db;
+            match (from, quiet) {
+                (None, true) => from = Some(at(i)),
+                (Some(a), false) => {
+                    if at(i) - a >= r.min_silence {
+                        silences.push([a, at(i)]);
+                    }
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(pm_mcp::media_tools::Waveform {
+            loudness: json!({}),
+            silences,
+            image: None,
+            levels: r
+                .levels
+                .then(|| (0..slots).map(|i| self.level(at(i))).collect()),
+        })
+    }
+}
+
+/// Source-second words of a rough take, and what the microphone heard. The
+/// clip plays from source 0.5 s, so composition = source − 0.5.
+/// - "talk." is timed to 3.70 s, but the voice stops at 2.30 s: 1.6 s of
+///   dead air between sentences.
+/// - "is" is timed to 4.25 s, but its sound runs to 4.33 s; "um" starts
+///   0.03 s later.
+/// - "um" (6) is a filler; 1.2 s of dead air follows "really" inside the
+///   sentence; 0.8 s after "simple" is the speaker's rhythm.
+/// - "that that" (10, 11) is said in one breath: -50 dBFS dips, no quiet.
+/// - between "today" and "we" the sound never drops (-35 dBFS).
+/// - 2.9 s of dead air after "changes." to the end of the clip.
+fn rough() -> (Value, Heard) {
+    let w = [
+        ("So", 1.00, 1.20),
+        ("today", 1.25, 1.60),
+        ("we", 1.65, 1.80),
+        ("talk.", 1.85, 3.70),
+        ("It", 3.90, 4.05),
+        ("is", 4.10, 4.25),
+        ("um", 4.36, 4.70),
+        ("really", 4.85, 5.30),
+        ("simple", 6.50, 7.00),
+        ("and", 7.80, 8.00),
+        ("that", 8.05, 8.25),
+        ("that", 8.30, 8.50),
+        ("changes.", 8.55, 9.10),
+    ];
+    let mut voice: Vec<(f64, f64, f32)> = w.iter().map(|(_, a, b)| (*a, *b, -20.)).collect();
+    voice[3].1 = 2.30;
+    voice[5].1 = 4.33;
+    voice.extend([(1.60, 1.65, -35.), (8.00, 8.05, -50.), (8.25, 8.30, -50.)]);
+    let words = json!(
+        w.iter()
+            .map(|(t, s, e)| json!({"text":t,"start":s,"end":e}))
+            .collect::<Vec<_>>()
+    );
+    (words, Heard { voice })
+}
+fn measured(heard: Heard) -> Fixture {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(heard));
+    f
+}
+fn tighten(f: &Fixture, words: &Value, options: &str) -> Value {
+    f.script(
+        words,
+        &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, punchIn: false{options} }});"),
+    )
+}
+fn ranges(r: &Value) -> Vec<Value> {
+    r["ranges"].as_array().unwrap().clone()
+}
+fn num(v: &Value) -> f64 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
+/// Cuts name transcript words by index; the app resolves the edges: "um"
+/// goes whole, the start lands in the 0.03 s of quiet after "is" really
+/// stops (past its word time) and, with no room for more air, is reported as
+/// near speech; the end keeps about 0.05 s before "really".
+#[test]
+fn cuts_name_words_and_the_app_places_the_edges() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(
+        &f,
+        &words,
+        ", deadAir: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"filler um\" }]",
+    );
+    let cut = ranges(&r);
+    assert_eq!(cut.len(), 1, "{r}");
+    let c = &cut[0];
+    assert_eq!(c["kind"], "filler");
+    assert_eq!(c["reason"], "filler um");
+    assert_eq!(c["words"], json!([6, 6]));
+    assert_eq!(c["text"], "um");
+    let (a, b) = (num(&c["source"][0]), num(&c["source"][1]));
+    assert!(
+        (4.33..=4.36).contains(&a),
+        "start on quiet after the sound of \"is\": {c}"
+    );
+    assert!(
+        (4.76..=4.81).contains(&b),
+        "end 0.05 s before \"really\": {c}"
+    );
+    assert!(
+        c["nearSpeech"].is_number(),
+        "no room for more air, so it is reported: {c}"
+    );
+    assert_eq!(c["before"], "talk. It is");
+    assert_eq!(c["after"], "really simple and");
+    assert!(r["review"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// Dead air of 1 s or more comes down to a leave: about 0.15 s between
+/// sentences (measured where the voice stops, not where "talk." is timed),
+/// about 0.10 s inside one; the 0.8 s pause is the speaker's rhythm and
+/// stays; the tail keeps 0.15 s. A pause can be named with its own leave,
+/// and the defaults are arguments.
+#[test]
+fn dead_air_comes_down_to_a_leave_and_rhythm_stays() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(&f, &words, "");
+    let cut = ranges(&r);
+    assert!(cut.iter().all(|c| c["kind"] == "pause"), "{r}");
+    let between = cut
+        .iter()
+        .find(|c| c["before"] == "today we talk.")
+        .expect("between sentences");
+    assert!(
+        (0.115..=0.185).contains(&num(&between["left"])),
+        "{between}"
+    );
+    assert!(num(&between["seconds"]) > 1.3, "{between}");
+    let within = cut
+        .iter()
+        .find(|c| c["before"] == "is um really")
+        .expect("inside a sentence");
+    assert!((0.065..=0.135).contains(&num(&within["left"])), "{within}");
+    assert!(
+        !cut.iter()
+            .any(|c| c["before"] == "and that that" || c["after"] == "and that that"),
+        "rhythm stays: {r}"
+    );
+    let tail = cut.iter().find(|c| c["after"] == "").expect("tail");
+    assert!((0.115..=0.185).contains(&num(&tail["left"])), "{tail}");
+    assert_eq!(cut.len(), 3, "{r}");
+    assert!(
+        r["summary"].as_str().unwrap().contains("speaker's rhythm"),
+        "{r}"
+    );
+
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(
+        &f,
+        &words,
+        ", deadAir: false, pauses: [{ after: 8, leave: 0.4, reason: \"tighter beat\" }]",
+    );
+    let cut = ranges(&r);
+    assert_eq!(cut.len(), 1, "{r}");
+    assert_eq!(cut[0]["reason"], "tighter beat");
+    assert!((0.365..=0.435).contains(&num(&cut[0]["left"])), "{r}");
+
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(&f, &words, ", leave: { withinSentence: 0.2 }");
+    let within = ranges(&r)
+        .into_iter()
+        .find(|c| c["before"] == "is um really")
+        .unwrap();
+    assert!((0.165..=0.235).contains(&num(&within["left"])), "{within}");
+}
+
+/// The safety gate: an edge that can't leave sound, a join whose edges both
+/// sit in running speech, and a cut that would take under 0.10 s are not
+/// applied; each comes back for review with the measurement.
+#[test]
+fn edges_that_cannot_leave_sound_come_back_for_review() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(
+        &f,
+        &words,
+        ", deadAir: false, cuts: [{ from: 1, to: 1, reason: \"aside\", kind: \"aside\" }, { from: 10, to: 10, reason: \"stumble\" }], pauses: [{ after: 4, leave: 0 }]",
+    );
+    assert!(ranges(&r).is_empty(), "nothing applied: {r}");
+    let review = r["review"].as_array().unwrap();
+    assert_eq!(review.len(), 3, "{r}");
+    let why = |i: usize| review[i]["why"].as_str().unwrap().to_owned();
+    let all: Vec<_> = (0..3).map(why).collect();
+    assert!(
+        all.iter()
+            .any(|w| w.contains("can't leave sound") && w.contains("-35")),
+        "{all:?}"
+    );
+    assert!(
+        all.iter()
+            .any(|w| w.contains("Both edges sit in running speech")),
+        "{all:?}"
+    );
+    assert!(all.iter().any(|w| w.contains("under 0.10 s")), "{all:?}");
+    let measured = review
+        .iter()
+        .find(|x| x["words"] == json!([10, 10]))
+        .unwrap();
+    assert_eq!(measured["measured"]["floorDb"], -90, "{measured}");
+    assert!(
+        r["summary"]
+            .as_str()
+            .unwrap()
+            .contains("3 joins need review"),
+        "{r}"
+    );
+}
+
+/// Every cut tighten makes is recorded for the person's review with its kind,
+/// reason and the words it took (pm.cuts), and the result names them.
+#[test]
+fn cuts_are_recorded_for_review_with_kind_and_reason() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = f.script(
+        &words,
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, punchIn: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"filler um\" }] });\n\
+         return { t, cuts: (await pm.cuts.list()).map((c) => [c.kind, c.reason, c.words]) };",
+    );
+    let ids = r["t"]["cutIds"].as_array().unwrap();
+    assert_eq!(ids.len(), num(&r["t"]["cuts"]) as usize, "{r}");
+    let cuts = r["cuts"].as_array().unwrap();
+    assert!(cuts.contains(&json!(["filler", "filler um", "um"])), "{r}");
+    assert!(
+        cuts.iter()
+            .any(|c| c[0] == "pause" && c[1].as_str().unwrap().contains("dead air")),
+        "{r}"
+    );
+}
+
+/// Without a measurement, edges sit on word times and the summary says
+/// none was checked against the sound.
+#[test]
+fn unmeasured_audio_falls_back_to_word_times_and_says_so() {
+    let f = Fixture::new();
+    let r = tighten(&f, &talk(), "");
+    assert!(
+        r["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not be measured"),
+        "{r}"
+    );
+    // The 1.5 s pause between sentences and the 1.6 s tail; 0.9 s stays.
+    assert_eq!(r["cuts"], 2, "{r}");
+    let first = &ranges(&r)[0];
+    assert!((0.115..=0.185).contains(&num(&first["left"])), "{first}");
+}
+
+/// A range moves onto whole sentences: it never starts or ends mid-sentence,
+/// and keeps a little air clear of the neighbouring words. A run-on over
+/// 12 s (fast speech loses its full stops) breaks at its long pauses.
+#[test]
+fn ranges_snap_to_sentence_boundaries() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "return [pm.media.snapToSentences([1.6, 6.0], words), pm.media.snapToSentences([4.3, 9.0], words)];",
+    );
+    assert_eq!(r[0]["start"], 0.88, "{r}");
+    assert_eq!(r[0]["end"], 6.02, "{r}");
+    assert_eq!(r[0]["sentences"], 2);
+    assert_eq!(r[0]["last"], "I got rich asking people.");
+    // Starts 0.3 s into a sentence: back to "I got rich…" (within the 1 s
+    // slack), no further than halfway into the pause before it; ends on the
+    // last sentence that ends inside the range, not one running past it.
+    assert_eq!(r[1]["start"], 3.88, "{r}");
+    assert_eq!(r[1]["end"], 7.42, "{r}");
+    assert_eq!(r[1]["first"], "I got rich asking people.");
+    assert_eq!(r[1]["last"], "It is simple.");
+    let mut run = vec![json!({"text":"Hello.","start":0.0,"end":0.4})];
+    let mut t = 1.0;
+    for i in 0..30 {
+        run.push(json!({"text": format!("w{i}"), "start": t, "end": t + 0.3}));
+        t += if i == 9 || i == 19 { 1.1 } else { 0.5 };
+    }
+    let f = Fixture::new();
+    // Ends inside the run-on: on the part that ends before 12.5 s (w19).
+    let r = f.script(
+        &json!(run),
+        "return pm.media.snapToSentences([1.0, 12.5], words);",
+    );
+    assert_eq!(r["last"], "w10 w11 w12 w13 w14 w15 w16 w17 w18 w19", "{r}");
+}
+
+const SPLIT: &str = "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85 });";
+
+/// The reel keeps one clip track: the pieces are the only video layers, on
+/// the clip's track, in order and back to back, and the composition ends
+/// where they do.
+#[test]
+fn the_pieces_stay_on_one_track_in_order() {
+    let f = Fixture::new();
+    let r = f.script(&talk(), SPLIT);
+    let mut clips: Vec<_> = f
+        .layers()
+        .into_iter()
+        .filter(|l| l["type"] == "video")
+        .collect();
+    clips.sort_by(|a, b| num(&a["from"]).total_cmp(&num(&b["from"])));
+    let ids: Vec<_> = clips.iter().map(|l| l["id"].clone()).collect();
+    assert_eq!(json!(ids), r["clips"], "{r}");
+    assert_eq!(clips.len(), 3);
+    let track = &clips[0]["track"];
+    let mut end = 0.;
+    for l in &clips {
+        assert_eq!(&l["track"], track, "{l}");
+        let from = num(&l["from"]);
+        assert!(
+            (from - end).abs() < 1e-3,
+            "gap or overlap at {from} (after {end})"
+        );
+        end = from + num(&l["dur"]);
+    }
+    assert!((end - num(&r["duration"])).abs() < 1e-3, "{r}");
+    assert!(
+        (num(&r["duration"]) - (11.5 - num(&r["removed"]))).abs() < 5e-3,
+        "{r}"
+    );
+    assert!(num(&r["shortest"]) > 1.0, "{r}");
+}
+
+/// Jump cuts get an alternating punch-in around the focus point (every
+/// other piece at 110%), so review finds no jump; without the punch-in
+/// review flags each jump. A shot change inside a cut is not a jump.
+#[test]
+fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
+    let review = "const tight = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, OPTIONS });\n\
+         const pieces = await Promise.all(tight.clips.map((id) => pm.layers.get(id)));\n\
+         const r = await pm.review({ frames: false, transcript: false });\n\
+         return { tight, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)), jumps: r.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) };";
+    let f = Fixture::new();
+    let r = f.script(&talk(), &review.replace("OPTIONS", ""));
+    assert_eq!(r["tight"]["jumps"].as_array().unwrap().len(), 2, "{r}");
+    let framing = r["framing"].as_array().unwrap();
+    let (x, y) = (num(&framing[0][1]), num(&framing[0][2]));
+    assert_eq!(framing[0][0], 100, "{r}");
+    assert_eq!(framing[1][0], 110, "{r}");
+    assert_eq!(framing[2][0], 100, "{r}");
+    // Scaled about (0.5, 0.4) of the frame: that point stays put.
+    let (fx, fy) = (540., 768.);
+    assert!((num(&framing[1][1]) - (fx + (x - fx) * 1.1)).abs() < 1e-2);
+    assert!((num(&framing[1][2]) - (fy + (y - fy) * 1.1)).abs() < 1e-2);
+    assert_eq!(r["tight"]["punchedIn"].as_array().unwrap().len(), 1);
+    assert_eq!(r["jumps"], json!([]), "{r}");
+
+    let f = Fixture::new();
+    let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: false"));
+    assert_eq!(r["jumps"].as_array().unwrap().len(), 2, "{r}");
+
+    // A shot change at source 7.8 s falls in the second cut: that cut is a
+    // real cut, so the third piece keeps the second's framing.
+    let f = Fixture::new();
+    let r = f.script(&talk(), &review.replace("OPTIONS", "shots: [7.8]"));
+    assert_eq!(r["tight"]["jumps"][1]["jump"], false, "{r}");
+    let framing = r["framing"].as_array().unwrap();
+    assert_eq!(framing[1][0], 110, "{r}");
+    assert_eq!(framing[2][0], 110, "{r}");
+}
+
+/// Captions at the bottom of a vertical frame sit under the platform's own
+/// text and buttons: review says so; placed in the middle band they pass.
+#[test]
+fn review_keeps_vertical_captions_in_the_safe_zone() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const cap = await pm.captions.add([{ start: 0, end: 2, text: \"Do you know who I am?\" }]);\n\
+         const before = (await pm.review({ frames: false, transcript: false })).findings.filter((f) => f.kind === 'caption-safe-zone').map((f) => f.message);\n\
+         await pm.captions.style(cap, { placement: 'middle', offsetY: 190 });\n\
+         const after = (await pm.review({ frames: false, transcript: false })).findings.filter((f) => f.kind === 'caption-safe-zone').map((f) => f.message);\n\
+         return { before, after };",
+    );
+    assert_eq!(r["before"].as_array().unwrap().len(), 1, "{r}");
+    assert!(
+        r["before"][0].as_str().unwrap().contains("bottom 25%"),
+        "{r}"
+    );
+    assert_eq!(r["after"], json!([]), "{r}");
+}

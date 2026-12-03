@@ -554,7 +554,16 @@ impl<'d> Walk<'_, 'd> {
         // layer's voice id, the others add their stream index.
         let record = node::member(node::member(Some(self.root), "assets"), asset.as_str());
         let timing = clip_timing(record);
-        for (nth, stream) in selected_streams(record).into_iter().enumerate() {
+        // A stream this build can't decode (an iPhone clip's spatial APAC
+        // track) stays silent while the asset's other streams play.
+        let mut streams = selected_streams(record);
+        let opened = (streams.len() > 1)
+            .then(|| cache.open_heard(&file, &streams, timing).ok())
+            .flatten();
+        if let Some(opened) = &opened {
+            streams = opened.iter().map(|(stream, _)| *stream).collect();
+        }
+        for (nth, stream) in streams.into_iter().enumerate() {
             let id = match (nth, stream) {
                 (1.., Some(index)) => format!("{id}:stream-{index}"),
                 _ => id.clone(),

@@ -132,6 +132,8 @@ pub trait Delegate: 'static {
     /// The time under the panel moved (scroll, zoom, a resize): the native
     /// playhead, drawn outside GPUI, is placed again.
     fn view_moved(&self, _cx: &mut App) {}
+    /// The edit tool changed (a key, a menu, the toolbar, an agent).
+    fn edit_tool_changed(&self, _tool: EditTool, _cx: &mut App) {}
     /// The skimmer moved to `seconds` (`None`: it left the timeline).
     fn skim(&self, _seconds: Option<f64>, _cx: &mut App) {}
     /// The pointer moved onto the row of `layer` (its name or its bar;
@@ -1083,7 +1085,7 @@ impl TimelineSurface {
             "timeline.fit" => return self.fit_time(cx),
             _ => {}
         }
-        // The tool shows at once, in the cursor and the menu; the
+        // The tool shows at once, in the cursor and the toolbar; the
         // command still runs on the model behind it, in order.
         let tool = match id {
             "deselect" => Some(EditTool::Selection),
@@ -1175,13 +1177,15 @@ impl TimelineSurface {
         self.command("timeline.tool:selection", 0., None, false, cx);
         true
     }
-    /// Shows `tool` now (cursor, cut line, menu checkmarks); the model behind
-    /// the timeline takes it with the queued command.
+    /// Shows `tool` now (cursor, cut line, the toolbar's Select segment) and tells the
+    /// editor; the model behind the timeline takes it with the queued command.
     fn show_tool(&mut self, tool: EditTool, cx: &mut Context<Self>) {
         if self.tool.get() == tool {
             return;
         }
         self.tool.set(tool);
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.edit_tool_changed(tool, cx));
         cx.notify();
     }
 

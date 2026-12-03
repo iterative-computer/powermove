@@ -180,12 +180,10 @@ fn entry_topic(kind: &str, row: &Value) -> String {
 const LOOP_EXAMPLE: &str = r#"// Example: understand, assemble, tighten, finish, review.
 const files = await pm.media.understand();
 const talk = files.find((f) => f.transcript && f.video)!;
-await pm.timeline.assemble([{ media: talk.asset }]);
-const pauses = talk.audio!.silences.filter(([s, e]) => e - s > 0.6).map(([s, e]) => [s + 0.15, e - 0.15] as const);
-await pm.timeline.cut(pauses, { words: talk.transcript!.words });
-const clips = (await pm.layers.list({ type: "video" })).map((c) => c.id);
-await pm.captions.generate(clips, { style: "boxed" });
-await pm.color.grade(clips, { look: "cinematic" });
+const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
+const t = await pm.timeline.tighten(clip);
+await pm.captions.generate(t.clips, { style: "boxed" });
+await pm.color.grade(t.clips, { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
@@ -193,7 +191,7 @@ await pm.audio.mixLoudness({ target: -16 });
 const review = await pm.review();
 pm.show(...review.findings.flatMap((f) => f.frames));
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
-return { findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
+return { removed: t.summary, findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
 
 /// Planned `NotYetBuilt` stubs extracted from `api.d.ts`, served through
 /// `types: ["roadmap"]` / `pm.help("roadmap")` instead of cluttering `overview`.

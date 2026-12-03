@@ -174,24 +174,52 @@ struct Job {
     progress: Box<dyn FnMut(f64) + Send>,
     reply: mpsc::Sender<Result<pipeline::Heard, Failure>>,
 }
+/// What the worker is asked: a job, or to free its model (at exit).
+enum Ask {
+    Job(Box<Job>),
+    Release(mpsc::Sender<()>),
+}
 /// The worker: the runtime once per process, the last model kept loaded.
-fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
-    static WORKER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
+    static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<Ask>();
         std::thread::Builder::new()
             .name("pm-transcription".into())
             .spawn(move || {
                 let mut runtime: Option<&'static Runtime> = None;
                 let mut loaded: Option<(PathBuf, Model<'static>)> = None;
-                while let Ok(mut job) = rx.recv() {
-                    let result = run(&mut runtime, &mut loaded, &mut job);
-                    let _ = job.reply.send(result);
+                while let Ok(ask) = rx.recv() {
+                    match ask {
+                        Ask::Job(mut job) => {
+                            let result = run(&mut runtime, &mut loaded, &mut job);
+                            let _ = job.reply.send(result);
+                        }
+                        Ask::Release(done) => {
+                            loaded = None;
+                            let _ = done.send(());
+                        }
+                    }
                 }
             })
             .expect("transcription thread");
         Mutex::new(tx)
     })
+}
+/// The speech runtime's GPU library checks, as the process exits, that
+/// every model it made is gone, and aborts otherwise: a crash report on
+/// every quit after a transcription. Registered once the runtime has
+/// loaded (so it runs before that library's own exit code), this frees the
+/// loaded model on the worker, waiting at most two seconds for a job that
+/// is still running.
+extern "C" fn release_at_exit() {
+    let (done, freed) = mpsc::channel();
+    let asked = worker()
+        .try_lock()
+        .is_ok_and(|w| w.send(Ask::Release(done)).is_ok());
+    if asked {
+        let _ = freed.recv_timeout(std::time::Duration::from_secs(2));
+    }
 }
 fn threads() -> usize {
     std::thread::available_parallelism()
@@ -216,6 +244,8 @@ fn run(
         })?;
         let loaded = Runtime::load(&dir).map_err(|e| Failure::Failed(e.to_string()))?;
         *runtime = Some(Box::leak(Box::new(loaded)));
+        // SAFETY: registers a plain function with no captured state.
+        unsafe { libc::atexit(release_at_exit) };
     }
     let runtime = runtime.expect("loaded above");
     if loaded.as_ref().is_none_or(|(file, _)| *file != job.file) {
@@ -585,7 +615,7 @@ pub fn transcribe(
     worker()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .send(Job {
+        .send(Ask::Job(Box::new(Job {
             request,
             model: model.clone(),
             file,
@@ -594,7 +624,7 @@ pub fn transcribe(
             cancel,
             progress: Box::new(progress),
             reply,
-        })
+        })))
         .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))?;
     let heard = answer
         .recv()

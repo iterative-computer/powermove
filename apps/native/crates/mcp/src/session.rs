@@ -1565,7 +1565,7 @@ impl McpSession {
                 };
                 let video = if name == "edit_video" {
                     // The cut gate: no edge splits a sounding word. Its
-                    // ranges replace the call's; it supersedes the word guard.
+                    // ranges replace the call's.
                     let gate = (args["operation"] == "cut")
                         .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
                         .flatten();
@@ -1577,26 +1577,9 @@ impl McpSession {
                             gate["held"]
                         )));
                     }
-                    // A cut keeps off the words of a finished transcript of
-                    // the clip when the call names none.
-                    let heard = (gate.is_none() && args["operation"] == "cut" && args.get("words").is_none())
-                        .then(|| {
-                            let speech = host.speech.clone()?;
-                            speech.words(
-                                &host.freeze(&id).ok()?,
-                                args["compositionId"].as_str(),
-                                args["layerId"].as_str()?,
-                            )
-                        })
-                        .flatten();
-                    let mut cut = None;
-                    if let Some(words) = heard {
-                        let mut with = args.clone();
-                        with["words"] =
-                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
-                        cut = Some(with);
-                    }
-                    if let Some(gate) = &gate {
+                    // Without the gate a cut removes exactly the ranges asked
+                    // (PM-768: the app's transcript words once grew cuts).
+                    let cut = gate.as_ref().map(|gate| {
                         let mut with = args.clone();
                         with["ranges"] = gate["ranges"].clone();
                         // Each gated range keeps its note (kind, reason,
@@ -1605,8 +1588,8 @@ impl McpSession {
                             with["notes"] = notes;
                         }
                         with["words"] = json!([]);
-                        cut = Some(with);
-                    }
+                        with
+                    });
                     let mut plan = crate::video::plan(
                         &p,
                         &id,
