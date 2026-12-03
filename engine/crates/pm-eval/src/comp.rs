@@ -264,7 +264,7 @@ impl<'d> Comp<'d> {
             return match key {
                 "id" => node::member(Some(self.root), "compId"),
                 "name" => node::member(Some(self.root), "compName"),
-                _ if pm_model::canonical::COMP_FIELDS.contains(&key) => {
+                _ if pm_model::canonical::COMPOSITION_FIELDS.contains(&key) => {
                     node::member(Some(self.node), key)
                 }
                 _ => None,
@@ -273,7 +273,7 @@ impl<'d> Comp<'d> {
         if !self.open_canonical {
             return node::member(Some(self.node), key);
         }
-        if pm_model::canonical::COMP_FIELDS.contains(&key) {
+        if pm_model::canonical::COMPOSITION_FIELDS.contains(&key) {
             return node::member(Some(self.node), key);
         }
         match key {

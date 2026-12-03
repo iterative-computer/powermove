@@ -882,3 +882,36 @@ fn live_edits_glide_without_clicks() {
     m.set_graph(Arc::new(d), g);
     assert!(!m.is_gliding());
 }
+
+/// The master limiter (`audioLimit`) holds a mix's peaks under its ceiling
+/// whichever form the composition is stored in (the open one at the root, or
+/// a stored composition), and is off without it.
+#[test]
+fn the_master_limiter_holds_peaks_under_its_ceiling() {
+    let dir = temp_dir("limiter");
+    let loud = dir.join("loud.wav");
+    write_wav(&loud, SR, &[tone(SR, 2.0, 220.0, 0.9)]);
+    let rig = Rig::new(&[("loud", &loud)]);
+    let layer = audio("A", "loud", 0.0, 2.0, r#","gain":2"#, "");
+    let peak = |doc, comp: &str| {
+        let mut m = rig.mixer(doc, comp, MixFormat::stereo(SR));
+        let out = rig.render(&mut m, 0, SR as i64 * 2, 4096);
+        20.0 * out[0].iter().fold(0f32, |a, v| a.max(v.abs())).log10()
+    };
+    let open = project(30.0, 2.0, &[layer.clone()], &[], r#","audioLimit":-1"#);
+    assert_eq!(rig.graph(&open, "C").limit, Some(-1.0));
+    let held = peak(open, "C");
+    assert!(held <= -1.0 && held > -4.0, "{held:.2} dBFS");
+    let stored = project(
+        30.0,
+        2.0,
+        &[],
+        &[("N".into(), comp(30.0, 2.0, &[layer.clone()], r#","audioLimit":-1"#))],
+        "",
+    );
+    assert_eq!(rig.graph(&stored, "N").limit, Some(-1.0));
+    assert!(peak(stored, "N") <= -1.0);
+    let off = project(30.0, 2.0, &[layer], &[], "");
+    assert_eq!(rig.graph(&off, "C").limit, None);
+    assert!(peak(off, "C") > 4.0, "without a ceiling the gain plays as it is");
+}
