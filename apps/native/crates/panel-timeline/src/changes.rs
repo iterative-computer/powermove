@@ -39,7 +39,6 @@ pub struct Ghost {
     pub reason: String,
 }
 impl Ghost {
-    /// "Filler “um,” · 0.4 s": what the cut took, in plain words.
     /// "Pause", "Filler", "Retake", "Aside" or "Cut".
     pub fn kind_name(&self) -> &'static str {
         match self.kind.as_str() {
@@ -50,17 +49,14 @@ impl Ghost {
             _ => "Cut",
         }
     }
+    /// "Filler · 0.4 s · “um,”": what the cut took, in plain words.
     pub fn title(&self) -> String {
-        let kind = self.kind_name();
-        let words = self.words.trim();
-        let said = if words.is_empty() {
-            String::new()
-        } else {
-            let short: String = words.chars().take(48).collect();
-            let more = if short.len() < words.len() { "…" } else { "" };
-            format!(" “{short}{more}”")
-        };
-        format!("{kind}{said} · {}", seconds(self.length))
+        let head = format!("{} · {}", self.kind_name(), seconds(self.length));
+        match self.words.trim() {
+            "" => head,
+            // The words last and whole: where room is short they fade out.
+            words => format!("{head} · “{words}”"),
+        }
     }
 }
 /// "0.4 s", "12 s".
@@ -447,11 +443,12 @@ pub struct Marker<'a> {
     pub x: f64,
 }
 impl Marker<'_> {
-    /// The cut a press opens: the one after the open one among its cuts
-    /// (round again to the first), or else its first.
+    /// The cut a press opens: the one after the open one among its cuts,
+    /// or else its first. Its last (or only) cut open, the press closes it:
+    /// the open cut itself is answered.
     pub fn next(&self, open: Option<&str>) -> &str {
         let at = self.cuts.iter().position(|g| Some(g.id.as_str()) == open);
-        let i = at.map_or(0, |i| (i + 1) % self.cuts.len());
+        let i = at.map_or(0, |i| (i + 1).min(self.cuts.len() - 1));
         &self.cuts[i].id
     }
 }
@@ -598,7 +595,8 @@ pub fn ops(
 }
 
 /// The cut markers' ops: `ghost:<cut>` (the teardrop, `cut-pin`, what takes
-/// the pointer; its cut is the one a press opens) and `ghost-count:<cut>`
+/// the pointer; its cut is the one a press opens, or the open one, which a
+/// press closes) and `ghost-count:<cut>`
 /// on a marker that stands for more than one cut.
 pub fn marker_ops(frame: &Frame, review: &Review, looking: &Looking, t: &Tokens) -> Vec<Op> {
     let mut out = vec![];
@@ -934,8 +932,9 @@ mod tests {
         assert_eq!(pins[0].detail["tooltip"], json!("3 cuts here: Pause, Filler"));
         let count = ops.iter().find(|o| o.id == "ghost-count:a").unwrap();
         assert_eq!(count.text.as_deref(), Some("3"));
-        // Open, it stays one marker and the next press steps on, round again.
-        for (open, next) in [("a", "b"), ("b", "c"), ("c", "a")] {
+        // Open, it stays one marker and the next press steps on; past its
+        // last cut a press closes it (the open cut is answered).
+        for (open, next) in [("a", "b"), ("b", "c"), ("c", "c")] {
             let looking = Looking { hover: None, open: Some(open.into()) };
             let ms = markers(&f, &r, &looking);
             assert_eq!(ms.len(), 2, "never splits when one of its cuts opens");

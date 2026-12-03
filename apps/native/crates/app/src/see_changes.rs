@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(r.ghosts.len(), 1, "a kept cut has no ghost");
         let g = &r.ghosts[0];
         assert_eq!((g.layer.as_str(), g.time, g.kind.as_str()), ("B", 2., "filler"));
-        assert_eq!(g.title(), "Filler “um,” · 0.4 s");
+        assert_eq!(g.title(), "Filler · 0.4 s · “um,”");
         assert_eq!(r.seams, vec![("A".into(), "B".into()), ("B".into(), "C".into())], "kept cuts still join");
         assert!(r.marks.is_empty(), "no turn, no marks");
     }

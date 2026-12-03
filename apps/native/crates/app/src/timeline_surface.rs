@@ -3173,7 +3173,10 @@ impl TimelineSurface {
         if event.button == MouseButton::Left {
             let (x, y) = self.local(event.position);
             if let Some((pm_panel_timeline::changes::Step::Ghost(id), _)) = self.review_hit(x, y) {
-                self.open_ghost(Some(id), cx);
+                // A marker answers the open cut past its last: it closes.
+                let marker = y < self.tokens.metrics.ruler as f64;
+                let close = marker && self.looking.open.as_ref() == Some(&id);
+                self.open_ghost((!close).then_some(id), cx);
                 return;
             }
             self.open_ghost(None, cx);
@@ -8040,8 +8043,11 @@ impl Render for TimelineSurface {
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
                                             ) / 2.;
-                                            let mid = o.bounds.x + o.bounds.width / 2.;
-                                            mid - half < p.bounds.x + p.bounds.width + 2. && mid + half > p.bounds.x - 2.
+                                            // Where the label stands: centred,
+                                            // kept clear of its `minX`.
+                                            let left = (o.bounds.x + o.bounds.width / 2. - half)
+                                                .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
+                                            left < p.bounds.x + p.bounds.width + 2. && left + 2. * half > p.bounds.x - 2.
                                         })
                                 };
                                 paint_ops_where(
@@ -8657,9 +8663,17 @@ impl TimelineSurface {
         let width = f32::from(self.bounds.size.width) as f64;
         let column = self.view.layer_column;
         let warning = self.tokens.colors.warning;
+        // Its text takes what room the tracks leave beside the titles (at
+        // most a comfortable line), and fades out past it.
+        const LINE: f64 = 380.;
+        let reach = width - column - 8.;
         card.update(cx, |c, _| {
-            c.set_text_room((width - column - 320.).clamp(160., 380.));
+            c.set_text_room(LINE);
             c.set_lines(&ghost.title(), why, ghost.check.then_some(warning));
+            let over = c.size().0 as f64 - reach;
+            if over > 0. {
+                c.set_text_room(LINE - over);
+            }
         });
         let (w, h) = card.read(cx).size();
         let (w, h) = (w as f64, h as f64);
