@@ -740,8 +740,8 @@ interface DialogueCompact {
   relocated?: [number, string, Seconds, Seconds, Seconds][];
   /** Phrases said again: deliveries as [fromWord, toWord] (usually keep the last); sameWord: the cut gate can join them on the repeated word. */
   restarts: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: [number, number][]; sameWord?: true }[];
-  /** The same list as `restarts` (the full read's name), for a script; not returned twice. */
-  readonly retakes: DialogueCompact["restarts"];
+  /** The same list as `restarts` (the full read's name), for a script; not returned twice (absent from the JSON). */
+  readonly retakes?: DialogueCompact["restarts"];
   /** [fromWord, toWord, text]: words said when abandoning a take. */
   cues: [number, number, string][];
   holes: number;
@@ -805,6 +805,8 @@ interface Join {
   outWords: string; inWords: string;
   /** A word an edge cuts into while it sounds. */
   edgeInWord: { out: string | null; in: string | null };
+  /** The words the cut removes (the same media skipped forward): listening calls one it still hears `left:<word>`. */
+  gone?: string[];
   /** Seconds from the picture cut to the first word (video clips). */
   voiceIn: Seconds | null;
   /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
