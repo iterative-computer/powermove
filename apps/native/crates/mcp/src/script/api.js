@@ -2528,6 +2528,10 @@
           return { applied: true, already: true, take: opt.take ?? opt.does ?? null, cutIds: [], source: [a, b], removed: 0, why: `Nothing of ${a}–${b} s plays now: cuts since took it all, so the held cut is settled.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
         }
         const cutIds = [], edges = [], held = [];
+        // Cuts beside it put back to cut as one (w245: when the join was then
+        // heard bad and put back, the dead-air cut beside it was lost and
+        // 1.8 s of air played): cut again as they were on a put-back.
+        const besides = [];
         let removed = 0, duration = 0, at = null;
         // Latest first, so the earlier parts' times hold.
         for (const p of [...parts].sort((x, y) => y.host.from - x.host.from)) {
@@ -2551,6 +2555,7 @@
             }
             host = covering(lo, hi) ?? fail(`No one clip plays ${lo.toFixed(3)}–${hi.toFixed(3)} s of this media once the cuts beside it were put back.`);
           }
+          besides.push(...notes);
           const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
           // The cuts put back keep their ids and parts: straight to the cut.
           const r = notes.length
@@ -2584,6 +2589,12 @@
           } catch { heard = null; }
           if ((typeof opt.fade === "number" || opt.listen === true) && heard && /^(clipped|doubled|garbled|left)/.test(heard)) {
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
+            for (const n of [...besides].sort((x, y) => y.range[0] - x.range[0])) {
+              const h = covering(n.range[0], n.range[1]);
+              if (!h) continue;
+              const sp = h.speed ?? 1, c = (t) => h.from + (t - h.sourceIn) / sp;
+              try { video({ operation: "cut", layerId: h.id, ranges: [[c(n.range[0]), c(n.range[1])]], notes: [n.note] }); } catch { /* left as it plays */ }
+            }
             return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, putBack: true, why: `The ${typeof opt.fade === "number" ? "crossfaded " : ""}cut was heard ${heard.startsWith("left:") ? `still playing "${heard.slice(5)}"` : heard.replace(":", ": ")}, so it was put back and the held cut stays.${typeof opt.fade === "number" ? ` Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).` : ""}`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
           }
         }
