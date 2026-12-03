@@ -755,51 +755,57 @@
       // offsetY putting the band's top (or bottom) at y, for a patch.
       const topAt = (y, patch) => st0.offsetY + (y - rect(patch).y0);
       const botAt = (y, patch) => st0.offsetY + (y - rect(patch).y1);
-      // A column beside the insets a band crosses: the wider side, at least
-      // 40% of the frame.
-      const beside = (r) => {
-        const hits = hit(r, insets);
-        const xl = Math.min(...hits.map((q) => q.x0)) - margin, xr = Math.max(...hits.map((q) => q.x1)) + margin;
-        const seg = xl - side >= W - side - xr ? [side, xl] : [xr, W - side];
-        if (seg[1] - seg[0] < W * 0.4) return null;
-        return { offsetX: Math.round((seg[0] + seg[1]) / 2 - W / 2), maxWidth: Number(((100 * (seg[1] - seg[0])) / W).toFixed(1)) };
-      };
       const fTop = faces.length ? Math.min(...faces.map((f) => f.y0)) : null, fBot = faces.length ? Math.max(...faces.map((f) => f.y1)) : null;
-      const iTop = insets.length ? Math.min(...insets.map((f) => f.y0)) : null, iBot = insets.length ? Math.max(...insets.map((f) => f.y1)) : null;
-      const wanted = [];
-      const both = (where, rank, at) => {
-        wanted.push({ where, rank, patch: {}, at });
-        wanted.push({ where: `${where}, on one line`, rank, patch: { maxLines: 1 }, at });
-      };
-      if (fBot !== null) both("below the face", 1, (patch) => topAt(fBot + margin, patch));
-      if (fTop !== null) both("above the face", 0.9, (patch) => botAt(fTop - margin, patch));
-      if (!faces.length && iTop !== null) {
-        both("above the inset", 1, (patch) => botAt(iTop - margin, patch));
-        both("below the inset", 0.95, (patch) => topAt(iBot + margin, patch));
+      // Slots: the free height below or above the faces (or the insets),
+      // each with the full column, or cut short above an inset it would
+      // cross, or a column beside that inset. In each, the largest size whose
+      // band fits the slot and whose words fit the column (one line or two).
+      const grow = st0.highlight ? Math.max(1, (st0.highlightScale ?? 100) / 100) : 1;
+      const extra = 2 * (st0.stroke ?? 0) + (st0.box ? 2 * (st0.boxPadding ?? 0) : 0);
+      const slots = [];
+      if (fBot !== null) slots.push({ where: "below the face", rank: 1, y0: fBot + margin, y1: hi, anchor: "top" });
+      if (fTop !== null) slots.push({ where: "above the face", rank: 0.9, y0: lo, y1: fTop - margin, anchor: "bottom" });
+      if (!faces.length && insets.length) {
+        const iTop = Math.min(...insets.map((q) => q.y0)), iBot = Math.max(...insets.map((q) => q.y1));
+        slots.push({ where: "above the inset", rank: 1, y0: lo, y1: iTop - margin, anchor: "bottom" }, { where: "below the inset", rank: 0.95, y0: iBot + margin, y1: hi, anchor: "top" });
       }
+      const fullCol = { x0: W / 2 + (st0.offsetX ?? 0) - (W * (st0.maxWidth ?? 80)) / 200, x1: W / 2 + (st0.offsetX ?? 0) + (W * (st0.maxWidth ?? 80)) / 200 };
       const options = [];
-      for (const w of wanted) {
-        let patch = { ...w.patch, offsetY: Math.round(w.at(w.patch)) };
-        let r = rect(patch);
-        if (!inSafe(r) || hit(r, faces).length) continue;
-        let where = w.where;
-        if (hit(r, insets).length) {
-          const b = beside(r);
-          if (!b) continue;
-          patch = { ...patch, ...b };
-          r = rect(patch);
-          if (hit(r, [...insets, ...faces]).length) continue;
-          where = `${where}, in a column beside the inset`;
+      for (const sl of slots) {
+        const ways = [];
+        const crossing = insets.filter((q) => q.x0 < fullCol.x1 && fullCol.x0 < q.x1 && q.y0 - margin < sl.y1 && sl.y0 < q.y1 + margin);
+        if (!crossing.length) ways.push({ col: {}, y0: sl.y0, y1: sl.y1, how: "" });
+        else {
+          // Cut short at the inset (below the face, above the inset).
+          const top = Math.min(...crossing.map((q) => q.y0)) - margin, bot = Math.max(...crossing.map((q) => q.y1)) + margin;
+          if (sl.anchor === "top" && top > sl.y0) ways.push({ col: {}, y0: sl.y0, y1: top, how: ", above the inset" });
+          if (sl.anchor === "bottom" && bot < sl.y1) ways.push({ col: {}, y0: bot, y1: sl.y1, how: ", below the inset" });
+          const xl = Math.min(...crossing.map((q) => q.x0)) - margin, xr = Math.max(...crossing.map((q) => q.x1)) + margin;
+          const seg = xl - side >= W - side - xr ? [side, xl] : [xr, W - side];
+          if (seg[1] - seg[0] >= W * 0.4) ways.push({ col: { offsetX: Math.round((seg[0] + seg[1]) / 2 - W / 2), maxWidth: Number(((100 * (seg[1] - seg[0])) / W).toFixed(1)) }, y0: sl.y0, y1: sl.y1, how: ", in a column beside the inset" });
         }
-        const st = { ...st0, ...patch };
-        const fit = captionFit(st, cues, W);
-        options.push({ patch: fit.fits ? patch : { ...patch, size: fit.size }, size: fit.size, score: fit.size * w.rank, where, r });
+        for (const w of ways) {
+          for (const lines of [Math.max(1, st0.maxLines ?? 2), 1]) {
+            const room = w.y1 - w.y0;
+            const byHeight = (room - extra) / ((st0.leading ?? 1.2) * lines * grow);
+            const st = { ...st0, ...w.col, maxLines: lines };
+            const byWidth = captionFit(st, cues, W).size;
+            const size = Math.floor(Math.min(st0.size, byHeight, byWidth) * 100) / 100;
+            if (!(size >= 8)) continue;
+            let patch = { ...w.col, ...(lines !== (st0.maxLines ?? 2) ? { maxLines: lines } : {}), ...(size < st0.size - 1e-6 ? { size } : {}) };
+            patch.offsetY = Math.round(sl.anchor === "top" ? topAt(w.y0, patch) : botAt(w.y1, patch));
+            const r = rect(patch);
+            if (!inSafe(r) || hit(r, [...insets, ...faces]).length) continue;
+            options.push({ patch, size, score: size * sl.rank * (lines === 1 ? 0.97 : 1), where: `${sl.where}${lines === 1 && lines !== (st0.maxLines ?? 2) ? ", on one line" : ""}${w.how}`, r });
+          }
+        }
       }
       if (options.length) {
         const best = options.sort((x, y) => y.score - x.score)[0];
         await one({ type: "edit_captions", target: layer, op: "style", style: best.patch });
         return { insets, faces: allFaces, moved: best.patch, placed: best.where, band: [Math.round(best.r.y0), Math.round(best.r.y1)] };
       }
+      const iTop = insets.length ? Math.min(...insets.map((f) => f.y0)) : null, iBot = insets.length ? Math.max(...insets.map((f) => f.y1)) : null;
       // No band clears the faces too: the insets alone.
       const alone = [];
       if (iTop !== null) alone.push({ offsetY: Math.round(botAt(iTop - margin, {})) }, { offsetY: Math.round(topAt(iBot + margin, {})) });
