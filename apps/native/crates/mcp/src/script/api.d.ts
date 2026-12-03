@@ -412,19 +412,19 @@ declare namespace pm {
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
     function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
     /** Use a panel control by its label or ref from pm.ui.read(panel): click, fill, select (value) or press (key). */
-    function act(id: SurfaceId, command: PanelAction, args: { control: string; value?: string; key?: PanelKey }): Promise<JsonObject>;
+    function act(id: SurfaceId, command: PanelAction, args: PanelInput): Promise<JsonObject>;
     /** Run an app command (an id from pm.ui.read("commands")) as its menu row runs it. View and transport commands answer ran:false: they are the person's (present them on an explicit ask). */
     function act(id: SurfaceId, command: string, args?: readonly Json[]): Promise<JsonObject>;
     /** Open, focus or close a panel, or dock it ({ dock, index?, size?, dockSize? }). Changing the docks saves and shows a new named workspace (earlier ones stay in Window ▸ Workspace), so change several panels at once with place("workspace", layout). */
-    function place(id: SurfaceId, placement: "open" | "focus" | "close" | PanelPlacement): Promise<JsonObject>;
+    function place(id: SurfaceId, placement: Placement): Promise<JsonObject>;
     /** Write the whole dock layout as one object (read it with pm.ui.read("workspace"), change it, write it back). The viewer stays in the center dock and the timeline stays in. */
     function place(id: "workspace", layout: WorkspaceLayout): Promise<JsonObject>;
     /** Shorthand for act("keymap", "bind"): keys like "shift+b", "cmd+alt+k"; [] removes the command's keys. */
-    function bind(keys: string | readonly string[], command: string, args?: readonly Json[]): Promise<KeyBinding>;
+    function bind(keys: Keys, command: string, args?: readonly Json[]): Promise<KeyBinding>;
     /** Act in the person's own view on their explicit ask ("play it from the top", "zoom the timeline to the cut"), quoting it in `ask`: play, pause, gotoStart, transport.seek [seconds], transport.play, viewer.*, timeline.* commands. In-app runs only; every use is logged in the run. Open a panel for them with place(id, "open"). */
-    function present(command: string, options: { ask: string; args?: readonly Json[] }): Promise<Presented>;
+    function present(command: string, options: PresentOptions): Promise<Presented>;
     /** What this run did in the person's view so far. */
-    function presented(): Promise<Presented["presented"][]>;
+    function presented(): Promise<PresentLog[]>;
   }
 
   /** Apply typed edit commands as one batch (one Undo step with the rest of the script); `composition` edits a composition that isn't open. */
@@ -661,9 +661,16 @@ type DockId = "left" | "center" | "right" | "bottom";
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
 /** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
 interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
-interface KeyBind { keys: string | readonly string[]; command: string; args?: readonly Json[] }
+type Keys = string | readonly string[];
+interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
+/** A panel control by its label or ref, the value to fill or select, the key to press. */
+interface PanelInput { control: string; value?: string; key?: PanelKey }
+type Placement = "open" | "focus" | "close" | PanelPlacement;
+/** `ask`: the person's request, in their words. */
+interface PresentOptions { ask: string; args?: readonly Json[] }
+interface PresentLog { run: string; command: string; args: Json; ask: string; ran: boolean }
 interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: string }
-interface Presented { presented: { run: string; command: string; args: Json; ask: string; ran: boolean }; result: JsonObject }
+interface Presented { presented: PresentLog; result: JsonObject }
 
 // #topic commands-raw
 /** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
