@@ -638,7 +638,9 @@ pub fn marker_ops(frame: &Frame, review: &Review, looking: &Looking, t: &Tokens)
             _ => 0.3,
         };
         pin.detail = json!({
-            "tooltip": tooltip,
+            // The open cut's card says it already: no tooltip over its room.
+            "tooltip": if open && m.cuts.len() == 1 { String::new() } else { tooltip.clone() },
+            "label": tooltip,
             "tint": tint,
             "rim": rim,
             "count": m.cuts.len(),
@@ -902,6 +904,8 @@ mod tests {
         let pin = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
         assert!((pin.bounds.x + pin.bounds.width / 2. - 440.).abs() < 1e-9, "over the room's middle");
         assert_eq!(pin.detail["rim"], json!(0.8), "the open cut's rim is bright");
+        assert_eq!(pin.detail["tooltip"], json!(""), "its card says it: no tooltip over the room");
+        assert_eq!(pin.detail["label"], json!(r.ghosts[0].title()));
         let later = ops.iter().find(|o| o.id == "ghost:cut2").unwrap();
         assert!((later.bounds.x + later.bounds.width / 2. - 780.).abs() < 1e-9, "a later marker moves with the room");
         assert_eq!(hit(&ops, 450., slab.bounds.y + 4.).map(|h| h.0), Some(Step::Ghost("cut1".into())));

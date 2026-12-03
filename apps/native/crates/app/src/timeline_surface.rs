@@ -674,6 +674,8 @@ pub struct TimelineSurface {
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
+    /// The card under an opened cut, in the change bar's glass.
+    ghost_glass: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription)>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
 /// How often a growing render bar is read again (PM-431).
@@ -819,6 +821,7 @@ impl TimelineSurface {
             review_mark: None,
             review_motion: Default::default(),
             glass_bar: None,
+            ghost_glass: None,
             late: None,
         };
         cx.on_release(|s, cx| {
@@ -7518,6 +7521,7 @@ impl Render for TimelineSurface {
         let rows_tokens = self.tokens.clone();
         let tracks_tokens = self.tokens.clone();
         let ruler_tokens = self.tokens.clone();
+        let (ruler_review, ruler_looking) = (self.review.clone(), self.looking.clone());
         let time_thumb_tokens = self.tokens.clone();
         let rows_thumb_tokens = self.tokens.clone();
         let (ax_review, ax_looking, ax_tracks, ax_tokens) = (
@@ -7577,7 +7581,7 @@ impl Render for TimelineSurface {
                         continue;
                     }
                     let mut node = gpui::accesskit::Node::new(Role::Button);
-                    node.set_label(op.detail["tooltip"].as_str().unwrap_or("Removed by the agent"));
+                    node.set_label(op.detail["label"].as_str().unwrap_or("Removed by the agent"));
                     node.add_action(gpui::AccessibleAction::Click);
                     let b = op.bounds;
                     let w = b.width.max(8.);
@@ -7949,6 +7953,10 @@ impl Render for TimelineSurface {
                                     for op in pm_panel_timeline::changes::ops(
                                         &frame, &review, &looking, tracks_mode, &tracks_tokens,
                                     ) {
+                                        // The markers stand in the ruler's layer.
+                                        if op.shape == "cut-pin" || op.id.starts_with("ghost-count:") {
+                                            continue;
+                                        }
                                         paint(&op, origin, &tracks_tokens, window, cx);
                                     }
                                 }
@@ -8018,12 +8026,31 @@ impl Render for TimelineSurface {
                                     (left, left + f32::from(text.width) as f64 + gutter)
                                 }).or_else(|| split_ruler_chip.map(|(left, right)| (left + reach, right + reach)));
                                 let cull = Cull::tracks(column, v.width, ruler as f64, 0.);
+                                // The cut markers stand over the ruler: a time
+                                // label one would cover is left out.
+                                let pins = if ruler_review.ghosts.is_empty() {
+                                    vec![]
+                                } else {
+                                    pm_panel_timeline::changes::marker_ops(&frame, &ruler_review, &ruler_looking, &ruler_tokens)
+                                };
+                                let covered = |o: &Op| {
+                                    o.id.starts_with("time:")
+                                        && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
+                                            let half = pm_panel_timeline::changes::text_width(
+                                                o.text.as_deref().unwrap_or_default(),
+                                                o.font_size,
+                                            ) / 2.;
+                                            let mid = o.bounds.x + o.bounds.width / 2.;
+                                            mid - half < p.bounds.x + p.bounds.width + 2. && mid + half > p.bounds.x - 2.
+                                        })
+                                };
                                 paint_ops_where(
                                     &frame.ops[..frame.fixed],
                                     |o| {
                                         !matches!(o.id.as_str(), "ground" | "gutter" | "ruler-border")
                                             && !o.id.starts_with("grid:")
                                             && !o.id.starts_with("marker-guide:")
+                                            && !covered(o)
                                     },
                                     origin,
                                     column,
@@ -8034,6 +8061,9 @@ impl Render for TimelineSurface {
                                     window,
                                     cx,
                                 );
+                                for op in &pins {
+                                    paint(op, origin, &ruler_tokens, window, cx);
+                                }
                             },
                         )
                         .w_full()
@@ -8364,6 +8394,11 @@ impl TimelineSurface {
         if let Some((bar, _, _)) = &self.glass_bar {
             bar.read(cx).keep();
         }
+        if let Some((card, _)) = &self.ghost_glass
+            && self.looking.open.is_some()
+        {
+            card.read(cx).keep();
+        }
     }
     /// The newest review: ghosts, marks and seams are drawn from it.
     pub fn set_review(
@@ -8385,6 +8420,9 @@ impl TimelineSurface {
             self.review_step = None;
             self.glass_bar = None;
         }
+        if self.looking.open.is_none() {
+            self.ghost_glass = None;
+        }
         self.review = review;
         self.frame = None;
         self.rows = None;
@@ -8395,19 +8433,19 @@ impl TimelineSurface {
     fn review_frame(&self, frame: &mut Frame) {
         use pm_panel_timeline::changes;
         if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
-            changes::join(frame, &self.review.seams);
+            changes::join(frame, &self.review);
         }
-        // Names clear of the pins as at rest, so opening a ghost moves none.
+        // Names clear of the cuts as at rest, so opening a ghost moves none.
         changes::clear_names(frame, &self.review, &changes::Looking::default());
         if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
         {
             changes::fold_at(frame, g);
         }
     }
-    /// The ghost or changed layer under `(x, y)` (panel points), and its tip.
+    /// The cut marker (in the ruler band), open ghost or changed layer
+    /// under `(x, y)` (panel points), and its tip.
     fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {
-        let ruler = self.tokens.metrics.ruler as f64;
-        if self.review.is_empty() || x < self.view.layer_column || y < ruler {
+        if self.review.is_empty() || x < self.view.layer_column || y < 0. {
             return None;
         }
         let frame = self.frame.as_ref()?;
@@ -8429,6 +8467,9 @@ impl TimelineSurface {
             return;
         }
         self.looking.open = id.clone();
+        if id.is_none() {
+            self.ghost_glass = None;
+        }
         // An open ghost folds the frame open at its join, and the playhead
         // after it stands later by its room.
         self.frame = None;
@@ -8476,6 +8517,7 @@ impl TimelineSurface {
     fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit, Recipes as _};
         if self.looking.open.is_none() {
+            self.ghost_glass = None;
             return self.mark_card(window, cx);
         }
         let id = self.looking.open.clone()?;
@@ -8490,7 +8532,17 @@ impl TimelineSurface {
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             &self.tokens,
         );
-        let at = ops.iter().find(|o| o.id == format!("ghost:{id}"))?.bounds;
+        let at = ops.iter().find(|o| o.id == format!("ghost-body:{id}"))?.bounds;
+        // What it took, and why (or that the agent asks for a look).
+        let reason = ghost.reason.trim();
+        let why = match (ghost.check, reason.is_empty()) {
+            (true, true) => "The agent asks you to check this one".to_owned(),
+            (true, false) => format!("Check: {reason}"),
+            (false, _) => reason.to_owned(),
+        };
+        if pm_shell::text::available(window) {
+            return self.ghost_glass_card(&ghost, &why, at, window, cx);
+        }
         let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
         let t = &kit.t;
         let action = |kind: &'static str| {
@@ -8528,13 +8580,6 @@ impl TimelineSurface {
         const CARD: f64 = 540.;
         let width = f32::from(self.bounds.size.width) as f64;
         let left = at.x.min(width - CARD - 8.).max(self.view.layer_column + 4.);
-        // What it took, and why (or that the agent asks for a look).
-        let reason = ghost.reason.trim();
-        let why = match (ghost.check, reason.is_empty()) {
-            (true, true) => "The agent asks you to check this one".to_owned(),
-            (true, false) => format!("Check: {reason}"),
-            (false, _) => reason.to_owned(),
-        };
         let text = div()
             .flex()
             .flex_col()
@@ -8567,6 +8612,73 @@ impl TimelineSurface {
                 .elevated(t, pm_design::Elevation::Menu)
                 .child(text)
                 .child(answers)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element(),
+        )
+    }
+    /// The opened cut's card in the change bar's glass and grammar: what it
+    /// took (and why, quieter, warning-tinted when the agent asks for a
+    /// look), Before, After, Restore and Keep as quiet titles.
+    fn ghost_glass_card(
+        &mut self,
+        ghost: &pm_panel_timeline::changes::Ghost,
+        why: &str,
+        at: pm_panel_timeline::render::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use pm_shell::glass_bar::{GlassBar, Item, MARGIN};
+        if self.ghost_glass.is_none() {
+            let tokens = self.tokens.clone();
+            let card = cx.new(|cx| {
+                GlassBar::new(
+                    "",
+                    &[Item::Text("Before"), Item::Text("After"), Item::Text("Restore"), Item::Text("Keep")],
+                    "timeline.cut",
+                    &tokens,
+                    window,
+                    cx,
+                )
+            });
+            let pressed = cx.subscribe(&card, |s: &mut Self, _, index: &usize, cx| {
+                let Some(id) = s.looking.open.clone() else { return };
+                let action = match index {
+                    0 => serde_json::json!({"type": "cutPlay", "side": "before", "id": id}),
+                    1 => serde_json::json!({"type": "cutPlay", "side": "after", "id": id}),
+                    2 => serde_json::json!({"type": "cutRestore", "id": id}),
+                    _ => serde_json::json!({"type": "cutKeep", "id": id, "ids": [id]}),
+                };
+                s.delegate.review_action(action, cx);
+            });
+            self.ghost_glass = Some((card, pressed));
+        }
+        let card = self.ghost_glass.as_ref()?.0.clone();
+        let width = f32::from(self.bounds.size.width) as f64;
+        let column = self.view.layer_column;
+        let warning = self.tokens.colors.warning;
+        card.update(cx, |c, _| {
+            c.set_text_room((width - column - 320.).clamp(160., 380.));
+            c.set_lines(&ghost.title(), why, ghost.check.then_some(warning));
+        });
+        let (w, h) = card.read(cx).size();
+        let (w, h) = (w as f64, h as f64);
+        // Under the removed clip, its capsule's edge on the room's (the slot
+        // carries a margin round the capsule).
+        let room = f32::from(self.bounds.size.height) as f64;
+        let top = if at.y + at.height + h < room {
+            at.y + at.height + 4. - MARGIN
+        } else {
+            (at.y - h - 4. + MARGIN).max(self.tokens.metrics.ruler as f64)
+        };
+        let left = (at.x - MARGIN).min(width - w - 4.).max(column);
+        Some(
+            div()
+                .id("ghost-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px(top as f32))
+                .child(card)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .into_any_element(),
@@ -9608,6 +9720,38 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                 window.paint_path(path, color);
             }
         }
+        // A cut marker (`changes::marker_ops`): a small glass teardrop,
+        // dark and translucent, lit from the top, with a light rim and the
+        // scissors (or its count) in the cut kind's colour.
+        "cut-pin" => {
+            let tint = op.detail["tint"].as_u64().unwrap_or(0xffffff) as u32;
+            let rim = op.detail["rim"].as_f64().unwrap_or(0.3) as f32;
+            let Ok(body) = teardrop(PathBuilder::fill(), area, 0.).build() else { return };
+            window.paint_path(body, color);
+            if let Ok(sheen) = teardrop(PathBuilder::fill(), area, 0.).build() {
+                window.paint_path(
+                    sheen,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(pm_shell::kit::ink(0xffffff, 0.14), 0.),
+                        linear_color_stop(pm_shell::kit::ink(0xffffff, 0.), 0.7),
+                    ),
+                );
+            }
+            if let Ok(edge) = teardrop(PathBuilder::stroke(px(1.)), area, 0.5).build() {
+                window.paint_path(edge, pm_shell::kit::ink(0xffffff, rim));
+            }
+            if op.detail["count"].as_u64().unwrap_or(1) <= 1 {
+                let side = f32::from(area.size.width) * 0.62;
+                let scale = window.scale_factor();
+                if let Some(image) = cut_glyph((side * scale).round() as u32, tint) {
+                    let head = area.size.width / 2.;
+                    let centre = area.origin + point(head, head);
+                    let glyph = Bounds::new(centre - point(px(side / 2.), px(side / 2.)), size(px(side), px(side)));
+                    let _ = window.paint_image(glyph, glyph, Corners::default(), 0., image, 0, false);
+                }
+            }
+        }
         // The playhead pin (v1's): a flat top, straight sides and a point
         // resting on the foot of the ruler.
         "ph-head" => {
@@ -10173,6 +10317,44 @@ mod cull_tests {
 
 /// The playhead pin in `area` (v1's 11 pt pentagon: the shoulders sit at
 /// six elevenths of its height, then the sides meet in a point).
+/// A cut marker's teardrop in `area` on `path` (a fill or a stroke): a round
+/// head as wide as the area, its point at the foot, inset by `inset` (a
+/// rim's half width).
+fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuilder {
+    let w = f32::from(area.size.width);
+    let r = w / 2. - inset;
+    let (cx, cy) = (f32::from(area.origin.x) + w / 2., f32::from(area.origin.y) + w / 2.);
+    let tip = f32::from(area.origin.y + area.size.height) - inset;
+    // Where the point's sides meet the head, tangent to it.
+    let d = (tip - cy).max(r + 0.5);
+    let cos = r / d;
+    let sin = (1. - cos * cos).sqrt();
+    let (tx, ty) = (r * sin, cy + r * cos);
+    path.move_to(point(px(cx), px(tip)));
+    path.line_to(point(px(cx + tx), px(ty)));
+    path.arc_to(point(px(r), px(r)), px(0.), true, false, point(px(cx - tx), px(ty)));
+    path.close();
+    path
+}
+
+/// The scissors, turned to cut sideways, tinted `color` at `side` pixels.
+fn cut_glyph(side: u32, color: u32) -> Option<Arc<RenderImage>> {
+    thread_local! {
+        static CUT: RefCell<std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>> = RefCell::default();
+    }
+    CUT.with(|c| {
+        c.borrow_mut()
+            .entry((side, color))
+            .or_insert_with(|| {
+                let glyph = pm_shell::icons::glyph("scissors")?;
+                let pixels = pm_shell::icons::tinted_bgra(glyph, side, color, 90.)?;
+                let image = image::RgbaImage::from_raw(side, side, pixels)?;
+                Some(Arc::new(RenderImage::new([image::Frame::new(image)])))
+            })
+            .clone()
+    })
+}
+
 fn playhead_pin(area: Bounds<Pixels>) -> PathBuilder {
     let (l, r) = (area.origin.x, area.origin.x + area.size.width);
     let (top, bottom) = (area.origin.y, area.origin.y + area.size.height);

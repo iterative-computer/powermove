@@ -2102,7 +2102,7 @@ impl TabView {
     }
 }
 /// A colour as a stop of a gradient mask (a `CGColor` in an array).
-fn mask_stop(color: &NSColor) -> Retained<AnyObject> {
+pub(crate) fn mask_stop(color: &NSColor) -> Retained<AnyObject> {
     let color = color.CGColor();
     unsafe { Retained::retain((&*color as *const _ as *mut AnyObject).cast()).unwrap() }
 }
