@@ -270,7 +270,11 @@ fn the_cut_gate_moves_edges_onto_quiet_and_holds_what_it_cannot_place() {
     assert_eq!(result["clip"]["cut"], json!([[2.1, 3]]), "{result}");
     assert_eq!(result["clip"]["wordsChecked"], 0, "{result}");
     assert_eq!(result["clip"]["snapped"][0]["to"], 2.1, "{result}");
-    assert_eq!(result["clip"]["held"][0]["range"], json!([5, 6]), "{result}");
+    assert_eq!(
+        result["clip"]["held"][0]["range"],
+        json!([5, 6]),
+        "{result}"
+    );
 }
 
 /// Every range held: nothing is cut, and the refusal says why.
@@ -283,7 +287,9 @@ impl Speech for AllHeld {
         unreachable!()
     }
     fn gate_cut(&self, _: &FrozenProject, _: &Value) -> Option<Value> {
-        Some(json!({"ranges": [], "snapped": [], "held": [{"range": [5.0, 6.0], "sounding": "“word”"}]}))
+        Some(
+            json!({"ranges": [], "snapped": [], "held": [{"range": [5.0, 6.0], "sounding": "“word”"}]}),
+        )
     }
 }
 #[test]

@@ -71,12 +71,19 @@ fn identity(path: &Path) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(format!("{}|{}|{modified}|v{VERSION}", path.display(), meta.len()))
+    Some(format!(
+        "{}|{}|{modified}|v{VERSION}",
+        path.display(),
+        meta.len()
+    ))
 }
 fn disk(profile: &Path, id: &str) -> PathBuf {
     let hash = Sha256::digest(id.as_bytes());
     let name: String = hash[..10].iter().map(|b| format!("{b:02x}")).collect();
-    profile.join("cache").join("dialogue").join(format!("{name}.json"))
+    profile
+        .join("cache")
+        .join("dialogue")
+        .join(format!("{name}.json"))
 }
 fn load(profile: &Path, id: &str) -> Option<Value> {
     let bytes = std::fs::read(disk(profile, id)).ok()?;
@@ -388,10 +395,12 @@ pub fn in_composition(value: &Value, clip: Linear) -> Value {
     // are left in place.
     for key in ["gaps", "holes", "fillers", "retakes", "cues"] {
         if let Some(a) = out[key].as_array_mut() {
-            a.retain(|item| match item.get("deliveries").and_then(Value::as_array) {
-                Some(d) => d.iter().any(&shown),
-                None => shown(item),
-            });
+            a.retain(
+                |item| match item.get("deliveries").and_then(Value::as_array) {
+                    Some(d) => d.iter().any(&shown),
+                    None => shown(item),
+                },
+            );
         }
     }
     walk(&mut out, &map, "");
@@ -470,7 +479,12 @@ mod tests {
             "cues": [{"start": 9.0, "end": 9.4}],
         });
         // The clip plays source 1–5 s at composition 10–14 s.
-        let clip = Linear { from: 10., dur: 4., trim: 1., speed: 1. };
+        let clip = Linear {
+            from: 10.,
+            dur: 4.,
+            trim: 1.,
+            speed: 1.,
+        };
         let out = in_composition(&reading, clip);
         assert_eq!(out["words"][0], json!(["one", 10.0, 10.4]));
         assert_eq!(out["gaps"].as_array().unwrap().len(), 1);

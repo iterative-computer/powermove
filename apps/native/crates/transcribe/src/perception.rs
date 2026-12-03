@@ -362,7 +362,7 @@ pub fn holes(gaps: &[Gap]) -> Vec<Run> {
 pub fn recovered(words: &[Word], hole: Run, heard: Vec<Word>) -> Vec<Word> {
     heard
         .into_iter()
-        .filter(|w| spoken(w))
+        .filter(spoken)
         .filter(|w| {
             let mid = (w.start + w.end) / 2.;
             mid >= hole.start
@@ -584,8 +584,11 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             start: r3(words[order[a]].start),
             end: r3(words[order[b - 1]].end),
             text: text(a, b),
-            level_db: (!samples.is_empty())
-                .then(|| r2(db(f64::from(samples[(samples.len() as f64 * 0.85) as usize])))),
+            level_db: (!samples.is_empty()).then(|| {
+                r2(db(f64::from(
+                    samples[(samples.len() as f64 * 0.85) as usize],
+                )))
+            }),
         }
     };
     let mut groups: Vec<(Retake, usize)> = vec![];
@@ -594,7 +597,11 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
         let second = delivery(r.next, r.next + again);
         if let Some((group, last)) = groups.iter_mut().find(|(_, last)| *last == r.at) {
             // A third saying of the phrase.
-            group.deliveries.last_mut().unwrap().clone_from(&delivery(r.at, r.next));
+            group
+                .deliveries
+                .last_mut()
+                .unwrap()
+                .clone_from(&delivery(r.at, r.next));
             group.deliveries.push(second);
             *last = r.next;
             continue;
@@ -614,7 +621,11 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
     for k in 0..order.len().saturating_sub(1) {
         let (a, b) = (&words[order[k]], &words[order[k + 1]]);
         let (ka, kb) = (token(&a.text), token(&b.text));
-        if !ka.is_empty() && ka == kb && b.start - a.end <= STUMBLE_WITHIN_SECONDS && !is_filler(&ka) {
+        if !ka.is_empty()
+            && ka == kb
+            && b.start - a.end <= STUMBLE_WITHIN_SECONDS
+            && !is_filler(&ka)
+        {
             let covered = groups.iter().any(|(g, _)| {
                 g.deliveries
                     .iter()
@@ -683,8 +694,20 @@ pub fn cues(words: &[Word]) -> Vec<Value> {
 pub fn is_filler(token: &str) -> bool {
     matches!(
         token,
-        "um" | "umm" | "uhm" | "uh" | "uhh" | "er" | "erm" | "ah" | "ahh" | "hmm" | "hm" | "mm"
-            | "mmm" | "eh" | "huh"
+        "um" | "umm"
+            | "uhm"
+            | "uh"
+            | "uhh"
+            | "er"
+            | "erm"
+            | "ah"
+            | "ahh"
+            | "hmm"
+            | "hm"
+            | "mm"
+            | "mmm"
+            | "eh"
+            | "huh"
     )
 }
 /// How periodic a moment of sound is and at what pitch: normalized
@@ -715,7 +738,11 @@ pub fn pitch(pcm: &[f32], rate: f64, t: f64) -> Pitch {
             num += x[n] * x[n + lag];
             el += x[n + lag] * x[n + lag];
         }
-        scores.push(if el > 1e-12 { num / (e0 * el).sqrt() } else { 0. });
+        scores.push(if el > 1e-12 {
+            num / (e0 * el).sqrt()
+        } else {
+            0.
+        });
     }
     let best = scores.iter().copied().fold(0., f64::max);
     // The first lag near the best avoids taking an octave below.
@@ -919,7 +946,9 @@ pub fn place_edge(clip: &Clip, at: f64) -> Placed {
     let reach = (REACH * clip.fps).ceil() as i64;
     let mut frames: Vec<f64> = (-reach..=reach)
         .map(|d| clip.from + (k0 + d as f64) * frame)
-        .filter(|t| *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6 && (t - at).abs() <= REACH + 1e-6)
+        .filter(|t| {
+            *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6 && (t - at).abs() <= REACH + 1e-6
+        })
         .collect();
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
     let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
@@ -929,8 +958,16 @@ pub fn place_edge(clip: &Clip, at: f64) -> Placed {
     {
         return Placed::Snapped { to: r3(to), word };
     }
-    let before = frames.iter().copied().filter(|t| *t < at && quiet(t)).reduce(f64::max);
-    let after = frames.iter().copied().filter(|t| *t > at && quiet(t)).reduce(f64::min);
+    let before = frames
+        .iter()
+        .copied()
+        .filter(|t| *t < at && quiet(t))
+        .reduce(f64::max);
+    let after = frames
+        .iter()
+        .copied()
+        .filter(|t| *t > at && quiet(t))
+        .reduce(f64::min);
     Placed::Held {
         word,
         db: r2(clip.levels.db_at(clip.levels.index(s))),
@@ -1010,7 +1047,11 @@ impl Side<'_> {
             .filter(|w| spoken(w))
             .filter(|w| {
                 let mid = (w.start + w.end) / 2.;
-                if ahead { mid > self.edge } else { mid < self.edge }
+                if ahead {
+                    mid > self.edge
+                } else {
+                    mid < self.edge
+                }
             })
             .collect();
         ws.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -1027,12 +1068,24 @@ pub fn join(out: &Side, into: &Side) -> Value {
     let before = r2(into.air(true));
     let last = out.played(false);
     let next = into.played(true);
-    let quote = |ws: &[&Word]| ws.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+    let quote = |ws: &[&Word]| {
+        ws.iter()
+            .map(|w| w.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let mut doubled = None;
     for k in (1..=3).rev() {
         if last.len() >= k && next.len() >= k {
-            let a: Vec<String> = last[..k].iter().rev().map(|w| uncontract(&token(&w.text)).to_owned()).collect();
-            let b: Vec<String> = next[..k].iter().map(|w| uncontract(&token(&w.text)).to_owned()).collect();
+            let a: Vec<String> = last[..k]
+                .iter()
+                .rev()
+                .map(|w| uncontract(&token(&w.text)).to_owned())
+                .collect();
+            let b: Vec<String> = next[..k]
+                .iter()
+                .map(|w| uncontract(&token(&w.text)).to_owned())
+                .collect();
             if a == b && a.iter().all(|t| !t.is_empty()) {
                 doubled = Some(quote(&next[..k]));
                 break;
@@ -1056,10 +1109,16 @@ pub fn join(out: &Side, into: &Side) -> Value {
     let head: Vec<&Word> = next.iter().take(3).copied().collect();
     let mut problems = vec![];
     if let Some(w) = clip_out {
-        problems.push(format!("the out edge cuts into “{}” while it sounds", w.text.trim()));
+        problems.push(format!(
+            "the out edge cuts into “{}” while it sounds",
+            w.text.trim()
+        ));
     }
     if let Some(w) = clip_in {
-        problems.push(format!("the in edge cuts into “{}” while it sounds", w.text.trim()));
+        problems.push(format!(
+            "the in edge cuts into “{}” while it sounds",
+            w.text.trim()
+        ));
     }
     if let Some(d) = &doubled {
         problems.push(format!("plays “{d}” on both sides"));

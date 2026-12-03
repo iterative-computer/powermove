@@ -440,8 +440,9 @@ impl AgentSpeech {
         let whole = word_timed && start.is_none() && end.is_none();
         let job = Job::start(0, move |job| {
             let progress = job.clone();
-            let transcript =
-                transcription::transcribe(request, job.cancel.clone(), move |p| progress.report(p))?;
+            let transcript = transcription::transcribe(request, job.cancel.clone(), move |p| {
+                progress.report(p)
+            })?;
             Ok(if whole {
                 crate::dialogue::complete(&file, &profile, transcript, language, job.cancel.clone())
             } else {
@@ -491,8 +492,10 @@ impl AgentSpeech {
     ) -> Result<std::result::Result<Arc<crate::dialogue::Reading>, Value>> {
         let (key, job) = self.job(path, None, None, language.clone(), true);
         match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
-            None => Ok(Err(json!({"status":"transcribing","progress":job.progress(),
-                "note":"Transcription is still running in Powermove. Call again with the same arguments; it keeps going in the meantime."}))),
+            None => Ok(Err(
+                json!({"status":"transcribing","progress":job.progress(),
+                "note":"Transcription is still running in Powermove. Call again with the same arguments; it keeps going in the meantime."}),
+            )),
             Some(Err(failure)) => {
                 self.transcripts
                     .lock()
@@ -500,15 +503,11 @@ impl AgentSpeech {
                     .retain(|h| h.key != key);
                 Err(failed(failure, "read the dialogue"))
             }
-            Some(Ok(transcript)) => crate::dialogue::reading(
-                path,
-                &self.profile,
-                &transcript,
-                language,
-                Arc::default(),
-            )
-            .map(Ok)
-            .map_err(Error::invalid),
+            Some(Ok(transcript)) => {
+                crate::dialogue::reading(path, &self.profile, &transcript, language, Arc::default())
+                    .map(Ok)
+                    .map_err(Error::invalid)
+            }
         }
     }
     /// `perceive: "dialogue"`: what an asset's (or a clip's) recording holds
@@ -527,7 +526,9 @@ impl AgentSpeech {
                 let target = captions_generate::targets(&comp, &[id.into()])
                     .pop()
                     .ok_or_else(|| {
-                        Error::invalid("Choose an audio or video layer with media from get_project_state.")
+                        Error::invalid(
+                            "Choose an audio or video layer with media from get_project_state.",
+                        )
                     })?;
                 let (trim, speed) = target.linear.ok_or_else(|| {
                     Error::invalid("This clip's timing is remapped or animated: read its asset instead (times are then source seconds).")
@@ -564,7 +565,11 @@ impl AgentSpeech {
         };
         out["asset"] = json!({"id": asset});
         out["layer"] = json!(layer);
-        out["timeBase"] = json!(if clip.is_some() { "composition" } else { "source" });
+        out["timeBase"] = json!(if clip.is_some() {
+            "composition"
+        } else {
+            "source"
+        });
         out["readMs"] = json!(started.elapsed().as_millis() as u64);
         Ok(out)
     }
@@ -640,8 +645,7 @@ impl AgentSpeech {
                     Ok(r) => r,
                     Err(waiting) => return Ok(waiting),
                 };
-                let sound =
-                    crate::dialogue::sound(path, &self.profile).map_err(Error::invalid)?;
+                let sound = crate::dialogue::sound(path, &self.profile).map_err(Error::invalid)?;
                 readings.insert(path.clone(), (reading, sound));
             }
         }
@@ -755,10 +759,17 @@ impl AgentSpeech {
                             "note":format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs())}));
                         range[edge] = to;
                     }
-                    p::Placed::Held { word, db, quiet_before, quiet_after } => {
-                        hold = Some(json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                    p::Placed::Held {
+                        word,
+                        db,
+                        quiet_before,
+                        quiet_after,
+                    } => {
+                        hold = Some(
+                            json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
                             "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,
-                            "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}));
+                            "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
+                        );
                         break;
                     }
                 }

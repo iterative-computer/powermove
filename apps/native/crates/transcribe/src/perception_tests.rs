@@ -63,34 +63,74 @@ fn a_gap_is_quiet_or_holds_sound_no_word_explains() {
     // "hello <quiet> there <sound nobody transcribed> friend"
     let pcm = sound(
         6.,
-        &[(0.2, 0.7, "voice"), (1.5, 2.0, "voice"), (2.6, 3.0, "voice"), (3.8, 4.3, "voice")],
+        &[
+            (0.2, 0.7, "voice"),
+            (1.5, 2.0, "voice"),
+            (2.6, 3.0, "voice"),
+            (3.8, 4.3, "voice"),
+        ],
     );
     let (levels, room, _) = read(&pcm);
-    let words = [w("hello", 0.2, 0.7), w("there", 1.5, 2.0), w("friend", 3.8, 4.3)];
+    let words = [
+        w("hello", 0.2, 0.7),
+        w("there", 1.5, 2.0),
+        w("friend", 3.8, 4.3),
+    ];
     let gaps = gaps(&words, &levels, &room, GAP_SECONDS);
-    let between: Vec<&Gap> = gaps.iter().filter(|g| g.after_word.is_some() && g.before_word.is_some()).collect();
+    let between: Vec<&Gap> = gaps
+        .iter()
+        .filter(|g| g.after_word.is_some() && g.before_word.is_some())
+        .collect();
     assert_eq!(between.len(), 2, "{gaps:#?}");
-    assert_eq!((between[0].after_word, between[0].before_word), (Some(0), Some(1)));
+    assert_eq!(
+        (between[0].after_word, between[0].before_word),
+        (Some(0), Some(1))
+    );
     assert!(between[0].sound.runs.is_empty(), "quiet: {:?}", between[0]);
     let s = &between[1].sound;
     assert_eq!(s.runs.len(), 1, "{s:?}");
-    assert!((s.runs[0].start - 2.6).abs() <= 0.03 && (s.runs[0].end - 3.0).abs() <= 0.03, "{s:?}");
+    assert!(
+        (s.runs[0].start - 2.6).abs() <= 0.03 && (s.runs[0].end - 3.0).abs() <= 0.03,
+        "{s:?}"
+    );
     // The head and tail of the recording are gaps too.
-    assert!(gaps.iter().any(|g| g.after_word.is_none() && g.before_word == Some(0)) == (0.2 >= GAP_SECONDS));
-    assert!(gaps.iter().any(|g| g.after_word == Some(2) && g.before_word.is_none()));
+    assert!(
+        gaps.iter()
+            .any(|g| g.after_word.is_none() && g.before_word == Some(0))
+            == (0.2 >= GAP_SECONDS)
+    );
+    assert!(
+        gaps.iter()
+            .any(|g| g.after_word == Some(2) && g.before_word.is_none())
+    );
 }
 
 #[test]
 fn a_long_wordless_stretch_with_speech_is_a_hole_and_its_words_go_back() {
-    let pcm = sound(8., &[(0.2, 0.7, "voice"), (2.0, 3.0, "voice"), (5.5, 6.0, "voice")]);
+    let pcm = sound(
+        8.,
+        &[
+            (0.2, 0.7, "voice"),
+            (2.0, 3.0, "voice"),
+            (5.5, 6.0, "voice"),
+        ],
+    );
     let (levels, room, _) = read(&pcm);
     let words = [w("one", 0.2, 0.7), w("four", 5.5, 6.0)];
     let gaps = gaps(&words, &levels, &room, GAP_SECONDS);
     let holes = holes(&gaps);
     assert_eq!(holes.len(), 1, "{holes:?}");
-    assert!((holes[0].start - 1.7).abs() <= 0.05 && (holes[0].end - 3.3).abs() <= 0.05, "{holes:?}");
+    assert!(
+        (holes[0].start - 1.7).abs() <= 0.05 && (holes[0].end - 3.3).abs() <= 0.05,
+        "{holes:?}"
+    );
     // Heard on its own: two words inside, one that overlaps "four", one tag.
-    let heard = vec![w("two", 2.0, 2.4), w("three", 2.5, 3.0), w("four", 5.5, 6.0), w("[music]", 2.0, 3.0)];
+    let heard = vec![
+        w("two", 2.0, 2.4),
+        w("three", 2.5, 3.0),
+        w("four", 5.5, 6.0),
+        w("[music]", 2.0, 3.0),
+    ];
     let back = recovered(&words, holes[0], heard);
     let texts: Vec<&str> = back.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["two", "three"]);
@@ -134,7 +174,10 @@ fn fillers_are_found_by_word_and_by_sound() {
     assert_eq!((um.by, um.word), ("transcript", Some(1)));
     let uh = at(2.25).expect("the hum nobody transcribed");
     assert_eq!((uh.by, uh.text.as_deref()), ("sound", None));
-    assert!(uh.confidence >= 0.5 && uh.pitch_hz.is_some_and(|hz| (hz - 118.).abs() < 8.), "{uh:?}");
+    assert!(
+        uh.confidence >= 0.5 && uh.pitch_hz.is_some_and(|hz| (hz - 118.).abs() < 8.),
+        "{uh:?}"
+    );
     assert!(at(4.45).is_none(), "a hiss is not a filler: {found:?}");
     let drawn = at(6.5).expect("a drawn-out a");
     assert_eq!((drawn.by, drawn.word), ("sound", Some(4)));
@@ -152,16 +195,42 @@ fn restarts_retakes_stumbles_and_cues_are_located() {
         .collect();
     let (order, found) = restarts(&words);
     assert_eq!(order.len(), words.len());
-    assert!(found.contains(&Restart { at: 0, length: 3, next: 6, again: None }), "{found:?}");
-    assert!(found.iter().any(|r| r.length == 1 && words[order[r.at]].text == "crypt"), "{found:?}");
+    assert!(
+        found.contains(&Restart {
+            at: 0,
+            length: 3,
+            next: 6,
+            again: None
+        }),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|r| r.length == 1 && words[order[r.at]].text == "crypt"),
+        "{found:?}"
+    );
     let levels = Levels::from_pcm(&sound(10., &[(0., 10., "voice")]), RATE);
     let groups = retakes(&words, &levels);
-    let restart = groups.iter().find(|g| g.kind == "restart").expect("restart group");
+    let restart = groups
+        .iter()
+        .find(|g| g.kind == "restart")
+        .expect("restart group");
     assert_eq!(restart.deliveries[0].text, "So what I, what I started...");
     assert_eq!(restart.deliveries[1].text, "So what I");
     assert!(restart.deliveries.iter().all(|d| d.level_db.is_some()));
-    assert!(groups.iter().any(|g| g.kind == "stumble" && g.deliveries[0].text == "crypt"), "{groups:#?}");
-    assert!(groups.iter().any(|g| g.kind == "repeat" && g.phrase == "Okay,"), "{groups:#?}");
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.kind == "stumble" && g.deliveries[0].text == "crypt"),
+        "{groups:#?}"
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.kind == "repeat" && g.phrase == "Okay,"),
+        "{groups:#?}"
+    );
     // Phrases far apart are not restarts.
     let far: Vec<Word> = ["we", "can", "go", "x", "we", "can", "go"]
         .iter()
@@ -174,7 +243,12 @@ fn restarts_retakes_stumbles_and_cues_are_located() {
     assert_eq!(said, ["Sorry,", "let me start over."], "{cues:?}");
 }
 
-fn clip<'a>(words: &'a [Word], levels: &'a Levels, quiet: &'a [bool], source: &'a dyn Fn(f64) -> f64) -> Clip<'a> {
+fn clip<'a>(
+    words: &'a [Word],
+    levels: &'a Levels,
+    quiet: &'a [bool],
+    source: &'a dyn Fn(f64) -> f64,
+) -> Clip<'a> {
     Clip {
         words,
         levels,
@@ -209,11 +283,22 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     }
     // The middle of "beta": quiet is over half a second away either side.
     match place_edge(&c, 2.3) {
-        Placed::Held { word, quiet_before, quiet_after, db } => {
+        Placed::Held {
+            word,
+            quiet_before,
+            quiet_after,
+            db,
+        } => {
             assert_eq!(word, "“beta”");
             assert!(db > -20.);
-            assert!(quiet_after.is_some_and(|t| (t - 2.83).abs() < 0.05), "{quiet_after:?}");
-            assert!(quiet_before.is_some_and(|t| (t - 1.77).abs() < 0.05), "{quiet_before:?}");
+            assert!(
+                quiet_after.is_some_and(|t| (t - 2.83).abs() < 0.05),
+                "{quiet_after:?}"
+            );
+            assert!(
+                quiet_before.is_some_and(|t| (t - 1.77).abs() < 0.05),
+                "{quiet_before:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -230,9 +315,22 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
 
 #[test]
 fn a_join_reports_its_pause_clipped_edges_voice_entry_and_doubled_words() {
-    let pcm = sound(6., &[(0.5, 1.0, "voice"), (1.2, 1.6, "voice"), (3.0, 3.4, "voice"), (3.5, 4.0, "voice")]);
+    let pcm = sound(
+        6.,
+        &[
+            (0.5, 1.0, "voice"),
+            (1.2, 1.6, "voice"),
+            (3.0, 3.4, "voice"),
+            (3.5, 4.0, "voice"),
+        ],
+    );
     let (levels, room, quiet) = read(&pcm);
-    let words = [w("the", 0.5, 1.0), w("cat", 1.2, 1.6), w("cat", 3.0, 3.4), w("sat", 3.5, 4.0)];
+    let words = [
+        w("the", 0.5, 1.0),
+        w("cat", 1.2, 1.6),
+        w("cat", 3.0, 3.4),
+        w("sat", 3.5, 4.0),
+    ];
     let side = |edge: f64| Side {
         words: &words,
         levels: &levels,
@@ -245,8 +343,14 @@ fn a_join_reports_its_pause_clipped_edges_voice_entry_and_doubled_words() {
     let good = join(&side(1.1), &side(2.9));
     assert_eq!(good["doubled"], Value::Null, "{good}");
     assert_eq!(good["problems"].as_array().unwrap().len(), 0, "{good}");
-    assert!((good["pause"].as_f64().unwrap() - 0.2).abs() <= 0.05, "{good}");
-    assert!((good["voiceIn"].as_f64().unwrap() - 0.1).abs() <= 0.02, "{good}");
+    assert!(
+        (good["pause"].as_f64().unwrap() - 0.2).abs() <= 0.05,
+        "{good}"
+    );
+    assert!(
+        (good["voiceIn"].as_f64().unwrap() - 0.1).abs() <= 0.02,
+        "{good}"
+    );
     assert_eq!(good["outWords"], "the");
     // A bad join: plays "cat" twice, and its out edge clips "the".
     let bad = join(&side(1.7), &side(2.9));
@@ -254,22 +358,46 @@ fn a_join_reports_its_pause_clipped_edges_voice_entry_and_doubled_words() {
     let clipped = join(&side(0.8), &side(3.6));
     assert_eq!(clipped["edgeInWord"]["out"], "the", "{clipped}");
     assert_eq!(clipped["edgeInWord"]["in"], "sat", "{clipped}");
-    assert_eq!(clipped["problems"].as_array().unwrap().len(), 2, "{clipped}");
+    assert_eq!(
+        clipped["problems"].as_array().unwrap().len(),
+        2,
+        "{clipped}"
+    );
 }
 
 #[test]
 fn word_timings_that_run_over_quiet_come_in_to_the_sound() {
     // "crazy" sounds 1.0–1.4, then a wait, then an "um" (2.4–2.7) inside its
     // timing, which runs to the next word at 3.0.
-    let pcm = sound(4., &[(1.0, 1.4, "voice"), (2.4, 2.7, "hum"), (3.0, 3.5, "voice")]);
+    let pcm = sound(
+        4.,
+        &[(1.0, 1.4, "voice"), (2.4, 2.7, "hum"), (3.0, 3.5, "voice")],
+    );
     let (levels, room, quiet) = read(&pcm);
-    let words = [w("crazy.", 0.5, 3.0), w("Anyways,", 3.0, 3.5), w("so", 3.5, 3.52)];
+    let words = [
+        w("crazy.", 0.5, 3.0),
+        w("Anyways,", 3.0, 3.5),
+        w("so", 3.5, 3.52),
+    ];
     let (moved, n) = on_sound(&words, &levels, &quiet);
     assert_eq!(n, 1);
-    assert!((moved[0].start - 1.0).abs() <= 0.03 && (moved[0].end - 1.4).abs() <= 0.03, "{:?}", moved[0]);
+    assert!(
+        (moved[0].start - 1.0).abs() <= 0.03 && (moved[0].end - 1.4).abs() <= 0.03,
+        "{:?}",
+        moved[0]
+    );
     assert_eq!(moved[1], words[1]);
     // The wait and the "um" it hid are now a gap the reads see.
     let gaps = gaps(&moved, &levels, &room, GAP_SECONDS);
-    let g = gaps.iter().find(|g| g.after_word == Some(0)).expect("gap after crazy");
-    assert!(g.sound.runs.iter().any(|r| r.start <= 2.45 && r.end >= 2.65), "{g:?}");
+    let g = gaps
+        .iter()
+        .find(|g| g.after_word == Some(0))
+        .expect("gap after crazy");
+    assert!(
+        g.sound
+            .runs
+            .iter()
+            .any(|r| r.start <= 2.45 && r.end >= 2.65),
+        "{g:?}"
+    );
 }
