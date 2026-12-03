@@ -1094,6 +1094,31 @@ impl ExportChild for EngineJobs {
             .ok_or_else(|| Error::invalid("Missing render settings"))?;
         // What the file is: the agent may have chosen its size and rate.
         let (settings_size, settings_rate) = (settings.size, settings.frame_rate);
+        // The captions the file should show, read back once it is written
+        // (w243: a reel came out bare while every check read the project).
+        let burned = {
+            use pm_promedia::export_panel::Format;
+            let video = matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm);
+            let tick = pm_protocol::common::TICKS_PER_SECOND as f64;
+            let (start, end) = (
+                settings.range.start.get() as f64 / tick,
+                settings.range.end.get() as f64 / tick,
+            );
+            let rate = f64::from(settings_rate.num) / f64::from(settings_rate.den);
+            let snapshot = &published.snapshot;
+            snapshot
+                .root()
+                .filter(|_| video && options.captions_burn && plan.captions > 0)
+                .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
+                .and_then(|comp| {
+                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(
+                        &comp.to_value(),
+                    ))
+                    .ok()
+                })
+                .map(|comp| crate::captions_seen::expected(&comp, start, end, rate))
+                .unwrap_or_default()
+        };
         std::fs::create_dir_all(&request.directory)?;
         let name = request
             .options
@@ -1202,13 +1227,16 @@ impl ExportChild for EngineJobs {
         }
         let size = (settings_size.width, settings_size.height);
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
-        let result = finished(handle).and_then(|(path, notes)| {
+        let result = finished(handle).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
+            let captions = crate::captions_seen::check(&path, &burned, size);
+            notes.extend(captions.as_ref().and_then(crate::captions_seen::note));
             Ok(pm_mcp::services::VideoDelivered {
                 path,
                 size: Some(size),
                 fps: Some(fps),
                 notes,
+                captions,
             })
         });
         task.finish(result.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
