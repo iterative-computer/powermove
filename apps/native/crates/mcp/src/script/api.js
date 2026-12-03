@@ -868,22 +868,23 @@
         const mid = (c.start + c.end) / 2;
         const piece = pf.find((p) => p.from <= mid + 1e-3 && p.end > mid - 1e-3);
         // In a mostly clear lower band (set.lowerOnly, w247) only a face
-        // moves a cue, and only within the safe zone's lower half (never
-        // over the head).
+        // moves a cue; a cue in the lower half moves within it when it can
+        // (never over the head unless the whole lower half is taken).
         const keep = piece ? (set.lowerOnly ? piece.faces : [...piece.insets, ...piece.faces]) : [];
         // Only a face or inset the band runs into, not one it sits just under.
         if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
         // Never onto a face (w245: a cue moved onto the speaker's mouth): the
         // faces of every piece playing within half a second of it count too.
         const faces = pf.filter((p) => p.from < c.end + 0.5 && p.end > c.start - 0.5).flatMap((p) => p.faces);
-        const clearAt = [];
+        let clearAt = [];
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (set.lowerOnly && (r.y0 + r.y1) / 2 < (lo + hi) / 2) continue;
             if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
+        const low = (dy) => { const r = bandRect(st, W, H, dy); return (r.y0 + r.y1) / 2 >= (lo + hi) / 2; };
+        if (low(0) && clearAt.some(low)) clearAt = clearAt.filter(low);
         if (!clearAt.length) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
         else moved.push({ cue: c.id, start: c.start, end: c.end, by: clearAt[0], clearAt: new Set(clearAt), text: c.text });
       }
