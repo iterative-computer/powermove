@@ -631,6 +631,8 @@ interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Se
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
 interface LayerDetail extends Layer {
   properties: PropertyState[];
+  /** The transitions on its edges (type, dur, the clip it plays across), when it has any. */
+  transitions?: { in?: JsonObject; out?: JsonObject };
   effects: AppliedEffect[];
   content: { [key: string]: Json };
   /** Video and image clips: `fill` is the scale.x that fills the frame (reframe's), `punchIn` the scale past it in percent (100 = filled, 110 = punched in 10%). */
@@ -846,7 +848,7 @@ interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */
   /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; /** first in the result when the gate pulled a moved edge back toward where it was */ pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; /** first in the result: one line per pulled-back edge or edge in sound */ warning?: string; /** an edge placed exactly that landed at speaking level (a word may be clipped) */ sounding?: { edge: "out" | "in"; at: Seconds; db: number; speechDb: number }[]; note?: string;
   /** a moved edge that landed off the time asked (cuts sit on whole frames, or the gate placed it): asked, landed, by (landed − asked), moved (in all); framesNote says it in words */ onFrames?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; by: Seconds; moved: Seconds }[]; framesNote?: string;
   /** snap: "dip": where each edge went and the level there */ dips?: { edge: "out" | "in"; asked: Seconds; at: Seconds | null; db?: number; note?: string }[];
-  /** this media's alternating punch-ins were laid again (pm.punchIn.realternate) */ realternated?: { punchedIn: number; wide: number };
+  /** pieces put back to the framing their media had before (adjust never adds punch-ins) */ framing?: string;
   /** a blank sub-frame tail the adjust left at the composition's end, removed (s) */ trimmedTail?: Seconds }
 /** One way to settle a held cut, from a review item's `options`: `source` (with `exact`) cuts exactly there; `cut` takes the words named (with the word it runs into). Pass it whole to pm.cuts.apply. */
 type HeldId = string;

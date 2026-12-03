@@ -1073,6 +1073,7 @@
         properties: props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null })),
         effects: (item.effects ?? []).map((e) => ({ id: e.id, layer: s.id, effect: e.type, label: effectInfo(e.type)?.label ?? e.type, enabled: e.enabled !== false })),
         content: item.content ?? {},
+        ...(isObj(item.transitions) ? { transitions: item.transitions } : {}),
         ...((f) => (f ? { framing: f } : {}))(framingOf(s, item.content ?? {}, props, comp)),
       };
     };
@@ -2047,9 +2048,21 @@
         return (await getLayers(vids.map((x) => x.id)).catch(() => [])).map((d) => TRANSFORM.map((path) => d.properties.find((x) => x.path === path)))
           .filter((t) => t.every((x) => x && typeof x.value === "number" && !x.keyframes.length && !x.expression)).map((t) => t.map((x) => x.value));
       };
-      const framings = await framingOf();
-      const scales = [...new Set(framings.map((t) => Number(t[0].toFixed(3))))].sort((x, y) => x - y);
-      const alternated = scales.length === 2 && scales[1] / scales[0] > 1.005 && scales[1] / scales[0] <= 1.3;
+      // Each piece's framing by the media it plays (w241: adjust laid a
+      // fresh alternation over every piece and added six punch-ins to a
+      // ceiling shot): after the re-cut, every piece takes the framing its
+      // media had before, and nothing else changes.
+      const srcOut = (x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1);
+      const framedBefore = await (async () => {
+        const vids = strips().filter((x) => x.type === "video" && x.assetId === asset && typeof x.sourceIn === "number");
+        const ds = new Map((await getLayers(vids.map((x) => x.id)).catch(() => [])).map((d) => [d.id, d]));
+        return vids.map((x) => {
+          const t = ds.get(x.id) ? TRANSFORM.map((path) => ds.get(x.id).properties.find((y) => y.path === path)) : [];
+          const plain = t.length === 4 && t.every((y) => y && typeof y.value === "number" && !y.keyframes.length && !y.expression);
+          const out = ds.get(x.id)?.transitions?.out;
+          return { src: [x.sourceIn, srcOut(x)], t: plain ? t.map((y) => y.value) : null, out: isObj(out) && typeof out.type === "string" ? { type: out.type, dur: out.dur } : null };
+        });
+      })();
       const back = video({ operation: "restore_cut", cutId: id });
       const at = back.at;
       const covers = (x) => x.assetId === asset && x.from <= at + 1e-3 && x.end >= at - 1e-3 && (x.type === "video" || x.type === "audio");
@@ -2090,14 +2103,29 @@
         if (!moved[k] || Math.abs(landed[k] - asked) <= 1.5e-3) continue;
         onFrames.push({ edge, asked: Number(asked.toFixed(3)), landed: landed[k], by: Number((landed[k] - asked).toFixed(3)), moved: Number((landed[k] - (k ? wasB : wasA)).toFixed(3)) });
       }
-      let realternated = null;
-      if (alternated) {
-        const wide = framings.find((t) => Math.abs(t[0] - scales[0]) < 1e-3), tight = framings.find((t) => Math.abs(t[0] - scales[1]) < 1e-3);
-        const k = scales[1] / scales[0], c = openComp();
-        if (wide && tight && c) {
-          const focus = [(tight[2] - k * wide[2]) / (1 - k) / c.width, (tight[3] - k * wide[3]) / (1 - k) / c.height].map((v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5));
-          realternated = await pm.punchIn.realternate(undefined, { scale: Number((k * 100).toFixed(2)), focus }).catch(() => null);
+      let reframed = 0;
+      {
+        const vids = strips().filter((x) => x.type === "video" && x.assetId === asset && typeof x.sourceIn === "number");
+        const ds = new Map((await getLayers(vids.map((x) => x.id)).catch(() => [])).map((d) => [d.id, d]));
+        const commands = [];
+        // A dissolve the join had plays again across it (the re-cut drops it).
+        const sorted = [...vids].sort((a, b) => a.from - b.from);
+        for (let i = 0; i + 1 < sorted.length; i++) {
+          const [a, b] = [sorted[i], sorted[i + 1]];
+          if (Math.abs(b.from - a.end) > 1.5 / fps || isObj(ds.get(a.id)?.transitions?.out)) continue;
+          const was = framedBefore.find((f) => f.out && Math.abs(f.src[1] - srcOut(a)) < 1.01);
+          if (was) commands.push({ type: "set_transition", layer: a.id, edge: "out", pairedWith: b.id, transition: { type: was.out.type, dur: was.out.dur } });
         }
+        for (const x of vids) {
+          const mid = (x.sourceIn + srcOut(x)) / 2;
+          const was = framedBefore.find((f) => f.t && f.src[0] <= mid + 1e-6 && f.src[1] >= mid - 1e-6);
+          const t = ds.get(x.id) ? TRANSFORM.map((path) => ds.get(x.id).properties.find((y) => y.path === path)) : [];
+          if (!was || t.length !== 4 || !t.every((y) => y && typeof y.value === "number" && !y.keyframes.length && !y.expression)) continue;
+          if (t.every((y, j) => Math.abs(y.value - was.t[j]) < 1e-3)) continue;
+          TRANSFORM.forEach((path, j) => commands.push({ type: "set_property", target: x.id, path, value: was.t[j], mode: "static" }));
+          reframed++;
+        }
+        if (commands.length) await edit(commands);
       }
       let trimmedTail = null;
       const tl1 = call("get_timeline", { limit: 1 });
@@ -2139,7 +2167,7 @@
         left: Number(((L ? Math.max(0, landed[0] - L.end) : 0) + (R ? Math.max(0, R.start - landed[1]) : 0)).toFixed(3)),
         ...(crossed.length ? { crossed } : {}),
         ...(onFrames.length ? { onFrames, framesNote: onFrames.map((f) => `The ${f.edge} edge landed at ${f.landed} s, ${Math.abs(f.by)} s ${f.by > 0 ? "later" : "earlier"} than asked (${f.asked} s): ${Math.abs(f.by) < 1 / fps ? "cuts sit on whole frames" : "the gate placed it on measured quiet"}; it moved ${f.moved} s in all.`).join(" ") } : {}),
-        ...(dips.length ? { dips } : {}), ...(realternated ? { realternated: { punchedIn: realternated.punchedIn?.length ?? 0, wide: realternated.wide?.length ?? 0 } } : {}),
+        ...(dips.length ? { dips } : {}), ...(reframed ? { framing: `${reframed} piece${reframed === 1 ? "" : "s"} kept the framing ${reframed === 1 ? "its" : "their"} media had (adjust adds no punch-ins)` } : {}),
         ...(trimmedTail ? { trimmedTail } : {}),
         ...(r.snapped?.length ? { snapped: r.snapped } : {}), ...(r.edges?.length ? { edges: r.edges } : {}), duration: trimmedTail ? call("get_timeline", { limit: 1 }).duration ?? null : r.compositionDuration ?? null,
       };
@@ -2683,6 +2711,8 @@
       }
       return worst;
     };
+    // A face big enough to frame on either side of a join's pictures.
+    const faceIn = (m) => [m?.faces?.[0], m?.faces?.[1]].some((fs) => (fs ?? []).some((f) => Array.isArray(f) && f[2] - f[0] >= 0.04));
     const dissolveTransition = () => {
       const ids = (REG.transitions ?? []).map((t) => t.id);
       return ids.find((id) => id === "crossfade") ?? ids.find((id) => /dissolve|cross/i.test(id)) ?? null;
@@ -2744,7 +2774,19 @@
         else if (cutaway(p.b)) why = "it lands under a cutaway (other media plays over it)";
         else if (change !== null && change >= JOIN_NEW_SHOT && (fj === null || fj >= 1)) why = `the picture changes wholesale (change ${r3(change)}): a new shot, no jump`;
         else if (change !== null && (fj ?? 0) < JOIN_FACE_SEEN && (shift ?? 0) < JOIN_SHIFT_SEEN && change < JOIN_CHANGE_SEEN) why = `the jump is invisible (${fj !== null ? `face moves ${r3(fj)} of its width, ` : ""}change ${r3(change)})`;
-        else {
+        else if (m && !faceIn(m)) {
+          // No face either side (a ceiling, a wall: w241): a punch-in has
+          // nothing to frame. A short dissolve where its handles are quiet,
+          // else the cut stays as it is; either way said per join.
+          const what = `no face to frame (the picture slides ${r3(shift)} of the frame, change ${r3(change)})`;
+          const frames = (shift ?? 0) < 0.02 && (change ?? 0) < JOIN_CHANGE_SMALL ? 2 : 3;
+          if (out.dissolveId && change !== null && handlesQuiet(p.a, p.b, frames, o)) {
+            did = "dissolve";
+            why = `${what}: a dissolve softens it, no punch-in`;
+            row.frames = frames;
+          } else why = `${what}: no punch-in, and ${out.dissolveId ? "the dissolve's handles would play sound" : "no dissolve is installed"}, so it stays a cut`;
+          row.noFace = true;
+        } else {
           const small = change !== null && (fj === null || fj < JOIN_FACE_SMALL) && (shift ?? 0) <= JOIN_SHIFT_SMALL && change < JOIN_CHANGE_SMALL;
           const held = p.b.from - lastChange;
           const what = change === null ? "the picture could not be read, so the jump counts as showing" : fj !== null ? `the face jumps ${r3(fj)} of its width` : `the picture slides ${r3(shift)} of the frame (change ${r3(change)})`;
@@ -4124,7 +4166,12 @@
         }
       }
       if (seams.length) {
-        const framing = new Map((await getLayers([...new Set(seams.flat().map((x) => x.id))])).map((d) => [
+        const seamLayers = await getLayers([...new Set(seams.flat().map((x) => x.id))]);
+        // A transition across the seam (tighten's dissolve) hides the jump
+        // (w241: review flagged a jump a dissolve already covered).
+        const eased = new Set(seamLayers.flatMap((d) => [...(isObj(d.transitions?.out) ? [`${d.id}:out`] : []), ...(isObj(d.transitions?.in) ? [`${d.id}:in`] : [])]));
+        seams.splice(0, seams.length, ...seams.filter(([a, b]) => !eased.has(`${a.id}:out`) && !eased.has(`${b.id}:in`)));
+        const framing = new Map(seamLayers.map((d) => [
           d.id,
           JSON.stringify(TRANSFORM.map((path) => {
             const p = d.properties.find((x) => x.path === path);

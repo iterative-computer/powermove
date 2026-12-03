@@ -3450,3 +3450,54 @@ fn a_pause_never_cuts_a_words_release_and_sentences_keep_their_air() {
     assert!(num(&pause["source"][0]) >= 2.12, "the cut starts past the burst: {pause}");
     assert!(num(&pause["left"]) >= 0.14 && num(&pause["leave"]) >= 0.15, "air between the sentences (~0.15 s, on frames): {pause}");
 }
+
+/// A picture with no face in it (a ceiling): it changes by `change` across
+/// every cut and slides not at all.
+struct NoFace {
+    change: f64,
+}
+impl pm_mcp::EngineHook for NoFace {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Picture { change: self.change }.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Picture { change: self.change }.probe(r, m)
+    }
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<f64>> {
+        Ok(r.pairs.iter().map(|_| self.change).collect())
+    }
+    fn compare_pictures(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<pm_mcp::media_tools::PictureCompare>> {
+        Ok(r.pairs.iter().map(|_| pm_mcp::media_tools::PictureCompare { change: self.change, shift: Some(0.), faces: [vec![], vec![]] }).collect())
+    }
+}
+
+/// w241: with no face in the picture (IMG_6254's ceiling), tighten never
+/// punches in: each join dissolves (or stays a cut) and says why; an adjust
+/// afterwards adds no punch-ins (it keeps the framing each piece had); and
+/// review counts a dissolve as hiding the jump.
+#[test]
+fn no_face_means_no_punch_in_and_adjust_adds_none() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(NoFace { change: 0.021 }));
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, audio: false });\n\
+         const c = (await pm.cuts.list())[0];\n\
+         const a = await pm.cuts.adjust(c.id, { outEdge: 0.04 });\n\
+         const clips = (await pm.layers.list()).filter((l) => l.type === \"video\");\n\
+         const pieces = await Promise.all(clips.map((x) => pm.layers.get(x.id)));\n\
+         const rv = await pm.review({ frames: false, transcript: false });\n\
+         return { t, a, scales: pieces.map((p) => p.properties.find((x) => x.path === 'scale.x')!.value), jumps: rv.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) } as unknown as Json;",
+    );
+    let joins = r["t"]["joins"].as_array().unwrap();
+    assert!(!joins.is_empty() && joins.iter().all(|j| j["did"] != "punch-in" && j["did"] != "punch-out" && j["noFace"] == true && j["why"].as_str().unwrap().contains("no face")), "{r}");
+    assert_eq!(r["t"]["punchedIn"], json!([]), "{r}");
+    assert_eq!(r["a"]["adjusted"], true, "{r}");
+    let base = num(&r["scales"][0]);
+    assert!(r["scales"].as_array().unwrap().iter().all(|s| num(s) == base), "adjust added no punch-in: {r}");
+    assert!(joins.iter().any(|j| j["did"] == "dissolve"), "{r}");
+    assert_eq!(r["jumps"], json!([]), "a dissolve hides the jump: {r}");
+}
