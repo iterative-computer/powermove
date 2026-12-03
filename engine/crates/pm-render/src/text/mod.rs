@@ -1876,21 +1876,25 @@ impl TextContext {
         let stroke_color =
             hex_to_rgba(&style.stroke_color.to_string_lossy(), 1.0).unwrap_or(color::BLACK);
         let (mut painter, fonts, unsupported) = self.painter();
+        let state_of = |index: usize| {
+            f.states
+                .get(index)
+                .copied()
+                .unwrap_or(pm_eval::captions::WordState {
+                    alpha: 1.0,
+                    scale: 1.0,
+                    highlighted: false,
+                })
+        };
         for line in &layout.lines {
-            for word in &line.words {
-                let state =
-                    f.states
-                        .get(word.index)
-                        .copied()
-                        .unwrap_or(pm_eval::captions::WordState {
-                            alpha: 1.0,
-                            scale: 1.0,
-                            highlighted: false,
-                        });
+            // The gaps hold while a word is scaled up (w221: "MOSTIMPORTANT").
+            let shifts = pm_eval::captions::word_shifts(line, &f.states, stroke);
+            for (i, word) in line.words.iter().enumerate() {
+                let state = state_of(word.index);
                 if state.alpha <= 0.0 {
                     continue;
                 }
-                let x = pad + word.x;
+                let x = pad + word.x + shifts[i];
                 let y = pad + line.y + ascent;
                 let mut m = m0;
                 if state.scale != 1.0 {

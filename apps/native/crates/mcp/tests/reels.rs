@@ -575,6 +575,35 @@ fn review_keeps_vertical_captions_in_the_safe_zone() {
     assert_eq!(r["after"], json!([]), "{r}");
 }
 
+/// pm.reels.make: each range becomes its own named vertical composition,
+/// filled and tightened, and the result says what was cut; the project and
+/// the source composition keep their names (w221).
+#[test]
+fn reels_make_builds_one_named_composition_per_range_and_reports_its_cuts() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const before = (await pm.project.state()).composition.name;\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, name: \"Who I am\" }, { start: 8.0, end: 11.5 }], { fill: false, tighten: { transcript: { words } }, captions: false, loudness: false });\n\
+         const comps = await pm.compositions.list();\n\
+         return { before, after: (await pm.project.state()).composition.name, reels: reels.map((x) => ({ name: x.name, composition: x.composition, duration: x.duration, removed: x.cut?.removed ?? null, ranges: x.cut?.ranges.length ?? null })), comps: comps.map((c) => ({ id: c.id, name: c.name, width: c.width, height: c.height })) };",
+    );
+    assert_eq!(r["after"], r["before"], "{r}");
+    let reels = r["reels"].as_array().unwrap();
+    assert_eq!(reels.len(), 2, "{r}");
+    assert_eq!(reels[0]["name"], "Who I am");
+    assert_eq!(reels[1]["name"], "Reel 2");
+    let comps = r["comps"].as_array().unwrap();
+    for reel in reels {
+        let comp = comps.iter().find(|c| c["id"] == reel["composition"]).unwrap();
+        assert_eq!((comp["name"].clone(), comp["width"].clone(), comp["height"].clone()), (reel["name"].clone(), json!(1080), json!(1920)), "{r}");
+    }
+    // The 1.5 s pause after "am?" comes down; the reel is shorter than its range.
+    assert!(num(&reels[0]["removed"]) > 1.0, "{r}");
+    assert!(num(&reels[0]["ranges"]) >= 1.0, "{r}");
+    assert!(num(&reels[0]["duration"]) < 6.6 - 1.0, "{r}");
+}
+
 /// A cut gate that holds the range starting at 6 s (an edge in a sounding
 /// word) and passes the rest.
 struct Holds;

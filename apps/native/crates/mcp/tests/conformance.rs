@@ -385,7 +385,7 @@ fn source_bodies_match_state_and_timeline_pages() {
                 .iter()
                 .position(|operation| operation == "set_composition")
                 .unwrap();
-            for (offset, added) in ["add_composition", "duplicate_composition"]
+            for (offset, added) in ["add_composition", "duplicate_composition", "rename_composition", "delete_composition"]
                 .iter()
                 .enumerate()
             {

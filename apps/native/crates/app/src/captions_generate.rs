@@ -11,7 +11,9 @@ use crate::{
 use gpui::Context;
 use pm_captions::{
     CaptionWord,
-    generate::{ClipTiming, SegmentOptions, map_words_to_composition, segment_words},
+    generate::{
+        ClipTiming, SegmentOptions, map_words_to_composition, replace_words, segment_words,
+    },
 };
 use pm_kernel::Published;
 use serde_json::{Value, json};
@@ -186,6 +188,13 @@ fn words(transcript: &transcription::Transcript) -> Vec<CaptionWord> {
         .filter(|w| !w.text.is_empty())
         .collect()
 }
+/// How the words read: the most a cue shows (0: as many as fit) and the
+/// transcript's mishearings corrected (heard → said), as an agent asks.
+#[derive(Clone, Debug, Default)]
+pub struct Wording {
+    pub max_words: usize,
+    pub replace: Vec<(String, String)>,
+}
 #[derive(Clone)]
 pub enum Outcome {
     /// Cues in composition seconds, the transcript language and a layer name.
@@ -220,6 +229,7 @@ pub fn generate(
     profile: &Path,
     cancel: &Arc<AtomicBool>,
     progress: Arc<dyn Fn(f64) + Send + Sync>,
+    wording: &Wording,
 ) -> Result<Outcome, Failure> {
     let originals = originals(published, profile);
     let transcripts = crate::transcripts::shared(profile);
@@ -262,9 +272,12 @@ pub fn generate(
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
     let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
-    let cues = segment_words(&heard, segment_options(aspect), &mut || {
-        pm_kernel::new_id("cue")
-    });
+    let heard = replace_words(&heard, &wording.replace);
+    let options = SegmentOptions {
+        max_words: wording.max_words,
+        ..segment_options(aspect)
+    };
+    let cues = segment_words(&heard, options, &mut || pm_kernel::new_id("cue"));
     let name = match targets {
         [one] => format!("{} Captions", one.name),
         _ => "Captions".into(),
@@ -332,7 +345,7 @@ impl Controller {
         let job = cx.background_executor().spawn(async move {
             let progress: Arc<dyn Fn(f64) + Send + Sync> =
                 Arc::new(move |p| row.progress((p * total as f64) as u64, total));
-            generate(&published, &targets, &profile, &cancel, progress)
+            generate(&published, &targets, &profile, &cancel, progress, &Wording::default())
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;

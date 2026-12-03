@@ -1374,11 +1374,18 @@ impl Automation {
     }
 
     pub fn export_project(&mut self, id: &str) -> Result<Value> {
+        self.export_project_named(id, None)
+    }
+    /// A portable copy named `wanted` (the project's name with a unique
+    /// suffix without one); a file of that name already there is kept and
+    /// the copy takes a suffix.
+    pub fn export_project_named(&mut self, id: &str, wanted: Option<&str>) -> Result<Value> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
-        let name = identity["name"]
-            .as_str()
+        let given = wanted.map(str::trim).filter(|n| !n.is_empty());
+        let name = given
+            .or(identity["name"].as_str())
             .unwrap_or("Project")
             .chars()
             .map(|c| {
@@ -1392,9 +1399,13 @@ impl Automation {
             .collect::<String>();
         // A library project exports without adopting the new file as the live
         // session's destination or marking edits clean.
-        let path = self
-            .exports
-            .join(format!("{}-{}.pmv", name, pm_kernel::new_id("export")));
+        let plain = self.exports.join(format!("{name}.pmv"));
+        let path = if given.is_some() && !plain.exists() {
+            plain
+        } else {
+            self.exports
+                .join(format!("{}-{}.pmv", name, pm_kernel::new_id("export")))
+        };
         let session = self.session(id)?;
         let mut plan = match &self.backend {
             Backend::Owned(kernel) => {

@@ -1074,6 +1074,22 @@ impl pm_mcp::services::Speech for AgentSpeech {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();
+        // Reels read 1–4 words at a time: the pop style shows three unless
+        // asked otherwise.
+        let max_words = match args["maxWords"].as_u64() {
+            Some(n) => n as usize,
+            None if args["style"] == "pop" => 3,
+            None => 0,
+        };
+        let wording = captions_generate::Wording {
+            max_words,
+            replace: args["replace"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
+                .collect(),
+        };
         let mut started = json!({});
         for key in ["style", "label", "compositionId"] {
             if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
@@ -1088,6 +1104,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 &profile,
                 &job.cancel,
                 Arc::new(move |p| progress.report(p)),
+                &wording,
             )
         });
         let id = pm_kernel::new_id("captions");

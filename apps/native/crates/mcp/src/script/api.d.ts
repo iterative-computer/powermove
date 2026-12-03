@@ -111,6 +111,12 @@ declare namespace pm {
     variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
   };
 
+  /** Reels and shorts from one long clip in one call. */
+  namespace reels {
+    /** Each range of `asset` (source seconds, whole sentences: pm.media.snapToSentences) becomes its own composition (1080×1920 unless given) with the footage filling it, then tighten (dead air over 0.4 s to 0.05 s inside a sentence and 0.10 s between, the range's word `cuts`, punch-ins at 110%; `tighten` overrides, false skips), captions (pop, 3 words a cue; `captions` overrides with maxWords/replace, false skips) and loudness (-14 LUFS, -1 dBTP; a number sets it, false skips). Returns each reel with what tighten cut (`cut.ranges`, `cut.review`) to tell the person. */
+    function make(asset: MediaId, ranges: readonly ReelRange[], options?: ReelOptions): Promise<Reel[]>;
+  }
+
   // #topic layers
   namespace layers {
     /** Every layer, topmost first, with timing, source range and links; filter by type, name or time. */
@@ -272,8 +278,8 @@ declare namespace pm {
 
   // #topic captions
   namespace captions {
-    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). */
-    function generate(clips: readonly LayerId[], options?: { style?: CaptionPreset }): Promise<CaptionsResult>;
+    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. */
+    function generate(clips: readonly LayerId[], options?: { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: { name?: string; style?: CaptionStyleInput; language?: string }): Promise<LayerId>;
     /** A captions layer's cues (paged reads are done for you). */
@@ -690,6 +696,9 @@ type CaptionEdit =
   | { op: "move"; by: Seconds; ids?: readonly CueId[] }
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
+interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[] }
+interface ReelOptions { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } } | false; loudness?: number | false }
+interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
 type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;

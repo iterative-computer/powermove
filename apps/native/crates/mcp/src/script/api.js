@@ -1602,6 +1602,34 @@
           await one({ type: "delete_composition", target });
         },
       },
+      // The common request in one call: each range of `asset` becomes its own
+      // vertical composition, filled, tightened, captioned and levelled,
+      // with what was cut reported (w221). Built on the calls below.
+      reels: {
+        make: async (asset, ranges, o = {}) => {
+          const width = o.width ?? 1080, height = o.height ?? 1920;
+          const out = [];
+          for (const [i, r] of ranges.entries()) {
+            if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds).`);
+            const name = r.name ?? `Reel ${i + 1}`;
+            const comp = await pm.compositions.add({ name, width, height, duration: r.end - r.start });
+            out.push(await pm.compositions.with(comp, async (p) => {
+              const [clip] = await p.timeline.assemble([{ media: asset, in: r.start, out: r.end }]);
+              if (o.fill !== false) await p.layers.reframe(clip);
+              const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
+                deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.1 }, punchIn: { scale: 110 },
+                ...(o.tighten ?? {}), ...(r.cuts ? { cuts: r.cuts } : {}),
+              });
+              const clips = cut?.clips?.length ? cut.clips : [clip];
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
+              const duration = (await p.project.state()).composition.duration;
+              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, loudness };
+            }));
+          }
+          return out;
+        },
+      },
       layers: {
         list: (filter) => layers(filter),
         where: async (test) => (await layers()).filter(test),
@@ -1916,7 +1944,7 @@
       },
       captions: {
         generate: async (clips, o) => {
-          const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}) });
+          const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
           if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
           return { layer: needId(r.layerId, "pm.captions.generate"), cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0 };
         },
@@ -2289,6 +2317,7 @@
     "cuts.record": [{ cut: { clip: "layer" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
     "extensions.updateSvg": ["layer:layer"],
+    "reels.make": ["asset:media"],
     "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.rename": ["id:composition"], "compositions.remove": ["id:composition"],
     "compositions.variant": [{ options: { from: "composition" } }],
     "exports.video": [{ options: { composition: "composition" } }],
