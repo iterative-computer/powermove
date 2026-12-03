@@ -958,6 +958,9 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
                 .find(|(at, _)| (at - sb).abs() < 1e-4 || (at - sa).abs() < 1. / fps + 1e-6)?;
             let fade = t["crossfade"].as_f64().filter(|f| *f > 0. && *f <= 0.05)?;
             record["tight"] = json!({"crossfade": fade, "dipDb": t["dipDb"], "belowDb": t["belowDb"]});
+            if t["sameWord"].is_object() {
+                record["tight"]["sameWord"] = t["sameWord"].clone();
+            }
             Some(fade)
         })
         .collect();
@@ -1184,13 +1187,32 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             .fold(0., f64::max)
     };
     let moved_last = last(true) >= last(false) - frame + 1e-6;
-    let content_end = realize(&scratch)["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|l| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.))
-        .fold(0., f64::max);
-    let dur = (comp_dur - removed).max(content_end);
+    let staying: HashSet<&str> = layers
+        .iter()
+        .filter(|l| !in_motion(l))
+        .filter_map(|l| l["id"].as_str())
+        .collect();
+    let realized = realize(&scratch);
+    let ends = |moving: bool| {
+        realized["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|l| moving != l["id"].as_str().is_some_and(|id| staying.contains(id)))
+            .map(|l| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.))
+            .fold(0., f64::max)
+    };
+    let content_end = ends(true).max(ends(false));
+    // Where what moved ends now, plus any tail the composition had after
+    // it: a clip ending between frames loses its last part-frame with the
+    // cut (no piece of its own), so "less what was removed" left that much
+    // empty at the end (18 ms on a 75.085 s clip at 30 fps).
+    let dur = if moved_last {
+        ends(true) + (comp_dur - last(true)).max(0.)
+    } else {
+        comp_dur - removed
+    }
+    .max(content_end);
     let shorter = moved_last && dur < comp_dur - 1e-6 && dur >= frame;
     if shorter {
         let work = p["work"]

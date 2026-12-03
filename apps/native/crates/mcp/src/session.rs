@@ -1633,7 +1633,7 @@ impl McpSession {
                             host.media_registry.as_deref(),
                         )?;
                         if let Some(gate) = gate {
-                            for key in ["snapped", "held", "edges"] {
+                            for key in ["snapped", "held", "edges", "sameWord"] {
                                 if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
                                     plan.clip[key] = gate[key].clone();
                                 }

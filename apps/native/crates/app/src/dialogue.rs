@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -228,7 +228,12 @@ pub fn reading(
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
-    let retakes = p::retakes(&words, levels);
+    let mut retakes = p::retakes(&words, levels);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE).round() as usize, (b * RATE).round() as usize);
+        (x < y && x < pcm.len()).then(|| pcm[x..y.min(pcm.len())].to_vec())
+    };
+    p::same_word_joins(&mut retakes, &words, levels, &sound.quiet, &read);
     let cues = p::cues(&words);
     let gaps: Vec<Value> = gaps
         .iter()

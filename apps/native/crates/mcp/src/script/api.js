@@ -910,7 +910,7 @@
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [], cutIds = [], snapped = [], held = [], spans = [], edges = [];
+      const clips = [], cutIds = [], snapped = [], held = [], spans = [], edges = [], sameWord = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
@@ -932,11 +932,12 @@
         snapped.push(...r.snapped);
         held.push(...r.held);
         edges.push(...r.edges);
+        sameWord.push(...(r.sameWord ?? []));
         // Clips go last to first, so every clip's times are still the
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(skipped.length ? { skipped } : {}) });
+      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(sameWord.length ? { sameWord } : {}), ...(skipped.length ? { skipped } : {}) });
     };
     // Held ranges are never silent: a count, the seconds kept and a one-line
     // warning sit at the top of the result (w221: a head cut of 36 s was held
@@ -961,7 +962,7 @@
       // across clips).
       const toSource = (t) => (strip ? Number(((strip.sourceIn ?? 0) + (t - strip.from) * (strip.speed ?? 1)).toFixed(3)) : null);
       const held = (r.held ?? []).map((h) => ({ ...h, source: [toSource(h.range[0]), toSource(h.range[1])], atSource: toSource(h.at) }));
-      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [] });
+      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [], ...(r.sameWord?.length ? { sameWord: r.sameWord } : {}) });
     };
     // Composition times as they are after `spans` (composition seconds before
     // any of them) closed up.
@@ -1319,7 +1320,8 @@
           options.push({ take: h?.edge === "end" ? `${p.text} ${near.text}` : `${near.text} ${p.text}`, cut: { from, to, kind: p.kind, reason: `${p.reason} (with "${near.text}", said in one breath with it)` }, quietAt: src(h?.edge === "end" ? h.quietAfter : h?.quietBefore) });
         }
         review.push({
-          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${h?.note ?? "an edge would split a sounding word"}.`,
+          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${h?.note ?? "an edge would split a sounding word"}.${h?.sameWord?.note ? ` ${h.sameWord.note}` : ""}`,
+          ...(h?.sameWord ? { sameWord: { word: h.sameWord.word, r: h.sameWord.r, offset: h.sameWord.offset, capable: false } } : {}),
           edges: h ? [{ edge: h.edge, at: src(h.at), db: h.db ?? null, quietBefore: src(h.quietBefore), quietAfter: src(h.quietAfter), ...(h.dip ? { dip: { at: src(h.dip.at), db: h.dip.db, belowDb: h.dip.belowDb } } : {}) }] : [heldEdge("start", p.a), heldEdge("end", p.b)],
           ...(options.length ? { options } : {}),
         });
@@ -1346,12 +1348,15 @@
       const ranges = placed.filter((p) => spans.some(overlap(p))).map((p) => {
         const [sa, sb] = spans.find(overlap(p));
         const [a, b] = [toSource(sa), toSource(sb)];
+        // Joined on the same word said twice (the gate's sameWord).
+        const same = (r.sameWord ?? []).find((x) => x.to[0] < sb + 1e-3 && x.to[1] > sa - 1e-3);
         return {
           kind: p.kind, reason: p.reason, words: p.words, text: p.text, start: fmt(sa), end: fmt(sb), seconds: fmt(sb - sa), source: [fmt(a), fmt(b)],
           before: p.L ? textOf(kept.filter((w) => w.i <= p.L.i).slice(-3)) : "", after: p.R ? textOf(kept.filter((w) => w.i >= p.R.i).slice(0, 3)) : "",
           left: fmt((p.L ? a - p.L.end : 0) + (p.R ? p.R.start - b : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
           ...(p.parts ? { parts: p.parts } : {}),
           ...(p.exact ? { exact: true, edges: exactEdges(sa, sb, a, b) } : {}),
+          ...(same ? { sameWord: { word: same.word, r: same.r, offset: same.offset } } : {}),
           ...(keptOf(p, a, b).length ? { keptWords: { words: keptOf(p, a, b).map((w) => w.i), text: textOf(keptOf(p, a, b)) } } : {}),
         };
       });
@@ -1404,6 +1409,7 @@
       const what = `${pauses.length ? `trimmed ${pauses.length} pause${pauses.length === 1 ? "" : "s"} of dead air (${sec(total(pauses))} s of ${sec(s.duration)} s)` : "trimmed no pauses"}` +
         (others.length ? ` and cut ${kinds} (${sec(total(others))} s)` : "");
       const near = ranges.filter((x) => x.nearSpeech !== undefined).length;
+      const sameCount = ranges.filter((x) => x.sameWord).length;
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
         removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [],
@@ -1412,6 +1418,7 @@
           (folded.length ? ` ${folded.length} pause${folded.length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
           (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
           (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
+          (sameCount ? ` ${sameCount} restart${sameCount === 1 ? " said" : "s said"} on the same word with no quiet between ${sameCount === 1 ? "was" : "were"} joined on that word (sameWord).` : "") +
           (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") + reviewNote() + audioNote,
       };
     };

@@ -859,3 +859,88 @@ fn an_edge_splits_a_word_only_while_it_sounds_and_stays() {
     assert!(splits_word(&c, 1.6, (1.6, 1.75)).is_none());
     assert!(splits_word(&c, 1.2, (0.95, 1.55)).is_none());
 }
+
+/// A word with its own loudness curve: `shape` gives the amplitude at each
+/// fraction of it, over a gliding voiced tone.
+fn say(pcm: &mut [f32], a: f64, b: f64, shape: &dyn Fn(f64) -> f64) {
+    let (x, y) = ((a * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+    let mut phase = 0f64;
+    for (k, v) in pcm[x..y].iter_mut().enumerate() {
+        let t = k as f64 / RATE;
+        phase += 2. * std::f64::consts::PI * (150. + 40. * (t * 9.).sin()) / RATE;
+        *v += (shape(t / (b - a)) * (phase.sin() + 0.3 * (2. * phase).sin())) as f32;
+    }
+}
+#[test]
+fn two_deliveries_of_one_word_said_back_to_back_match_on_their_sound() {
+    // "so that that works": "so" runs into the first "that", which runs into
+    // the second, with no quiet anywhere; "works" after a pause.
+    let that = |f: f64| {
+        // A soft onset, a peak, a dip (the vowel into "t"), a burst.
+        if f < 0.15 { 0.02 + 0.25 * f / 0.15 } else if f < 0.45 { 0.27 } else if f < 0.6 { 0.06 } else if f < 0.8 { 0.2 } else { 0.2 * (1. - f) / 0.2 + 0.02 }
+    };
+    let so = |f: f64| 0.18 * (1. - 0.5 * f) + 0.03;
+    let mut pcm = sound(3., &[]);
+    say(&mut pcm, 0.70, 1.00, &so);
+    say(&mut pcm, 1.00, 1.22, &that);
+    say(&mut pcm, 1.22, 1.44, &that);
+    say(&mut pcm, 1.80, 2.20, &so);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+        (x < y).then(|| pcm[x..y].to_vec())
+    };
+    // Word times a few tens of milliseconds off, as at a restart.
+    let m = same_word(&read, &w("that", 1.03, 1.20), &w("that", 1.25, 1.44)).unwrap();
+    assert!(m.matched(), "{m:?}");
+    assert!((m.lag - 0.22).abs() <= 0.011, "{m:?}");
+    assert!((m.second - 1.22).abs() <= 0.02, "{m:?}");
+    assert!((m.first - 1.00).abs() <= 0.02, "{m:?}");
+    // A different word after it doesn't match: held as before.
+    let mut other = sound(3., &[]);
+    say(&mut other, 0.70, 1.00, &so);
+    say(&mut other, 1.00, 1.22, &that);
+    say(&mut other, 1.22, 1.44, &|f: f64| 0.04 + 0.25 * f);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE) as usize, ((b * RATE) as usize).min(other.len()));
+        (x < y).then(|| other[x..y].to_vec())
+    };
+    let m = same_word(&read, &w("that", 1.03, 1.20), &w("that", 1.25, 1.44)).unwrap();
+    assert!(!m.matched(), "{m:?}");
+}
+
+#[test]
+fn restart_groups_say_which_joins_can_go_on_the_same_word_and_overlaps_merge() {
+    let that = |f: f64| if f < 0.15 { 0.02 + 0.25 * f / 0.15 } else if f < 0.45 { 0.27 } else if f < 0.6 { 0.06 } else { 0.2 * (1. - f) + 0.02 };
+    let flat = |_: f64| 0.2;
+    let mut pcm = sound(4., &[]);
+    say(&mut pcm, 0.70, 1.00, &flat);
+    say(&mut pcm, 1.00, 1.22, &that);
+    say(&mut pcm, 1.22, 1.44, &that);
+    say(&mut pcm, 1.44, 1.80, &flat);
+    say(&mut pcm, 2.40, 2.70, &flat);
+    say(&mut pcm, 2.70, 3.00, &flat);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [
+        w("so", 0.70, 1.00),
+        w("that", 1.00, 1.22),
+        w("that", 1.22, 1.44),
+        w("works,", 1.44, 1.80),
+        w("that", 2.40, 2.70),
+        w("works.", 2.70, 3.00),
+    ];
+    let mut groups = retakes(&words, &levels);
+    // "that that" (a repeat) and "that works, that works" (a restart)
+    // overlap: one group, every saying once.
+    assert_eq!(groups.len(), 1, "{groups:#?}");
+    let texts: Vec<&str> = groups[0].deliveries.iter().map(|d| d.text.as_str()).collect();
+    assert_eq!(texts, ["that", "that works,", "that works."], "{groups:#?}");
+    assert_eq!(groups[0].kind, "restart");
+    let reader = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+        (x < y).then(|| pcm[x..y].to_vec())
+    };
+    same_word_joins(&mut groups, &words, &levels, &quiet, &reader);
+    let first = &groups[0].same_word[0];
+    assert_eq!(first.deliveries, [0, 1]);
+    assert!(first.capable && first.runs_together, "{first:?}");
+}

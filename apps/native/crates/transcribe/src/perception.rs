@@ -480,7 +480,7 @@ fn prefix_stumble(a: &str, b: &str) -> bool {
     (ta == 0 && prefix >= 4 && tb >= 4) || (ta <= 2 && prefix >= 5 && tb >= 4)
 }
 /// A contraction compares as the word it starts with.
-pub(crate) fn uncontract(k: &str) -> &str {
+pub fn uncontract(k: &str) -> &str {
     match k {
         "ill" | "im" | "ive" | "id" => "i",
         "youll" | "youre" | "youve" | "youd" => "you",
@@ -647,6 +647,25 @@ pub struct Retake {
     pub confidence: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// The joins a cut of one saying makes onto the next that begins with
+    /// the same word: whether they match on their sound (`same_word_joins`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_word: Vec<SameWordJoin>,
+}
+/// A cut of saying `deliveries[0]` up to saying `deliveries[1]` (indices in
+/// the group), both beginning with `word`: `capable` when the two match on
+/// their sound (`r` at least `SAME_WORD_R`), so the cut gate can join them
+/// at the matched onsets (`offset` seconds apart) where no quiet or dip is;
+/// `runsTogether` when an edge of that cut has no quiet to sit in.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SameWordJoin {
+    pub deliveries: [usize; 2],
+    pub word: String,
+    pub r: f64,
+    pub offset: f64,
+    pub capable: bool,
+    pub runs_together: bool,
 }
 const POSSIBLY_DELIBERATE: &str = "repeat (possibly deliberate): the first saying finished its sentence before the phrase came back, as a clarification or emphasis does. Listen before cutting.";
 /// Restarts as retake groups: each saying with its words and level. A
@@ -720,6 +739,7 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                 deliveries: vec![first, second],
                 confidence: if ran_on { "low" } else { "high" },
                 note: ran_on.then_some(POSSIBLY_DELIBERATE),
+                same_word: vec![],
             },
             r.next,
         ));
@@ -747,6 +767,7 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                         deliveries: vec![delivery(k, k + 1), delivery(k + 1, k + 2)],
                         confidence: "high",
                         note: None,
+                        same_word: vec![],
                     },
                     k + 1,
                 ));
@@ -755,7 +776,91 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
     }
     let mut out: Vec<Retake> = groups.into_iter().map(|(g, _)| g).collect();
     out.sort_by(|a, b| a.deliveries[0].start.total_cmp(&b.deliveries[0].start));
-    out
+    // Candidates that overlap ("that that works, that works" found as a
+    // repeat and as a restart) are one group: the stronger one's sayings
+    // (restart over stumble over repeat, then the longer), with the other's
+    // that don't overlap them, in order.
+    let position = |w: usize| order.iter().position(|&i| i == w).unwrap_or(0);
+    let said = |d: &Delivery| (position(d.from_word), position(d.to_word) + 1);
+    let span = |r: &Retake| (r.deliveries[0].start, r.deliveries.last().unwrap().end);
+    let rank = |r: &Retake| {
+        let kind = match r.kind {
+            "restart" => 2,
+            "stumble" => 1,
+            _ => 0,
+        };
+        (kind, ((span(r).1 - span(r).0) * 1000.).round() as i64)
+    };
+    let mut merged: Vec<Retake> = vec![];
+    for g in out {
+        let Some(last) = merged
+            .last_mut()
+            .filter(|m| span(&g).0 < span(m).1 - 1e-6)
+        else {
+            merged.push(g);
+            continue;
+        };
+        let (mut main, other) = if rank(&g) > rank(last) {
+            (g, last.clone())
+        } else {
+            (last.clone(), g)
+        };
+        for d in other.deliveries {
+            let (a, b) = said(&d);
+            if main.deliveries.iter().all(|m| {
+                let (x, y) = said(m);
+                b <= x || a >= y
+            }) {
+                main.deliveries.push(d);
+            }
+        }
+        main.deliveries.sort_by(|x, y| x.start.total_cmp(&y.start));
+        *last = main;
+    }
+    merged
+}
+/// For each retake group, the cuts of one saying up to the next that begin
+/// on the same word, matched on their sound (`read`: source seconds to
+/// sound at `PCM_RATE`).
+pub fn same_word_joins(
+    groups: &mut [Retake],
+    words: &[Word],
+    levels: &Levels,
+    quiet: &[bool],
+    read: &dyn Fn(f64, f64) -> Option<Vec<f32>>,
+) {
+    let order = timeline(words);
+    let key = |w: &Word| uncontract(&token(&w.text)).to_owned();
+    // Quiet anywhere from where the word before ends to where this one starts.
+    let quiet_before = |at: usize| {
+        let p = order.iter().position(|&i| i == at).unwrap_or(0);
+        let start = words[at].start;
+        let end = p.checked_sub(1).map_or(start - 0.3, |k| words[order[k]].end);
+        if levels.rms.is_empty() {
+            return true;
+        }
+        (levels.index((end.min(start) - 0.02).max(0.))..=levels.index(start + 0.02))
+            .any(|i| quiet.get(i) == Some(&true))
+    };
+    for g in groups.iter_mut() {
+        for k in 0..g.deliveries.len().saturating_sub(1) {
+            let (a, b) = (g.deliveries[k].from_word, g.deliveries[k + 1].from_word);
+            if key(&words[a]).is_empty() || key(&words[a]) != key(&words[b]) {
+                continue;
+            }
+            let Some(m) = same_word(read, &words[a], &words[b]) else {
+                continue;
+            };
+            g.same_word.push(SameWordJoin {
+                deliveries: [k, k + 1],
+                word: words[b].text.trim().to_owned(),
+                r: m.r,
+                offset: m.lag,
+                capable: m.matched(),
+                runs_together: !(quiet_before(a) && quiet_before(b)),
+            });
+        }
+    }
 }
 /// A word that ends a sentence ("kitchen.", "right?"); trailing off
 /// ("started...") does not.
@@ -1473,6 +1578,169 @@ pub fn place_edge_within(
         quiet_after: after.map(r3),
         dip: lowest.map(|(t, d, b, _)| ((t * 1e6).round() / 1e6, r1(d), r1(b))),
     }
+}
+
+/// Two deliveries of one word said back to back ("that that", "and and")
+/// sound alike: their loudness follows the same curve. They match when the
+/// envelopes correlate at least this well (Pearson r)...
+pub const SAME_WORD_R: f64 = 0.6;
+/// ...with the second's onset lined up within this many seconds of where the
+/// word times put the first's...
+pub const SAME_WORD_SEARCH: f64 = 0.12;
+/// ...on 16 kHz envelopes (`SAME_WORD_HOP` steps of `SAME_WORD_WINDOW` RMS)
+/// floored here, so the depth of a silence doesn't decide the match.
+pub const SAME_WORD_FLOOR_DB: f64 = -60.;
+pub const SAME_WORD_HOP: f64 = 0.005;
+pub const SAME_WORD_WINDOW: f64 = 0.01;
+/// The match reads at most this much of the second delivery, and at least
+/// `SAME_WORD_SHORTEST`.
+const SAME_WORD_SPAN: f64 = 0.25;
+const SAME_WORD_SHORTEST: f64 = 0.06;
+/// Where two deliveries of one word line up, source seconds: the second's
+/// onset, the first's (the same sound `lag` seconds earlier), and how well
+/// their envelopes match (`r`). A cut from `first` to `second` plays the
+/// word once, the second delivery whole from the sound the first began with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SameWord {
+    pub first: f64,
+    pub second: f64,
+    pub lag: f64,
+    pub r: f64,
+}
+impl SameWord {
+    pub fn matched(&self) -> bool {
+        self.r >= SAME_WORD_R
+    }
+}
+/// The loudness envelope (dBFS, floored) of `pcm` at `PCM_RATE`, one value
+/// per `SAME_WORD_HOP` from its first sample.
+fn envelope(pcm: &[f32]) -> Vec<f64> {
+    let hop = (SAME_WORD_HOP * PCM_RATE).round() as usize;
+    let half = (SAME_WORD_WINDOW * PCM_RATE / 2.).round() as usize;
+    let mut sum = Vec::with_capacity(pcm.len() + 1);
+    sum.push(0f64);
+    for v in pcm {
+        sum.push(sum.last().unwrap() + f64::from(*v) * f64::from(*v));
+    }
+    (0..pcm.len() / hop)
+        .map(|k| {
+            let c = k * hop;
+            let (a, b) = (c.saturating_sub(half), (c + half).min(pcm.len()));
+            if b <= a {
+                return SAME_WORD_FLOOR_DB;
+            }
+            db(((sum[b] - sum[a]) / (b - a) as f64).sqrt()).max(SAME_WORD_FLOOR_DB)
+        })
+        .collect()
+}
+fn pearson(x: &[f64], y: &[f64]) -> Option<f64> {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return None;
+    }
+    let (x, y) = (&x[..n], &y[..n]);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / n as f64;
+    let (mx, my) = (mean(x), mean(y));
+    let (mut sxy, mut sxx, mut syy) = (0., 0., 0.);
+    for k in 0..n {
+        let (a, b) = (x[k] - mx, y[k] - my);
+        sxy += a * b;
+        sxx += a * a;
+        syy += b * b;
+    }
+    let spread = (sxx * syy).sqrt();
+    (spread > 1e-9).then(|| sxy / spread)
+}
+/// Two deliveries of the same word (`first`, then `second`, source
+/// seconds), matched on their sound. The second's onset is the lowest point
+/// where the first runs into it (near their junction, at the rise out of
+/// it); the first's is the same sound one lag earlier, the lag being the
+/// shift within `SAME_WORD_SEARCH` of the word times' that best correlates
+/// their envelopes. The best match is returned whatever its `r` (see
+/// `matched`); None without sound to read.
+pub fn same_word(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, first: &Word, second: &Word) -> Option<SameWord> {
+    let timed = second.start - first.start;
+    if !(timed > SAME_WORD_SHORTEST) || second.end <= second.start {
+        return None;
+    }
+    let from = (first.start - SAME_WORD_SEARCH - 0.05).max(0.);
+    let pcm = read(from, second.end + 0.05)?;
+    let env = envelope(&pcm);
+    let at = |t: f64| ((t - from) / SAME_WORD_HOP).round() as isize;
+    let time = |k: usize| from + k as f64 * SAME_WORD_HOP;
+    let n = env.len() as isize;
+    // The second delivery's onset: the lowest point within 0.06 s of the
+    // junction (between the two words' middles), at the end of its low
+    // stretch, where the level rises into the word.
+    let (mid_a, mid_b) = ((first.start + first.end) / 2., (second.start + second.end) / 2.);
+    let junction = (first.end + second.start) / 2.;
+    let lo = at((junction - 0.06).max(mid_a)).clamp(0, n - 1);
+    let hi = at((junction + 0.06).min(mid_b)).clamp(0, n - 1);
+    if hi <= lo {
+        return None;
+    }
+    let (dip, low) = (lo..=hi)
+        .map(|k| (k, env[k as usize]))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let mut onset = dip;
+    while onset < hi && env[onset as usize + 1] <= low + 2. {
+        onset += 1;
+    }
+    let onset = onset as usize;
+    // The second delivery from its onset, as much as the match reads.
+    let span = (SAME_WORD_SPAN.min(second.end - time(onset)) / SAME_WORD_HOP).floor() as usize;
+    let shortest = (SAME_WORD_SHORTEST / SAME_WORD_HOP).round() as usize;
+    if span < shortest || onset + span > env.len() {
+        return None;
+    }
+    let heard = &env[onset..onset + span];
+    // A flat stretch says nothing about its shape.
+    let mean = heard.iter().sum::<f64>() / span as f64;
+    if (heard.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / span as f64).sqrt() < 1. {
+        return None;
+    }
+    let search = (SAME_WORD_SEARCH / SAME_WORD_HOP).round() as isize;
+    let timed_steps = (timed / SAME_WORD_HOP).round() as isize;
+    let mut best: Option<(isize, f64)> = None;
+    for d in (timed_steps - search).max(shortest as isize)..=timed_steps + search {
+        let start = onset as isize - d;
+        if start < 0 {
+            continue;
+        }
+        // Never into the second delivery itself.
+        let len = span.min(d as usize);
+        if len < shortest {
+            continue;
+        }
+        let x = &env[start as usize..start as usize + len];
+        if let Some(r) = pearson(x, &heard[..len])
+            && best.is_none_or(|b| r > b.1 + 1e-9)
+        {
+            best = Some((d, r));
+        }
+    }
+    let (d, r) = best?;
+    let lag = d as f64 * SAME_WORD_HOP;
+    Some(SameWord {
+        first: r3(time(onset) - lag),
+        second: r3(time(onset)),
+        lag: r3(lag),
+        r: r2(r),
+    })
+}
+/// The zero crossing nearest a source moment, within 1 ms (the moment
+/// itself without one or without sound to read).
+pub fn zero_crossing(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, s: f64) -> f64 {
+    let reach = 0.001;
+    let from = (s - reach).max(0.);
+    let Some(pcm) = read(from, s + reach) else {
+        return s;
+    };
+    let c = ((s - from) * PCM_RATE).round() as isize;
+    (1..pcm.len() as isize)
+        .filter(|i| (pcm[*i as usize - 1] <= 0.) != (pcm[*i as usize] <= 0.))
+        .min_by_key(|i| (i - c).abs())
+        .map_or(s, |i| from + i as f64 / PCM_RATE)
 }
 
 /// A breath at a source moment: a run of 0.1 s or more over the room but

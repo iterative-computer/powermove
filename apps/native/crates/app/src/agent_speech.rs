@@ -811,8 +811,8 @@ impl AgentSpeech {
             fps,
             pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held, mut tight, mut edges) =
-            (vec![], vec![], vec![], vec![], vec![]);
+        let (mut kept, mut snapped, mut held, mut tight, mut edges, mut same_word) =
+            (vec![], vec![], vec![], vec![], vec![], vec![]);
         for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
             let Some(r) = r.as_array() else { continue };
             let at = r.len().saturating_sub(2);
@@ -947,6 +947,32 @@ impl AgentSpeech {
                     }
                 }
             }
+            // Held where the speaker said the next kept word twice with no
+            // quiet or dip to cut in ("that that", "what I, what I"): a cut
+            // from the first delivery's onset to the matching onset of the
+            // second plays the word once, whole (`sameWord: false` holds).
+            if let Some(h) = hold.as_mut()
+                && args["notes"][i]["sameWord"] != false
+            {
+                let span = (
+                    named.and_then(|n| n.0).map_or(clip.source(a), |n| clip.source(n)),
+                    named.and_then(|n| n.1).map_or(clip.source(b), |n| clip.source(n)),
+                );
+                match same_word_join(&gate, &clip, &words, span) {
+                    Some(Ok((x, y, found))) => {
+                        let fade = 2. * p::JOIN_FADE;
+                        tight.push(json!({"at":y,"crossfade":fade,"dipDb":null,"belowDb":null,"sameWord":found}));
+                        same_word.push(json!({"range":[round(a), round(b)],"to":[round(x), round(y)],"crossfade":fade,
+                            "word":found["word"],"r":found["r"],"offset":found["offset"],
+                            "note":format!("Joined on the same word: “{}” said twice with no quiet between; cut from the first delivery's onset to the matching onset of the second ({:.3} s later, r {}), so it plays once, whole, crossfaded {:.0} ms.",
+                                found["word"].as_str().unwrap_or(""), found["offset"].as_f64().unwrap_or(0.), found["r"], fade * 1000.)}));
+                        range = [x, y];
+                        hold = None;
+                    }
+                    Some(Err(miss)) => h["sameWord"] = miss,
+                    None => {}
+                }
+            }
             if let Some(h) = hold {
                 held.push(h);
             } else if range[1] - range[0] >= 1. / fps - 1e-6 {
@@ -959,9 +985,56 @@ impl AgentSpeech {
             }
         }
         Some(
-            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges}),
+            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges, "sameWord": same_word}),
         )
     }
+}
+/// A range that removes the first of two deliveries of one word (or the
+/// first saying of a phrase that starts on it) and keeps the second, joined
+/// on that word: `span` is what the range names (source seconds). The
+/// range [the first delivery's onset on a frame, the matching moment of the
+/// second on a zero crossing] in composition seconds, with what was matched;
+/// Err with the measurement when the deliveries don't match on their sound;
+/// None when the range isn't such a cut or there is no sound to read.
+fn same_word_join(
+    gate: &pm_transcribe::perception::Clip,
+    clip: &crate::dialogue::Linear,
+    words: &[pm_transcribe::pipeline::Word],
+    span: (f64, f64),
+) -> Option<std::result::Result<(f64, f64, Value), Value>> {
+    use pm_transcribe::perception as p;
+    let read = gate.pcm?;
+    let mut spoken: Vec<&pm_transcribe::pipeline::Word> = words.iter().filter(|w| p::spoken(w)).collect();
+    spoken.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mid = |w: &pm_transcribe::pipeline::Word| (w.start + w.end) / 2.;
+    let first = *spoken.iter().find(|w| mid(w) > span.0 - 0.02 && mid(w) < span.1 + 0.02)?;
+    let second = *spoken.iter().find(|w| mid(w) > span.1 + 0.02 && mid(w) > mid(first))?;
+    let key = |w: &pm_transcribe::pipeline::Word| p::uncontract(&p::token(&w.text)).to_owned();
+    if key(first).is_empty() || key(first) != key(second) {
+        return None;
+    }
+    let m = p::same_word(read, first, second)?;
+    let found = json!({"word": second.text.trim(), "r": m.r, "offset": m.lag,
+        "first": [round(first.start), round(first.end)], "second": [round(second.start), round(second.end)]});
+    if !m.matched() {
+        let mut miss = found;
+        miss["note"] = json!(format!("“{}” is said twice, but the two deliveries don't match on their sound (r {} under {}), so no same-word join was made.",
+            second.text.trim(), m.r, p::SAME_WORD_R));
+        return Some(Err(miss));
+    }
+    // The first delivery's onset on a frame (the piece before ends on one),
+    // never more than 5 ms early: from there on both deliveries match.
+    let k = (clip.composition(m.first) - clip.from) * gate.fps;
+    let k = if k.round() < k - 0.005 * gate.fps { k.ceil() } else { k.round() };
+    let x = clip.from + k / gate.fps;
+    let y_source = p::zero_crossing(read, clip.source(x) + m.lag);
+    let y = clip.composition(y_source);
+    let ok = x >= gate.from - 1e-6
+        && y <= gate.end + 1e-6
+        && clip.source(x) < mid(first)
+        && y_source < mid(second)
+        && y - x >= 1. / gate.fps - 1e-6;
+    ok.then_some(Ok((x, y, found)))
 }
 /// A join the cut gate put at the lowest point between words said in one
 /// breath, faded either side: reported as a crossfaded tight join with its
@@ -995,6 +1068,22 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
     };
     let measured = record(b, "in").or_else(|| record(a, "out"));
     let crossfade = fade_out + fade_in;
+    if let Some(same) = measured.as_ref().map(|m| &m["sameWord"]).filter(|s| s.is_object()) {
+        join["tight"] = json!({
+            "crossfade": (crossfade * 1000.).round() / 1000.,
+            "sameWord": same,
+            "note": format!("Joined on the same word “{}”: cut from the first delivery's onset to the matching onset of the second (r {}), crossfaded {:.0} ms.",
+                same["word"].as_str().unwrap_or(""), same["r"], crossfade * 1000.),
+        });
+        join["sameWord"] = same.clone();
+        if let Some(problems) = join["problems"].as_array_mut() {
+            problems.retain(|p| {
+                let p = p.as_str().unwrap_or("");
+                !p.contains("edge cuts into") && p != "sound stops abruptly at the cut"
+            });
+        }
+        return;
+    }
     join["tight"] = json!({
         "crossfade": (crossfade * 1000.).round() / 1000.,
         "dipDb": measured.as_ref().map(|m| m["dipDb"].clone()),
