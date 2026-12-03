@@ -233,12 +233,13 @@ fn an_agent_creates_a_project_with_an_output() {
         "create_project",
         json!({"name":"Synthetic HDR","output":"hlg","masteringPeak":600}),
     ));
-    assert_eq!((&created["output"], &created["masteringPeak"]), (&json!("hlg"), &json!(600.)));
+    assert_eq!(created["output"], "hlg");
+    assert_eq!(created["masteringPeak"].as_f64(), Some(600.));
     let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
     assert_eq!(doc["color"]["mode"], "hdr");
     assert_eq!(doc["color"]["hdrTransfer"], "hlg");
-    assert_eq!(doc["color"]["masteringPeak"], 600.);
-    assert_eq!(doc["colorDepth"], 32.);
+    assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(600.));
+    assert_eq!(doc["colorDepth"].as_f64(), Some(32.));
     ok(session.call("finish_session", json!({"commit":true})));
     let (_root, host, mut session, _) = app_session();
     let created = ok(session.call(
@@ -247,7 +248,7 @@ fn an_agent_creates_a_project_with_an_output() {
     ));
     let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
     assert_eq!(doc["color"]["hdrTransfer"], "pq");
-    assert_eq!(doc["color"]["masteringPeak"], 1000.);
+    assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(1000.));
     ok(session.call("finish_session", json!({"commit":true})));
     let (_root, _host, mut session, _) = app_session();
     let refused = session.call("create_project", json!({"name":"Synthetic","output":"hdr"}));
