@@ -212,6 +212,9 @@ pub fn within(mut cues: Vec<CaptionCue>, end: f64) -> Vec<CaptionCue> {
     if !(end.is_finite() && end > 0.) {
         return cues;
     }
+    // To the millisecond under it: a cue read back in milliseconds never
+    // reads as past the end.
+    let end = (end * 1000.).floor() / 1000.;
     cues.retain(|c| c.start < end - 0.05);
     for c in &mut cues {
         c.end = c.end.min(end);

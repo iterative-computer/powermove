@@ -2300,8 +2300,17 @@
               if (ws.length) {
                 try {
                   const t = snapSentences([start, end], ws);
-                  if (Math.abs(t.start - start) > 1e-3 || Math.abs(t.end - end) > 1e-3) snapped = { asked: [start, end], to: [t.start, t.end], first: t.first, last: t.last };
-                  [start, end] = [t.start, t.end];
+                  // The end always ends a sentence; the start goes to its
+                  // sentence's start only when that is near (a hook picked
+                  // mid-sentence on purpose stays), else off any word it splits.
+                  let a = start;
+                  if (Math.abs(t.start - start) <= 1) a = t.start;
+                  else {
+                    const w = ws.find((x) => x.start < start && x.end > start);
+                    if (w) a = Number(Math.max(0, w.start - 0.05).toFixed(3));
+                  }
+                  if (Math.abs(a - start) > 1e-3 || Math.abs(t.end - end) > 1e-3) snapped = { asked: [start, end], to: [a, t.end], last: t.last };
+                  [start, end] = [a, t.end];
                 } catch { /* no sentences: as asked */ }
               }
             }
