@@ -519,29 +519,38 @@ pub fn plan(
                 });
             }
             "audio" if kind == "video" && d["embeddedAudio"] != false => {
-                // A clip's own sound has a level (c.audioGain, what the
-                // mixer plays), so its gain is set in place; fades need
-                // the separated audio. Refusing gain made a voice cut into
-                // ten pieces take twenty calls (w188).
-                if a.get("fadeIn").is_some() || a.get("fadeOut").is_some() {
-                    return Err(Error::invalid(
-                        "Fades need the clip's audio on its own layer: separate_audio first. \
-                         Gain works on the clip itself.",
-                    ));
-                }
-                if a.get("gain").is_none() {
+                // A clip's own sound has a level (c.audioGain) and fades
+                // (audioFadeIn/Out), which the mixer plays, so they are set
+                // in place: separating the sound for each piece made a voice
+                // cut into ten pieces take twenty calls (w188).
+                if ["gain", "fadeIn", "fadeOut"]
+                    .iter()
+                    .all(|k| a.get(*k).is_none())
+                {
                     return Err(Error::invalid("Supply gain, fadeIn, or fadeOut."));
                 }
-                let v = n(a, "gain", 0.)?;
-                if v > 4. {
-                    return Err(Error::invalid("Audio gain must be between 0 and 4."));
+                for (key, path) in [
+                    ("gain", "audioGain"),
+                    ("fadeIn", "audioFadeIn"),
+                    ("fadeOut", "audioFadeOut"),
+                ] {
+                    if a.get(key).is_none() {
+                        continue;
+                    }
+                    let v = n(a, key, 0.)?;
+                    if key == "gain" && v > 4. {
+                        return Err(Error::invalid("Audio gain must be between 0 and 4."));
+                    }
+                    if key != "gain" && v > dur {
+                        return Err(Error::invalid("Audio fades cannot exceed clip duration."));
+                    }
+                    if animated(&d[path]) {
+                        return Err(Error::invalid(format!(
+                            "Use property/keyframe commands (c.{path}) to edit animated audio controls."
+                        )));
+                    }
+                    l["d"][path] = prop(v);
                 }
-                if animated(&d["audioGain"]) {
-                    return Err(Error::invalid(
-                        "Use property/keyframe commands (c.audioGain) to edit animated audio controls.",
-                    ));
-                }
-                l["d"]["audioGain"] = prop(v);
             }
             "audio" => {
                 if kind != "audio" {

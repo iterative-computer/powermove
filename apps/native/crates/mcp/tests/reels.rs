@@ -485,6 +485,13 @@ fn ranges_snap_to_sentence_boundaries() {
     assert_eq!(r[1]["end"], 7.42, "{r}");
     assert_eq!(r[1]["first"], "I got rich asking people.");
     assert_eq!(r[1]["last"], "It is simple.");
+    // A start well into a sentence (1.2 s, past the slack) keeps that
+    // sentence: the hook is never dropped.
+    let r = f.script(
+        &talk(),
+        "return pm.media.snapToSentences([2.2, 6.0], words);",
+    );
+    assert_eq!(r["first"], "Do you know who I am?", "{r}");
     let mut run = vec![json!({"text":"Hello.","start":0.0,"end":0.4})];
     let mut t = 1.0;
     for i in 0..30 {
@@ -1096,4 +1103,53 @@ fn a_trim_past_the_media_stops_at_its_end_with_a_note() {
         "return await pm.timeline.trim(pm.ids.layer(\"clip\"), { start: 1, end: 20 });",
     );
     assert!(r.get("clamped").is_none(), "{r}");
+}
+
+/// A variant is named as the agent named it, and the project keeps its
+/// title (set_composition's name is the project's).
+#[test]
+fn a_variant_takes_its_own_name_and_the_project_keeps_its_title() {
+    let f = Fixture::new();
+    let title = |f: &Fixture| f.host.lock().unwrap().read_document(&f.id).unwrap()["name"].clone();
+    let before = title(&f);
+    let r = f.script(
+        &json!([]),
+        "const id = await pm.compositions.variant({ name: \"01 How I got rich\", width: 1080, height: 1080 });\n\
+         return (await pm.compositions.list()).find((c) => c.id === id)!.name;",
+    );
+    assert_eq!(r, "01 How I got rich");
+    assert_eq!(title(&f), before);
+}
+
+/// review says where its time went, and skips what it is told to skip.
+#[test]
+fn review_reports_its_time_and_skips_what_it_is_told() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "return await pm.review({ frames: false, transcript: false, loudness: false });",
+    );
+    assert!(r["took"]["total"].is_number(), "{r}");
+    assert!(r["took"].get("loudness").is_none(), "{r}");
+    assert!(r["took"].get("frames").is_none(), "{r}");
+}
+
+/// exports.project takes the file's name.
+#[test]
+fn a_project_export_takes_a_name() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "return await pm.exports.project({ name: \"Instagram-Reels\" });",
+    );
+    let path = r["path"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(
+        std::path::Path::new(path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("Instagram-Reels-"),
+        "{r}"
+    );
 }

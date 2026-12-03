@@ -39,7 +39,7 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
-  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; rubric?: Rubric }): Promise<Review>;
+  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; rubric?: Rubric }): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
@@ -99,19 +99,19 @@ declare namespace pm {
     add(options?: CompositionOptions): Promise<CompositionId>;
     /** Copy a composition with its layers. Does not open it. */
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
-    /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…); `name` is the project's. */
+    /** Change the composition being worked on (name, size, rate, duration, background, work area, audio gain…). name names this composition; the project keeps its title. */
     set(patch: CompositionPatch): Promise<void>;
     /** Delete a composition (one Undo step; never the last). */
     remove(id: CompositionId): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
-    variant(options: VariantOptions): Promise<CompositionId>;
+    variant(options: Variant): Promise<CompositionId>;
   };
 
   namespace reels {
     /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (reel pauses, the range's word `cuts`, punch-ins), captioned (pop, 3 words) and at -14 LUFS; options override or skip (false) each step. Returns what tighten cut (`cut.ranges`, `cut.review`). */
-    function make(asset: MediaId, ranges: readonly ReelRange[], options?: ReelOptions): Promise<Reel[]>;
+    function make(asset: MediaId, reels: readonly ReelRange[], options?: ReelOpts): Promise<Reel[]>;
   }
 
   // #topic layers
@@ -278,7 +278,7 @@ declare namespace pm {
   // #topic captions
   namespace captions {
     /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. */
-    function generate(clips: readonly LayerId[], options?: GenerateOptions): Promise<CaptionsResult>;
+    function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
     /** A captions layer's cues (paged reads are done for you). */
@@ -307,7 +307,7 @@ declare namespace pm {
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
-    /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
+    /** Move a range onto whole sentences: it starts on the sentence its start falls in (a hook is never dropped) and ends on the last that ends in it (1 s of slack), with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: Span, words: readonly Word[]): Snapped;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
@@ -509,6 +509,8 @@ interface Review {
   findings: Finding[];
   /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
   joins: Join[];
+  /** Milliseconds per check (check, jumpCuts, captions, transcript, frames; loudness renders alongside them) and in total. Skip what you don't need: transcript: false, loudness: false, frames: false. */
+  took: Record<string, number>;
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
   /** target: the loudness checked against, from `targetFrom`: the rubric asked for, the target this composition's mix was set to (mixLoudness), or the default -16 LUFS. */
   loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null; target: number; targetFrom: "asked" | "mix" | "default" };
@@ -706,10 +708,10 @@ type CaptionEdit =
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
 interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[] }
-interface VariantOptions { name: string; width?: number; height?: number; from?: CompositionId }
+interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
-interface GenerateOptions { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }
-interface ReelOptions { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: GenerateOptions | false; loudness?: number | false }
+interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }
+interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; loudness?: number | false }
 interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */

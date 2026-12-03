@@ -635,9 +635,9 @@ fn a_captions_layer_with_no_cue_up_is_no_picture() {
     assert_eq!(blank["ranges"], json!([[10, 14]]), "{check}");
 }
 
-/// A clip's own sound takes a gain in place (w188: "Separate embedded audio
-/// before adjusting gain" made raising a voice cut into ten pieces twenty
-/// calls); fades still need the separated audio, and the refusal says so.
+/// A clip's own sound takes a gain and fades in place (w188: "Separate
+/// embedded audio before adjusting gain" made raising a voice cut into ten
+/// pieces twenty calls); the mixer plays its audioFadeIn/Out.
 #[test]
 fn a_clips_own_sound_takes_a_gain_in_place() {
     let f = Fixture::new();
@@ -653,18 +653,25 @@ fn a_clips_own_sound_takes_a_gain_in_place() {
         json!({"operation":"audio","layerId":"voice","gain":3.5}),
     ));
     assert_eq!(f.layer("voice")["d"]["audioGain"]["v"], 3.5);
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","fadeIn":0.5,"fadeOut":0.08}),
+    ));
+    let d = &f.layer("voice")["d"];
+    assert_eq!(
+        (
+            d["audioFadeIn"]["v"].as_f64(),
+            d["audioFadeOut"]["v"].as_f64()
+        ),
+        (Some(0.5), Some(0.08)),
+        "{d}"
+    );
+    // Longer than the clip is still refused.
     let refused = s.call(
         "edit_video",
-        json!({"operation":"audio","layerId":"voice","fadeIn":0.5}),
+        json!({"operation":"audio","layerId":"voice","fadeIn":11}),
     );
     assert_eq!(refused["isError"], true);
-    assert!(
-        refused["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Fades need the clip's audio on its own layer"),
-        "{refused}"
-    );
 }
 
 /// A dissolve between two clips (w188): a `duration` key is refused with

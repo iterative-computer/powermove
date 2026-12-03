@@ -1342,13 +1342,26 @@ impl Automation {
         // exporting: an associated working file saves like Cmd-S, retaining
         // external links even when their originals are currently offline.
         let view = self.view(id)?;
-        if let Some(path) = self.own_file(id, view.path) {
+        if let Some(path) = self.own_file(id, view.path.clone()) {
             match self.app() {
                 Some(host) => host.save_document(self.session(id)?, view.document)?,
                 None => self.save_library(id)?,
             }
             self.emit(id, "saved");
             return Ok(json!({"path":path,"projectId":id}));
+        }
+        // A library project that carries its source's path (recovered or
+        // brought in) has no working file to save in place: it saves into
+        // the library (as Cmd-S does, so its next open needs no recovery)
+        // and hands off as an exported file.
+        if view.path.is_some() {
+            let library = self.save_library(id).is_ok();
+            if library {
+                self.emit(id, "saved");
+            }
+            let mut out = self.export_project(id)?;
+            out["savedInLibrary"] = json!(library);
+            return Ok(out);
         }
         self.export_project(id)
     }
@@ -1376,15 +1389,14 @@ impl Automation {
     pub fn export_project(&mut self, id: &str) -> Result<Value> {
         self.export_project_named(id, None)
     }
-    /// A portable copy named `wanted` (the project's name with a unique
-    /// suffix without one); a file of that name already there is kept and
-    /// the copy takes a suffix.
-    pub fn export_project_named(&mut self, id: &str, wanted: Option<&str>) -> Result<Value> {
+    /// The export, its file named `name` when given (else the project's).
+    pub fn export_project_named(&mut self, id: &str, name: Option<&str>) -> Result<Value> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
-        let given = wanted.map(str::trim).filter(|n| !n.is_empty());
-        let name = given
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
             .or(identity["name"].as_str())
             .unwrap_or("Project")
             .chars()
@@ -1399,13 +1411,9 @@ impl Automation {
             .collect::<String>();
         // A library project exports without adopting the new file as the live
         // session's destination or marking edits clean.
-        let plain = self.exports.join(format!("{name}.pmv"));
-        let path = if given.is_some() && !plain.exists() {
-            plain
-        } else {
-            self.exports
-                .join(format!("{}-{}.pmv", name, pm_kernel::new_id("export")))
-        };
+        let path = self
+            .exports
+            .join(format!("{}-{}.pmv", name, pm_kernel::new_id("export")));
         let session = self.session(id)?;
         let mut plan = match &self.backend {
             Backend::Owned(kernel) => {

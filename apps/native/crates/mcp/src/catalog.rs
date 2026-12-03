@@ -158,13 +158,6 @@ pub fn native_tools() -> &'static Vec<Value> {
     NATIVE.get_or_init(|| {
         let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
             .expect("native tools");
-        // A reel or a cut named as it is exported (w221).
-        if let Some(export) = tools.iter_mut().find(|t| t["name"] == "export_project") {
-            export["inputSchema"]["properties"]["name"] = serde_json::json!({
-                "type":"string","minLength":1,"maxLength":100,
-                "description":"The exported file's name (without .pmv); an existing file of that name is not replaced. Default: the project's name and a unique suffix."
-            });
-        }
         tools.extend(speed_catalog()["tools"].as_array().unwrap().iter().cloned());
         tools.push(serde_json::json!({
             "name": "update_svg_from_file",
