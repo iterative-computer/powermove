@@ -54,7 +54,7 @@ pub fn route_sigterm() {
 /// them to apps they take for Electron (to open its inspector): the editor
 /// would vanish without saving. A no-op handler, not `SIG_IGN`, so a child
 /// process gets the default back at `exec`.
-fn ignore_user_signals() {
+pub(crate) fn ignore_user_signals() {
     extern "C" fn ignore(_: libc::c_int) {}
     for signal in [libc::SIGUSR1, libc::SIGUSR2] {
         // SAFETY: installs an async-signal-safe handler that does nothing.

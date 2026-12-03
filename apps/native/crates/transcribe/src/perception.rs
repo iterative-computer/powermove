@@ -480,7 +480,7 @@ fn prefix_stumble(a: &str, b: &str) -> bool {
     (ta == 0 && prefix >= 4 && tb >= 4) || (ta <= 2 && prefix >= 5 && tb >= 4)
 }
 /// A contraction compares as the word it starts with.
-fn uncontract(k: &str) -> &str {
+pub(crate) fn uncontract(k: &str) -> &str {
     match k {
         "ill" | "im" | "ive" | "id" => "i",
         "youll" | "youre" | "youve" | "youd" => "you",

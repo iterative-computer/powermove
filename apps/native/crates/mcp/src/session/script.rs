@@ -681,7 +681,9 @@ impl McpSession {
         args: &Value,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Result<Value> {
-        let mut script = match self.plan_script(args, None, &|_| true)? {
+        // A client gone mid-script halts it: it rolls back as a failed one.
+        let lost = Some(self.connection_lost.clone());
+        let mut script = match self.plan_script(args, lost, &|_| true)? {
             Plan::Answer(value) => return Ok(value),
             Plan::Run(script) => *script,
         };

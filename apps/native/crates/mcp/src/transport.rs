@@ -84,6 +84,68 @@ impl Stream {
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         socket!(self, stream => stream.shutdown(how))
     }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        socket!(self, stream => stream.as_raw_fd())
+    }
+}
+
+/// While a call runs, watches its client: an end of its socket (the agent's
+/// process died, or its harness killed it) sets `lost`, which halts a running
+/// script so it rolls back as a failed one does (w223). Data from the client
+/// ends the watch; nothing is read. Dropping the watch ends it.
+struct ClientWatch {
+    done: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl ClientWatch {
+    fn start(stream: &Stream, lost: Arc<AtomicBool>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let fd = stream.fd();
+        let watching = done.clone();
+        // The fd outlives the watch: the connection keeps its stream until
+        // after the call this watch belongs to returns and joins it.
+        let worker = thread::Builder::new()
+            .name("mcp-client-watch".into())
+            .spawn(move || {
+                while !watching.load(Ordering::Acquire) {
+                    let mut poll = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd for an fd the connection holds open.
+                    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
+                    if ready <= 0 {
+                        continue;
+                    }
+                    let mut byte = 0u8;
+                    // SAFETY: peeks at most one byte into a local; nothing is consumed.
+                    let n = unsafe {
+                        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+                    };
+                    let would_block = n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+                    if n == 0 || (n < 0 && !would_block) {
+                        lost.store(true, Ordering::Release);
+                    }
+                    if !would_block {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self { done, worker }
+    }
+}
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Read for Stream {
@@ -219,6 +281,11 @@ pub trait ToolConnection {
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
     fn disconnect(&mut self) -> Result<()>;
+    /// Set when the client is gone while a call runs: a script halts and
+    /// rolls back. `None`: this connection does not watch.
+    fn lost_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 impl ToolConnection for McpSession {
     fn bind_agent_run(&mut self, run: &str) {
@@ -232,6 +299,9 @@ impl ToolConnection for McpSession {
     }
     fn disconnect(&mut self) -> Result<()> {
         self.close()
+    }
+    fn lost_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.connection_lost())
     }
 }
 pub struct Rpc<T: ToolConnection = McpSession> {
@@ -622,6 +692,9 @@ fn connection_with_handoff<T: ToolConnection>(
                         .as_mut()
                         .ok_or_else(|| Error::invalid("MCP session closed"))?;
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
+                        let _watch = active
+                            .lost_flag()
+                            .map(|lost| ClientWatch::start(&stream, lost));
                         json!({"id":id,"result":active.invoke(name,m["arguments"].clone())?})
                     } else {
                         json!({"id":id,"error":"Invalid tool arguments."})

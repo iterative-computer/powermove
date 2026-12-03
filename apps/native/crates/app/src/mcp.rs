@@ -258,6 +258,9 @@ impl ToolConnection for Connection {
             Err(error) => pm_mcp::failure(error),
         })
     }
+    fn lost_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.session.connection_lost())
+    }
     fn disconnect(&mut self) -> Result<()> {
         self.session.close()
     }

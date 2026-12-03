@@ -683,7 +683,7 @@ impl AgentSpeech {
             }
         }
         heard.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let joins: Vec<Value> = pairs
+        let mut joins: Vec<Value> = pairs
             .iter()
             .map(|(a, b)| {
                 let at = a.2.from + a.2.dur;
@@ -710,13 +710,41 @@ impl AgentSpeech {
                 join
             })
             .collect();
+        // Listening: the mix around each join heard again (`listen: true`).
+        let listened = (args["listen"] == true).then(|| {
+            let words: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings
+                .iter()
+                .map(|(path, (reading, _))| (path.clone(), reading.clone()))
+                .collect();
+            let listened_pieces: Vec<crate::listen::Piece> = pieces
+                .iter()
+                .map(|x| crate::listen::Piece {
+                    path: &x.3,
+                    clip: x.2,
+                })
+                .collect();
+            let duration = comp["dur"].as_f64().unwrap_or(f64::INFINITY);
+            crate::listen::joins(
+                &published,
+                &self.profile,
+                &comp_id,
+                duration,
+                &listened_pieces,
+                &words,
+                &mut joins,
+            )
+        });
         let problems = joins
             .iter()
             .filter(|j| j["problems"].as_array().is_some_and(|p| !p.is_empty()))
             .count();
-        Ok(json!({"composition": comp_id, "joins": joins,
+        let mut out = json!({"composition": comp_id, "joins": joins,
             "summary": format!("{} joins, {problems} with a problem", joins.len()),
-            "readMs": started.elapsed().as_millis() as u64}))
+            "readMs": started.elapsed().as_millis() as u64});
+        if let Some(l) = listened {
+            out["listened"] = l;
+        }
+        Ok(out)
     }
     /// The cut gate (`Speech::gate_cut`).
     fn gate(&self, frozen: &FrozenProject, args: &Value) -> Option<Value> {

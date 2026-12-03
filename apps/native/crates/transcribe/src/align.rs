@@ -628,6 +628,55 @@ pub fn viterbi(emissions: &[f32], labels: &[usize]) -> Option<Vec<(usize, usize)
     }
     spans.into_iter().collect()
 }
+/// How one word sounds where the aligner forces it: its time (seconds from
+/// frame 0) and the mean log-probability of its letters along the path, of
+/// all of them, its first two and its last two (one each in a word of
+/// three letters or fewer). A letter the sound lacks
+/// (a word clipped at the cut) is forced onto a frame that says something
+/// else and scores far below a spoken one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LetterFit {
+    pub start: f64,
+    pub end: f64,
+    pub score: f32,
+    pub head: f32,
+    pub tail: f32,
+}
+/// Forces `words`, in order, onto all of `emissions` and scores each word's
+/// letters ([`LetterFit`]); `None` for a word with no letters, and all
+/// `None` when the frames can't hold them.
+pub fn letter_fits(emissions: &Emissions, words: &[&str]) -> Vec<Option<LetterFit>> {
+    let spelled: Vec<Vec<usize>> = words.iter().map(|w| spell(w)).collect();
+    let labels: Vec<usize> = spelled.iter().flatten().copied().collect();
+    let Some(spans) = viterbi(&emissions.probs, &labels) else {
+        return vec![None; words.len()];
+    };
+    let letter = |k: usize, (a, b): (usize, usize)| -> f32 {
+        let n = (b + 1 - a) as f32;
+        (a..=b).map(|f| emissions.probs[f * CLASSES + labels[k]]).sum::<f32>() / n
+    };
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let mut at = 0;
+    spelled
+        .iter()
+        .map(|letters| {
+            let range = at..at + letters.len();
+            at += letters.len();
+            if range.is_empty() {
+                return None;
+            }
+            let scores: Vec<f32> = range.clone().map(|k| letter(k, spans[k])).collect();
+            let n = (scores.len() / 2).clamp(1, 2);
+            Some(LetterFit {
+                start: spans[range.start].0 as f64 * FRAME_SECONDS,
+                end: (spans[range.end - 1].1 + 1) as f64 * FRAME_SECONDS,
+                score: mean(&scores),
+                head: mean(&scores[..n]),
+                tail: mean(&scores[scores.len() - n..]),
+            })
+        })
+        .collect()
+}
 /// 10 ms energy in dB, frame `i` centred on `i × 10 ms` (as [`Stream`] keeps it).
 #[cfg(test)]
 fn energy_db(samples: &[f32]) -> Vec<f32> {
@@ -798,5 +847,17 @@ mod tests {
         let mut long = vec![word("abcdefgh", 0., 0.1)];
         fit(&e, &energy_db(&samples), 0, &mut long);
         assert_eq!((long[0].start, long[0].end), (0., 0.1));
+    }
+    #[test]
+    fn a_letter_the_sound_lacks_scores_low_at_its_end_of_the_word() {
+        let (o, k) = (spell("O")[0], spell("K")[0]);
+        // "ok" said whole, then an "ok" whose K was cut off.
+        let em = Emissions { probs: sure(&[0, o, k, 0, 0, o, 0]), db: vec![] };
+        let fits = letter_fits(&em, &["ok", "ok"]);
+        let (whole, cut) = (fits[0].unwrap(), fits[1].unwrap());
+        assert_eq!((whole.start, whole.end), (0.02, 0.06));
+        assert!(whole.tail > -0.01 && whole.head > -0.01, "{whole:?}");
+        assert!(cut.head > -0.01 && cut.tail < -9., "{cut:?}");
+        assert_eq!(letter_fits(&em, &["150"]), vec![None]);
     }
 }

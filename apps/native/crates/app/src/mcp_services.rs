@@ -589,7 +589,7 @@ pub fn headless(
                 shared.connect()
             })?;
             let result = pm_mcp::aero_rpc::serve(
-                std::io::BufReader::new(std::io::stdin()),
+                crate::headless_input::stdin(),
                 std::io::stdout().lock(),
                 tools.automation.clone(),
                 profile,
@@ -605,8 +605,12 @@ pub fn headless(
         if launch.is_some() {
             session.start_eager(launch)?;
         }
-        pm_mcp::transport::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock(), session)
-            .map_err(Into::into)
+        pm_mcp::transport::serve_stdio(
+            crate::headless_input::stdin(),
+            std::io::stdout().lock(),
+            session,
+        )
+        .map_err(Into::into)
     })
 }
 struct ProjectExtensions {

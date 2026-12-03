@@ -206,3 +206,209 @@ fn each_connection_saves_the_project_it_opened() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// An unclean stop, then one turn that recovers and edits but never saves:
+/// the host's clean close puts that work in the library. A recovered project
+/// carries its source's path, and the close used to defer it as a working
+/// file's, so every later open asked for recovery again (w223).
+#[test]
+fn a_recovered_project_closes_into_the_library_without_asking_again() {
+    for attached in [false, true] {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-recovered-close"));
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let id = create_edited(&mut session);
+        drop(session);
+        stop(automation, actor, false);
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let offer = session
+            .dispatch("open_project", &json!({"projectId":id}))
+            .unwrap();
+        assert_eq!(offer["recoveryRequired"], true, "{offer}");
+        // The offer says what Recover brings back and from when.
+        let work = &offer["recovery"]["work"];
+        assert!(work["changes"].as_u64().unwrap() > 0, "{offer}");
+        assert!(work["until"].as_str().unwrap().ends_with('Z'), "{offer}");
+        assert!(
+            offer["recovery"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("never saved"),
+            "{offer}"
+        );
+        let args =
+            json!({"projectId":id,"recovery":{"ticket":offer["ticket"],"decision":"recover"}});
+        session.dispatch("open_project", &args).unwrap();
+        session
+            .dispatch(
+                "start_session",
+                &json!({"prompt":"turn","access":"project"}),
+            )
+            .unwrap();
+        session.dispatch("apply_commands", &json!({"commands":[{"type":"add_layer","id":"unsaved","layerType":"solid","name":"Unsaved"}]})).unwrap();
+        session
+            .dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+        drop(session);
+        stop(automation, actor, true);
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let opened = session
+            .dispatch("open_project", &json!({"projectId":id}))
+            .unwrap();
+        assert_ne!(
+            opened["recoveryRequired"], true,
+            "attached={attached}: {opened}"
+        );
+        assert_eq!(layer_count(&mut session), 2);
+        drop(session);
+        stop(automation, actor, true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A host stopped between the offer and the decision: the ticket the agent
+/// holds is gone with it. The decision answers the new host's offer.
+#[test]
+fn a_recovery_decision_outlives_the_host_that_offered_it() {
+    for attached in [false, true] {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-stale-ticket"));
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let id = create_edited(&mut session);
+        drop(session);
+        stop(automation, actor, false);
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let offer = session
+            .dispatch("open_project", &json!({"projectId":id}))
+            .unwrap();
+        assert_eq!(offer["recoveryRequired"], true, "{offer}");
+        drop(session);
+        stop(automation, actor, false);
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let args =
+            json!({"projectId":id,"recovery":{"ticket":offer["ticket"],"decision":"recover"}});
+        let opened = session.dispatch("open_project", &args).unwrap();
+        assert_eq!(opened["projectId"], id, "{opened}");
+        assert_ne!(opened["recoveryRequired"], true, "{opened}");
+        assert_eq!(layer_count(&mut session), 1);
+        drop(session);
+        stop(automation, actor, true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An agent's connection lost in the middle of a script (its harness killed
+/// it): the script's edit is rolled back, the host keeps serving, the next
+/// connection opens the project without a recovery question, and so does the
+/// next host after a clean stop.
+#[test]
+fn a_connection_lost_mid_script_rolls_back_and_leaves_nothing_to_recover() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    for attached in [false, true] {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-lost-mid-script"));
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let id = create_edited(&mut session);
+        drop(session);
+        let shared = automation.clone();
+        let mut server = pm_mcp::transport::LoopbackServer::start_unix_with(&root, move || {
+            McpSession::new(shared.clone())
+        })
+        .unwrap();
+        let descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("mcp/connection.json")).unwrap())
+                .unwrap();
+        let socket = root
+            .join("mcp")
+            .join(descriptor["socket"].as_str().unwrap());
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut call = |stream: &mut UnixStream, request: serde_json::Value, answer: bool| {
+            writeln!(stream, "{request}").unwrap();
+            stream.flush().unwrap();
+            if !answer {
+                return serde_json::Value::Null;
+            }
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        let token = descriptor["token"].clone();
+        call(
+            &mut stream,
+            json!({"id":0,"method":"connect","token":token}),
+            true,
+        );
+        let tool = |n: u64, name: &str, arguments: serde_json::Value| json!({"id":n,"method":"tools/call","name":name,"arguments":arguments});
+        call(
+            &mut stream,
+            tool(1, "open_project", json!({"projectId":id})),
+            true,
+        );
+        call(
+            &mut stream,
+            tool(
+                2,
+                "start_session",
+                json!({"prompt":"lost","access":"project"}),
+            ),
+            true,
+        );
+        let script = "await pm.layers.add('solid', { name: 'Half done' });\n\
+                      const end = Date.now() + 8000; while (Date.now() < end) {}\n\
+                      return 'done';";
+        call(
+            &mut stream,
+            tool(
+                3,
+                "run_script",
+                json!({"script":script,"timeoutSeconds":30}),
+            ),
+            false,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The agent's process is gone: its socket closes mid-script.
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(stream);
+        // The script runs to its end on the host, then finds no one to answer.
+        std::thread::sleep(std::time::Duration::from_millis(3000));
+        let mut next = pm_mcp::transport::Bridge::open(&root, None).unwrap();
+        use pm_mcp::transport::ToolConnection;
+        let opened = next
+            .invoke("open_project", json!({"projectId":id}))
+            .unwrap();
+        let text = opened["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("recoveryRequired"), "{opened}");
+        next.invoke("start_session", json!({"prompt":"look","access":"project"}))
+            .unwrap();
+        let state = next
+            .invoke("get_project_state", json!({"indexOnly":true}))
+            .unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(state["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            state["layerCount"], 1,
+            "the lost script's edit was kept: {state}"
+        );
+        next.invoke("finish_session", json!({"commit":true}))
+            .unwrap();
+        next.disconnect().unwrap();
+        server.shutdown();
+        stop(automation, actor, true);
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let reopened = session
+            .dispatch("open_project", &json!({"projectId":id}))
+            .unwrap();
+        assert_ne!(reopened["recoveryRequired"], true, "{reopened}");
+        assert_eq!(layer_count(&mut session), 1);
+        drop(session);
+        stop(automation, actor, true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

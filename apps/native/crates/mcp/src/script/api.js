@@ -1640,7 +1640,8 @@
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
       let joins = [];
-      if (o.transcript !== false && sound.length) {
+      let listened;
+      if ((o.transcript !== false || o.listen === true) && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
         const audioDetails = audioOnlyIds.length ? new Map((await getLayers(audioOnlyIds)).map((d) => [d.id, d])) : new Map();
@@ -1658,7 +1659,18 @@
         // doubled words): at a join its audit is the one verdict on a cut in
         // a word; edges with no join beside them are checked below on the
         // same dialogue words.
-        joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+        const read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen === true ? { listen: true } : {}) });
+        joins = read.joins ?? [];
+        if (read.listened) {
+          listened = read.listened;
+          if (typeof listened.ms?.total === "number") took.listen = listened.ms.total;
+          // A join that doesn't sound clean, by ear.
+          for (const j of joins) {
+            const v = j.listen?.verdict;
+            if (v && v !== "clean") add("heard-join", `The join at ${j.at.toFixed(2)} s, by ear: ${(j.problems.find((x) => x.startsWith("heard: ")) ?? v).replace(/^heard: /, "")}. Move the edge onto the quiet beside the word (pm.timeline.trim), or restore the cut (pm.cuts.restore).`, j.at, j.inLayer, j.listen.confidence, null);
+          }
+          if (listened.error) add("other", `Couldn't listen to the joins: ${listened.error}`, null, null);
+        }
         for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
         const atJoin = (c, edge) => joins.find((j) => (edge === "out" ? j.outLayer : j.inLayer) === c.id);
         for (const j of joins) {
@@ -1746,6 +1758,7 @@
         duration: compDur,
         findings,
         joins,
+        ...(listened ? { listened } : {}),
         took,
         loudness: {
           integratedLufs: mix.integratedLufs,
