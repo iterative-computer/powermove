@@ -4736,6 +4736,9 @@ fn is_locked_status(message: &str) -> bool {
 }
 
 impl crate::timeline_surface::Delegate for ControllerDelegate {
+    fn review_action(&self, action: serde_json::Value, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| v.review_action(&action, cx));
+    }
     fn timing_preview(&self, snapshot: Option<pm_kernel::Snapshot>, cx: &mut App) {
         let _ = self.0.update(cx, |v, _| {
             if let Some(viewer) = &v.viewer {

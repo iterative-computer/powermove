@@ -79,6 +79,7 @@ mod faces;
 mod insets;
 mod captions_panel;
 mod cut_review;
+mod see_changes;
 mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
