@@ -8538,7 +8538,10 @@ impl TimelineSurface {
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             &self.tokens,
         );
-        let at = ops.iter().find(|o| o.id == format!("ghost-body:{id}"))?.bounds;
+        let at = ops
+            .iter()
+            .find(|o| o.id == format!("ghost-body:{id}"))?
+            .bounds;
         // What it took, and why (or that the agent asks for a look).
         let reason = ghost.reason.trim();
         let why = match (ghost.check, reason.is_empty()) {
@@ -8640,7 +8643,12 @@ impl TimelineSurface {
             let card = cx.new(|cx| {
                 GlassBar::new(
                     "",
-                    &[Item::Text("Before"), Item::Text("After"), Item::Text("Restore"), Item::Text("Keep")],
+                    &[
+                        Item::Text("Before"),
+                        Item::Text("After"),
+                        Item::Text("Restore"),
+                        Item::Text("Keep"),
+                    ],
                     "timeline.cut",
                     &tokens,
                     window,
@@ -8648,7 +8656,9 @@ impl TimelineSurface {
                 )
             });
             let pressed = cx.subscribe(&card, |s: &mut Self, _, index: &usize, cx| {
-                let Some(id) = s.looking.open.clone() else { return };
+                let Some(id) = s.looking.open.clone() else {
+                    return;
+                };
                 let action = match index {
                     0 => serde_json::json!({"type": "cutPlay", "side": "before", "id": id}),
                     1 => serde_json::json!({"type": "cutPlay", "side": "after", "id": id}),
@@ -9740,7 +9750,9 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
         "cut-pin" => {
             let tint = op.detail["tint"].as_u64().unwrap_or(0xffffff) as u32;
             let rim = op.detail["rim"].as_f64().unwrap_or(0.3) as f32;
-            let Ok(body) = teardrop(PathBuilder::fill(), area, 0.).build() else { return };
+            let Ok(body) = teardrop(PathBuilder::fill(), area, 0.).build() else {
+                return;
+            };
             window.paint_path(body, color);
             if let Ok(sheen) = teardrop(PathBuilder::fill(), area, 0.).build() {
                 window.paint_path(
@@ -9761,8 +9773,12 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                 if let Some(image) = cut_glyph((side * scale).round() as u32, tint) {
                     let head = area.size.width / 2.;
                     let centre = area.origin + point(head, head);
-                    let glyph = Bounds::new(centre - point(px(side / 2.), px(side / 2.)), size(px(side), px(side)));
-                    let _ = window.paint_image(glyph, glyph, Corners::default(), 0., image, 0, false);
+                    let glyph = Bounds::new(
+                        centre - point(px(side / 2.), px(side / 2.)),
+                        size(px(side), px(side)),
+                    );
+                    let _ =
+                        window.paint_image(glyph, glyph, Corners::default(), 0., image, 0, false);
                 }
             }
         }
@@ -10337,7 +10353,10 @@ mod cull_tests {
 fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuilder {
     let w = f32::from(area.size.width);
     let r = w / 2. - inset;
-    let (cx, cy) = (f32::from(area.origin.x) + w / 2., f32::from(area.origin.y) + w / 2.);
+    let (cx, cy) = (
+        f32::from(area.origin.x) + w / 2.,
+        f32::from(area.origin.y) + w / 2.,
+    );
     let tip = f32::from(area.origin.y + area.size.height) - inset;
     // Where the point's sides meet the head, tangent to it.
     let d = (tip - cy).max(r + 0.5);
@@ -10346,15 +10365,23 @@ fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuil
     let (tx, ty) = (r * sin, cy + r * cos);
     path.move_to(point(px(cx), px(tip)));
     path.line_to(point(px(cx + tx), px(ty)));
-    path.arc_to(point(px(r), px(r)), px(0.), true, false, point(px(cx - tx), px(ty)));
+    path.arc_to(
+        point(px(r), px(r)),
+        px(0.),
+        true,
+        false,
+        point(px(cx - tx), px(ty)),
+    );
     path.close();
     path
 }
 
+/// Cut glyphs made so far, by (side, colour).
+type CutGlyphs = std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>;
 /// The scissors, turned to cut sideways, tinted `color` at `side` pixels.
 fn cut_glyph(side: u32, color: u32) -> Option<Arc<RenderImage>> {
     thread_local! {
-        static CUT: RefCell<std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>> = RefCell::default();
+        static CUT: RefCell<CutGlyphs> = RefCell::default();
     }
     CUT.with(|c| {
         c.borrow_mut()

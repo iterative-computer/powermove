@@ -482,7 +482,9 @@ pub fn markers<'a>(frame: &Frame, review: &'a Review, looking: &Looking) -> Vec<
             let x = match open.filter(|o| cuts.iter().any(|c| c.id == o.id)) {
                 Some(o) => v.x(o.time) + fold_width(o, frame) / 2.,
                 None => {
-                    cuts.iter().map(|g| cut_x(frame, review, looking, g)).sum::<f64>()
+                    cuts.iter()
+                        .map(|g| cut_x(frame, review, looking, g))
+                        .sum::<f64>()
                         / cuts.len() as f64
                 }
             };
@@ -578,7 +580,12 @@ pub fn ops(
         let x = frame.viewport.x(g.time);
         // Its own even gaps either side, as between any two clips.
         let half = frame.strip_gap / 2.;
-        let r = Rect::new(x + half, b.y, (fold_width(g, frame) - 2. * half).max(1.), b.height);
+        let r = Rect::new(
+            x + half,
+            b.y,
+            (fold_width(g, frame) - 2. * half).max(1.),
+            b.height,
+        );
         out.extend(slab(g, op, r, kind_color(&g.kind, t), t));
     }
     // Everything stays inside the tracks, as the clips do.
@@ -653,7 +660,11 @@ pub fn marker_ops(frame: &Frame, review: &Review, looking: &Looking, t: &Tokens)
                 Rect::new(r.x, r.y, MARKER, MARKER),
                 tint,
             );
-            count.text = Some(if m.cuts.len() > 9 { "9+".into() } else { m.cuts.len().to_string() });
+            count.text = Some(if m.cuts.len() > 9 {
+                "9+".into()
+            } else {
+                m.cuts.len().to_string()
+            });
             count.font_size = (t.typography.minimum as f64 - 1.).max(9.);
             count.detail = json!({"align": "center", "weight": 650.});
             count.decorative = true;
@@ -839,23 +850,43 @@ mod tests {
         let (mut f, _) = frame();
         let (a, b) = (bounds(&f, "A"), bounds(&f, "B"));
         assert!(b.x - (a.x + a.width) > 0., "drawn apart before");
-        let kept = Review { ghosts: vec![], ..review() };
+        let kept = Review {
+            ghosts: vec![],
+            ..review()
+        };
         join(&mut f, &kept);
         let (a, b) = (bounds(&f, "A"), bounds(&f, "B"));
         assert!((a.x + a.width - b.x).abs() < 1e-9, "they meet: {a:?} {b:?}");
         assert!((b.x - 400.).abs() < 1e-9, "at the join's time");
-        let joined = |f: &Frame, id: &str| f.ops.iter().find(|o| o.id == format!("clip:{id}")).unwrap().detail["joined"].clone();
+        let joined = |f: &Frame, id: &str| {
+            f.ops
+                .iter()
+                .find(|o| o.id == format!("clip:{id}"))
+                .unwrap()
+                .detail["joined"]
+                .clone()
+        };
         assert_eq!(joined(&f, "A"), json!([false, true]));
         assert_eq!(joined(&f, "B"), json!([true, false]));
         // C is not joined: its gap stays.
         assert!(joined(&f, "C").is_null());
-        let name = |f: &Frame, id: &str| f.ops.iter().find(|o| o.id == format!("clip-content:{id}")).and_then(|o| o.text.clone());
+        let name = |f: &Frame, id: &str| {
+            f.ops
+                .iter()
+                .find(|o| o.id == format!("clip-content:{id}"))
+                .and_then(|o| o.text.clone())
+        };
         assert_eq!(name(&f, "B").as_deref(), Some(""), "a later piece is quiet");
         assert_eq!(name(&f, "A").as_deref(), Some("Clip A"));
         let a_name = f.ops.iter().find(|o| o.id == "clip-content:A").unwrap().bounds;
         assert!(a_name.x + a_name.width > 400., "the run's name runs on past its first piece");
         let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
-        assert!(ops(&f, &kept, &Looking::default(), true, &t).iter().any(|o| o.id == "seam:A"), "a quiet seam");
+        assert!(
+            ops(&f, &kept, &Looking::default(), true, &t)
+                .iter()
+                .any(|o| o.id == "seam:A"),
+            "a quiet seam"
+        );
         // Waiting for review: a gap, the pieces' own rounded ends, one name.
         let (mut f, t) = frame();
         let drawn = (bounds(&f, "A"), bounds(&f, "B"));
@@ -867,7 +898,11 @@ mod tests {
         assert!(!ops.iter().any(|o| o.id == "seam:A"), "no seam over a gap");
         // Nothing of a cut is drawn on the clip itself.
         let strip = bounds(&f, "A");
-        assert!(ops.iter().filter(|o| o.id.starts_with("ghost")).all(|o| o.bounds.y + o.bounds.height <= strip.y));
+        assert!(
+            ops.iter()
+                .filter(|o| o.id.starts_with("ghost"))
+                .all(|o| o.bounds.y + o.bounds.height <= strip.y)
+        );
     }
 
     #[test]
@@ -880,62 +915,141 @@ mod tests {
         let pin = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
         let ruler = t.metrics.ruler as f64;
         assert_eq!(pin.shape, "cut-pin");
-        assert!((pin.bounds.x + pin.bounds.width / 2. - 400.).abs() < 1e-9, "centred on the cut");
-        assert!((pin.bounds.y + pin.bounds.height - ruler).abs() < 1e-9, "its point on the ruler's foot");
+        assert!(
+            (pin.bounds.x + pin.bounds.width / 2. - 400.).abs() < 1e-9,
+            "centred on the cut"
+        );
+        assert!(
+            (pin.bounds.y + pin.bounds.height - ruler).abs() < 1e-9,
+            "its point on the ruler's foot"
+        );
         assert!(pin.bounds.y >= 0., "inside the ruler band");
-        assert_eq!(pin.detail["tint"], json!(t.colors.warning), "asked to check: warning tint");
+        assert_eq!(
+            pin.detail["tint"],
+            json!(t.colors.warning),
+            "asked to check: warning tint"
+        );
         let later = ops.iter().find(|o| o.id == "ghost:cut2").unwrap();
-        assert_eq!(later.detail["tint"], json!(kind_color("filler", &t)), "by kind");
+        assert_eq!(
+            later.detail["tint"],
+            json!(kind_color("filler", &t)),
+            "by kind"
+        );
         assert_eq!(later.detail["count"], json!(1));
-        assert!(!ops.iter().any(|o| o.id.starts_with("ghost-count:")), "one cut each: no count");
-        assert_eq!(hit(&ops, 402., ruler - 8.).map(|h| h.0), Some(Step::Ghost("cut1".into())));
-        assert_eq!(hit(&ops, 402., bounds(&f, "B").y + 4.).map(|h| h.0), None, "the clip itself opens nothing");
+        assert!(
+            !ops.iter().any(|o| o.id.starts_with("ghost-count:")),
+            "one cut each: no count"
+        );
+        assert_eq!(
+            hit(&ops, 402., ruler - 8.).map(|h| h.0),
+            Some(Step::Ghost("cut1".into()))
+        );
+        assert_eq!(
+            hit(&ops, 402., bounds(&f, "B").y + 4.).map(|h| h.0),
+            None,
+            "the clip itself opens nothing"
+        );
         // Opened: the frame folds open at the join and the clip stands in it.
         let before_c = bounds(&f, "C");
         fold_at(&mut f, &r.ghosts[0]);
-        assert!((bounds(&f, "C").x - before_c.x - 80.).abs() < 1e-9, "after the join moves right");
-        let open = Looking { hover: None, open: Some("cut1".into()) };
+        assert!(
+            (bounds(&f, "C").x - before_c.x - 80.).abs() < 1e-9,
+            "after the join moves right"
+        );
+        let open = Looking {
+            hover: None,
+            open: Some("cut1".into()),
+        };
         let ops = super::ops(&f, &r, &open, true, &t);
         let half = f.strip_gap / 2.;
         let slab = ops.iter().find(|o| o.id == "ghost-body:cut1").unwrap();
-        assert_eq!((slab.shape, slab.bounds.x, slab.bounds.width), ("clip", 400. + half, 80. - 2. * half), "0.8 s at 100 pt/s, gapped");
+        assert_eq!(
+            (slab.shape, slab.bounds.x, slab.bounds.width),
+            ("clip", 400. + half, 80. - 2. * half),
+            "0.8 s at 100 pt/s, gapped"
+        );
         let pin = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
-        assert!((pin.bounds.x + pin.bounds.width / 2. - 440.).abs() < 1e-9, "over the room's middle");
-        assert_eq!(pin.detail["rim"], json!(0.8), "the open cut's rim is bright");
-        assert_eq!(pin.detail["tooltip"], json!(""), "its card says it: no tooltip over the room");
+        assert!(
+            (pin.bounds.x + pin.bounds.width / 2. - 440.).abs() < 1e-9,
+            "over the room's middle"
+        );
+        assert_eq!(
+            pin.detail["rim"],
+            json!(0.8),
+            "the open cut's rim is bright"
+        );
+        assert_eq!(
+            pin.detail["tooltip"],
+            json!(""),
+            "its card says it: no tooltip over the room"
+        );
         assert_eq!(pin.detail["label"], json!(r.ghosts[0].title()));
         let later = ops.iter().find(|o| o.id == "ghost:cut2").unwrap();
-        assert!((later.bounds.x + later.bounds.width / 2. - 780.).abs() < 1e-9, "a later marker moves with the room");
-        assert_eq!(hit(&ops, 450., slab.bounds.y + 4.).map(|h| h.0), Some(Step::Ghost("cut1".into())));
+        assert!(
+            (later.bounds.x + later.bounds.width / 2. - 780.).abs() < 1e-9,
+            "a later marker moves with the room"
+        );
+        assert_eq!(
+            hit(&ops, 450., slab.bounds.y + 4.).map(|h| h.0),
+            Some(Step::Ghost("cut1".into()))
+        );
     }
 
     #[test]
     fn markers_that_would_overlap_merge_and_a_press_steps_through_them() {
         let (f, t) = frame();
-        let g = |id: &str, time: f64, kind: &str| Ghost { id: id.into(), layer: "B".into(), time, length: 0.2, kind: kind.into(), ..Default::default() };
+        let g = |id: &str, time: f64, kind: &str| Ghost {
+            id: id.into(),
+            layer: "B".into(),
+            time,
+            length: 0.2,
+            kind: kind.into(),
+            ..Default::default()
+        };
         let r = Review {
-            ghosts: vec![g("a", 3., "pause"), g("b", 3.05, "filler"), g("c", 3.1, "pause"), g("d", 4., "pause")],
+            ghosts: vec![
+                g("a", 3., "pause"),
+                g("b", 3.05, "filler"),
+                g("c", 3.1, "pause"),
+                g("d", 4., "pause"),
+            ],
             ..Default::default()
         };
         let ms = markers(&f, &r, &Looking::default());
-        assert_eq!(ms.iter().map(|m| m.cuts.len()).collect::<Vec<_>>(), vec![3, 1]);
+        assert_eq!(
+            ms.iter().map(|m| m.cuts.len()).collect::<Vec<_>>(),
+            vec![3, 1]
+        );
         assert!((ms[0].x - 505.).abs() < 1e-9, "at its cuts' middle");
         let ops = ops(&f, &r, &Looking::default(), false, &t);
         let pins: Vec<&Op> = ops.iter().filter(|o| o.shape == "cut-pin").collect();
         assert_eq!(pins.len(), 2, "merged, not stacked");
         for w in pins.windows(2) {
-            assert!(w[1].bounds.x - (w[0].bounds.x + w[0].bounds.width) >= 0., "no overlap");
+            assert!(
+                w[1].bounds.x - (w[0].bounds.x + w[0].bounds.width) >= 0.,
+                "no overlap"
+            );
         }
         assert_eq!(pins[0].id, "ghost:a", "a press opens its first");
         assert_eq!(pins[0].detail["count"], json!(3));
-        assert_eq!(pins[0].detail["tint"], json!(kind_color("pause", &t)), "a mix: the quiet grey");
-        assert_eq!(pins[0].detail["tooltip"], json!("3 cuts here: Pause, Filler"));
+        assert_eq!(
+            pins[0].detail["tint"],
+            json!(kind_color("pause", &t)),
+            "a mix: the quiet grey"
+        );
+        assert_eq!(
+            pins[0].detail["tooltip"],
+            json!("3 cuts here: Pause, Filler")
+        );
         let count = ops.iter().find(|o| o.id == "ghost-count:a").unwrap();
         assert_eq!(count.text.as_deref(), Some("3"));
         // Open, it stays one marker and the next press steps on; past its
         // last cut a press closes it (the open cut is answered).
         for (open, next) in [("a", "b"), ("b", "c"), ("c", "c")] {
-            let looking = Looking { hover: None, open: Some(open.into()) };
+            let looking = Looking {
+                hover: None,
+                open: Some(open.into()),
+            };
             let ms = markers(&f, &r, &looking);
             assert_eq!(ms.len(), 2, "never splits when one of its cuts opens");
             assert_eq!(ms[0].next(Some(open)), next);
@@ -963,7 +1077,10 @@ mod tests {
         let mut r = review();
         join(&mut f, &r);
         let before = name(&f, "A");
-        assert!(before.x < 400. && before.x + before.width > 400., "the run's name crosses the cut");
+        assert!(
+            before.x < 400. && before.x + before.width > 400.,
+            "the run's name crosses the cut"
+        );
         let reach = f.strip_gap / 2. + f.ops.iter().find(|o| o.id == "clip:B").unwrap().radius;
         // Room before the cut: the name ends before its gap.
         clear_names(&mut f, &r, &Looking::default());
@@ -997,7 +1114,11 @@ mod tests {
         let ops = ops(&f, &r, &open, true, &t);
         let half = f.strip_gap / 2.;
         let slab = ops.iter().find(|o| o.id == "ghost-body:short").unwrap();
-        assert_eq!((slab.bounds.x, slab.bounds.width), (240. + half, FOLD_LEAST - 2. * half), "a 5 pt cut opens readable");
+        assert_eq!(
+            (slab.bounds.x, slab.bounds.width),
+            (240. + half, FOLD_LEAST - 2. * half),
+            "a 5 pt cut opens readable"
+        );
         let text = ops.iter().find(|o| o.id == "ghost-text:short").unwrap();
         assert_eq!(text.text.as_deref(), Some("Pause"));
         // The name the room crossed starts after it, whole.
@@ -1008,7 +1129,10 @@ mod tests {
         assert_eq!(slab.detail["top"], piece.detail["top"]);
         assert_eq!(slab.detail["bottom"], piece.detail["bottom"]);
         assert!((slab.opacity - piece.opacity * GHOST_ALPHA).abs() < 1e-9);
-        assert_eq!(slab.detail["stripEdges"], json!([240. + half, 240. + FOLD_LEAST - half]));
+        assert_eq!(
+            slab.detail["stripEdges"],
+            json!([240. + half, 240. + FOLD_LEAST - half])
+        );
         assert!(slab.detail["joined"].is_null(), "its own rounded ends");
     }
 

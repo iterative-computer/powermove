@@ -339,7 +339,12 @@ fn fade_end(line: &NSTextField, cut: bool) {
         crate::native::mask_stop(&NSColor::clearColor()),
     );
     unsafe {
-        fade.setColors(Some(&NSArray::from_retained_slice(&[ink.clone(), ink, clear.clone(), clear])));
+        fade.setColors(Some(&NSArray::from_retained_slice(&[
+            ink.clone(),
+            ink,
+            clear.clone(),
+            clear,
+        ])));
     }
     let from = ((size.width - FADE) / size.width.max(1.)).clamp(0., 1.);
     fade.setLocations(Some(&NSArray::from_retained_slice(
