@@ -195,19 +195,57 @@ pub struct Point {
     /// Local time at which the clip stops sounding (its duration, or where
     /// its source ends), for the fade out.
     pub audible: f64,
+    /// Seconds the clip sounds before its start and past its end (half of
+    /// an overlap at a join, see [`overlap`]), faded across twice that
+    /// with equal power instead of `fade_in`/`fade_out`.
+    pub lead: f64,
+    pub tail: f64,
+}
+
+/// The overlap at a clip's in and out edges (layer content `audioOverlapIn`
+/// / `audioOverlapOut` on a video's sound, `overlapIn` / `overlapOut` on an
+/// audio layer): seconds, centred on the edge, that the sound either side
+/// of a cut plays together, one fading in as the other fades out with equal
+/// power, so a room's noise or tone carries across the join instead of
+/// dipping. Returns its halves (lead, tail): how far the clip sounds past
+/// each edge. Static values only, each at most `MAX_OVERLAP`.
+pub fn overlap(kind: VoiceKind, d: Option<&Node>) -> (f64, f64) {
+    let (a, b) = match kind {
+        VoiceKind::Audio => ("overlapIn", "overlapOut"),
+        VoiceKind::Embedded => ("audioOverlapIn", "audioOverlapOut"),
+    };
+    let half = |k: &str| {
+        static_number(node::member(d, k))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |v| v.min(MAX_OVERLAP) / 2.0)
+    };
+    // Never before the source's start.
+    let trim = static_number(node::member(d, "trim")).filter(|t| t.is_finite()).unwrap_or(0.0).max(0.0);
+    (half(a).min(trim), half(b))
+}
+/// The longest overlap at an edge (seconds).
+pub const MAX_OVERLAP: f64 = 0.2;
+/// Equal-power gain at `x` (0..1) through a fade.
+#[inline]
+pub fn equal_power(x: f64) -> f64 {
+    (x.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2).sin()
 }
 
 impl Point {
     /// `min(entering, leaving)` at a local time (`gainAt`).
     #[inline]
     pub fn fade(&self, local: f64) -> f64 {
-        let local = local.clamp(0.0, self.audible.max(0.0));
-        let entering = if self.fade_in > 0.0 {
+        let local = local.clamp(-self.lead, self.audible.max(0.0) + self.tail);
+        let entering = if self.lead > 0.0 {
+            equal_power((local + self.lead) / (2.0 * self.lead))
+        } else if self.fade_in > 0.0 {
             (local / self.fade_in).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let leaving = if self.fade_out > 0.0 {
+        let leaving = if self.tail > 0.0 {
+            equal_power((self.audible + self.tail - local) / (2.0 * self.tail))
+        } else if self.fade_out > 0.0 {
             ((self.audible - local) / self.fade_out).clamp(0.0, 1.0)
         } else {
             1.0
@@ -371,9 +409,16 @@ impl<'d> Walk<'_, 'd> {
             let dur = number(node::member(Some(layer), "dur"), 0.0).max(0.0);
             let mut window = path.window;
             if let Some(offset) = path.offset {
+                // A clip's sound runs past its edges by half of any overlap
+                // there (a linear clip only: `overlap`).
+                let (lead, tail) = match node::to_js_string(node::member(Some(layer), "type")).to_string_lossy().as_str() {
+                    "audio" => overlap(VoiceKind::Audio, node::member(Some(layer), "d")),
+                    "video" => overlap(VoiceKind::Embedded, node::member(Some(layer), "d")),
+                    _ => (0.0, 0.0),
+                };
                 window = (
-                    window.0.max(offset + from),
-                    window.1.min(offset + from + dur),
+                    window.0.max(offset + from - lead),
+                    window.1.min(offset + from + dur + tail),
                 );
                 // Today keeps a negative start (`audioLayers`): a layer
                 // starting before its composition sounds there from the
@@ -1000,7 +1045,14 @@ impl VoicePlan {
             };
             let from = number(node::member(Some(layer), "from"), 0.0);
             let dur = number(node::member(Some(layer), "dur"), 0.0).max(0.0);
-            if !(tau >= from && tau < from + dur) {
+            // The clip's own level sounds past its edges by its overlap's
+            // halves (a linear voice: `overlap`).
+            let (lead, tail) = if k == last && self.offset.is_some() {
+                overlap(self.kind, node::member(Some(layer), "d"))
+            } else {
+                (0.0, 0.0)
+            };
+            if !(tau >= from - lead && tau < from + dur + tail) {
                 out.in_span = false;
             }
             let on = node::member(Some(layer), "on");
@@ -1058,6 +1110,7 @@ impl VoicePlan {
             }
             out.local = tau - from;
             out.audible = dur;
+            (out.lead, out.tail) = (lead, tail);
             match self.kind {
                 VoiceKind::Audio => {
                     out.gain *= finite(&field(ev, "gain")?, 1.0).clamp(0.0, 4.0);

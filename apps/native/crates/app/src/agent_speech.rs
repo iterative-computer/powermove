@@ -26,6 +26,10 @@ use std::{
 /// words said over another voice, and how near (seconds) such a word counts.
 const OVERLAP_FADE: f64 = 0.03;
 const OVERLAP_NEAR: f64 = 0.06;
+/// A join in noise overlaps its two sides with equal power by up to this
+/// (seconds, centred on the join), and by at least `BLEND_MIN` (w249).
+const BLEND: f64 = 0.04;
+const BLEND_MIN: f64 = 0.01;
 const TRANSCRIBE_WAIT: Duration = Duration::from_secs(80);
 const CAPTIONS_WAIT: Duration = Duration::from_secs(60);
 const PAGE_CHARS: usize = 12_000;
@@ -1325,6 +1329,29 @@ impl AgentSpeech {
                         tight.push(json!({"at":range[edge],"crossfade":OVERLAP_FADE,"dipDb":null,"belowDb":null,"overlap":true}));
                         break;
                     }
+                }
+            }
+            // A join in the recording's noise (w249: a street at speaking
+            // level, a room-tone step): where the sound at an edge is noise
+            // (no voice, over the room's quiet), the two sides overlap with
+            // equal power instead of meeting hard, so the noise carries
+            // across. Each side runs on into the cut only while that stays
+            // noise, up to half of `BLEND`.
+            if hold.is_none() && tight.is_empty() {
+                let step = sound.levels.step;
+                let cut_quiet = |s: f64| quiet.get(sound.levels.index(s.max(0.))).copied().unwrap_or(false);
+                let noise = |s: f64| cut_quiet(s) && !sound.quiet.get(sound.levels.index(s.max(0.))).copied().unwrap_or(true);
+                let (s0, s1) = (clip.source(range[0]), clip.source(range[1]));
+                let room = |s: f64, dir: f64| {
+                    let mut h = 0.;
+                    while h < BLEND / 2. - 1e-9 && cut_quiet(s + dir * (h + step / 4.)) {
+                        h = (h + step / 4.).min(BLEND / 2.);
+                    }
+                    h
+                };
+                let h = room(s0, 1.).min(room(s1, -1.)).min((s1 - s0) / 2.);
+                if (noise(s0 + step / 4.) || noise(s1 - step / 4.)) && 2. * h >= BLEND_MIN - 1e-9 {
+                    tight.push(json!({"at":range[1],"crossfade":(2. * h * 1000.).round() / 1000.,"dipDb":null,"belowDb":null,"blend":true}));
                 }
             }
             out.range = range;

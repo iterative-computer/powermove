@@ -357,6 +357,67 @@ fn a_tight_join_is_cut_at_its_dip_and_crossfaded() {
     assert!((after["d"]["trim"]["v"].as_f64().unwrap_or(after["d"]["trim"].as_f64().unwrap_or(0.)) - 4.0105).abs() < 1e-9, "{after}");
 }
 
+/// A gate that found the cut's edges in the recording's noise (w249): the
+/// join is a blend of 40 ms.
+struct Blend;
+impl Speech for Blend {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn gate_cut(&self, _: &FrozenProject, args: &Value) -> Option<Value> {
+        let r = &args["ranges"][0];
+        let (a, b) = (r[r.as_array()?.len() - 2].as_f64()?, r[r.as_array()?.len() - 1].as_f64()?);
+        Some(json!({"ranges": [[a, b]], "snapped": [], "held": [],
+            "tight": [{"at": b, "crossfade": 0.04, "dipDb": null, "belowDb": null, "blend": true}]}))
+    }
+}
+
+/// A join in noise, cut through a script: the two pieces overlap their
+/// sound by 40 ms with equal power (the piece before plays on 20 ms past
+/// the join, the piece after starts 20 ms early: `audioOverlapOut` /
+/// `audioOverlapIn`, which the mixer plays) instead of fading out and in,
+/// the cut's record says so, and restoring the cut heals the clip with no
+/// overlap left at the old join.
+#[test]
+fn a_join_in_noise_overlaps_its_sides_and_restore_heals_it() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Blend));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let out = ok(s.call(
+        "run_script",
+        json!({"script": "return await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2, end: 3, kind: \"pause\", reason: \"dead air\" }]);"}),
+    ));
+    assert_eq!(out["ok"], true, "{out}");
+    ok(s.call("finish_session", json!({"commit":true})));
+    let layers = f.read()["layers"].as_array().unwrap().clone();
+    let num = |l: &Value, key: &str| l["d"][key]["v"].as_f64().or(l["d"][key].as_f64());
+    let before = layers.iter().find(|l| l["id"] == "clip").unwrap();
+    let after = layers.iter().find(|l| l["id"] != "clip" && l["type"] == "video").unwrap();
+    assert_eq!(num(before, "audioOverlapOut"), Some(0.04), "{before}");
+    assert_eq!(num(after, "audioOverlapIn"), Some(0.04), "{after}");
+    for (l, key) in [(before, "audioFadeOut"), (after, "audioFadeIn"), (before, "audioOverlapIn"), (after, "audioOverlapOut")] {
+        assert_eq!(num(l, key), None, "{key}: {l}");
+    }
+    assert_eq!(after["cuts"][0]["tight"]["blend"], true, "{after}");
+    assert_eq!(after["cuts"][0]["tight"]["overlap"], 0.04, "{after}");
+    let mut s = f.session();
+    let restored = ok(s.call(
+        "run_script",
+        json!({"script": "const c = (await pm.cuts.list())[0]; return await pm.cuts.restore(c.id);"}),
+    ));
+    assert_eq!(restored["ok"], true, "{restored}");
+    ok(s.call("finish_session", json!({"commit":true})));
+    let layers = f.read()["layers"].as_array().unwrap().clone();
+    let videos: Vec<&Value> = layers.iter().filter(|l| l["type"] == "video").collect();
+    assert_eq!(videos.len(), 1, "{layers:?}");
+    assert_eq!(num(videos[0], "audioOverlapOut"), None, "{}", videos[0]);
+    assert_eq!(num(videos[0], "audioOverlapIn"), None, "{}", videos[0]);
+}
+
 /// Every range held: nothing is cut, and the refusal says why.
 struct AllHeld;
 impl Speech for AllHeld {

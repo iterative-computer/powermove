@@ -592,6 +592,10 @@ pub(crate) struct Shape {
     from: f64,
     dur: f64,
     window: (f64, f64),
+    /// How far the clip sounds before its start and past its end, faded
+    /// with equal power across twice that ([`crate::graph::overlap`]).
+    lead: f64,
+    tail: f64,
     /// The clip's trim (`max(0, finite(trim))`).
     trim: f64,
     stepping: bool,
@@ -733,11 +737,12 @@ impl Shape {
         let from = number(node::member(Some(layer), "from"), 0.0);
         let dur = number(node::member(Some(layer), "dur"), 0.0).max(0.0);
         let natural_start = offset + from;
-        window = (
-            window.0.max(natural_start),
-            window.1.min(natural_start + dur),
-        );
         let d = node::member(Some(layer), "d");
+        let (lead, tail) = if plan.offset.is_some() { crate::graph::overlap(plan.kind, d) } else { (0.0, 0.0) };
+        window = (
+            window.0.max(natural_start - lead),
+            window.1.min(natural_start + dur + tail),
+        );
         let trim_node = node::member(d, "trim");
         let trim = if plan.kind == VoiceKind::Embedded && is_property(trim_node) {
             // audioLayers freezes embedded trim with the original video at
@@ -793,6 +798,8 @@ impl Shape {
             from,
             dur,
             window,
+            lead,
+            tail,
             trim,
             stepping,
             precomp_trim_animated,
@@ -817,11 +824,10 @@ impl Shape {
     ) -> Option<(i64, i64)> {
         let trim = trim.unwrap_or(self.trim);
         let layer_start = self.natural_start;
-        let audible = self.dur.max(0.0).min((len as f64 / rate - trim).max(0.0));
-        let start = layer_start.max(self.window.0);
-        let end = (layer_start + self.dur.max(0.0))
+        let start = (layer_start - self.lead).max(self.window.0).max(layer_start - trim);
+        let end = (layer_start + self.dur.max(0.0) + self.tail)
             .min(self.window.1)
-            .min(layer_start + audible);
+            .min(layer_start + (self.dur.max(0.0) + self.tail).min((len as f64 / rate - trim).max(0.0)));
         let (a, b) = (
             a.max((start * rate).floor() as i64 - 1),
             b.min((end * rate).ceil() as i64 + 1),
@@ -992,13 +998,17 @@ impl Shape {
             self.dur
         }
         .max(0.0);
-        let local = local.clamp(0.0, duration);
-        let entering = if fade_in > 0.0 {
+        let local = local.clamp(-self.lead, duration + self.tail);
+        let entering = if self.lead > 0.0 {
+            crate::graph::equal_power((local + self.lead) / (2.0 * self.lead))
+        } else if fade_in > 0.0 {
             (local / fade_in).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let leaving = if fade_out > 0.0 {
+        let leaving = if self.tail > 0.0 {
+            crate::graph::equal_power((duration + self.tail - local) / (2.0 * self.tail))
+        } else if fade_out > 0.0 {
             ((duration - local) / fade_out).clamp(0.0, 1.0)
         } else {
             1.0
@@ -1030,8 +1040,8 @@ impl Clip {
     ) -> Result<Option<Clip>> {
         let layer_start = shape.natural_start;
         let layer_duration = shape.dur.max(0.0);
-        let window_start = layer_start.max(shape.window.0);
-        let window_end = (layer_start + layer_duration).min(shape.window.1);
+        let window_start = (layer_start - shape.lead).max(shape.window.0);
+        let window_end = (layer_start + layer_duration + shape.tail).min(shape.window.1);
         let source_duration = len as f64 / rate;
         // `plan`: the trim as `resolveContent` gives it where the range
         // starts (inside the clip), read once.
@@ -1045,7 +1055,10 @@ impl Clip {
             shape.trim
         };
         let audible = layer_duration.min((source_duration - trim).max(0.0));
-        let clip_end = window_end.min(layer_start + audible);
+        // The overlap's lead never reads before the source's start, its tail
+        // never past its end.
+        let window_start = window_start.max(layer_start - trim);
+        let clip_end = window_end.min(layer_start + (layer_duration + shape.tail).min((source_duration - trim).max(0.0)));
         let start = window_start.max(range.t0);
         let end = clip_end.min(range.t1);
         if end - start <= 1e-4 {
@@ -1072,6 +1085,10 @@ impl Clip {
         }))
     }
 }
+
+/// An overlap's equal-power fade is drawn in this many straight segments
+/// (within 1% of the curve).
+const OVERLAP_SEGMENTS: usize = 8;
 
 /// The gain parameter's timeline for one clip.
 #[derive(Clone, Debug)]
@@ -1108,9 +1125,25 @@ impl Envelope {
             shape.dur
         }
         .max(0.0);
-        let start = local_start.clamp(0.0, full);
-        let end = (start + duration.max(0.0)).clamp(start, full);
+        let start = local_start.clamp(-shape.lead, full + shape.tail);
+        let end = (start + duration.max(0.0)).clamp(start, full + shape.tail);
         let mut times = vec![start, end];
+        // An overlap's equal-power fades, in straight segments.
+        for (a, b, on) in [(-shape.lead, shape.lead, shape.lead > 0.0), (full - shape.tail, full + shape.tail, shape.tail > 0.0)] {
+            if on {
+                for k in 1..OVERLAP_SEGMENTS {
+                    let t = a + (b - a) * k as f64 / OVERLAP_SEGMENTS as f64;
+                    if t > start + 1e-6 && t < end - 1e-6 {
+                        times.push(t);
+                    }
+                }
+                for t in [a, b] {
+                    if t > start + 1e-6 && t < end - 1e-6 {
+                        times.push(t);
+                    }
+                }
+            }
+        }
         if shape.stepping {
             let mut local = start + shape.step;
             while local < end {
@@ -1119,6 +1152,10 @@ impl Envelope {
             }
             times.extend(shape.keys.iter().copied().filter(|&k| k > start && k < end));
         }
+        let (fade_in, fade_out) = (
+            if shape.lead > 0.0 { 0.0 } else { fade_in },
+            if shape.tail > 0.0 { 0.0 } else { fade_out },
+        );
         if fade_in > start + 1e-6 && fade_in < end - 1e-6 {
             times.push(fade_in);
         }

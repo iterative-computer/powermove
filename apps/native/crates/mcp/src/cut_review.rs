@@ -829,7 +829,7 @@ fn same_clip(a: &Value, b: &Value) -> bool {
     let strip = |l: &Value| {
         let mut d = l["d"].clone();
         if let Some(o) = d.as_object_mut() {
-            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain"] {
+            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain", "overlapIn", "overlapOut", "audioOverlapIn", "audioOverlapOut"] {
                 o.remove(key);
             }
         }
@@ -1120,6 +1120,15 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
                 Some(f) => d.insert("audioFadeOut".into(), f.clone()),
                 None => d.remove("audioFadeOut"),
             };
+        }
+        // The healed clip's out edge is the removed piece's: so is its overlap.
+        for key in ["overlapOut", "audioOverlapOut"] {
+            if let Some(d) = s["d"].as_object_mut() {
+                match r["d"].get(key) {
+                    Some(f) => d.insert(key.into(), f.clone()),
+                    None => d.remove(key),
+                };
+            }
         }
         append_records(s, &r);
         merges.push((survivor.as_str().unwrap().to_owned(), removed.as_str().unwrap().to_owned()));

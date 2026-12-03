@@ -974,6 +974,10 @@ fn pieces(
                 } else if let Some(d) = piece["d"].as_object_mut() {
                     d.remove("audioFadeIn");
                 }
+                if let Some(d) = piece["d"].as_object_mut() {
+                    d.remove("overlapIn");
+                    d.remove("audioOverlapIn");
+                }
             }
             if stop < end - 1e-6 {
                 piece["transitionOut"] = Value::Null;
@@ -981,6 +985,10 @@ fn pieces(
                     piece["d"]["fadeOut"] = prop(0.);
                 } else if let Some(d) = piece["d"].as_object_mut() {
                     d.remove("audioFadeOut");
+                }
+                if let Some(d) = piece["d"].as_object_mut() {
+                    d.remove("overlapOut");
+                    d.remove("audioOverlapOut");
                 }
             }
             if piece["editLink"].is_object() {
@@ -1135,7 +1143,7 @@ fn cut(
         .flatten()
         .filter_map(|t| Some((t["at"].as_f64()?, t)))
         .collect();
-    let joins: Vec<Option<f64>> = spans
+    let joins: Vec<Option<(f64, bool)>> = spans
         .iter()
         .zip(described.iter_mut())
         .map(|(&(sa, sb), record)| {
@@ -1153,23 +1161,31 @@ fn cut(
             if t["runIn"] == true {
                 record["tight"]["runIn"] = json!(true);
             }
-            Some(fade)
+            // A join in noise: the sides overlap (equal power) by `fade`.
+            let blend = t["blend"] == true;
+            if blend {
+                record["tight"]["overlap"] = json!(fade);
+                record["tight"]["blend"] = json!(true);
+            }
+            Some((fade, blend))
         })
         .collect();
     for (clip, kept) in &mut cut_layers {
-        let (fade_in, fade_out) = if clip["type"] == "audio" {
-            ("fadeIn", "fadeOut")
-        } else {
-            ("audioFadeIn", "audioFadeOut")
-        };
-        for (&(sa, sb), fade) in spans.iter().zip(&joins) {
-            let Some(fade) = fade else { continue };
+        let audio = clip["type"] == "audio";
+        let (fade_in, fade_out) = if audio { ("fadeIn", "fadeOut") } else { ("audioFadeIn", "audioFadeOut") };
+        let (overlap_in, overlap_out) = if audio { ("overlapIn", "overlapOut") } else { ("audioOverlapIn", "audioOverlapOut") };
+        for (&(sa, sb), join) in spans.iter().zip(&joins) {
+            let Some((fade, blend)) = *join else { continue };
             for (piece, start, stop) in kept.iter_mut() {
+                // A blend overlaps the sides by `fade` (the mixer plays each
+                // on past the join by half, equal power); else each side
+                // fades half of it to the join.
+                let (key_out, key_in, v) = if blend { (overlap_out, overlap_in, fade) } else { (fade_out, fade_in, fade / 2.) };
                 if (*stop - sa).abs() < 1e-6 {
-                    piece["d"][fade_out] = prop(fade / 2.);
+                    piece["d"][key_out] = json!(v);
                 }
                 if (*start - sb).abs() < 1e-6 {
-                    piece["d"][fade_in] = prop(fade / 2.);
+                    piece["d"][key_in] = json!(v);
                 }
             }
         }

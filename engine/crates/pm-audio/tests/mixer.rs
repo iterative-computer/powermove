@@ -961,3 +961,63 @@ fn a_videos_soundtrack_fades_at_a_cuts_join() {
     // The join between B and C has no fades: full level either side.
     assert!((at(0.9995) - full).abs() < 1e-3 && (at(1.0005) - full).abs() < 1e-3);
 }
+
+/// An overlap at a cut's join (`audioOverlapOut` on the piece before,
+/// `audioOverlapIn` on the piece after, seconds): each piece's sound runs on
+/// past the join by half of it, one fading out as the other fades in with
+/// equal power, so noise either side carries across at its level instead of
+/// dipping as two linear fades do. Without it a piece stops at its edge.
+#[test]
+fn an_overlap_carries_noise_across_a_join_at_equal_power() {
+    let dir = temp_dir("join-overlap");
+    let noise = dir.join("noise.wav");
+    // Uncorrelated noise either side (the source at 0–1 s and 2–3 s).
+    let mut x = 12345u64;
+    let samples: Vec<f32> = (0..SR as usize * 3)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.5
+        })
+        .collect();
+    write_wav(&noise, SR, &[samples]);
+    let video = |id: &str, from: f64, d: &str| {
+        layer(id, "video", from, 0.5, &format!(r#"{{"asset":"noise","embeddedAudio":true{d}}}"#), "")
+    };
+    let rms = |out: &[Vec<f32>], a: f64, b: f64| {
+        let s = &out[0][(a * SR as f64) as usize..(b * SR as f64) as usize];
+        (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt()
+    };
+    let rig = Rig::new(&[("noise", &noise)]);
+    let mix = |a: &str, b: &str| {
+        let doc = project(
+            30.0,
+            1.0,
+            &[video("A", 0.0, &format!(r#","trim":0.25{a}"#)), video("B", 0.5, &format!(r#","trim":2.0{b}"#))],
+            &[],
+            "",
+        );
+        let mut m = rig.mixer(doc, "C", MixFormat::stereo(SR));
+        rig.render(&mut m, 0, SR as i64, 1024)
+    };
+    // 40 ms overlap: 20 ms each side of the join at 0.5 s.
+    let blended = mix(r#","audioOverlapOut":0.04"#, r#","audioOverlapIn":0.04"#);
+    let level = rms(&blended, 0.1, 0.4);
+    for (a, b) in [(0.48, 0.49), (0.49, 0.5), (0.5, 0.51), (0.51, 0.52)] {
+        let r = rms(&blended, a, b);
+        assert!((r / level - 1.).abs() < 0.12, "{a}–{b}: {r} vs {level}");
+    }
+    // Both sources play in the overlap: the piece before runs on past the
+    // join (its source continues from 0.75 s), the piece after starts early.
+    let a_only = mix(r#","audioOverlapOut":0.04"#, r#","audioGain":0"#);
+    assert!(rms(&a_only, 0.505, 0.515) > level * 0.3, "the piece before sounds past the join");
+    assert!(rms(&a_only, 0.525, 0.6) < level * 0.01, "and stops at the overlap's end");
+    let b_only = mix(r#","audioGain":0"#, r#","audioOverlapIn":0.04"#);
+    assert!(rms(&b_only, 0.485, 0.495) > level * 0.3, "the piece after sounds before the join");
+    assert!(rms(&b_only, 0.4, 0.475) < level * 0.01, "and not before the overlap");
+    // Two linear fades of 20 ms each dip at the join; a plain cut has no
+    // overlap: the piece before is silent past its edge.
+    let faded = mix(r#","audioFadeOut":0.02"#, r#","audioFadeIn":0.02"#);
+    assert!(rms(&faded, 0.49, 0.51) < level * 0.75, "fades out and in dip: {}", rms(&faded, 0.49, 0.51));
+    let cut = mix("", r#","audioGain":0"#);
+    assert!(rms(&cut, 0.501, 0.52) < level * 0.01);
+}
