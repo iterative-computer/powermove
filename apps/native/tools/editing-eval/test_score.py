@@ -181,6 +181,18 @@ class CutsAndTime(unittest.TestCase):
         self.assertEqual(c["fillers"]["total"], 0)  # the filler lies outside this reel
 
 
+class Selection(unittest.TestCase):
+    def test_scope_and_cuts_outside_it(self):
+        # Tighten "here" = 3.5-9 s: part of the pause before "so" is cut (inside); cutting the filler at 0.5 s is outside.
+        c = run(doc([(0.0, 3.6), (3.9, 8.8)]), scope="3.5:9")
+        self.assertEqual((c["scope"], c["cutsOutsideScope"]), ([3.5, 9.0], 0))
+        self.assertEqual(c["fillers"]["total"], 0)
+        c = run(doc([(0.95, 3.6), (3.9, 8.8)]), scope="3.5:9")
+        self.assertEqual(c["cutsOutsideScope"], 0)  # a trimmed head is not a join
+        c = run(doc([(0.0, 0.45), (0.85, 3.6), (3.9, 8.8)]), scope="3.5:9")
+        self.assertEqual(c["cutsOutsideScope"], 1)
+
+
 class RunLog(unittest.TestCase):
     def test_failed_calls_and_wall_time(self):
         with tempfile.TemporaryDirectory() as d:
