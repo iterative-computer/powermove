@@ -291,7 +291,7 @@ declare namespace pm {
 
   // #topic captions
   namespace captions {
-    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. No cue runs across a cut. The captions are placed clear of the faces and insets in the footage, inside the safe zone (below the face first; `placed`, `band`, `moved` say where), and come down in size until every cue's longest word fits the column with its highlight (`fit`). Corrections made earlier in this agent run (pm.captions.edit, pm.captions.corrections()) apply too (`replace: false` skips them), and a name written two ways takes one form (`names`). */
+    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. No cue runs across a cut. Placed below the face and clear of insets, in the safe zone (`placed`, `band`), shrunk until every word fits with its highlight (`fit`); this run's corrections apply too (`replace: false` skips them); names keep one spelling. */
     function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
@@ -299,12 +299,12 @@ declare namespace pm {
     function cues(layer: LayerId): Promise<Cue[]>;
     /** Restyle captions: a preset and/or overrides. */
     function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
-    /** Edit cues: replace, insert, update, delete, merge, split, move or import. A cue's text updated by hand is kept as a correction (heard → said) for the next generate in this agent run. */
+    /** Edit cues: replace, insert, update, delete, merge, split, move or import. Text updated by hand is kept as a correction for the next generate. */
     function edit(layer: LayerId, edit: CaptionEdit): Promise<void>;
-    /** The spelling corrections made to captions in this agent run (heard → said): pass them as `replace`, or let generate apply them. */
-    function corrections(): Promise<{ [heard: string]: string }>;
-    /** Whether every cue fits the column at the layer's size, highlight and all: the size it fits at and the widest word. */
-    function fit(layer: LayerId): Promise<{ fits: boolean; size: number; fitsAt: number; column: number; longest: string; word?: string }>;
+    /** This run's caption corrections, heard → said. */
+    function corrections(): Promise<Replace>;
+    /** Whether every cue fits the column, highlight and all, and the size it fits at. */
+    function fit(layer: LayerId): Promise<CaptionFit>;
     /** The captions as SRT or WebVTT text. */
     function exportText(layer: LayerId, format: "srt" | "vtt"): Promise<string>;
   }
@@ -314,7 +314,7 @@ declare namespace pm {
     /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, thumbnails, and shots with a frame each when asked (shots: true; seconds of decoding). Runs in parallel; a second call on the same files answers at once. A long transcript with dialogue can pass the 16 KB a script returns: return the parts you need, or pm.media.words for compact words (pm.result reads an oversized return). */
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
     /** The dialogue read of one asset in one return (understand's `dialogue: true` has the full read): words as [i, text, start, end, speaker?] tuples (speaker with two voices or more), sentences as `lines` ([first word, start, end, text]), and gaps, fillers, restarts and cues by word index. Indices are the ones tighten's `cuts` take. */
-    function dialogue(asset: MediaId, options?: { compact?: true; cursor?: number }): Promise<DialogueCompact>;
+    function dialogue(asset: MediaId, options?: DialogueOpts): Promise<DialogueCompact>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
@@ -323,7 +323,7 @@ declare namespace pm {
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
     function waveform(source: MediaSource, options?: WaveformOptions): Promise<Waveform>;
-    /** The transcript's words as compact `[i, text, start, end]` tuples, each with its index first (times to the millisecond; a clip's in composition seconds): about 30 bytes a word, small enough to return whole or keep in pm.state. `dialogue: true` reads the asset's dialogue words instead (the transcript's plus those recovered from its holes; source seconds; `i` is the index tighten's cuts take), each with its speaker last. start/end narrow it; every word keeps its index. */
+    /** The transcript's words as compact `[i, text, start, end]` tuples, index first (ms; a clip's in composition seconds), small enough to return or keep in pm.state. `dialogue: true`: the asset's dialogue words (source seconds; `i` is what tighten's cuts take), speaker last. start/end narrow it. */
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
@@ -373,8 +373,8 @@ declare namespace pm {
   namespace look {
     /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
     function frames(times: readonly Seconds[], options?: FramesOpts): Promise<FrameHandle[]>;
-    /** A join card: one image of the levels a second either side of a join as it plays, the cut marked, the words on their times (one the edge cuts into in red) and what listening heard there (listen: false skips listening). `at` is the join's composition time, or a cut id. pm.review({ listen: true }) puts one first in each heard-join finding's frames. */
-    function join(at: Seconds | string, options?: { listen?: boolean }): Promise<FrameHandle>;
+    /** A join card (at: composition time or cut id): levels ±1 s, the cut, the words on their times (one cut into in red) and what listening heard. */
+    function join(at: Seconds | string, options?: Listen): Promise<FrameHandle>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: SheetOpts): Promise<FrameHandle>;
     /** Decoded source frames of a clip or asset at up to 8 times. */
@@ -833,6 +833,14 @@ interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readon
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
 /** `fromEdit: true`: caption the edit as it plays (every piece's kept words from the dialogue read, in composition time; clips may be []); run it after the cuts, nothing to remap. `avoidInsets: false` leaves the captions where the style puts them instead of clear of a picture-in-picture inset. */
+/** heard → said */
+type Replace = { [heard: string]: string };
+/** pm.captions.fit: whether every cue fits the column at the layer's size (`size`), the size it fits at, and the widest word. */
+interface CaptionFit { fits: boolean; size: number; fitsAt: number; column: number; longest: string; word?: string }
+/** listen: false draws the join without hearing it again. */
+interface Listen { listen?: boolean }
+/** compact: one return's worth; cursor: the word index a page starts at (the last page's nextCursor). */
+interface DialogueOpts { compact?: true; cursor?: number }
 interface CaptionGen { style?: CaptionPreset; maxWords?: number; /** heard → said; false skips this run's earlier corrections */ replace?: { [heard: string]: string } | false; fromEdit?: boolean; avoidInsets?: boolean }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }

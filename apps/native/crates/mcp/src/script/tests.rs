@@ -215,8 +215,9 @@ fn the_overview_example_type_checks() {
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());
-    // Main was already at 16.1k before pm.ui (w216) added its ~0.5k.
-    assert!(text.len() < 17_000, "{}", text.len());
+    // Main was already at 16.1k before pm.ui (w216) added its ~0.5k, and
+    // at 16.95k before pm.look.join and pm.captions.fit / corrections (w232).
+    assert!(text.len() < 17_200, "{}", text.len());
     for expected in [
         "Color:",
         "colorWheels — Lift",

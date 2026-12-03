@@ -501,7 +501,8 @@ return { r, listed, back, after: await pm.cuts.list() };
 
 /// A filler said between two words with no air around them goes alone: its
 /// own word no longer holds the edges off it, so they never walk out
-/// through the words either side.
+/// through the words either side (by under 15 ms, a word's tail, where the
+/// next whole frame would play more of the filler: w232).
 #[test]
 fn a_filler_between_touching_words_takes_only_itself() {
     let f = Fixture::new();
@@ -515,7 +516,7 @@ fn a_filler_between_touching_words_takes_only_itself() {
     ));
     let cut = r["clip"]["cut"][0].clone();
     let (a, b) = (cut[0].as_f64().unwrap(), cut[1].as_f64().unwrap());
-    assert!(a >= 1.64 - 1e-6 && b <= 2.12 + 1e-6, "{cut}");
+    assert!(a >= 1.64 - 0.015 && b <= 2.12 + 1e-6, "{cut}");
     assert!(b - a > 0.4, "{cut}");
 }
 

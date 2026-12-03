@@ -667,8 +667,9 @@ pub(crate) fn timing_hand_edited(l: &Value) -> bool {
 /// frame left at its end (unless a word is there), so the pieces stay on
 /// the composition's frames. `taken` are the words the cuts themselves take:
 /// when running on to the next whole frame would play more of the first of
-/// them than stopping a frame earlier clips off the kept words, the piece
-/// stops a frame earlier (w232: a reel's cut started 35 ms into "Blood").
+/// them than stopping a frame earlier clips off the kept words, and that
+/// clip is under 15 ms (a word's tail, never its sound), the piece stops a
+/// frame earlier (w232: a reel's cut started 35 ms into "Blood").
 pub fn cut_spans(
     ranges: &[(f64, f64)],
     words: &[(f64, f64)],
@@ -756,7 +757,8 @@ pub fn cut_spans_taking(
             let up = kept + frames / fps;
             let down = kept + (frames - 1.) / fps;
             let plays = covered(taken, qa, up);
-            if plays > TOUCH && covered(&words, down, qa) < plays {
+            let clips = covered(&words, down, qa);
+            if plays > TOUCH && clips < plays && clips <= 0.015 {
                 frames -= 1.;
             }
         }
