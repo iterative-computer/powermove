@@ -1584,14 +1584,20 @@ impl McpSession {
                     let gate = (args["operation"] == "cut")
                         .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
                         .flatten();
+                    // Every range held: nothing changes, and the answer says
+                    // why for each (a held range is an outcome, not a failure).
                     if let Some(gate) = &gate
                         && gate["ranges"].as_array().is_some_and(|r| r.is_empty())
                     {
-                        return Err(Error::invalid(format!(
-                            "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s. held: {}",
-                            gate["held"]
-                        )));
-                    }
+                        Some(crate::video::Plan {
+                            body: crate::media::body(&p, &p)?,
+                            clip: json!({"layerId": args["layerId"], "pieceIds": [args["layerId"]], "cut": [],
+                                "removedSeconds": 0, "cutIds": [], "compositionDuration": p["dur"],
+                                "held": gate["held"], "snapped": gate.get("snapped").cloned().unwrap_or(json!([])),
+                                "edges": gate.get("edges").cloned().unwrap_or(json!([])),
+                                "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
+                        })
+                    } else {
                     // Without the gate a cut removes exactly the ranges asked
                     // (PM-768: the app's transcript words once grew cuts).
                     let cut = gate.as_ref().map(|gate| {
@@ -1619,6 +1625,7 @@ impl McpSession {
                         }
                     }
                     Some(plan)
+                    }
                 } else {
                     None
                 };

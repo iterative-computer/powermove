@@ -159,6 +159,59 @@ fn every_cut_is_recorded_with_kind_reason_words_and_check() {
     );
 }
 
+/// Ranges of different kinds that meet become one cut whose record keeps
+/// each one's kind, reason and words (`parts`), and restores as one.
+#[test]
+fn ranges_that_meet_keep_their_own_kinds_in_one_record() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0], [3.0, 3.4]],
+        "notes":[{"kind":"aside","reason":"to the crew","words":"is it on"},{"kind":"filler","reason":"um","words":"um"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    let parts: Vec<_> = cuts[0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["kind"].as_str().unwrap(), p["words"].as_str().unwrap()))
+        .collect();
+    assert_eq!(parts, vec![("aside", "is it on"), ("filler", "um")]);
+    assert_eq!(cuts[0]["reason"], "aside: to the crew; filler: um");
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":cuts[0]["id"]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_eq!(f.videos(), vec![(0., 10., 1.)]);
+}
+
+/// Revising a cut by hand (a trim that takes a little more, then
+/// record_cut again) updates its one record in place, and the list reads
+/// the media the join leaves out now.
+#[test]
+fn a_revised_cut_keeps_one_record_that_follows_the_trim() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0]],
+        "notes":[{"kind":"filler","reason":"um","words":"um"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let tail = f.read()["layers"].as_array().unwrap().iter()
+        .find(|l| l["type"] == "video" && l["from"].as_f64() == Some(2.0)).unwrap()["id"].as_str().unwrap().to_owned();
+    // Take 0.2 s more after the join: the later piece starts later in its media.
+    ok(s.call("edit_video", json!({"operation":"trim","layerId":tail,"start":2.2,"end":9.0})));
+    ok(s.call("edit_layer_strips", json!({"operation":"move","layerIds":[tail],"delta":-0.2})));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_eq!(src(&cuts[0]), [3.0, 4.2], "{cuts:?}");
+    ok(s.call("edit_video", json!({"operation":"record_cut","layerId":tail,"notes":[{"kind":"filler","reason":"um and the breath","words":"um"}]})));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_eq!(cuts[0]["reason"], "um and the breath");
+    assert_eq!(src(&cuts[0]), [3.0, 4.2]);
+}
+
 /// A cut that runs to the clip's end is recorded on the last piece ("out").
 #[test]
 fn a_cut_to_the_clips_end_is_recorded_on_the_piece_before_it() {

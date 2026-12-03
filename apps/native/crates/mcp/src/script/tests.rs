@@ -329,3 +329,19 @@ fn every_pm_call_a_skill_names_is_declared() {
     }
     assert!(checked > 40, "{checked} calls checked");
 }
+
+/// Every documented name is a topic: a namespace, a function or a type.
+#[test]
+fn types_take_any_declared_name() {
+    for (name, expected) in [
+        ("skills", "function read(name: string): string;"),
+        ("review", "function review("),
+        ("pm.cuts", "function restore(id: CutId)"),
+        ("TightenOptions", "interface TightenOptions"),
+        ("timeline.tighten", "function tighten(clip: LayerId"),
+    ] {
+        let text = topic(&builtin(), name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(text.contains(expected), "{name}\n{text}");
+    }
+    assert!(topic(&builtin(), "nosuchthing").is_err());
+}

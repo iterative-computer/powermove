@@ -902,3 +902,35 @@ fn tighten_and_review_read_the_dialogue_words() {
     assert!(num(&cut[0]["source"][1]) > 5.0 && num(&cut[0]["source"][1]) < 5.30, "{r}");
     assert_eq!(r["inWord"], json!([]), "{r}");
 }
+
+/// A cut over two clips where one clip's range is held answers with every
+/// range once: the other clip's cut, and the held one (no failed call).
+#[test]
+fn a_cut_over_clips_answers_for_every_range() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Holds));
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.split(clip, 5);\n\
+         return await pm.timeline.cut([[2, 3], [6, 6.5]]);",
+    );
+    assert_eq!(r["cuts"], 1, "{r}");
+    assert_eq!(r["held"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!((num(&r["held"][0]["range"][0]), num(&r["held"][0]["range"][1])), (6., 6.5), "{r}");
+}
+
+/// A sequence longer than the composition grows it; review checks loudness
+/// against the target the mix was set to and says which target it used.
+#[test]
+fn sequence_grows_the_composition() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         const tail = await pm.timeline.split(clip, 6);\n\
+         await pm.timeline.sequence([clip, tail], { at: 0, gap: 1 });\n\
+         return (await pm.project.state()).composition.duration;",
+    );
+    assert!((num(&r) - 12.5).abs() < 1e-6, "{r}");
+}

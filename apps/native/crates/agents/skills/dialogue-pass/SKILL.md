@@ -27,12 +27,13 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
 
 ## How
-- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { transcript: { words: dialogue.words }, cuts, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`. Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); dead air of 1 s or more comes down to `leave` on its own, and `pauses: [{ after, leave }]` sets a particular pause.
-- A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays.
+- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { cuts, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`. It reads the dialogue words itself (the same indices and edges as `dialogue.words`). Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); dead air of 1 s or more comes down to `leave` on its own, and `pauses: [{ after, leave }]` sets a particular pause. Tighten only cuts; it punches in only when asked (`punchIn`, the punch-in skill).
+- Cuts that meet (an aside, then a retake, then a filler) become one join; each keeps its own kind and reason (`parts`).
+- A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays. A group with `confidence: "low"` is a repeat that may be deliberate (a clarification, emphasis): read the sentence and cut it only if it is a stumble, with `check: "unsure"`.
 - When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
 - Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
-- What tighten couldn't place safely comes back in `review` with the measurement: settle each one, or leave it and say so.
-- A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way.
+- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now): cut there with `pm.timeline.cut`, or, when you mean to cut through the sound, pass `exact: true` on that cut (the result reports the level at each edge). Settle each one, or leave it and say so.
+- A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way. To take out a stretch exactly and close up, `pm.timeline.rippleDelete({ start, end, kind, reason })`; the composition shortens with it. Don't rebuild cuts from split, remove and move.
 
 ## Check
 - `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.

@@ -503,7 +503,8 @@ interface Review {
   /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
   joins: Join[];
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
-  loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null };
+  /** target: the loudness checked against, from `targetFrom`: the rubric asked for, the target this composition's mix was set to (mixLoudness), or the default -16 LUFS. */
+  loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null; target: number; targetFrom: "asked" | "mix" | "default" };
 }
 interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: string[]; after: string[] }
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
@@ -598,6 +599,8 @@ interface CutResult {
   held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string;
     /** The same range in source seconds (stable across cuts), and in composition time now that every cut has closed up. */
     source: [Seconds | null, Seconds | null]; atSource: Seconds | null; now: [Seconds, Seconds]; atNow: Seconds; quietNow: [Seconds | null, Seconds | null] }[];
+  /** Ranges (or parts of them) not attempted, and why: under a frame, or no clip plays there. */
+  skipped?: { range: [Seconds, Seconds]; why: string }[];
   /** Exact ranges: the measured level at each edge (composition seconds before the cut), whether it is quiet, and what sounds there. */
   edges?: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; db: number; quiet: boolean; sounding: string | null }[];
 }

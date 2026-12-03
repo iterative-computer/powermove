@@ -200,18 +200,20 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
         });
     }
     let fps = project["fps"].as_f64().unwrap_or(30.);
-    let duration = project["dur"].as_f64().unwrap_or(10.);
+    let length = std::cell::Cell::new(project["dur"].as_f64().unwrap_or(10.));
     let frame = |key: &str, default: Option<f64>, negative: bool| -> Result<f64> {
         let n = a[key]
             .as_f64()
             .or(default)
             .ok_or_else(|| Error::invalid(format!("{key} is required")))?;
+        let duration = length.get();
         if n < if negative { -duration } else { 0. } || n > duration {
             return Err(Error::invalid(format!("Invalid {key}")));
         }
         Ok((n * fps).round() / fps)
     };
     let fit = |l: &Value, start: f64| -> Result<()> {
+        let duration = length.get();
         if start < -1e-7 || start + dur(l) > duration + 1e-7 {
             // Name the strip and where it would land, so the fix is clear.
             Err(Error::invalid(format!(
@@ -340,6 +342,26 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
             } else {
                 0.
             };
+            // A sequence longer than the composition grows it to fit.
+            if operation == "sequence" {
+                let mut end = at;
+                for (k, l) in selected.iter().enumerate() {
+                    end = if k == 0 { at } else { ((end + gap) * fps).round() / fps } + dur(l);
+                }
+                if end > length.get() + 1e-7 {
+                    length.set(end);
+                    cmds.push(
+                        pm_kernel::CompCommand::Set {
+                            patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                                duration: Some(end),
+                                ..Default::default()
+                            }),
+                        }
+                        .into(),
+                    );
+                    result["compositionDuration"] = json!((end * 1000.).round() / 1000.);
+                }
+            }
             for l in selected {
                 let start = if operation == "align" && a["edge"] == "end" {
                     at - dur(l)

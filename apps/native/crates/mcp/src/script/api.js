@@ -792,6 +792,7 @@
       }
       let measured = await measureMix(o);
       if (o.target === undefined) return measured;
+      safeStateSet(`__loudness_target:${currentCompId()}`, o.target);
       if (measured.integratedLufs === null) return { ...measured, adjusted: false };
       const ceiling = o.maxTruePeakDb ?? -1;
       const mayLimit = o.limit !== false;
@@ -863,7 +864,13 @@
 
     const cutEdit = async (ranges, o) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => e - s >= 1 / fps);
+      // Every range asked for comes back once: cut, held (with why) or skipped (with why).
+      const skipped = [];
+      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => {
+        if (e - s >= 1 / fps) return true;
+        skipped.push({ range: [s, e], why: "under one frame once kept off the words around it" });
+        return false;
+      });
       const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
       const byClip = new Map();
       for (const { s, e, note } of pieces) {
@@ -880,6 +887,7 @@
               .filter((x) => x.from > pos + 1e-6 && x.from < e - 1e-6)
               .map((x) => x.from)
               .sort((a, b) => a - b)[0];
+            if (e - pos >= 1 / fps) skipped.push({ range: [pos, nextStart ?? e], why: "no clip plays here" });
             if (nextStart === undefined) break;
             pos = nextStart;
             continue;
@@ -903,7 +911,10 @@
           // not narrow a filler again.
           r = await cutClip(clip.id, mine, o, false);
         } catch (error) {
-          if (/nothing was cut/i.test(String(error))) continue;
+          if (/nothing was cut/i.test(String(error))) {
+            skipped.push(...mine.map((m) => ({ range: [m.start, m.end], why: String(error?.message ?? error).replace(/^.*?Error: /, "") })));
+            continue;
+          }
           throw error;
         }
         removed += r.removed;
@@ -918,7 +929,7 @@
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return { removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}) };
+      return { removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(skipped.length ? { skipped } : {}) };
     };
     const cutClip = async (clip, ranges, o, narrow = true) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
@@ -1138,7 +1149,10 @@
       };
       stampNow([]);
       const base = { removed: 0, cuts: 0, cutIds: [], clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
-      const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.` : "";
+      const keptNote = !shorter.length ? ""
+        : Number.isFinite(deadAir)
+          ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.`
+          : ` Dead air was left as asked (deadAir: false): ${shorter.length} pause${shorter.length === 1 ? "" : "s"} of ${sec(shorter.reduce((n, g) => n + g, 0))} s stay.`;
       const reviewNote = () => (review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "");
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote()}${audioNote}` };
@@ -1354,7 +1368,12 @@
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.review({ ...o, composition: undefined }));
       }
-      const rubric = { loudnessLufs: -16, loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}) };
+      // The loudness target: the one asked for (rubric), else the one this
+      // composition's mix was set to (pm.audio.mixLoudness), else -16 LUFS.
+      const mixed = safeStateGet(`__loudness_target:${currentCompId()}`);
+      const targetFrom = typeof o.rubric?.loudnessLufs === "number" ? "asked" : typeof mixed === "number" ? "mix" : "default";
+      const rubric = { loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}), loudnessLufs: o.rubric?.loudnessLufs ?? (typeof mixed === "number" ? mixed : -16) };
+      const targetSays = { asked: "the target asked for", mix: "the target the mix was set to", default: "the usual target for online video (pass rubric.loudnessLufs for another)" }[targetFrom];
       const t = call("get_timeline", { limit: 500 });
       const fps = t.fps ?? 30;
       const compDur = t.duration ?? 0;
@@ -1441,10 +1460,25 @@
         // sound), the same edges tighten, cut and the gate use.
         const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => [assetId, await dialogueWords(assetId)]));
         const wordsByAsset = new Map(transcribed);
+        // Every join as heard (pause, edge in a sounding word, voice entry,
+        // doubled words): at a join its audit is the one verdict on a cut in
+        // a word; edges with no join beside them are checked below on the
+        // same dialogue words.
+        joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+        for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
+        const atJoin = (c, edge) => joins.find((j) => (edge === "out" ? j.outLayer : j.inLayer) === c.id);
+        for (const j of joins) {
+          for (const [edge, layer, t] of [["out", j.outLayer, j.at], ["in", j.inLayer, j.at]]) {
+            const word = j.edgeInWord?.[edge];
+            const c = speechClips.find((x) => x.id === layer);
+            if (word && c) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${word}".`, t, c.id);
+          }
+        }
         const suspects = [];
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
             if (typeof at !== "number") continue;
+            if (atJoin(c, edge)) continue;
             if (edge === "in" && c.from < 1 / fps) continue;
             if (edge === "out" && c.end >= compDur - 1 / fps) continue;
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
@@ -1462,11 +1496,7 @@
           if (q && typeof q === "object" && q.quiet(at - 0.005) && q.quiet(at + 0.005)) continue;
           add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
         }
-        // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
-        if (speechClips.length) {
-          joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
-          for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
-        }
+
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
       const mix = sound.length ? await measureMix({}) : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false, note: null };
@@ -1491,8 +1521,8 @@
           ? Math.round((deliveryLufs + (rubric.peakDb - peakDb) + LIMIT_MAX_DB) * 10) / 10
           : target;
         add("loudness", reach >= target - rubric.loudnessTolerance
-          ? `Mix plays at ${deliveryLufs} LUFS; delivery wants ${target}. Run pm.audio.mixLoudness({ target: ${target} })${peakDb !== null && deliveryLufs < target && target - deliveryLufs > rubric.peakDb - peakDb ? " (its master limiter holds the peaks)" : ""}.`
-          : `Mix plays at ${deliveryLufs} LUFS; delivery wants ${target}, but its peaks allow about ${reach} LUFS even with the master limiter. Lower the loudest moments (clip gain), then run pm.audio.mixLoudness({ target: ${target} }).`,
+          ? `Mix plays at ${deliveryLufs} LUFS; ${target} LUFS is ${targetSays}. Run pm.audio.mixLoudness({ target: ${target} })${peakDb !== null && deliveryLufs < target && target - deliveryLufs > rubric.peakDb - peakDb ? " (its master limiter holds the peaks)" : ""}.`
+          : `Mix plays at ${deliveryLufs} LUFS; ${target} LUFS is ${targetSays}, but its peaks allow about ${reach} LUFS even with the master limiter. Lower the loudest moments (clip gain), then run pm.audio.mixLoudness({ target: ${target} }).`,
           null, null, deliveryLufs, target);
       }
       if (peakDb !== null && peakDb > rubric.peakDb) {
@@ -1519,6 +1549,8 @@
           loudnessRangeLu: mix.loudnessRangeLu,
           peakDb,
           unmeasured,
+          target,
+          targetFrom,
         },
       };
     };

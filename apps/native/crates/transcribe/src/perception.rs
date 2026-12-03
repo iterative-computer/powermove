@@ -619,7 +619,16 @@ pub struct Retake {
     pub kind: &'static str,
     pub phrase: String,
     pub deliveries: Vec<Delivery>,
+    /// "high": said again where the first saying broke off; "low": the
+    /// first saying finished its sentence (or ran on several words) before
+    /// the phrase came back, which is as often a clarification or emphasis
+    /// as a retake. A low one is a repeat, possibly deliberate: listen
+    /// before cutting.
+    pub confidence: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
+const POSSIBLY_DELIBERATE: &str = "repeat (possibly deliberate): the first saying finished its sentence before the phrase came back, as a clarification or emphasis does. Listen before cutting.";
 /// Restarts as retake groups: each saying with its words and level. A
 /// first saying runs to where the next begins (what a cut of it takes);
 /// a third saying of the same phrase joins the group.
@@ -672,12 +681,19 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             *last = r.next;
             continue;
         }
-        let kind = if r.length == 1 { "stumble" } else { "restart" };
+        let first = delivery(r.at, r.next);
+        // The first saying ran on and closed a sentence before the phrase
+        // came back: maybe a clarification, not a retake.
+        let ran_on = r.next - (r.at + r.length) > 3
+            || order[r.at..r.next].iter().any(|&i| closes(&words[i].text));
+        let kind = if ran_on { "repeat" } else if r.length == 1 { "stumble" } else { "restart" };
         groups.push((
             Retake {
                 kind,
                 phrase: text(r.at, r.at + r.length),
-                deliveries: vec![delivery(r.at, r.next), second],
+                deliveries: vec![first, second],
+                confidence: if ran_on { "low" } else { "high" },
+                note: ran_on.then_some(POSSIBLY_DELIBERATE),
             },
             r.next,
         ));
@@ -703,6 +719,8 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                         kind: "repeat",
                         phrase: a.text.trim().to_owned(),
                         deliveries: vec![delivery(k, k + 1), delivery(k + 1, k + 2)],
+                        confidence: "high",
+                        note: None,
                     },
                     k + 1,
                 ));
@@ -712,6 +730,12 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
     let mut out: Vec<Retake> = groups.into_iter().map(|(g, _)| g).collect();
     out.sort_by(|a, b| a.deliveries[0].start.total_cmp(&b.deliveries[0].start));
     out
+}
+/// A word that ends a sentence ("kitchen.", "right?"); trailing off
+/// ("started...") does not.
+fn closes(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['"', '\'', '”', '’', ')']);
+    t.ends_with(['.', '?', '!']) && !t.ends_with("..")
 }
 /// Words a speaker says when they abandon a take.
 const CUES: &[&str] = &[

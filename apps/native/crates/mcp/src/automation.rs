@@ -1323,12 +1323,22 @@ impl Automation {
         // external links even when their originals are currently offline.
         let view = self.view(id)?;
         if let Some(path) = view.path {
-            match self.app() {
-                Some(host) => host.save_document(self.session(id)?, view.document)?,
-                None => self.save_library(id)?,
+            let saved = match self.app() {
+                Some(host) => host.save_document(self.session(id)?, view.document),
+                None => self.save_library(id),
+            };
+            match saved {
+                Ok(()) => {
+                    self.emit(id, "saved");
+                    return Ok(json!({"path":path,"projectId":id}));
+                }
+                // A library project keeps its source's path when it was
+                // recovered or brought in: it has no working file to save in
+                // place, so it hands off as an exported file, as one with
+                // no path does.
+                Err(e) if e.to_string().contains("Library saves") => {}
+                Err(e) => return Err(e),
             }
-            self.emit(id, "saved");
-            return Ok(json!({"path":path,"projectId":id}));
         }
         self.export_project(id)
     }
