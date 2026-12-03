@@ -2707,12 +2707,15 @@
           try {
             const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
             heard = j?.listen?.verdict ?? null;
-            second = j?.listen?.judges?.secondEar ?? null;
+            // The second ear (the aligner's own model) on the side the kept
+            // word plays: after the cut when the filler's end was cut.
+            const kept = j?.listen?.secondEar?.[opt.fadeEdge === "start" ? "out" : "in"];
+            second = kept ? (kept.verdict === "whole" ? "clean" : `${kept.verdict}:${kept.word}`) : null;
           } catch { heard = null; }
           // A noisy room's crossfade (twoEars, w247) stays only when both
-          // ears hear the words at it whole: the speech model's verdict is
-          // clean and the second ear (the aligner's own model) hears both
-          // sides whole; unheard counts as not whole.
+          // ears hear the kept word whole: the speech model's verdict is
+          // clean and the second ear hears the kept word whole; unheard
+          // counts as not whole.
           const earMiss = opt.twoEars === true && heard === "clean" && second !== "clean" ? (second ?? "unheard") : null;
           if (opt.twoEars === true && !heard) heard = "unheard";
           if ((typeof opt.fade === "number" || opt.listen === true) && heard && (/^(clipped|doubled|garbled|left|unheard)/.test(heard) || earMiss)) {

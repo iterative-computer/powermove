@@ -4071,10 +4071,12 @@ fn a_pause_is_measured_between_the_voices() {
 /// at), joins from the composition's pieces, and listening that calls the
 /// first join `left:is` while its out edge is past 6.56 s, where the sound
 /// of "is" starts (without `hold`). pm.media.locate finds "is" joined to "simple" with no dip and no
-/// hiss, the spectrum turning at 6.78 s; the second ear says `second`.
+/// hiss, the spectrum turning at 6.78 s; the second ear hears each side as
+/// `second` says.
 struct SelfCheck {
     hold: bool,
-    second: &'static str,
+    /// The second ear on each side of the join: "whole", "part" or "missing".
+    second: [&'static str; 2],
 }
 impl pm_mcp::services::Speech for SelfCheck {
     fn transcribe(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
@@ -4098,7 +4100,7 @@ impl pm_mcp::services::Speech for SelfCheck {
                         "outWords": "it", "inWords": "simple", "audio": null});
                     if args["listen"] == true {
                         j["listen"] = json!({"verdict": verdict, "confidence": 0.8, "heard": "it is simple", "expected": "it simple", "window": [0.0, 2.0],
-                            "judges": {"secondEar": self.second}, "words": {}});
+                            "secondEar": {"out": {"word": "It", "verdict": self.second[0]}, "in": {"word": "simple.", "verdict": self.second[1]}}, "words": {}});
                         if verdict != "clean" {
                             j["problems"] = json!(["heard: “is” still plays at the cut, a word the cut removes"]);
                         }
@@ -4145,7 +4147,7 @@ impl pm_mcp::media::MediaRegistry for Sounding {
         pm_mcp::media::MediaState { available: true, duration: Some(60.), has_audio: true, ..Default::default() }
     }
 }
-fn self_check(hold: bool, second: &'static str) -> Fixture {
+fn self_check(hold: bool, second: [&'static str; 2]) -> Fixture {
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(SelfCheck { hold, second }));
     f.host.lock().unwrap().media_registry = Some(Arc::new(Sounding));
@@ -4161,7 +4163,7 @@ fn self_check(hold: bool, second: &'static str) -> Fixture {
 /// a later pm.review would: here nothing blocking.
 #[test]
 fn reels_make_reviews_itself_and_fixes_a_join_it_hears_wrong() {
-    let f = self_check(false, "clean");
+    let f = self_check(false, ["whole", "whole"]);
     let r = f.script(
         &talk(),
         "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, snap: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] }], { fill: false, tighten: { transcript: { words }, deadAir: false }, captions: false, loudness: false, evenSpeakers: false, frames: false, settle: false });\n\
@@ -4185,7 +4187,7 @@ fn reels_make_reviews_itself_and_fixes_a_join_it_hears_wrong() {
 /// keeps it there.
 #[test]
 fn a_reel_starts_at_a_word_the_snap_keeps() {
-    let f = self_check(false, "clean");
+    let f = self_check(false, ["whole", "whole"]);
     let r = f.script(
         &talk(),
         "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: { word: 8 }, end: 7.4 }, { start: 4.4, end: 7.4 }], { fill: false, tighten: false, captions: false, loudness: false, evenSpeakers: false, frames: false });\n\
@@ -4201,10 +4203,12 @@ fn a_reel_starts_at_a_word_the_snap_keeps() {
 /// w247: a held filler said in one breath with the word it keeps, over a
 /// noisy room (no dip, no hiss): pm.cuts.held offers a crossfaded cut where
 /// the spectrum turns, and apply keeps it only when both ears hear the kept
-/// word whole; the second ear missing part of it puts it back.
+/// word whole; the second ear missing part of the kept word puts it back.
 #[test]
 fn a_noisy_rooms_held_filler_is_cut_where_the_spectrum_turns_if_both_ears_agree() {
-    for (second, applied) in [("clean", true), ("part:simple.", false)] {
+    // The kept word ("simple.", after the cut) decides; the other side's
+    // word, which the cut doesn't touch, doesn't.
+    for (second, applied) in [(["whole", "whole"], true), (["part", "whole"], true), (["whole", "part"], false)] {
         let f = self_check(true, second);
         let r = f.script(
             &talk(),
@@ -4217,7 +4221,7 @@ fn a_noisy_rooms_held_filler_is_cut_where_the_spectrum_turns_if_both_ears_agree(
         assert_eq!(r["opt"]["boundary"]["by"], "spectrum", "{r}");
         assert_eq!(r["opt"]["source"][1], 6.78, "{r}");
         assert_eq!(r["opt"]["fadeEdge"], "end", "{r}");
-        assert_eq!(r["a"]["applied"], applied, "{second}: {r}");
+        assert_eq!(r["a"]["applied"], applied, "{second:?}: {r}");
         if applied {
             assert_eq!(r["left"], 0, "{r}");
         } else {
@@ -4341,7 +4345,7 @@ fn captions_keep_the_lower_band_clear_for_most_of_the_reel() {
 /// sliver along and is cut as one with that cut: no flash frame.
 #[test]
 fn an_applied_cut_takes_a_wordless_sliver_beside_another_cut() {
-    let f = self_check(false, "clean");
+    let f = self_check(false, ["whole", "whole"]);
     let r = f.script(
         &talk(),
         "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2.0, end: 2.4, kind: \"pause\", reason: \"air\", exact: true }]);\n\
