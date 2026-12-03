@@ -712,7 +712,7 @@
             .then((w) => w.silences.map(([a, b]) => [toComp(a), toComp(b)]), (e) => String(e?.message ?? e)),
       ]);
       const words = fitToAudio(
-        heard.map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end) })).filter((w) => w.text),
+        heard.map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end), timed: [toComp(w.start), toComp(w.end)] })).filter((w) => w.text),
         Array.isArray(quiet) ? quiet : [],
       ).filter((w) => w.end > s.from + 1e-3 && w.start < s.end - 1e-3);
       const audioNote = typeof quiet === "string" ? ` The audio could not be measured (${quiet}), so pauses come from word times alone.` : "";
@@ -738,7 +738,8 @@
       for (const [a0, b0] of o.remove ?? []) {
         if (!(b0 > a0)) fail(`Each remove range needs start < end; got [${a0}, ${b0}].`);
         const [a, b] = [toComp(a0), toComp(b0)];
-        const inside = words.filter((w) => w.start >= a - 0.02 && w.end <= b + 0.02);
+        // Matched on the transcript's own word times, which the range was read from.
+        const inside = words.filter((w) => w.timed[0] >= a - 0.02 && w.timed[1] <= b + 0.02);
         const from = inside.length ? inside[0].start : a, to = inside.length ? inside[inside.length - 1].end : b;
         const prev = words.filter((w) => w.end <= from + 1e-3 && !inside.includes(w)).pop();
         const next = words.find((w) => w.start >= to - 1e-3 && !inside.includes(w));

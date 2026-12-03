@@ -585,4 +585,18 @@ fn pauses_are_measured_where_the_audio_goes_quiet() {
             .contains("could not be measured"),
         "{on}"
     );
+    // A false start is given in the transcript's own word times ("two." from
+    // 3.7 s, aligned to 3.5 s by the audio): it still goes, whole.
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Quiet));
+    let dropped = tighten(&f, ", remove: [[3.7, 4.3]]");
+    let asked: Vec<_> = dropped["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["reason"] == "asked")
+        .collect();
+    assert_eq!(asked.len(), 1, "{dropped}");
+    assert_eq!(asked[0]["after"], "three four.", "{dropped}");
+    assert!(asked[0]["start"].as_f64().unwrap() <= 3.0, "{dropped}");
 }
