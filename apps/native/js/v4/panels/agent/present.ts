@@ -379,6 +379,64 @@ export interface ToolDetail {
   progress?: string;
   /** A transcription tool found no speech model: offer Settings › Transcription. */
   needsModel?: boolean;
+  /** A failed script in plain words; its whole reply stays in `output`. */
+  failure?: ScriptFailure;
+}
+/** What a failed `run_script` came to: the error, and the call that failed
+ * (its label, op and argument shape) when a call failed. */
+export interface ScriptFailure {
+  error: string;
+  /** "Line 3", when the error names the script's line. */
+  line: string;
+  call: string;
+  op: string;
+  args: string;
+  calls: number;
+}
+/** A tool's reply as an object: the JSON itself, an MCP content list, or
+ * JSON after a harness's prefix ("Error: {…}"). */
+function replyObject(output: string): Obj | undefined {
+  const text = output.trim();
+  const parse = (s: string): unknown => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  let value = parse(text);
+  if (value === undefined && text.indexOf("{") > 0) value = parse(text.slice(text.indexOf("{")));
+  if (Array.isArray(value)) {
+    const part = value.find((p) => obj(p).type === "text");
+    value = part ? parse(str(obj(part).text)) : undefined;
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
+}
+/** A failed script's reply (`{ok:false, error, failedCall, trace}`), in
+ * words a person reads; any other output is not one. */
+export function scriptFailure(output: string): ScriptFailure | undefined {
+  const reply = replyObject(output);
+  if (!reply || reply.ok !== false || !Array.isArray(reply.trace) || !str(reply.error)) return undefined;
+  const failed = reply.failedCall ? obj(reply.failedCall) : undefined;
+  const whole = str(reply.error).trim();
+  const line = /^Line (\d+):/.exec(whole)?.[1];
+  // The call's own message; else the error without its "Line n:" and
+  // "Call #n (op, args …):" prefixes, which the rows below say.
+  const error =
+    str(failed?.error).trim() ||
+    whole
+      .replace(/^Line \d+:\s*/, "")
+      .replace(/^(?:Uncaught\s+)?(?:Error:\s*)?/, "")
+      .replace(/^Call #\d+ \([^,]+, args [\s\S]*?\):\s*/, "");
+  const shape = failed?.argsShape;
+  return {
+    error,
+    line: line ? `Line ${line}` : "",
+    call: str(failed?.label),
+    op: str(failed?.op) || str(failed?.tool),
+    args: shape === undefined || shape === null ? "" : JSON.stringify(shape),
+    calls: reply.trace.length,
+  };
 }
 export interface ToolsRow {
   kind: "tools";
@@ -477,6 +535,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
       const name = short(v.toolName);
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
+      const failure = v.status === "error" ? scriptFailure(str(v.output)) : undefined;
       return {
         sourceId: s.row.id,
         rowId: s.row.commandId,
@@ -509,6 +568,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         ...(num(v.exitCode) !== undefined ? { exitCode: num(v.exitCode) } : {}),
         ...(task ? { task, progress: str(task.progress) } : {}),
         ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
+        ...(failure ? { failure } : {}),
       };
     })
     .filter((d) => !!d.label);

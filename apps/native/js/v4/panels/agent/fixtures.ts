@@ -185,3 +185,16 @@ export const states: Record<string, () => Publication> = {
   "reduce-transparency": () => state({}, { reduceTransparency: true }),
   "reduce-motion": () => state({}, { reduceMotion: true }),
 };
+
+/** A failed run_script reply, as the host sends it (`script.rs` outcome). */
+export const FAILED_SCRIPT = JSON.stringify({
+  ok: false,
+  calls: "list_media, sample_media_frames (1 failed)",
+  trace: [
+    { index: 1, tool: "list_media", op: "list_media", label: "List media", ok: true, durationMs: 2, argsShape: { offset: 0, limit: 200 } },
+    { index: 2, tool: "sample_media_frames", op: "sample_media_frames", label: "Sample source frames", ok: false, durationMs: 1, argsShape: { times: [10, 90, 180, 300], quality: "small" }, error: "Supply assetId or layerId." },
+  ],
+  changed: false,
+  error: 'Line 3: Error: Call #2 (sample_media_frames, args {"times":[10,90,180,300],"quality":"small"}): Supply assetId or layerId.',
+  failedCall: { index: 2, tool: "sample_media_frames", op: "sample_media_frames", label: "Sample source frames", argsShape: { times: [10, 90, 180, 300], quality: "small" }, error: "Supply assetId or layerId." },
+});

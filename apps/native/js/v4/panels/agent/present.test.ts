@@ -8,6 +8,7 @@ import {
   markdown,
   presentError,
   modelDisplayName,
+  scriptFailure,
   slashCopy,
   workDuration,
   workSummary,
@@ -15,7 +16,7 @@ import {
   nestedThreads,
   threadPath,
 } from "./present";
-import { withRows } from "./fixtures";
+import { FAILED_SCRIPT, withRows } from "./fixtures";
 import type { Row } from "./contract";
 
 const step = (id: string, value: Row["value"], trace?: Row["trace"]): Row => ({
@@ -386,4 +387,27 @@ test("Aero's ops read as a person would say them, failed or not (w187)", () => {
   expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
     "Previewed an effect · 1 failed",
   );
+});
+
+test("a failed script reads as its error, the failing call and its argument shape", () => {
+  const plain = {
+    error: "Supply assetId or layerId.",
+    line: "Line 3",
+    call: "Sample source frames",
+    op: "sample_media_frames",
+    args: '{"times":[10,90,180,300],"quality":"small"}',
+    calls: 2,
+  };
+  expect(scriptFailure(FAILED_SCRIPT)).toEqual(plain);
+  // The same reply from Claude Code (an MCP content list) or after a
+  // harness's prefix.
+  expect(scriptFailure(JSON.stringify([{ type: "text", text: FAILED_SCRIPT }]))).toEqual(plain);
+  expect(scriptFailure(`Error: ${FAILED_SCRIPT}`)).toEqual(plain);
+  // A throw in the script itself has no failing call: only its words.
+  const threw = JSON.stringify({ ok: false, trace: [], error: "Line 2: Error: pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", calls: "none" });
+  expect(scriptFailure(threw)).toEqual({ error: "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", line: "Line 2", call: "", op: "", args: "", calls: 0 });
+  // Anything else is not a failed script.
+  expect(scriptFailure('{"ok":true,"trace":[]}')).toBeUndefined();
+  expect(scriptFailure("Permission denied")).toBeUndefined();
+  expect(scriptFailure('{"error":"x"}')).toBeUndefined();
 });

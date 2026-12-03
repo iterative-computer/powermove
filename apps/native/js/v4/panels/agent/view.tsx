@@ -42,6 +42,7 @@ import {
   type Entry,
   type Message,
   type Run,
+  type ScriptFailure,
   type ToolDetail,
   type ToolsRow,
   modelDisplayName,
@@ -2415,6 +2416,7 @@ function ToolLine({
     : !!(call || d.output || (failed && d.exitCode));
   const auto = (!!d.task && failed) || (thought && d.status === "running");
   const open = expandable && (local.open[k] ?? auto);
+  const traceOpen = local.open[`${k}:trace`] ?? false;
   const symbol =
     d.task && d.status !== "running"
       ? d.task.status === "cancelled"
@@ -2572,7 +2574,24 @@ function ToolLine({
                   <QuoteSource id={d.sourceId} text={call} code style={codeText} />
                 </div>
               )}
-              {d.output && (
+              {d.failure && <ScriptFailureLines id={d.sourceId} f={d.failure} well={well} />}
+              {d.failure && (
+                <button
+                  role="button"
+                  label={traceOpen ? "Hide trace" : "Trace"}
+                  aria-expanded={traceOpen}
+                  tabIndex={0}
+                  onClick={() => local.toggle(`${k}:trace`, !traceOpen)}
+                  metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+                  style={{ ...target, ...row, gap: t("metrics.gap"), minHeight: t("metrics.hit"), borderRadius: t("metrics.inner_radius") }}
+                >
+                  <Chevron open={traceOpen} />
+                  <text style={faint}>
+                    {`Trace · ${d.failure.calls} ${d.failure.calls === 1 ? "call" : "calls"}`}
+                  </text>
+                </button>
+              )}
+              {d.output && (!d.failure || traceOpen) && (
                 <div style={well}>
                   <QuoteSource
                     id={d.sourceId}
@@ -2596,6 +2615,29 @@ function ToolLine({
         </div>
       )}
     </div>
+  );
+}
+
+/** A failed script in plain words: what went wrong, then the call that
+ * failed (its label and op, at the script's line) and the shape of what it
+ * was given. */
+function ScriptFailureLines({ id, f, well }: { id: string; f: ScriptFailure; well: Style }) {
+  const where = [f.line, f.call, f.op].filter(Boolean).join(" · ");
+  return (
+    <>
+      <QuoteSource id={id} text={f.error} style={{ ...quiet, color: t("colors.danger") }} />
+      {where && <text style={{ ...faint, ...shrink }}>{where}</text>}
+      {f.args && (
+        <div style={well}>
+          <QuoteSource
+            id={id}
+            text={f.args.length > 600 ? `${f.args.slice(0, 600)}…` : f.args}
+            code
+            style={codeText}
+          />
+        </div>
+      )}
+    </>
   );
 }
 
