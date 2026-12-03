@@ -456,7 +456,8 @@ mod tests {
         wav(&media, 3.);
         let profile = dir.join("profile");
         let first = sound(&media, &profile).unwrap();
-        assert_eq!(first.levels.rms.len(), 150);
+        // 3 s in 20 ms steps (the resampler may hand back a partial last step).
+        assert!((150..=151).contains(&first.levels.rms.len()), "{}", first.levels.rms.len());
         assert!(first.quiet[25] && !first.quiet[75], "{:?}", first.room);
         assert!(Arc::ptr_eq(&first, &sound(&media, &profile).unwrap()));
         let id = identity(&media).unwrap();
