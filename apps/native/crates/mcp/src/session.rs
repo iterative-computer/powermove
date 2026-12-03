@@ -1607,6 +1607,7 @@ impl McpSession {
                             clip: json!({"layerId": args["layerId"], "pieceIds": [args["layerId"]], "cut": [],
                                 "removedSeconds": 0, "cutIds": [], "compositionDuration": p["dur"],
                                 "held": gate["held"], "snapped": gate.get("snapped").cloned().unwrap_or(json!([])),
+                                "alternatives": gate.get("alternatives").cloned().unwrap_or(json!([])),
                                 "edges": gate.get("edges").cloned().unwrap_or(json!([])),
                                 "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
                         })
@@ -1618,7 +1619,15 @@ impl McpSession {
                             with["ranges"] = gate["ranges"].clone();
                             // Each gated range keeps its note (kind, reason,
                             // words) for the cut's record.
-                            if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            // The gate says which note each of its ranges
+                            // goes with (a restart's winning candidate has its
+                            // own words); else by overlap.
+                            let given = gate["notes"].as_array().filter(|n| Some(n.len()) == gate["ranges"].as_array().map(Vec::len));
+                            let source = match given {
+                                Some(_) => json!({"ranges": gate["ranges"], "notes": gate["notes"], "words": args["words"]}),
+                                None => args.clone(),
+                            };
+                            if let Some(notes) = crate::cut_review::realign(&source, &gate["ranges"]) {
                                 with["notes"] = notes;
                             }
                             with["words"] = json!([]);
@@ -1633,7 +1642,7 @@ impl McpSession {
                             host.media_registry.as_deref(),
                         )?;
                         if let Some(gate) = gate {
-                            for key in ["snapped", "held", "edges", "sameWord"] {
+                            for key in ["snapped", "held", "edges", "sameWord", "alternatives"] {
                                 if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
                                     plan.clip[key] = gate[key].clone();
                                 }
