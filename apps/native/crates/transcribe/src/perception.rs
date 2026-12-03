@@ -1,0 +1,1010 @@
+//! What a recording holds around its transcript, measured so an agent can
+//! cut dialogue well: levels in 20 ms steps and the room's quiet ceiling,
+//! what sounds in each gap between words, stretches with speech but no
+//! words, fillers by word and by sound, phrases said again, and where a cut
+//! edge can sit. These only measure: the model decides what to cut. The one
+//! override is safety (`place_edge`): an edge never lands in a sounding word.
+use crate::pipeline::Word;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Levels are read in 20 ms steps.
+pub const STEP: f64 = 0.02;
+/// A gap between words is described from this length.
+pub const GAP_SECONDS: f64 = 0.4;
+/// A stretch without words is read again from this length.
+pub const HOLE_GAP: f64 = 1.;
+/// A cut edge moves at most this far onto quiet; past it, it is held.
+pub const SNAP_LIMIT: f64 = 0.12;
+/// How far either side a held edge's nearest quiet is looked for.
+pub const REACH: f64 = 0.75;
+/// Phrases said again within this many seconds and words are restarts.
+pub const RESTART_WITHIN_SECONDS: f64 = 12.;
+pub const RESTART_WITHIN_WORDS: usize = 12;
+/// A cut-off word finished within this many seconds is a stumble.
+pub const STUMBLE_WITHIN_SECONDS: f64 = 3.;
+
+/// RMS and peak (0..1) per step of a recording's 16 kHz mono sound.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Levels {
+    pub step: f64,
+    pub rms: Vec<f32>,
+    pub peak: Vec<f32>,
+}
+pub fn db(v: f64) -> f64 {
+    20. * v.max(1e-10).log10()
+}
+fn r2(v: f64) -> f64 {
+    (v * 100.).round() / 100.
+}
+fn r3(v: f64) -> f64 {
+    (v * 1000.).round() / 1000.
+}
+impl Levels {
+    pub fn from_pcm(pcm: &[f32], rate: f64) -> Self {
+        let size = ((rate * STEP).round() as usize).max(1);
+        let mut rms = Vec::with_capacity(pcm.len() / size + 1);
+        let mut peak = Vec::with_capacity(rms.capacity());
+        for chunk in pcm.chunks(size) {
+            let mut sum = 0f64;
+            let mut top = 0f32;
+            for &v in chunk {
+                sum += f64::from(v) * f64::from(v);
+                top = top.max(v.abs());
+            }
+            rms.push((sum / chunk.len() as f64).sqrt() as f32);
+            peak.push(top.min(1.));
+        }
+        Self {
+            step: size as f64 / rate,
+            rms,
+            peak,
+        }
+    }
+    pub fn duration(&self) -> f64 {
+        self.rms.len() as f64 * self.step
+    }
+    /// The step holding time `t`, clamped to the recording.
+    pub fn index(&self, t: f64) -> usize {
+        ((t / self.step).floor().max(0.) as usize).min(self.rms.len().saturating_sub(1))
+    }
+    fn db_at(&self, i: usize) -> f64 {
+        db(f64::from(self.rms[i]))
+    }
+    /// 85th-percentile level of steps `from..to`, in dBFS: where speech sits.
+    fn typical(&self, from: usize, to: usize) -> Option<f64> {
+        let mut s: Vec<f32> = self.rms.get(from..to.min(self.rms.len()))?.to_vec();
+        if s.is_empty() {
+            return None;
+        }
+        s.sort_by(f32::total_cmp);
+        Some(db(f64::from(s[(s.len() as f64 * 0.85) as usize])))
+    }
+}
+
+/// The room a recording was made in, and the levels that follow from it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Room {
+    /// The quietest fiftieth of steps, dBFS.
+    pub room_db: f64,
+    /// Where speech sits (85th percentile), dBFS.
+    pub speech_db: f64,
+    /// From here up, sound is at speaking level, dBFS.
+    pub sound_db: f64,
+    /// At or under these (RMS, peak) a step is quiet.
+    pub quiet_rms: f32,
+    pub quiet_peak: f32,
+}
+/// Quiet sits at most a studio's −40 dBFS, at most 20 dB above the room, and
+/// on a noisy recording up to 3–6 dB above the room (more as the room's own
+/// level moves), never as loud as speech.
+pub fn room(levels: &Levels) -> Room {
+    let mut sorted = levels.rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let at = |q: f64| {
+        sorted
+            .get((sorted.len() as f64 * q) as usize)
+            .map_or(1e-4, |v| f64::from(*v).max(1e-4))
+    };
+    let room = at(0.02);
+    let room_db = db(room);
+    let speech_db = levels.typical(0, levels.rms.len()).unwrap_or(-90.);
+    let sound_db = sound_floor(speech_db, room_db);
+    let spread = db(at(0.1)) - room_db;
+    let headroom = (3. + 2. * spread).min(6.);
+    let noisy = room * 10f64.powf(headroom / 20.);
+    let ceiling = if noisy > 0.01 && room <= 0.063 && speech_db - room_db >= 8. {
+        noisy
+    } else {
+        0.01
+    };
+    let quiet = ceiling.min(room * 10.).min(10f64.powf(sound_db / 20.));
+    Room {
+        room_db: r2(room_db),
+        speech_db: r2(speech_db),
+        sound_db: r2(sound_db),
+        quiet_rms: quiet as f32,
+        quiet_peak: (quiet * 5.).max(0.05) as f32,
+    }
+}
+/// Sound counts as speaking level within 12 dB of speech, never under
+/// −45 dBFS, and nearer the speech than the room.
+pub fn sound_floor(speech_db: f64, room_db: f64) -> f64 {
+    (speech_db - 12.).max(-45.).max((speech_db + room_db) / 2.)
+}
+/// Which steps are quiet: at the room's level, a lone tick between two quiet
+/// steps included.
+pub fn quiet_steps(levels: &Levels, room: &Room) -> Vec<bool> {
+    let n = levels.rms.len();
+    let mut quiet: Vec<bool> = (0..n)
+        .map(|i| levels.rms[i] <= room.quiet_rms && levels.peak[i] <= room.quiet_peak)
+        .collect();
+    let tick = (room.quiet_rms * 1.25).max(0.0056);
+    for i in 1..n.saturating_sub(1) {
+        if !quiet[i] && quiet[i - 1] && quiet[i + 1] && levels.rms[i] <= tick {
+            quiet[i] = true;
+        }
+    }
+    quiet
+}
+
+/// A word that is spoken (not a sound tag like "[laughs]", not empty).
+pub fn spoken(w: &Word) -> bool {
+    let t = w.text.trim();
+    w.end > w.start && !(t.starts_with('[') || t.starts_with('(')) && !token(t).is_empty()
+}
+/// A word as compared: lower case, letters and digits only.
+pub fn token(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub start: f64,
+    pub end: f64,
+}
+/// Sound at speaking level in a stretch: every run of 0.1 s or more.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GapSound {
+    pub seconds: f64,
+    pub runs: Vec<Run>,
+}
+/// Sound at `floor_db` or more between `start + edge` and `end - edge`.
+pub fn gap_sound(levels: &Levels, start: f64, end: f64, edge: f64, floor_db: f64) -> GapSound {
+    let (a, b) = (start + edge, end - edge);
+    let mut runs = vec![];
+    if b <= a || levels.rms.is_empty() {
+        return GapSound::default();
+    }
+    let mut open: Option<f64> = None;
+    let close = |open: &mut Option<f64>, at: f64, runs: &mut Vec<Run>| {
+        if let Some(o) = open.take()
+            && at - o >= 0.1 - 1e-6
+        {
+            runs.push(Run {
+                start: r2(o),
+                end: r2(at),
+            });
+        }
+    };
+    let first = (a / levels.step).floor().max(0.) as usize;
+    for i in first..levels.rms.len() {
+        let (s, e) = (
+            (i as f64 * levels.step).max(a),
+            ((i + 1) as f64 * levels.step).min(b),
+        );
+        if e <= s {
+            if i as f64 * levels.step >= b {
+                break;
+            }
+            continue;
+        }
+        if levels.db_at(i) >= floor_db {
+            open.get_or_insert(s);
+        } else {
+            close(&mut open, s, &mut runs);
+        }
+    }
+    close(&mut open, b.min(levels.duration()), &mut runs);
+    GapSound {
+        seconds: r2(runs.iter().map(|r| r.end - r.start).sum()),
+        runs,
+    }
+}
+/// Speaking level around a time, read five minutes at a time (a long
+/// recording's level drifts).
+fn speaking_at(levels: &Levels, room: &Room) -> impl Fn(f64) -> f64 {
+    const CHUNK: f64 = 300.;
+    let per = (CHUNK / levels.step) as usize;
+    let chunks: Vec<f64> = (0..levels.rms.len().div_ceil(per.max(1)).max(1))
+        .map(|c| {
+            levels
+                .typical(c * per, (c + 1) * per)
+                .map_or(room.sound_db, |speech| sound_floor(speech, room.room_db))
+        })
+        .collect();
+    move |t: f64| chunks[((t / CHUNK).floor().max(0.) as usize).min(chunks.len() - 1)]
+}
+
+/// The spoken words in time order, as indices into `words`.
+fn timeline(words: &[Word]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..words.len()).filter(|&i| spoken(&words[i])).collect();
+    order.sort_by(|&a, &b| words[a].start.total_cmp(&words[b].start));
+    order
+}
+
+/// A gap of `GAP_SECONDS` or more between words and what sounds in it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gap {
+    /// The word before and after (indices into the words given).
+    pub after_word: Option<usize>,
+    pub before_word: Option<usize>,
+    pub start: f64,
+    pub end: f64,
+    /// Sound at speaking level no word explains; none: quiet.
+    pub sound: GapSound,
+}
+/// Every gap of `min` seconds or more between spoken words (and before the
+/// first or after the last), with the sound at speaking level in it.
+pub fn gaps(words: &[Word], levels: &Levels, room: &Room, min: f64) -> Vec<Gap> {
+    let floor = speaking_at(levels, room);
+    let mut out = vec![];
+    let mut consider = |after: Option<usize>, before: Option<usize>, a: f64, b: f64| {
+        if b - a >= min - 1e-9 {
+            // A word's sound runs a little past its timing either way.
+            let edge = |w: Option<usize>| if w.is_some() { 0.05 } else { 0. };
+            let sound = gap_sound(levels, a + edge(after), b - edge(before), 0., floor(a));
+            out.push(Gap {
+                after_word: after,
+                before_word: before,
+                start: r2(a),
+                end: r2(b),
+                sound,
+            });
+        }
+    };
+    let mut cursor = 0.;
+    let mut last = None;
+    for i in timeline(words) {
+        let w = &words[i];
+        consider(last, Some(i), cursor, w.start.min(levels.duration()));
+        if w.end >= cursor {
+            cursor = w.end;
+            last = Some(i);
+        }
+    }
+    if last.is_some() || words.is_empty() {
+        consider(last, None, cursor, levels.duration());
+    }
+    out
+}
+/// Stretches of a second or more without words that hold sound at speaking
+/// level (0.4 s in all, one run of 0.25 s): speech the transcript skipped,
+/// to be read again on its own. Padded 0.3 s inside the gap.
+pub fn holes(gaps: &[Gap]) -> Vec<Run> {
+    gaps.iter()
+        .filter(|g| g.end - g.start >= HOLE_GAP - 1e-9)
+        .filter(|g| g.sound.seconds >= 0.4 && g.sound.runs.iter().any(|r| r.end - r.start >= 0.25))
+        .map(|g| Run {
+            start: r2(g.start.max(g.sound.runs[0].start - 0.3)),
+            end: r2(g.end.min(g.sound.runs.last().unwrap().end + 0.3)),
+        })
+        .collect()
+}
+/// The words heard on their own in `hole` that belong in the transcript:
+/// spoken, with their middle inside the hole and clear of every word there.
+pub fn recovered(words: &[Word], hole: Run, heard: Vec<Word>) -> Vec<Word> {
+    heard
+        .into_iter()
+        .filter(|w| spoken(w))
+        .filter(|w| {
+            let mid = (w.start + w.end) / 2.;
+            mid >= hole.start
+                && mid <= hole.end
+                && !words
+                    .iter()
+                    .any(|o| spoken(o) && o.start < w.end - 0.02 && o.end > w.start + 0.02)
+        })
+        .collect()
+}
+
+/// A phrase said again: `length` words from `at`, said again from `next`
+/// (`again` words when the second saying adds or drops one).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Restart {
+    pub at: usize,
+    pub length: usize,
+    pub next: usize,
+    pub again: Option<usize>,
+}
+/// A single-word stumble: a word abandoned and said in full right after
+/// ("crypt cryptography", "some something"), not a word and its derivative.
+fn prefix_stumble(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() || a == b || b.len() < a.len() + 3 {
+        return false;
+    }
+    let prefix = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let (ta, tb) = (a.chars().count() - prefix, b.chars().count() - prefix);
+    (ta == 0 && prefix >= 4 && tb >= 4) || (ta <= 2 && prefix >= 5 && tb >= 4)
+}
+/// A contraction compares as the word it starts with.
+fn uncontract(k: &str) -> &str {
+    match k {
+        "ill" | "im" | "ive" | "id" => "i",
+        "youll" | "youre" | "youve" | "youd" => "you",
+        "theyre" | "theyll" | "theyve" => "they",
+        "itll" | "its" => "it",
+        "thats" => "that",
+        "whats" => "what",
+        "theres" => "there",
+        "heres" => "here",
+        "lets" => "let",
+        "weve" => "we",
+        "dont" => "do",
+        "doesnt" => "does",
+        "didnt" => "did",
+        "cant" => "can",
+        "wont" => "will",
+        "isnt" => "is",
+        "wanna" => "want",
+        "gonna" => "going",
+        _ => k,
+    }
+}
+/// Phrases said twice within a moment, in order: a restart, a retake left
+/// beside the take that replaced it, or a deliberate parallel (which one it
+/// is takes the sentence to tell). Three words or more (two with at most
+/// one between); a first attempt said again with one word added or
+/// dropped; a cut-off word the next saying finishes; and a single-word
+/// stumble within `STUMBLE_WITHIN_SECONDS`.
+pub fn restarts(words: &[Word]) -> (Vec<usize>, Vec<Restart>) {
+    let order = timeline(words);
+    let key: Vec<String> = order
+        .iter()
+        .map(|&i| uncontract(&token(&words[i].text)).to_owned())
+        .collect();
+    let starts: Vec<f64> = order.iter().map(|&i| words[i].start).collect();
+    let ends: Vec<f64> = order.iter().map(|&i| words[i].end).collect();
+    let n = key.len();
+    let same = |a: usize, b: usize| !key[a].is_empty() && key[a] == key[b];
+    let distinct = |a: usize, b: usize| {
+        key[a..b]
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    let mut found = vec![];
+    let mut paired = std::collections::HashSet::new();
+    let mut i = 0;
+    while i + 1 < n {
+        let mut best: Option<Restart> = None;
+        let mut j = i + 2;
+        while j < n && j <= i + 2 * RESTART_WITHIN_WORDS + 2 {
+            if !same(i, j) || paired.contains(&j) {
+                j += 1;
+                continue;
+            }
+            let mut length = 0;
+            while i + length < j && j + length < n && same(i + length, j + length) {
+                length += 1;
+            }
+            if length > 0
+                && i + length + 1 == j
+                && j + length < n
+                && key[i + length].len() >= 3
+                && key[j + length].len() > key[i + length].len()
+                && key[j + length].starts_with(&key[i + length])
+            {
+                length += 1;
+            }
+            let between = j - (i + length);
+            let d = distinct(i, i + length);
+            if between <= RESTART_WITHIN_WORDS
+                && starts[j] - ends[i + length - 1] <= RESTART_WITHIN_SECONDS
+                && ((length >= 3 && d >= 2) || (length == 2 && d == 2 && between <= 1))
+            {
+                if best.is_none_or(|b| length > b.length) {
+                    best = Some(Restart {
+                        at: i,
+                        length,
+                        next: j,
+                        again: None,
+                    });
+                }
+                j += 1;
+                continue;
+            }
+            // The whole first attempt again, with a word slipped in or left
+            // out after its first word.
+            for (skip_a, skip_b) in [(0, 1), (1, 0)] {
+                let (mut a, mut b, mut more) = (i + length + skip_a, j + length + skip_b, 0);
+                while a < j && b < n && same(a, b) {
+                    a += 1;
+                    b += 1;
+                    more += 1;
+                }
+                if a != j
+                    || length + more < 3
+                    || more < 1
+                    || distinct(i, j) < 2
+                    || starts[j] - ends[j - 1] > RESTART_WITHIN_SECONDS
+                {
+                    continue;
+                }
+                if best.is_none_or(|bst| j - i > bst.length) {
+                    best = Some(Restart {
+                        at: i,
+                        length: j - i,
+                        next: j,
+                        again: Some(b - j),
+                    });
+                }
+                break;
+            }
+            j += 1;
+        }
+        if best.is_none()
+            && !paired.contains(&(i + 1))
+            && !key[i + 1].is_empty()
+            && starts[i + 1] >= ends[i] - 0.05
+            && starts[i + 1] - ends[i] <= STUMBLE_WITHIN_SECONDS
+            && prefix_stumble(&key[i], &key[i + 1])
+        {
+            best = Some(Restart {
+                at: i,
+                length: 1,
+                next: i + 1,
+                again: None,
+            });
+        }
+        match best {
+            Some(b) => {
+                found.push(b);
+                paired.insert(b.next);
+                i = b.at + b.length;
+            }
+            None => i += 1,
+        }
+    }
+    (order, found)
+}
+/// One saying of a retake group.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub from_word: usize,
+    pub to_word: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Where its words sit (85th percentile), dBFS.
+    pub level_db: Option<f64>,
+}
+/// A phrase said more than once, every saying in order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retake {
+    pub kind: &'static str,
+    pub phrase: String,
+    pub deliveries: Vec<Delivery>,
+}
+/// Restarts as retake groups: each saying with its words and level. A
+/// first saying runs to where the next begins (what a cut of it takes);
+/// a third saying of the same phrase joins the group.
+pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
+    let (order, found) = restarts(words);
+    let text = |a: usize, b: usize| {
+        order[a..b]
+            .iter()
+            .map(|&i| words[i].text.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let delivery = |a: usize, b: usize| {
+        let b = b.max(a + 1).min(order.len());
+        let mut samples: Vec<f32> = vec![];
+        for &i in &order[a..b] {
+            let w = &words[i];
+            if levels.rms.is_empty() {
+                break;
+            }
+            let (x, y) = (levels.index(w.start), levels.index(w.end));
+            samples.extend_from_slice(&levels.rms[x..=y.max(x)]);
+        }
+        samples.sort_by(f32::total_cmp);
+        Delivery {
+            from_word: order[a],
+            to_word: order[b - 1],
+            start: r3(words[order[a]].start),
+            end: r3(words[order[b - 1]].end),
+            text: text(a, b),
+            level_db: (!samples.is_empty())
+                .then(|| r2(db(f64::from(samples[(samples.len() as f64 * 0.85) as usize])))),
+        }
+    };
+    let mut groups: Vec<(Retake, usize)> = vec![];
+    for r in found {
+        let again = r.again.unwrap_or(r.length);
+        let second = delivery(r.next, r.next + again);
+        if let Some((group, last)) = groups.iter_mut().find(|(_, last)| *last == r.at) {
+            // A third saying of the phrase.
+            group.deliveries.last_mut().unwrap().clone_from(&delivery(r.at, r.next));
+            group.deliveries.push(second);
+            *last = r.next;
+            continue;
+        }
+        let kind = if r.length == 1 { "stumble" } else { "restart" };
+        groups.push((
+            Retake {
+                kind,
+                phrase: text(r.at, r.at + r.length),
+                deliveries: vec![delivery(r.at, r.next), second],
+            },
+            r.next,
+        ));
+    }
+    // The same word twice in a row ("I I", "okay, okay"): a stumble too.
+    for k in 0..order.len().saturating_sub(1) {
+        let (a, b) = (&words[order[k]], &words[order[k + 1]]);
+        let (ka, kb) = (token(&a.text), token(&b.text));
+        if !ka.is_empty() && ka == kb && b.start - a.end <= 1. && !is_filler(&ka) {
+            let covered = groups.iter().any(|(g, _)| {
+                g.deliveries
+                    .iter()
+                    .any(|d| d.start <= a.start + 1e-6 && d.end >= b.end - 1e-6)
+            });
+            if !covered {
+                groups.push((
+                    Retake {
+                        kind: "repeat",
+                        phrase: a.text.trim().to_owned(),
+                        deliveries: vec![delivery(k, k + 1), delivery(k + 1, k + 2)],
+                    },
+                    k + 1,
+                ));
+            }
+        }
+    }
+    let mut out: Vec<Retake> = groups.into_iter().map(|(g, _)| g).collect();
+    out.sort_by(|a, b| a.deliveries[0].start.total_cmp(&b.deliveries[0].start));
+    out
+}
+/// Words a speaker says when they abandon a take.
+const CUES: &[&str] = &[
+    "let me start over",
+    "start over",
+    "start again",
+    "try that again",
+    "one more time",
+    "take two",
+    "from the top",
+    "scratch that",
+    "let me rephrase",
+    "where was i",
+    "hold on",
+    "sorry",
+    "wait",
+];
+/// Where a speaker says they are starting over or stopping ("let me start
+/// over", "sorry, hold on"): a retake often begins after one.
+pub fn cues(words: &[Word]) -> Vec<Value> {
+    let order = timeline(words);
+    let keys: Vec<String> = order.iter().map(|&i| token(&words[i].text)).collect();
+    let mut out = vec![];
+    let mut k = 0;
+    while k < keys.len() {
+        let hit = CUES.iter().find_map(|cue| {
+            let parts: Vec<&str> = cue.split(' ').collect();
+            (k + parts.len() <= keys.len()
+                && parts.iter().enumerate().all(|(j, p)| keys[k + j] == *p))
+            .then_some(parts.len())
+        });
+        match hit {
+            Some(len) => {
+                let (a, b) = (order[k], order[k + len - 1]);
+                out.push(json!({"text": order[k..k + len].iter().map(|&i| words[i].text.trim()).collect::<Vec<_>>().join(" "),
+                    "fromWord": a, "toWord": b, "start": r3(words[a].start), "end": r3(words[b].end)}));
+                k += len;
+            }
+            None => k += 1,
+        }
+    }
+    out
+}
+
+/// Filler words a transcript writes.
+pub fn is_filler(token: &str) -> bool {
+    matches!(
+        token,
+        "um" | "umm" | "uhm" | "uh" | "uhh" | "er" | "erm" | "ah" | "ahh" | "hmm" | "hm" | "mm"
+            | "mmm" | "eh" | "huh"
+    )
+}
+/// How periodic a moment of sound is and at what pitch: normalized
+/// autocorrelation over a 40 ms window at 16 kHz, pitch 60–500 Hz.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pitch {
+    pub voiced: f32,
+    pub hz: f32,
+}
+pub fn pitch(pcm: &[f32], rate: f64, t: f64) -> Pitch {
+    let window = (rate * 0.04) as usize;
+    let (lo, hi) = ((rate / 500.) as usize, (rate / 60.) as usize);
+    let centre = (t * rate) as usize;
+    let start = centre.saturating_sub(window / 2);
+    let Some(frame) = pcm.get(start..start + window + hi) else {
+        return Pitch::default();
+    };
+    let mean = frame.iter().map(|v| f64::from(*v)).sum::<f64>() / frame.len() as f64;
+    let x: Vec<f64> = frame.iter().map(|v| f64::from(*v) - mean).collect();
+    let e0: f64 = x[..window].iter().map(|v| v * v).sum();
+    if e0 < 1e-9 {
+        return Pitch::default();
+    }
+    let mut scores = Vec::with_capacity(hi - lo + 1);
+    for lag in lo..=hi {
+        let (mut num, mut el) = (0., 0.);
+        for n in 0..window {
+            num += x[n] * x[n + lag];
+            el += x[n + lag] * x[n + lag];
+        }
+        scores.push(if el > 1e-12 { num / (e0 * el).sqrt() } else { 0. });
+    }
+    let best = scores.iter().copied().fold(0., f64::max);
+    // The first lag near the best avoids taking an octave below.
+    let lag = scores.iter().position(|s| *s >= best * 0.92).unwrap_or(0) + lo;
+    Pitch {
+        voiced: best.max(0.) as f32,
+        hz: (rate / lag as f64) as f32,
+    }
+}
+/// A filler: written by the transcript, or heard as one (a held, voiced,
+/// level-pitched sound no word explains, or a short word drawn out that way).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Filler {
+    pub start: f64,
+    pub end: f64,
+    /// "transcript" (the word is written) or "sound".
+    pub by: &'static str,
+    /// What the transcript has there (a filler word, a short word, none).
+    pub text: Option<String>,
+    pub word: Option<usize>,
+    /// 0..1: share of the sound that is voiced and level-pitched.
+    pub confidence: f64,
+    pub pitch_hz: Option<f64>,
+    pub level_db: f64,
+}
+/// The shape of a held vowel or hum over `[a, b]`: share of steps voiced,
+/// median pitch and how far it wanders (semitones, middle half).
+fn hum(pcm: &[f32], rate: f64, a: f64, b: f64) -> (f64, Option<f64>, f64) {
+    let mut voiced = 0;
+    let mut steps = 0;
+    let mut hz = vec![];
+    let mut t = a + STEP / 2.;
+    while t < b {
+        let p = pitch(pcm, rate, t);
+        steps += 1;
+        if p.voiced >= 0.6 {
+            voiced += 1;
+            hz.push(f64::from(p.hz));
+        }
+        t += STEP;
+    }
+    if steps == 0 || hz.is_empty() {
+        return (0., None, f64::INFINITY);
+    }
+    hz.sort_by(f64::total_cmp);
+    let semis = |f: f64| 12. * (f / hz[hz.len() / 2]).log2();
+    let wander = semis(hz[hz.len() * 3 / 4]) - semis(hz[hz.len() / 4]);
+    (
+        f64::from(voiced) / f64::from(steps),
+        Some(hz[hz.len() / 2]),
+        wander,
+    )
+}
+/// Fillers by the transcript's words and by sound. `pcm` is the 16 kHz
+/// mono sound the levels were read from.
+pub fn fillers(
+    words: &[Word],
+    gaps: &[Gap],
+    levels: &Levels,
+    pcm: &[f32],
+    rate: f64,
+) -> Vec<Filler> {
+    let level = |a: f64, b: f64| {
+        let (x, y) = (levels.index(a), levels.index(b));
+        levels.typical(x, y + 1).map_or(-90., r2)
+    };
+    let mut out = vec![];
+    for (i, w) in words.iter().enumerate() {
+        if !spoken(w) {
+            continue;
+        }
+        let k = token(&w.text);
+        if is_filler(&k) {
+            out.push(Filler {
+                start: r3(w.start),
+                end: r3(w.end),
+                by: "transcript",
+                text: Some(w.text.trim().into()),
+                word: Some(i),
+                confidence: 1.,
+                pitch_hz: None,
+                level_db: level(w.start, w.end),
+            });
+            continue;
+        }
+        // A short word drawn out on one level pitch: an "uh" written as
+        // "a" or "I", or a hesitation on "the".
+        let d = w.end - w.start;
+        if k.chars().count() <= 3 && d >= 0.35 && !pcm.is_empty() {
+            let (voiced, hz, wander) = hum(pcm, rate, w.start, w.end);
+            if voiced >= 0.7 && wander <= 2. {
+                out.push(Filler {
+                    start: r3(w.start),
+                    end: r3(w.end),
+                    by: "sound",
+                    text: Some(w.text.trim().into()),
+                    word: Some(i),
+                    confidence: r2(voiced * 0.8),
+                    pitch_hz: hz.map(r2),
+                    level_db: level(w.start, w.end),
+                });
+            }
+        }
+    }
+    // Sound no word explains, held on one voiced, level pitch.
+    if !pcm.is_empty() {
+        for g in gaps {
+            for r in &g.sound.runs {
+                let d = r.end - r.start;
+                if !(0.12..=1.6).contains(&d) {
+                    continue;
+                }
+                let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
+                if voiced >= 0.5 && wander <= 3. {
+                    out.push(Filler {
+                        start: r.start,
+                        end: r.end,
+                        by: "sound",
+                        text: None,
+                        word: None,
+                        confidence: r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)),
+                        pitch_hz: hz.map(r2),
+                        level_db: level(r.start, r.end),
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// Where a cut edge can sit, given in composition seconds on a frame grid.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Placed {
+    /// Not inside a sounding word: the edge stays.
+    Kept,
+    /// Moved onto measured quiet (at most `SNAP_LIMIT`).
+    Snapped { to: f64, word: String },
+    /// Inside a sounding word with no quiet within `SNAP_LIMIT`: the cut is
+    /// held for the agent, with the nearest quiet either side (within
+    /// `REACH`) and the words moving there keeps or takes.
+    Held {
+        word: String,
+        db: f64,
+        quiet_before: Option<f64>,
+        quiet_after: Option<f64>,
+    },
+}
+/// What the gate knows about one clip's sound.
+pub struct Clip<'a> {
+    pub words: &'a [Word],
+    pub levels: &'a Levels,
+    pub quiet: &'a [bool],
+    /// Composition seconds to source seconds.
+    pub source: &'a dyn Fn(f64) -> f64,
+    /// The clip's first frame and its end, composition seconds.
+    pub from: f64,
+    pub end: f64,
+    pub fps: f64,
+}
+impl Clip<'_> {
+    /// Quiet at a source moment: its step and 10 ms either side.
+    pub fn quiet_at(&self, s: f64) -> bool {
+        if self.levels.rms.is_empty() || s < 0. || s > self.levels.duration() {
+            return false;
+        }
+        [s - 0.01, s, s + 0.01]
+            .iter()
+            .all(|t| self.quiet[self.levels.index(t.max(0.))])
+    }
+    /// The word sounding at a source moment, if any.
+    pub fn sounding_word(&self, s: f64) -> Option<&Word> {
+        self.words
+            .iter()
+            .find(|w| spoken(w) && w.start + 0.02 < s && s < w.end - 0.02)
+            .filter(|_| !self.quiet_at(s))
+    }
+}
+/// The gate on one cut edge (composition seconds).
+pub fn place_edge(clip: &Clip, at: f64) -> Placed {
+    let s = (clip.source)(at);
+    let Some(word) = clip.sounding_word(s) else {
+        return Placed::Kept;
+    };
+    let frame = 1. / clip.fps;
+    let k0 = ((at - clip.from) * clip.fps).round();
+    let mut frames: Vec<f64> = (-((REACH * clip.fps).ceil() as i64)..=(REACH * clip.fps).ceil() as i64)
+        .map(|d| clip.from + (k0 + d as f64) * frame)
+        .filter(|t| *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6 && (t - at).abs() <= REACH + 1e-6)
+        .collect();
+    frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
+    let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
+    if let Some(&to) = frames
+        .iter()
+        .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
+    {
+        return Placed::Snapped {
+            to: r3(to),
+            word: word.text.trim().into(),
+        };
+    }
+    let before = frames.iter().copied().filter(|t| *t < at && quiet(t)).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
+    let after = frames.iter().copied().filter(|t| *t > at && quiet(t)).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.min(t))));
+    Placed::Held {
+        word: word.text.trim().into(),
+        db: r2(clip.levels.db_at(clip.levels.index(s))),
+        quiet_before: before.map(r3),
+        quiet_after: after.map(r3),
+    }
+}
+
+/// One side of a join: what plays up to the cut (`out`) or from it (`in`).
+pub struct Side<'a> {
+    pub words: &'a [Word],
+    pub levels: &'a Levels,
+    pub room: &'a Room,
+    pub quiet: &'a [bool],
+    /// The edge, source seconds.
+    pub edge: f64,
+    /// Source seconds per composition second (speed).
+    pub rate: f64,
+}
+impl Side<'_> {
+    /// Seconds of sound under speaking level between the edge and speech,
+    /// looking back (out) or ahead (in), up to 5 s.
+    fn air(&self, ahead: bool) -> f64 {
+        if self.levels.rms.is_empty() {
+            return 0.;
+        }
+        let speech = |i: usize| self.levels.db_at(i) >= self.room.sound_db;
+        let i0 = self.levels.index(self.edge);
+        let most = (5. / self.levels.step) as usize;
+        let mut n = 0;
+        let mut i = i0;
+        loop {
+            if speech(i) || n >= most {
+                break;
+            }
+            n += 1;
+            if ahead {
+                if i + 1 >= self.levels.rms.len() {
+                    break;
+                }
+                i += 1;
+            } else {
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        if n == 0 {
+            return 0.;
+        }
+        // From the edge to the speech step's near side.
+        let near = if ahead {
+            i as f64 * self.levels.step
+        } else {
+            (i + 1) as f64 * self.levels.step
+        };
+        ((near - self.edge).abs() / self.rate).min(5.)
+    }
+    fn clipped(&self) -> Option<&Word> {
+        let quiet = |t: f64| {
+            !self.levels.rms.is_empty()
+                && [t - 0.01, t, t + 0.01]
+                    .iter()
+                    .all(|x| self.quiet[self.levels.index(x.max(0.))])
+        };
+        self.words
+            .iter()
+            .find(|w| spoken(w) && w.start + 0.02 < self.edge && self.edge < w.end - 0.02)
+            .filter(|_| !quiet(self.edge))
+    }
+    /// Spoken words played before the edge (out) or after it (in), nearest first.
+    fn played(&self, ahead: bool) -> Vec<&Word> {
+        let mut ws: Vec<&Word> = self
+            .words
+            .iter()
+            .filter(|w| spoken(w))
+            .filter(|w| {
+                let mid = (w.start + w.end) / 2.;
+                if ahead { mid > self.edge } else { mid < self.edge }
+            })
+            .collect();
+        ws.sort_by(|a, b| a.start.total_cmp(&b.start));
+        if !ahead {
+            ws.reverse();
+        }
+        ws
+    }
+}
+/// A join as heard: the quiet it plays, an edge in a sounding word, the
+/// voice's entry after the cut, and words said on both sides of it.
+pub fn join(out: &Side, into: &Side) -> Value {
+    let after = r2(out.air(false));
+    let before = r2(into.air(true));
+    let last = out.played(false);
+    let next = into.played(true);
+    let quote = |ws: &[&Word]| ws.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+    let mut doubled = None;
+    for k in (1..=3).rev() {
+        if last.len() >= k && next.len() >= k {
+            let a: Vec<String> = last[..k].iter().rev().map(|w| uncontract(&token(&w.text)).to_owned()).collect();
+            let b: Vec<String> = next[..k].iter().map(|w| uncontract(&token(&w.text)).to_owned()).collect();
+            if a == b && a.iter().all(|t| !t.is_empty()) {
+                doubled = Some(quote(&next[..k]));
+                break;
+            }
+        }
+    }
+    if doubled.is_none()
+        && let (Some(a), Some(b)) = (last.first(), next.first())
+    {
+        let (ka, kb) = (token(&a.text), token(&b.text));
+        if ka.len() >= 3 && kb.len() > ka.len() && kb.starts_with(&ka) {
+            doubled = Some(format!("{} ‖ {}", a.text.trim(), b.text.trim()));
+        }
+    }
+    let clip_out = out.clipped();
+    let clip_in = into.clipped();
+    let voice_in = next
+        .first()
+        .map(|w| r2(((w.start - into.edge) / into.rate).max(0.)));
+    let tail: Vec<&Word> = last.iter().take(3).rev().copied().collect();
+    let head: Vec<&Word> = next.iter().take(3).copied().collect();
+    let mut problems = vec![];
+    if let Some(w) = clip_out {
+        problems.push(format!("the out edge cuts into “{}” while it sounds", w.text.trim()));
+    }
+    if let Some(w) = clip_in {
+        problems.push(format!("the in edge cuts into “{}” while it sounds", w.text.trim()));
+    }
+    if let Some(d) = &doubled {
+        problems.push(format!("plays “{d}” on both sides"));
+    }
+    json!({
+        "pause": r2(after + before), "airAfter": after, "airBefore": before,
+        "outWords": quote(&tail), "inWords": quote(&head),
+        "edgeInWord": {
+            "out": clip_out.map(|w| w.text.trim()),
+            "in": clip_in.map(|w| w.text.trim()),
+        },
+        "voiceIn": voice_in,
+        "doubled": doubled,
+        "problems": problems,
+    })
+}
+
+#[cfg(test)]
+#[path = "perception_tests.rs"]
+mod tests;
