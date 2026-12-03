@@ -161,6 +161,27 @@ define_class!(
             }
         }
 
+        /// Development reviews: a segment's variants menu, opened as a press
+        /// on its chevron opens it (`review/toolmenu`), outside any GPUI update.
+        #[cfg(debug_assertions)]
+        #[unsafe(method(reviewVariants:))]
+        fn review_variants(&self, index: &objc2_foundation::NSNumber) {
+            let index = index.integerValue();
+            if let (Some(menu), Some(rect)) = (self.menuForSegment(index), self.segment_frame(index)) {
+                let seconds = std::env::var("PM_REVIEW_MENU_SECONDS")
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(3.);
+                let modes = objc2_foundation::NSArray::from_slice(&[unsafe {
+                    objc2_foundation::NSRunLoopCommonModes
+                }]);
+                let _: () = unsafe {
+                    msg_send![&menu, performSelector: sel!(cancelTracking), withObject: std::ptr::null::<objc2::runtime::AnyObject>(), afterDelay: seconds, inModes: &*modes]
+                };
+                self.pop_variants(&menu, rect);
+            }
+        }
+
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             if !self.track_toolbar_variant(event, true) {
@@ -204,6 +225,18 @@ impl SegmentedControl {
 
     /// Use AppKit's laid-out segment frames, which include inter-segment
     /// padding and can be wider than each cell's configured width.
+    /// A segment's laid-out frame, as AppKit's accessibility reports it.
+    #[cfg(debug_assertions)]
+    fn segment_frame(&self, index: isize) -> Option<NSRect> {
+        let window = self.window()?;
+        let cell = self.cell()?;
+        let segment = NSAccessibility::accessibilityChildren(&*cell)?
+            .to_vec()
+            .into_iter()
+            .nth(index as usize)?;
+        let rect: NSRect = unsafe { msg_send![&*segment, accessibilityFrame] };
+        Some(self.convertRect_fromView(window.convertRectFromScreen(rect), None))
+    }
     fn variant_at(&self, at: NSPoint) -> Option<(isize, NSRect, Retained<NSMenu>)> {
         if !self.ivars().get() || !self.isEnabled() || !self.mouse_inRect(at, self.bounds()) {
             return None;
@@ -283,6 +316,11 @@ impl SegmentedControl {
                 }
             }
         }
+        self.pop_variants(&menu, rect);
+        true
+    }
+    /// A segment's variants menu, just under the segment's leading edge.
+    fn pop_variants(&self, menu: &NSMenu, rect: NSRect) {
         let y = if self.isFlipped() {
             rect.origin.y + rect.size.height + 2.
         } else {
@@ -293,7 +331,6 @@ impl SegmentedControl {
             NSPoint::new(rect.origin.x, y),
             Some(self),
         );
-        true
     }
 
     pub(crate) fn set_segment_image(&self, index: isize, image: &NSImage, title: &str) {
