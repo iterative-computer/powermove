@@ -1540,6 +1540,22 @@ impl Controller {
         engine
             .render_cache()
             .set_background(pro_media.preferences().background());
+        // Transcribe Speech on Import's progress, in the Project panel's
+        // meta text, at most once a second.
+        if let Some(transcripts) = crate::transcripts::get() {
+            let heard = transcripts.subscribe();
+            cx.spawn(async move |this, cx| {
+                while heard.recv().await.is_ok() {
+                    if this.update(cx, |v, cx| v.update_builtins(cx)).is_err() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                }
+            })
+            .detach();
+        }
         let pro_events = pro_media.event_receiver.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(first) = pro_events.recv().await {
