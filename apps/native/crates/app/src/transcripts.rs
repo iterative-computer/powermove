@@ -58,18 +58,18 @@ pub enum Status {
     Failed,
 }
 
+/// The model a request would run on and the language handed to it.
+type Resolve = dyn Fn(bool, Option<&str>) -> Result<(String, String), Failure> + Send + Sync;
+type Progress = Box<dyn FnMut(f64) + Send>;
+type Run = dyn Fn(Request, Arc<AtomicBool>, Progress) -> Result<Transcript, Failure> + Send + Sync;
+/// The voice check of a file; `None`: no audio stream.
+type Hear = dyn Fn(&Path) -> Result<Option<Verdict>, String> + Send + Sync;
 /// What the service runs on (the real model and media in the app; fakes in
 /// tests).
 pub struct Hooks {
-    /// The model a request would run on and the language handed to it.
-    pub resolve: Box<dyn Fn(bool, Option<&str>) -> Result<(String, String), Failure> + Send + Sync>,
-    pub run: Box<
-        dyn Fn(Request, Arc<AtomicBool>, Box<dyn FnMut(f64) + Send>) -> Result<Transcript, Failure>
-            + Send
-            + Sync,
-    >,
-    /// The voice check of a file; `None`: no audio stream.
-    pub hear: Box<dyn Fn(&Path) -> Result<Option<Verdict>, String> + Send + Sync>,
+    pub resolve: Box<Resolve>,
+    pub run: Box<Run>,
+    pub hear: Box<Hear>,
     /// The viewer plays or draws, or something exports.
     pub busy: Box<dyn Fn() -> bool + Send + Sync>,
     /// Transcribe Speech on Import is on and a model is installed.
