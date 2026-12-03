@@ -642,6 +642,9 @@
         // Any word may be the highlighted one: the widest grows.
         const big = Math.max(...px) * (grow - 1);
         if (Math.max(...px) * grow + stroke > col) return false;
+        // A one-line band (placed between a face and an inset) holds the
+        // cue's words on one line; else wrapping is the renderer's.
+        if ((st.maxLines ?? 2) > 1) return true;
         let lines = 1, run = 0;
         for (const x of px) {
           const add = run ? run + space + x : x;
@@ -727,9 +730,13 @@
     // none clears the faces, it clears the insets alone and says so.
     const captionsClearOf = async (layer, clips) => {
       const comp = openComp();
-      const { insets, faces } = await insetsOver(clips);
-      if ((!insets.length && !faces.length) || !comp?.height) return { insets, faces };
+      const { insets, faces: allFaces } = await insetsOver(clips);
+      if ((!insets.length && !allFaces.length) || !comp?.height) return { insets, faces: allFaces };
       const [W, H] = [comp.width, comp.height];
+      // A face inside an inset (the caller in a picture-in-picture) is kept
+      // clear of as the inset; the faces to place by are the frame's own.
+      const within = (f, q) => f.x0 >= q.x0 - 8 && f.x1 <= q.x1 + 8 && f.y0 >= q.y0 - 8 && f.y1 <= q.y1 + 8;
+      const faces = allFaces.filter((f) => !insets.some((q) => within(f, q)));
       const d = await getLayers(layer);
       const st0 = captionStyleOf(d);
       const cues = await pm.captions.cues(layer);
@@ -744,7 +751,7 @@
       const inSafe = (r) => r.y0 >= lo - 1 && r.y1 <= hi + 1;
       const box = (r) => `${Math.round(r.x0)},${Math.round(r.y0)}–${Math.round(r.x1)},${Math.round(r.y1)}`;
       const now = rect({});
-      if (inSafe(now) && !hit(now, [...insets, ...faces]).length) return { insets, faces, placed: "clear where the style puts it", band: [Math.round(now.y0), Math.round(now.y1)] };
+      if (inSafe(now) && !hit(now, [...insets, ...faces]).length) return { insets, faces: allFaces, placed: "clear where the style puts it", band: [Math.round(now.y0), Math.round(now.y1)] };
       // offsetY putting the band's top (or bottom) at y, for a patch.
       const topAt = (y, patch) => st0.offsetY + (y - rect(patch).y0);
       const botAt = (y, patch) => st0.offsetY + (y - rect(patch).y1);
@@ -791,7 +798,7 @@
       if (options.length) {
         const best = options.sort((x, y) => y.score - x.score)[0];
         await one({ type: "edit_captions", target: layer, op: "style", style: best.patch });
-        return { insets, faces, moved: best.patch, placed: best.where, band: [Math.round(best.r.y0), Math.round(best.r.y1)] };
+        return { insets, faces: allFaces, moved: best.patch, placed: best.where, band: [Math.round(best.r.y0), Math.round(best.r.y1)] };
       }
       // No band clears the faces too: the insets alone.
       const alone = [];
@@ -800,9 +807,9 @@
         .sort((x, y) => Math.abs(x.p.offsetY - st0.offsetY) - Math.abs(y.p.offsetY - st0.offsetY))[0];
       const facesHit = hit(clearOfInsets?.r ?? now, faces);
       const note = `No band clears the face${faces.length === 1 ? "" : "s"} at ${faces.map(box).join("; ")} inside the safe zone${insets.length ? " as well as the inset" : ""}: the captions sit over ${facesHit.length === 1 ? "it" : "them"}. Check the frame (pm.look.frames with { overlay: "captions" }) and set offsetY by hand.`;
-      if (!clearOfInsets) return { insets, faces, note: insets.length ? `Captions overlap the inset at ${insets.map(box).join("; ")} and no band fits clear of it inside the safe zone: set placement or offsetY by hand.` : note };
+      if (!clearOfInsets) return { insets, faces: allFaces, note: insets.length ? `Captions overlap the inset at ${insets.map(box).join("; ")} and no band fits clear of it inside the safe zone: set placement or offsetY by hand.` : note };
       if (clearOfInsets.p.offsetY !== st0.offsetY) await one({ type: "edit_captions", target: layer, op: "style", style: clearOfInsets.p });
-      return { insets, faces, moved: clearOfInsets.p, band: [Math.round(clearOfInsets.r.y0), Math.round(clearOfInsets.r.y1)], ...(facesHit.length ? { note } : {}) };
+      return { insets, faces: allFaces, moved: clearOfInsets.p, band: [Math.round(clearOfInsets.r.y0), Math.round(clearOfInsets.r.y1)], ...(facesHit.length ? { note } : {}) };
     };
     // Frames of the open composition at these times (render_frames takes
     // five a call: more go in batches).
@@ -1255,7 +1262,10 @@
           prevEnds = /[.?!…]["'”’)]*$/.test(w);
         }
       }
-      const canon = new Map([...forms].map(([k, f]) => [k, Object.entries(f).sort((p, q) => q[1] - p[1])[0][0]]));
+      // A name: capitalised mid-sentence twice or more, or written in two
+      // capitalised ways (one stray capital is the transcript's, not a name).
+      const canon = new Map([...forms].filter(([, f]) => Object.keys(f).length > 1 || Object.values(f)[0] >= 2)
+        .map(([k, f]) => [k, Object.entries(f).sort((p, q) => q[1] - p[1])[0][0]]));
       const fixes = [], changed = new Map();
       for (const c of cues) {
         const text = String(c.text).replace(/[\p{L}\p{N}']+/gu, (w) => {
@@ -3406,9 +3416,10 @@
               if (o.fill !== false) await p.layers.reframe(clip);
               // The dialogue pass's pacing (w232: reels came out at 0.21–0.32 s
               // against 0.10 inside a sentence and 0.12–0.18 between): every
-              // pause of 0.2 s or more comes down to it.
+              // pause of 0.2 s or more comes down to it, and a piece down to
+              // 0.6 s stands between two cuts (at 1 s, folding kept the pauses).
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
-                deadAir: 0.2, leave: { withinSentence: 0.1, betweenSentences: 0.15 }, punchIn: { scale: 110 },
+                deadAir: 0.2, leave: { withinSentence: 0.1, betweenSentences: 0.15 }, punchIn: { scale: 110 }, minPiece: 0.6,
                 ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
