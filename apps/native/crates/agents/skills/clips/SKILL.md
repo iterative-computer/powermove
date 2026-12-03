@@ -22,7 +22,7 @@ Read the whole transcript first, then rank:
 - **Clean payoff:** it ends on the answer or the punchline.
 - **Standalone:** a stranger follows it with no setup.
 
-Snap each to whole sentences with `pm.media.snapToSentences([start, end], words)`.
+Start each on the first word of a sentence and end it on the last word of one (a sentence ends at . ? ! or a pause of 0.7 s or more), with about 0.12 s of air either side.
 
 ## Each clip
 - Keep the moment's own cuts, graphics, grade and mix; keep its rhythm, cutting only dead air and fillers inside it.

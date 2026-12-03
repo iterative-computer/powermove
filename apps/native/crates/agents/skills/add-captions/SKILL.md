@@ -28,5 +28,5 @@ A viewer with the sound off follows every line without rereading.
 
 ## Check
 - `pm.captions.cues(layer)` against the transcript: every kept sentence captioned, nothing removed captioned.
-- `pm.review()` flags captions outside the safe zone.
+- Check placement on a frame: the whole caption block inside the safe zone above.
 - `pm.look.frames` at three cues: spelling, wrapping, what they sit over.

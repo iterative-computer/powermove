@@ -24,9 +24,8 @@ Change the framing so a jump cut reads as a new angle and the lines that matter 
 - Place the frame from where the face is through the whole piece (look at its first, middle and last frame), so a lean doesn't take it out.
 
 ## How
-- `pm.timeline.tighten` with `punchIn: { scale: 110, focus: [x, y] }` alternates punch-ins across the jump cuts it makes; `focus` is where the eyes are, as a fraction of the frame.
 - On any piece: `pm.properties.set(clip, "scale.x", 110)`, the same for `"scale.y"`, and `"position.x"` / `"position.y"` to put the eyes a third down. Change framing only on a cut, never mid-word; punch-ins are cuts, not moves.
 
 ## Check
 - `pm.look.frames` at each framing change: eyes a third down, nothing cropped that matters, no framing on screen for under about 1 s.
-- `pm.review()` lists any jump cut still left without a framing change.
+- Walk the cuts in `pm.layers.list()` order: two neighbouring pieces of the same media at the same scale are a jump cut still left without a framing change.

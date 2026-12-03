@@ -18,7 +18,7 @@ Only pauses change. Words, takes and fillers stay as they are unless the person 
 - A pause before a reveal, after a joke, or while something appears on screen can stay longer: say which ones you kept and why.
 
 ## How
-- `pm.media.understand()` for the words, then `pm.timeline.tighten(clip, { transcript, minPause: 0.7, pad: 0.12 })`. It never cuts into a word and reports every removed range.
+- `pm.media.understand()` for the words. Each gap of 0.7 s or more between word A and word B becomes the range `[A.end + 0.12, B.start - 0.12]` (narrower when that leaves more than the beat). Pass them all to `pm.timeline.cut(clip, ranges, { words })`: it never cuts into a word, and it is one Undo.
 - For a selection, pass only the ranges inside it to `pm.timeline.cut(clip, ranges, { words })`.
 
 ## Check

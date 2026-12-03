@@ -27,7 +27,8 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
 
 ## How
-- Cut with the words: `pm.timeline.tighten(clip, { transcript, remove })` takes the pauses and the ranges you chose (restarts, fillers, asides) in one Undo and reports each with a reason. Without it, `pm.timeline.cut(clip, ranges, { words })`.
+- Cut with the words in one script: collect the ranges you chose (fillers, restarts, asides, and each long pause minus the beat you leave) and pass them to `pm.timeline.cut(clip, ranges, { words })` with the transcript's words, so no word is cut into. One cut is one Undo.
+- For a pause from word A's end to word B's start, cut `[A.end + 0.05, B.start - 0.05]` inside a sentence, a little less between sentences, so the beat left matches the numbers above.
 - Every cut has a kind (filler, restart, retake, aside, pause) and a reason in your reply, so the person can find and restore it.
 - When you can't tell a deliberate rephrase from a stumble, leave it and say so.
 
