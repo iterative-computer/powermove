@@ -387,6 +387,140 @@ pub fn list(p: &Value) -> Vec<Value> {
     out
 }
 
+/// `edit_video` hold: keeps the cuts a tighten or reel held (the gate or
+/// listening wouldn't place them) in the project, on the clip `layerId`,
+/// until one is settled or dismissed (w233: they lived only in the call's
+/// return, and agents trimming it to fit lost them). Each item names its
+/// media range (`source`, seconds) and kind; one already held for the same
+/// media, kind and range is replaced and keeps its id.
+pub(crate) fn hold(p: &Value, a: &Value, now: u64) -> Result<(Value, Value)> {
+    let layer = a["layerId"].as_str().ok_or_else(|| Error::invalid("hold needs layerId."))?;
+    let items = a["items"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("hold needs items."))?;
+    let mut next = p.clone();
+    let asset = next["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["id"] == layer)
+        .map(|l| l["d"]["asset"].clone())
+        .ok_or_else(|| Error::invalid("No such clip to hold cuts on."))?;
+    let same = |h: &Value, x: &Value| {
+        h["kind"] == x["kind"]
+            && (0..2).all(|k| (h["source"][k].as_f64().unwrap_or(f64::NAN) - x["source"][k].as_f64().unwrap_or(f64::NAN)).abs() < 1e-3)
+    };
+    let mut ids = vec![];
+    for (k, item) in items.iter().enumerate() {
+        let (Some(a0), Some(b0)) = (item["source"][0].as_f64(), item["source"][1].as_f64()) else {
+            return Err(Error::invalid("Each held item needs source [start, end] in media seconds."));
+        };
+        if b0 < a0 {
+            return Err(Error::invalid("A held item's source ends before it starts."));
+        }
+        // The same item held before (on any piece of this media) keeps its id.
+        let mut id = None;
+        for l in next["layers"].as_array_mut().into_iter().flatten().filter(|l| l["d"]["asset"] == asset) {
+            if let Some(list) = l["held"].as_array_mut() {
+                if let Some(old) = list.iter().find(|h| same(h, item)) {
+                    id = old["id"].as_str().map(str::to_owned);
+                }
+                list.retain(|h| !same(h, item));
+            }
+        }
+        let id = id.unwrap_or_else(|| format!("held_{now:x}_{k}"));
+        let mut item = item.clone();
+        item["id"] = json!(id);
+        item["heldAt"] = json!(now);
+        let l = next["layers"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|l| l["id"] == layer)
+            .expect("found above");
+        if !l["held"].is_array() {
+            l["held"] = json!([]);
+        }
+        l["held"].as_array_mut().expect("array").push(item);
+        ids.push(json!(id));
+    }
+    Ok((next, json!({"held": ids})))
+}
+
+/// `edit_video` settle_held: takes the held items `heldIds` out of the
+/// project: settled (a cut made from one of its options) or dismissed (the
+/// agent leaves it as it plays).
+pub(crate) fn settle_held(p: &Value, a: &Value) -> Result<(Value, Value)> {
+    let ids: HashSet<&str> = a["heldIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        return Err(Error::invalid("settle_held needs heldIds, from pm.cuts.held()."));
+    }
+    let mut next = p.clone();
+    let mut gone = HashSet::new();
+    for l in next["layers"].as_array_mut().into_iter().flatten() {
+        if let Some(list) = l["held"].as_array_mut() {
+            list.retain(|h| {
+                let hit = h["id"].as_str().is_some_and(|id| ids.contains(id));
+                if hit {
+                    gone.insert(h["id"].as_str().unwrap_or("").to_owned());
+                }
+                !hit
+            });
+        }
+    }
+    if gone.is_empty() {
+        return Err(Error::invalid("None of these held cuts are in this composition (settled already?)."));
+    }
+    let mut gone: Vec<String> = gone.into_iter().collect();
+    gone.sort();
+    Ok((next, json!({"settled": gone})))
+}
+
+/// Every held cut in the composition, once each, in media order, with where
+/// its range plays now (`at`, composition seconds; null when no piece plays
+/// it) and the clip playing it. One a recorded cut now removes (most of its
+/// range gone) is settled and left out.
+pub fn list_held(p: &Value) -> Vec<Value> {
+    let layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
+    let cut = list(p);
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for l in &layers {
+        for h in l["held"].as_array().into_iter().flatten() {
+            let Some(id) = h["id"].as_str() else { continue };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let (Some(a0), Some(b0)) = (h["source"][0].as_f64(), h["source"][1].as_f64()) else { continue };
+            let asset = &l["d"]["asset"];
+            let removed: f64 = cut
+                .iter()
+                .filter(|c| &c["mediaId"] == asset)
+                .filter_map(|c| Some((c["source"][0].as_f64()?, c["source"][1].as_f64()?)))
+                .map(|(x, y)| (y.min(b0) - x.max(a0)).max(0.))
+                .sum();
+            if b0 > a0 && removed >= 0.5 * (b0 - a0) {
+                continue;
+            }
+            let host = layers.iter().find(|x| {
+                &x["d"]["asset"] == asset && {
+                    let t = trim_of(x);
+                    t <= a0 + EPS && t + x["dur"].as_f64().unwrap_or(0.) * rate_of(x) >= a0 - EPS
+                }
+            });
+            let mut h = h.clone();
+            h["mediaId"] = asset.clone();
+            h["clip"] = host.map_or(Value::Null, |x| x["id"].clone());
+            h["at"] = host.map_or(Value::Null, |x| json!(round6(from_of(x) + (a0 - trim_of(x)) / rate_of(x))));
+            out.push(h);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a["mediaId"].as_str(), a["source"][0].as_f64().unwrap_or(0.))
+            .partial_cmp(&(b["mediaId"].as_str(), b["source"][0].as_f64().unwrap_or(0.)))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
 /// The source seconds a join leaves out: from the end of the piece of the
 /// same media that ends where `l` begins (edge in) to `l`'s first frame, or
 /// from `l`'s last frame to the start of the piece that begins where it ends

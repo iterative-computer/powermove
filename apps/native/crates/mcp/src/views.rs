@@ -488,6 +488,7 @@ pub fn timeline_data(
     // `cuts: true`: every recorded cut in the composition, in time order.
     if a["cuts"] == true {
         out["cuts"] = json!(crate::cut_review::list(&p));
+        out["held"] = json!(crate::cut_review::list_held(&p));
     }
     Ok(out)
 }

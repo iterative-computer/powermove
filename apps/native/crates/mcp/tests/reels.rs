@@ -1309,8 +1309,15 @@ fn a_held_filler_offers_its_dip_and_the_word_it_runs_into() {
     assert_eq!(item["edges"][0]["dip"]["db"], -31.0, "{r}");
     let options = item["options"].as_array().unwrap();
     assert!(options[0]["exact"] == true && options[0]["now"][0].is_number(), "{r}");
-    // "It" is a word to keep: never offered to go with the filler (w227).
-    assert_eq!(options.len(), 1, "{r}");
+    // "It" is a word to keep: offered to go with the filler all the same,
+    // said so (w233; w227 never offered it).
+    assert_eq!(options.len(), 2, "{r}");
+    assert!(options[1]["note"].as_str().unwrap().contains("\"It\""), "{r}");
+    assert_eq!(options[1]["held"], item["held"], "{r}");
+    // The held cut stays in the project, with its options, until settled.
+    let held = f.script(&talk(), "return await pm.cuts.held();");
+    assert_eq!(held[0]["id"], item["held"], "{held}");
+    assert_eq!(held[0]["options"].as_array().unwrap().len(), 2, "{held}");
     // "and" is a word that may go with it.
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(Gate { notes: Mutex::new(vec![]), hold: true }));
@@ -1346,8 +1353,8 @@ impl pm_mcp::services::Speech for LoudDip {
 }
 
 /// w227: a held filler whose lowest point is louder than the speech and
-/// whose neighbour is a word to keep gets no option: the review says plainly
-/// there is no clean cut.
+/// whose neighbour is a word to keep says plainly there is no clean cut; its
+/// only option takes that word too, said so (w233).
 #[test]
 fn a_held_filler_with_no_clean_edge_says_so_plainly() {
     let f = Fixture::new();
@@ -1355,7 +1362,9 @@ fn a_held_filler_with_no_clean_edge_says_so_plainly() {
     let words = json!([{"text":"I","start":1.0,"end":1.1},{"text":"guess.","start":1.2,"end":1.54},{"text":"Okay,","start":1.58,"end":1.64},{"text":"bye.","start":2.35,"end":2.68}]);
     let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });");
     let item = &r["review"][0];
-    assert!(item.get("options").is_none(), "{r}");
+    let options = item["options"].as_array().unwrap();
+    assert_eq!(options.len(), 1, "{r}");
+    assert!(options[0]["note"].as_str().unwrap().contains("guess."), "{r}");
     let why = item["why"].as_str().unwrap();
     assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\""), "{why}");
 }
@@ -2604,4 +2613,94 @@ fn review_compacts_clean_joins_and_draws_a_card_for_a_join_heard_clipped() {
     assert_eq!(r["heard"], 1, "{r}");
     assert!(r["label"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
     assert!(r["card"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
+}
+
+/// A gate that holds every range over `over` (composition seconds) and cuts
+/// the rest where asked.
+struct HoldOver(f64, f64);
+impl pm_mcp::services::Speech for HoldOver {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for r in args["ranges"].as_array()? {
+            let (a, b) = (r[0].as_f64()?, r[1].as_f64()?);
+            if a < self.1 && b > self.0 {
+                held.push(json!({"range": r, "edge": "start", "at": a, "db": -21.0, "quietBefore": a - 0.1, "quietAfter": b + 0.1, "note": "held for the test"}));
+            } else {
+                kept.push(json!([a, b]));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// w233: a held filler's review item is kept in the project (pm.cuts.held,
+/// with its id on the item) until dismissed, and the dead air either side of
+/// it is still trimmed (0.72 s before a held "uh" stayed with deadAir 0.3).
+#[test]
+fn a_held_filler_is_kept_in_the_project_and_its_dead_air_still_goes() {
+    let f = Fixture::new();
+    // "um" is at source 2.0–2.2: composition 1.5–1.7.
+    f.host.lock().unwrap().speech = Some(Arc::new(HoldOver(1.5, 1.7)));
+    // 0.8 s of dead air before "um" (deadAir 0.3), 0.2 s after it.
+    let words = json!([{"text":"Do","start":1.0,"end":1.2},{"text":"um","start":2.0,"end":2.2},{"text":"go.","start":2.4,"end":2.8}]);
+    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.3, minPiece: false, cuts: [{ from: 1, to: 1, kind: \"filler\", reason: \"um\" }] });");
+    let id = r["review"][0]["held"].as_str().unwrap_or_else(|| panic!("{r}")).to_owned();
+    let air: Vec<&Value> = r["ranges"].as_array().unwrap().iter().filter(|x| x["besideHeld"] == true).collect();
+    assert_eq!(air.len(), 1, "{r}");
+    assert!(air[0]["source"][0].as_f64().unwrap() >= 1.2 && air[0]["source"][1].as_f64().unwrap() <= 2.0, "{r}");
+    assert!(air.iter().all(|x| x["kind"] == "pause" && x["compStart"].is_number() && x.get("start").is_none()), "{r}");
+    let held = f.script(&words, "return await pm.cuts.held();");
+    assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held[0]["id"], id.as_str(), "{held}");
+    assert_eq!(held[0]["source"], json!([2, 2.2]), "{held}");
+    assert!(held[0]["at"].is_number(), "{held}");
+    let gone = f.script(&words, &format!("return await pm.cuts.dismiss({id:?});"));
+    assert_eq!(gone["dismissed"], json!([id]), "{gone}");
+    assert_eq!(f.script(&words, "return await pm.cuts.held();"), json!([]));
+}
+
+/// w233: tighten's total is what the clip plays less on the committed
+/// timeline, and each range says it in media seconds (source), where it was
+/// in the composition when cut (compStart/compEnd) and where its join is now.
+#[test]
+fn tighten_reports_what_the_timeline_lost_and_labels_range_times() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Notes(Mutex::new(vec![]))));
+    let words = json!([{"text":"Do","start":1.0,"end":1.2},{"text":"it.","start":3.2,"end":3.5},{"text":"Go.","start":5.5,"end":5.8}]);
+    let r = f.script(&words, "const before = (await pm.layers.list()).find((l) => l.id === \"clip\")!; const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 1, minPiece: false }); return { t, before: (before as any).duration ?? null };");
+    let t = &r["t"];
+    let ranges = t["ranges"].as_array().unwrap();
+    assert!(ranges.len() >= 2, "{t}");
+    let sum: f64 = ranges.iter().map(|x| x["seconds"].as_f64().unwrap()).sum();
+    assert!((t["removed"].as_f64().unwrap() - sum).abs() < 0.02, "{t}");
+    for x in ranges {
+        assert!(x.get("start").is_none() && x["compStart"].is_number() && x["compEnd"].is_number(), "{x}");
+        // A join inside the clip says where it is now (a head trim has no piece before it).
+        assert!(x["at"].is_number() || x["compStart"] == 0, "{x}");
+        assert!((x["compStart"].as_f64().unwrap() - (x["source"][0].as_f64().unwrap() - 0.5)).abs() < 0.04, "{x}");
+    }
+}
+
+/// w233: a short piece holding a word the agent kept (keep) is not folded
+/// into a long pause before it ("but" after 0.7 s, alone before a cut): both
+/// cuts stand and the piece is said (shortKept).
+#[test]
+fn a_kept_word_is_never_left_after_a_long_pause_by_the_fold() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Notes(Mutex::new(vec![]))));
+    let words = json!([{"text":"simple.","start":1.0,"end":1.5},{"text":"but","start":2.2,"end":2.4},{"text":"um","start":2.45,"end":2.6},{"text":"it","start":2.7,"end":2.9},{"text":"works.","start":3.0,"end":3.5}]);
+    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.3, minPiece: 1, keep: [1], cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"um\" }] });");
+    assert!(r["shortKept"].as_array().is_some_and(|x| !x.is_empty()), "{r}");
+    assert!(r["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "pause" && x["source"][1].as_f64().unwrap() > 2.1 && x["source"][0].as_f64().unwrap() < 1.6), "{r}");
+    assert!(r["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "pause"), "{r}");
+    assert_eq!(r["folded"], json!([]), "{r}");
 }
