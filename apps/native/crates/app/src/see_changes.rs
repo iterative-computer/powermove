@@ -194,7 +194,7 @@ pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
                 None => review.marks.push(Mark {
                     layer: id.to_owned(),
                     treatment: Treatment::Added,
-                    lines: vec![],
+                    lines: l["name"].as_str().map(|n| vec![n.to_owned()]).unwrap_or_default(),
                 }),
                 Some(old) if before.touched.contains(id) || before.touched.is_empty() => {
                     let lines = differences(old, l);
@@ -266,8 +266,12 @@ fn title(key: &str) -> String {
 }
 fn shown(key: &str, v: &Value) -> String {
     let n = |x: f64| {
-        let s = format!("{x:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').replace('-', "−")
+        let s = if x.abs() >= 100. {
+            format!("{x:.0}")
+        } else {
+            format!("{x:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        s.replace('-', "−")
     };
     match v {
         Value::Null => "none".into(),
@@ -339,16 +343,47 @@ pub fn differences(old: &Value, new: &Value) -> Vec<String> {
     flatten("", &strip(old), &mut a);
     flatten("", &strip(new), &mut b);
     let before: HashMap<&str, &Value> = a.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    for (path, v) in &b {
-        let old = before.get(path.as_str()).copied().unwrap_or(&Value::Null);
-        if old == v {
+    // A property's name: its key, or for an axis its property and the axis
+    // ("Position Y"); x and y that changed alike read as the property.
+    let changed: Vec<(&str, &Value, &Value)> = b
+        .iter()
+        .filter_map(|(path, v)| {
+            let old = before.get(path.as_str()).copied().unwrap_or(&Value::Null);
+            (old != v).then_some((path.as_str(), old, v))
+        })
+        .collect();
+    let split = |path: &str| -> (String, Option<String>) {
+        let mut parts = path.rsplit('.');
+        let key = parts.next().unwrap_or(path).to_owned();
+        match key.as_str() {
+            "x" | "y" | "z" => (parts.next().unwrap_or(&key).to_owned(), Some(key.to_uppercase())),
+            _ => (key, None),
+        }
+    };
+    let mut done: HashSet<&str> = HashSet::new();
+    for (path, old, v) in &changed {
+        if !done.insert(path) {
             continue;
         }
-        let key = path.rsplit('.').next().unwrap_or(path);
+        let (key, axis) = split(path);
+        // Its other axis changed the same way: one line for both.
+        let pair = axis.as_ref().and_then(|_| {
+            changed.iter().find(|(p, o, n)| {
+                p != path && split(p).0 == key && split(p).1.is_some() && o == old && n == v
+            })
+        });
+        let name = match (&axis, pair) {
+            (Some(_), Some((p, _, _))) => {
+                done.insert(p);
+                title(&key)
+            }
+            (Some(a), None) => format!("{} {a}", title(&key)),
+            (None, _) => title(&key),
+        };
         let line = match (old, v) {
-            (_, Value::Object(o)) if o.contains_key("animated") => format!("{} animated", title(key)),
-            (Value::Null, _) => format!("{} {}", title(key), shown(key, v)),
-            _ => format!("{} {} → {}", title(key), shown(key, old), shown(key, v)),
+            (_, Value::Object(o)) if o.contains_key("animated") => format!("{name} animated"),
+            (Value::Null, _) => format!("{name} {}", shown(&key, v)),
+            _ => format!("{name} {} → {}", shown(&key, old), shown(&key, v)),
         };
         if !lines.contains(&line) {
             lines.push(line);
@@ -507,5 +542,10 @@ mod tests {
         assert!(a.lines.contains(&"Scale 100% → 110%".to_owned()), "{:?}", a.lines);
         assert!(a.lines.contains(&"Gain 0 dB → −3 dB".to_owned()), "{:?}", a.lines);
         assert!(!a.lines.iter().any(|l| l.starts_with("Dur")), "timing is not a change");
+        let framed = differences(
+            &json!({"p": {"position": {"x": 540, "y": 960}, "scale": {"x": 177.78, "y": 177.78}}}),
+            &json!({"p": {"position": {"x": 540, "y": 979.2}, "scale": {"x": 195.56, "y": 195.56}}}),
+        );
+        assert_eq!(framed, vec!["Position Y 960 → 979".to_owned(), "Scale 178% → 196%".to_owned()]);
     }
 }

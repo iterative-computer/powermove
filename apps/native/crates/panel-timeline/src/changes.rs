@@ -365,7 +365,7 @@ pub fn ops(
         let Some(op) = clips.get(mark.layer.as_str()) else { continue };
         let color = match mark.treatment {
             Treatment::Added => t.colors.success,
-            Treatment::Changed => t.colors.labels.blue,
+            Treatment::Changed => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
         };
         let b = op.bounds;
         let mut rim = Op::new(format!("change:{}", mark.layer), "ring", b, color);
