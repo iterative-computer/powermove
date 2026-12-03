@@ -182,7 +182,11 @@ pub fn set_new_project_output(
     if !(400.0..=10000.0).contains(&mastering_peak) {
         return Err("Mastering peak must be 400 to 10000 nits");
     }
-    let transfer = if output == ProjectOutput::Hlg { "hlg" } else { "pq" };
+    let transfer = if output == ProjectOutput::Hlg {
+        "hlg"
+    } else {
+        "pq"
+    };
     project["color"] = serde_json::json!({
         "mode": "hdr", "hdrTransfer": transfer, "masteringPeak": mastering_peak,
     });

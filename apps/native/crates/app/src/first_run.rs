@@ -1512,7 +1512,8 @@ pub(crate) fn step_frame(
                     }
                 })
                 .collect();
-            let aligner = pm_transcribe::store::format_bytes(pm_transcribe::store::aligner().size());
+            let aligner =
+                pm_transcribe::store::format_bytes(pm_transcribe::store::aligner().size());
             let note = (!choices.speech.is_empty()).then(|| {
                 if choices.speech.iter().all(|id| found(id).is_some()) {
                     format!("Ready when Powermove opens. The Word Timing Aligner ({aligner}) downloads after it.")
@@ -2844,7 +2845,11 @@ mod step_frame_tests {
         // Cohere Transcribe, all tagged; Nemotron not.
         assert_eq!(
             ids[..3],
-            ["parakeet-ultra", "parakeet-unified-en-0.6b", "cohere-transcribe-03-2026"]
+            [
+                "parakeet-ultra",
+                "parakeet-unified-en-0.6b",
+                "cohere-transcribe-03-2026"
+            ]
         );
         let tagged: Vec<_> = frame
             .choices
@@ -2852,7 +2857,10 @@ mod step_frame_tests {
             .filter(|c| c.badge.is_some())
             .map(|c| c.label.as_str())
             .collect();
-        assert_eq!(tagged, ["Parakeet Ultra", "Parakeet Unified EN", "Cohere Transcribe"]);
+        assert_eq!(
+            tagged,
+            ["Parakeet Ultra", "Parakeet Unified EN", "Cohere Transcribe"]
+        );
         assert_eq!(frame.note, None);
     }
     /// Download queues a model behind any asked for before it; its row then
@@ -2878,7 +2886,9 @@ mod step_frame_tests {
         }
         assert_eq!(
             frame.note.as_deref(),
-            Some("Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB).")
+            Some(
+                "Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB)."
+            )
         );
     }
 
@@ -2910,14 +2920,18 @@ mod step_frame_tests {
         assert_eq!(frame.choices[1].status.as_deref(), Some("From Handy"));
         assert_eq!(
             frame.note.as_deref(),
-            Some("Ready when Powermove opens. The Word Timing Aligner (378 MB) downloads after it.")
+            Some(
+                "Ready when Powermove opens. The Word Timing Aligner (378 MB) downloads after it."
+            )
         );
         choices.speech.push("cohere-transcribe-03-2026".into());
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
         assert_eq!(frame.choices[2].status.as_deref(), Some("Queued"));
         assert_eq!(
             frame.note.as_deref(),
-            Some("Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB).")
+            Some(
+                "Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB)."
+            )
         );
     }
 

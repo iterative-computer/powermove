@@ -1143,7 +1143,8 @@ impl Automation {
         };
         let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
         let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
-        pm_kernel::model::set_new_project_output(&mut value, output, peak).map_err(Error::invalid)?;
+        pm_kernel::model::set_new_project_output(&mut value, output, peak)
+            .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
             host.open(id.clone(), SessionSource::New(model(&value)))?;
         } else {

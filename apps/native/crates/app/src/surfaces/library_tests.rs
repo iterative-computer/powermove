@@ -1255,9 +1255,8 @@ fn new_project_creates_with_the_picked_output() {
         let published = service.kernel.published(&session.project).unwrap();
         let root = published.snapshot.document.root().unwrap();
         assert_eq!(pm_kernel::model::project_output(root), output);
-        let value = pm_model::canonical::realize_project(
-            published.snapshot.document.to_value().unwrap(),
-        );
+        let value =
+            pm_model::canonical::realize_project(published.snapshot.document.to_value().unwrap());
         let peak = value
             .get("color")
             .and_then(|c| c.get("masteringPeak"))

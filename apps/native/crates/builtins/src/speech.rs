@@ -242,7 +242,9 @@ pub(crate) fn note(status: &Value) -> Option<String> {
     let first = models
         .iter()
         .find(|m| m["recommended"] == true && m["role"] != "aligner")?;
-    let name = first["name"].as_str().filter(|_| first["id"] != OLD_DEFAULT)?;
+    let name = first["name"]
+        .as_str()
+        .filter(|_| first["id"] != OLD_DEFAULT)?;
     Some(format!("Recommended for editing: {name}"))
 }
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
@@ -435,9 +437,7 @@ mod tests {
             {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":true,"state":"ready"},
             {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
         ]);
-        let status = |active: &str, chosen: bool| {
-            json!({"activeModelId":active,"activeModelChosen":chosen,"models":models})
-        };
+        let status = |active: &str, chosen: bool| json!({"activeModelId":active,"activeModelChosen":chosen,"models":models});
         assert_eq!(
             note(&status(OLD_DEFAULT, false)).as_deref(),
             Some("Recommended for editing: Parakeet Ultra")

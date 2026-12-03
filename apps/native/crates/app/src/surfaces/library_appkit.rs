@@ -138,7 +138,9 @@ pub fn new_project_sheet(
         "masteringPeak",
         "Mastering Peak",
         choice(
-            &mut pm_builtins::MASTERING_PEAKS.iter().map(|p| format!("{p} nits")),
+            &mut pm_builtins::MASTERING_PEAKS
+                .iter()
+                .map(|p| format!("{p} nits")),
             peak.unwrap_or_default(),
         ),
     );

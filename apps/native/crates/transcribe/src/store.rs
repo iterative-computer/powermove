@@ -553,7 +553,12 @@ impl Store {
             .map(|m| m.id.clone());
         state.chosen = false;
         state.settings_error = self
-            .persist(state.active.as_deref(), false, &state.language, state.on_import)
+            .persist(
+                state.active.as_deref(),
+                false,
+                &state.language,
+                state.on_import,
+            )
             .err();
     }
     pub fn set_active(&self, id: &str) -> Result<(), String> {
@@ -577,7 +582,12 @@ impl Store {
             return Err("Choose a language.".into());
         }
         let mut state = self.state.lock().unwrap();
-        self.persist(state.active.as_deref(), state.chosen, language, state.on_import)?;
+        self.persist(
+            state.active.as_deref(),
+            state.chosen,
+            language,
+            state.on_import,
+        )?;
         state.language = language.into();
         state.settings_error = None;
         drop(state);
@@ -689,14 +699,20 @@ impl Store {
                         continue;
                     }
                     // One at a time: the aligner a model brings counts too.
-                    let aligner = store.models.iter().find(|m| m.is_aligner()).map(|m| m.id.clone());
+                    let aligner = store
+                        .models
+                        .iter()
+                        .find(|m| m.is_aligner())
+                        .map(|m| m.id.clone());
                     let state = store.state.lock().unwrap();
                     drop(
                         store
                             .finished
                             .wait_while(state, |s| {
                                 s.downloads.contains_key(&id)
-                                    || aligner.as_ref().is_some_and(|a| s.downloads.contains_key(a))
+                                    || aligner
+                                        .as_ref()
+                                        .is_some_and(|a| s.downloads.contains_key(a))
                             })
                             .unwrap(),
                     );
@@ -1109,7 +1125,11 @@ mod tests {
             .collect();
         assert_eq!(
             recommended,
-            ["parakeet-ultra", "parakeet-unified-en-0.6b", "cohere-transcribe-03-2026"]
+            [
+                "parakeet-ultra",
+                "parakeet-unified-en-0.6b",
+                "cohere-transcribe-03-2026"
+            ]
         );
         for model in catalog_with_aligner() {
             let file = &model.files[0];
@@ -1164,8 +1184,12 @@ mod tests {
     #[test]
     fn a_fresh_profile_gets_the_aligner_with_its_model() {
         let root = scratch("fresh-default");
-        let store =
-            Store::open(&root.join("models"), editing_catalog(&root), Arc::new(|| {})).unwrap();
+        let store = Store::open(
+            &root.join("models"),
+            editing_catalog(&root),
+            Arc::new(|| {}),
+        )
+        .unwrap();
         store.download_in_turn(vec!["parakeet-ultra".into()]);
         for _ in 0..500 {
             if store.aligner_file().is_some() {

@@ -235,7 +235,11 @@ fn an_agent_creates_a_project_with_an_output() {
     ));
     assert_eq!(created["output"], "hlg");
     assert_eq!(created["masteringPeak"].as_f64(), Some(600.));
-    let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
+    let doc = host
+        .lock()
+        .unwrap()
+        .read_document(created["projectId"].as_str().unwrap())
+        .unwrap();
     assert_eq!(doc["color"]["mode"], "hdr");
     assert_eq!(doc["color"]["hdrTransfer"], "hlg");
     assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(600.));
@@ -246,7 +250,11 @@ fn an_agent_creates_a_project_with_an_output() {
         "manage_project",
         json!({"operation":"create","name":"Synthetic PQ","output":"pq"}),
     ));
-    let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
+    let doc = host
+        .lock()
+        .unwrap()
+        .read_document(created["projectId"].as_str().unwrap())
+        .unwrap();
     assert_eq!(doc["color"]["hdrTransfer"], "pq");
     assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(1000.));
     ok(session.call("finish_session", json!({"commit":true})));
