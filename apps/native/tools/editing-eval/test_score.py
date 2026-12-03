@@ -396,6 +396,26 @@ class Natural(unittest.TestCase):
         self.assertAlmostEqual(shift, 2 / 24, places=3)
         self.assertEqual(score.picture_jump(a, a), (0.0, 0.0))
 
+    def test_a_voice_step_is_measured_as_the_mix_plays_it(self):
+        """w241: clip gain (static or keyed) counts in the level step at a join."""
+        a = audio()
+        for i in range(0, 300):  # the voice before the cut trails off: 10 dB under the voice after it
+            if a.levels[i] > -30:
+                a.levels[i] = -30.0
+        keep = [(0.9, 2.5), (4.95, 6.7)]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(doc(keep)))
+            n = score.score(p, reference(), a)["comps"][0]["natural"]
+            self.assertEqual(n["soundSteps"]["level"], 1, n["joins"])
+            evened = doc(keep)
+            layers = evened["comps"]["C"]["layers"]
+            layers[0]["d"]["audioGain"] = {"v": 1, "kf": [{"t": 0.1, "v": 1}, {"t": 0.6, "v": 1.6}], "expr": None}
+            layers[1]["d"]["audioGain"] = 0.6
+            p.write_text(json.dumps(evened))
+            n = score.score(p, reference(), a)["comps"][0]["natural"]
+            self.assertEqual(n["soundSteps"]["level"], 0, n["joins"])
+
     def test_a_step_in_the_air_at_a_join_is_a_sound_step(self):
         a = audio()
         for i in range(450, 700):  # louder room tone on the far side of the cut (4.5–7.0 s, between the words)

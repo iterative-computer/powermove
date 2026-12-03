@@ -1154,3 +1154,30 @@ fn two_deliveries_under_a_bed_match_from_the_vowel() {
     assert!(m.matched(), "{m:?}");
     assert!((m.lag - 0.22).abs() <= 0.016, "{m:?}");
 }
+
+/// w241: "trick." is timed to 1.48 s; its voice runs to 1.50, the "k"
+/// closes (quiet) to 1.54 and bursts to 1.60. An out edge in the closure's
+/// quiet used to stay there and cut the burst: the gate moves it past the
+/// release, and a join whose out edge sits there is heard as a clip.
+#[test]
+fn a_cut_never_takes_a_words_release_and_the_join_says_so() {
+    let pcm = sound(4., &[(1.0, 1.5, "voice"), (1.54, 1.6, "hiss"), (3.0, 3.4, "voice")]);
+    let (levels, room, quiet) = read(&pcm);
+    let words = [w("trick.", 1.0, 1.48), w("And", 3.0, 3.4)];
+    assert!((release_end(&levels, &quiet, 1.48, 3.0) - 1.6).abs() < 0.021, "{}", release_end(&levels, &quiet, 1.48, 3.0));
+    // A word that just stops has no release past its sound.
+    assert!(release_end(&levels, &quiet, 3.4, 4.0) <= 3.42);
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge_within(&c, 1.52, true, None, Some(1.48)) {
+        Placed::Snapped { to, word } => assert!(to >= 1.6 - 1e-6 && to < 1.7 && word.contains("release"), "{to} {word}"),
+        other => panic!("{other:?}"),
+    }
+    // Past the release: kept where asked.
+    assert_eq!(place_edge_within(&c, 1.8, true, None, Some(1.48)), Placed::Kept);
+    let side = |edge: f64| Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge, rate: 1. };
+    let cut = join(&side(1.52), &side(2.9));
+    assert_eq!(cut["edgeInWord"]["out"], "trick.", "{cut}");
+    let clean = join(&side(1.7), &side(2.9));
+    assert_eq!(clean["edgeInWord"]["out"], Value::Null, "{clean}");
+}

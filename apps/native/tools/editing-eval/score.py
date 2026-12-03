@@ -345,6 +345,23 @@ class Piece:
     speed: float = 1.0
     framing: tuple | None = None  # (scale.x, scale.y, position.x, position.y), static values
     dissolve: tuple = (False, False)  # a transition on its (in, out) edge
+    gain: object = 1.0  # its clip gain: a linear number, or [(layer seconds, linear)] keys
+    start: float = 0.0  # the layer's first frame on the timeline (gain keys are layer time)
+
+    def gain_db(self, s):
+        """The clip gain (dB) where it plays source second `s` (w241: the level step at a join is heard in the mix)."""
+        g = self.gain
+        if isinstance(g, list) and g:
+            t = self.to_tl(s) - self.start
+            if t <= g[0][0]:
+                v = g[0][1]
+            elif t >= g[-1][0]:
+                v = g[-1][1]
+            else:
+                v = next(v0 + (v1 - v0) * (t - t0) / (t1 - t0) for (t0, v0), (t1, v1) in zip(g, g[1:]) if t0 <= t <= t1 and t1 > t0)
+        else:
+            v = g if isinstance(g, (int, float)) else 1.0
+        return 20 * math.log10(max(v, 1e-3))
 
     @property
     def dur(self):
@@ -405,8 +422,13 @@ def pieces_of(comps: dict, comp_id: str, asset_ids: set, offset=0.0, window=(0.0
             continue
         tf = layer.get("p") or {}
         framing = tuple(float(val(tf.get(k), dflt) or 0) for k, dflt in (("scale.x", 100), ("scale.y", 100), ("position.x", 0), ("position.y", 0)))
+        g = d.get("gain") if layer.get("type") == "audio" else d.get("audioGain")
+        if isinstance(g, dict):
+            keys = sorted((float(k["t"]), float(k["v"])) for k in g.get("kf") or [] if isinstance(k.get("v"), (int, float)))
+            g = keys or float(g.get("v") if isinstance(g.get("v"), (int, float)) else 1.0)
         p = Piece(layer.get("id", "?"), a, b, trim + (a - start) * speed, trim + (b - start) * speed, speed, framing,
-                  (bool(layer.get("transitionIn")), bool(layer.get("transitionOut"))))
+                  (bool(layer.get("transitionIn")), bool(layer.get("transitionOut"))),
+                  g if isinstance(g, (int, float, list)) else 1.0, start)
         out.append(p)
     # A picture layer and its separated sound play the same thing: count it once.
     uniq = {}
@@ -734,9 +756,12 @@ def air_at(audio: Audio, edge: float, ahead: bool):
     return level, audio.brightness(lo, hi)
 
 
-def speech_side(audio: Audio, edge: float, piece_lo: float, piece_hi: float, ahead: bool):
+def speech_side(audio: Audio, edge: float, piece_lo: float, piece_hi: float, ahead: bool, piece=None):
+    """The voice beside a join (85th percentile of the sounding frames within 1.5 s), as the mix plays it (clip gain)."""
     lo, hi = (edge, min(piece_hi, edge + 1.5)) if ahead else (max(piece_lo, edge - 1.5), edge)
-    xs = sorted(x for x in audio.levels[audio.frame(lo):audio.frame(hi)] if x >= audio.sounding_from)
+    i0 = audio.frame(lo)
+    gain = (lambda i: piece.gain_db((i0 + i) * audio.HOP)) if piece is not None and piece.gain != 1.0 else (lambda i: 0.0)
+    xs = sorted(x + gain(i) for i, x in enumerate(audio.levels[i0:audio.frame(hi)]) if x >= audio.sounding_from)
     return xs[int(0.85 * (len(xs) - 1))] if len(xs) >= 5 else None
 
 
@@ -795,7 +820,7 @@ def natural_of(comp, pieces: list, played: list, ref: Reference, audio: Audio | 
                 j["roomStepDb"] = round(rb[0] - ra[0], 1)
                 if ra[1] and rb[1]:
                     j["toneStepDb"] = round(10 * math.log10(rb[1] / ra[1]), 1)
-            sa, sb = speech_side(audio, a.src1, a.src0, a.src1, False), speech_side(audio, b.src0, b.src0, b.src1, True)
+            sa, sb = speech_side(audio, a.src1, a.src0, a.src1, False, a), speech_side(audio, b.src0, b.src0, b.src1, True, b)
             if sa is not None and sb is not None:
                 j["levelStepDb"] = round(sb - sa, 1)
             bridged = a.dissolve[1] or b.dissolve[0]
