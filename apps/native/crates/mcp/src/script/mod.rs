@@ -63,6 +63,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_SHOW.to_owned());
     tools.push(crate::session::SCRIPT_STATE.to_owned());
     tools.push(crate::session::SCRIPT_UI.to_owned());
+    tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools
 }
 
@@ -229,6 +230,15 @@ pub fn overview(registry: &Registry) -> String {
             break;
         }
         if trimmed.contains(": NotYetBuilt<") {
+            continue;
+        }
+        // pm.skills is taught by every agent's shared instructions (their
+        // one-line skills index), so the overview leaves it out.
+        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
+            continue;
+        }
+        if trimmed == "namespace skills {" {
+            namespace = "skills".into();
             continue;
         }
         if let Some(name) = trimmed

@@ -382,6 +382,12 @@
 
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
+  const skillsCall = (args) => JSON.parse(raw("script.skills", JSON.stringify(args)));
+  const skillsApi = Object.freeze({
+    list: () => skillsCall({ op: "list" }),
+    read: (name) => skillsCall({ op: "read", name }).text,
+    learn: (name, preference) => void skillsCall({ op: "learn", name, preference }),
+  });
   const stateApi = Object.freeze({
     get: (key) => {
       const r = stateCall({ op: "get", key });
@@ -1462,6 +1468,7 @@
       review: (o) => review(o ?? {}),
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
+      skills: skillsApi,
       ids: {
         // Layer ids are the project's: a layer of another composition is a
         // real id (compositions.with works in it). This handle's

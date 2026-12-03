@@ -470,6 +470,10 @@ impl AgentLink {
             claude: provider == Provider::Claude,
             resolves,
             default_efforts,
+            skills: pm_agents::skills::library()
+                .into_iter()
+                .map(|s| (s.name, s.description))
+                .collect(),
         }
     }
     /// Republishes the panel's realms (a change made outside an action).

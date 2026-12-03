@@ -19,6 +19,8 @@ pub const STATE: &str = "script.state";
 pub const UI: &str = "script.ui";
 /// The most times one run acts in the person's view.
 const PRESENT_MAX: usize = 32;
+/// The pseudo-call `pm.skills` makes: the editing skills every agent shares.
+pub const SKILLS: &str = "script.skills";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -460,6 +462,9 @@ impl McpSession {
         }
         if name == UI {
             return self.script_ui_call(args).map(Ok);
+        }
+        if name == SKILLS {
+            return script_skills_call(args).map(Ok);
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -2641,5 +2646,38 @@ mod tests {
                 .contains("No layer \"Lnowhere\" in any composition"),
             "{missing}"
         );
+    }
+}
+
+/// `pm.skills`: list, read and (after the person's OK) learn into the
+/// editing skills, from the one library Aero's `skill` tool also reads.
+fn script_skills_call(args: &Value) -> Result<Value> {
+    use pm_agents::skills;
+    let name = || {
+        args["name"]
+            .as_str()
+            .filter(|n| skills::valid_name(n))
+            .ok_or_else(|| Error::invalid("A skill name is lowercase letters, digits and dashes (pm.skills.list() names them)."))
+    };
+    let missing = |n: &str| Error::invalid(format!("No skill named \"{n}\". pm.skills.list() names them all."));
+    match args["op"].as_str() {
+        Some("list") => Ok(Value::Array(
+            skills::library()
+                .into_iter()
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name()}))
+                .collect(),
+        )),
+        Some("read") => {
+            let n = name()?;
+            let skill = skills::find(n).ok_or_else(|| missing(n))?;
+            Ok(json!({"text": skill.text}))
+        }
+        Some("learn") => {
+            let n = name()?;
+            let preference = args["preference"].as_str().unwrap_or_default();
+            skills::learn(n, preference).map_err(|e| Error::invalid(e.to_string()))?;
+            Ok(json!({"learned": n}))
+        }
+        _ => Err(Error::invalid("pm.skills: use list, read or learn.")),
     }
 }

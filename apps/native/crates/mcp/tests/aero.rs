@@ -3132,7 +3132,10 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let (first, second) = (sent[0].len(), sent[1].len());
     // Still ~5x leaner than the legacy ~100 KB / ~143 KB requests, even with
     // all 12 coding-agent tools (shell, files, search, web, questions, agent, skill, mcp).
-    assert!(first < 20_000, "first call {first} bytes");
+    // 20,134 bytes measured 2026-12-02 (w216): main was 19,975; the shared
+    // instructions' one UI line (pm.ui and the present rule every run must
+    // know) and the customize-editor skill in the index add 159.
+    assert!(first < 20_500, "first call {first} bytes");
     assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.
@@ -3306,5 +3309,136 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
                 "Aero ({access:?}) missing required capability {required}: {aero_list:?}"
             );
         }
+    }
+}
+
+/// Editing skills come from one library: `pm.skills` in scripts (an external
+/// MCP client, an in-app run's MCP, Aero's script tool) and Aero's own
+/// `skill` tool read the same guides, and the person's copy in their profile
+/// wins over the shipped one.
+#[test]
+fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
+    use pm_agents::edge::{Chunk, Net, NetRequest};
+    use std::sync::atomic::AtomicBool;
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    {
+        let mut host = fixture.host.lock().unwrap();
+        host.agent_grants = Some(Arc::new(|token| {
+            (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))
+        }));
+        host.agent_projects = Some(Arc::new(move |token| {
+            (token == "synthetic-grant").then(|| project.clone())
+        }));
+    }
+    let profile = fixture.profile.path().join("person");
+    let write = |name: &str, text: &str| {
+        let dir = profile.join(pm_agents::skills::FOLDER).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    };
+    write(
+        "dialogue-pass",
+        "---\nname: dialogue-pass\ndescription: My pass: cut tight but keep every laugh.\n---\nKeep every laugh, even a long one.\n",
+    );
+    write(
+        "house-style",
+        "---\nname: house-style\ndescription: Our channel's captions and grade.\n---\nYellow captions.\n",
+    );
+    pm_agents::skills::install(&profile);
+    let script = json!({"script":"return { list: pm.skills.list().map((s) => `${s.name}:${s.source}`), pass: pm.skills.read('dialogue-pass') };"});
+    let mut seen = vec![];
+    for in_app in [false, true] {
+        let mut session = McpSession::new(fixture.host.clone());
+        if in_app {
+            session.set_agent_run("synthetic-grant");
+        }
+        let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let init = rpc
+            .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
+            .unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
+        let mut id = 0;
+        let mut call = |name: &str, args: Value| {
+            id += 1;
+            let reply = rpc
+                .handle(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        call("start_session", json!({"prompt":"Skills"}));
+        seen.push(call(pm_mcp::script::TOOL, script.clone())["value"].clone());
+        call("finish_session", json!({"commit":false}));
+    }
+    let mut aero_tools = fixture.tools(Access::Project);
+    let aero = aero_tools
+        .call("script", &json!({"op":"run","args":script}).to_string(), &mut |_| true)
+        .unwrap();
+    seen.push(aero["value"].clone());
+    let expected = &seen[0];
+    assert!(seen.iter().all(|s| s == expected), "{seen:#?}");
+    let list: Vec<&str> = expected["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(list.len(), pm_agents::skills::stock_names().count() + 1, "{list:?}");
+    assert_eq!(list[0], "dialogue-pass:edited");
+    assert!(list.contains(&"punch-in:stock"));
+    assert_eq!(*list.last().unwrap(), "house-style:added");
+    assert!(expected["pass"].as_str().unwrap().contains("Keep every laugh"));
+    // Aero's own skill tool reads the same guide (a fake model calls it).
+    #[derive(Debug, Default)]
+    struct Wire(Mutex<Vec<Vec<u8>>>);
+    impl Net for Wire {
+        fn stream(
+            &self,
+            request: &NetRequest<'_>,
+            _: &AtomicBool,
+            on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let mut sent = self.0.lock().unwrap();
+            sent.push(request.body.to_vec());
+            on(Chunk::Status(200))?;
+            let delta = if sent.len() == 1 {
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
+                    "function":{"name":"skill","arguments":"{\"action\":\"read\",\"name\":\"dialogue-pass\"}"}}]})
+            } else {
+                json!({"role":"assistant","content":"Read it."})
+            };
+            let chunk = json!({"id":"c","object":"chat.completion.chunk","created":0,"model":"m",
+                "choices":[{"index":0,"delta":delta,"finish_reason":if sent.len() == 1 {"tool_calls"} else {"stop"}}]});
+            on(Chunk::Data(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes()))
+        }
+    }
+    let wire = Arc::new(Wire::default());
+    let configured = json!({"custom":{"protocol":"openai-chat-completions",
+        "base_url":"http://127.0.0.1:9/v1","auth":{"type":"none"},"tool_choice_mode":"omit",
+        "model_metadata":{"m":{"supports_tool_use":true,"supports_vision":true}}}});
+    let live = aero::Live {
+        provider: "custom".into(),
+        configured: configured.to_string(),
+        model: "m".into(),
+        net: wire.clone(),
+        current: Arc::new(|| true),
+        credentials: Arc::new(|_| Ok(("http://127.0.0.1:9".into(), vec![]))),
+    };
+    let scope = fixture.profile.path().join("aero/sessions/skills");
+    let (turn, _notes) = fixture.start_prompt("skills", scope, "use dialogue-pass", Model::live(live), |tools| {
+        Box::new(tools)
+    });
+    assert_eq!(
+        complete(&turn),
+        RunResult::success("Read it.".into(), Access::Project)
+    );
+    let sent = wire.0.lock().unwrap();
+    let followup = String::from_utf8_lossy(&sent[1]);
+    assert!(followup.contains("Keep every laugh, even a long one."), "{followup}");
+    // Every agent's shared instructions carry the one-line index.
+    for name in pm_agents::skills::stock_names() {
+        assert!(pm_agents::AGENT_INSTRUCTIONS.contains(name), "{name}");
     }
 }
