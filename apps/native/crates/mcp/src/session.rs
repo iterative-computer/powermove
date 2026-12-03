@@ -12,7 +12,7 @@ use std::{
 
 mod hold;
 mod script;
-pub(crate) use script::{FrameStore, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE};
+pub(crate) use script::{FrameStore, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE, UI as SCRIPT_UI};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -54,6 +54,36 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
     saved["registeredPanels"] = json!(panels);
     saved
 }
+/// Commands on the person's own view and transport (playhead, playback,
+/// viewer and timeline view, selection, tabs): private to every agent session
+/// (w197), reachable only through `pm.ui.present` when the person asks.
+pub(crate) fn on_the_persons_view(command: &str) -> bool {
+    command.starts_with("viewer.")
+        || command.starts_with("timeline.")
+        || command.starts_with("transport.")
+        || matches!(
+            command,
+            "play"
+                | "pause"
+                | "fitView"
+                | "fitComposition"
+                | "fitComp"
+                | "selectAll"
+                | "deselect"
+                | "nextTab"
+                | "previousTab"
+                | "gotoStart"
+                | "gotoEnd"
+                | "toggleLoop"
+                | "stepFrames"
+                | "shuttleForward"
+                | "shuttleBackward"
+                | "shuttleStop"
+        )
+}
+/// App commands an in-app agent runs on its own: the parts of the app it
+/// owns outright (the keymap, as Settings › Shortcuts writes it).
+pub(crate) const AGENT_UI_COMMANDS: &[&str] = &["shortcuts"];
 /// The run (and its MCP access, "editor" or "project") a grant token names.
 fn agent(token: Option<&str>, host: &Automation) -> Option<(String, String)> {
     (host.agent_grants.as_ref()?)(token?)
@@ -166,6 +196,11 @@ pub struct McpSession {
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
+    /// While `pm.ui.present` runs a command in the person's view.
+    pub(crate) presenting: bool,
+    /// What this run showed in the person's view (`pm.ui.present`), in order:
+    /// the run's log of every time it acted on their view.
+    pub(crate) presented: Vec<Value>,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -248,6 +283,8 @@ impl McpSession {
             script_state: std::collections::BTreeMap::new(),
             script_focus: None,
             seen_comp: None,
+            presenting: false,
+            presented: Vec::new(),
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -691,7 +728,10 @@ impl McpSession {
         // Every session is an agent's (in-app runs and external MCP clients
         // alike): the user's view, playhead and playback stay theirs. With
         // no window, the capability refusal below still comes first.
-        if name == "run_command" && (self.agent_token.is_some() || host.surfaces.is_some()) {
+        if name == "run_command"
+            && !self.presenting
+            && (self.agent_token.is_some() || host.surfaces.is_some())
+        {
             catalog::validate(name, args)?;
             let command = args["command"].as_str().unwrap_or_default();
             if command == "transport.seek" {
@@ -704,27 +744,16 @@ impl McpSession {
                 active.own_time = true;
                 return Ok(json!({"ran":true,"scope":"agent","time":time}));
             }
-            if command.starts_with("viewer.")
-                || command.starts_with("timeline.")
-                || command.starts_with("transport.")
-                || matches!(
-                    command,
-                    "play"
-                        | "pause"
-                        | "fitView"
-                        | "fitComposition"
-                        | "fitComp"
-                        | "selectAll"
-                        | "deselect"
-                        | "nextTab"
-                        | "previousTab"
-                )
-            {
+            if on_the_persons_view(command) {
                 return Ok(json!({"ran":false,"scope":"agent",
-                    "reason":"The user's view and transport stay where they left them. Use render_frames for private inspection."}));
+                    "reason":"The user's view and transport stay where they left them. Use render_frames for private inspection; when the person explicitly asks to be shown something, pm.ui.present does it in their view."}));
             }
         }
-        if name == "run_command" && self.agent_token.is_some() {
+        if name == "run_command"
+            && self.agent_token.is_some()
+            && !self.presenting
+            && !AGENT_UI_COMMANDS.contains(&args["command"].as_str().unwrap_or_default())
+        {
             return Err(Error::invalid(
                 "Use apply_commands or edit_video for edits in the agent's private focus. UI menu commands belong to the user during co-editing.",
             ));
@@ -2140,7 +2169,14 @@ impl McpSession {
                 return Err(e);
             }
         }
-        result
+        // The run's log of what it showed in the person's view.
+        let presented = std::mem::take(&mut self.presented);
+        result.map(|mut value| {
+            if !presented.is_empty() && value.is_object() {
+                value["presented"] = json!(presented);
+            }
+            value
+        })
     }
     fn manage(&mut self, host: &mut Automation, a: &Value) -> Result<Value> {
         let operation = a["operation"].as_str().unwrap();

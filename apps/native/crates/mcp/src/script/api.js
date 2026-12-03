@@ -189,6 +189,56 @@
   const unspokenNoted = (items, wlist) => items.flatMap((it) =>
     (it.note.kind && it.note.kind !== "pause" ? [[it.s, it.e]] : unspoken([[it.s, it.e]], wlist)).map(([s, e]) => ({ s, e, note: it.note })));
 
+  // pm.ui: the editor's surfaces as data. Reads no tool answers (the stored
+  // keymap, settings) and `present` go through host `script.ui`.
+  const uiCall = (args) => JSON.parse(raw("script.ui", JSON.stringify(args)));
+  // Built-ins that ship their source as an extension (fork_builtin_extension).
+  // Settings ships source too but is reserved for Powermove.
+  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
+  // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
+  const UI_EXTEND = {
+    timeline: "timeline.chrome({ rowHeight, clipRadius, gutterWidth, rulerHeight, keyframeSize }), timeline.paint(clips => shapes) for clip colour and marks, slots timeline.toolbar|header|top|bottom|footer, menus timeline:context",
+    viewer: "overlays.viewer, tools.register (viewer tools and gizmos), slots viewer.hud|top|bottom|controls.left|controls.right, menus viewer:context",
+    inspector: "slots inspector.header|top|bottom, menus inspector:context",
+    "layer-effects": "slots layerEffects.top|bottom, effects.register",
+    assets: "slots assets.toolbar|top|bottom, menus assets:context, media.importFiles",
+    fxbrowser: "effects.register, transitions.register, slots effects.top|bottom, menus effects:context",
+    color: "slots color.top|bottom",
+    easing: "slots easing.top|bottom",
+    agent: "slots agent.toolbar|top|bottom",
+    export: "slots export.top|bottom",
+    workspace: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",
+    keymap: "commands.register({ id, title, key }) binds an extension command's key; or pm.ui.bind",
+    commands: "commands.register (palette and keys), menuBar.contribute (menu bar)",
+    menus: "menuBar.contribute(menu, items), menus.contribute(location, ctx => items) for panel, layer, timeline, viewer, assets, inspector, effects, home, toolbar and statusBar context menus",
+    toolbar: "toolbar.contribute({ id, label, icon, zone, onClick }) adds a button; toolbar.modify(target, patch) restyles title|tools|add|tasks|agent|export|panelLibrary; toolbar.contributeAddItem adds to +; slots toolbar.leading|center|trailing",
+    statusBar: "statusBar.contribute({ id, side, text, onClick }), statusBar.modify(state|offline|dimensions|workspace, patch), slots statusBar.left|center|right",
+    themes: "themes.register({ id, title, tokens }) and themes.activate(id) restyle the whole window (tokens are the --pm-* custom properties); timeline.chrome for timeline geometry",
+    settings: "none: Settings is reserved for Powermove",
+    extensions: "pm.extensions.fork / rebase / publish, pm.extensions.store.*",
+  };
+  const UI_PANEL_EXTEND = (id) => UI_EXTEND[id] ?? `slots panel:${id}.top|bottom, panelHeader.contribute("${id}", …) and panelHeader.modify, menus panel:context`;
+  // Which app commands belong to which surface, by id.
+  const UI_COMMAND_SURFACE = (c) =>
+    c.startsWith("timeline.") ? "timeline"
+      : c.startsWith("viewer.") || c.startsWith("transport.") || ["play", "pause", "gotoStart", "gotoEnd", "toggleLoop", "stepFrames", "fitView", "fitComposition", "fitComp"].includes(c) ? "viewer"
+        : c.startsWith("color.") ? "color"
+          : c === "shortcuts" ? "keymap"
+            : null;
+  const UI_CHROME = [
+    ["workspace", "workspace", "Workspace (dock layout)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"workspace\", layout)."]],
+    ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
+    ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
+    ["menus", "menus", "Menu bar and context menus", { read: true, act: true, place: false, fork: false, extend: true }, ["The shipped menus are native: add items with menuBar.contribute / menus.contribute; run any item through pm.ui.act(\"commands\", id)."]],
+    ["toolbar", "toolbar", "Window toolbar", { read: true, act: false, place: false, fork: false, extend: true }, ["The toolbar is native chrome, not a forkable panel: add buttons with toolbar.contribute and restyle built-in items with toolbar.modify in an extension; its buttons run commands, which pm.ui.act runs directly."]],
+    ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: false, extend: true }, ["Native chrome: statusBar.contribute / statusBar.modify in an extension."]],
+    ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
+    ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
+    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, []],
+  ];
+  const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
+  const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
+
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
   const stateApi = Object.freeze({
@@ -1500,6 +1550,141 @@
         inspectWorkspace: (a) => run("inspect_creative_workspace", a),
         inspectExtension: (a) => run("inspect_creative_extension", a),
       },
+      ui: (() => {
+        const layout = () => call("get_panel_layout", {});
+        const docked = (l) => {
+          const at = new Map();
+          for (const d of l.docks ?? []) (d.panels ?? []).forEach((p, index) => at.set(p.id, { id: d.id, index, collapsed: !!p.collapsed }));
+          return at;
+        };
+        const surfaces = async () => {
+          const l = layout();
+          const at = docked(l);
+          const commands = uiCommands(call);
+          const of = (id) => commands.map((c) => c.command).filter((c, i, all) => UI_COMMAND_SURFACE(c) === id && all.indexOf(c) === i);
+          // Settings is listed once, as data (its panel is reserved).
+          const panels = (l.registeredPanels ?? []).filter((p) => !UI_CHROME.some(([id]) => id === p.id)).map((p) => {
+            const where = at.get(p.id);
+            const fork = UI_FORKS.includes(p.id) ? p.id : null;
+            const settings = p.id === "settings";
+            const notes = [];
+            if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
+            else if (!fork) notes.push(p.id.includes(".") || p.id.includes("-")
+              ? "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit)."
+              : "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots.");
+            return {
+              id: p.id, kind: "panel", title: p.title ?? p.id,
+              state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
+              dock: where ? { id: where.id, index: where.index } : null,
+              commands: of(p.id),
+              can: { read: true, act: true, place: !settings, fork: !!fork, extend: !settings },
+              fork, extend: settings ? UI_EXTEND.settings : UI_PANEL_EXTEND(p.id), notes,
+            };
+          });
+          const chrome = UI_CHROME.map(([id, kind, title, can, notes]) => ({
+            id, kind, title, state: "live", dock: null,
+            commands: id === "commands" || id === "menus" ? [] : of(id),
+            can: { ...can }, fork: null, extend: UI_EXTEND[id], notes: [...notes],
+          }));
+          return [...panels, ...chrome];
+        };
+        const keymap = () => {
+          const stored = uiCall({ op: "keymap" });
+          const rows = uiCommands(call).filter((c) => (c.keys ?? []).length).map((c) => ({ command: c.command, args: c.args ?? [], label: c.label ?? c.command, keys: c.keys }));
+          return { preset: stored.keymap.preset, presets: stored.presets, own: stored.keymap.bindings ?? [], commands: rows };
+        };
+        const bind = async (keys, command, args) => {
+          if (typeof command !== "string" || !command) fail("pm.ui.bind(keys, command): name a command id from pm.ui.read(\"commands\").");
+          const list = (typeof keys === "string" ? [keys] : [...(keys ?? [])]).map((k) => String(k).trim()).filter(Boolean);
+          const a = [...(args ?? [])];
+          const stored = uiCall({ op: "keymap" }).keymap;
+          const same = (b) => b.command === command && JSON.stringify(b.args ?? []) === JSON.stringify(a);
+          // A key held by another of the person's own bindings moves here.
+          const others = (stored.bindings ?? []).filter((b) => !same(b)).map((b) => ({ ...b, keys: (b.keys ?? []).filter((k) => !list.some((n) => uiNorm(n) === uiNorm(k))) }));
+          const value = { preset: stored.preset, bindings: [...others, { command, args: a, keys: list }] };
+          const r = call("run_command", { command: "shortcuts", args: [{ op: "set", value }] });
+          if (r.ran === false) fail(r.reason ?? "The keymap was not written.");
+          const after = uiCall({ op: "keymap" }).keymap;
+          const mine = (after.bindings ?? []).find(same);
+          return { command, args: a, keys: mine?.keys ?? list, preset: after.preset };
+        };
+        const control = (panel, ref) => {
+          const read = call("get_panel_state", { panelId: panel });
+          const all = read.controls ?? [];
+          const want = uiNorm(ref);
+          const found = all.find((c) => c.ref === ref) ?? all.find((c) => uiNorm(c.label ?? "") === want) ?? all.find((c) => uiNorm(c.label ?? "").includes(want));
+          if (!found) fail(`No control "${ref}" in ${panel}. Its controls: ${all.slice(0, 24).map((c) => JSON.stringify(c.label ?? c.ref)).join(", ")}.`);
+          return found.ref;
+        };
+        const act = async (id, command, args) => {
+          if (id === "keymap" && command === "bind") {
+            if (!isObj(args)) fail("pm.ui.act(\"keymap\", \"bind\", { keys, command, args? })");
+            return bind(args.keys, args.command, args.args);
+          }
+          if (["click", "fill", "select", "press"].includes(command) && isObj(args) && typeof args.control === "string") {
+            const ref = control(id, args.control);
+            return call("interact_panel", { panelId: id, ref, action: command, ...(args.value !== undefined ? { value: String(args.value) } : {}), ...(args.key ? { key: args.key } : {}) });
+          }
+          if (args !== undefined && !Array.isArray(args)) fail(`pm.ui.act(${JSON.stringify(id)}, ${JSON.stringify(command)}, args): app command args are a list.`);
+          return call("run_command", { command, ...(args ? { args: [...args] } : {}) });
+        };
+        const write = (name, docks) => call("set_panel_layout", {
+          name: String(name).slice(0, 80),
+          docks: docks.filter((d) => d.id === "center" || (d.panels ?? []).length).map((d) => ({
+            id: d.id,
+            ...(d.id !== "center" && typeof d.size === "number" ? { size: Math.min(720, Math.max(160, d.size)) } : {}),
+            panels: (d.panels ?? []).map((p) => ({ id: p.id, ...(typeof p.size === "number" && p.flex !== true ? { size: Math.min(1200, Math.max(72, p.size)) } : { flex: true }) })),
+          })),
+        });
+        const place = async (id, placement) => {
+          if (id === "workspace") {
+            if (!isObj(placement) || !Array.isArray(placement.docks)) fail("pm.ui.place(\"workspace\", layout): pass { name?, docks } as pm.ui.read(\"workspace\") returns it.");
+            return write(placement.name ?? `${placement.workspace?.name ?? "Workspace"} (agent)`, placement.docks);
+          }
+          if (placement === "open" || placement === "focus") return call("open_panel", { panelId: id });
+          const l = layout();
+          const docks = ["left", "center", "right", "bottom"].map((dock) => {
+            const d = (l.docks ?? []).find((x) => x.id === dock);
+            return { id: dock, size: d?.size ?? null, panels: (d?.panels ?? []).filter((p) => p.id !== id).map((p) => ({ id: p.id, size: p.size, flex: p.flex })) };
+          });
+          const name = l.workspace?.name ?? "Workspace";
+          if (placement === "close") {
+            if (!(l.docks ?? []).some((d) => (d.panels ?? []).some((p) => p.id === id))) return { panelId: id, closed: true, note: "It was not docked." };
+            return write(`${name} (agent)`, docks);
+          }
+          if (!isObj(placement) || !["left", "center", "right", "bottom"].includes(placement.dock)) fail(`pm.ui.place(${JSON.stringify(id)}, placement): "open", "focus", "close" or { dock: "left" | "center" | "right" | "bottom", index?, size?, dockSize? }.`);
+          const target = docks.find((d) => d.id === placement.dock);
+          const index = Math.max(0, Math.min(target.panels.length, placement.index ?? target.panels.length));
+          target.panels.splice(index, 0, { id, size: placement.size, flex: placement.size === undefined });
+          if (typeof placement.dockSize === "number") target.size = placement.dockSize;
+          return write(`${name} (agent)`, docks);
+        };
+        const read = async (id) => {
+          switch (id) {
+            case "workspace": return layout();
+            case "keymap": return keymap();
+            case "commands":
+            case "menus": return { commands: uiCommands(call).map((c) => ({ id: c.command, title: c.label ?? c.command, menu: c.menu ?? "", keys: c.keys ?? [], enabled: c.enabled !== false, checked: !!c.checked, args: c.args ?? [] })), extend: UI_EXTEND[id] };
+            case "settings": return { settings: uiCall({ op: "settings" }), note: "Settings is the person's; the keymap is its writable part (pm.ui.bind). Credentials are left out." };
+            case "toolbar":
+            case "statusBar":
+            case "themes": {
+              const settings = uiCall({ op: "settings" });
+              return { surface: id, extend: UI_EXTEND[id], ...(id === "themes" ? { themeMode: settings.themeMode ?? null } : {}),
+                note: "Contributions live in the extensions that add them: list them with pm.ui.read(\"extensions\") and edit their source in the staging folder." };
+            }
+            case "extensions": return { installed: call("store_library", {}), forkable: UI_FORKS, note: "Fork a built-in with pm.extensions.fork({ id }), edit it in the staging folder, publish with pm.extensions.publish; delete the folder and publish it as removed to roll back." };
+          }
+          if (typeof id !== "string" || !id) fail("pm.ui.read(id): a surface id from pm.ui.surfaces().");
+          return call("get_panel_state", { panelId: id });
+        };
+        const present = async (command, o) => {
+          if (!isObj(o) || typeof o.ask !== "string") fail("pm.ui.present(command, { ask }): quote the person's request in ask.");
+          return uiCall({ op: "present", command, ask: o.ask, ...(o.args ? { args: [...o.args] } : {}) });
+        };
+        const presented = async () => uiCall({ op: "presented" }).presented ?? [];
+        return { surfaces, read, act, place, bind, present, presented };
+      })(),
       edit: async (commands, o) => {
         const r = call("apply_commands", { commands: [...commands], ...(o?.label ? { label: o.label } : {}), ...(o?.composition ? { compositionId: o.composition } : {}) });
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));

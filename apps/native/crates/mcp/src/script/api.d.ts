@@ -402,6 +402,31 @@ declare namespace pm {
     function inspectExtension(args: ToolArgs["inspect_creative_extension"]): Promise<JsonObject>;
   }
 
+  // #topic ui
+  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). pm.panels.* remain as the raw tools. */
+  namespace ui {
+    /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
+    function surfaces(): Promise<Surface[]>;
+    /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" | "themes" (where extensions reach and how), "extensions" (installed and forkable built-ins). */
+    function read(id: SurfaceId): Promise<JsonObject>;
+    /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
+    function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
+    /** Use a panel control by its label or ref from pm.ui.read(panel): click, fill, select (value) or press (key). */
+    function act(id: SurfaceId, command: PanelAction, args: { control: string; value?: string; key?: PanelKey }): Promise<JsonObject>;
+    /** Run an app command (an id from pm.ui.read("commands")) as its menu row runs it. View and transport commands answer ran:false: they are the person's (present them on an explicit ask). */
+    function act(id: SurfaceId, command: string, args?: readonly Json[]): Promise<JsonObject>;
+    /** Open, focus or close a panel, or dock it ({ dock, index?, size?, dockSize? }). Changing the docks saves and shows a new named workspace (earlier ones stay in Window ▸ Workspace), so change several panels at once with place("workspace", layout). */
+    function place(id: SurfaceId, placement: "open" | "focus" | "close" | PanelPlacement): Promise<JsonObject>;
+    /** Write the whole dock layout as one object (read it with pm.ui.read("workspace"), change it, write it back). The viewer stays in the center dock and the timeline stays in. */
+    function place(id: "workspace", layout: WorkspaceLayout): Promise<JsonObject>;
+    /** Shorthand for act("keymap", "bind"): keys like "shift+b", "cmd+alt+k"; [] removes the command's keys. */
+    function bind(keys: string | readonly string[], command: string, args?: readonly Json[]): Promise<KeyBinding>;
+    /** Act in the person's own view on their explicit ask ("play it from the top", "zoom the timeline to the cut"), quoting it in `ask`: play, pause, gotoStart, transport.seek [seconds], transport.play, viewer.*, timeline.* commands. In-app runs only; every use is logged in the run. Open a panel for them with place(id, "open"). */
+    function present(command: string, options: { ask: string; args?: readonly Json[] }): Promise<Presented>;
+    /** What this run did in the person's view so far. */
+    function presented(): Promise<Presented["presented"][]>;
+  }
+
   /** Apply typed edit commands as one batch (one Undo step with the rest of the script); `composition` edits a composition that isn't open. */
   function edit(commands: readonly Command[], options?: { label?: string; composition?: CompositionId }): Promise<CommandResult[]>;
 }
@@ -608,6 +633,37 @@ interface ExportResult { status: string; path: string | null; [key: string]: Jso
 interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
+/** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
+type SurfaceId = string;
+type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
+interface Surface {
+  id: SurfaceId;
+  kind: SurfaceKind;
+  title: string;
+  /** Panels: "shown", "collapsed" (a background tab or folded dock) or "closed". Others: "live". */
+  state: "shown" | "collapsed" | "closed" | "live";
+  /** Where a docked panel sits. */
+  dock: { id: string; index: number } | null;
+  /** App commands that belong to it (pm.ui.act(id, command)). */
+  commands: string[];
+  can: { read: boolean; act: boolean; place: boolean; fork: boolean; extend: boolean };
+  /** The built-in extension to fork (pm.extensions.fork({ id })) to change its own code. */
+  fork: string | null;
+  /** The v4 extension API that reaches it without forking (api/v4/builtin.ts). */
+  extend: string;
+  /** Why a capability is missing, and the way around it. */
+  notes: string[];
+}
+type PanelAction = "click" | "fill" | "select" | "press";
+type PanelKey = "Enter" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | " ";
+type DockId = "left" | "center" | "right" | "bottom";
+/** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
+interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
+/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
+interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+interface KeyBind { keys: string | readonly string[]; command: string; args?: readonly Json[] }
+interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: string }
+interface Presented { presented: { run: string; command: string; args: Json; ask: string; ran: boolean }; result: JsonObject }
 
 // #topic commands-raw
 /** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
