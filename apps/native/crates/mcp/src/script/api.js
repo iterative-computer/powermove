@@ -2247,7 +2247,7 @@
         if (Math.abs(o[k] - was) > 2) fail(`${usage} ${k} ${o[k]} s is ${Math.abs(o[k] - was).toFixed(2)} s from where the ${edge} edge is (${was} s): adjust moves an edge within 2 s.`);
         let t = o[k];
         if (o.snap === "dip") {
-          const q = await measureQuiet(asset, t - 0.2, t + 0.2);
+          const q = await measureQuiet(asset, t - 0.8, t + 0.8);
           if (q && typeof q === "object") {
             let best = null;
             // Only inside the air asked (w241: both edges snapped outward
@@ -2259,8 +2259,29 @@
               const db = q.at(t + d);
               if (typeof db === "number" && (best === null || db < best.db - 1e-9)) best = { at: t + d, db };
             }
+            // The lowest point there can still be a breath or a word's tail
+            // (w246: an in edge snapped from 21.39 to 21.43, inside the
+            // breath before "So"): then the edge goes on to the first quiet
+            // (two steps under the room's quiet line), the way the air was
+            // asked to shrink (an in edge later, never into the next word;
+            // an out edge earlier, never into the word it keeps), else the
+            // other way within 0.25 s. Never left in sound unsaid.
+            let past = null;
+            if (best && !q.quiet(best.at)) {
+              const quietAt = (u) => q.quiet(u) && q.quiet(u + q.step);
+              const [toward, stop] = edge === "out" ? [-1, L ? L.end + 0.01 : t - 0.3] : [1, R ? R.start - 0.02 : t + 0.3];
+              const find = (dir, limit) => { for (let u = best.at; dir > 0 ? u <= limit : u >= limit; u += dir * q.step) if (quietAt(u)) return u; return null; };
+              const u = find(toward, stop) ?? find(-toward, best.at - toward * 0.25);
+              if (u !== null) {
+                past = { from: Number(best.at.toFixed(3)), db: Number(best.db.toFixed(1)) };
+                best = { at: u, db: q.at(u) };
+              }
+            }
             if (best) {
-              dips.push({ edge, asked: Number(t.toFixed(3)), at: Number(best.at.toFixed(3)), db: Number(best.db.toFixed(1)) });
+              const quiet = q.quiet(best.at);
+              dips.push({ edge, asked: Number(t.toFixed(3)), at: Number(best.at.toFixed(3)), db: Number(best.db.toFixed(1)), quiet,
+                ...(past ? { note: `The lowest point within 0.06 s (${past.from} s, ${past.db} dBFS) is in a breath or a word's tail; the edge went on to the quiet at ${best.at.toFixed(3)} s.` } : {}),
+                ...(!quiet ? { note: `No quiet near ${t.toFixed(3)} s: the edge is in sound (${best.db.toFixed(1)} dBFS, quiet is under ${q.thr.toFixed(1)}); listen to the join.` } : {}) });
               t = best.at;
             }
           } else dips.push({ edge, asked: Number(t.toFixed(3)), at: null, note: `No levels to find a dip in (${q}): placed where asked.` });
@@ -2347,8 +2368,14 @@
         video({ operation: "cut", layerId: host.id, ranges: [[comp(wasA), comp(wasB)]], notes: [{ ...note, exact: true, pin: [true, true] }] });
         return { adjusted: false, id, source: c.source, why: (r.held ?? [])[0]?.note ?? "The gate held the new edges.", held: r.held ?? [], stillClipped: true };
       }
-      const [x, y] = r.cut[0];
-      const landed = [toSrc(x), toSrc(y)];
+      let [x, y] = r.cut[0];
+      // The edges as they landed: the record's join as the timeline has it
+      // now (w246: a result said new edges while the clip's sourceOut
+      // never moved, because another cut held that edge).
+      const newId = (r.cutIds ?? [])[0] ?? id;
+      const rec = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).find((k) => isCut(k, newId) || isCut(k, id));
+      const landed = rec && Array.isArray(rec.source) ? rec.source.map((v) => Number(v.toFixed(3))) : [toSrc(x), toSrc(y)];
+      if (rec && typeof rec.time === "number") [x, y] = [rec.time, rec.time + (rec.length ?? y - x)];
       // Where an edge landed when that isn't where it was asked: the cut sits
       // on whole frames (w231: +0.04 s became 0.066 s, unsaid).
       const onFrames = [];
@@ -2422,12 +2449,22 @@
         ...sounding.map((x) => `The ${x.edge} edge at ${x.at} s is in sound (${x.db} dBFS, speech from ${x.speechDb}): a word may be clipped there; listen (pm.review({ joins: [id] })) or move it onto quiet.`),
         ...(downstream ?? []).filter((d) => d.changed && /^(clipped|doubled|garbled)/.test(d.after ?? "")).map((d) => `The join at ${d.at} s after it now sounds ${d.after} (was ${d.before ?? "unheard"}): listen to it (pm.review({ joins: ["${d.cut}"] })).`),
       ];
+      // Asked edges that didn't land (by more than a frame, not explained
+      // by the gate or the frames): said, never reported as done.
+      const missed = [];
+      for (const [k, edge, asked] of [[0, "out", sa], [1, "in", sb]]) {
+        if (moved[k] && Math.abs(landed[k] - asked) > frame + 1e-3 && !pulled.some((p) => p.edge === edge)) missed.push({ edge, asked: Number(asked.toFixed(3)), landed: landed[k] });
+      }
+      if (missed.length) warnings.unshift(...missed.map((m) => `The ${m.edge} edge was asked at ${m.asked} s but the join now leaves out media from ${m.edge === "out" ? m.landed : landed[0]} to ${m.edge === "in" ? m.landed : landed[1]} s: it landed at ${m.landed} s.`));
+      const really = Math.abs(landed[0] - wasA) > 1e-3 || Math.abs(landed[1] - wasB) > 1e-3;
       return {
-        adjusted: true,
+        adjusted: really,
+        ...(!really ? { why: "The join leaves out the same media as before: nothing moved." } : {}),
+        ...(missed.length ? { missed } : {}),
         ...(warnings.length ? { warning: warnings.join(" ") } : {}),
         ...(pulled.length ? { pulledBack: pulled, stillClipped: true } : {}),
         ...(sounding.length ? { sounding } : {}),
-        id: (r.cutIds ?? [])[0] ?? id, kind: note.kind, reason: note.reason, words: note.words ?? "", source: landed, was: c.source, at: Number(x.toFixed(3)), seconds: Number((y - x).toFixed(3)),
+        id: rec?.id ?? newId, kind: note.kind, reason: note.reason, words: note.words ?? "", source: landed, was: c.source, at: Number(x.toFixed(3)), seconds: Number((y - x).toFixed(3)),
         left: Number(((L ? Math.max(0, landed[0] - L.end) : 0) + (R ? Math.max(0, R.start - landed[1]) : 0)).toFixed(3)),
         ...(crossed.length ? { crossed } : {}),
         ...(onFrames.length ? { onFrames, framesNote: onFrames.map((f) => `The ${f.edge} edge landed at ${f.landed} s, ${Math.abs(f.by)} s ${f.by > 0 ? "later" : "earlier"} than asked (${f.asked} s): ${Math.abs(f.by) < 1 / fps ? "cuts sit on whole frames" : "the gate placed it on measured quiet"}; it moved ${f.moved} s in all.`).join(" ") } : {}),
@@ -2456,6 +2493,44 @@
       // `options` is always a list (w244: typed optional, Sol's settle
       // script failed the strict check on it).
       return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, options: (h.options ?? []).map((o) => tag({ ...o, held: h.id })), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
+    };
+    // pm.cuts.settle (w246): every held cut settled by the cleanest of its
+    // options, each one heard: an exact cut at a measured dip first, then
+    // keeping the word where the sound changes (crossfaded), then the word
+    // cut, then a held restart's other ways in their order. An option is
+    // kept only when its join is heard clean (or nothing of it plays any
+    // more); one heard otherwise is put back and the next is tried. What no
+    // option settles stays held, with every verdict.
+    const settleAll = async (composition) => {
+      const items = await heldList(composition);
+      const settled = [], putBack = [], left = [];
+      const rank = (x) => (x.gone ? 0 : x.exact ? 1 : typeof x.fade === "number" || x.keeps ? 2 : x.cut ? 3 : 4);
+      for (const h of items) {
+        const tries = [...(h.options ?? [])].sort((a, b) => rank(a) - rank(b)).concat(h.alternatives ?? []);
+        const verdicts = [];
+        let done = null;
+        for (const x of tries) {
+          const take = x.take ?? x.does ?? null;
+          let r;
+          // listen: apply puts it back itself when heard clipped, doubled,
+          // garbled or still playing the cut word, and the cut stays held.
+          try { r = await pm.cuts.apply({ ...x, listen: true }); } catch (e) { verdicts.push({ take, error: String(e?.message ?? e) }); continue; }
+          const heard = r.heard ?? null;
+          if (r.applied) {
+            done = { held: h.id, text: h.text, kind: h.kind, take, heard: r.already ? "nothing plays" : heard ?? "not heard", cutIds: r.cutIds ?? [], at: r.at ?? null, removed: r.removed ?? 0, ...(r.warning ? { warning: r.warning } : {}) };
+            break;
+          }
+          if (r.putBack) putBack.push({ held: h.id, text: h.text, take, heard: heard ?? "not heard" });
+          verdicts.push({ take, heard, ...(r.why ? { why: r.why } : {}) });
+        }
+        if (done) settled.push(done);
+        else left.push({ held: h.id, text: h.text, kind: h.kind, why: h.why, tried: verdicts, ...(tries.length ? {} : { note: "No option to settle it: keep it as it plays (pm.cuts.dismiss) or cut it by time." }) });
+      }
+      const unclean = settled.filter((x) => x.heard !== "clean" && x.heard !== "nothing plays");
+      return {
+        settled, putBack, held: left,
+        summary: `${settled.length} of ${items.length} held cut${items.length === 1 ? "" : "s"} settled${unclean.length ? ` (${unclean.length} heard other than clean: ${unclean.map((x) => `"${x.text}" ${x.heard}`).join(", ")}; listen)` : ", each heard clean"}${putBack.length ? `; ${putBack.length} option${putBack.length === 1 ? "" : "s"} put back (heard clipped, doubled, garbled or still playing)` : ""}${left.length ? `; ${left.length} still held (pm.cuts.held(), or dismiss to keep as it plays)` : ""}.`,
+      };
     };
     // The composition a held id is kept in: this one first, then the others.
     const heldHome = (id) => {
@@ -2637,13 +2712,19 @@
       if (!first || !last) fail(`Words ${from}–${to} aren't in this media's dialogue read.`);
       const host = covering(first.start, last.end) ?? fail(`No one clip plays "${first.text} … ${last.text}" now (cut or split since): nothing to apply.`);
       const t = await tighten(host.id, { cuts: [{ ...opt.cut, from, to }], deadAir: false, minPiece: false, punchIn: false });
-      if (t.cuts > 0) settleHeld(opt.held);
       // What its join sounds like (tighten heard it, or listen now).
       let heard = (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string" && v !== "clean") ?? (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string") ?? null;
       const at = (t.ranges ?? []).map((x) => x.at).find((v) => typeof v === "number");
       if (heard === null && t.cuts > 0 && typeof at === "number") {
         try { heard = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0]?.listen?.verdict ?? null; } catch { heard = null; }
       }
+      // Asked to listen (pm.cuts.settle): a word cut heard clipped, doubled,
+      // garbled or still playing goes back, and the cut stays held.
+      if (t.cuts > 0 && opt.listen === true && heard && /^(clipped|doubled|garbled|left)/.test(heard)) {
+        for (const id of [...(t.cutIds ?? [])].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
+        return { applied: false, take: opt.take ?? null, cutIds: [], heard, removed: 0, putBack: true, why: `The word cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+      }
+      if (t.cuts > 0) settleHeld(opt.held);
       return { applied: t.cuts > 0, take: opt.take ?? null, cutIds: t.cutIds, heard, ...(heard && heard !== "clean" ? { warning: `The join was heard ${heard.startsWith("left:") ? `still playing "${heard.slice(5)}"` : heard.replace(":", ": ")}: listen, nudge it with pm.cuts.adjust, or restore it.` } : {}), ranges: t.ranges, review: t.review, removed: t.removed, duration: t.duration, summary: t.summary };
     };
 
@@ -2662,6 +2743,9 @@
     // Speaking-level sound in a gap under this (seconds, all told) is a blip,
     // not words the transcript missed.
     const BLIP_SOUND = 0.2;
+    // Speaking-level sound this long inside a pause cut stops it (a word,
+    // not a click or a breath's peak).
+    const SPEECH_IN_PAUSE = 0.06;
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // A word said twice for emphasis ("very, very"), not a restart (w245).
     const EMPHASIS_WORDS = /^(very|really|so|super|too|much|far|way|many|more|never|ever)$/;
@@ -3684,6 +3768,22 @@
           }
           // A release that fills the gap leaves nothing to trim.
           if (L && R && pb - pa < 0.04) { shorter.push(gap); return; }
+          // Energy guard (w246: "Okay" timed 0.3 s before it sounds, so the
+          // gap after its time held the word, and the pause cut took it):
+          // a stretch at speaking level inside the cut is never cut as a
+          // pause. It goes to review with where the sound is.
+          if (q && !asked && o.audio !== false) {
+            let run = 0, from = null, hit = null;
+            for (let t = pa + q.step; t < pb - q.step / 2; t += q.step) {
+              const db = q.at(t);
+              if (typeof db === "number" && db >= q.sound) { from ??= t; run += q.step; if (run >= SPEECH_IN_PAUSE && !hit) hit = from; }
+              else { run = 0; from = null; }
+            }
+            if (hit !== null) {
+              review.push({ kind: "pause", reason: "", words: [L ? L.i : R.i, L ? L.i : R.i], text: "", why: `The ${sec(gap)} s gap ${L ? `after "${L.text}"` : `before "${R.text}"`} sounds at speaking level from ${hit.toFixed(2)} s (source): a word the transcript timed elsewhere, or one it missed. It was not cut as a pause; listen (pm.media.locate the word beside it), then cut it by time if it should go.`, edges: [], source: [Number(pa.toFixed(3)), Number(pb.toFixed(3))], sounding: Number(hit.toFixed(3)) });
+              return;
+            }
+          }
           plan.push({
             asked: !!asked,
             kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
@@ -5690,6 +5790,7 @@
           return { ...(await withReflow(await applyOption(option))), composition: currentCompId() };
         },
         held: async (composition) => heldList(composition),
+        settle: async (composition) => settleAll(composition),
         // Each id is dismissed in the composition that holds it.
         dismiss: async (ids) => {
           const list = (Array.isArray(ids) ? ids : [ids]).map((x) => (isObj(x) && typeof x.id === "string" ? x.id : x)).filter((x) => typeof x === "string" && x);
