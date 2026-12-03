@@ -1,0 +1,551 @@
+//! What an agent changed, on the timeline itself (`pm_panel_timeline::changes`).
+//!
+//! The review is built off the main thread from the publication: cuts not
+//! yet kept become ghosts at their joins and every cut's two pieces a seam
+//! (the records `pm_mcp::cut_review` leaves on the pieces), and layers the
+//! latest agent turn added or changed are marked. What a turn changed is
+//! read from history ([`HistoryCall::TurnBefore`]: the document before the
+//! turn's first step, undone on a copy), never from a record of our own.
+use crate::session::Controller;
+use gpui::{AppContext, Context};
+use pm_kernel::{Call, Caller, HistoryCall, KernelHandle, Published, Reply, Request, Writer};
+use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// The latest turn's layers before it (by id, the open composition's) and
+/// the layer ids its steps wrote.
+#[derive(Default)]
+pub struct Before {
+    layers: HashMap<String, Value>,
+    touched: HashSet<String>,
+}
+
+/// The Controller's review state.
+#[derive(Default)]
+pub struct State {
+    /// The turn the marks are for and what it changed from.
+    turn: Option<(Vec<Writer>, Arc<Before>)>,
+    /// Turns a person kept with Keep All: their marks are gone.
+    kept: HashSet<Writer>,
+    /// (document, revision, writers) last reviewed.
+    seen: Option<(u64, u64, Vec<Writer>)>,
+    task: Option<gpui::Task<()>>,
+}
+
+fn value(node: Option<&pm_model::Node>) -> Value {
+    node.map(|n| pm_model::json::to_canonical_string(&n.to_value()))
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
+}
+fn num(v: &Value) -> f64 {
+    let v = if v.get("v").is_some() { &v["v"] } else { v };
+    v.as_f64().unwrap_or(0.)
+}
+
+/// The open composition's layers as JSON (`pm-mcp`'s shape), in stack order.
+fn layers(p: &Published) -> Vec<Value> {
+    let Some(root) = p.snapshot.root() else {
+        return vec![];
+    };
+    let Some(list) = pm_kernel::model::comp_node(root, Some(&p.snapshot.render_comp()))
+        .and_then(|c| c.get("layers"))
+    else {
+        return vec![];
+    };
+    (0..).map_while(|i| list.at(i)).map(|l| value(Some(l))).collect()
+}
+
+/// The layers of composition `comp` in a whole document value.
+fn layers_in(doc: &Value, comp: &str) -> Vec<Value> {
+    let comps = &doc["comps"];
+    comps
+        .as_object()
+        .and_then(|m| m.get(comp))
+        .or_else(|| comps.as_array().and_then(|a| a.iter().find(|c| c["id"] == comp)))
+        .and_then(|c| c["layers"].as_array().cloned())
+        .or_else(|| doc["layers"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Reads what the turn `writers` changed from history (a worker's call).
+pub fn read_before(kernel: &KernelHandle, project: &str, comp: &str, writers: &[Writer]) -> Option<Before> {
+    let call = Call::History(HistoryCall::TurnBefore {
+        writers: writers.to_vec(),
+    });
+    let reply = kernel
+        .call(project, Request::new(Caller::native(), call))
+        .wait()?
+        .ok()?
+        .reply;
+    let Reply::Workspace(answer) = reply else {
+        return None;
+    };
+    let doc: Value = serde_json::from_str(&pm_model::json::to_canonical_string(&answer)).ok()?;
+    if doc.is_null() {
+        return None;
+    }
+    let layers = layers_in(&doc["before"], comp)
+        .into_iter()
+        .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l)))
+        .collect();
+    let touched = doc["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p.as_array().cloned().unwrap_or_default())
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect();
+    Some(Before { layers, touched })
+}
+
+/// The review of `layers` (the open composition), with the turn's
+/// [`Before`] when there is one.
+pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
+    let mut review = Review::default();
+    let end = |l: &Value| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.);
+    let from = |l: &Value| l["from"].as_f64().unwrap_or(0.);
+    let mut ghosts: HashMap<String, (bool, Ghost)> = HashMap::new();
+    let mut seams: Vec<(String, String)> = vec![];
+    for l in layers {
+        let Some(records) = l["cuts"].as_array() else { continue };
+        let id = l["id"].as_str().unwrap_or_default();
+        let asset = &l["d"]["asset"];
+        let video = l["type"] == "video";
+        for r in records {
+            let edge_in = r["edge"] == "in";
+            // The piece on the join's other side: the same media, meeting it.
+            let other = layers.iter().find(|n| {
+                n["id"] != l["id"]
+                    && &n["d"]["asset"] == asset
+                    && n["type"] == l["type"]
+                    && if edge_in {
+                        (end(n) - from(l)).abs() < 1e-3
+                    } else {
+                        (from(n) - end(l)).abs() < 1e-3
+                    }
+            });
+            if let Some(n) = other.and_then(|n| n["id"].as_str()) {
+                let pair = if edge_in {
+                    (n.to_owned(), id.to_owned())
+                } else {
+                    (id.to_owned(), n.to_owned())
+                };
+                if !seams.contains(&pair) {
+                    seams.push(pair);
+                }
+            }
+            if r["state"] == "kept" {
+                continue;
+            }
+            let Some(cut) = r["id"].as_str() else { continue };
+            // A linked pair holds the record twice: the video's copy leads.
+            if ghosts.get(cut).is_some_and(|(v, _)| *v || !video) {
+                continue;
+            }
+            ghosts.insert(
+                cut.to_owned(),
+                (
+                    video,
+                    Ghost {
+                        id: cut.to_owned(),
+                        layer: id.to_owned(),
+                        time: if edge_in { from(l) } else { end(l) },
+                        length: r["length"].as_f64().unwrap_or(0.),
+                        kind: r["kind"].as_str().unwrap_or("other").to_owned(),
+                        check: !r["check"].is_null() && r["check"] != false,
+                        words: r["words"].as_str().unwrap_or_default().to_owned(),
+                        reason: r["reason"].as_str().unwrap_or_default().to_owned(),
+                    },
+                ),
+            );
+        }
+    }
+    review.ghosts = ghosts.into_values().map(|(_, g)| g).collect();
+    review.ghosts.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.id.cmp(&b.id)));
+    review.seams = seams;
+    if let Some(before) = before {
+        // The clip each media came from (a cut's new pieces are made from it).
+        let mut origins: HashMap<&Value, &Value> = HashMap::new();
+        for l in before.layers.values() {
+            if !l["d"]["asset"].is_null() {
+                origins.entry(&l["d"]["asset"]).or_insert(l);
+            }
+        }
+        for l in layers {
+            let Some(id) = l["id"].as_str() else { continue };
+            match before.layers.get(id) {
+                // A cut's new piece is the same media, not something added:
+                // what the run did to it (a punch-in) is read against the clip
+                // it was cut from.
+                None if origins.contains_key(&l["d"]["asset"]) => {
+                    let mut piece = l.clone();
+                    piece["name"] = origins[&l["d"]["asset"]]["name"].clone();
+                    let lines = differences(origins[&l["d"]["asset"]], &piece);
+                    if !lines.is_empty() {
+                        review.marks.push(Mark {
+                            layer: id.to_owned(),
+                            treatment: Treatment::Changed,
+                            lines,
+                        });
+                    }
+                }
+                None => review.marks.push(Mark {
+                    layer: id.to_owned(),
+                    treatment: Treatment::Added,
+                    lines: l["name"].as_str().map(|n| vec![n.to_owned()]).unwrap_or_default(),
+                }),
+                Some(old) if before.touched.contains(id) || before.touched.is_empty() => {
+                    let lines = differences(old, l);
+                    if !lines.is_empty() {
+                        review.marks.push(Mark {
+                            layer: id.to_owned(),
+                            treatment: Treatment::Changed,
+                            lines,
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    review
+}
+
+/// Timing a cut or a ripple moves, and the view's own state: not a change
+/// to the layer.
+const QUIET: [&str; 14] = [
+    "from", "dur", "cuts", "held", "id", "trim", "asset", "collapsed", "groupCollapsed",
+    "selected", "track", "preferredTrack", "lane", "order",
+];
+
+/// A property's value as one leaf: `{v, kf, expr}` reads as its value, or
+/// "animated" when it has keys.
+fn leaf(v: &Value) -> Value {
+    if let Some(o) = v.as_object()
+        && o.contains_key("v")
+        && (o.contains_key("kf") || o.contains_key("expr"))
+    {
+        if o["kf"].as_array().is_some_and(|k| !k.is_empty()) {
+            return json!({"animated": o["kf"].as_array().map_or(0, Vec::len)});
+        }
+        return o["v"].clone();
+    }
+    v.clone()
+}
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
+    let v = leaf(v);
+    match &v {
+        Value::Object(o) if !o.contains_key("animated") => {
+            for (k, x) in o {
+                if QUIET.contains(&k.as_str()) || k.starts_with('_') {
+                    continue;
+                }
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(&path, x, out);
+            }
+        }
+        _ => out.push((prefix.to_owned(), v)),
+    }
+}
+/// "fadeIn" → "Fade in".
+fn title(key: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in key.chars().enumerate() {
+        if c.is_uppercase() {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else if i == 0 {
+            out.extend(c.to_uppercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+fn shown(key: &str, v: &Value) -> String {
+    let n = |x: f64| {
+        let s = if x.abs() >= 100. {
+            format!("{x:.0}")
+        } else {
+            format!("{x:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        s.replace('-', "−")
+    };
+    match v {
+        Value::Null => "none".into(),
+        Value::Bool(b) => if *b { "on" } else { "off" }.into(),
+        Value::Number(x) => {
+            let x = x.as_f64().unwrap_or(0.);
+            match key {
+                "gain" | "volume" if x > 0. => format!("{} dB", n(20. * x.log10())),
+                "gain" | "volume" => "−∞ dB".into(),
+                "opacity" | "scale" => format!("{}%", n(x)),
+                "rotation" => format!("{}°", n(x)),
+                "fadeIn" | "fadeOut" | "speed" => n(x),
+                _ => n(x),
+            }
+        }
+        Value::String(s) => {
+            let short: String = s.chars().take(24).collect();
+            format!("“{short}{}”", if short.len() < s.len() { "…" } else { "" })
+        }
+        Value::Array(a) if a.iter().all(Value::is_number) => {
+            let first = a.first().map(|x| shown(key, x)).unwrap_or_default();
+            if a.windows(2).all(|w| w[0] == w[1]) {
+                first
+            } else {
+                a.iter().map(|x| shown("", x)).collect::<Vec<_>>().join(", ")
+                    + if matches!(key, "scale") { "%" } else { "" }
+            }
+        }
+        Value::Object(o) if o.contains_key("animated") => "animated".into(),
+        _ => "set".into(),
+    }
+}
+
+/// What changed between `old` and `new` (one layer), in plain words, at
+/// most four lines.
+pub fn differences(old: &Value, new: &Value) -> Vec<String> {
+    let mut lines = vec![];
+    // Effects by id: added and removed, then each one's own changes.
+    let fx = |l: &Value| -> Vec<(String, String)> {
+        l["fx"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                let name = f["name"].as_str().or(f["type"].as_str()).unwrap_or("effect");
+                (f["id"].as_str().unwrap_or(name).to_owned(), name.to_owned())
+            })
+            .collect()
+    };
+    let (was, now) = (fx(old), fx(new));
+    for (id, name) in &now {
+        if !was.iter().any(|(w, _)| w == id) {
+            lines.push(format!("Added {}", title(name)));
+        }
+    }
+    for (id, name) in &was {
+        if !now.iter().any(|(n, _)| n == id) {
+            lines.push(format!("Removed {}", title(name)));
+        }
+    }
+    let (mut a, mut b) = (vec![], vec![]);
+    let strip = |l: &Value| {
+        let mut l = l.clone();
+        if let Some(o) = l.as_object_mut() {
+            o.remove("fx");
+        }
+        l
+    };
+    flatten("", &strip(old), &mut a);
+    flatten("", &strip(new), &mut b);
+    let before: HashMap<&str, &Value> = a.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    // A property's name: its key, or for an axis its property and the axis
+    // ("Position Y"); x and y that changed alike read as the property.
+    let changed: Vec<(&str, &Value, &Value)> = b
+        .iter()
+        .filter_map(|(path, v)| {
+            let old = before.get(path.as_str()).copied().unwrap_or(&Value::Null);
+            (old != v).then_some((path.as_str(), old, v))
+        })
+        .collect();
+    let split = |path: &str| -> (String, Option<String>) {
+        let mut parts = path.rsplit('.');
+        let key = parts.next().unwrap_or(path).to_owned();
+        match key.as_str() {
+            "x" | "y" | "z" => (parts.next().unwrap_or(&key).to_owned(), Some(key.to_uppercase())),
+            _ => (key, None),
+        }
+    };
+    let mut done: HashSet<&str> = HashSet::new();
+    for (path, old, v) in &changed {
+        if !done.insert(path) {
+            continue;
+        }
+        let (key, axis) = split(path);
+        // Its other axis changed the same way: one line for both.
+        let pair = axis.as_ref().and_then(|_| {
+            changed.iter().find(|(p, o, n)| {
+                p != path && split(p).0 == key && split(p).1.is_some() && o == old && n == v
+            })
+        });
+        let name = match (&axis, pair) {
+            (Some(_), Some((p, _, _))) => {
+                done.insert(p);
+                title(&key)
+            }
+            (Some(a), None) => format!("{} {a}", title(&key)),
+            (None, _) => title(&key),
+        };
+        let line = match (old, v) {
+            (_, Value::Object(o)) if o.contains_key("animated") => format!("{name} animated"),
+            (Value::Null, _) => format!("{name} {}", shown(&key, v)),
+            _ => format!("{name} {} → {}", shown(&key, old), shown(&key, v)),
+        };
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    if lines.len() > 4 {
+        let more = lines.len() - 3;
+        lines.truncate(3);
+        lines.push(format!("{more} more"));
+    }
+    lines
+}
+
+/// Seconds a step's change starts at: a layer's In.
+pub fn start_of(layers: &[Value], id: &str) -> Option<f64> {
+    layers.iter().find(|l| l["id"] == id).and_then(|l| l["from"].as_f64())
+}
+
+impl Controller {
+    /// Builds the review for the newest publication on a worker, when the
+    /// document or the latest agent turn moved since the last one.
+    pub(crate) fn refresh_review(&mut self, cx: &mut Context<Self>) {
+        let (Some(p), Some(session)) = (self.published.clone(), self.session.as_ref()) else {
+            return;
+        };
+        if self.builtins.timeline.is_none() {
+            return;
+        }
+        let project = session.project.clone();
+        let document = p.snapshot.doc_id;
+        let writers: Vec<Writer> = self
+            .mcp
+            .latest_turn(&project, document)
+            .map(|t| t.writers.iter().map(|(w, _)| *w).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| !self.review.kept.contains(w))
+            .collect();
+        let key = (document, p.revision(), writers.clone());
+        if self.review.seen.as_ref() == Some(&key) {
+            return;
+        }
+        self.review.seen = Some(key);
+        let cached = self
+            .review
+            .turn
+            .as_ref()
+            .filter(|(w, _)| *w == writers)
+            .map(|(_, b)| b.clone());
+        let kernel = self.kernel.clone();
+        let work = cx.background_spawn(async move {
+            let before = if writers.is_empty() {
+                None
+            } else {
+                cached.or_else(|| {
+                    read_before(&kernel, &project, &p.snapshot.render_comp(), &writers).map(Arc::new)
+                })
+            };
+            let layers = layers(&p);
+            let mut review = build(&layers, before.as_deref());
+            review.ghosts.retain(|g| g.length > 0.);
+            let starts: HashMap<String, f64> = layers
+                .iter()
+                .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l["from"].as_f64()?)))
+                .collect();
+            (writers, before, review, starts)
+        });
+        self.review.task = Some(cx.spawn(async move |this, cx| {
+            let (writers, before, review, starts) = work.await;
+            let _ = this.update(cx, |c, cx| {
+                c.review.turn = before.map(|b| (writers, b));
+                if let Some(timeline) = &c.builtins.timeline {
+                    timeline.update(cx, |t, cx| t.set_review(Arc::new(review), starts, cx));
+                }
+            });
+        }));
+    }
+
+    /// A timeline review action: the cut ones as the Review Cuts card sends
+    /// them, `keepAll` (every ghost kept, the turn's marks gone) and
+    /// `undoAll` (the turn undone, as Undo Agent Turn).
+    pub(crate) fn review_action(&mut self, action: &Value, cx: &mut Context<Self>) {
+        match action["type"].as_str().unwrap_or_default() {
+            "keepAll" => {
+                if let Some((writers, _)) = self.review.turn.take() {
+                    self.review.kept.extend(writers);
+                }
+                self.review.seen = None;
+                if action["ids"].as_array().is_some_and(|a| !a.is_empty()) {
+                    self.cut_action(&json!({"type": "cutKeep", "ids": action["ids"]}), cx);
+                } else {
+                    self.refresh_review(cx);
+                }
+            }
+            "undoAll" => self.undo_agent_turn(cx),
+            _ => self.cut_action(action, cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(id: &str, from: f64, dur: f64, cuts: Value) -> Value {
+        json!({"id": id, "type": "video", "from": from, "dur": dur,
+            "d": {"asset": "m1", "trim": {"v": 0, "kf": [], "expr": null}}, "cuts": cuts})
+    }
+
+    #[test]
+    fn cuts_become_ghosts_at_their_joins_and_seams_between_their_pieces() {
+        let layers = vec![
+            piece("A", 0., 2., json!([])),
+            piece("B", 2., 3., json!([{"id": "cut1", "kind": "filler", "edge": "in", "length": 0.4,
+                "words": "um,", "reason": "“um,” before the point", "check": null, "state": null}])),
+            piece("C", 5., 1., json!([{"id": "cut2", "kind": "pause", "edge": "in", "length": 1.2,
+                "words": "", "reason": "dead air", "check": "unsure", "state": "kept"}])),
+        ];
+        let r = build(&layers, None);
+        assert_eq!(r.ghosts.len(), 1, "a kept cut has no ghost");
+        let g = &r.ghosts[0];
+        assert_eq!((g.layer.as_str(), g.time, g.kind.as_str()), ("B", 2., "filler"));
+        assert_eq!(g.title(), "Filler “um,” · 0.4 s");
+        assert_eq!(r.seams, vec![("A".into(), "B".into()), ("B".into(), "C".into())], "kept cuts still join");
+        assert!(r.marks.is_empty(), "no turn, no marks");
+    }
+
+    #[test]
+    fn a_turn_marks_what_it_added_and_says_what_it_changed() {
+        let before = Before {
+            layers: [
+                ("A".to_owned(), json!({"id": "A", "type": "video", "from": 0, "dur": 9,
+                    "d": {"asset": "m1", "gain": 1}, "p": {"scale": {"v": [100, 100], "kf": [], "expr": null}}})),
+            ]
+            .into_iter()
+            .collect(),
+            touched: ["A".to_owned()].into_iter().collect(),
+        };
+        let layers = vec![
+            json!({"id": "A", "type": "video", "from": 0, "dur": 4, "d": {"asset": "m1", "gain": 0.708},
+                "p": {"scale": {"v": [110, 110], "kf": [], "expr": null}}}),
+            json!({"id": "A2", "type": "video", "from": 4, "dur": 4, "d": {"asset": "m1", "gain": 1}}),
+            json!({"id": "A3", "type": "video", "name": "A 3", "from": 8, "dur": 1, "d": {"asset": "m1", "gain": 1},
+                "p": {"scale": {"v": [110, 110], "kf": [], "expr": null}}}),
+            json!({"id": "T", "type": "captions", "from": 0, "dur": 8, "d": {}}),
+        ];
+        let r = build(&layers, Some(&before));
+        let mark = |id: &str| r.marks.iter().find(|m| m.layer == id).cloned();
+        assert_eq!(mark("T").map(|m| m.treatment), Some(Treatment::Added));
+        assert!(mark("A2").is_none(), "a piece of the same media is not new");
+        let punched = mark("A3").unwrap();
+        assert_eq!(punched.treatment, Treatment::Changed);
+        assert_eq!(punched.lines, vec!["Scale 100% → 110%".to_owned()], "read against the clip it was cut from");
+        let a = mark("A").unwrap();
+        assert_eq!(a.treatment, Treatment::Changed);
+        assert!(a.lines.contains(&"Scale 100% → 110%".to_owned()), "{:?}", a.lines);
+        assert!(a.lines.contains(&"Gain 0 dB → −3 dB".to_owned()), "{:?}", a.lines);
+        assert!(!a.lines.iter().any(|l| l.starts_with("Dur")), "timing is not a change");
+        let framed = differences(
+            &json!({"p": {"position": {"x": 540, "y": 960}, "scale": {"x": 177.78, "y": 177.78}}}),
+            &json!({"p": {"position": {"x": 540, "y": 979.2}, "scale": {"x": 195.56, "y": 195.56}}}),
+        );
+        assert_eq!(framed, vec!["Position Y 960 → 979".to_owned(), "Scale 178% → 196%".to_owned()]);
+    }
+}

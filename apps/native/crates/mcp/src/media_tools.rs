@@ -75,6 +75,19 @@ pub struct CompareRequest {
     pub request: MediaRequest,
     pub source: MediaSource,
     pub pairs: Vec<(f64, f64)>,
+    /// The source picture's size, when known (faces are read at its aspect).
+    pub size: Option<(f64, f64)>,
+}
+/// One pair compared in full (`compare` with `faces: true`, w236): the
+/// picture's change, how far it slid, and the faces on each side.
+#[derive(Clone, Debug, Default)]
+pub struct PictureCompare {
+    pub change: f64,
+    /// The slide that best lines the two pictures up, as a share of the
+    /// frame (its diagonal component, 0 when they line up as they are).
+    pub shift: Option<f64>,
+    /// Faces before and after, `[x0, y0, x1, y1]` fractions of the frame.
+    pub faces: [Vec<[f64; 4]>; 2],
 }
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
@@ -640,11 +653,28 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
         if pairs.is_empty() || pairs.len() > 64 || pairs.len() != asked.len() {
             return Err(Error::invalid("compare takes 1–64 pairs of source seconds, [from, to]."));
         }
-        let changes = engine.compare_frames(&CompareRequest {
+        let request = CompareRequest {
             request: r.clone(),
             source: source.clone(),
             pairs: pairs.clone(),
-        })?;
+            size: size(&probe).ok(),
+        };
+        // `faces: true`: each side's faces and the picture's slide too (w236:
+        // how far a face jumps across a cut decides how to hide it).
+        if a["faces"] == true {
+            let full = engine.compare_pictures(&request)?;
+            let rect = |r: &[f64; 4]| json!([round(r[0], 3), round(r[1], 3), round(r[2], 3), round(r[3], 3)]);
+            let compared: Vec<Value> = pairs
+                .iter()
+                .zip(&full)
+                .map(|(&(x, y), c)| json!({"from": round(x, 3), "to": round(y, 3), "change": round(c.change, 4),
+                    "shift": c.shift.map(|v| round(v, 4)),
+                    "faces": [c.faces[0].iter().map(rect).collect::<Vec<_>>(), c.faces[1].iter().map(rect).collect::<Vec<_>>()]}))
+                .collect();
+            return Ok(ToolOutput::text(json!({"asset": asset(&source), "timeBase": "source", "compare": compared,
+                "note": "change: the mean difference of the two pictures' 8×8 luma grids, 0 (the same picture) to 1; shift: the slide that lines them up, a share of the frame; faces: [before, after], each [x0, y0, x1, y1] fractions of the frame from the top left, largest first."})));
+        }
+        let changes = engine.compare_frames(&request)?;
         let compared: Vec<Value> = pairs
             .iter()
             .zip(&changes)

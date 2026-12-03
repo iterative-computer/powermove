@@ -84,6 +84,11 @@ pub fn catalog() -> &'static Value {
                     "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
                     "description":"Pairs [from, to] of source seconds: returns how much the picture changes between them (change 0–1) instead of images."
                 }));
+                // How far a face jumps across a cut decides how to hide it (w236).
+                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("faces".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"With compare: also each side's faces and how far the picture slid (shift)."
+                }));
             }
             if tool["name"] == "generate_captions" {
                 // Reels show 1–4 words at a time, and a transcript mishears

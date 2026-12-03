@@ -88,6 +88,16 @@ pub trait EngineHook: Send + Sync {
     fn compare_frames(&self, _: &crate::media_tools::CompareRequest) -> Result<Vec<f64>> {
         Err(Error::unavailable("engine native source-frame comparison"))
     }
+    /// Each pair in full: the change, the picture's slide and each side's
+    /// faces. Without a picture reader beyond `compare_frames`, the change
+    /// alone.
+    fn compare_pictures(&self, r: &crate::media_tools::CompareRequest) -> Result<Vec<crate::media_tools::PictureCompare>> {
+        Ok(self
+            .compare_frames(r)?
+            .into_iter()
+            .map(|change| crate::media_tools::PictureCompare { change, ..Default::default() })
+            .collect())
+    }
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
     }

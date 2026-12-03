@@ -47,3 +47,22 @@ production talk. `soft`: optional trims, never scored.
 Word bounds used for pauses and dead air are moved to where the audio actually falls to near silence (transcript ends
 often come early). Every count is a flag from the transcript and the audio, to listen to: references are as good as
 their word timings.
+
+## Natural (reported, not gating)
+
+Correct is the floor; `natural` says whether the edit looks and sounds like a person made it. It needs the clip's
+picture track for jump cuts: `swift frametrack.swift <clip> <clip>.frames.json` once per clip (faces from Vision and a
+24×24 luma thumbnail per frame; keep it beside the reference), then `--frames <clip>.frames.json` (or `media.frames` in
+the reference).
+
+| Figure | Rule |
+|---|---|
+| jump cuts / visible | a join where the faces jump (each face's nearest face after the cut moved 0.05 of its width, or changed size), the picture slides 1/24 of the frame, or its 8×8 grid changes by 0.02; visible unless the framing changes there (scale or position 2%), a transition spans it, or other media plays over it (a cutaway). A wholesale change (grid ≥ 0.15) is a shot change, not a jump |
+| rhythm | the coefficient of variation of the edit's pauses (≥ 0.05 s, or any gap at a join) against the speaker's own fluent pauses (between unmarked words, 0.05–1 s), inside and between sentences: `variety` 1 is as varied as the speaker, 0 is one length everywhere; `atJoins.sameLength` the share of join pauses within 10 ms of their median; `shape` the rank correlation of trimmed pauses with the pauses they came from (1 keeps the speaker's shape) |
+| sound steps | per join: `room` the 40 ms of air either side differs by 6 dB (when the louder is 6 dB over the floor), `tone` that air's brightness differs by 6 dB, `level` the voice within 1.5 s either side differs by 6 dB. A transition across the join bridges room and tone |
+| shortest shot | the shortest run between visible picture changes (a framing change, a visible jump, a shot change); `shotsUnder1s` |
+
+Calibrated on rounds 6–8 (lanes/w236): the jump thresholds by eye on frame pairs at those rounds' joins (a 0.06 face
+move with a hand coming up reads as a jump on the walking interview; a 1 px slide of the ceiling light shows); every
+round-6–8 cleanup leaves 3 visible jumps on IMG_6254 (the largest at 15.6 s), Opus's alternating punch-ins hide every
+reel jump but leave shots of 0.6–0.9 s.

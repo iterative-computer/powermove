@@ -337,3 +337,72 @@ class PhoneBoundary(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def frames_doc(jump_at=None):
+    """A face in the middle of a flat grey picture; from `jump_at` (source s) it sits 0.2 of its width to the right."""
+    rows = []
+    for k in range(int(DURATION * 30)):
+        t = k / 30
+        dx = 0.02 if jump_at is not None and t >= jump_at else 0.0
+        rows.append([t, [[0.4 + dx, 0.3, 0.5 + dx, 0.4]], [120] * 576])
+    return score.Frames({"fps": 30, "frames": rows})
+
+
+class Natural(unittest.TestCase):
+    def natural(self, document, frames):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(document))
+            return score.score(p, reference(), audio(), frames=frames)["comps"][0]["natural"]
+
+    def test_a_face_that_jumps_across_a_join_is_a_visible_jump_cut(self):
+        keep = [(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]  # cuts at 2.6→4.9 and 6.7→7.9
+        n = self.natural(doc(keep), frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCuts"], n["jumpCutsVisible"]), (1, 1))
+        self.assertGreater(n["joins"][0]["faceJump"], 0.15)
+        self.assertFalse(n["joins"][1]["jump"])  # the same picture either side: invisible
+
+    def test_a_new_framing_or_a_dissolve_hides_it(self):
+        keep = [(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]
+        d = doc(keep)
+        d["comps"]["C"]["layers"][1]["p"] = {"scale.x": {"v": 112}, "scale.y": {"v": 112}}
+        n = self.natural(d, frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCuts"], n["jumpCutsVisible"], n["hidden"]["framing"]), (1, 0, 1))
+        d = doc(keep)
+        d["comps"]["C"]["layers"][0]["transitionOut"] = {"type": "crossfade", "dur": 0.1, "paired": "L1"}
+        n = self.natural(d, frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCutsVisible"], n["hidden"]["dissolve"]), (0, 1))
+
+    def test_a_punch_in_starts_a_new_shot_and_short_shots_are_counted(self):
+        keep = [(0.9, 2.6), (4.9, 5.4), (7.9, 8.9)]
+        d = doc(keep)
+        d["comps"]["C"]["layers"][1]["p"] = {"scale.x": {"v": 112}, "scale.y": {"v": 112}}
+        n = self.natural(d, frames_doc())
+        self.assertAlmostEqual(n["shortestShot"], 0.5, places=2)
+        self.assertEqual(n["shotsUnder1s"], 1)
+
+    def test_rhythm_compares_the_edits_pauses_with_the_speakers(self):
+        n = self.natural(doc([(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]), None)
+        self.assertIsNone(n["jumpCutsVisible"])  # no picture track: unmeasured
+        r = n["rhythm"]
+        self.assertEqual(r["atJoins"]["n"], 2)
+        self.assertIn("variety", r)
+
+    def test_picture_jump_finds_a_slide(self):
+        a = [((x * 37 + y * 11) % 200) for y in range(24) for x in range(24)]
+        b = [a[y * 24 + max(0, x - 2)] for y in range(24) for x in range(24)]  # slid 2 px right
+        shift, change = score.picture_jump(a, b)
+        self.assertAlmostEqual(shift, 2 / 24, places=3)
+        self.assertEqual(score.picture_jump(a, a), (0.0, 0.0))
+
+    def test_a_step_in_the_air_at_a_join_is_a_sound_step(self):
+        a = audio()
+        for i in range(450, 700):  # louder room tone on the far side of the cut (4.5–7.0 s, between the words)
+            if a.levels[i] < -30:
+                a.levels[i] = -40.0
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(doc([(0.9, 2.5), (4.95, 6.7)])))
+            n = score.score(p, reference(), a)["comps"][0]["natural"]
+        self.assertEqual(n["soundSteps"]["room"], 1, n["joins"])

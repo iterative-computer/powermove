@@ -60,6 +60,18 @@ SAFE_VERTICAL = (0.12, 0.75)  # share of the height a 9:16 caption block must st
 SAFE_SIDE = 0.06
 SAFE_HORIZONTAL = 0.10  # title-safe margin on landscape compositions
 SCORED_KINDS = ("filler", "restart", "offscript")
+# Natural, not just correct (w236): reported, not gating. Calibrated on rounds 6–8 (see README).
+# Calibrated by eye on rounds 6–8 (lanes/w236/strips/cal-*.jpg): on the walking interview a face move of 0.06 of its
+# width with a hand coming up reads as a jump; on the ceiling shot a 1 px slide of the light (4% of the frame) shows.
+JUMP_FACE = 0.05  # a face moved by this share of its width (or changed size) across a join: the jump shows
+JUMP_SHIFT = 1 / 24  # the picture slid by this share of the frame (1 px of a 24 px thumbnail)
+JUMP_CHANGE = 0.02  # ... or its 8×8 luma grid changed by this much (0–1; the app's review uses the same 0.02)
+FRAMING_CHANGE = 0.02  # scale (relative) or position (share of the frame) differing by this is a new framing
+ROOM_STEP_DB = 6.0  # the air either side of a join (the 40 ms it abuts) differs by this
+ROOM_AUDIBLE = 6.0  # ... and the louder side stands this far over the recording's floor
+LEVEL_STEP_DB = 6.0  # the voice either side of a join (85th percentile within 1.5 s) differs by this
+TONE_STEP_DB = 6.0  # the air's brightness either side differs by this
+SHORT_SHOT = 1.0  # a shot (between visible picture changes) under this plays as a flash
 
 
 # ── project documents ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -331,6 +343,8 @@ class Piece:
     src0: float
     src1: float
     speed: float = 1.0
+    framing: tuple | None = None  # (scale.x, scale.y, position.x, position.y), static values
+    dissolve: tuple = (False, False)  # a transition on its (in, out) edge
 
     @property
     def dur(self):
@@ -389,7 +403,10 @@ def pieces_of(comps: dict, comp_id: str, asset_ids: set, offset=0.0, window=(0.0
         a, b = max(start, lo), min(start + length, hi)
         if b - a <= 1e-6:
             continue
-        p = Piece(layer.get("id", "?"), a, b, trim + (a - start) * speed, trim + (b - start) * speed, speed)
+        tf = layer.get("p") or {}
+        framing = tuple(float(val(tf.get(k), dflt) or 0) for k, dflt in (("scale.x", 100), ("scale.y", 100), ("position.x", 0), ("position.y", 0)))
+        p = Piece(layer.get("id", "?"), a, b, trim + (a - start) * speed, trim + (b - start) * speed, speed, framing,
+                  (bool(layer.get("transitionIn")), bool(layer.get("transitionOut"))))
         out.append(p)
     # A picture layer and its separated sound play the same thing: count it once.
     uniq = {}
@@ -619,7 +636,234 @@ def block_unsafe(box, w, h):
     return ", ".join(why)
 
 
-def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, scope_mode: str):
+# ── natural, not just correct (w236) ─────────────────────────────────────────────────────────────────────────────────
+class Frames:
+    """The clip's picture frame by frame (`frametrack.swift`): faces (fractions of the upright frame, largest first) and a
+    24×24 luma thumbnail, at each frame's source time."""
+
+    def __init__(self, d):
+        self.fps = float(d.get("fps") or 30)
+        self.rows = sorted(d["frames"], key=lambda r: r[0])
+        self.times = [r[0] for r in self.rows]
+
+    @staticmethod
+    def load(path: Path) -> "Frames":
+        return Frames(json.loads(path.read_text()))
+
+    def index(self, t: float) -> int:
+        """The frame showing at source time t."""
+        import bisect
+        return max(0, min(len(self.rows) - 1, bisect.bisect_right(self.times, t + 1e-4) - 1))
+
+    def faces(self, i):
+        return [f for f in self.rows[i][1] if (f[2] - f[0]) >= 0.04]
+
+    def thumb(self, i):
+        return self.rows[i][2]
+
+
+def face_jump(fa: list, fb: list) -> float | None:
+    """How far the faces jump between two frames: for each face before, the nearest face after by its centre's move over
+    its width plus twice the log of the size change; the worst of them. None without a face on both sides."""
+    if not fa or not fb:
+        return None
+    worst = 0.0
+    for a in fa:
+        wa = a[2] - a[0]
+        ca = ((a[0] + a[2]) / 2, (a[1] + a[3]) / 2)
+        best = min(math.hypot((b[0] + b[2]) / 2 - ca[0], (b[1] + b[3]) / 2 - ca[1]) / wa + 2 * abs(math.log(max(1e-3, b[2] - b[0]) / wa))
+                   for b in fb)
+        worst = max(worst, best)
+    return worst
+
+
+def picture_jump(ta: list, tb: list) -> tuple:
+    """(shift, change) between two 24×24 thumbnails: the slide (share of the frame) that best lines them up, within 3 px,
+    and the mean difference of their 8×8 grids (0–1, the app's compare)."""
+    n = 24
+    best, shift = math.inf, 0.0
+    for dy in range(-3, 4):
+        for dx in range(-3, 4):
+            tot = cnt = 0
+            for y in range(max(0, -dy), min(n, n - dy)):
+                ra, rb = y * n, (y + dy) * n
+                for x in range(max(0, -dx), min(n, n - dx)):
+                    tot += abs(ta[ra + x] - tb[rb + x + dx])
+                    cnt += 1
+            mad = tot / cnt
+            if mad < best - 1e-9 or (abs(mad - best) < 1e-9 and math.hypot(dx, dy) < shift * n):
+                best, shift = mad, math.hypot(dx, dy) / n
+    grid = lambda t: [sum(t[(gy * 3 + yy) * n + gx * 3 + xx] for yy in range(3) for xx in range(3)) / 9 for gy in range(8) for gx in range(8)]
+    ga, gb = grid(ta), grid(tb)
+    return shift, sum(abs(x - y) for x, y in zip(ga, gb)) / 64 / 255
+
+
+def framing_differs(a: Piece, b: Piece, size) -> bool:
+    if not a.framing or not b.framing:
+        return False
+    w, h = size
+    sa, sb = a.framing, b.framing
+    return (abs(sb[0] / max(1e-6, sa[0]) - 1) >= FRAMING_CHANGE or abs(sb[1] / max(1e-6, sa[1]) - 1) >= FRAMING_CHANGE
+            or abs(sb[2] - sa[2]) >= FRAMING_CHANGE * w or abs(sb[3] - sa[3]) >= FRAMING_CHANGE * h)
+
+
+def covered_at(comp, t: float, asset_ids: set) -> bool:
+    """Another picture (an inset, b-roll: a video or image layer of other media) plays over the composition at t."""
+    for layer in comp.get("layers") or []:
+        if layer.get("on") is False or layer.get("type") not in ("video", "image"):
+            continue
+        d = layer.get("d") or {}
+        if d.get("asset") in asset_ids:
+            continue
+        start = float(val(layer.get("from"), 0) or 0)
+        if start - 0.05 <= t <= start + float(val(layer.get("dur"), 0) or 0) + 0.05:
+            return True
+    return False
+
+
+def air_at(audio: Audio, edge: float, ahead: bool):
+    """The sound right against a cut (the 40 ms the cut abuts on that side): its level (dBFS) and brightness, or None when
+    it is speech (a word at the edge is the edge's own problem, not the room's)."""
+    lo, hi = (edge, edge + 0.04) if ahead else (edge - 0.04, edge)
+    xs = audio.levels[max(0, audio.frame(lo)):audio.frame(hi)]
+    if not xs:
+        return None
+    level = 10 * math.log10(sum(10 ** (x / 10) for x in xs) / len(xs))
+    if level >= audio.sounding_from:
+        return None
+    return level, audio.brightness(lo, hi)
+
+
+def speech_side(audio: Audio, edge: float, piece_lo: float, piece_hi: float, ahead: bool):
+    lo, hi = (edge, min(piece_hi, edge + 1.5)) if ahead else (max(piece_lo, edge - 1.5), edge)
+    xs = sorted(x for x in audio.levels[audio.frame(lo):audio.frame(hi)] if x >= audio.sounding_from)
+    return xs[int(0.85 * (len(xs) - 1))] if len(xs) >= 5 else None
+
+
+def spearman(xs, ys):
+    if len(xs) < 4:
+        return None
+    rank = lambda v: {i: r for r, i in enumerate(sorted(range(len(v)), key=lambda k: v[k]))}
+    rx, ry = rank(xs), rank(ys)
+    n = len(xs)
+    mx = my = (n - 1) / 2
+    num = sum((rx[i] - mx) * (ry[i] - my) for i in range(n))
+    den = math.sqrt(sum((rx[i] - mx) ** 2 for i in range(n)) * sum((ry[i] - my) ** 2 for i in range(n)))
+    return round(num / den, 3) if den else None
+
+
+def cv(xs):
+    return round(statistics.pstdev(xs) / statistics.mean(xs), 3) if len(xs) >= 3 and statistics.mean(xs) > 0 else None
+
+
+def natural_of(comp, pieces: list, played: list, ref: Reference, audio: Audio | None, frames: Frames | None, asset_ids: set):
+    """How human the edit looks and sounds: jump cuts left visible, the rhythm's variety against the speaker's own,
+    sound steps at joins, and the shortest shot."""
+    size = (float(comp.get("w") or 1920), float(comp.get("h") or 1080))
+    joins = []
+    for k, (a, b) in enumerate(zip(pieces, pieces[1:])):
+        if abs(b.tl0 - a.tl1) > JOIN_MEETS or abs(b.src0 - a.src1) <= 1e-3:
+            continue
+        j = {"timeline": round(b.tl0, 3), "source": [round(a.src1, 3), round(b.src0, 3)], "k": k}
+        # The picture: what is on screen just before and just after the cut.
+        if framing_differs(a, b, size):
+            j["hiddenBy"] = "framing"
+        elif a.dissolve[1] or b.dissolve[0]:
+            j["hiddenBy"] = "dissolve"
+        elif covered_at(comp, b.tl0, asset_ids):
+            j["hiddenBy"] = "cutaway"
+        if frames:
+            ia, ib = frames.index(a.src1 - 0.5 / frames.fps), frames.index(b.src0 + 0.5 / frames.fps)
+            fj = face_jump(frames.faces(ia), frames.faces(ib))
+            if fj is not None and fj >= JUMP_FACE:  # a face the detector missed for a frame is no jump
+                fj = min(fj, *(x for x in (face_jump(frames.faces(max(0, ia - 1)), frames.faces(ib)),
+                                           face_jump(frames.faces(ia), frames.faces(min(len(frames.rows) - 1, ib + 1)))) if x is not None))
+            shift, change = picture_jump(frames.thumb(ia), frames.thumb(ib))
+            j.update({"faceJump": None if fj is None else round(fj, 3), "shift": round(shift, 3), "change": round(change, 3)})
+            j["jump"] = (fj is not None and fj >= JUMP_FACE) or shift >= JUMP_SHIFT or change >= JUMP_CHANGE
+            # A cut to a different shot (the picture changes wholesale) is no jump cut.
+            if change >= 0.15 and (fj is None or fj >= 1.0):
+                j["jump"], j["shotChange"] = False, True
+        else:
+            j["jump"] = None  # unmeasured: no --frames
+        j["visible"] = bool(j["jump"]) and "hiddenBy" not in j
+        # The sound: room tone, level and tone either side.
+        if audio:
+            ra, rb = air_at(audio, a.src1, False), air_at(audio, b.src0, True)
+            # Room tone either side, when the louder is audible over the recording's floor.
+            if ra and rb and max(ra[0], rb[0]) >= audio.floor + ROOM_AUDIBLE:
+                j["roomStepDb"] = round(rb[0] - ra[0], 1)
+                if ra[1] and rb[1]:
+                    j["toneStepDb"] = round(10 * math.log10(rb[1] / ra[1]), 1)
+            sa, sb = speech_side(audio, a.src1, a.src0, a.src1, False), speech_side(audio, b.src0, b.src0, b.src1, True)
+            if sa is not None and sb is not None:
+                j["levelStepDb"] = round(sb - sa, 1)
+            bridged = a.dissolve[1] or b.dissolve[0]
+            j["soundSteps"] = [x for x, lim in (("room", ROOM_STEP_DB), ("level", LEVEL_STEP_DB), ("tone", TONE_STEP_DB))
+                               if abs(j.get(f"{x}StepDb") or 0) >= lim and not (bridged and x != "level")]
+        joins.append(j)
+
+    # Shots: runs of pieces between visible picture changes (a new framing, a jump left showing, a shot change).
+    shots, start = [], pieces[0].tl0 if pieces else 0.0
+    by_k = {j["k"]: j for j in joins}
+    for k, (a, b) in enumerate(zip(pieces, pieces[1:])):
+        j = by_k.get(k)
+        cut = (j is None and abs(b.tl0 - a.tl1) > JOIN_MEETS) or (j is not None and (j["visible"] or j.get("hiddenBy") == "framing" or j.get("shotChange")))
+        if cut:
+            shots.append(a.tl1 - start)
+            start = b.tl0
+    if pieces:
+        shots.append(pieces[-1].tl1 - start)
+
+    # Rhythm: the pauses the edit plays against the speaker's own fluent pauses (between unmarked neighbours).
+    speaker = {"inside": [], "between": []}
+    for w, n in zip(ref.words, ref.words[1:]):
+        if w.kind in SCORED_KINDS or n.kind in SCORED_KINDS:
+            continue
+        gap = n.s - w.e
+        if 0.05 <= gap < DEAD_AIR:
+            speaker["inside" if w.sentence == n.sentence and w.i not in ref.sentence_ends else "between"].append(gap)
+    edit = {"inside": [], "between": []}
+    at_joins, shape = [], ([], [])
+    for x, y in zip(played, played[1:]):
+        gap = y.t0 - x.t1
+        joined = x.piece != y.piece
+        if gap < 0.05 and not joined:
+            continue
+        kind = "inside" if x.word.sentence == y.word.sentence and x.word.i not in ref.sentence_ends else "between"
+        edit[kind].append(max(0.0, gap))
+        if joined:
+            at_joins.append(max(0.0, gap))
+            if y.word.i == x.word.i + 1:  # a pause trimmed: kept in the shape of the speaker's own?
+                shape[0].append(y.word.s - x.word.e)
+                shape[1].append(max(0.0, gap))
+    rhythm = {}
+    for kind in ("inside", "between"):
+        e, sp = cv(edit[kind]), cv(speaker[kind])
+        rhythm[kind] = {"n": len(edit[kind]), "cv": e, "speakerCv": sp, "speakerMedian": pct(speaker[kind], 0.5),
+                        "ratio": round(e / sp, 2) if e is not None and sp else None}
+    med = pct(at_joins, 0.5)
+    rhythm["atJoins"] = {"n": len(at_joins), "cv": cv(at_joins),
+                         "sameLength": round(sum(abs(g - med) <= 0.01 for g in at_joins) / len(at_joins), 2) if at_joins else None}
+    rhythm["shape"] = spearman(*shape)  # rank correlation of trimmed pauses with the speaker's: 1 keeps their shape
+    ratios = [rhythm[k]["ratio"] for k in ("inside", "between") if rhythm[k]["ratio"] is not None]
+    # 1: as varied as the speaker; 0: every pause the same length.
+    rhythm["variety"] = round(min(1.0, statistics.mean(ratios)), 2) if ratios else None
+
+    visible = [j for j in joins if j["visible"]]
+    return {
+        "jumpCutsVisible": len(visible) if frames else None,
+        "jumpCuts": sum(1 for j in joins if j["jump"]) if frames else None,
+        "hidden": {h: sum(1 for j in joins if j.get("hiddenBy") == h and j["jump"]) for h in ("framing", "dissolve", "cutaway")},
+        "rhythm": rhythm,
+        "soundSteps": {x: sum(1 for j in joins if x in j.get("soundSteps", [])) for x in ("room", "level", "tone")} if audio else None,
+        "shortestShot": round(min(shots), 3) if shots else None,
+        "shotsUnder1s": sum(1 for x in shots if x < SHORT_SHOT),
+        "joins": [{k: v for k, v in j.items() if k != "k"} for j in joins],
+    }
+
+
+def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, scope_mode: str, frames: Frames | None = None):
     comp = comps[comp_id]
     duration = float(ref.media.get("duration") or max(w.end for w in ref.words) + 0.5)
     pieces = pieces_of(comps, comp_id, asset_ids)
@@ -735,6 +979,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
         "secondsRemoved": round(max(0.0, scope_len - played_src), 2),
         "shortestPiece": round(min((p.dur for p in pieces), default=0), 3),
+        "natural": natural_of(comp, pieces, played, ref, audio, frames, asset_ids),
         "detail": {"restarts": left["restart"], "offscript": left["offscript"], "edgeInWord": edges, "deadAir": dead,
                    "broken": broken, "missingStart": no_start, "doubled": doubled},
     }
@@ -774,6 +1019,26 @@ def total(comps_scored: list):
         "captionSyncP90": max((c["syncErrorP90"] for c in caps if c["syncErrorP90"] is not None), default=None),
         "captionGhostWords": sum(c["ghostWords"] for c in caps) if caps else None,
         "safeZoneViolations": sum(c["safeZoneViolations"] for c in caps) if caps else None,
+        "natural": natural_total(comps_scored),
+    }
+
+
+def natural_total(comps_scored):
+    ns = [c["natural"] for c in comps_scored]
+    measured = [n for n in ns if n["jumpCutsVisible"] is not None]
+    var = [n["rhythm"]["variety"] for n in ns if n["rhythm"]["variety"] is not None]
+    shape = [n["rhythm"]["shape"] for n in ns if n["rhythm"]["shape"] is not None]
+    same = [n["rhythm"]["atJoins"]["sameLength"] for n in ns if n["rhythm"]["atJoins"]["sameLength"] is not None]
+    steps = [n["soundSteps"] for n in ns if n["soundSteps"]]
+    return {
+        "jumpCutsVisible": sum(n["jumpCutsVisible"] for n in measured) if measured else None,
+        "jumpCuts": sum(n["jumpCuts"] for n in measured) if measured else None,
+        "rhythmVariety": round(statistics.mean(var), 2) if var else None,
+        "rhythmShape": round(statistics.mean(shape), 2) if shape else None,
+        "joinsSameLength": round(statistics.mean(same), 2) if same else None,
+        "soundSteps": {k: sum(s[k] for s in steps) for k in ("room", "level", "tone")} if steps else None,
+        "shortestShot": min((n["shortestShot"] for n in ns if n["shortestShot"] is not None), default=None),
+        "shotsUnder1s": sum(n["shotsUnder1s"] for n in ns),
     }
 
 
@@ -806,7 +1071,7 @@ def watchable(t: dict):
     return {"pass": not fails, "failing": fails}
 
 
-def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope=None, journal=None, asset=None):
+def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope=None, journal=None, asset=None, frames=None):
     doc = load_document(project, journal)
     if audio:
         audio.refine(ref.words)
@@ -825,14 +1090,14 @@ def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope
     if not chosen:
         raise SystemExit("no composition plays the reference media")
     scope = scope or ("span" if len(chosen) > 1 else "full")
-    scored = [score_comp(comps, cid, asset_ids, ref, audio, scope) for cid in chosen]
+    scored = [score_comp(comps, cid, asset_ids, ref, audio, scope, frames) for cid in chosen]
     return {"project": str(project), "media": ref.media.get("name"), "scope": scope, "comps": scored, "totals": total(scored)}
 
 
 # ── scoreboard ───────────────────────────────────────────────────────────────────────────────────────────────────────
 HEADER = ("| when | label | model | prompt | clip | comps | restarts left | filler recall | edge in word | dead air >1s | "
           "broken | pace in/between (s) | doubled | caption sync p90 / unsafe | cuts | removed s | shortest s | "
-          "failed calls | wall | watchable | commit |")
+          "failed calls | wall | watchable | commit | natural: jumps seen / rhythm variety, shape / sound steps / shortest shot |")
 
 
 def fmt(x, nd=2):
@@ -850,11 +1115,28 @@ def scoreboard_row(result, label, model, prompt, commit):
              str(t["brokenSentences"]), f"{fmt(t['paceInsideMedian'])} / {fmt(t['paceBetweenMedian'])}", str(t["doubledAtJoin"]),
              cap, str(t["cuts"]), fmt(t["secondsRemoved"], 1), fmt(t["shortestPiece"]), fmt(r["failedCalls"]),
              fmt(r["wallSeconds"], 0) if r["wallSeconds"] is not None else "–",
-             "yes" if result["watchable"]["pass"] else "no: " + ", ".join(result["watchable"]["failing"]), commit or ""]
+             "yes" if result["watchable"]["pass"] else "no: " + ", ".join(result["watchable"]["failing"]), commit or "",
+             natural_cell(t["natural"])]
     return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
 
 
+def natural_cell(n):
+    jumps = "–" if n["jumpCutsVisible"] is None else f"{n['jumpCutsVisible']}/{n['jumpCuts']}"
+    steps = "–" if not n["soundSteps"] else "/".join(str(n["soundSteps"][k]) for k in ("room", "level", "tone"))
+    return f"{jumps} / {fmt(n['rhythmVariety'])}, {fmt(n['rhythmShape'])} / {steps} / {fmt(n['shortestShot'])}"
+
+
 def append_scoreboard(path: Path, row: str):
+    if path.exists() and "| natural" not in path.read_text():
+        # The board predates the natural column (w236): add it to the header.
+        lines = path.read_text().split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("| when |"):
+                lines[i] = HEADER
+                if i + 1 < len(lines) and lines[i + 1].startswith("|---"):
+                    lines[i + 1] = lines[i + 1] + "---|"
+                break
+        path.write_text("\n".join(lines))
     if not path.exists() or not path.read_text().strip():
         path.write_text("# Editing scoreboard\n\nOne row per eval run (`apps/native/tools/editing-eval/score.py`). "
                         "Watchable = no restarts, no edge in a word, no dead air over 1 s, no broken sentence, filler "
@@ -869,6 +1151,7 @@ def main(argv=None):
     ap.add_argument("project", type=Path)
     ap.add_argument("--reference", type=Path, required=True)
     ap.add_argument("--audio", type=Path, help="the clip (or its 16 kHz mono s16le) for edge levels")
+    ap.add_argument("--frames", type=Path, help="the clip's picture frame by frame (frametrack.swift), for jump cuts")
     ap.add_argument("--journal", type=Path)
     ap.add_argument("--asset", help="asset id of the clip when names do not match")
     ap.add_argument("--comp", action="append", default=[])
@@ -885,7 +1168,9 @@ def main(argv=None):
     ref = Reference.load(a.reference)
     audio_path = a.audio or (Path(ref.media["audio"]) if ref.media.get("audio") else None)
     audio = Audio.load(audio_path) if audio_path else None
-    result = score(a.project, ref, audio, tuple(a.comp), a.scope, a.journal, a.asset)
+    frames_path = a.frames or (Path(ref.media["frames"]) if ref.media.get("frames") else None)
+    frames = Frames.load(frames_path) if frames_path else None
+    result = score(a.project, ref, audio, tuple(a.comp), a.scope, a.journal, a.asset, frames)
     result["audio"] = {"floorDb": round(audio.floor, 1), "speechDb": round(audio.speech, 1)} if audio else None
     result["run"] = run_log_metrics(a.run_log, a.wall)
     result["watchable"] = watchable(result["totals"])
