@@ -2009,7 +2009,12 @@
           const q = await measureQuiet(asset, t - 0.2, t + 0.2);
           if (q && typeof q === "object") {
             let best = null;
-            for (let d = -0.06; d <= 0.06 + 1e-9; d += q.step) {
+            // Only inside the air asked (w241: both edges snapped outward
+            // and a 0.3 s join came out 0.49 s): the out edge looks earlier,
+            // never into the word it keeps; the in edge later, never into
+            // the word after it.
+            const [lo, hi] = edge === "out" ? [Math.max(-0.06, L ? L.end - t : -0.06), 0] : [0, Math.min(0.06, R ? R.start - t : 0.06)];
+            for (let d = Math.min(lo, 0); d <= Math.max(hi, 0) + 1e-9; d += q.step) {
               const db = q.at(t + d);
               if (typeof db === "number" && (best === null || db < best.db - 1e-9)) best = { at: t + d, db };
             }

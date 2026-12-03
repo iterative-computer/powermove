@@ -3501,3 +3501,27 @@ fn no_face_means_no_punch_in_and_adjust_adds_none() {
     assert!(joins.iter().any(|j| j["did"] == "dissolve"), "{r}");
     assert_eq!(r["jumps"], json!([]), "a dissolve hides the jump: {r}");
 }
+
+/// w241: `snap: "dip"` stays inside the air asked. Deeper lows wait just
+/// outside it (later than the out edge asked, earlier than the in edge):
+/// the out edge snaps only earlier and the in edge only later, so the join
+/// never comes out with more air than asked (0.49 s for 0.3 asked).
+#[test]
+fn a_dip_snap_stays_inside_the_air_asked() {
+    let mut voice: Vec<(f64, f64, f32)> = talk().as_array().unwrap().iter().map(|w| (num(&w["start"]), num(&w["end"]), -20.)).collect();
+    voice.extend([(2.5, 2.66, -55.), (2.66, 2.67, -62.), (2.67, 2.72, -55.), (2.72, 2.75, -75.), (2.75, 3.75, -55.), (3.75, 3.78, -75.), (3.78, 3.83, -55.), (3.83, 3.84, -62.), (3.84, 4.0, -55.)]);
+    let f = measured(Heard { voice });
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, punchIn: false, minPiece: false });\n\
+         const all = await pm.cuts.list();\n\
+         const c = all.find((x) => x.source[0] > 2.4 && x.source[1] < 4.2);\n\
+         if (!c) return all.map((x) => x.source) as unknown as Json;\n\
+         return await pm.cuts.adjust(c.id, { outAt: 2.7, inAt: 3.8, snap: \"dip\" }) as unknown as Json;",
+    );
+    let dips = r["dips"].as_array().unwrap_or_else(|| panic!("{r}"));
+    let out = dips.iter().find(|d| d["edge"] == "out").unwrap();
+    let inn = dips.iter().find(|d| d["edge"] == "in").unwrap();
+    assert!(num(&out["at"]) <= 2.7 + 1e-6 && num(&out["at"]) >= 2.64, "out snaps earlier: {r}");
+    assert!(num(&inn["at"]) >= 3.8 - 1e-6 && num(&inn["at"]) <= 3.86, "in snaps later: {r}");
+}
