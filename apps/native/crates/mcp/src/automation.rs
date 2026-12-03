@@ -1223,6 +1223,8 @@ impl Automation {
             };
             let choice = match pending {
                 Some(choice) => choice,
+                // Open here already: the ticket was spent; refuse it.
+                None if self.session(id).is_ok() => choice.clone(),
                 None => {
                     let opened = self.open_project_choice(id, None)?;
                     if opened["recoveryRequired"] != true {
