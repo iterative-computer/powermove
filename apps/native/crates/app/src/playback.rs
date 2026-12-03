@@ -507,7 +507,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
-                        let offset=column+(seconds-scroll_time)*pps;
+                        // Through an open ghost's room, as the tracks draw.
+                        let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
                         let viewer_bar=v.builtins.viewer_place;
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
