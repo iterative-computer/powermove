@@ -262,6 +262,73 @@ fn speaking_at(levels: &Levels, room: &Room) -> impl Fn(f64) -> f64 {
     move |t: f64| chunks[((t / CHUNK).floor().max(0.) as usize).min(chunks.len() - 1)]
 }
 
+/// A word timed shorter than this per letter (never under
+/// [`SHORT_FLOOR`], at most [`SHORT_CAP`]) is implausibly short: the
+/// aligner put its letters on a frame or two (w231: "I" timed 59.56–59.58
+/// s on a talk over music, heard clipped at every edge tried before it).
+pub const SHORT_PER_LETTER: f64 = 0.035;
+pub const SHORT_FLOOR: f64 = 0.06;
+pub const SHORT_CAP: f64 = 0.15;
+/// The onset of a short word: where the level rises this much out of the
+/// lowest point between the word before and its start (within
+/// [`ONSET_REACH`] of its start).
+const ONSET_RISE_DB: f64 = 6.;
+const ONSET_REACH: f64 = 0.15;
+/// How far past its plausible length a short word's end may go, to the
+/// lowest point before the next word.
+const END_REACH: f64 = 0.25;
+/// The shortest a word with `text` plausibly lasts.
+pub fn plausible_length(text: &str) -> f64 {
+    let letters = token(text).chars().filter(|c| c.is_alphanumeric()).count();
+    (SHORT_PER_LETTER * letters as f64).clamp(SHORT_FLOOR, SHORT_CAP)
+}
+/// Implausibly short words re-timed from the sound: the start goes back to
+/// the acoustic onset (the rise of [`ONSET_RISE_DB`] out of the lowest
+/// point since the word before), the end on to the word's plausible length
+/// and then to the lowest point before the next word. Never into a
+/// neighbour. Returns each word moved: its index and its times before.
+pub fn lengthen_short(words: &mut [Word], levels: &Levels) -> Vec<(usize, (f64, f64))> {
+    let mut moved = vec![];
+    if levels.rms.is_empty() {
+        return moved;
+    }
+    let order = timeline(words);
+    let step = levels.step;
+    for (k, &i) in order.iter().enumerate() {
+        let w = words[i].clone();
+        let want = plausible_length(&w.text);
+        if token(&w.text).is_empty() || w.end - w.start >= want - 1e-9 {
+            continue;
+        }
+        let prev_end = k.checked_sub(1).map_or(w.start - ONSET_REACH, |j| words[order[j]].end);
+        let next_start = order.get(k + 1).map_or(w.end + END_REACH, |&j| words[j].start);
+        // The onset: out of the lowest point between the word before and this start.
+        let (a, b) = (levels.index(prev_end.max(w.start - ONSET_REACH)), levels.index(w.start));
+        let valley = (a..=b).min_by(|&x, &y| levels.db_at(x).total_cmp(&levels.db_at(y))).unwrap_or(b);
+        let start = (valley + 1..=b)
+            .find(|&j| levels.db_at(j) >= levels.db_at(valley) + ONSET_RISE_DB)
+            .map_or(w.start, |j| (j as f64 * step).max(prev_end).min(w.start));
+        // The end: at least the plausible length, on to the lowest point before the next word.
+        let mut end = w.end.max(start + want);
+        if end >= next_start {
+            end = next_start;
+        } else {
+            let (c, d) = (levels.index(end), levels.index(next_start.min(start + END_REACH)));
+            if d > c {
+                let low = (c..d).min_by(|&x, &y| levels.db_at(x).total_cmp(&levels.db_at(y))).unwrap_or(c);
+                end = end.max(low as f64 * step).min(next_start);
+            }
+        }
+        let (start, end) = (r3(start), r3(end));
+        if (start, end) != (w.start, w.end) && end > start {
+            words[i].start = start;
+            words[i].end = end;
+            moved.push((i, (w.start, w.end)));
+        }
+    }
+    moved
+}
+
 /// The spoken words in time order, as indices into `words`.
 fn timeline(words: &[Word]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..words.len()).filter(|&i| spoken(&words[i])).collect();
@@ -1812,6 +1879,9 @@ pub const SAME_WORD_R: f64 = 0.6;
 /// ...with the second's onset lined up within this many seconds of where the
 /// word times put the first's...
 pub const SAME_WORD_SEARCH: f64 = 0.12;
+/// A match from the vowel stands only when the first delivery's onset it
+/// implies is this near that word's start (seconds).
+pub const SAME_WORD_VOWEL_SLIP: f64 = 0.06;
 /// ...on 16 kHz envelopes (`SAME_WORD_HOP` steps of `SAME_WORD_WINDOW` RMS)
 /// floored here, so the depth of a silence doesn't decide the match.
 pub const SAME_WORD_FLOOR_DB: f64 = -60.;
@@ -1909,36 +1979,58 @@ pub fn same_word(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, first: &Word, seco
         .map(|k| (k, env[k as usize]))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let onset = onset as usize;
-    // The second delivery from its onset, as much as the match reads.
-    let span = (SAME_WORD_SPAN.min(second.end - time(onset)) / SAME_WORD_HOP).floor() as usize;
     let shortest = (SAME_WORD_SHORTEST / SAME_WORD_HOP).round() as usize;
-    if span < shortest || onset + span > env.len() {
-        return None;
-    }
-    let heard = &env[onset..onset + span];
-    // A flat stretch says nothing about its shape.
-    let mean = heard.iter().sum::<f64>() / span as f64;
-    if (heard.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / span as f64).sqrt() < 1. {
-        return None;
-    }
     let search = (SAME_WORD_SEARCH / SAME_WORD_HOP).round() as isize;
     let timed_steps = (timed / SAME_WORD_HOP).round() as isize;
-    let mut best: Option<(isize, f64)> = None;
-    for d in (timed_steps - search).max(shortest as isize)..=timed_steps + search {
-        let start = onset as isize - d;
-        if start < 0 {
-            continue;
+    // The second delivery from step `from` on, matched against the sound
+    // before it: the lag with the best r.
+    let matched = |from: usize| -> Option<(isize, f64)> {
+        // As much of the second delivery as the match reads.
+        let span = (SAME_WORD_SPAN.min(second.end - time(from)) / SAME_WORD_HOP).floor() as usize;
+        if span < shortest || from + span > env.len() {
+            return None;
         }
-        // Never into the second delivery itself.
-        let len = span.min(d as usize);
-        if len < shortest {
-            continue;
+        let heard = &env[from..from + span];
+        // A flat stretch says nothing about its shape.
+        let mean = heard.iter().sum::<f64>() / span as f64;
+        if (heard.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / span as f64).sqrt() < 1. {
+            return None;
         }
-        let x = &env[start as usize..start as usize + len];
-        if let Some(r) = pearson(x, &heard[..len])
-            && best.is_none_or(|b| r > b.1 + 1e-9)
+        let mut best: Option<(isize, f64)> = None;
+        for d in (timed_steps - search).max(shortest as isize)..=timed_steps + search {
+            let start = from as isize - d;
+            if start < 0 {
+                continue;
+            }
+            // Never into the second delivery itself.
+            let len = span.min(d as usize);
+            if len < shortest {
+                continue;
+            }
+            let x = &env[start as usize..start as usize + len];
+            if let Some(r) = pearson(x, &heard[..len])
+                && best.is_none_or(|b| r > b.1 + 1e-9)
+            {
+                best = Some((d, r));
+            }
+        }
+        best
+    };
+    let mut best = matched(onset);
+    // Matched from the onset below the bar, the second delivery is matched
+    // again from its vowel (where the level rises 6 dB out of the onset): a
+    // music bed under a soft "th" or "a" says little (w231: snaptik "and
+    // and" r 0.44 from the onset, 0.67 from the vowel). The lag found there
+    // cuts at the onsets as before.
+    if best.is_none_or(|b| b.1 < SAME_WORD_R) {
+        let rise = (0.1 / SAME_WORD_HOP) as usize;
+        if let Some(vowel) = (onset + 1..(onset + rise).min(env.len())).find(|&k| env[k] >= env[onset] + 6.)
+            && let Some(v) = matched(vowel)
+            && best.is_none_or(|b| v.1 > b.1 + 1e-9)
+            // ... only where it puts the first delivery's onset at that word's start.
+            && (time(onset) - v.0 as f64 * SAME_WORD_HOP - first.start).abs() <= SAME_WORD_VOWEL_SLIP
         {
-            best = Some((d, r));
+            best = Some(v);
         }
     }
     let (d, r) = best?;
@@ -2210,13 +2302,17 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     let mut problems = vec![];
     for (s, ahead, side) in [(out, false, "out"), (into, true, "in")] {
         let r = s.steps(ahead, 0., HEARD_SPAN + 0.2);
+        // The step right at the cut: a breath touches the cut only when it
+        // still sounds there (w231: a whole breath that ended 0.01 s before
+        // the cut was flagged as split).
+        let at_cut = if r.is_empty() { None } else if ahead { Some(r.start) } else { Some(r.end - 1) };
         let mut run: Option<(usize, usize)> = None;
         let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
             if let Some((a, b)) = run.take() {
                 let secs = (b - a) as f64 * s.levels.step / s.rate;
                 if secs >= 0.1 {
                     let (x, y) = (s.offset(a) - 0.01 / s.rate, s.offset(b - 1) + 0.01 / s.rate);
-                    let touches = (if ahead { x } else { -y }) <= s.levels.step / s.rate;
+                    let touches = at_cut.is_some_and(|c| (a..b).contains(&c));
                     breaths.push(json!({"side": side, "start": r2(x), "end": r2(y), "touchesCut": touches}));
                 }
             }
@@ -2275,6 +2371,9 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         "clicks": clicks,
         "levelJumpDb": level_jump,
         "edgeJumpDb": edge_jump,
+        // Where the speech sits either side in the recording (before gain),
+        // so a jump from a change of speaker reads apart from one from gain.
+        "speechDb": {"out": out.speech_level(false).map(r1), "in": into.speech_level(true).map(r1)},
         "gainDb": {"out": r1(gain_out), "in": r1(gain_in)},
         "clean": problems.is_empty(),
     });

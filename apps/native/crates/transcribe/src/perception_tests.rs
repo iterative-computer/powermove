@@ -593,6 +593,12 @@ fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
     assert_eq!(a["voiceStarts"], "clean", "{a}");
     assert_eq!(a["breaths"][0]["side"], "out", "{a}");
     assert_eq!(a["breaths"][0]["touchesCut"], true, "{a}");
+    // w231: the same breath taken whole, the out edge just past its end:
+    // not split.
+    let whole = join(&side(1.37), &side(2.9));
+    let b = &whole["audio"]["breaths"];
+    assert!(b.as_array().unwrap().iter().all(|x| x["touchesCut"] == false), "{whole}");
+    assert!(whole["audio"]["speechDb"]["in"].as_f64().is_some(), "{whole}");
     assert_eq!(a["clicks"][0]["side"], "in", "{a}");
     assert!((a["clicks"][0]["at"].as_f64().unwrap() - 0.05).abs() <= 0.02, "{a}");
     let jump = a["levelJumpDb"].as_f64().unwrap();
@@ -1052,4 +1058,51 @@ fn a_sentence_ending_and_the_next_starting_on_one_word_is_not_doubled() {
     let out = Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge: 1.2, rate: 1. };
     let into = Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge: 1.4, rate: 1. };
     assert_eq!(join(&out, &into)["doubled"], Value::Null);
+}
+
+/// w231: a word the aligner put on one frame ("I", 20 ms) is re-timed from
+/// the sound: from its onset (the rise out of the dip after the word
+/// before) to at least its plausible length, ending at the dip before the
+/// next word; a word of plausible length stays.
+#[test]
+fn an_implausibly_short_word_is_retimed_from_its_onset() {
+    let pcm = sound(3., &[(0.3, 0.7, "voice"), (1.04, 1.2, "voice"), (1.3, 1.8, "voice")]);
+    let levels = Levels::from_pcm(&pcm, RATE);
+    let mut words = vec![w("never,", 0.3, 0.7), w("I", 1.1, 1.12), w("never", 1.3, 1.8)];
+    let moved = lengthen_short(&mut words, &levels);
+    assert_eq!(moved.len(), 1, "{words:?}");
+    assert_eq!(moved[0], (1, (1.1, 1.12)));
+    let i = &words[1];
+    assert!((i.start - 1.04).abs() <= 0.021, "{i:?}");
+    assert!(i.end - i.start >= plausible_length("I") - 1e-9, "{i:?}");
+    assert!(i.end <= 1.3 + 1e-9 && i.end >= 1.18, "{i:?}");
+    assert_eq!((words[0].start, words[0].end), (0.3, 0.7));
+    assert_eq!((words[2].start, words[2].end), (1.3, 1.8));
+    assert!(plausible_length("I") >= SHORT_FLOOR && plausible_length("genuinely") <= SHORT_CAP);
+}
+
+/// w231: "and and" over a music bed: the bed rises under the first
+/// delivery's soft onset and falls under the second's, so their onsets don't
+/// match, but their vowels do: matched from the second's vowel, the lag
+/// still cuts at the onsets.
+#[test]
+fn two_deliveries_under_a_bed_match_from_the_vowel() {
+    let and = |f: f64| if f < 0.3 { 0.01 } else if f < 0.75 { 0.3 } else { 0.3 * (1. - f) / 0.25 + 0.01 };
+    let mut pcm = sound(3., &[]);
+    // The bed: a low hum, louder under the first onset than under the second.
+    let (x, y) = ((0.5 * RATE) as usize, (2.0 * RATE) as usize);
+    for (k, v) in pcm[x..y].iter_mut().enumerate() {
+        let t = 0.5 + k as f64 / RATE;
+        let level = if (1.0..1.07).contains(&t) { 0.06 * (t - 1.0) / 0.07 } else if (1.22..1.29).contains(&t) { 0.06 * (1. - (t - 1.22) / 0.07) } else { 0.01 };
+        *v += (level * (2. * std::f64::consts::PI * 61. * t).sin()) as f32;
+    }
+    say(&mut pcm, 1.00, 1.22, &and);
+    say(&mut pcm, 1.22, 1.44, &and);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+        (x < y).then(|| pcm[x..y].to_vec())
+    };
+    let m = same_word(&read, &w("and", 1.0, 1.2), &w("and", 1.24, 1.44)).unwrap();
+    assert!(m.matched(), "{m:?}");
+    assert!((m.lag - 0.22).abs() <= 0.016, "{m:?}");
 }

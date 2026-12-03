@@ -35,7 +35,7 @@ production talk. `soft`: optional trims, never scored.
 |---|---|
 | restarts left / offscript left | a marked span of which 2+ words play (1 for a span of 1–2 words) |
 | filler recall | marked fillers the edit no longer plays, over the fillers in scope |
-| edge in word | a piece edge (not the clip's own start or end) where the sound goes on across the cut: the quietest 10 ms frame within 25 ms on each side is within 12 dB of the clip's typical speech level, with a word within 60 ms; without audio, an edge 30 ms inside a word's transcript span |
+| edge in word | a piece edge (not the clip's own start or end) where the sound goes on across the cut: the quietest 10 ms frame within 25 ms on each side is within 12 dB of the clip's typical speech level, with a word within 60 ms; without audio, an edge 30 ms inside a word's transcript span. A sounding edge is not counted when it sits on a phone boundary between a word the edit removes and a kept word it leaves whole: the sound's brightness (difference energy over energy) changes 4× or more within 30 ms on the kept side, at the kept word's onset (end), within 15 ms of its transcript time. These are listed in `edgeDetail.atPhoneBoundary` (w231: "uh" run straight into "sometimes" on IMG_6254) |
 | dead air over 1 s | a stretch of the composition over 1 s with no word playing, including before the first and after the last word |
 | broken sentence | a sentence of which some unmarked words play but not its last one (`missingStart`: not its first) |
 | pacing | the gap at every join and every kept pause of 0.15 s or more, inside a sentence and between sentences: median, p10, p90 and the share within the goal (0.06–0.14 s and 0.12–0.18 s) |

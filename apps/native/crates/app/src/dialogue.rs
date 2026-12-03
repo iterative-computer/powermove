@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -225,6 +225,11 @@ pub fn reading(
     }
     words.extend(recovered.iter().cloned());
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // A word the aligner timed implausibly short, re-timed from the sound (w231).
+    let lengthened: Vec<Value> = p::lengthen_short(&mut words, levels)
+        .into_iter()
+        .map(|(i, (a, b))| json!({"word": i, "text": words[i].text.trim(), "was": [a, b], "now": [words[i].start, words[i].end]}))
+        .collect();
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
@@ -260,6 +265,7 @@ pub fn reading(
         "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
         "recoveredWords": recovered.len(),
         "wordsOnSound": on_sound,
+        "lengthened": lengthened,
         "gaps": gaps,
         "holes": reread,
         "fillers": fillers,

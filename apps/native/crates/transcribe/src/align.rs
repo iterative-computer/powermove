@@ -677,6 +677,42 @@ pub fn letter_fits(emissions: &Emissions, words: &[&str]) -> Vec<Option<LetterFi
         })
         .collect()
 }
+/// What the aligner's own model hears, with no words given: the most
+/// likely class each frame, repeats merged, blanks dropped, split into
+/// words at the word delimiter (seconds from frame 0). A second ear beside
+/// the speech model, on the same emissions the letter fits use (w231).
+pub fn greedy(emissions: &Emissions) -> Vec<Word> {
+    const DELIMITER: usize = 4;
+    let mut out: Vec<Word> = vec![];
+    let mut text = String::new();
+    let (mut start, mut end) = (0usize, 0usize);
+    let mut last = BLANK;
+    let close = |text: &mut String, start: usize, end: usize, out: &mut Vec<Word>| {
+        if !text.is_empty() {
+            out.push(Word { text: std::mem::take(text).to_lowercase(), start: start as f64 * FRAME_SECONDS, end: (end + 1) as f64 * FRAME_SECONDS, confidence: None });
+        }
+    };
+    for f in 0..emissions.frames() {
+        let row = &emissions.probs[f * CLASSES..(f + 1) * CLASSES];
+        let best = (0..CLASSES).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap_or(BLANK);
+        if best != last {
+            if best == DELIMITER {
+                close(&mut text, start, end, &mut out);
+            } else if best >= 5 {
+                if text.is_empty() {
+                    start = f;
+                }
+                text.push(LETTERS.as_bytes()[best - 5] as char);
+                end = f;
+            }
+        } else if best >= 5 {
+            end = f;
+        }
+        last = best;
+    }
+    close(&mut text, start, end, &mut out);
+    out
+}
 /// 10 ms energy in dB, frame `i` centred on `i × 10 ms` (as [`Stream`] keeps it).
 #[cfg(test)]
 fn energy_db(samples: &[f32]) -> Vec<f32> {
@@ -768,6 +804,15 @@ mod tests {
             e[f * CLASSES + c] = 0.;
         }
         e
+    }
+    #[test]
+    fn greedy_reads_words_off_the_emissions() {
+        let (h, i) = (spell("H")[0], spell("I")[0]);
+        let e = Emissions { probs: sure(&[0, h, h, 0, i, 4, 4, 0, i, 0, 0, h, 0, h, 4]), db: vec![] };
+        let words = greedy(&e);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "ihh"]);
+        assert!((words[0].start - 0.02).abs() < 1e-9 && (words[0].end - 0.1).abs() < 1e-9, "{words:?}");
     }
     #[test]
     fn spelling_keeps_letters_and_apostrophes() {

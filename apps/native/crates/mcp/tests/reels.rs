@@ -2275,6 +2275,159 @@ fn a_restart_candidate_is_applied_by_its_source_range() {
     assert!((num(&c["source"][1]) - 4.35).abs() < 1e-3, "{r}");
 }
 
+/// w231: a filler cut beside a restart keeps its own cut, and the restart
+/// its own handling: "So" goes as a filler, and the restart "I actually …
+/// I read now" keeps its first delivery (c) instead of going with "So" as
+/// one filler cut that drops "actually". The edge where they meet is
+/// chosen once. Named as one restart that opens on "So", the same.
+#[test]
+fn a_filler_beside_a_restart_keeps_its_own_kind() {
+    for cuts in [
+        "[{ from: 0, to: 0, kind: \"filler\", reason: \"So\" }, { from: 1, to: 2, kind: \"retake\", reason: \"begun again\" }]",
+        "[{ from: 0, to: 2, kind: \"restart\", reason: \"So I actually, begun again\" }]",
+    ] {
+        let r = restart_run(vec![], vec![], &format!("const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ deadAir: false, minPiece: false, cuts: {cuts} }});"));
+        let ranges = r["t"]["ranges"].as_array().unwrap();
+        assert_eq!(ranges.len(), 2, "{r}");
+        let filler = ranges.iter().find(|x| x["kind"] == "filler").expect("the filler's own cut");
+        assert_eq!(filler["text"], "So", "{r}");
+        let restart = ranges.iter().find(|x| x["kind"] == "retake").expect("the restart's own cut");
+        assert_eq!(restart["restart"]["won"], "c", "{r}");
+        assert_eq!(restart["text"], "I", "{r}");
+        let kinds: Vec<&str> = r["cuts"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds.len(), 2, "{r}");
+        assert!(kinds.contains(&"filler") && kinds.contains(&"retake"), "{r}");
+    }
+}
+
+/// w231: keep locks words: no restart candidate takes one (the second "I"
+/// locked, the restart cuts its first delivery instead), and a cut that
+/// names a locked word is refused.
+#[test]
+fn locked_words_are_never_cut() {
+    let r = restart_run(vec![], vec![], "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, keep: [3], cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"begun again\" }] });");
+    let x = &r["t"]["ranges"][0];
+    assert_eq!(x["restart"]["won"], "b", "{r}");
+    assert!(x["restart"]["tried"].as_array().unwrap().iter().all(|y| y["alt"] != "c"), "{r}");
+    let e = restart_run(vec![], vec![], "let t; try { await pm.timeline.tighten(pm.ids.layer(\"clip\"), { keep: [2], cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"x\" }] }); t = null; } catch (err: any) { t = String(err?.message ?? err); }");
+    assert!(e["t"].as_str().unwrap().contains("locked by keep"), "{e}");
+}
+
+/// w231: pm.cuts.adjust says where an edge landed when that isn't where it
+/// was asked (cuts sit on frames), takes an edge at a source time (inAt,
+/// exactly), lays the alternating punch-ins again, and the composition
+/// still ends on its content.
+#[test]
+fn an_adjust_reports_frames_takes_source_times_and_keeps_punch_ins() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, punchIn: true });\n\
+         const c = (await pm.cuts.list())[0];\n\
+         const a = await pm.cuts.adjust(c.id, { outEdge: 0.04 });\n\
+         const b = await pm.cuts.adjust(c.id, { inAt: Number((a.source[1] - 0.1).toFixed(3)) });\n\
+         const clips = (await pm.layers.list()).filter((l) => l.type === \"video\").sort((x, y) => x.start - y.start);\n\
+         const pieces = await Promise.all(clips.map((x) => pm.layers.get(x.id)));\n\
+         return { t, c, a, b, scales: pieces.map((p) => p.properties.find((x) => x.path === 'scale.x')!.value), ends: clips.map((x) => x.end), duration: (await pm.compositions.list())[0].duration };",
+    );
+    assert_eq!(r["a"]["adjusted"], true, "{r}");
+    let landed = &r["a"]["onFrames"][0];
+    assert_eq!(landed["edge"], "out", "{r}");
+    let frames = num(&landed["moved"]) * 30.;
+    assert!((frames - frames.round()).abs() < 0.05, "{r}");
+    assert!(r["a"]["framesNote"].as_str().unwrap().contains("whole frames"), "{r}");
+    // The in edge where asked (to its frame), the out edge where a left it.
+    assert_eq!(r["b"]["adjusted"], true, "{r}");
+    assert!((num(&r["b"]["source"][1]) - (num(&r["a"]["source"][1]) - 0.1)).abs() <= 1. / 60. + 1e-3, "{r}");
+    assert!((num(&r["b"]["source"][0]) - num(&r["a"]["source"][0])).abs() < 1e-3, "{r}");
+    // Still alternating wide / punched in / wide.
+    let s: Vec<f64> = r["scales"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(s.len(), 3, "{r}");
+    assert!(s[0] == s[2] && (s[1] / s[0] - 1.1).abs() < 1e-3, "{r}");
+    let last = r["ends"].as_array().unwrap().iter().map(num).fold(0., f64::max);
+    assert!((num(&r["duration"]) - last).abs() < 1e-6, "{r}");
+}
+
+/// w231: a word a recorded cut names that still overlaps a piece (the cut's
+/// edge left its middle playing) is marked cut in pm.timeline.transcript()
+/// and left out of its text.
+#[test]
+fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.8, end: 3.97, kind: \"filler\", reason: \"test\", words: \"rich\", exact: true }]);\n\
+         return await pm.timeline.transcript();",
+    );
+    let rich: Vec<&Value> = r["words"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
+    assert_eq!(rich.len(), 1, "{r}");
+    assert_eq!(rich[0]["cut"], true, "{r}");
+    assert!(!r["text"].as_str().unwrap().contains("rich"), "{r}");
+    assert!(r["text"].as_str().unwrap().contains("got asking"), "{r}");
+}
+
+/// w231: a pause named after the word before a filler cut sets that join's
+/// air instead of being refused.
+#[test]
+fn a_pause_beside_a_filler_cut_sets_its_air() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"I\" }], pauses: [{ after: 5, leave: 0.4 }] });",
+    );
+    assert!(r["review"].as_array().unwrap().iter().all(|x| !x["why"].as_str().unwrap_or("").contains("No pause after word")), "{r}");
+    // Half the 0.4 s before the cut (0.2 s; the default would leave 0.075),
+    // and what the next word leaves after it.
+    let x = &r["ranges"][0];
+    assert!(num(&x["left"]) > 0.2 && num(&x["left"]) < 0.3, "{r}");
+}
+
+/// Two voices: a dialogue read whose words carry speakers.
+struct Voices;
+impl pm_mcp::services::Speech for Voices {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            // "for" (one word, 0.15 s) is a slip of the speaker read; the
+            // last word lies past the clip's end.
+            Some("dialogue") => Ok(json!({"words": [["We", 1.0, 1.3, 0], ["make", 1.35, 1.7, 0], ["money", 1.75, 2.2, 0], ["for", 2.25, 2.4, 1], ["a", 2.42, 2.5, 0],
+                ["living.", 2.55, 3.0, 0], ["Right,", 4.0, 4.6, 1], ["and", 4.7, 4.9, 1], ["then", 4.95, 5.4, 1], ["more.", 5.5, 6.0, 1], ["So", 12.05, 12.3, 0]],
+                "gaps": [], "speakers": {"count": 2, "levelsDb": [-20.0, -30.0], "talkSeconds": [2.0, 2.0]}})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w231: evenSpeakers keys the gain only at turns between words the clip
+/// plays: a one-word slip of the speaker read is no turn, and a word past
+/// the clip's edge keys nothing (the ramp over "living." at a cut).
+#[test]
+fn even_speakers_turns_only_between_played_words() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Voices));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const e = await pm.audio.evenSpeakers([pm.ids.layer(\"clip\")]);\n\
+         const l = await pm.layers.get(pm.ids.layer(\"clip\"));\n\
+         return { e, keys: l.properties.find((x) => x.path === \"c.audioGain\")?.keyframes ?? null };",
+    );
+    let keys: Vec<f64> = r["keys"].as_array().expect("keyed gain").iter().map(|k| num(&k["time"])).collect();
+    // The clip's start, the one turn ("living." → "Right,", source 3.5 s =
+    // composition 3.0 s) either side, and the clip's end.
+    assert_eq!(keys.len(), 4, "{r}");
+    assert!(keys.iter().all(|t| !(1.4..2.6).contains(t)), "{r}");
+    assert!((keys[1] - 2.96).abs() < 0.02 && (keys[2] - 3.04).abs() < 0.02, "{r}");
+}
+
 /// w232: source-second words with a long opening sentence (a question after
 /// a pause), a back-reference ("Like I said"), and sentences opening on "So".
 fn spoken() -> Value {

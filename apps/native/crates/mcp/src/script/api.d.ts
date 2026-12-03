@@ -160,7 +160,7 @@ declare namespace pm {
     function record(cut: HandCut): Promise<CutId>;
     /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
     function restore(id: CutId): Promise<Restored>;
-    /** Nudge a cut's edges in place; the cut keeps its id, kind, reason and review state. `outEdge` moves where the piece before it ends, `inEdge` where the next begins (seconds, + later in the media, ±1 s); `leave` sets the join's air. Only the edge you move moves (the other stays exactly), through the cut gate (`exact` places it as asked); everything after ripples, end to end on frames. An edge may cross a kept word's transcript edge when you hear the word leak there: it is placed exactly and `crossed` names the word. A gate that pulls a moved edge back says so (`stillClipped`, `pulledBack`); held, the cut stays where it was (`adjusted: false`, why). */
+    /** Nudge a cut's edges in place; the cut keeps its id, kind, reason and review state. `outEdge` moves where the piece before it ends, `inEdge` where the next begins (seconds, + later in the media, ±1 s); `outAt`/`inAt` put an edge at a source time exactly (`snap: "dip"`: on the lowest level within 0.06 s of it); `leave` sets the join's air. An edge that lands off the time asked says so (`onFrames`: cuts sit on whole frames); alternating punch-ins are laid again, and a composition that ended on its content still does. Only the edge you move moves (the other stays exactly), through the cut gate (`exact` places it as asked); everything after ripples, end to end on frames. An edge may cross a kept word's transcript edge when you hear the word leak there: it is placed exactly and `crossed` names the word. A gate that pulls a moved edge back says so (`stillClipped`, `pulledBack`); held, the cut stays where it was (`adjusted: false`, why). */
     function adjust(id: CutId, c: CutChange): Promise<CutAdjusted>;
     /** Settle a held cut with one of the options its review item lists (`review[i].options[k]`, or a held restart's `review[i].alternatives[k]`, passed as it came back): an exact cut at the option's lowest point or the candidate's source range, or its word cut through tighten on the piece holding those words. One call; no mapping of source times to clips. */
     function apply(option: HeldOption | RestartTry): Promise<CutApplied>;
@@ -692,6 +692,8 @@ interface Dialogue {
   recoveredWords: number;
   /** How many words were moved onto the measured sound. */
   wordsOnSound?: number;
+  /** Words the aligner timed implausibly short (a frame or two), re-timed from the sound: from the onset after the word before, at least their plausible length, to the dip before the next word. */
+  lengthened?: { word: number; text: string; was: [Seconds, Seconds]; now: [Seconds, Seconds] }[];
   /** The room's level, where speech sits, and the level from which sound counts as speaking. */
   room: { roomDb: number; speechDb: number; soundDb: number };
   /** The transcript's words with the words recovered from its holes, in time order; `speaker` says who (0 talks most), from the speakers below. */
@@ -743,6 +745,14 @@ interface JoinListen {
   /** The words either side of the cut: kept (share played, by transcript times), heardAs, asr (heard, fragment, near, other, missing), edgeScore (mean log-probability of the letters at the cut; near 0 is spoken, under -3 is missing) against recordedEdgeScore (the same word uncut). */
   words: { out?: JoinHeardWord; in?: JoinHeardWord };
   nearCutMismatches: number; nearCutScore: number | null; window: [Seconds, Seconds];
+  /** One verdict from every judge (`verdict` is it): the ear (the speech model and letter fits, `ear`), the second ear (the aligner's own model given no words), the levels (an edge cutting a sounding word) and the words (the same word on both sides). `agree` is false when they differ; `why` says which decided. */
+  judges?: { ear: string; secondEar: string; levels: string; words: string; agree: boolean; why: string };
+  /** The ear's own verdict, before the other judges. */
+  ear?: string;
+  /** The second ear on the words either side: whole, part or missing, with what it heard over each word's time. */
+  secondEar?: { heard: string; out?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null; in?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null };
+  /** The 10 ms either side of the cut: levels (dBFS), the step across it, and each side's brightness (~0.1 a vowel, 1–3 a hiss). */
+  discontinuity?: { beforeDb: number; afterDb: number; stepDb: number; brightness: [number, number] } | null;
 }
 interface JoinHeardWord { word: string; kept: number; heardAs: string | null; asr: string; edgeScore: number | null; recordedEdgeScore: number | null; drop: number | null; score: number | null }
 /** A join's sound: levels are dBFS, times composition seconds from the cut (negative before it). */
@@ -760,6 +770,10 @@ interface JoinAudio {
   levelJumpDb: number | null;
   /** The level just after the cut minus just before it (40 ms each). */
   edgeJumpDb: number | null;
+  /** Each side's clip gain as the mix plays it at the join (dB): a jump from gain (evenSpeakers, a clip's gain) reads apart from the recording's. */
+  gainDb?: { out: number; in: number };
+  /** Where the speech sits either side in the recording, before gain (dBFS): a change of speaker or of voice across the cut. */
+  speechDb?: { out: number | null; in: number | null };
   clean: boolean;
 }
 type CutId = string;
@@ -781,11 +795,15 @@ interface PunchInOpts { scale?: number; focus?: readonly [number, number]; shots
 interface Realternated { punchedIn: LayerId[]; wide: LayerId[]; skipped?: LayerId[]; note?: string }
 type GradeOpts = { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] };
 type TransitionOpts<T extends TransitionId> = { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId };
-interface CutChange { outEdge?: Seconds; inEdge?: Seconds; leave?: Seconds; exact?: boolean }
+interface CutChange { outEdge?: Seconds; inEdge?: Seconds; /** the out (in) edge at this source time (seconds in the media, within 2 s of where it is), placed exactly */ outAt?: Seconds; inAt?: Seconds; /** "dip": an outAt/inAt edge goes to the lowest level within 0.06 s of the time asked (`dips` says where and how loud) */ snap?: "dip"; leave?: Seconds; exact?: boolean }
 interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
 interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */ id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; held?: JsonObject[];
   /** a moved edge placed past a kept word's transcript edge (exactly where asked) */ crossed?: { edge: "out" | "in"; word: string; by: Seconds; note: string }[];
-  /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; note?: string }
+  /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; note?: string;
+  /** a moved edge that landed off the time asked (cuts sit on whole frames, or the gate placed it): asked, landed, by (landed − asked), moved (in all); framesNote says it in words */ onFrames?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; by: Seconds; moved: Seconds }[]; framesNote?: string;
+  /** snap: "dip": where each edge went and the level there */ dips?: { edge: "out" | "in"; asked: Seconds; at: Seconds | null; db?: number; note?: string }[];
+  /** this media's alternating punch-ins were laid again (pm.punchIn.realternate) */ realternated?: { punchedIn: number; wide: number };
+  /** a blank sub-frame tail the adjust left at the composition's end, removed (s) */ trimmedTail?: Seconds }
 /** One way to settle a held cut, from a review item's `options`: `source` (with `exact`) cuts exactly there; `cut` takes the words named (with the word it runs into). Pass it whole to pm.cuts.apply. */
 interface HeldOption { take: string; source?: [Seconds, Seconds]; now?: [Seconds | null, Seconds | null]; db?: number; belowDb?: number; exact?: true; cut?: WordCut; quietAt?: Seconds | null; asset?: MediaId; kind?: CutKind; reason?: string; words?: string; span?: [Seconds, Seconds] }
 interface CutApplied { applied: boolean; take: string | null; cutIds: CutId[]; removed: Seconds; duration: Seconds; source?: [Seconds, Seconds]; at?: Seconds; edges?: JsonObject[]; held?: JsonObject[]; ranges?: RemovedRange[]; review?: NeedsReview[]; summary?: string }
@@ -798,14 +816,14 @@ interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: 
 /** A composition-time range rippleDelete removes, described like any cut. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** One word the edit plays: composition times, the dialogue read's word index, source seconds and the clip playing it. */
-interface EditWord { text: string; start: Seconds; end: Seconds; index: number; source: [Seconds, Seconds]; clip: LayerId; asset: MediaId ; /** false: listening didn't hear it (see unheard) */ heard?: false; /** "low" when listening didn't hear it: it stays in the text */ confidence?: "low" }
+interface EditWord { text: string; start: Seconds; end: Seconds; index: number; source: [Seconds, Seconds]; clip: LayerId; asset: MediaId ; /** false: listening didn't hear it (see unheard) */ heard?: false; /** "low" when listening didn't hear it: it stays in the text */ confidence?: "low"; /** a word a recorded cut names that still overlaps a piece (the cut's edge on its quiet edge): it plays nothing of itself and is left out of `text` */ cut?: true; cutId?: CutId }
 interface EditTranscript { words: EditWord[]; /** every word the kept audio plays, in order (one listening didn't hear stays, with confidence "low") */ text: string; duration: Seconds; /** words the last pm.review({ listen: true }) didn't hear at their join (while the same cuts stand): low-confidence, they may play nothing of themselves */ unheard?: { index: number; text: string; start: Seconds; confidence: "low"; why: string }[] }
 interface CutPart { kind: CutKind; reason: string; words: string; check?: "unsure" | "creative" | null }
 /** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
-interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause"> | "restart"; reason?: string; leave?: Seconds; check?: "unsure" | "creative"; exact?: boolean }
+interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause"> | "restart"; reason?: string; leave?: Seconds; check?: "unsure" | "creative"; exact?: boolean; /** Word indices locked against every cut (as TightenOptions.keep). */ keep?: readonly number[] }
 /** `transcript`: the words the indices refer to (default: the dialogue read's words, aligned to the sound). `audio: false` cuts exactly on the word times (and the air asked), with no measurement. `exact`: every edge where the words put it. `punchIn`: true (110% about [0.5, 0.4]) or a scale and focus; off unless asked for. */
 /** `minPiece` (1 s; false for none): a piece shorter than this between two cuts keeps the pause beside it instead (`folded`), so no fragment plays alone. `breaths`: a join takes a breath whole ("take", default) or keeps it whole ("keep"), never half; false leaves edges as placed. `joined: "take"`: a filler said in one breath with the conjunction or filler beside it ("but um", "and uh") takes that word too (`joinedTaken`); "hold" (default) hands it back in review. */
-interface TightenOptions { transcript?: { words: readonly (Word | WordTuple | PlainWordTuple)[] }; cuts?: readonly WordCut[]; minPiece?: Seconds | false; breaths?: "take" | "keep" | false; joined?: "take" | "hold"; pauses?: readonly { after: number; leave: Seconds; reason?: string; exact?: boolean }[]; deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; punchIn?: boolean | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; audio?: false; exact?: boolean; /** false: keep same-word joins without hearing them first */ listen?: false; /** false: a restart gets only its asked cut (no candidates) */ alternatives?: false }
+interface TightenOptions { transcript?: { words: readonly (Word | WordTuple | PlainWordTuple)[] }; cuts?: readonly WordCut[]; /** Word indices locked against every cut: no restart candidate, joined filler or folded strand takes them, and a cut naming one is refused. */ keep?: readonly number[]; minPiece?: Seconds | false; breaths?: "take" | "keep" | false; joined?: "take" | "hold"; pauses?: readonly { after: number; leave: Seconds; reason?: string; exact?: boolean }[]; deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; punchIn?: boolean | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; audio?: false; exact?: boolean; /** false: keep same-word joins without hearing them first */ listen?: false; /** false: a restart gets only its asked cut (no candidates) */ alternatives?: false }
 /** One cut: its kind and reason, the words it took (indices and text), composition time before the cut, source seconds, the words either side, the air left at the join, and `nearSpeech` when an edge sits within 0.06 s of speech, closer than the air asked for. */
 interface RemovedRange { kind: CutKind; reason: string; words: [number, number] | null; text: string; start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; left: Seconds; nearSpeech?: Seconds; parts?: (CutPart & { wordRange: [number, number] })[]; exact?: true; edges?: { edge: "start" | "end"; db: number | null; quiet: boolean; sounding: string | null }[]; keptWords?: { words: number[]; text: string; /** the ones of them that sound at speaking level (also in review) */ sounding: number[]; /** why the others play nothing of themselves */ note?: string }; sameWord?: { word: string; r: number; offset: Seconds } ; /** what listening heard at this join (clean, clipped:<word>, breath-cut, …); null when it couldn't listen */ heard?: string | null; /** the edge moved off a word listening heard clipped */ widened?: { side: "in" | "out"; by: Seconds; was: string }; /** the air asked (leave) that the words beside the join leave no room for */ airShort?: Seconds; /** a restart: the way it was cut and every candidate's verdict */ restart?: RestartChoice }
 /** A cut or pause tighten did not apply, why, what was measured (dBFS), and each edge it couldn't place with the nearest quiet either side (source seconds; atNow / quietNow in composition time after the cut): cut there with pm.timeline.cut, or pass exact. */

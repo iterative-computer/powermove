@@ -297,10 +297,13 @@ pub fn joins(
                     })
                     .collect();
                 let mut unplaced: Vec<String> = vec![];
+                let mut second: Vec<Word> = vec![];
                 let mut fits = vec![None; expected.len()];
                 let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
                 if let Some(aligner) = &aligner {
                     let em = aligner.emissions(&sound[k]);
+                    // The second ear: what the aligner's own model hears here, given no words.
+                    second = align::greedy(&em);
                     align::refine(&em, &mut heard);
                     let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
                     fits = align::letter_fits(&em, &texts);
@@ -380,6 +383,10 @@ pub fn joins(
                 if !unplaced.is_empty() {
                     v["unplaced"] = json!(unplaced);
                 }
+                if aligner.is_some() {
+                    v["secondEar"] = l::second_ear(&expected, at, &second);
+                }
+                v["discontinuity"] = l::discontinuity(&sound[k], at);
                 let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
                 if heard.len() >= 512 {
                     heard.remove(0);
@@ -389,6 +396,19 @@ pub fn joins(
             }
         };
         v["window"] = json!([r2(a), r2(b)]);
+        // One verdict per join (w231): the ear, the second ear, the levels
+        // and the words, each said, with whether they agree.
+        let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
+        // A join cut at a dip or on the same word sits in sound by design:
+        // the levels don't judge it.
+        let tight = join["tight"].is_object();
+        let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
+        let (out_w, in_w) = (edge("out"), edge("in"));
+        let doubled = join["doubled"].as_str().map(str::to_owned);
+        let (one, judges) = l::one_verdict(&ear, &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
+        v["ear"] = json!(ear);
+        v["verdict"] = json!(one);
+        v["judges"] = judges;
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
         *counts
             .entry(verdict.split(':').next().unwrap_or("clean").to_owned())

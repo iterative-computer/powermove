@@ -425,6 +425,112 @@ pub fn verdict(j: &Join) -> Value {
     })
 }
 
+/// The second ear (the aligner's own model, given no words: see
+/// [`crate::align::greedy`]) on the words either side of the cut at `at`:
+/// each is `whole` when it hears that word (or one a letter off) over the
+/// word's time, `part` when it hears only its start or end, `missing` when
+/// it hears neither. All times window seconds.
+pub fn second_ear(expected: &[Said], at: f64, heard: &[Word]) -> Value {
+    const SLACK: f64 = 0.12;
+    let mid = |w: &Said| (w.start + w.end) / 2.;
+    let out = expected.iter().filter(|w| mid(w) < at && at - w.end <= NEAR_CUT && !compared(&w.text).is_empty()).last();
+    let into = expected.iter().find(|w| mid(w) > at && w.start - at <= NEAR_CUT && !compared(&w.text).is_empty());
+    let mut sides = serde_json::Map::new();
+    for (name, w) in [("out", out), ("in", into)] {
+        let Some(w) = w else { continue };
+        let t = compared(&w.text);
+        let over: Vec<String> = heard
+            .iter()
+            .filter(|h| h.end > w.start - SLACK && h.start < w.end + SLACK)
+            .map(|h| compared(&h.text))
+            .collect();
+        let joined = over.concat();
+        // Greedy letters run words together ("a living" as "aliving"): the
+        // word may be anywhere in what is heard over its time.
+        let piece = (t.len().div_ceil(2)).max(2).min(t.len());
+        let part = t.is_ascii() && (piece..t.len()).any(|k| joined.contains(&t[..k]) || joined.contains(&t[t.len() - k..]));
+        let verdict = if over.iter().any(|h| *h == t || (t.len() >= 4 && near(&t, h) && !fragment(&t, h))) || joined.contains(t.as_str()) {
+            "whole"
+        } else if part || over.iter().any(|h| fragment(&t, h)) {
+            "part"
+        } else {
+            "missing"
+        };
+        sides.insert(name.into(), json!({"word": w.text.trim(), "verdict": verdict, "heard": over.join(" ")}));
+    }
+    let near_words = quote(heard.iter().filter(|h| h.end >= at - NEAR_CUT && h.start <= at + NEAR_CUT).map(|h| h.text.as_str()));
+    json!({"heard": near_words, "out": sides.get("out"), "in": sides.get("in")})
+}
+/// The level and brightness either side of a cut (`pcm` at 16 kHz, `at`
+/// window seconds): the step in dB across the 10 ms each side, and each
+/// side's brightness (energy of the sample-to-sample difference over the
+/// energy: about 0.1 in a vowel, 1–3 in a hiss). A step of many dB with a
+/// change of brightness is a sound cut off mid-way, or a click.
+pub fn discontinuity(pcm: &[f32], at: f64) -> Value {
+    const RATE: f64 = 16_000.;
+    let i = (at * RATE).round() as usize;
+    let n = (0.01 * RATE) as usize;
+    if i < n + 1 || i + n > pcm.len() {
+        return Value::Null;
+    }
+    let side = |a: usize, b: usize| -> (f64, f64) {
+        let (mut e, mut d) = (0f64, 0f64);
+        for k in a..b {
+            let x = f64::from(pcm[k]);
+            e += x * x;
+            let y = x - f64::from(pcm[k - 1]);
+            d += y * y;
+        }
+        (10. * (e / (b - a) as f64 + 1e-12).log10(), if e > 0. { d / e } else { 0. })
+    };
+    let (before, bright_before) = side(i - n, i);
+    let (after, bright_after) = side(i, i + n);
+    json!({"beforeDb": r2(before), "afterDb": r2(after), "stepDb": r2(after - before),
+        "brightness": [r2(bright_before), r2(bright_after)]})
+}
+/// One verdict for a join from every judge: the ear (the speech model and
+/// the letter fits, [`verdict`]), the second ear ([`second_ear`]), the
+/// levels (an edge that cuts into a word while it sounds) and the words (the
+/// same word played on both sides). A clipped, doubled or garbled word by
+/// ear stands; then a word doubled across the cut; then an edge the levels
+/// say cuts a sounding word, which is clipped unless the second ear hears
+/// that word whole and the sound doesn't step across the cut by
+/// [`STEP_DB`] or more. Otherwise the ear's. Returns the verdict and the
+/// judges, with whether they agree.
+pub const STEP_DB: f64 = 12.;
+pub fn one_verdict(ear: &str, second: &Value, edge_in_word: [Option<&str>; 2], doubled: Option<&str>, step: &Value) -> (String, Value) {
+    let ear_fault = ["clipped:", "doubled:", "garbled"].iter().any(|p| ear.starts_with(p));
+    let second_of = |side: &str| second[side]["verdict"].as_str().unwrap_or("unheard");
+    let step_db = step["stepDb"].as_f64();
+    let levels = edge_in_word.iter().zip(["out", "in"]).find_map(|(w, side)| w.map(|w| (side, w)));
+    let (verdict, why) = if ear_fault {
+        (ear.to_owned(), "by ear")
+    } else if let Some(w) = doubled {
+        (format!("doubled:{w}"), "by the words: the same word plays on both sides of the cut")
+    } else if let Some((side, w)) = levels {
+        let whole = compared(second[side]["word"].as_str().unwrap_or("")) == compared(w) && second_of(side) == "whole";
+        if whole && step_db.is_none_or(|d| d.abs() < STEP_DB) {
+            (ear.to_owned(), "the levels say the edge is in a sounding word, but the second ear hears it whole and the sound doesn't step across the cut")
+        } else {
+            (format!("clipped:{w}"), "by the levels: the edge cuts into a sounding word, and the second ear doesn't hear it whole")
+        }
+    } else {
+        (ear.to_owned(), "by ear")
+    };
+    let flagged = |v: &str| v != "clean" && !v.is_empty();
+    let second_says = match (second_of("out"), second_of("in")) {
+        ("part" | "missing", _) => format!("{}:{}", second_of("out"), second["out"]["word"].as_str().unwrap_or("")),
+        (_, "part" | "missing") => format!("{}:{}", second_of("in"), second["in"]["word"].as_str().unwrap_or("")),
+        _ => "clean".to_owned(),
+    };
+    let levels_says = levels.map_or("clean".to_owned(), |(_, w)| format!("sounding:{w}"));
+    let words_says = doubled.map_or("clean".to_owned(), |w| format!("doubled:{w}"));
+    let agree = [ear, second_says.as_str(), levels_says.as_str(), words_says.as_str()]
+        .iter()
+        .all(|v| flagged(v) == flagged(&verdict));
+    (verdict, json!({"ear": ear, "secondEar": second_says, "levels": levels_says, "words": words_says, "agree": agree, "why": why}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +767,50 @@ mod tests {
         ];
         let v = judge(&e, &h, &f, &[None, None, None, None]);
         assert_eq!(v["verdict"], "garbled", "{v}");
+    }
+    #[test]
+    fn the_second_ear_hears_the_words_either_side() {
+        let e = [said("for", 0.2, 0.4), said("a", 0.45, 0.5), said("living", 0.55, 0.95), said("sometimes", 1.05, 1.5)];
+        let h = [word("for", 0.2, 0.38), word("alivin", 0.44, 0.9), word("sometimes", 1.06, 1.48)];
+        let v = second_ear(&e, 1.0, &h);
+        assert_eq!(v["out"]["word"], "living", "{v}");
+        assert_eq!(v["out"]["verdict"], "part", "{v}");
+        assert_eq!(v["in"]["verdict"], "whole", "{v}");
+        let v = second_ear(&e, 1.0, &[word("for", 0.2, 0.38), word("ometimes", 1.1, 1.48)]);
+        assert_eq!(v["out"]["verdict"], "missing", "{v}");
+        assert_eq!(v["in"]["verdict"], "part", "{v}");
+    }
+    #[test]
+    fn one_verdict_from_every_judge() {
+        let whole = json!({"out": {"word": "uh", "verdict": "whole"}, "in": {"word": "sometimes", "verdict": "whole"}});
+        let part = json!({"out": {"word": "uh", "verdict": "whole"}, "in": {"word": "sometimes", "verdict": "part"}});
+        let calm = json!({"stepDb": -3.0});
+        // The ear's fault stands.
+        assert_eq!(one_verdict("clipped:today", &whole, [None, None], None, &calm).0, "clipped:today");
+        // The levels say an edge in "sometimes": the second ear hears it whole, no step: clean, overruled.
+        let (v, j) = one_verdict("clean", &whole, [None, Some("sometimes")], None, &calm);
+        assert_eq!(v, "clean");
+        assert_eq!(j["agree"], false);
+        assert_eq!(j["levels"], "sounding:sometimes");
+        // ... heard only in part: clipped.
+        assert_eq!(one_verdict("clean", &part, [None, Some("sometimes")], None, &calm).0, "clipped:sometimes");
+        // ... or a hard step across the cut: clipped.
+        assert_eq!(one_verdict("clean", &whole, [None, Some("sometimes")], None, &json!({"stepDb": 18.0})).0, "clipped:sometimes");
+        // The words say doubled though the ear heard it clean (w231: "them. So become").
+        let (v, j) = one_verdict("clean", &whole, [None, None], Some("so"), &calm);
+        assert_eq!(v, "doubled:so");
+        assert_eq!(j["words"], "doubled:so");
+        // All clean: agree.
+        assert_eq!(one_verdict("clean", &whole, [None, None], None, &calm).1["agree"], true);
+    }
+    #[test]
+    fn discontinuity_measures_the_step_and_brightness() {
+        let mut pcm = vec![0f32; 16_000];
+        for (k, v) in pcm.iter_mut().enumerate().take(8_000) {
+            *v = (0.3 * (k as f64 * 2. * std::f64::consts::PI * 150. / 16_000.).sin()) as f32;
+        }
+        let d = discontinuity(&pcm, 0.5);
+        assert!(d["stepDb"].as_f64().unwrap() < -40., "{d}");
+        assert!(d["brightness"][0].as_f64().unwrap() < 0.1, "{d}");
     }
 }
