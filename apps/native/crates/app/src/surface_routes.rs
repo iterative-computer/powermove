@@ -220,8 +220,20 @@ impl Controller {
                 let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
                 if let Some(accounts) = accounts {
                     let window = self.account_window(cx);
-                    crate::provider_keys::open(kind, window, accounts, cx)
+                    crate::provider_keys::open(kind, window, Some(accounts), cx)
                 }
+            }
+            // Settings › Transcription › Cloud: the key sheet, and forgetting the key.
+            "providerKey.elevenlabs" => {
+                let window = self.account_window(cx);
+                crate::provider_keys::open(crate::provider_keys::Kind::ElevenLabs, window, None, cx)
+            }
+            "speechCloudKeyRemove" => {
+                std::thread::spawn(|| {
+                    if let Err(e) = crate::transcription::remove_cloud_key() {
+                        eprintln!("[transcription] cloud key not removed: {e}");
+                    }
+                });
             }
             "agentClientsCopy" => crate::agent_clients::copy_setup(cx),
             command

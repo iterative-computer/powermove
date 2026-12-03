@@ -191,7 +191,7 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
     Hooks {
         resolve: Box::new(|words, language| {
             let r = transcription::resolve(words, language)?;
-            Ok((r.model.id, r.language.unwrap_or_else(|| "auto".into())))
+            Ok((r.cache_id(), r.language.unwrap_or_else(|| "auto".into())))
         }),
         run: Box::new(|request, cancel, progress| {
             transcription::transcribe(request, cancel, progress)
