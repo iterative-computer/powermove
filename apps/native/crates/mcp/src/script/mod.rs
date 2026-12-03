@@ -216,6 +216,51 @@ pub fn roadmap() -> String {
     out
 }
 
+/// The option interfaces of the editing calls, whose fields the overview
+/// lists.
+const OPTION_SHAPES: [&str; 6] = ["TightenOptions", "CutChange", "CutOptions", "ReviewOptions", "WordsOptions", "WaveformOptions"];
+
+/// The field names of `interface <name> { ... }` in api.d.ts (`?` marks an
+/// optional one), comments left out.
+fn interface_fields(name: &str) -> Vec<String> {
+    let head = format!("interface {name} {{");
+    let Some(start) = API_DTS.find(&head) else {
+        return vec![];
+    };
+    let body = &API_DTS[start + head.len()..];
+    let mut fields = vec![];
+    let mut depth = 0i32;
+    let mut token = String::new();
+    let (mut prev, mut chars) = (' ', body.char_indices().peekable());
+    while let Some((i, c)) = chars.next() {
+        if body[i..].starts_with("/*") {
+            let end = body[i..].find("*/").map_or(body.len(), |e| i + e + 2);
+            while chars.peek().is_some_and(|(j, _)| *j < end) {
+                chars.next();
+            }
+            continue;
+        }
+        match c {
+            '}' if depth == 0 => break,
+            '{' | '(' | '[' | '<' => depth += 1,
+            '>' if prev == '=' => {}
+            '}' | ')' | ']' | '>' => depth -= 1,
+            ':' if depth == 0 => {
+                let name = token.trim();
+                if !name.is_empty() && name.trim_end_matches('?').chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    fields.push(name.to_owned());
+                }
+                token.clear();
+            }
+            ';' | '\n' if depth == 0 => token.clear(),
+            _ if depth == 0 => token.push(c),
+            _ => {}
+        }
+        prev = c;
+    }
+    fields
+}
+
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
@@ -269,6 +314,15 @@ pub fn overview(registry: &Registry) -> String {
             && trimmed.contains('(')
         {
             let _ = writeln!(out, "  {trimmed}");
+        }
+    }
+    // The editing calls' option fields (w246: agents cast `as any` for
+    // fields the signatures above don't show).
+    out.push_str("\nOption fields (types [\"<Name>\"] documents each):\n");
+    for name in OPTION_SHAPES {
+        let fields = interface_fields(name);
+        if !fields.is_empty() {
+            let _ = writeln!(out, "  {name}: {}", fields.join(", "));
         }
     }
     out.push_str("\nInstalled effects by category (pm.effects.describe(id) or types [\"effect:<id>\"] for parameters):\n");

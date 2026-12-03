@@ -668,6 +668,8 @@ interface LayerDetail extends Layer {
   content: { [key: string]: Json };
   /** Video and image clips: `fill` is the scale.x that fills the frame (reframe's), `punchIn` the scale past it in percent (100 = filled, 110 = punched in 10%). */
   framing?: { fill: number; punchIn: number };
+  /** Clips with sound: the clip's gain as set (1 = as recorded; tighten's eased voice steps and evened speakers show here), in dB, and its keys when it changes over the clip (composition seconds). Set it with pm.audio.set. */
+  audio?: { gain: number; gainDb: number | null; keys?: { time: Seconds; gain: number; gainDb: number | null }[] };
 }
 interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean }
 /** An effect on a layer, returned by pm.effects.add. */
@@ -806,6 +808,8 @@ interface Dialogue {
 /** One join of a composition as heard. */
 interface Join {
   at: Seconds; outLayer: LayerId; inLayer: LayerId;
+  /** The recorded cut at this join (pm.cuts.adjust / restore / look.join take it); absent at a join no cut record describes. */
+  cutId?: CutId;
   /** Where the media meets the join (source seconds): the piece before it ends at outSource, the one after it begins at inSource. */
   outSource: Seconds; inSource: Seconds;
   /** The air across the join: from the last word played to the edge (airAfter) and from the edge to the next word (airBefore), on the dialogue read's word edges (aligned, on the measured sound): the same measure as tighten's `left` and the dialogue read's gaps. */

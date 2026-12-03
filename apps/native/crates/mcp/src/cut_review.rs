@@ -70,6 +70,9 @@ struct Note {
     /// its id for life, and when it was first made (`at`).
     id: Option<String>,
     made: Option<u64>,
+    /// The ids a merged cut took in (one record per join): kept when
+    /// pm.cuts.adjust re-makes it.
+    merged: Vec<Value>,
 }
 fn notes(a: &Value) -> Result<Vec<Note>> {
     let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
@@ -136,6 +139,7 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
                 .collect(),
             id: n["id"].as_str().filter(|id| id.starts_with("cut") && id.len() <= 64).map(str::to_owned),
             made: n["cutAt"].as_u64(),
+            merged: n["merged"].as_array().into_iter().flatten().filter(|x| x.is_string()).cloned().collect(),
         });
     }
     Ok(out)
@@ -277,6 +281,10 @@ pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u
             });
             if mixed {
                 record["parts"] = json!(parts);
+            }
+            let aliases: Vec<&Value> = mine.iter().flat_map(|n| n.merged.iter()).filter(|x| **x != record["id"]).collect();
+            if !aliases.is_empty() {
+                record["merged"] = json!(aliases);
             }
             record
         })
@@ -586,6 +594,162 @@ fn neighbour<'a>(p: &'a Value, l: &Value, edge_in: bool) -> Option<&'a Value> {
     }
 }
 
+/// The id a cut goes by now: `id` itself, or the cut it was merged into
+/// (cuts that met at one join became one record; its `merged` names the
+/// ids it took in, so an agent holding either still reaches it).
+pub(crate) fn resolve_id(p: &Value, id: &str) -> String {
+    p["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(records)
+        .find(|r| {
+            r["merged"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|x| x == id))
+                && r["id"] != id
+        })
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or(id)
+        .to_owned()
+}
+
+/// One record per join (w246): cuts that meet at one join (a pause cut
+/// beside a filler cut applied later, or a cut that took more of the media
+/// a join already left out) become one record whose `source` is everything
+/// the join leaves out, with each cut's kind, reason and words in `parts`
+/// and their ids in `merged`. The earliest cut's id is kept. Restore, keep
+/// and adjust then act on the whole join, never on half of it. Returns
+/// each merged-away id with the id that took it in.
+pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let Some(layers) = p["layers"].as_array() else {
+        return out;
+    };
+    // (holder index, records there as (layer index, record), edge)
+    let mut groups: Vec<(usize, Vec<(usize, Value)>, &str)> = vec![];
+    for (i, l) in layers.iter().enumerate() {
+        if !matches!(l["type"].as_str(), Some("video" | "audio")) {
+            continue;
+        }
+        let mut at_in: Vec<(usize, Value)> = records(l)
+            .filter(|r| r["edge"] == "in")
+            .map(|r| (i, r.clone()))
+            .collect();
+        let before = neighbour(p, l, true);
+        if let Some(n) = before {
+            let j = layers.iter().position(|x| x["id"] == n["id"]).unwrap_or(i);
+            at_in.extend(records(n).filter(|r| r["edge"] != "in").map(|r| (j, r.clone())));
+        }
+        if at_in.len() > 1 {
+            groups.push((i, at_in, "in"));
+        }
+        if neighbour(p, l, false).is_none() {
+            let at_out: Vec<(usize, Value)> = records(l)
+                .filter(|r| r["edge"] != "in")
+                .map(|r| (i, r.clone()))
+                .collect();
+            if at_out.len() > 1 {
+                groups.push((i, at_out, "out"));
+            }
+        }
+    }
+    if groups.is_empty() {
+        return out;
+    }
+    let mut writes: Vec<(usize, Value, Vec<(usize, String)>)> = vec![];
+    for (holder, mut group, edge) in groups {
+        let l = &layers[holder];
+        group.sort_by(|(_, a), (_, b)| {
+            let key = |r: &Value| (r["at"].as_u64().unwrap_or(u64::MAX), r["source"][0].as_f64().unwrap_or(0.));
+            let (ka, kb) = (key(a), key(b));
+            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+        });
+        let span = |r: &Value| (r["source"][0].as_f64().unwrap_or(f64::NAN), r["source"][1].as_f64().unwrap_or(f64::NAN));
+        let (lo, hi) = group
+            .iter()
+            .map(|(_, r)| span(r))
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+        let source = join_source(p, l, edge == "in")
+            .filter(|(a, b)| b > a)
+            .or_else(|| (hi > lo).then_some((lo, hi)));
+        let Some((sa, sb)) = source else { continue };
+        let first = &group[0].1;
+        let mut parts: Vec<Value> = vec![];
+        let mut by_source: Vec<&Value> = group.iter().map(|(_, r)| r).collect();
+        by_source.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+        for r in &by_source {
+            match r["parts"].as_array().filter(|x| !x.is_empty()) {
+                Some(own) => parts.extend(own.iter().cloned()),
+                None => parts.push(json!({"kind": r["kind"], "reason": r["reason"], "words": r["words"], "check": r["check"]})),
+            }
+        }
+        let kind = parts
+            .iter()
+            .filter_map(|x| x["kind"].as_str())
+            .find(|k| *k != "pause")
+            .unwrap_or("pause");
+        let words = by_source
+            .iter()
+            .filter_map(|r| r["words"].as_str().map(str::trim).filter(|w| !w.is_empty()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reason = parts
+            .iter()
+            .map(|x| format!("{}: {}", x["kind"].as_str().unwrap_or(""), x["reason"].as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut merged: Vec<Value> = vec![];
+        for (_, r) in &group {
+            for id in std::iter::once(&r["id"]).chain(r["merged"].as_array().into_iter().flatten()) {
+                if id.is_string() && *id != first["id"] && !merged.contains(id) {
+                    merged.push(id.clone());
+                }
+            }
+        }
+        let mut record = first.clone();
+        let rate = rate_of(l);
+        record["kind"] = json!(kind);
+        record["reason"] = json!(reason.chars().take(600).collect::<String>());
+        record["words"] = json!(words);
+        record["check"] = group.iter().find_map(|(_, r)| r["check"].as_str().map(|c| json!(c))).unwrap_or(Value::Null);
+        record["state"] = if group.iter().all(|(_, r)| r["state"] == "kept") { json!("kept") } else { Value::Null };
+        record["source"] = json!([round6(sa), round6(sb)]);
+        record["length"] = json!(round6((sb - sa) / rate.max(1e-9)));
+        record["edge"] = json!(edge);
+        record["parts"] = json!(parts);
+        record["merged"] = json!(merged);
+        // The join's crossfade, if any cut at it had one.
+        if record["tight"].is_null()
+            && let Some(t) = group.iter().find_map(|(_, r)| r["tight"].is_object().then(|| r["tight"].clone()))
+        {
+            record["tight"] = t;
+        }
+        let first_id = first["id"].as_str().unwrap_or("").to_owned();
+        for id in merged.iter().filter_map(Value::as_str) {
+            out.push((id.to_owned(), first_id.clone()));
+        }
+        let drop: Vec<(usize, String)> = group
+            .iter()
+            .filter_map(|(j, r)| Some((*j, r["id"].as_str()?.to_owned())))
+            .collect();
+        writes.push((holder, record, drop));
+    }
+    let list = p["layers"].as_array_mut().expect("layers");
+    for (holder, record, drop) in writes {
+        for (j, id) in drop {
+            without(&mut list[j], &id);
+        }
+        let l = &mut list[holder];
+        if !l["cuts"].is_array() {
+            l["cuts"] = json!([]);
+        }
+        l["cuts"].as_array_mut().expect("array").push(record);
+    }
+    out
+}
+
 fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
     if l["lock"] == true {
         return true;
@@ -821,6 +985,8 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
     let id = a["cutId"]
         .as_str()
         .ok_or_else(|| Error::invalid("restore_cut needs cutId, from pm.cuts.list()."))?;
+    let id = resolve_id(p, id);
+    let id = id.as_str();
     let layers = p["layers"].as_array().unwrap();
     let held = holders(p, id);
     if held.is_empty() {
@@ -1149,11 +1315,12 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
 
 /// `edit_video` keep_cuts: marks the cuts `cutIds` as reviewed and kept.
 pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
-    let ids: HashSet<&str> = a["cutIds"]
+    let ids: HashSet<String> = a["cutIds"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(|id| resolve_id(p, id))
         .collect();
     if ids.is_empty() {
         return Err(Error::invalid("keep_cuts needs cutIds, from pm.cuts.list()."));
@@ -1162,7 +1329,7 @@ pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
     let mut kept = HashSet::new();
     for l in next["layers"].as_array_mut().unwrap() {
         for r in l["cuts"].as_array_mut().into_iter().flatten() {
-            if let Some(id) = r["id"].as_str().filter(|id| ids.contains(id)) {
+            if let Some(id) = r["id"].as_str().filter(|id| ids.contains(*id)) {
                 kept.insert(id.to_owned());
                 r["state"] = json!("kept");
             }

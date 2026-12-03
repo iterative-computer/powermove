@@ -221,8 +221,12 @@ fn the_overview_is_short_and_names_the_catalog() {
     // pm.media.assignSpeaker (w233), and under 17.5k before
     // pm.progress, pm.layers.isClip and the clip list (w238), and under
     // 17.7k before pm.isClip, pm.result.get and the fail-soft state/show
-    // returns (w242).
-    assert!(text.len() < 18_300, "{}", text.len());
+    // returns (w242), and under 18.3k before the editing calls' option
+    // fields (w246).
+    assert!(text.len() < 20_000, "{}", text.len());
+    for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
+        assert!(text.contains(shape), "{shape}\n{text}");
+    }
     assert!(text.contains("isClip"), "{text}");
     for expected in [
         "Color:",

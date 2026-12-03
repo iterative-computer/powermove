@@ -1440,7 +1440,15 @@ fn cut(
     } else {
         crate::strips::follow_content(p, &mut scratch)?
     };
-    let next = realize(&scratch);
+    let mut next = realize(&scratch);
+    // One record per join: a cut that meets an earlier one at its join
+    // joins its record (w246).
+    let merged = crate::cut_review::merge_joins(&mut next);
+    let survivor = |id: &Value| {
+        id.as_str()
+            .and_then(|id| merged.iter().find(|(gone, _)| gone == id))
+            .map_or_else(|| id.clone(), |(_, kept)| json!(kept))
+    };
     let ids = |kept: &[Piece]| {
         kept.iter()
             .map(|(p, _, _)| p["id"].clone())
@@ -1459,8 +1467,11 @@ fn cut(
         "wordsChecked": words.len(),
         "movedOffWords": moved,
         "compositionDuration": round3(followed.unwrap_or(if shorter { dur } else { comp_dur })),
-        "cutIds": described.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
+        "cutIds": described.iter().map(|r| survivor(&r["id"])).collect::<Vec<_>>(),
     });
+    if !merged.is_empty() {
+        clip["merged"] = json!(merged.iter().map(|(gone, kept)| json!({"cut": gone, "into": kept})).collect::<Vec<_>>());
+    }
     if let Some((partner, kept)) = cut_layers.get(1) {
         clip["linkedLayerId"] = partner["id"].clone();
         clip["linkedPieceIds"] = json!(ids(kept));

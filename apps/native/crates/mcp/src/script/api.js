@@ -1237,7 +1237,21 @@
         content: item.content ?? {},
         ...(isObj(item.transitions) ? { transitions: item.transitions } : {}),
         ...((f) => (f ? { framing: f } : {}))(framingOf(s, item.content ?? {}, props, comp)),
+        ...((a) => (a ? { audio: a } : {}))(audioOf(s, item.content ?? {}, props)),
       };
+    };
+    // A clip's sound level as set (w246: tighten's eased voice steps and
+    // speaker evening were invisible): gain (1 = as recorded), in dB, and
+    // its keys when it changes over the clip.
+    const audioOf = (s, content, props) => {
+      if (s.type !== "audio" && !(s.type === "video" && s.embeddedAudio)) return null;
+      const key = s.type === "audio" ? "gain" : "audioGain";
+      const prop = props.find((p) => p.path === `c.${key}`);
+      const raw = content[key];
+      const gain = typeof prop?.value === "number" ? prop.value : typeof raw === "number" ? raw : typeof raw?.v === "number" ? raw.v : 1;
+      const db = (g) => (g > 0 ? Number((20 * Math.log10(g)).toFixed(1)) : null);
+      const keys = (prop?.keyframes ?? []).filter((k) => typeof k.value === "number").map((k) => ({ time: Number(k.time.toFixed(3)), gain: Number(k.value.toFixed(4)), gainDb: db(k.value) }));
+      return { gain: Number(gain.toFixed(4)), gainDb: db(gain), ...(keys.length ? { keys } : {}) };
     };
     const getLayers = async (idOrIds) => {
       if (!Array.isArray(idOrIds)) {
@@ -2143,6 +2157,9 @@
       return held.map((h) => ({ ...h, now: [now(h.range[0]), now(h.range[1])], atNow: now(h.at), quietNow: [maybe(h.quietBefore), maybe(h.quietAfter)] }));
     };
 
+    // A cut by its id, or by an id it took in when cuts that met at one join
+    // became one record (w246: one record per join).
+    const isCut = (c, id) => c.id === id || (Array.isArray(c.merged) && c.merged.includes(id));
     // The cuts in effect, as one string: what a listening pass listened to.
     const cutSig = () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => `${c.id}@${c.time}`).join(",");
     // The clips that play media, in time order (one asset, or all).
@@ -2204,7 +2221,8 @@
       const contentEnd = () => strips().reduce((m, x) => Math.max(m, x.end ?? 0), 0);
       const endedOnContent = Math.abs((tl0.duration ?? 0) - contentEnd()) < 1 / fps;
       const cuts = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
-      const c = cuts.find((x) => x.id === id) ?? fail(`No cut "${id}" in this composition. pm.cuts.list() names the cuts in effect.`);
+      const c = cuts.find((x) => isCut(x, id)) ?? fail(`No cut "${id}" in this composition. pm.cuts.list() names the cuts in effect.`);
+      id = c.id;
       const clipNow = strips().find((x) => x.id === c.layerId);
       const asset = c.mediaId ?? clipNow?.assetId ?? fail("This cut's media is gone.");
       const [wasA, wasB] = c.source;
@@ -2305,6 +2323,7 @@
         id, ...(typeof c.at === "number" ? { cutAt: c.at } : {}), ...(c.state === "kept" ? { kept: true } : {}),
         kind: c.kind ?? "other", reason: c.reason ?? "adjusted", ...(c.words ? { words: c.words } : {}), ...(c.check ? { check: c.check } : {}),
         ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}),
+        ...(Array.isArray(c.merged) && c.merged.length ? { merged: c.merged } : {}),
         ...(exactEdge[0] && exactEdge[1] ? { exact: true } : {}),
         // The edge not asked about (and one placed exactly) stays put.
         pin: [!moved[0] || exactEdge[0], !moved[1] || exactEdge[1]],
@@ -4572,7 +4591,7 @@
         const usage = "pm.review({ joins }): cut ids from pm.cuts.list() (or join times, composition seconds) to hear again.";
         if (!Array.isArray(o.joins) || !o.joins.length || !o.joins.every((x) => typeof x === "string" || (typeof x === "number" && Number.isFinite(x)))) fail(usage);
         const inEffect = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
-        hearAt = o.joins.map((x) => (typeof x === "number" ? x : (inEffect.find((c) => c.id === x) ?? fail(`No cut "${x}" in effect here. ${usage}`)).time));
+        hearAt = o.joins.map((x) => (typeof x === "number" ? x : (inEffect.find((c) => isCut(c, x)) ?? fail(`No cut "${x}" in effect here. ${usage}`)).time));
         o = { frames: false, loudness: false, ...o, listen: true };
       }
       // The loudness target: the one asked for (rubric), else the one this
@@ -4775,6 +4794,14 @@
           }
         }
         for (const j of joins) rankJoin(j);
+        // Each join names its cut, so a fix needs no second read (w246).
+        {
+          const recorded = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
+          for (const j of joins) {
+            const c = recorded.find((k) => typeof k.time === "number" && Math.abs(k.time - j.at) < 0.02);
+            if (c) j.cutId = c.id;
+          }
+        }
         const suspects = [];
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
@@ -4884,7 +4911,7 @@
       // passed 16 KB even compact). Their problems already say what the
       // sound measures found.
       const slimJoin = (j) => ({
-        at: j.at, outLayer: j.outLayer, inLayer: j.inLayer, outSource: j.outSource, inSource: j.inSource,
+        ...(j.cutId ? { cutId: j.cutId } : {}), at: j.at, outLayer: j.outLayer, inLayer: j.inLayer, outSource: j.outSource, inSource: j.inSource,
         pause: j.pause, airAfter: j.airAfter, airBefore: j.airBefore, outWords: j.outWords, inWords: j.inWords,
         edgeInWord: j.edgeInWord, voiceIn: j.voiceIn, doubled: j.doubled, problems: j.problems, audio: null,
         ...(j.rank ? { rank: j.rank } : {}), ...(j.settled ? { settled: j.settled } : {}),
@@ -5058,7 +5085,7 @@
         // A cut of this composition, or of another one (w234: scripts cast
         // ids read from an earlier result).
         cut: (id) => {
-          const has = (comp) => (call("get_timeline", { limit: 1, cuts: true, ...(comp ? { compositionId: comp } : {}) }).cuts ?? []).some((c) => c.id === id);
+          const has = (comp) => (call("get_timeline", { limit: 1, cuts: true, ...(comp ? { compositionId: comp } : {}) }).cuts ?? []).some((c) => isCut(c, id));
           if (typeof id === "string" && id && (has(null) || compositions().some((c) => c.id !== currentCompId() && has(c.id)))) return id;
           return fail(`No cut "${id}" in effect in any composition. pm.cuts.list() lists a composition's cuts (a restored cut leaves the list).`);
         },
@@ -5641,6 +5668,7 @@
           time: c.time, at: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId,
           joins: { out: c.joins?.out ?? null, in: c.joins?.in ?? null }, approved: c.state === "kept",
           ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}),
+          ...(Array.isArray(c.merged) && c.merged.length ? { merged: c.merged } : {}),
           ...(c.tight?.sameWord ? { sameWord: { word: c.tight.sameWord.word, r: c.tight.sameWord.r, offset: c.tight.sameWord.offset } } : {}),
         })),
         record: async (cut) => {
@@ -6180,7 +6208,7 @@
         },
         join: async (where, o = {}) => {
           let at = where;
-          if (typeof where === "string") at = ((call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).find((x) => x.id === where) ?? fail(`No cut "${where}". pm.cuts.list() lists them.`)).time;
+          if (typeof where === "string") at = ((call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).find((x) => isCut(x, where)) ?? fail(`No cut "${where}". pm.cuts.list() lists them.`)).time;
           if (typeof at !== "number" || !Number.isFinite(at)) fail("pm.look.join(at | cutId, { listen? }): a join's composition time, or a cut id from pm.cuts.list().");
           const read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen !== false ? { listen: true, at: [at] } : {}) });
           const j = [...(read.joins ?? [])].sort((a, b) => Math.abs(a.at - at) - Math.abs(b.at - at))[0];
