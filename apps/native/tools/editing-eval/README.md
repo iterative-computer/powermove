@@ -35,7 +35,7 @@ production talk. `soft`: optional trims, never scored.
 |---|---|
 | restarts left / offscript left | a marked span of which 2+ words play (1 for a span of 1–2 words) |
 | filler recall | marked fillers the edit no longer plays, over the fillers in scope |
-| edge in word | a piece edge (not the clip's own start or end) where the sound goes on across the cut: the quietest 10 ms frame within 25 ms on each side is within 12 dB of the clip's typical speech level, with a word within 60 ms; without audio, an edge 30 ms inside a word's transcript span |
+| edge in word | a piece edge (not the clip's own start or end) where the sound goes on across the cut: the quietest 10 ms frame within 25 ms on each side is within 12 dB of the clip's typical speech level, with a word within 60 ms; without audio, an edge 30 ms inside a word's transcript span. A sounding edge is not counted when it sits on a phone boundary between a word the edit removes and a kept word it leaves whole: the sound's brightness (difference energy over energy) changes 4× or more within 30 ms on the kept side, at the kept word's onset (end), within 15 ms of its transcript time. These are listed in `edgeDetail.atPhoneBoundary` (w231: "uh" run straight into "sometimes" on IMG_6254) |
 | dead air over 1 s | a stretch of the composition over 1 s with no word playing, including before the first and after the last word |
 | broken sentence | a sentence of which some unmarked words play but not its last one (`missingStart`: not its first) |
 | pacing | the gap at every join and every kept pause of 0.15 s or more, inside a sentence and between sentences: median, p10, p90 and the share within the goal (0.06–0.14 s and 0.12–0.18 s) |
@@ -47,3 +47,22 @@ production talk. `soft`: optional trims, never scored.
 Word bounds used for pauses and dead air are moved to where the audio actually falls to near silence (transcript ends
 often come early). Every count is a flag from the transcript and the audio, to listen to: references are as good as
 their word timings.
+
+## Natural (reported, not gating)
+
+Correct is the floor; `natural` says whether the edit looks and sounds like a person made it. It needs the clip's
+picture track for jump cuts: `swift frametrack.swift <clip> <clip>.frames.json` once per clip (faces from Vision and a
+24×24 luma thumbnail per frame; keep it beside the reference), then `--frames <clip>.frames.json` (or `media.frames` in
+the reference).
+
+| Figure | Rule |
+|---|---|
+| jump cuts / visible | a join where the faces jump (each face's nearest face after the cut moved 0.05 of its width, or changed size), the picture slides 1/24 of the frame, or its 8×8 grid changes by 0.02; visible unless the framing changes there (scale or position 2%), a transition spans it, or other media plays over it (a cutaway). A wholesale change (grid ≥ 0.15) is a shot change, not a jump |
+| rhythm | the coefficient of variation of the edit's pauses (≥ 0.05 s, or any gap at a join) against the speaker's own fluent pauses (between unmarked words, 0.05–1 s), inside and between sentences: `variety` 1 is as varied as the speaker, 0 is one length everywhere; `atJoins.sameLength` the share of join pauses within 10 ms of their median; `shape` the rank correlation of trimmed pauses with the pauses they came from (1 keeps the speaker's shape) |
+| sound steps | per join: `room` the 40 ms of air either side differs by 6 dB (when the louder is 6 dB over the floor), `tone` that air's brightness differs by 6 dB, `level` the voice within 1.5 s either side differs by 6 dB. A transition across the join bridges room and tone |
+| shortest shot | the shortest run between visible picture changes (a framing change, a visible jump, a shot change); `shotsUnder1s` |
+
+Calibrated on rounds 6–8 (lanes/w236): the jump thresholds by eye on frame pairs at those rounds' joins (a 0.06 face
+move with a hand coming up reads as a jump on the walking interview; a 1 px slide of the ceiling light shows); every
+round-6–8 cleanup leaves 3 visible jumps on IMG_6254 (the largest at 15.6 s), Opus's alternating punch-ins hide every
+reel jump but leave shots of 0.6–0.9 s.

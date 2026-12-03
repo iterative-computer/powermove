@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 /// The pseudo-call `pm.show` makes: images the script hands back.
 pub const SHOW: &str = "script.show";
-/// The pseudo-call `pm.state` makes: small per-session scratchpad.
+/// The pseudo-call `pm.state` makes: a small scratchpad kept per project and agent run.
 pub const STATE: &str = "script.state";
-/// The pseudo-call `pm.result` makes: the last oversized returned value.
+/// The pseudo-call `pm.result` makes: the last returned value.
 pub const RESULT: &str = "script.result";
 /// One page of an oversized returned value, leaving room for logs.
 const RESULT_PAGE_BYTES: usize = 12 * 1024;
@@ -25,6 +25,9 @@ pub const UI: &str = "script.ui";
 const PRESENT_MAX: usize = 32;
 /// The pseudo-call `pm.skills` makes: the editing skills every agent shares.
 pub const SKILLS: &str = "script.skills";
+/// The pseudo-call a join card makes: a PNG drawn from the levels and words
+/// the script read (see `crate::join_card`), kept as a frame.
+pub const CARD: &str = "script.card";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -339,6 +342,7 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(UI.to_owned());
     tools.push(crate::control_plane::CONTROL.to_owned());
     tools.push(SKILLS.to_owned());
+    tools.push(CARD.to_owned());
     tools
 }
 
@@ -351,6 +355,16 @@ impl McpSession {
     /// The key of a read of an asset's own file that may be kept: the tool,
     /// its arguments and the file's fingerprint. None for anything else.
     pub(crate) fn read_key(&self, name: &str, args: &Value) -> Option<String> {
+        // Rendered frames while the project stands as it was (w234: ten
+        // review frames took 7.8 s, every review): the project's revision
+        // and its open composition name the picture.
+        if name == "render_frames" {
+            let project = self.active.as_ref()?.project.clone()?;
+            let host = self.host.lock().ok()?;
+            let revision = host.revision(&project).ok()?;
+            let open = host.read_document(&project).ok()?["compId"].as_str()?.to_owned();
+            return Some(format!("{name}\n{project}\n{revision}\n{open}\n{args}"));
+        }
         if !KEPT_READS.contains(&name)
             || args.get("layerId").is_some()
             || args["target"] == "composition"
@@ -383,7 +397,8 @@ impl McpSession {
         let ids = args["ids"].as_array().ok_or_else(|| {
             Error::invalid("Show frames that pm.look or pm.media returned.")
         })?;
-        for id in ids {
+        let labels = args["labels"].as_array();
+        for (k, id) in ids.iter().enumerate() {
             if self.script_shown.len() >= SHOWN_MAX {
                 return Err(Error::invalid(format!(
                     "A script hands back at most {SHOWN_MAX} images."
@@ -399,13 +414,17 @@ impl McpSession {
                     "Show frames that pm.look or pm.media returned.",
                 ));
             };
+            let mut image = image;
+            if let Some(label) = labels.and_then(|l| l.get(k)).and_then(Value::as_str) {
+                image["__label"] = json!(label);
+            }
             self.script_shown.push(image);
         }
         Ok(json!({"shown": self.script_shown.len()}))
     }
 
-    /// `pm.state`: small per-session scratchpad persisted between scripts in
-    /// one session, size-bounded and cleared when the session ends.
+    /// `pm.state`: small scratchpad persisted between scripts and sessions of
+    /// an agent run's project (see `McpSession::start`), size-bounded.
     pub(crate) fn script_state_call(&mut self, args: &Value) -> Result<Value> {
         match args["op"].as_str() {
             Some("get") => {
@@ -439,8 +458,11 @@ impl McpSession {
                     .map_err(|e| Error::invalid(e.to_string()))?
                     .len();
                 if size > STATE_MAX_BYTES {
+                    // Reads are kept by the host (a second read answers at
+                    // once): what to keep instead of a whole read (w234: the
+                    // full dialogue read is 238 KB).
                     return Err(Error::invalid(format!(
-                        "pm.state is limited to {} KB (got {} KB).",
+                        "pm.state is limited to {} KB (got {} KB). Keep ids, indices and your decisions there, not whole reads: media reads are kept by the host, so read them again when needed (pm.media.dialogue(asset, {{ compact: true, cursor }}) pages the dialogue read; pm.media.words(asset, {{ dialogue: true, start, end }}) reads a span).",
                         STATE_MAX_BYTES / 1024,
                         size.div_ceil(1024)
                     )));
@@ -467,14 +489,27 @@ impl McpSession {
         }
     }
 
-    /// `pm.result`: the last script's returned value that was too big to
-    /// hand back whole, parsed (`last`) or as text pages (`page`).
+    /// `pm.result`: the last value a script returned (whole, even when it was
+    /// too big to hand back), parsed (`last`) or as text pages (`page`).
     pub(crate) fn script_result_call(&mut self, args: &Value) -> Result<Value> {
+        // A value paged on its own (pm.media.dialogue's pages): the page
+        // from a word index, and where the next begins.
+        if args["op"] == "paginate" {
+            let budget = args["budget"].as_u64().unwrap_or(RESULT_PAGE_BYTES as u64) as usize;
+            let pages = crate::pages::pages(&args["value"], budget, args["from"].as_i64());
+            let first = pages.first();
+            return Ok(json!({
+                "value": first.map(|p| p.value.clone()),
+                "words": first.and_then(|p| p.words).map(|(a, b)| json!([a, b])),
+                "next": pages.get(1).and_then(|p| p.words).map(|(a, _)| a),
+                "pages": pages.len(),
+            }));
+        }
         let Some(whole) = &self.script_overflow else {
             return match args["op"].as_str() {
                 Some("last") => Ok(json!({"value": null})),
                 _ => Err(Error::invalid(
-                    "No earlier script in this session returned more than fits, so there are no pages to read.",
+                    "No earlier script in this agent run on this project returned a value, so there are no pages to read.",
                 )),
             };
         };
@@ -485,13 +520,13 @@ impl McpSession {
             Some("page") => {
                 let pages = result_pages(whole);
                 let n = args["page"].as_u64().unwrap_or(1).max(1) as usize;
-                let Some(&(from, to)) = pages.get(n - 1) else {
+                let Some(piece) = pages.get(n - 1) else {
                     return Err(Error::invalid(format!(
                         "pm.result.page({n}): the last result has {} page(s).",
                         pages.len()
                     )));
                 };
-                Ok(json!({"page": n, "pages": pages.len(), "text": &whole[from..to]}))
+                Ok(crate::pages::described(piece, n, pages.len()))
             }
             _ => Err(Error::invalid("Unknown pm.result operation.")),
         }
@@ -599,10 +634,46 @@ impl McpSession {
 
     /// The script's result as MCP content: its text, then the images it
     /// showed.
+    /// Each image is also written to the run's artifacts folder and named in
+    /// the result (`shown`: label and path), so an agent whose client
+    /// doesn't pass images on can open the file (w234: a join card came back
+    /// with no path).
     pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
-        let text = pm_model::json::to_canonical_string(&crate::model(result));
+        let mut shown = std::mem::take(&mut self.script_shown);
+        let dir = self
+            .active
+            .as_ref()
+            .and_then(|a| a.workspace.as_ref())
+            .map(|w| w.join("artifacts").join("shown"));
+        let mut listed = vec![];
+        for image in &mut shown {
+            let label = image
+                .as_object_mut()
+                .and_then(|o| o.remove("__label"))
+                .and_then(|l| l.as_str().map(str::to_owned));
+            let mut row = json!({"label": label});
+            if let Some(dir) = &dir
+                && let Some(data) = image["data"].as_str()
+            {
+                use base64::Engine as _;
+                let ext = if image["mimeType"].as_str().is_some_and(|m| m.contains("jpeg")) { "jpg" } else { "png" };
+                let path = dir.join(format!("{}.{ext}", pm_kernel::new_id("shown")));
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                    && std::fs::create_dir_all(dir).is_ok()
+                    && std::fs::write(&path, bytes).is_ok()
+                {
+                    row["path"] = json!(path);
+                }
+            }
+            listed.push(row);
+        }
+        let mut result = result.clone();
+        if !listed.is_empty() && result.is_object() {
+            result["shown"] = json!(listed);
+        }
+        let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
-        parts.append(&mut self.script_shown);
+        parts.extend(shown);
         parts
     }
 
@@ -658,6 +729,17 @@ impl McpSession {
         }
         if name == SKILLS {
             return script_skills_call(args).map(Ok);
+        }
+        if name == CARD {
+            let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(png);
+            let id = self
+                .script_frames
+                .lock()
+                .unwrap()
+                .insert(json!({"type":"image","data":data,"mimeType":"image/png"}));
+            return Ok(Ok(json!({"__images":[{"id":id,"mimeType":"image/png"}]})));
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -799,7 +881,9 @@ impl McpSession {
         args: &Value,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Result<Value> {
-        let mut script = match self.plan_script(args, None, &|_| true)? {
+        // A client gone mid-script halts it: it rolls back as a failed one.
+        let lost = Some(self.connection_lost.clone());
+        let mut script = match self.plan_script(args, lost, &|_| true)? {
             Plan::Answer(value) => return Ok(value),
             Plan::Run(script) => *script,
         };
@@ -924,10 +1008,14 @@ impl McpSession {
         let (start, seen_comp, interface) = match &project {
             Some(id) => {
                 let mut host = Automation::fenced(&self.host, document)?;
+                let view = host.view(id)?;
                 let iface = (self.agent_token.is_none())
-                    .then(|| host.view(id).ok().map(|v| v.selection.layers().to_vec()))
-                    .flatten();
-                let start = (host.history_mark(id, self.writer)?, host.revision(id)?);
+                    .then(|| view.selection.layers().to_vec());
+                let start = (
+                    host.history_mark(id, self.writer)?,
+                    view.revision,
+                    view.snapshot.clone(),
+                );
                 let seen = match &self.seen_comp {
                     Some(seen) => Some(seen.clone()),
                     None => crate::views::open_composition(&*host, id).ok(),
@@ -1031,10 +1119,38 @@ impl McpSession {
         Ok(true)
     }
 
+    /// Takes back the Undo step of a script whose edits cancelled out (the
+    /// document is as it started): the history keeps no empty step, and
+    /// pm.state and the session's focus stay as the script left them.
+    fn undo_unchanged_step(
+        &mut self,
+        project: &str,
+        document: Option<u64>,
+        before_tx_changed: bool,
+    ) -> Result<bool> {
+        let mut host = Automation::fenced(&self.host, document)?;
+        let revision = host.undo(project, Origin::Mcp, self.writer)?.revision;
+        drop(host);
+        if let Some(session) = self.active.as_mut() {
+            session.baseline = revision;
+            session.observed_revision = revision;
+            if let Some(tx) = session.transaction.as_mut() {
+                tx.revision = revision;
+                tx.changed = before_tx_changed;
+            }
+        }
+        Ok(true)
+    }
+
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
         let overflow = run.overflow.take();
+        // A script that read pm.result (a page of it) leaves it in place.
+        let run_value = run
+            .value
+            .clone()
+            .filter(|_| !run.trace.iter().any(|c| c.tool == RESULT && c.op != "script.result.paginate"));
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
@@ -1087,24 +1203,30 @@ impl McpSession {
             let flushed_changed = self.flush_script_staging(Some(&label))?;
             if flushed_changed
                 && !flushed_before_settle
-                && staged_base == script.start.as_ref().map(|(_, before)| *before)
+                && staged_base == script.start.as_ref().map(|(_, before, _)| *before)
             {
                 single_flush = true;
             }
         }
-        if let (Some(id), Some((mark, before))) = (&script.project, script.start) {
+        let mut unchanged_step = false;
+        if let (Some(id), Some((mark, before, before_doc))) = (&script.project, script.start) {
             let mut host = Automation::fenced(&self.host, script.document)?;
             let now = host.revision(id)?;
             changed = now != before;
+            // Edits that cancel out (w232: pm.look.frames' preview overlay
+            // adds layers and takes them away) change nothing: no Undo step.
+            if changed && !failed {
+                let same = host.view(id).ok().and_then(|v| {
+                    Some(
+                        crate::automation::working_document(&before_doc).ok()?
+                            == crate::automation::working_document(&v.snapshot).ok()?,
+                    )
+                });
+                unchanged_step = same == Some(true);
+            }
             if changed {
                 if single_flush && !failed {
                     grouping = Grouping::One;
-                    settled_comp = crate::views::open_composition(&*host, id).ok();
-                    if !script.had_transaction
-                        && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
-                    {
-                        tx.label = script.label.clone();
-                    }
                 } else {
                     // Try O(1) contiguous squash first; fall back to segment-preserving
                     // squash only when a foreign edit or drag interleaved.
@@ -1125,32 +1247,45 @@ impl McpSession {
                     } else {
                         Grouping::None
                     };
-                    if failed && !script.keep_partial {
-                        drop(host);
-                        if grouping == Grouping::One
-                            && self
-                                .undo_script_step(
-                                    id,
-                                    script.document,
-                                    script.before_tx_changed,
-                                    &script.before_state,
-                                )
-                                .unwrap_or(false)
-                        {
-                            changed = false;
-                            rolled_back = true;
-                            self.script_shown.clear();
-                        } else {
-                            rollback_blocked = true;
-                        }
+                }
+                if failed && !script.keep_partial {
+                    drop(host);
+                    if grouping == Grouping::One
+                        && self
+                            .undo_script_step(
+                                id,
+                                script.document,
+                                script.before_tx_changed,
+                                &script.before_state,
+                            )
+                            .unwrap_or(false)
+                    {
+                        changed = false;
+                        rolled_back = true;
+                        self.script_shown.clear();
                     } else {
-                        settled_comp = crate::views::open_composition(&*host, id).ok();
-                        if !script.had_transaction
-                            && let Some(tx) =
-                                self.active.as_mut().and_then(|s| s.transaction.as_mut())
-                        {
-                            tx.label = script.label.clone();
-                        }
+                        rollback_blocked = true;
+                    }
+                } else if unchanged_step && grouping == Grouping::One {
+                    drop(host);
+                    if self
+                        .undo_unchanged_step(id, script.document, script.before_tx_changed)
+                        .unwrap_or(false)
+                    {
+                        changed = false;
+                    } else if !script.had_transaction
+                        && let Some(tx) =
+                            self.active.as_mut().and_then(|s| s.transaction.as_mut())
+                    {
+                        tx.label = script.label.clone();
+                    }
+                } else {
+                    settled_comp = crate::views::open_composition(&*host, id).ok();
+                    if !script.had_transaction
+                        && let Some(tx) =
+                            self.active.as_mut().and_then(|s| s.transaction.as_mut())
+                    {
+                        tx.label = script.label.clone();
                     }
                 }
             } else {
@@ -1183,7 +1318,42 @@ impl McpSession {
         );
         if let Some(whole) = overflow {
             result["value"] = overflow_page(&whole);
+            // Kept for the run at once, not only when the session finishes:
+            // the next turn may come to another host (w227).
+            if let Some(active) = &self.active
+                && let Some(id) = &active.project
+                && let Ok(mut host) = self.host.lock()
+            {
+                host.keep_script_overflow(
+                    super::state_key(id, active.owner.as_deref()),
+                    Some(whole.clone()),
+                );
+            }
             self.script_overflow = Some(whole);
+        } else if let Some(value) = run_value.filter(|v| v != "null" && v != "undefined") {
+            // Every returned value, not only an oversized one (w232: the
+            // next script read undefined after a smaller report).
+            if let Some(active) = &self.active
+                && let Some(id) = &active.project
+                && let Ok(mut host) = self.host.lock()
+            {
+                host.keep_script_overflow(
+                    super::state_key(id, active.owner.as_deref()),
+                    Some(value.clone()),
+                );
+            }
+            self.script_overflow = Some(value);
+        }
+        // pm.state too, after every script: the next turn may come to
+        // another host before this session finishes (w227).
+        if let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.keep_script_state(
+                super::state_key(id, active.owner.as_deref()),
+                self.script_state.clone(),
+            );
         }
         result["typeCheckMs"] = json!(script.checked_ms);
         // The person opened another composition since the last read, or
@@ -1267,7 +1437,8 @@ pub(crate) struct Script {
     had_transaction: bool,
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
-    start: Option<(ActorHistoryMark, u64)>,
+    /// The history mark, revision and document as the script started.
+    start: Option<(ActorHistoryMark, u64, pm_kernel::Snapshot)>,
     /// The open composition at the session's last read before the script.
     seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
@@ -1335,19 +1506,10 @@ pub(crate) fn script_value_with_frames(value: Value, frames: &Arc<Mutex<FrameSto
     data
 }
 
-/// Byte ranges of an oversized value's pages, each ending on a char boundary.
-fn result_pages(whole: &str) -> Vec<(usize, usize)> {
-    let mut pages = vec![];
-    let mut from = 0;
-    while from < whole.len() {
-        let mut to = (from + RESULT_PAGE_BYTES).min(whole.len());
-        while !whole.is_char_boundary(to) {
-            to -= 1;
-        }
-        pages.push((from, to));
-        from = to;
-    }
-    pages
+/// An oversized value's pages, each self-contained JSON (crate::pages).
+fn result_pages(whole: &str) -> Vec<crate::pages::Piece> {
+    let value = serde_json::from_str::<Value>(whole).unwrap_or_else(|_| json!(whole));
+    crate::pages::pages(&value, RESULT_PAGE_BYTES, None)
 }
 
 /// What a script gets back in place of a value too big to return: its size,
@@ -1355,12 +1517,12 @@ fn result_pages(whole: &str) -> Vec<(usize, usize)> {
 /// read the rest from the next script.
 fn overflow_page(whole: &str) -> Value {
     let pages = result_pages(whole);
-    let first = pages.first().map_or("", |&(a, b)| &whole[a..b]);
+    let first = pages.first().map_or(Value::Null, |p| crate::pages::described(p, 1, pages.len()));
     let parsed = serde_json::from_str::<Value>(whole).ok();
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.);
     json!({
         "overflow": format!(
-            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {}. In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
+            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {} (each page is the value with its largest list cut to a run of items: `part`, `items`). In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
             kb(whole.len()),
             kb(pm_runtime_v8::ScriptLimits::default().output_bytes),
             pages.len()
@@ -2182,10 +2344,11 @@ mod tests {
         assert!(!shaped.to_string().contains("iVBORw0KGgoAAA"), "{shaped}");
     }
 
-    /// Item 7: pm.state persists across scripts in one session, enforces size
-    /// bounds, rolls back on script failure, and clears when the session ends.
+    /// Item 7: pm.state persists across scripts, sessions and connections of
+    /// one project, enforces size bounds, rolls back on script failure, and
+    /// clear() empties it.
     #[test]
-    fn pm_state_persists_within_session_bounds_size_and_clears_on_end() {
+    fn pm_state_persists_across_sessions_bounds_size_and_clears_on_request() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let s1 = session.call(
@@ -2225,7 +2388,8 @@ mod tests {
             json!({"script":"return pm.state.get('temp') ?? null;"}),
         );
         assert_eq!(result(&check_temp)["value"], Value::Null);
-        // Ending the session clears pm.state.
+        // The next session of this project keeps it (w221: each agent turn
+        // is a new session, and often a new connection).
         session.finish(true).unwrap();
         let started = session.call(
             "start_session",
@@ -2236,7 +2400,133 @@ mod tests {
             script::TOOL,
             json!({"script":"return pm.state.keys();"}),
         );
-        assert_eq!(result(&after_end)["value"], json!([]));
+        assert_eq!(result(&after_end)["value"], json!(["note"]));
+        drop(session);
+        let mut next = f.session("project");
+        let reconnected = next.call(
+            script::TOOL,
+            json!({"script":"const n = pm.state.get<{ count: number }>('note')?.count; pm.state.clear(); return n;"}),
+        );
+        assert_eq!(result(&reconnected)["value"], 3, "{reconnected}");
+        next.finish(true).unwrap();
+        let mut cleared = f.session("project");
+        let keys = cleared.call(script::TOOL, json!({"script":"return pm.state.keys();"}));
+        assert_eq!(result(&keys)["value"], json!([]));
+    }
+
+    /// pm.state carries across connections exactly as an external client's
+    /// turns run them: open the project, start, run, save, finish (w224: a
+    /// value set by one turn read as undefined in the next).
+    #[test]
+    fn pm_state_carries_across_turns_that_open_save_and_finish() {
+        let f = Fixture::new();
+        let turn = |script: &str| {
+            let mut session = McpSession::new(f.host.clone());
+            let opened = session.call("open_project", json!({"projectId": f.project}));
+            assert_eq!(opened["isError"], false, "{opened}");
+            let started = session.call("start_session", json!({"prompt":"turn","access":"project"}));
+            assert_eq!(started["isError"], false, "{started}");
+            let ran = session.call(script::TOOL, json!({"script": script, "label": "turn"}));
+            assert_eq!(ran["isError"], false, "{ran}");
+            let saved = session.call("save_project", json!({}));
+            assert_eq!(saved["isError"], false, "{saved}");
+            let finished = session.call("finish_session", json!({"commit": true}));
+            assert_eq!(finished["isError"], false, "{finished}");
+            result(&ran)["value"].clone()
+        };
+        turn("await pm.layers.add('solid');\npm.state.set('lines', ['a', 'b']);\nreturn 1;");
+        assert_eq!(turn("return pm.state.get('lines') ?? null;"), json!(["a", "b"]));
+    }
+
+    /// Reading every skill at once comes in pages that fit a script's return
+    /// (w224: reading the skills overflowed the 16 KB limit).
+    #[test]
+    fn reading_all_skills_comes_in_pages_that_fit_a_return() {
+        let first = super::script_skills_call(&json!({"op":"read","name":"all"})).unwrap();
+        let pages = first["pages"].as_u64().unwrap();
+        assert!(pages >= 2, "{}", first["pages"]);
+        let mut seen = String::new();
+        for page in 1..=pages {
+            let read = super::script_skills_call(&json!({"op":"read","name":"all","page":page})).unwrap();
+            let text = read["text"].as_str().unwrap();
+            assert!(text.len() <= 12 * 1024, "page {page}: {} bytes", text.len());
+            assert_eq!(text.contains("pm.skills.read(names, { page:"), page < pages, "{text}");
+            seen.push_str(text);
+        }
+        for skill in pm_agents::skills::library() {
+            assert!(seen.contains(&format!("# skill: {}", skill.name)), "{}", skill.name);
+        }
+        let two = super::script_skills_call(&json!({"op":"read","names":["reels","punch-in"]})).unwrap();
+        assert_eq!(two["pages"], 1);
+        let listed = super::script_skills_call(&json!({"op":"list"})).unwrap();
+        assert!(listed[0]["bytes"].as_u64().unwrap() > 0, "{listed}");
+    }
+
+    /// w227: the host that ran the script stopped before the session
+    /// finished (round 4: its next turn came to another host on the same
+    /// profile). The overflowed value is kept on disk at once, so
+    /// pm.result.last() still holds it.
+    #[test]
+    fn pm_result_survives_a_host_that_stops_mid_session() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+        );
+        assert_eq!(big["isError"], false, "{big}");
+        // No finish: the host is gone, and the next one remembers nothing.
+        drop(session);
+        f.host.lock().unwrap().script_overflows.clear();
+        let mut next = f.session("project");
+        let last = next.call(
+            script::TOOL,
+            json!({"script":"return (pm.result.last() as string[]).length;"}),
+        );
+        assert_eq!(result(&last)["value"], 4000, "{last}");
+    }
+
+    /// w227: pm.state set in one turn is there in the next even when the
+    /// host that ran it stopped before the session finished (each turn of an
+    /// external client is a new connection, often to another host).
+    #[test]
+    fn pm_state_survives_a_host_that_stops_mid_session() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let set = session.call(script::TOOL, json!({"script":"pm.state.set(\"reels\", [\"C1\", \"C2\"]); return 1;"}));
+        assert_eq!(set["isError"], false, "{set}");
+        drop(session);
+        f.host.lock().unwrap().script_states.clear();
+        let mut next = f.session("project");
+        let got = next.call(script::TOOL, json!({"script":"return pm.state.get<string[]>(\"reels\");"}));
+        assert_eq!(result(&got)["value"], json!(["C1", "C2"]), "{got}");
+    }
+
+    /// w222: an oversized result is read by page in the next agent turn,
+    /// which is a new session (and often a new connection) on the project.
+    #[test]
+    fn pm_result_pages_carry_to_the_next_session_of_the_run() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+        );
+        assert_eq!(big["isError"], false, "{big}");
+        session.finish(true).unwrap();
+        drop(session);
+        let mut next = f.session("project");
+        let page = next.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
+        assert_eq!(page["isError"], false, "{page}");
+        // Each page parses on its own: the run of items it holds.
+        let held = &result(&page)["value"];
+        assert_eq!(held["page"], 2, "{page}");
+        assert!(held["value"].as_array().unwrap()[0].as_str().unwrap().starts_with("word "), "{page}");
+        let last = next.call(
+            script::TOOL,
+            json!({"script":"return (pm.result.last() as string[]).length;"}),
+        );
+        assert_eq!(result(&last)["value"], 4000, "{last}");
     }
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
@@ -2447,6 +2737,42 @@ mod tests {
         assert_eq!(v["s1"]["y"], 1440.0, "{v}");
         assert_eq!(v["s2"]["h"], 1080, "{v}");
         assert_eq!(v["s2"]["y"], 600.0, "{v}");
+    }
+
+    /// w221: a variant takes the name it was given (reels came out as
+    /// "Main 2–4" and the project took the variant's name), and remove()
+    /// deletes one composition as one step, never the last.
+    #[test]
+    fn variants_take_their_names_and_remove_deletes_one_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const before = (await pm.project.state()).composition.name;\nconst a = await pm.compositions.variant({ name: 'Reel 1', width: 1080, height: 1920 });\nconst b = await pm.compositions.variant({ name: 'Reel 2' });\nconst names = (await pm.compositions.list()).map((c) => c.name);\nawait pm.compositions.remove(b);\nconst after = (await pm.compositions.list()).map((c) => c.id);\nconst project = (await pm.project.state()).composition.name;\nreturn { before, names, a, b, after, project };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let v = &result(&ran)["value"];
+        let names: Vec<&str> = v["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"Reel 1") && names.contains(&"Reel 2"),
+            "{v}"
+        );
+        assert_eq!(
+            v["project"], v["before"],
+            "the open composition keeps its name: {v}"
+        );
+        let after = v["after"].as_array().unwrap();
+        assert!(after.contains(&v["a"]) && !after.contains(&v["b"]), "{v}");
+        let last = session.call(
+            script::TOOL,
+            json!({"script":"for (const c of await pm.compositions.list()) await pm.compositions.remove(c.id);"}),
+        );
+        assert_eq!(last["isError"], true, "the last composition stays: {last}");
     }
 
     /// Sol #9: audio reads inside pm.compositions.with send compositionId.
@@ -3032,7 +3358,9 @@ mod tests {
         assert!(value["pages"].as_u64().unwrap() >= 5, "{value}");
         assert_eq!(value["outline"]["name"], "IMG_6254", "{value}");
         assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 3000"), "{value}");
-        assert!(value["page1"].as_str().unwrap().len() <= RESULT_PAGE_BYTES);
+        assert!(value["page1"].to_string().len() <= RESULT_PAGE_BYTES + 512);
+        assert_eq!(value["page1"]["value"]["name"], "IMG_6254", "{value}");
+        assert_eq!(value["page1"]["part"], "words", "{value}");
         assert!(out["truncated"].is_null(), "no log was cut: {out}");
         let sliced = session.call(
             script::TOOL,
@@ -3040,27 +3368,58 @@ mod tests {
         );
         assert_eq!(result(&sliced)["value"], 3000, "{sliced}");
         let page = session.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
-        let text = result(&page)["value"].as_str().unwrap().to_owned();
-        assert!(text.contains("hello"), "{page}");
+        let second = &result(&page)["value"];
+        assert_eq!(second["value"]["name"], "IMG_6254", "{page}");
+        assert_eq!(second["value"]["words"][0][0], "hello", "{page}");
         let past = session.call(script::TOOL, json!({"script":"return pm.result.page(99);"}));
         assert_eq!(past["isError"], true, "{past}");
         assert!(result(&past)["error"].as_str().unwrap().contains("page(s)"), "{past}");
-        // A small return keeps the last oversized value readable.
-        session.call(script::TOOL, json!({"script":"return 1;"}));
+        // Every returned value is kept, a small one too (w232: the next
+        // script read undefined after a smaller report), and pages.
+        session.call(script::TOOL, json!({"script":"return { name: 'small', n: 1 };"}));
         let again = session.call(
             script::TOOL,
             json!({"script":"return (pm.result.last() as { name: string }).name;"}),
         );
-        assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
-        // Ending the session clears it.
+        assert_eq!(result(&again)["value"], "small", "{again}");
+        // Reading it (a page, or last) leaves it in place.
+        let one = session.call(script::TOOL, json!({"script":"return pm.result.page(1);"}));
+        assert_eq!(result(&one)["value"]["value"], json!({"name": "small", "n": 1}), "{one}");
+        // A script that returns nothing leaves it.
+        session.call(script::TOOL, json!({"script":"const x = 1;"}));
+        // The next session of the run still reads it (w222: each agent turn
+        // is a new session).
         session.finish(true).unwrap();
         let started = session.call(
             "start_session",
             json!({"prompt":"Next","access":"project","context":"project"}),
         );
         assert_eq!(started["isError"], false, "{started}");
-        let after = session.call(script::TOOL, json!({"script":"return pm.result.last() ?? null;"}));
-        assert_eq!(result(&after)["value"], Value::Null, "{after}");
+        let after = session.call(script::TOOL, json!({"script":"return pm.result.last();"}));
+        assert_eq!(result(&after)["value"], json!({"name":"small","n":1}), "{after}");
+    }
+
+    /// w232: a script whose edits cancel out (layers added and taken away,
+    /// as pm.look.frames' preview overlay does) changed nothing: no Undo
+    /// step, changed: false.
+    #[test]
+    fn edits_that_cancel_out_leave_no_undo_step() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let undo_before = f.host.lock().unwrap().undo_label(&f.project).unwrap();
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const id = await pm.layers.add('solid', { name: 'Preview' });\nawait pm.layers.remove(id);\nreturn 1;","label":"Inspect"}),
+        );
+        let out = result(&ran);
+        assert_eq!(out["changed"], false, "{out}");
+        assert!(out["undo"].is_null(), "{out}");
+        assert_eq!(f.host.lock().unwrap().undo_label(&f.project).unwrap(), undo_before);
+        assert_eq!(f.layers(), 0);
+        // A real change still makes its step.
+        let ran = session.call(script::TOOL, json!({"script":"await pm.layers.add('solid');","label":"Add"}));
+        assert_eq!(result(&ran)["changed"], true, "{ran}");
+        assert_eq!(f.layers(), 1);
     }
 
     /// The engine a test measures with: a speech recording at −19.3 LUFS whose
@@ -3127,6 +3486,7 @@ mod tests {
                 true_peak_db: Some(held),
                 sample_peak_db: Some(held),
                 clipping: false,
+                peak_p95_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
             })
@@ -3192,7 +3552,7 @@ mod tests {
         );
     }
 
-    /// pm.media.words: compact [text, start, end] tuples to the millisecond,
+    /// pm.media.words: compact [i, text, start, end] tuples to the millisecond,
     /// across transcript pages, and the dialogue words of an asset.
     #[test]
     fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
@@ -3206,8 +3566,8 @@ mod tests {
         assert_eq!(
             result(&ran)["value"],
             json!({
-                "w": [["Hello", 0.123, 0.5], ["there", 0.55, 0.988], ["friend", 1.1, 1.667]],
-                "d": [["um", 1.033, 1.467]],
+                "w": [[0, "Hello", 0.123, 0.5], [1, "there", 0.55, 0.988], [2, "friend", 1.1, 1.667]],
+                "d": [[1, "um", 1.033, 1.467]],
             }),
             "{ran}"
         );
@@ -3252,6 +3612,16 @@ mod tests {
         let lufs = limited["integratedLufs"].as_f64().unwrap();
         assert!((lufs + 16.0).abs() <= 0.3, "{limited}");
         assert!(limited["truePeakDb"].as_f64().unwrap() <= -1.0, "{limited}");
+        assert_eq!(limited["reached"], true, "{limited}");
+        // −14 LUFS at −1 dBTP takes more limiting on the transients than the
+        // old 9 dB cap allowed; the body of the speech stays under 4 dB.
+        let louder = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 });"}),
+        );
+        let louder = result(&louder)["value"].clone();
+        assert_eq!(louder["reached"], true, "{louder}");
+        assert!((louder["integratedLufs"].as_f64().unwrap() + 14.0).abs() <= 0.5, "{louder}");
         // The ceiling is the composition's: set_composition turns it off.
         let off = session.call(
             script::TOOL,
@@ -3322,6 +3692,9 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
 
 /// `pm.skills`: list, read and (after the person's OK) learn into the
 /// editing skills, from the one library Aero's `skill` tool also reads.
+/// The most a page of `pm.skills.read([...])` holds: well inside a
+/// script's 16 KB return with whatever else the script returns.
+const SKILL_PAGE: usize = 10 * 1024;
 fn script_skills_call(args: &Value) -> Result<Value> {
     use pm_agents::skills;
     let name = || {
@@ -3335,9 +3708,48 @@ fn script_skills_call(args: &Value) -> Result<Value> {
         Some("list") => Ok(Value::Array(
             skills::library()
                 .into_iter()
-                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name()}))
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name(), "bytes": s.text.len()}))
                 .collect(),
         )),
+        Some("read") if args["names"].is_array() || args["name"] == "all" => {
+            // Several skills, a page at a time, each whole, so a read fits a
+            // script's return (pages of SKILL_PAGE bytes).
+            let all = skills::library();
+            let names: Vec<String> = if args["name"] == "all" {
+                all.iter().map(|s| s.name.to_string()).collect()
+            } else {
+                args["names"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            };
+            let mut pages: Vec<String> = vec![String::new()];
+            for n in &names {
+                let skill = skills::find(n).ok_or_else(|| missing(n))?;
+                let part = format!("# skill: {n}\n\n{}\n\n", skill.text.trim_end());
+                let last = pages.last_mut().unwrap();
+                if !last.is_empty() && last.len() + part.len() > SKILL_PAGE {
+                    pages.push(part);
+                } else {
+                    last.push_str(&part);
+                }
+            }
+            let count = pages.len();
+            let page = args["page"].as_u64().unwrap_or(1).max(1) as usize;
+            let mut text = pages
+                .get(page - 1)
+                .cloned()
+                .ok_or_else(|| Error::invalid(format!("Skill reads have {count} page(s); page {page} is past the last.")))?;
+            if page < count {
+                text.push_str(&format!(
+                    "(page {page} of {count}: the rest with pm.skills.read(names, {{ page: {} }}))\n",
+                    page + 1
+                ));
+            }
+            Ok(json!({"text": text, "page": page, "pages": count}))
+        }
         Some("read") => {
             let n = name()?;
             let skill = skills::find(n).ok_or_else(|| missing(n))?;

@@ -1,0 +1,209 @@
+//! Input of a headless host (`--listen`, `--powermove-mcp`): its stdin, ended
+//! by SIGTERM, SIGINT or SIGHUP as end-of-file ends it.
+//!
+//! Agent harnesses stop the processes they started with SIGTERM (then SIGKILL
+//! a few seconds later), and a terminal's hang-up sends SIGHUP. By default each
+//! killed a host on the spot: its clients' half-finished sessions were never
+//! rolled back and its projects never closed, so the next open asked for
+//! recovery. Here a signal closes the input, and the host takes the path it
+//! takes at end-of-file: clients rolled back, exports drained, projects closed.
+use std::io::Read;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+static STOP: std::sync::OnceLock<mpsc::SyncSender<Option<Vec<u8>>>> = std::sync::OnceLock::new();
+
+/// How long a signalled host has to close before it ends anyway (a script
+/// holding the host, or an export, can outlast the signal's sender).
+const CLOSE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Call first in `main`: TERM, INT and HUP go to one thread, which logs who
+/// sent them and closes the input. A process that never takes
+/// [`stdin`] (a client proxy) still ends at once, as before.
+pub fn route_signals() {
+    crate::platform::ignore_user_signals();
+    // A handler that notes the signal and who sent it (`si_pid`, w227: an
+    // eval host got TERM mid-run and nothing said from where) and wakes the
+    // thread below through a pipe; everything else happens on that thread.
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: a plain pipe; the handler below only writes one byte to it.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    WAKE.store(fds[1], Ordering::SeqCst);
+    // SAFETY: installs an async-signal-safe handler (atomics and write(2)).
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_signal as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    let read = fds[0];
+    let _ = std::thread::Builder::new()
+        .name("pm-host-signals".into())
+        .spawn(move || {
+            let mut heard = false;
+            loop {
+                let mut byte = 0u8;
+                // SAFETY: reads one byte from the pipe made above.
+                let n = unsafe { libc::read(read, (&raw mut byte).cast(), 1) };
+                if n != 1 {
+                    continue;
+                }
+                let signal = SIGNAL.load(Ordering::SeqCst);
+                let sender = SENDER.load(Ordering::SeqCst);
+                // A second signal, or nothing to close: end now.
+                let Some(stop) = STOP.get().filter(|_| !heard) else {
+                    eprintln!(
+                        "Powermove host: signal {signal} from {}; ending now",
+                        who(sender)
+                    );
+                    crate::quit_limit::stop_jobs_and_exit(0);
+                };
+                heard = true;
+                eprintln!(
+                    "Powermove host: signal {signal} from {}, closing its projects",
+                    who(sender)
+                );
+                let _ = stop.try_send(None);
+                std::thread::spawn(|| {
+                    std::thread::sleep(CLOSE_LIMIT);
+                    eprintln!("Powermove host: still closing after {CLOSE_LIMIT:?}; ending");
+                    crate::quit_limit::stop_jobs_and_exit(1);
+                });
+            }
+        });
+}
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SENDER: AtomicI32 = AtomicI32::new(0);
+extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the kernel passes a valid siginfo for an SA_SIGINFO handler.
+    let pid = if info.is_null() {
+        0
+    } else {
+        unsafe { (*info).si_pid }
+    };
+    SIGNAL.store(signal, Ordering::SeqCst);
+    SENDER.store(pid, Ordering::SeqCst);
+    let byte = 1u8;
+    // SAFETY: write(2) is async-signal-safe; the pipe outlives the process.
+    unsafe { libc::write(WAKE.load(Ordering::SeqCst), (&raw const byte).cast(), 1) };
+}
+/// "pid 123 (/path/of/it, parent 45)" for a signal's sender, as far as it
+/// can still be read.
+fn who(pid: libc::c_int) -> String {
+    if pid <= 0 {
+        return "an unknown sender (the kernel or a terminal)".into();
+    }
+    let mut path = [0u8; 4096];
+    // SAFETY: proc_pidpath writes at most the buffer's length.
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let name = if n > 0 {
+        String::from_utf8_lossy(&path[..n as usize]).into_owned()
+    } else {
+        "gone".into()
+    };
+    // SAFETY: a plain struct out-parameter for proc_pidinfo.
+    let parent = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size)
+            .then_some(info.pbi_ppid)
+    };
+    match parent {
+        Some(ppid) => format!("pid {pid} ({name}, parent {ppid})"),
+        None => format!("pid {pid} ({name})"),
+    }
+}
+
+/// The host's stdin. It reads as end-of-file once stdin ends or a signal
+/// [`route_signals`] waits for arrives.
+pub fn stdin() -> std::io::BufReader<Input> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    let forward = tx.clone();
+    // One input per process: a second would never see the signal.
+    let _ = STOP.set(tx);
+    let _ = std::thread::Builder::new()
+        .name("pm-host-stdin".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                let mut chunk = vec![0; 64 * 1024];
+                match stdin.read(&mut chunk) {
+                    Ok(0) | Err(_) => {
+                        let _ = forward.send(None);
+                        return;
+                    }
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        if forward.send(Some(chunk)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    std::io::BufReader::new(Input {
+        chunks: rx,
+        chunk: Vec::new(),
+        at: 0,
+        ended: false,
+    })
+}
+
+pub struct Input {
+    chunks: mpsc::Receiver<Option<Vec<u8>>>,
+    chunk: Vec<u8>,
+    at: usize,
+    ended: bool,
+}
+impl Read for Input {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.chunk.len() {
+            if self.ended {
+                return Ok(0);
+            }
+            match self.chunks.recv() {
+                Ok(Some(chunk)) => {
+                    self.chunk = chunk;
+                    self.at = 0;
+                }
+                Ok(None) | Err(_) => self.ended = true,
+            }
+        }
+        let n = out.len().min(self.chunk.len() - self.at);
+        out[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+
+    #[test]
+    fn a_stop_reads_as_end_of_file_after_what_came_before() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut input = std::io::BufReader::new(Input {
+            chunks: rx,
+            chunk: Vec::new(),
+            at: 0,
+            ended: false,
+        });
+        tx.send(Some(b"{\"a\":1}\n{\"b\"".to_vec())).unwrap();
+        tx.send(Some(b":2}\n".to_vec())).unwrap();
+        tx.send(None).unwrap();
+        tx.send(Some(b"after\n".to_vec())).unwrap();
+        let lines: Vec<String> = (&mut input).lines().map(Result::unwrap).collect();
+        assert_eq!(lines, ["{\"a\":1}", "{\"b\":2}"]);
+        let mut rest = String::new();
+        assert_eq!(input.read_line(&mut rest).unwrap(), 0);
+    }
+}

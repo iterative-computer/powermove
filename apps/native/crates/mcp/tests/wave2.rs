@@ -260,12 +260,14 @@ fn video_rejects_unsafe_edits_without_partial_work() {
     f.seed_video(&mut s);
     for args in [
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":0,"end":8}),
+        // Past the media a trim stops at its edge with a note (PM-769);
+        // past the composition it is refused.
+        json!({"operation":"trim","layerId":"clip","start":1,"end":999}),
         json!({"operation":"speed","layerId":"clip","speed":2}),
         json!({"operation":"slip","layerId":"clip","sourceIn":29}),
-        // A fade on a clip's own sound still needs separated audio; its
-        // gain is set in place (w188, cut.rs).
-        json!({"operation":"audio","layerId":"clip","fadeIn":1}),
+        // A fade on a clip's own sound longer than the clip (fades and
+        // gain are set in place: cut.rs).
+        json!({"operation":"audio","layerId":"clip","fadeIn":999}),
         json!({"operation":"insert","assetId":"a","from":19,"duration":2}),
     ] {
         let before = f.read();

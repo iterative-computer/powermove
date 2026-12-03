@@ -215,8 +215,11 @@ fn the_overview_example_type_checks() {
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());
-    // Main was already at 16.1k before pm.ui (w216) added its ~0.5k.
-    assert!(text.len() < 17_000, "{}", text.len());
+    // Main was already at 16.1k before pm.ui (w216) added its ~0.5k, and
+    // at 16.95k before pm.look.join and pm.captions.fit / corrections (w232),
+    // and under 17.2k before pm.cuts.held / dismiss and
+    // pm.media.assignSpeaker (w233).
+    assert!(text.len() < 17_500, "{}", text.len());
     for expected in [
         "Color:",
         "colorWheels — Lift",
@@ -225,6 +228,8 @@ fn the_overview_is_short_and_names_the_catalog() {
         "Transitions:",
         "Caption presets:",
         "await pm.media.understand()",
+        "pm.skills:",
+        "pm.skills.read(\"dialogue-pass\")",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
@@ -326,4 +331,20 @@ fn every_pm_call_a_skill_names_is_declared() {
         }
     }
     assert!(checked > 40, "{checked} calls checked");
+}
+
+/// Every documented name is a topic: a namespace, a function or a type.
+#[test]
+fn types_take_any_declared_name() {
+    for (name, expected) in [
+        ("skills", "function read(name: string | string[], options?: SkillPage): string;"),
+        ("review", "function review("),
+        ("pm.cuts", "function restore(id: CutId)"),
+        ("TightenOptions", "interface TightenOptions"),
+        ("timeline.tighten", "function tighten(clip: LayerId"),
+    ] {
+        let text = topic(&builtin(), name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(text.contains(expected), "{name}\n{text}");
+    }
+    assert!(topic(&builtin(), "nosuchthing").is_err());
 }

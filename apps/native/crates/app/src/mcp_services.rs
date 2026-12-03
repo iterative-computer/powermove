@@ -673,7 +673,7 @@ pub fn headless(
                 shared.connect()
             })?;
             let result = pm_mcp::aero_rpc::serve(
-                std::io::BufReader::new(std::io::stdin()),
+                crate::headless_input::stdin(),
                 std::io::stdout().lock(),
                 tools.automation.clone(),
                 profile,
@@ -689,8 +689,12 @@ pub fn headless(
         if launch.is_some() {
             session.start_eager(launch)?;
         }
-        pm_mcp::transport::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock(), session)
-            .map_err(Into::into)
+        pm_mcp::transport::serve_stdio(
+            crate::headless_input::stdin(),
+            std::io::stdout().lock(),
+            session,
+        )
+        .map_err(Into::into)
     })
 }
 struct ProjectExtensions {
@@ -2320,6 +2324,45 @@ impl MediaRegistry for EngineJobs {
         }
     }
 }
+
+/// A media file's peak envelope and loudness blocks, decoded once and kept
+/// (the last few files, keyed by file, size, change time, streams and
+/// timing): every waveform read of the same media slices them instead of
+/// decoding the whole file again (w227: up to 4.6 s a read in a reel pass).
+type Measured = Arc<(Vec<f64>, f64, pm_audio::loudness::Blocks)>;
+fn measured_audio(
+    path: &std::path::Path,
+    streams: &[Option<usize>],
+    timing: pm_media::clip::ClipTiming,
+    buckets: f64,
+) -> Result<Measured> {
+    static KEPT: Mutex<Vec<(String, Measured)>> = Mutex::new(Vec::new());
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let key = format!("{path:?}|{stamp:?}|{streams:?}|{timing:?}|{buckets}");
+    if let Some((_, hit)) = KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return Ok(hit.clone());
+    }
+    let (envelope, rate) = pm_audio::waveform::clip_envelope(path, streams, timing, buckets)
+        .map_err(|_| Error::invalid("This media has no audio."))?;
+    let blocks = pm_audio::loudness::clip_blocks(path, streams, timing)
+        .map_err(|_| Error::invalid("This media has no audio."))?;
+    let measured: Measured = Arc::new((envelope.into_iter().map(f64::from).collect(), rate, blocks));
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    if kept.len() >= 6 {
+        kept.remove(0);
+    }
+    kept.push((key, measured.clone()));
+    Ok(measured)
+}
+
 impl EngineHook for EngineJobs {
     fn prepare_definitions(&self, project: &str, document: u64, revision: u64) -> Result<()> {
         let published = self
@@ -2826,12 +2869,84 @@ impl EngineHook for EngineJobs {
             distinct_states: states.len(),
         })
     }
+    /// The picture's change between two source moments: small frames, the
+    /// mean absolute difference of their 8×8 luma grids (0–1). A still shot
+    /// (a ceiling, a slide) reads near 0; a face or subject that moved, more.
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> Result<Vec<f64>> {
+        let times: Vec<f64> = r.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let frames = self.source_frames(&r.request, &times, (64, 36))?;
+        let grid = |(pixels, w, h): &Rgba| -> Vec<f64> {
+            let (w, h) = (*w as usize, *h as usize);
+            let mut sum = vec![0f64; 64];
+            let mut n = vec![0f64; 64];
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x) * 4;
+                    let Some(p) = pixels.get(at..at + 3) else { continue };
+                    let cell = (y * 8 / h.max(1)) * 8 + x * 8 / w.max(1);
+                    sum[cell] += (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
+                    n[cell] += 1.;
+                }
+            }
+            sum.iter().zip(&n).map(|(s, c)| s / c.max(1.)).collect()
+        };
+        if frames.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        Ok(frames
+            .chunks(2)
+            .map(|pair| {
+                let (a, b) = (grid(&pair[0]), grid(&pair[1]));
+                a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f64>() / 64.
+            })
+            .collect())
+    }
+    /// Each pair in full (w236): the change as `compare_frames` reads it,
+    /// the slide that best lines the two small pictures up (within 4 px of
+    /// 64×36), and each side's faces read at the source's aspect.
+    fn compare_pictures(
+        &self,
+        r: &pm_mcp::media_tools::CompareRequest,
+    ) -> Result<Vec<pm_mcp::media_tools::PictureCompare>> {
+        let changes = self.compare_frames(r)?;
+        let times: Vec<f64> = r.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let small = self.source_frames(&r.request, &times, (64, 36))?;
+        let (w, h) = r.size.unwrap_or((16., 9.));
+        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
+        let face_size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
+        let big = self.source_frames(&r.request, &times, face_size)?;
+        if small.len() != times.len() || big.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        Ok(changes
+            .into_iter()
+            .enumerate()
+            .map(|(i, change)| pm_mcp::media_tools::PictureCompare {
+                change,
+                shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
+                faces: [
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i])),
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])),
+                ],
+            })
+            .collect())
+    }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         self.source_frames(&request.request, &times, (request.width, request.height))?
             .iter()
             .map(|(pixels, w, h)| image(pixels, *w, *h))
             .collect()
+    }
+    fn insets(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::insets::detect(&frames))
+    }
+    fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::faces::detect(&frames))
     }
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
@@ -2890,14 +3005,9 @@ impl EngineHook for EngineJobs {
         if streams.is_empty() {
             return Err(Error::invalid("This media's audio streams are all off."));
         }
-        let (envelope, rate) = pm_audio::waveform::clip_envelope(
-            &path,
-            &streams,
-            pm_audio::graph::clip_timing(record),
-            BUCKETS_PER_SECOND,
-        )
-        .map_err(|_| Error::invalid("This media has no audio."))?;
-        let envelope: Vec<f64> = envelope.into_iter().map(f64::from).collect();
+        let timing = pm_audio::graph::clip_timing(record);
+        let measured = measured_audio(&path, &streams, timing, BUCKETS_PER_SECOND)?;
+        let (envelope, rate, blocks) = (&measured.0, measured.1, &measured.2);
         let bucket_at = |time: f64| ((time * rate) as usize).min(envelope.len());
         let span = &envelope[bucket_at(request.start)..bucket_at(request.end)];
         let peak = span.iter().copied().fold(0., f64::max);
@@ -2935,9 +3045,6 @@ impl EngineHook for EngineJobs {
         };
         // Programme loudness of the same window, as a mixer reads it
         // (BS.1770 gated integrated loudness and loudness range).
-        let blocks =
-            pm_audio::loudness::clip_blocks(&path, &streams, pm_audio::graph::clip_timing(record))
-                .map_err(|_| Error::invalid("This media has no audio."))?;
         let measured = blocks.loudness(
             (request.start * 10.).floor().max(0.) as usize,
             (request.end * 10.).ceil().max(0.) as usize,
@@ -3012,6 +3119,7 @@ impl EngineHook for EngineJobs {
                     true_peak_db: None,
                     sample_peak_db: None,
                     clipping: false,
+                    peak_p95_db: None,
                     master_gain,
                     errors: vec![],
                 });
@@ -3036,6 +3144,7 @@ impl EngineHook for EngineJobs {
                 true_peak_db: measured.true_peak_db,
                 sample_peak_db: measured.sample_peak_db,
                 clipping: measured.clipping,
+                peak_p95_db: measured.peak_p95_db,
                 master_gain,
                 errors,
             })
@@ -3046,6 +3155,39 @@ impl EngineHook for EngineJobs {
 }
 
 pub(crate) type Rgba = (Vec<u8>, u32, u32);
+
+/// How far one small picture slid to the next: the whole-pixel slide (within
+/// 4 px) with the least mean luma difference over the overlap, as a share of
+/// the frame (w236). A still shot reads 0; a jump cut on a handheld or a
+/// lean, more.
+pub(crate) fn picture_shift(a: &Rgba, b: &Rgba) -> f64 {
+    let (w, h) = (a.1 as i64, a.2 as i64);
+    if w == 0 || h == 0 || (b.1, b.2) != (a.1, a.2) {
+        return 0.;
+    }
+    let luma = |p: &[u8], x: i64, y: i64| -> f64 {
+        let at = ((y * w + x) * 4) as usize;
+        p.get(at..at + 3).map_or(0., |c| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
+    };
+    let mut best = (f64::INFINITY, 0.);
+    for dy in -4i64..=4 {
+        for dx in -4i64..=4 {
+            let (mut sum, mut n) = (0f64, 0f64);
+            for y in dy.max(0)..(h + dy.min(0)) {
+                for x in dx.max(0)..(w + dx.min(0)) {
+                    sum += (luma(&a.0, x - dx, y - dy) - luma(&b.0, x, y)).abs();
+                    n += 1.;
+                }
+            }
+            let mad = sum / n.max(1.);
+            let far = ((dx as f64 / w as f64).powi(2) + (dy as f64 / h as f64).powi(2)).sqrt();
+            if mad < best.0 - 1e-9 || ((mad - best.0).abs() <= 1e-9 && far < best.1) {
+                best = (mad, far);
+            }
+        }
+    }
+    best.1
+}
 pub(crate) fn png(pixels: &[u8], width: u32, height: u32) -> AnyResult<Vec<u8>> {
     let mut bytes = vec![];
     let mut encoder = ::png::Encoder::new(&mut bytes, width, height);
@@ -3301,6 +3443,25 @@ fn decibels(level: f64) -> f64 {
 mod tests {
     use super::*;
     use pm_engine_service::resources::ResourceSnapshot;
+
+    /// A picture slid 2 px right reads as a 2/64 slide; the same picture as 0 (w236).
+    #[test]
+    fn picture_shift_finds_the_slide_between_two_frames() {
+        let (w, h) = (64u32, 36u32);
+        let px = |dx: i64| -> Rgba {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    let at = ((y * w as i64 + x) * 4) as usize;
+                    let g = (((x - dx).rem_euclid(64) * 37 + y * 11) % 200) as u8;
+                    v[at..at + 3].copy_from_slice(&[g, g, g]);
+                }
+            }
+            (v, w, h)
+        };
+        assert_eq!(picture_shift(&px(0), &px(0)), 0.);
+        assert!((picture_shift(&px(0), &px(2)) - 2. / 64.).abs() < 1e-9);
+    }
 
     /// Every Export sheet option an agent gives reaches the export as the
     /// sheet sets it; absent ones keep today's defaults.

@@ -448,8 +448,9 @@ impl<'d> Walk<'_, 'd> {
                     }
                     let remap = node::member(d, "timeRemap");
                     let dynamic = on_animated
-                        || animated(node::member(d, "audioGain"))
-                        || animated(node::member(d, "audioMuted"));
+                        || ["audioGain", "audioMuted", "audioFadeIn", "audioFadeOut"]
+                            .iter()
+                            .any(|k| animated(node::member(d, k)));
                     let linear = !(node::truthy(remap) || node::is_property(remap))
                         && static_number(node::member(d, "trim")).is_some()
                         && unit_speed(node::member(d, "speed"));
@@ -1068,6 +1069,8 @@ impl VoicePlan {
                     if field(ev, "audioMuted")? == JsValue::Bool(true) {
                         out.active = false;
                     }
+                    out.fade_in = finite(&field(ev, "audioFadeIn")?, 0.0).max(0.0);
+                    out.fade_out = finite(&field(ev, "audioFadeOut")?, 0.0).max(0.0);
                 }
             }
             out.source_time = match self.offset {

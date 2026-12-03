@@ -13,8 +13,8 @@ use std::{
 pub(crate) mod hold;
 pub(crate) mod script;
 pub(crate) use script::{
-    FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE,
-    UI as SCRIPT_UI,
+    CARD as SCRIPT_CARD, FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, SKILLS as SCRIPT_SKILLS,
+    STATE as SCRIPT_STATE, UI as SCRIPT_UI,
 };
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
@@ -87,6 +87,11 @@ pub(crate) fn on_the_persons_view(command: &str) -> bool {
 /// App commands an in-app agent runs on its own: the parts of the app it
 /// owns outright (the keymap, as Settings › Shortcuts writes it).
 pub(crate) const AGENT_UI_COMMANDS: &[&str] = &["shortcuts"];
+/// Where a session's `pm.state` is kept between sessions: its project and
+/// the in-app agent run it belongs to (none for an external client).
+fn state_key(project: &str, run: Option<&str>) -> String {
+    format!("{project}\u{0}{}", run.unwrap_or_default())
+}
 /// The run (and its MCP access, "editor" or "project") a grant token names.
 fn agent(token: Option<&str>, host: &Automation) -> Option<(String, String)> {
     (host.agent_grants.as_ref()?)(token?)
@@ -179,6 +184,9 @@ pub struct McpSession {
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by the transport when this connection's client is gone mid-call:
+    /// its script halts and rolls back (w223).
+    connection_lost: Arc<std::sync::atomic::AtomicBool>,
     /// While a script starts a parallel read: the media and speech tools
     /// hand back their work in `deferred` (checked and prepared, not run).
     pub(crate) defer_reads: bool,
@@ -301,6 +309,7 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
@@ -437,6 +446,10 @@ impl McpSession {
                     .is_some_and(|grants| grants(token).is_none())
             })
         })
+    }
+    /// See [`crate::transport::ToolConnection::lost_flag`].
+    pub fn connection_lost(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.connection_lost.clone()
     }
     fn script_halted(&self) -> bool {
         self.script_halt
@@ -1926,7 +1939,7 @@ impl McpSession {
                 })
             }
             "save_project" => host.save_project(&id),
-            "export_project" => host.export_project(&id),
+            "export_project" => host.export_project_named(&id, args["name"].as_str()),
             "apply_commands" | "edit_layer_strips" | "edit_video" | "edit_3d" => {
                 let expected = self.aero_revision.unwrap_or_else(|| {
                     session.transaction.as_ref().map_or(session.baseline, |t| t.revision)
@@ -1997,41 +2010,86 @@ impl McpSession {
                     let gate = (args["operation"] == "cut")
                         .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
                         .flatten();
+                    // Every range held: nothing changes, and the answer says
+                    // why for each (a held range is an outcome, not a failure).
                     if let Some(gate) = &gate
                         && gate["ranges"].as_array().is_some_and(|r| r.is_empty())
                     {
-                        return Err(Error::invalid(format!(
-                            "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s. held: {}",
-                            gate["held"]
-                        )));
-                    }
-                    // Without the gate a cut removes exactly the ranges asked
-                    // (PM-768: the app's transcript words once grew cuts).
-                    let cut = gate.as_ref().map(|gate| {
-                        let mut with = args.clone();
-                        with["ranges"] = gate["ranges"].clone();
-                        // Each gated range keeps its note (kind, reason,
-                        // words) for the cut's record.
-                        if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
-                            with["notes"] = notes;
-                        }
-                        with["words"] = json!([]);
-                        with
-                    });
-                    let mut plan = crate::video::plan(
-                        &p,
-                        &id,
-                        cut.as_ref().unwrap_or(args),
-                        host.media_registry.as_deref(),
-                    )?;
-                    if let Some(gate) = gate {
-                        for key in ["snapped", "held"] {
-                            if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
-                                plan.clip[key] = gate[key].clone();
+                        Some(crate::video::Plan {
+                            body: crate::media::body(&p, &p)?,
+                            clip: json!({"layerId": args["layerId"], "pieceIds": [args["layerId"]], "cut": [],
+                                "removedSeconds": 0, "cutIds": [], "compositionDuration": p["dur"],
+                                "held": gate["held"], "snapped": gate.get("snapped").cloned().unwrap_or(json!([])),
+                                "alternatives": gate.get("alternatives").cloned().unwrap_or(json!([])),
+                                "edges": gate.get("edges").cloned().unwrap_or(json!([])),
+                                "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
+                        })
+                    } else {
+                        // Without the gate a cut removes exactly the ranges asked
+                        // (PM-768: the app's transcript words once grew cuts).
+                        let cut = gate.as_ref().map(|gate| {
+                            let mut with = args.clone();
+                            // Inside the clip: an edge the gate put on a word
+                            // that starts before the clip (or ends after it)
+                            // stops at the clip's edge (w230: a reel whose
+                            // first word was cut failed the whole batch).
+                            let clip = p["layers"]
+                                .as_array()
+                                .and_then(|ls| ls.iter().find(|l| l["id"] == args["layerId"]));
+                            let from = clip.and_then(|l| l["from"].as_f64()).unwrap_or(f64::NEG_INFINITY);
+                            let end = clip
+                                .and_then(|l| Some(l["from"].as_f64()? + l["dur"].as_f64()?))
+                                .unwrap_or(f64::INFINITY);
+                            // The gate says which note each of its ranges
+                            // goes with (a restart's winning candidate has its
+                            // own words); else by overlap.
+                            let given = gate["notes"].as_array().filter(|n| Some(n.len()) == gate["ranges"].as_array().map(Vec::len));
+                            let (mut inside, mut inside_notes) = (vec![], vec![]);
+                            for (i, r) in gate["ranges"].as_array().into_iter().flatten().enumerate() {
+                                let (Some(a), Some(b)) = (r[0].as_f64(), r[1].as_f64()) else { continue };
+                                let (a, b) = (a.max(from), b.min(end));
+                                if b > a {
+                                    inside.push(json!([a, b]));
+                                    if let Some(n) = given {
+                                        inside_notes.push(n[i].clone());
+                                    }
+                                }
+                            }
+                            with["ranges"] = json!(inside);
+                            // Each gated range keeps its note (kind, reason,
+                            // words) for the cut's record.
+                            let source = match given {
+                                Some(_) => json!({"ranges": with["ranges"], "notes": inside_notes, "words": args["words"]}),
+                                None => args.clone(),
+                            };
+                            if let Some(notes) = crate::cut_review::realign(&source, &with["ranges"]) {
+                                with["notes"] = notes;
+                            }
+                            with["words"] = json!([]);
+                            // …but they still choose the whole frame each
+                            // piece ends on (a piece never runs into a word
+                            // its cut takes when stopping a frame earlier
+                            // clips nothing it keeps).
+                            with["roundWords"] = args["words"].clone();
+                            // Edges at a tight join's dip get its crossfade.
+                            with["tight"] = gate["tight"].clone();
+                            with
+                        });
+                        let mut plan = crate::video::plan(
+                            &p,
+                            &id,
+                            cut.as_ref().unwrap_or(args),
+                            host.media_registry.as_deref(),
+                        )?;
+                        if let Some(gate) = gate {
+                            for key in ["snapped", "held", "edges", "sameWord", "alternatives"] {
+                                if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                    plan.clip[key] = gate[key].clone();
+                                }
                             }
                         }
+                        Some(plan)
                     }
-                    Some(plan)
                 } else {
                     None
                 };
@@ -2488,8 +2546,18 @@ impl McpSession {
         }
         let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
-        self.script_state.clear();
-        self.script_overflow = None;
+        // pm.state carries over from this project's earlier sessions in the
+        // same agent run (an external client's turns are one run each per
+        // project while the host has it): agents run many scripts across turns.
+        let owner = agent(self.agent_token.as_deref(), &host).map(|(run, _)| run);
+        self.script_state = project
+            .as_deref()
+            .and_then(|id| host.script_state(&state_key(id, owner.as_deref())))
+            .unwrap_or_default();
+        // So is the last result too big to hand back (pm.result.page).
+        self.script_overflow = project
+            .as_deref()
+            .and_then(|id| host.script_overflow(&state_key(id, owner.as_deref())));
         self.active = Some(Active {
             project,
             document,
@@ -2526,7 +2594,14 @@ impl McpSession {
             );
         }
         self.panel_lease = None;
-        self.script_state.clear();
+        let state = std::mem::take(&mut self.script_state);
+        if let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.keep_script_state(state_key(id, active.owner.as_deref()), state);
+            host.keep_script_overflow(state_key(id, active.owner.as_deref()), self.script_overflow.take());
+        }
         self.script_overflow = None;
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));

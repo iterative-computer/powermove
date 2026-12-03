@@ -24,14 +24,17 @@
       "note": "You can also pass an export jobId as taskId to request cancellation. Read export_status to confirm a terminal outcome."
     },
     "edit_video": {
-      "note": "cut removes several ranges of one clip in a single edit and one Undo: {operation:\"cut\", layerId, ranges:[[start,end],...]} in composition seconds (the times media_waveform compositionSilences and transcribe_media with layerId return). Ranges closer than a frame merge; a range outside the clip is refused. The kept pieces close up (ripple) and every later layer moves back by the time cut before it; a clip that reached the composition's end shortens the composition. An edge inside a word moves to the word's edge, from words ([text,start,end] or [start,end]) or, when none are given, a finished transcript of the clip. Every cut is recorded (kind, reason, words, check) on the piece beside its join; restore_cut {cutId} puts one back as its own Undo. record_cut {layerId, notes:[{kind, reason}]} records a cut made by hand (split, trim) at the join where layerId begins.",
+      "note": "cut removes several ranges of one clip in a single edit and one Undo: {operation:\"cut\", layerId, ranges:[[start,end],...]} in composition seconds (the times media_waveform compositionSilences and transcribe_media with layerId return). Ranges closer than a frame merge; a range outside the clip is refused. The kept pieces close up (ripple) and every later layer moves back by the time cut before it; a clip that reached the composition's end shortens the composition. An edge inside a word moves to the word's edge, from words ([text,start,end] or [start,end]) or, when none are given, a finished transcript of the clip. Every cut is recorded (kind, reason, words, check) on the piece beside its join; restore_cut {cutId} puts one back as its own Undo. record_cut {layerId, notes:[{kind, reason}]} records a cut made by hand (split, trim) at the join where layerId begins. hold {layerId, items} keeps cuts that were held (not cut) in the project; settle_held {heldIds} takes them out. assign_speaker {assetId, assign:{start, end, speaker}} corrects who says a stretch of the media's words.",
       "properties": {
-        "operation": { "type": "string", "enum": ["insert", "split", "trim", "move", "speed", "remove", "separate_audio", "audio", "slip", "cut", "restore_cut", "keep_cuts", "record_cut"] },
+        "operation": { "type": "string", "enum": ["insert", "split", "trim", "move", "speed", "remove", "separate_audio", "audio", "slip", "cut", "restore_cut", "keep_cuts", "record_cut", "hold", "settle_held", "assign_speaker"] },
         "ranges": { "type": "array", "minItems": 1, "maxItems": 2000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: [start, end] composition-second ranges to remove from the clip." },
         "words": { "type": "array", "maxItems": 20000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: word spans ([text, start, end] or [start, end], composition seconds) no cut edge may fall inside." },
         "notes": { "type": "array", "maxItems": 2000, "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["pause", "filler", "retake", "aside", "other"] }, "reason": { "type": "string", "maxLength": 300 }, "words": { "type": "string", "maxLength": 2000 }, "check": { "type": "string", "enum": ["unsure", "creative"] } } }, "description": "cut: one note per range, in order: its kind, a one-line reason, the words it removes, and check (\"unsure\" or \"creative\") when a person should look. Recorded on the cut for review, Keep and Restore." },
         "cutId": { "type": "string", "description": "restore_cut: the cut to put back (one Undo), from get_timeline {cuts:true}." },
-        "cutIds": { "type": "array", "maxItems": 2000, "items": { "type": "string" }, "description": "keep_cuts: the cuts a person reviewed and kept." }
+        "cutIds": { "type": "array", "maxItems": 2000, "items": { "type": "string" }, "description": "keep_cuts: the cuts a person reviewed and kept." },
+        "items": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "object" }, "description": "hold: cuts held for review (kind, reason, text, words, source [start, end] media seconds, why, options), kept on the clip layerId until settled; get_timeline {cuts:true} lists them as held." },
+        "heldIds": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "string" }, "description": "settle_held: the held cuts settled or dismissed." },
+        "assign": { "type": "object", "properties": { "start": { "type": "number" }, "end": { "type": "number" }, "speaker": { "type": "integer", "minimum": 0, "maximum": 7 }, "text": { "type": "string", "maxLength": 2000 } }, "required": ["start", "end", "speaker"], "description": "assign_speaker {assetId, assign}: the words of assetId whose middle falls in [start, end] (media seconds) are said by speaker; kept with the media and applied to its dialogue read." }
       }
     },
     "get_timeline": {
@@ -45,7 +48,8 @@
         "query": { "type": "string", "minLength": 1, "maxLength": 200 },
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
         "output": { "type": "boolean" },
-        "perceive": { "type": "string", "enum": ["dialogue", "joins"] }
+        "perceive": { "type": "string", "enum": ["dialogue", "joins"] },
+        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }, "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."}
       }
     },
     "media_waveform": {

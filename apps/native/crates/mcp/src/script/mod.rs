@@ -71,6 +71,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_UI.to_owned());
     tools.push(crate::control_plane::CONTROL.to_owned());
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
+    tools.push(crate::session::SCRIPT_CARD.to_owned());
     tools
 }
 
@@ -306,15 +307,6 @@ pub fn overview(registry: &Registry) -> String {
         if trimmed.contains(": NotYetBuilt<") {
             continue;
         }
-        // pm.skills is taught by every agent's shared instructions (their
-        // one-line skills index), so the overview leaves it out.
-        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
-            continue;
-        }
-        if trimmed == "namespace skills {" {
-            namespace = "skills".into();
-            continue;
-        }
         if let Some(name) = trimmed
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
@@ -487,12 +479,61 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         .into_iter()
         .find(|(n, _)| *n == name)
         .map(|(_, body)| body.to_owned())
+        .or_else(|| member(name.strip_prefix("pm.").unwrap_or(name)))
         .ok_or_else(|| {
             format!(
-                "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>.",
+                "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>, or any pm namespace, function or type by name (skills, review, cuts, TightenOptions).",
                 topics().join(", ")
             )
         })
+}
+
+/// A namespace, function or type declared in api.d.ts, by name ("skills",
+/// "review", "timeline.tighten", "TightenOptions"): its declaration with the
+/// doc comment above it.
+fn member(name: &str) -> Option<String> {
+    let last = name.rsplit('.').next().filter(|n| !n.is_empty())?;
+    let lines: Vec<&str> = API_DTS.lines().collect();
+    let starts = |t: &str| {
+        t.strip_prefix("namespace ")
+            .or_else(|| t.strip_prefix("function "))
+            .or_else(|| t.strip_prefix("interface "))
+            .or_else(|| t.strip_prefix("type "))
+            .or_else(|| t.strip_prefix("const "))
+            .is_some_and(|r| {
+                r.starts_with(last) && r[last.len()..].starts_with([' ', '(', '<', ':', '{', '='])
+            })
+    };
+    let mut out = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        if !starts(line.trim()) {
+            continue;
+        }
+        // The doc comment right above.
+        let mut top = i;
+        while top > 0 && {
+            let t = lines[top - 1].trim();
+            t.starts_with("/**")
+                || t.starts_with('*')
+                || t.starts_with("//") && !t.starts_with("// #topic")
+        } {
+            top -= 1;
+        }
+        // A namespace or an interface runs to its closing brace.
+        let mut end = i;
+        if line.trim_end().ends_with('{') {
+            let indent = line.len() - line.trim_start().len();
+            while end + 1 < lines.len() {
+                end += 1;
+                let l = lines[end];
+                if l.trim_start().starts_with('}') && l.len() - l.trim_start().len() == indent {
+                    break;
+                }
+            }
+        }
+        out.push(lines[top..=end].join("\n"));
+    }
+    (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
 /// Every named topic.
@@ -589,7 +630,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "Edit and read the project by running one TypeScript script against the typed `pm` API: the main way to make any change (cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, markers, media, exports, extensions, panels). \
              The script is type-checked in strict mode first: a wrong name, id kind or parameter is reported with the valid options and nothing runs. \
              Call with types: [\"overview\"] once to read every pm function and the full installed catalog ({effect_count} effects, {transition_count} transitions, caption/ease presets, layer types); drill in with types: [\"effect:<id>\"], a namespace, or [\"roadmap\"]. \
-             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps small per-session notes; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
+             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps small notes across this run's scripts and sessions; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
              Everything the script changes is one Undo step; on a runtime error, timeout or refusal its changes roll back atomically by default (pass keepPartial: true to keep earlier changes). \
              Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, 16 KB of output."
         ),

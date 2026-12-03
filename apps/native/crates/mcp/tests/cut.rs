@@ -189,6 +189,38 @@ fn a_cut_at_the_end_shortens_the_composition_and_outside_ranges_are_refused() {
     assert_eq!(timing(&f.layer("clip")), (10., 2., 1.));
 }
 
+/// Less than a frame past the clip's end (a composition duration rounded
+/// from 337.90457 to 337.905) is the end: the cut clamps it, and a trim to
+/// a duration read from the media clamps the same way (PM-769, w221).
+#[test]
+fn sub_frame_overshoot_at_the_ends_is_clamped_for_cut_and_trim() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 10., 10.);
+    let cut = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[18,20.0004]]}),
+    ));
+    assert_eq!(cut["clip"]["compositionDuration"], 18.0, "{cut}");
+    // The clip shows source 0–8 now; the media lasts 30 s. Trim its end to
+    // a hair past the composition's end.
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"trim","layerId":"clip","start":9.9998,"end":18.0003}),
+    ));
+    let (from, dur, _) = timing(&f.layer("clip"));
+    assert!(
+        (from - 10.).abs() < 1e-9 && (dur - 8.).abs() < 1e-9,
+        "{from} {dur}"
+    );
+    // A whole frame past is still refused.
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[17,18.2]]}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+}
+
 /// A speech service, as the app has (a headless host has none).
 struct Heard;
 impl Speech for Heard {
@@ -273,6 +305,58 @@ fn the_cut_gate_moves_edges_onto_quiet_and_holds_what_it_cannot_place() {
     );
 }
 
+/// A gate that put the end edge of the filler range at the lowest point
+/// between words said in one breath (3.0105 s, between frames).
+struct Tight;
+impl Speech for Tight {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn gate_cut(&self, _: &FrozenProject, _: &Value) -> Option<Value> {
+        Some(json!({"ranges": [[2.0, 3.0105]],
+            "snapped": [{"range": [2.0, 3.0], "edge": "end", "from": 3.0, "to": 3.0105, "crossfade": 0.008,
+                         "dipDb": -38.2, "belowDb": 11.5, "note": "end moved"}],
+            "held": [], "tight": [{"at": 3.0105, "crossfade": 0.008, "dipDb": -38.2, "belowDb": 11.5}]}))
+    }
+}
+
+/// A tight join: the cut lands where the gate put it (between frames), the
+/// piece before the join fades its sound out over half the crossfade and the
+/// piece after fades in over the other half, and the cut's record keeps the
+/// dip's measurement.
+#[test]
+fn a_tight_join_is_cut_at_its_dip_and_crossfaded() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Tight));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0]],
+               "notes":[{"kind":"filler","reason":"um"}]}),
+    ));
+    assert_eq!(result["clip"]["cut"], json!([[2, 3.011]]), "{result}");
+    assert_eq!(result["clip"]["snapped"][0]["crossfade"], 0.008, "{result}");
+    let layers = f.read()["layers"].as_array().unwrap().clone();
+    let fade = |l: &Value, key: &str| l["d"][key]["v"].as_f64().or(l["d"][key].as_f64());
+    let before = layers.iter().find(|l| l["id"] == "clip").unwrap();
+    let after = layers
+        .iter()
+        .find(|l| l["id"] != "clip" && l["type"] == "video")
+        .unwrap();
+    assert_eq!(fade(before, "audioFadeOut"), Some(0.004), "{before}");
+    assert_eq!(fade(before, "audioFadeIn"), None, "{before}");
+    assert_eq!(fade(after, "audioFadeIn"), Some(0.004), "{after}");
+    assert_eq!(fade(after, "audioFadeOut"), None, "{after}");
+    let record = &after["cuts"][0];
+    assert_eq!(record["tight"]["dipDb"], -38.2, "{after}");
+    assert_eq!(record["tight"]["crossfade"], 0.008, "{after}");
+    assert!((after["d"]["trim"]["v"].as_f64().unwrap_or(after["d"]["trim"].as_f64().unwrap_or(0.)) - 4.0105).abs() < 1e-9, "{after}");
+}
+
 /// Every range held: nothing is cut, and the refusal says why.
 struct AllHeld;
 impl Speech for AllHeld {
@@ -295,12 +379,17 @@ fn a_cut_whose_every_range_is_held_cuts_nothing() {
     let mut s = f.session();
     f.clip(&mut s, 0., 10.);
     let before = f.layer("clip");
-    let refused = s.call(
+    // Held is an outcome, not a failed call: the answer lists the range.
+    let held = s.call(
         "edit_video",
         json!({"operation":"cut","layerId":"clip","ranges":[[5.0, 6.0]]}),
     );
-    assert_eq!(refused["isError"], true, "{refused}");
-    assert!(refused.to_string().contains("Nothing was cut"), "{refused}");
+    assert_eq!(held["isError"], false, "{held}");
+    assert!(held.to_string().contains("Nothing was cut"), "{held}");
+    assert!(
+        held.to_string().contains("[5.0,6.0]") || held.to_string().contains("[5,6]"),
+        "{held}"
+    );
     assert_eq!(f.layer("clip"), before);
 }
 
@@ -546,9 +635,9 @@ fn a_captions_layer_with_no_cue_up_is_no_picture() {
     assert_eq!(blank["ranges"], json!([[10, 14]]), "{check}");
 }
 
-/// A clip's own sound takes a gain in place (w188: "Separate embedded audio
-/// before adjusting gain" made raising a voice cut into ten pieces twenty
-/// calls); fades still need the separated audio, and the refusal says so.
+/// A clip's own sound takes a gain and fades in place (w188: "Separate
+/// embedded audio before adjusting gain" made raising a voice cut into ten
+/// pieces twenty calls); the mixer plays its audioFadeIn/Out.
 #[test]
 fn a_clips_own_sound_takes_a_gain_in_place() {
     let f = Fixture::new();
@@ -564,18 +653,25 @@ fn a_clips_own_sound_takes_a_gain_in_place() {
         json!({"operation":"audio","layerId":"voice","gain":3.5}),
     ));
     assert_eq!(f.layer("voice")["d"]["audioGain"]["v"], 3.5);
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","fadeIn":0.5,"fadeOut":0.08}),
+    ));
+    let d = &f.layer("voice")["d"];
+    assert_eq!(
+        (
+            d["audioFadeIn"]["v"].as_f64(),
+            d["audioFadeOut"]["v"].as_f64()
+        ),
+        (Some(0.5), Some(0.08)),
+        "{d}"
+    );
+    // Longer than the clip is still refused.
     let refused = s.call(
         "edit_video",
-        json!({"operation":"audio","layerId":"voice","fadeIn":0.5}),
+        json!({"operation":"audio","layerId":"voice","fadeIn":11}),
     );
     assert_eq!(refused["isError"], true);
-    assert!(
-        refused["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Fades need the clip's audio on its own layer"),
-        "{refused}"
-    );
 }
 
 /// A dissolve between two clips (w188): a `duration` key is refused with
@@ -613,4 +709,114 @@ fn transitions_take_dur_and_show_in_the_state() {
     let shown = &state["layers"][0]["transitions"]["in"];
     assert_eq!(shown["type"], "crossfade", "{state}");
     assert_eq!(shown["dur"], 0.5, "{state}");
+}
+
+/// A range to the media's own end, a few milliseconds past a clip that ends
+/// on a frame, cuts to the clip's end.
+#[test]
+fn a_range_past_the_clip_by_under_a_frame_ends_at_the_clip() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let r = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[9.0, 10.018]]}),
+    ));
+    assert_eq!(r["clip"]["removedSeconds"], 1.0, "{r}");
+    let far = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[5.0, 9.5]]}),
+    );
+    assert_eq!(far["isError"], true, "{far}");
+}
+
+/// A clip that ends between frames, cut at its tail and again before its
+/// last piece: the composition ends where the picture does, with no
+/// part-frame of black after it.
+#[test]
+fn a_clip_ending_between_frames_leaves_no_black_tail() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    // The clip on whole frames, the composition the media's length.
+    f.clip(&mut s, 0., 10.);
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_composition","patch":{"duration":10.018}}]})));
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":"clip","ranges":[[1.0, 2.0], [8.5, 9.0]]})));
+    let last = |f: &Fixture| {
+        ids_of(f, "video")
+            .iter()
+            .map(|l| l["from"].as_f64().unwrap() + l["dur"].as_f64().unwrap())
+            .fold(0., f64::max)
+    };
+    let dur = f.read()["dur"].as_f64().unwrap();
+    assert!((dur - last(&f)).abs() < 1e-6, "{dur} vs {}", last(&f));
+    // A second cut in an earlier piece, by a range off the frame grid.
+    let first = ids_of(&f, "video")
+        .iter()
+        .find(|l| l["from"].as_f64().unwrap() < 1e-6)
+        .and_then(|l| l["id"].as_str().map(str::to_owned))
+        .unwrap();
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":first,"ranges":[[0.2, 0.44]]})));
+    let dur = f.read()["dur"].as_f64().unwrap();
+    assert!((dur - last(&f)).abs() < 1e-6, "{dur} vs {}", last(&f));
+}
+
+/// Every layer on the composition's frames, and the pieces of one media
+/// either butting exactly or a whole frame or more apart: no part-frame gap
+/// or overlap (review hears and sees those as black flashes, w227).
+fn assert_on_frames(f: &Fixture, after: &str) {
+    let doc = f.read();
+    let fps = doc["fps"].as_f64().unwrap_or(30.);
+    let grid = |t: f64| ((t * fps) - (t * fps).round()).abs() < 1e-6;
+    let mut clips: Vec<(f64, f64, String)> = vec![];
+    for l in doc["layers"].as_array().unwrap() {
+        let (from, dur) = (l["from"].as_f64().unwrap(), l["dur"].as_f64().unwrap());
+        assert!(grid(from) && grid(from + dur), "after {after}: {} at {from}+{dur} is off the frame grid", l["id"]);
+        if l["type"] == "video" {
+            clips.push((from, from + dur, l["id"].as_str().unwrap().into()));
+        }
+    }
+    clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for w in clips.windows(2) {
+        let gap = w[1].0 - w[0].1;
+        assert!(gap.abs() < 1e-6 || gap >= 1. / fps - 1e-6, "after {after}: {} to {} leaves {gap} s", w[0].2, w[1].2);
+    }
+}
+
+/// w227: rippleDelete and trim at off-frame times, a cut over two clips, a
+/// split and a move: after every edit each layer starts and ends on a frame
+/// and the closed-up clips butt exactly.
+#[test]
+fn every_edit_lands_on_whole_frames_and_closes_butt_exactly() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"one","layerType":"video","name":"Talk","from":0,"duration":5,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}},
+        {"type":"add_layer","id":"two","layerType":"video","name":"Talk","from":5,"duration":5,
+         "content":{"asset":"a","trim":8,"speed":1,"embeddedAudio":false}},
+        {"type":"add_layer","id":"three","layerType":"video","name":"Talk","from":10,"duration":4,
+         "content":{"asset":"a","trim":15,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_on_frames(&f, "setup");
+    let run = |body: &str, what: &str| {
+        let mut s = f.session();
+        let out = ok(s.call("run_script", json!({"script": body})));
+        assert_eq!(out["ok"], true, "{what}: {out}");
+        ok(s.call("finish_session", json!({"commit":true})));
+        assert_on_frames(&f, what);
+        out["value"].clone()
+    };
+    // Across the join of two clips, both ends between frames.
+    run("return await pm.timeline.rippleDelete({ start: 4.0123, end: 5.4567, kind: \"other\", reason: \"test\" });", "a ripple delete over two clips");
+    // Inside one clip, between frames.
+    run("return await pm.timeline.rippleDelete({ start: 1.2345, end: 2.0011, kind: \"other\", reason: \"test\" });", "a ripple delete in one clip");
+    run("return await pm.timeline.cut(pm.ids.layer(\"three\"), [[9.3337, 9.871], [10.4, 10.9999]], { kind: \"other\", reason: \"test\" });", "a cut with two ranges");
+    run("return await pm.timeline.trim(pm.ids.layer(\"one\"), { end: 1.0 + 0.0137 });", "a trim at an off-frame time");
+    run("const ls = (await pm.layers.list({ type: \"video\" })).sort((a, b) => a.start - b.start); return await pm.timeline.split(ls[ls.length - 1].id, ls[ls.length - 1].start + 0.517);", "a split");
+    // Restoring a cut whose removed media was no whole number of frames.
+    run("const c = (await pm.cuts.list())[0]; return await pm.cuts.restore(c.id);", "a restore");
+    let mut s = f.session();
+    ok(s.call("edit_video", json!({"operation":"move","layerId":"one","from":0.0123})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_on_frames(&f, "a move");
 }

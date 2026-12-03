@@ -94,6 +94,13 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .expect("native marker guidance");
             tool["description"] = json!(base);
         }
+        if name == "generate_captions" {
+            // Reels' cue length and misheard-word fixes (w221, additive).
+            for key in ["maxWords", "replace"] {
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                assert!(properties.remove(key).is_some(), "generate_captions.{key}");
+            }
+        }
         if name == "render_frames" {
             assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(1280);

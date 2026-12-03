@@ -465,16 +465,56 @@ impl AgentSpeech {
     }
 }
 type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
+/// A clip's gain in dB as the mix plays it at composition time `t`: an
+/// audio clip's `gain` or a video clip's `audioGain`, static or keyed
+/// (layer-local key times), muted as very quiet.
+fn clip_gain_db(layer: &Value, t: f64) -> f64 {
+    let d = &layer["d"];
+    if d["audioMuted"] == true || d["muted"] == true {
+        return -60.;
+    }
+    let prop = if layer["type"] == "audio" { &d["gain"] } else { &d["audioGain"] };
+    let local = t - layer["from"].as_f64().unwrap_or(0.);
+    let linear = match prop {
+        Value::Number(n) => n.as_f64().unwrap_or(1.),
+        Value::Object(o) => {
+            let keys: Vec<(f64, f64)> = o
+                .get("kf")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|k| Some((k["t"].as_f64()?, k["v"].as_f64()?)))
+                .collect();
+            match keys.as_slice() {
+                [] => o.get("v").and_then(Value::as_f64).unwrap_or(1.),
+                [(_, v)] => *v,
+                _ => {
+                    let i = keys.partition_point(|(kt, _)| *kt <= local);
+                    match (i.checked_sub(1).map(|j| keys[j]), keys.get(i)) {
+                        (Some((t0, v0)), Some(&(t1, v1))) if t1 > t0 => {
+                            v0 + (v1 - v0) * (local - t0) / (t1 - t0)
+                        }
+                        (Some((_, v)), _) | (None, Some(&(_, v))) => v,
+                        (None, None) => 1.,
+                    }
+                }
+            }
+        }
+        _ => 1.,
+    };
+    20. * linear.max(1e-3).log10()
+}
 /// One side of a join: the file's words and sound at `edge` (source seconds).
 fn side<'a>(
     readings: &'a HashMap<PathBuf, FileReading>,
+    words: &'a [pm_transcribe::pipeline::Word],
     path: &PathBuf,
     rate: f64,
     edge: f64,
 ) -> pm_transcribe::perception::Side<'a> {
-    let (reading, sound) = &readings[path];
+    let (_, sound) = &readings[path];
     pm_transcribe::perception::Side {
-        words: &reading.words,
+        words,
         levels: &sound.levels,
         room: &sound.room,
         quiet: &sound.quiet,
@@ -566,9 +606,12 @@ impl AgentSpeech {
             Ok(r) => r,
             Err(waiting) => return Ok(waiting),
         };
+        // Who says what, as corrected in this project (pm.media.assignSpeaker).
+        let mut value = reading.value.clone();
+        crate::dialogue::assign_speakers(&mut value, &frozen.project["assets"][asset.as_str()]["speakers"]);
         let mut out = match clip {
-            Some(c) => crate::dialogue::in_composition(&reading.value, c),
-            None => reading.value.clone(),
+            Some(c) => crate::dialogue::in_composition(&value, c),
+            None => value,
         };
         out["asset"] = json!({"id": asset});
         out["layer"] = json!(layer);
@@ -628,6 +671,11 @@ impl AgentSpeech {
                 if a.0 == b.0 || (b.2.from - end).abs() > 0.5 / fps {
                     continue;
                 }
+                // A through-edit (the same media carrying on, nothing
+                // removed, as a restored cut leaves) is not a join.
+                if a.3 == b.3 && (a.2.source(end) - b.2.trim).abs() <= 0.5 * a.2.speed / fps {
+                    continue;
+                }
                 let key = (
                     (end * fps).round() as i64,
                     a.3.clone(),
@@ -656,14 +704,49 @@ impl AgentSpeech {
                 readings.insert(path.clone(), (reading, sound));
             }
         }
-        let joins: Vec<Value> = pairs
+        // Each side hears only what its piece plays (a word cut before or
+        // after the piece is not at the join).
+        let played = |path: &PathBuf, l: &crate::dialogue::Linear| -> Vec<pm_transcribe::pipeline::Word> {
+            let (lo, hi) = (l.trim, l.source(l.from + l.dur));
+            readings[path].0.words.iter().filter(|w| w.end > lo + 1e-3 && w.start < hi - 1e-3).cloned().collect()
+        };
+        // The words heard in playback order (composition seconds), each once
+        // (a linked picture and sound play the same words).
+        let mut heard: Vec<(f64, f64, String)> = vec![];
+        for (_, _, l, path) in &pieces {
+            let Some((reading, _)) = readings.get(path) else { continue };
+            let (lo, hi) = (l.trim, l.source(l.from + l.dur));
+            for w in reading.words.iter().filter(|w| p::spoken(w)) {
+                let mid = (w.start + w.end) / 2.;
+                let (x, y) = (l.composition(w.start), l.composition(w.end));
+                if mid > lo && mid < hi && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
+                    heard.push((x, y, w.text.trim().to_owned()));
+                }
+            }
+        }
+        heard.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut joins: Vec<Value> = pairs
             .iter()
             .map(|(a, b)| {
                 let at = a.2.from + a.2.dur;
-                let mut join = p::join(
-                    &side(&readings, &a.3, a.2.speed, a.2.source(at)),
-                    &side(&readings, &b.3, b.2.speed, b.2.trim),
+                let gain = |id: &str, t: f64| {
+                    layers
+                        .iter()
+                        .find(|l| l["id"] == id)
+                        .map_or(0., |l| clip_gain_db(l, t))
+                };
+                let (wa, wb) = (played(&a.3, &a.2), played(&b.3, &b.2));
+                let mut join = p::join_in_mix(
+                    &side(&readings, &wa, &a.3, a.2.speed, a.2.source(at)),
+                    &side(&readings, &wb, &b.3, b.2.speed, b.2.trim),
+                    [gain(&a.0, at), gain(&b.0, at)],
                 );
+                // The words heard either side of the join, across pieces.
+                let mid = |h: &(f64, f64, String)| (h.0 + h.1) / 2.;
+                let before: Vec<&str> = heard.iter().filter(|h| mid(h) < at).map(|h| h.2.as_str()).collect();
+                let after: Vec<&str> = heard.iter().filter(|h| mid(h) > at).map(|h| h.2.as_str()).take(3).collect();
+                join["outWords"] = json!(before[before.len().saturating_sub(3)..].join(" "));
+                join["inWords"] = json!(after.join(" "));
                 join["at"] = json!(round(at));
                 join["outLayer"] = json!(a.0);
                 join["inLayer"] = json!(b.0);
@@ -672,16 +755,55 @@ impl AgentSpeech {
                 if !b.1 {
                     join["voiceIn"] = Value::Null;
                 }
+                tight_join(&mut join, &layers, &a.0, &b.0);
                 join
             })
             .collect();
+        // Only the joins at these composition times (`at`), when asked:
+        // tighten listens to its same-word joins before keeping them (w227).
+        if let Some(want) = args["at"].as_array() {
+            let want: Vec<f64> = want.iter().filter_map(Value::as_f64).collect();
+            joins.retain(|j| {
+                j["at"]
+                    .as_f64()
+                    .is_some_and(|at| want.iter().any(|t| (at - t).abs() < 0.02))
+            });
+        }
+        // Listening: the mix around each join heard again (`listen: true`).
+        let listened = (args["listen"] == true).then(|| {
+            let words: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings
+                .iter()
+                .map(|(path, (reading, _))| (path.clone(), reading.clone()))
+                .collect();
+            let listened_pieces: Vec<crate::listen::Piece> = pieces
+                .iter()
+                .map(|x| crate::listen::Piece {
+                    path: &x.3,
+                    clip: x.2,
+                })
+                .collect();
+            let duration = comp["dur"].as_f64().unwrap_or(f64::INFINITY);
+            crate::listen::joins(
+                &published,
+                &self.profile,
+                &comp_id,
+                duration,
+                &listened_pieces,
+                &words,
+                &mut joins,
+            )
+        });
         let problems = joins
             .iter()
             .filter(|j| j["problems"].as_array().is_some_and(|p| !p.is_empty()))
             .count();
-        Ok(json!({"composition": comp_id, "joins": joins,
+        let mut out = json!({"composition": comp_id, "joins": joins,
             "summary": format!("{} joins, {problems} with a problem", joins.len()),
-            "readMs": started.elapsed().as_millis() as u64}))
+            "readMs": started.elapsed().as_millis() as u64});
+        if let Some(l) = listened {
+            out["listened"] = l;
+        }
+        Ok(out)
     }
     /// The cut gate (`Speech::gate_cut`).
     fn gate(&self, frozen: &FrozenProject, args: &Value) -> Option<Value> {
@@ -736,6 +858,7 @@ impl AgentSpeech {
         let sound = crate::dialogue::sound(&path, &self.profile).ok()?;
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
         let source = |t: f64| clip.source(t);
+        let pcm = |a: f64, b: f64| crate::dialogue::pcm(&path, a, b);
         let gate = p::Clip {
             words: &words,
             levels: &sound.levels,
@@ -745,9 +868,342 @@ impl AgentSpeech {
             from: clip.from,
             end: clip.from + clip.dur,
             fps,
+            pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held) = (vec![], vec![], vec![]);
-        for r in args["ranges"].as_array().into_iter().flatten() {
+        // One range placed on the sound (`note`: its kind, named words, kept
+        // words, air, breaths, sameWord, and for a restart's dip candidate
+        // `dipJoin`): where its edges landed and what moved them, or why it
+        // is held.
+        let exact_all = args["exact"] == true;
+        let place = |a: f64, b: f64, note: &Value| -> Placement {
+            let mut out = Placement {
+                range: [a, b],
+                snapped: vec![],
+                tight: vec![],
+                edges: vec![],
+                hold: None,
+                same: None,
+            };
+            let (snapped, tight) = (&mut out.snapped, &mut out.tight);
+            let mut range = [a, b];
+            // A pinned edge stays exactly where asked (pm.cuts.adjust moving
+            // the other edge of a cut: the one not asked about never moves).
+            let pin = [note["pin"][0] == true, note["pin"][1] == true];
+            // An exact range is cut where asked; the level at each edge
+            // says what the agent chose to cut through.
+            if exact_all || note["exact"] == true || pin == [true, true] {
+                for (side, at) in [("start", a), ("end", b)] {
+                    let s = clip.source(at);
+                    out.edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                        "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
+                        "sounding":gate.sounding(s)}));
+                }
+                return out;
+            }
+            let mut hold = None;
+            // Where the words this range names begin and end (composition
+            // seconds): its edges never move past them into the words.
+            let named = note["named"].as_array().map(|n| {
+                (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64))
+            });
+            // The kept words either side (where the one before ends, the one
+            // after starts): no edge moves into them.
+            let keep = &note["keep"];
+            let mut tight_edge = [false; 2];
+            for (side, at) in [("start", a), ("end", b)] {
+                if pin[usize::from(side == "end")] {
+                    let s = clip.source(at);
+                    out.edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                        "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
+                        "sounding":gate.sounding(s),"pinned":true}));
+                }
+            }
+            // A restart's dip candidate (w229): the edge into the second
+            // delivery goes to the deepest point anywhere between the two
+            // deliveries, crossfaded, when it sits far enough under the
+            // speech; else the candidate is held.
+            if let Some(span) = note["dipJoin"].as_array() {
+                let (Some(lo), Some(hi)) = (span.first().and_then(Value::as_f64), span.get(1).and_then(Value::as_f64)) else {
+                    out.hold = Some(json!({"range":[round(a), round(b)],"edge":"end","at":round(b),"sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                        "note":"No span between the deliveries to search for a dip."}));
+                    return out;
+                };
+                match p::best_dip_between(&gate, clip.source(lo), clip.source(hi)) {
+                    Some((to, dip_db, below_db)) if below_db >= p::RESTART_DIP_BELOW_DB && to > range[0] + 1. / fps => {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":"end","from":round(range[1]),"to":round(to),
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("end moved to the deepest point between the deliveries ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), on a zero crossing, with a {:.0} ms crossfade", fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[1] = to;
+                        tight_edge[1] = true;
+                    }
+                    found => {
+                        let note = match found {
+                            Some((to, dip_db, below_db)) => format!("The deepest point between the deliveries ({:.3} s, {dip_db:.1} dBFS) is only {below_db:.1} dB under the speech either side; a join there wants {:.0} dB or more.", to, p::RESTART_DIP_BELOW_DB),
+                            None => "There is no sound to measure a dip between the deliveries.".to_owned(),
+                        };
+                        out.hold = Some(json!({"range":[round(a), round(b)],"edge":"end","at":round(b),"sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                            "dip":found.map(|(t, d, below)| json!({"at":round(t),"db":d,"belowDb":below})),"note":note}));
+                        return out;
+                    }
+                }
+            }
+            for (side, edge) in [("start", 0), ("end", 1)] {
+                if tight_edge[edge] || pin[edge] {
+                    continue;
+                }
+                let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                match p::place_edge_within(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
+                    p::Placed::Kept => {}
+                    p::Placed::Tight {
+                        to,
+                        word,
+                        dip_db,
+                        below_db,
+                    } => {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("{side} moved {:.3} s to {word} ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), on a zero crossing, with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[edge] = to;
+                        tight_edge[edge] = true;
+                    }
+                    p::Placed::Snapped { to, word } => {
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
+                        range[edge] = to;
+                    }
+                    // A restart's dip candidate takes the dip at its other
+                    // edge too, at the same depth (w229: "mean the the only"
+                    // ran together at the start).
+                    p::Placed::Held { dip: Some((to, dip_db, below_db)), .. }
+                        if note["dipJoin"].is_array() && below_db >= p::RESTART_DIP_BELOW_DB && (to - range[1 - edge]).abs() > 1. / fps =>
+                    {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("{side} moved {:.3} s to the lowest point where the words run together ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[edge] = to;
+                        tight_edge[edge] = true;
+                    }
+                    p::Placed::Held {
+                        word,
+                        db,
+                        quiet_before,
+                        quiet_after,
+                        dip,
+                    } => {
+                        // The lowest point where the words run together, with
+                        // its measurement: a cut there (exact) is the agent's call.
+                        let dip = dip.map(|(t, d, below)| json!({"at":round(t),"db":d,"belowDb":below,
+                            "note":format!("the lowest point by the edge: {d:.1} dBFS, {below:.1} dB under the speech either side (a clean tight join wants {:.0} dB or more)", p::DIP_BELOW_DB)}));
+                        hold = Some(
+                            json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,"dip":dip,
+                            "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
+                        );
+                        break;
+                    }
+                }
+            }
+            // A dip-joined edge stays where the dip is.
+            // A pinned edge (pm.cuts.adjust's edge not asked about) too.
+            let fixed = [pin[0], note["dipJoin"].is_array() || pin[1]];
+            // Between the cut's words and a kept word close beside them, an
+            // edge on sound goes to the lowest point between them (w227: "um
+            // today" cut into "today", whose transcript start is late).
+            let mut dipped = [false; 2];
+            if hold.is_none() {
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    if fixed[edge] {
+                        continue;
+                    }
+                    let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                    if let Some((to, here, low)) = p::onto_dip(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
+                        // A tight join's crossfade goes with its edge (round
+                        // 4: the dip search put it at 17.20, in the "t" of
+                        // "today", 9 dB over the low at 17.17).
+                        if tight_edge[edge]
+                            && let Some(t) = tight.iter_mut().rev().find(|t| t["at"].as_f64().is_some_and(|x| (x - range[edge]).abs() < 1e-6))
+                        {
+                            t["at"] = json!(to);
+                        }
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(to),
+                            "note":format!("{side} moved {:.3} s to the lowest point between the cut's words and the word kept beside them ({low:.1} dBFS; it sat on {here:.1})", (to - range[edge]).abs())}));
+                        range[edge] = to;
+                        dipped[edge] = true;
+                    }
+                }
+            }
+            // A join takes a breath whole or leaves it whole, never half.
+            let mode = note["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
+            let mut breathed = [false; 2];
+            // The words this range takes don't cover a breath (w230: a
+            // breath under a cut filler's timing read as a word here and as
+            // a breath in the join audit, so take left it split).
+            let taken = (
+                named.and_then(|n| n.0).map_or(a, |n| n.min(a)),
+                named.and_then(|n| n.1).map_or(b, |n| n.max(b)),
+            );
+            let (ta, tb) = (clip.source(taken.0), clip.source(taken.1));
+            let breath_words: Vec<Word> = words
+                .iter()
+                .filter(|w| {
+                    let m = (w.start + w.end) / 2.;
+                    !(m > ta && m < tb)
+                })
+                .cloned()
+                .collect();
+            if hold.is_none()
+                && let Some(mode) = mode
+            {
+                let frame = 1. / fps;
+                let on_frame = |t: f64, up: bool| {
+                    let k = (t - clip.from) * fps;
+                    let k = if (k - k.round()).abs() < 1e-6 { k.round() } else if up { k.ceil() } else { k.floor() };
+                    clip.from + k * frame
+                };
+                for edge in [0, 1] {
+                    if tight_edge[edge] || dipped[edge] || fixed[edge] {
+                        continue;
+                    }
+                    let s = clip.source(range[edge]);
+                    let Some((x, y)) = p::breath_around(&sound.levels, &sound.room, &breath_words, s) else {
+                        continue;
+                    };
+                    // Out edge (a kept piece ends): take moves it to the
+                    // breath's start, keep past its end; the in edge the
+                    // other way round.
+                    let to_end = (edge == 0) == (mode == "keep");
+                    let to = if to_end { on_frame(clip.composition(y), true) } else { on_frame(clip.composition(x), false) };
+                    let next = if edge == 0 { [to, range[1]] } else { [range[0], to] };
+                    let clean = gate.sounding(clip.source(to)).is_none();
+                    if next[1] - next[0] >= frame - 1e-6 && clean && (to - range[edge]).abs() > 1e-6 {
+                        let side = if edge == 0 { "start" } else { "end" };
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(to),
+                            "breath":[round(x), round(y)],
+                            "note":format!("{side} moved {:.2} s to {} the {:.2} s breath whole", (to - range[edge]).abs(), if mode == "take" { "take" } else { "keep" }, y - x)}));
+                        range[edge] = to;
+                        breathed[edge] = true;
+                    }
+                }
+            }
+            // The air asked is a minimum (w227: pauses trimmed to 0.06 / 0.10 s
+            // came out "left 0.00" after quiet snaps and breath moves): an edge
+            // closer to its kept word than that goes back out to it, unless
+            // that is at speaking level (a word's own sound) or past the cut's
+            // words. A dip edge between close words keeps its place.
+            if hold.is_none() {
+                let air = &note["air"];
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    let (Some(k), Some(min)) = (keep[edge].as_f64(), air[edge].as_f64()) else {
+                        continue;
+                    };
+                    // A breath taken or kept whole is not split again for air.
+                    if dipped[edge] || fixed[edge] || breathed[edge] || min <= 0. {
+                        continue;
+                    }
+                    let target = if edge == 0 { k + min } else { k - min };
+                    let short = if edge == 0 { range[edge] < target - 1e-3 } else { range[edge] > target + 1e-3 };
+                    if !short {
+                        continue;
+                    }
+                    let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                    let past_words = limit.is_some_and(|n| if edge == 0 { target > n } else { target < n });
+                    let other = range[1 - edge];
+                    let too_short = if edge == 0 { other - target } else { target - other } < 2. / fps;
+                    if past_words || too_short || sound.levels.db_at_time(clip.source(target)) >= sound.room.sound_db {
+                        continue;
+                    }
+                    // Air never puts an edge back into a breath a take removes.
+                    if mode == Some("take") && p::breath_around(&sound.levels, &sound.room, &breath_words, clip.source(target)).is_some() {
+                        continue;
+                    }
+                    snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(target),
+                        "note":format!("{side} moved {:.3} s to keep the {min:.2} s of air asked beside the kept word", (target - range[edge]).abs())}));
+                    range[edge] = target;
+                }
+            }
+            // Every applied edge is checked once more where it landed: inside
+            // a sounding word that the range doesn't take whole, it is held.
+            if hold.is_none() {
+                // The words the range names count as taken (one kept past an
+                // edge through sound under speaking level is `keptWords`).
+                let (sa, sb) = (
+                    named.and_then(|n| n.0).map_or(clip.source(range[0]), |n| clip.source(n).min(clip.source(range[0]))),
+                    named.and_then(|n| n.1).map_or(clip.source(range[1]), |n| clip.source(n).max(clip.source(range[1]))),
+                );
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    // A tight join's dip was measured against speaking level
+                    // already; a pinned edge is the agent's call.
+                    if tight_edge[edge] || pin[edge] {
+                        continue;
+                    }
+                    let x = clip.source(range[edge]);
+                    if let Some(w) = p::splits_word(&gate, x, (sa, sb)) {
+                        let db = (sound.levels.db_at_time(x) * 10.).round() / 10.;
+                        hold = Some(json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                            "sounding":format!("“{}”", w.text.trim()),"db":db,"quietBefore":null,"quietAfter":null,
+                            "note":format!("The {side} edge would land at {:.3} s inside “{}” while it sounds ({db:.1} dBFS). Keep this range, or cut it exactly where you choose.", range[edge], w.text.trim())}));
+                        break;
+                    }
+                }
+            }
+            // Held where the speaker said the next kept word twice with no
+            // quiet or dip to cut in ("that that", "what I, what I"): a cut
+            // from the first delivery's onset to the matching onset of the
+            // second plays the word once, whole (`sameWord: false` holds).
+            if let Some(h) = hold.as_mut()
+                && note["sameWord"] != false
+            {
+                let span = (
+                    named.and_then(|n| n.0).map_or(clip.source(a), |n| clip.source(n)),
+                    named.and_then(|n| n.1).map_or(clip.source(b), |n| clip.source(n)),
+                );
+                match same_word_join(&gate, &clip, &words, span) {
+                    Some(Ok((x, y, found))) => {
+                        tight.clear();
+                        snapped.clear();
+                        let fade = 2. * p::JOIN_FADE;
+                        tight.push(json!({"at":y,"crossfade":fade,"dipDb":null,"belowDb":null,"sameWord":found}));
+                        out.same = Some(json!({"range":[round(a), round(b)],"to":[round(x), round(y)],"crossfade":fade,
+                            "word":found["word"],"r":found["r"],"offset":found["offset"],
+                            "note":format!("Joined on the same word: “{}” said twice with no quiet between; cut from the first delivery's onset to the matching onset of the second ({:.3} s later, r {}), so it plays once, whole, crossfaded {:.0} ms.",
+                                found["word"].as_str().unwrap_or(""), found["offset"].as_f64().unwrap_or(0.), found["r"], fade * 1000.)}));
+                        range = [x, y];
+                        hold = None;
+                    }
+                    Some(Err(miss)) => h["sameWord"] = miss,
+                    None => {}
+                }
+            }
+            if hold.is_none() && range[1] - range[0] < 1. / fps - 1e-6 {
+                // The edges met: nothing would be cut. Said, never dropped.
+                hold = Some(json!({"range":[round(a), round(b)],"edge":"both","at":round(range[0]),
+                    "sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                    "note":format!("The edges met at {:.3} s once placed on the sound, so nothing would be cut (the words are shorter than the quiet around them, or timed off their sound). Cut it exactly where you hear it, or keep it.", range[0])}));
+            }
+            out.range = range;
+            out.hold = hold;
+            out
+        };
+        // The note a kept range is recorded with: the asked one, or the
+        // winning candidate's (its words, kind and reason), without the
+        // candidate list.
+        let bare = |n: &Value| {
+            let mut n = n.clone();
+            if let Some(o) = n.as_object_mut() {
+                o.remove("alternatives");
+                o.remove("dipJoin");
+            }
+            n
+        };
+        let (mut kept, mut snapped, mut held, mut tight, mut edges, mut same_word, mut notes, mut alternatives) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
             let Some(r) = r.as_array() else { continue };
             let at = r.len().saturating_sub(2);
             let (Some(a), Some(b)) = (
@@ -756,38 +1212,198 @@ impl AgentSpeech {
             ) else {
                 continue;
             };
-            let mut range = [a, b];
-            let mut hold = None;
-            for (side, edge) in [("start", 0), ("end", 1)] {
-                match p::place_edge(&gate, range[edge]) {
-                    p::Placed::Kept => {}
-                    p::Placed::Snapped { to, word } => {
-                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
-                            "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
-                        range[edge] = to;
-                    }
-                    p::Placed::Held {
-                        word,
-                        db,
-                        quiet_before,
-                        quiet_after,
-                    } => {
-                        hold = Some(
-                            json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
-                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,
-                            "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
-                        );
-                        break;
+            let note = &args["notes"][i];
+            // A restart's other ways to cut (w229), in order: each is placed
+            // the same way; the first that places safely is cut, and every
+            // one's verdict is reported (`alternatives`).
+            let mut outcomes = vec![(note["alt"].clone(), place(a, b, note), bare(note), [a, b])];
+            for alt in note["alternatives"].as_array().into_iter().flatten() {
+                let (Some(x), Some(y)) = (alt["range"][0].as_f64(), alt["range"][1].as_f64()) else {
+                    continue;
+                };
+                let mut n = bare(note);
+                for (k, v) in alt.as_object().into_iter().flatten() {
+                    if k != "range" {
+                        n[k] = v.clone();
                     }
                 }
+                outcomes.push((alt["alt"].clone(), place(x, y, &n), bare(&n), [x, y]));
             }
-            if let Some(h) = hold {
-                held.push(h);
-            } else if range[1] - range[0] >= 1. / fps - 1e-6 {
-                kept.push(json!([range[0], range[1]]));
+            let win = outcomes.iter().position(|o| o.1.hold.is_none());
+            let mut listed = None;
+            if outcomes.len() > 1 {
+                let mut tried = vec![];
+                for (alt, o, _, r) in &outcomes {
+                    // The asked range tries the same-word join itself when it is held.
+                    let joined = o.same.is_some();
+                    tried.push(json!({"alt": if joined { json!("a") } else { alt.clone() }, "range":[round(r[0]), round(r[1])],
+                        "placed": o.hold.is_none().then(|| json!([o.range[0], o.range[1]])),
+                        "why": o.hold.as_ref().map(|h| h["note"].clone()).unwrap_or(Value::Null),
+                        "dip": o.hold.as_ref().map(|h| h["dip"].clone()).unwrap_or(Value::Null)}));
+                    if let Some(miss) = o.hold.as_ref().map(|h| &h["sameWord"]).filter(|m| m.is_object()) {
+                        tried.push(json!({"alt":"a","range":[round(r[0]), round(r[1])],"placed":null,"why":miss["note"],"sameWord":miss}));
+                    }
+                }
+                listed = Some(Value::Array(tried.clone()));
+                alternatives.push(json!({"range":[a, b],"won": win.map(|k| tried_alt(&outcomes[k])),"tried":tried}));
+            }
+            match win {
+                Some(k) => {
+                    let (_, o, n, _) = outcomes.swap_remove(k);
+                    snapped.extend(o.snapped);
+                    tight.extend(o.tight);
+                    edges.extend(o.edges);
+                    same_word.extend(o.same);
+                    kept.push(json!([o.range[0], o.range[1]]));
+                    notes.push(n);
+                }
+                None => {
+                    let (_, o, _, _) = outcomes.swap_remove(0);
+                    let mut h = o.hold.unwrap_or(Value::Null);
+                    if let Some(list) = listed {
+                        h["alternatives"] = list;
+                    }
+                    held.push(h);
+                }
             }
         }
-        Some(json!({"ranges": kept, "snapped": snapped, "held": held}))
+        Some(
+            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges, "sameWord": same_word,
+                "notes": notes, "alternatives": alternatives}),
+        )
+    }
+}
+/// The candidate a placement won as (the same-word join when the asked
+/// range made one).
+fn tried_alt(o: &(Value, Placement, Value, [f64; 2])) -> Value {
+    if o.1.same.is_some() { json!("a") } else { o.0.clone() }
+}
+/// One range as the cut gate placed it.
+struct Placement {
+    range: [f64; 2],
+    snapped: Vec<Value>,
+    tight: Vec<Value>,
+    edges: Vec<Value>,
+    hold: Option<Value>,
+    same: Option<Value>,
+}
+/// A range that removes the first of two deliveries of one word (or the
+/// first saying of a phrase that starts on it) and keeps the second, joined
+/// on that word: `span` is what the range names (source seconds). The
+/// range [the first delivery's onset on a frame, the matching moment of the
+/// second on a zero crossing] in composition seconds, with what was matched;
+/// Err with the measurement when the deliveries don't match on their sound;
+/// None when the range isn't such a cut or there is no sound to read.
+fn same_word_join(
+    gate: &pm_transcribe::perception::Clip,
+    clip: &crate::dialogue::Linear,
+    words: &[pm_transcribe::pipeline::Word],
+    span: (f64, f64),
+) -> Option<std::result::Result<(f64, f64, Value), Value>> {
+    use pm_transcribe::perception as p;
+    let read = gate.pcm?;
+    let mut spoken: Vec<&pm_transcribe::pipeline::Word> = words.iter().filter(|w| p::spoken(w)).collect();
+    spoken.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mid = |w: &pm_transcribe::pipeline::Word| (w.start + w.end) / 2.;
+    let first = *spoken.iter().find(|w| mid(w) > span.0 - 0.02 && mid(w) < span.1 + 0.02)?;
+    let second = *spoken.iter().find(|w| mid(w) > span.1 + 0.02 && mid(w) > mid(first))?;
+    let key = |w: &pm_transcribe::pipeline::Word| p::uncontract(&p::token(&w.text)).to_owned();
+    if key(first).is_empty() || key(first) != key(second) {
+        return None;
+    }
+    let m = p::same_word(read, first, second)?;
+    let found = json!({"word": second.text.trim(), "r": m.r, "offset": m.lag,
+        "first": [round(first.start), round(first.end)], "second": [round(second.start), round(second.end)]});
+    if !m.matched() {
+        let mut miss = found;
+        miss["note"] = json!(format!("“{}” is said twice, but the two deliveries don't match on their sound (r {} under {}), so no same-word join was made.",
+            second.text.trim(), m.r, p::SAME_WORD_R));
+        return Some(Err(miss));
+    }
+    // The first delivery's onset on the nearest frame (the piece before
+    // ends on one): later would skip the start of both deliveries.
+    let k = ((clip.composition(m.first) - clip.from) * gate.fps).round();
+    let x = clip.from + k / gate.fps;
+    // The matching moment of the second, never past its own onset: when the
+    // frame put the start a little into the first delivery, those few ms
+    // play twice rather than the start of the word being skipped (a soft
+    // "th" went short and the join read clipped, w226 snaptik 244.9).
+    let y_source = p::zero_crossing(read, (clip.source(x) + m.lag).min(m.second));
+    let y = clip.composition(y_source);
+    let ok = x >= gate.from - 1e-6
+        && y <= gate.end + 1e-6
+        && clip.source(x) < mid(first)
+        && y_source < mid(second)
+        && y - x >= 1. / gate.fps - 1e-6;
+    if ok {
+        return Some(Ok((x, y, found)));
+    }
+    let mut miss = found;
+    miss["note"] = json!(format!("“{}” is said twice and the deliveries match (r {}), but the matched onsets don't fit a cut here (on the frame grid they would skip into the second delivery or reach past the clip).",
+        second.text.trim(), m.r));
+    Some(Err(miss))
+}
+/// A join the cut gate put at the lowest point between words said in one
+/// breath, faded either side: reported as a crossfaded tight join with its
+/// dip depth, and its edge in the run-together words is not a problem.
+fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
+    let layer = |id: &str| layers.iter().find(|l| l["id"] == id);
+    let fade = |l: &Value, edge: &str| {
+        let key = match (l["type"] == "audio", edge) {
+            (true, "in") => "fadeIn",
+            (true, _) => "fadeOut",
+            (false, "in") => "audioFadeIn",
+            (false, _) => "audioFadeOut",
+        };
+        let v = &l["d"][key];
+        v.as_f64().or_else(|| v["v"].as_f64()).filter(|f| *f > 0.)
+    };
+    let (Some(a), Some(b)) = (layer(out), layer(into)) else {
+        return;
+    };
+    let (Some(fade_out), Some(fade_in)) = (fade(a, "out"), fade(b, "in")) else {
+        return;
+    };
+    let record = |l: &Value, edge: &str| {
+        l["cuts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|r| r["edge"] == edge && r["tight"].is_object())
+            .map(|r| r["tight"].clone())
+    };
+    let measured = record(b, "in").or_else(|| record(a, "out"));
+    let crossfade = fade_out + fade_in;
+    if let Some(same) = measured.as_ref().map(|m| &m["sameWord"]).filter(|s| s.is_object()) {
+        join["tight"] = json!({
+            "crossfade": (crossfade * 1000.).round() / 1000.,
+            "sameWord": same,
+            "note": format!("Joined on the same word “{}”: cut from the first delivery's onset to the matching onset of the second (r {}), crossfaded {:.0} ms.",
+                same["word"].as_str().unwrap_or(""), same["r"], crossfade * 1000.),
+        });
+        join["sameWord"] = same.clone();
+        if let Some(problems) = join["problems"].as_array_mut() {
+            problems.retain(|p| {
+                let p = p.as_str().unwrap_or("");
+                !p.contains("edge cuts into") && p != "sound stops abruptly at the cut"
+            });
+        }
+        return;
+    }
+    join["tight"] = json!({
+        "crossfade": (crossfade * 1000.).round() / 1000.,
+        "dipDb": measured.as_ref().map(|m| m["dipDb"].clone()),
+        "belowDb": measured.as_ref().map(|m| m["belowDb"].clone()),
+        "note": format!("Cut at the lowest point between words said in one breath{}, crossfaded {:.0} ms.",
+            measured.as_ref().and_then(|m| m["belowDb"].as_f64()).map(|d| format!(", {d:.1} dB under the speech either side")).unwrap_or_default(),
+            crossfade * 1000.),
+    });
+    if let Some(problems) = join["problems"].as_array_mut() {
+        problems.retain(|p| {
+            let p = p.as_str().unwrap_or("");
+            !p.contains("edge cuts into") && p != "sound stops abruptly at the cut"
+        });
     }
 }
 impl pm_mcp::services::Speech for AgentSpeech {
@@ -950,6 +1566,8 @@ impl pm_mcp::services::Speech for AgentSpeech {
                             }
                             if let Some(style) = started["style"].as_str() {
                                 command["style"] = json!({"preset":style});
+                            } else if started["style"].is_object() {
+                                command["style"] = started["style"].clone();
                             }
                             let mut done = json!({"status":"done","command":command,"cues":count,"language":language});
                             for key in ["label", "compositionId"] {
@@ -989,6 +1607,51 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "Captions are already being generated (jobId {id}). Call generate_captions with {{ \"jobId\": \"{id}\" }} to keep waiting."
             )));
         }
+        // Reels read 1–4 words at a time: the pop style shows three unless
+        // asked otherwise.
+        // The preset, given by name or as a style object's `preset`.
+        let preset = args["style"]
+            .as_str()
+            .or_else(|| args["style"]["preset"].as_str());
+        let max_words = match args["maxWords"].as_u64() {
+            Some(n) => n as usize,
+            None if preset == Some("pop") => 3,
+            None => 0,
+        };
+        let wording = captions_generate::Wording {
+            max_words,
+            replace: args["replace"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
+                .collect(),
+        };
+        // fromEdit: the words the edit plays, from each piece's dialogue
+        // read; nothing to transcribe or remap after cuts.
+        if args["fromEdit"] == true {
+            let published = self.published(frozen)?;
+            let (id, comp) = captions_generate::composition(&published, args["compositionId"].as_str())
+                .ok_or_else(|| Error::invalid("Choose a composition from get_project_state."))?;
+            return match captions_generate::from_edit(&published, &comp, &id, &self.profile, &wording)
+                .map_err(|e| failed(e, "caption the edit"))?
+            {
+                Outcome::Empty => Err(Error::invalid("No words play in this composition.")),
+                Outcome::Captions { cues, count, name, .. } => {
+                    let mut command = json!({"type":"add_captions","id":pm_kernel::new_id("L"),"name":name,"from":0,"cues":cues});
+                    if let Some(style) = args["style"].as_str() {
+                        command["style"] = json!({"preset":style});
+                    }
+                    let mut done = json!({"status":"done","command":command,"cues":count,"language":null,"fromEdit":true});
+                    for key in ["label", "compositionId"] {
+                        if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                            done[key] = value.clone();
+                        }
+                    }
+                    Ok(done)
+                }
+            };
+        }
         let ids: Vec<String> = args["layerIds"]
             .as_array()
             .into_iter()
@@ -1025,6 +1688,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 &profile,
                 &job.cancel,
                 Arc::new(move |p| progress.report(p)),
+                &wording,
             )
         });
         let id = pm_kernel::new_id("captions");

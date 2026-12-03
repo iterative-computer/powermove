@@ -71,6 +71,24 @@ class Restarts(unittest.TestCase):
         self.assertEqual(c["restartsLeft"], 0)
         self.assertEqual(c["repeatFlags"], [])
 
+    def test_gone_when_the_second_copy_is_cut(self):
+        # "so i so i started": keeping the first "so i" and cutting the second plays it once.
+        c = run(doc([(0.95, 2.5), (3.9, 4.4), (5.38, 6.6)]))
+        self.assertEqual(c["restartsLeft"], 0)
+        self.assertEqual(c["repeatFlags"], [])
+
+    def test_gone_when_the_abandoned_delivery_before_the_mark_is_cut(self):
+        # "like i actually [pause] i read now", marked on the second "i": cutting "i actually" whole plays one delivery.
+        words = [("like", 1.0, 1.3), ("i", 1.4, 1.5), ("actually", 1.6, 2.0), ("i", 3.0, 3.1), ("read", 3.2, 3.5), ("now", 3.55, 3.9)]
+        ref = score.Reference.build({"media": {"name": "clip.mov", "duration": DURATION},
+                                     "words": [{"text": t, "start": a, "end": b} for t, a, b in words],
+                                     "sentenceEnds": [5], "marks": [{"kind": "restart", "from": 3}]})
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            for keep, left in (([(0.9, 1.35), (2.9, 4.0)], 0), ([(0.9, 4.0)], 1), ([(0.9, 1.35), (1.55, 2.05), (2.9, 4.0)], 1)):
+                p.write_text(json.dumps(doc(keep)))
+                self.assertEqual(score.score(p, ref, None)["comps"][0]["restartsLeft"], left, keep)
+
     def test_repeat_flag_reads_the_edit(self):
         self.assertEqual(run(doc(EVERYTHING))["repeatFlags"][0]["text"], "so i so i")
 
@@ -137,6 +155,20 @@ class Pacing(unittest.TestCase):
 
 
 class DoubledAtJoin(unittest.TestCase):
+    def test_not_across_a_sentence_end(self):
+        # "the right people. Because like I said, people will": cutting the aside leaves "people. People will", the
+        # speaker's figure across a sentence end (w233), not a restart. Without the sentence end it is doubled.
+        words = [("right", 1.0, 1.3), ("people.", 1.35, 1.7), ("because", 2.0, 2.3), ("people", 2.5, 2.8), ("will", 2.85, 3.0)]
+        for ends, doubled in (([1, 4], 0), ([4], 1)):
+            ref = score.Reference.build({"media": {"name": "clip.mov", "duration": DURATION},
+                                         "words": [{"text": t, "start": a, "end": b} for t, a, b in words],
+                                         "sentenceEnds": ends, "marks": []})
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "p.json"
+                p.write_text(json.dumps(doc([(0.9, 1.8), (2.4, 3.1)])))
+                c = score.score(p, ref, None)["comps"][0]
+                self.assertEqual((c["doubledAtJoin"], len(c["repeatFlags"])), (doubled, doubled))
+
     def test_same_word_either_side(self):
         c = run(doc([(3.9, 4.4), (4.9, 6.6)]))  # "so i ‖ so i started": "i" then "so"
         self.assertEqual(c["doubledAtJoin"], 0)
@@ -254,5 +286,123 @@ class Scoreboard(unittest.TestCase):
         self.assertIn("| yes |", lines[-1])
 
 
+
+class PhoneBoundary(unittest.TestCase):
+    """A filler that runs straight into the next word's "s" (no quiet between): an in edge on that boundary leaves the
+    word whole (w231, "uh sometimes" on IMG_6254); an edge inside the "s" still clips it."""
+
+    @staticmethod
+    def setup(keep, with_samples=True):
+        import math, random
+        rate, dur = 16000, 4.0
+        rnd = random.Random(7)
+        x = [0.0] * int(rate * dur)
+        for k in range(len(x)):
+            t = k / rate
+            if 0.2 <= t < 0.5 or 1.0 <= t < 1.31 or 1.4 <= t < 1.8:  # voiced: "so", "uh", the vowel of "sometimes"
+                x[k] = 3000 * math.sin(2 * math.pi * 150 * t)
+            elif 1.31 <= t < 1.4:  # the "s"
+                x[k] = 1500 * (rnd.random() * 2 - 1)
+            else:
+                x[k] = 3 * (rnd.random() * 2 - 1)
+        samples = [int(v) for v in x]
+        audio = score.Audio.from_samples(samples, rate)
+        if not with_samples:
+            audio = score.Audio(audio.levels)
+        ref = score.Reference.build({
+            "media": {"name": "clip.mov", "duration": dur},
+            "words": [{"text": "so", "start": 0.2, "end": 0.5}, {"text": "uh", "start": 1.0, "end": 1.28},
+                      {"text": "sometimes", "start": 1.32, "end": 1.8}],
+            "sentenceEnds": [2], "marks": [{"kind": "filler", "from": 1}],
+        })
+        d = doc(keep)
+        d["assets"]["A"]["dur"] = dur
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.json"
+            p.write_text(json.dumps(d))
+            return score.score(p, ref, audio)["comps"][0]
+
+    def test_edge_on_the_boundary_is_clean(self):
+        c = self.setup([(0.0, 0.7), (1.30, 3.0)])
+        self.assertEqual(c["edgeInWord"], 0)
+        self.assertEqual(len(c["edgeDetail"]["atPhoneBoundary"]), 1)
+
+    def test_edge_inside_the_s_is_clipped(self):
+        c = self.setup([(0.0, 0.7), (1.345, 3.0)])
+        self.assertEqual(c["edgeInWord"], 1)
+        self.assertEqual(c["detail"]["edgeInWord"][0]["word"], "sometimes")
+
+    def test_levels_alone_keep_the_old_rule(self):
+        self.assertEqual(self.setup([(0.0, 0.7), (1.30, 3.0)], with_samples=False)["edgeInWord"], 1)
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def frames_doc(jump_at=None):
+    """A face in the middle of a flat grey picture; from `jump_at` (source s) it sits 0.2 of its width to the right."""
+    rows = []
+    for k in range(int(DURATION * 30)):
+        t = k / 30
+        dx = 0.02 if jump_at is not None and t >= jump_at else 0.0
+        rows.append([t, [[0.4 + dx, 0.3, 0.5 + dx, 0.4]], [120] * 576])
+    return score.Frames({"fps": 30, "frames": rows})
+
+
+class Natural(unittest.TestCase):
+    def natural(self, document, frames):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(document))
+            return score.score(p, reference(), audio(), frames=frames)["comps"][0]["natural"]
+
+    def test_a_face_that_jumps_across_a_join_is_a_visible_jump_cut(self):
+        keep = [(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]  # cuts at 2.6→4.9 and 6.7→7.9
+        n = self.natural(doc(keep), frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCuts"], n["jumpCutsVisible"]), (1, 1))
+        self.assertGreater(n["joins"][0]["faceJump"], 0.15)
+        self.assertFalse(n["joins"][1]["jump"])  # the same picture either side: invisible
+
+    def test_a_new_framing_or_a_dissolve_hides_it(self):
+        keep = [(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]
+        d = doc(keep)
+        d["comps"]["C"]["layers"][1]["p"] = {"scale.x": {"v": 112}, "scale.y": {"v": 112}}
+        n = self.natural(d, frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCuts"], n["jumpCutsVisible"], n["hidden"]["framing"]), (1, 0, 1))
+        d = doc(keep)
+        d["comps"]["C"]["layers"][0]["transitionOut"] = {"type": "crossfade", "dur": 0.1, "paired": "L1"}
+        n = self.natural(d, frames_doc(jump_at=4.0))
+        self.assertEqual((n["jumpCutsVisible"], n["hidden"]["dissolve"]), (0, 1))
+
+    def test_a_punch_in_starts_a_new_shot_and_short_shots_are_counted(self):
+        keep = [(0.9, 2.6), (4.9, 5.4), (7.9, 8.9)]
+        d = doc(keep)
+        d["comps"]["C"]["layers"][1]["p"] = {"scale.x": {"v": 112}, "scale.y": {"v": 112}}
+        n = self.natural(d, frames_doc())
+        self.assertAlmostEqual(n["shortestShot"], 0.5, places=2)
+        self.assertEqual(n["shotsUnder1s"], 1)
+
+    def test_rhythm_compares_the_edits_pauses_with_the_speakers(self):
+        n = self.natural(doc([(0.9, 2.6), (4.9, 6.7), (7.9, 8.9)]), None)
+        self.assertIsNone(n["jumpCutsVisible"])  # no picture track: unmeasured
+        r = n["rhythm"]
+        self.assertEqual(r["atJoins"]["n"], 2)
+        self.assertIn("variety", r)
+
+    def test_picture_jump_finds_a_slide(self):
+        a = [((x * 37 + y * 11) % 200) for y in range(24) for x in range(24)]
+        b = [a[y * 24 + max(0, x - 2)] for y in range(24) for x in range(24)]  # slid 2 px right
+        shift, change = score.picture_jump(a, b)
+        self.assertAlmostEqual(shift, 2 / 24, places=3)
+        self.assertEqual(score.picture_jump(a, a), (0.0, 0.0))
+
+    def test_a_step_in_the_air_at_a_join_is_a_sound_step(self):
+        a = audio()
+        for i in range(450, 700):  # louder room tone on the far side of the cut (4.5–7.0 s, between the words)
+            if a.levels[i] < -30:
+                a.levels[i] = -40.0
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(doc([(0.9, 2.5), (4.95, 6.7)])))
+            n = score.score(p, reference(), a)["comps"][0]["natural"]
+        self.assertEqual(n["soundSteps"]["room"], 1, n["joins"])

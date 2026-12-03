@@ -159,6 +159,78 @@ fn every_cut_is_recorded_with_kind_reason_words_and_check() {
     );
 }
 
+/// Ranges of different kinds that meet become one cut whose record keeps
+/// each one's kind, reason and words (`parts`), and restores as one.
+#[test]
+fn ranges_that_meet_keep_their_own_kinds_in_one_record() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0], [3.0, 3.4]],
+        "notes":[{"kind":"aside","reason":"to the crew","words":"is it on"},{"kind":"filler","reason":"um","words":"um"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    let parts: Vec<_> = cuts[0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["kind"].as_str().unwrap(), p["words"].as_str().unwrap()))
+        .collect();
+    assert_eq!(parts, vec![("aside", "is it on"), ("filler", "um")]);
+    assert_eq!(cuts[0]["reason"], "aside: to the crew; filler: um");
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"restore_cut","cutId":cuts[0]["id"]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_eq!(f.videos(), vec![(0., 10., 1.)]);
+}
+
+/// Revising a cut by hand (a trim that takes a little more, then
+/// record_cut again) updates its one record in place, and the list reads
+/// the media the join leaves out now.
+#[test]
+fn a_revised_cut_keeps_one_record_that_follows_the_trim() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0]],
+        "notes":[{"kind":"filler","reason":"um","words":"um"}]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let tail = f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["type"] == "video" && l["from"].as_f64() == Some(2.0))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Take 0.2 s more after the join: the later piece starts later in its media.
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"trim","layerId":tail,"start":2.2,"end":9.0}),
+    ));
+    ok(s.call(
+        "edit_layer_strips",
+        json!({"operation":"move","layerIds":[tail],"delta":-0.2}),
+    ));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_eq!(src(&cuts[0]), [3.0, 4.2], "{cuts:?}");
+    ok(s.call("edit_video", json!({"operation":"record_cut","layerId":tail,"notes":[{"kind":"filler","reason":"um and the breath","words":"um"}]})));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_eq!(cuts[0]["reason"], "um and the breath");
+    assert_eq!(src(&cuts[0]), [3.0, 4.2]);
+}
+
 /// A cut that runs to the clip's end is recorded on the last piece ("out").
 #[test]
 fn a_cut_to_the_clips_end_is_recorded_on_the_piece_before_it() {
@@ -418,7 +490,8 @@ return { r, listed, back, after: await pm.cuts.list() };
     assert_eq!(listed[1]["kind"], "filler");
     assert_eq!(listed[1]["words"], "um");
     assert_eq!(listed[1]["check"], "unsure");
-    assert_eq!(listed[1]["kept"], false);
+    assert_eq!(listed[1]["approved"], false);
+    assert!(listed[1]["joins"]["out"].is_string() && listed[1]["joins"]["in"].is_string(), "{v}");
     assert_eq!(v["back"]["restored"], listed[0]["id"]);
     assert_eq!(v["back"]["joined"], true);
     let after = v["after"].as_array().unwrap();
@@ -428,7 +501,8 @@ return { r, listed, back, after: await pm.cuts.list() };
 
 /// A filler said between two words with no air around them goes alone: its
 /// own word no longer holds the edges off it, so they never walk out
-/// through the words either side.
+/// through the words either side (by under 15 ms, a word's tail, where the
+/// next whole frame would play more of the filler: w232).
 #[test]
 fn a_filler_between_touching_words_takes_only_itself() {
     let f = Fixture::new();
@@ -442,7 +516,7 @@ fn a_filler_between_touching_words_takes_only_itself() {
     ));
     let cut = r["clip"]["cut"][0].clone();
     let (a, b) = (cut[0].as_f64().unwrap(), cut[1].as_f64().unwrap());
-    assert!(a >= 1.64 - 1e-6 && b <= 2.12 + 1e-6, "{cut}");
+    assert!(a >= 1.64 - 0.015 && b <= 2.12 + 1e-6, "{cut}");
     assert!(b - a > 0.4, "{cut}");
 }
 
@@ -460,4 +534,93 @@ fn gated_ranges_keep_their_notes() {
     assert_eq!(notes[1]["check"], "unsure");
     assert_eq!(notes[1]["words"], "we went");
     assert!(pm_mcp::cut_review::realign(&json!({"ranges":[[1,2]]}), &json!([[1,2]])).is_none());
+}
+
+/// A restore heals the through-edit: two pieces whose framing differs only by
+/// a punch-in become one clip with one framing (no zoom in the middle of a
+/// word), and a composition that ended with its content still does.
+#[test]
+fn restoring_a_punched_in_join_heals_it_with_one_framing_and_no_tail() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_composition","patch":{"duration":10}}]})));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3,3.5],[6,6.4]],
+            "notes":[{"kind":"pause","reason":"pause"},{"kind":"pause","reason":"pause"}]}),
+    ));
+    assert!((f.read()["dur"].as_f64().unwrap() - 9.1).abs() < 1e-6, "{}", f.read()["dur"]);
+    // Punch in on the middle piece, as tighten's punch-in does.
+    let middle = f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["type"] == "video" && (l["from"].as_f64().unwrap() - 3.).abs() < 1e-6)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_property","target":middle,"path":"scale.x","value":110,"mode":"static"},
+        {"type":"set_property","target":middle,"path":"scale.y","value":110,"mode":"static"},
+        {"type":"set_property","target":middle,"path":"c.audioGain","value":2,"mode":"static"}]})));
+    let cuts = f.cuts(&mut s);
+    let first = cuts[0]["id"].as_str().unwrap().to_owned();
+    let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":first})));
+    assert_eq!(r["clip"]["joined"], true, "{r}");
+    let doc = f.read();
+    let videos: Vec<&Value> = doc["layers"].as_array().unwrap().iter().filter(|l| l["type"] == "video").collect();
+    assert_eq!(videos.len(), 2, "the two pieces are one clip again: {videos:?}");
+    // The healed clip keeps the framing that still differs from the piece
+    // cut against it (the last piece, unpunched): the punch-in.
+    let healed = videos.iter().find(|l| l["from"] == 0.0).unwrap();
+    let last = videos.iter().find(|l| l["from"] != 0.0).unwrap();
+    assert_ne!(healed["p"], last["p"], "the remaining join still reads as a punch-in");
+    assert_eq!(f.videos(), vec![(0., 6., 1.), (6., 3.6, 7.4)]);
+    // Each side keeps its own gain (voices evened per speaker): keyed at the
+    // join (3 s in: the put-back media plays with the piece that held its record).
+    let gain = &healed["d"]["audioGain"]["kf"];
+    assert_eq!(gain.as_array().map(Vec::len), Some(2), "{healed}");
+    assert_eq!((gain[0]["v"].as_f64(), gain[1]["v"].as_f64()), (Some(1.), Some(2.)), "{healed}");
+    assert!((gain[0]["t"].as_f64().unwrap() - 2.98).abs() < 1e-6, "{healed}");
+    // No blank tail: the composition ends where its content does.
+    assert!((doc["dur"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{}", doc["dur"]);
+}
+
+/// Pieces whose gain is keyed (voices evened per speaker, a ramp where the
+/// speaker changes) still heal: each side's keys carry into the one clip.
+#[test]
+fn restoring_between_pieces_with_keyed_gain_heals_and_keeps_the_keys() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":true}}]})));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[4,5]],"notes":[{"kind":"pause","reason":"pause"}]}),
+    ));
+    // The first piece ramps from one speaker's gain to the other's.
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"replace_keyframes","target":"clip","path":"c.audioGain",
+         "keyframes":[{"time":1.9,"value":0.5},{"time":2.1,"value":2}]}]})));
+    let id = f.cuts(&mut s)[0]["id"].as_str().unwrap().to_owned();
+    let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":id})));
+    assert_eq!(r["clip"]["joined"], true, "{r}");
+    let doc = f.read();
+    let videos: Vec<&Value> = doc["layers"].as_array().unwrap().iter().filter(|l| l["type"] == "video").collect();
+    assert_eq!(videos.len(), 1, "{videos:?}");
+    let keys: Vec<(f64, f64)> = videos[0]["d"]["audioGain"]["kf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| (k["t"].as_f64().unwrap(), k["v"].as_f64().unwrap()))
+        .collect();
+    // Its own ramp stays; the later piece (unset, 1) takes over at the join.
+    assert_eq!(&keys[..2], &[(1.9, 0.5), (2.1, 2.)], "{keys:?}");
+    assert!(keys.iter().any(|k| k.1 == 1.), "{keys:?}");
 }

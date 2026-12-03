@@ -325,6 +325,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// What the latest agent turn changed, shown on the timeline.
+    pub review: crate::see_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -1766,6 +1768,7 @@ impl Controller {
             cloud: Default::default(),
             captions: Default::default(),
             cut_preview: Default::default(),
+            review: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2505,6 +2508,9 @@ impl Controller {
         }
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
+        }
+        if timeline_changed {
+            self.refresh_review(cx);
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));

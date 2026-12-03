@@ -68,6 +68,27 @@ pub struct FrameRequest {
     pub width: u32,
     pub height: u32,
 }
+/// Pairs of source moments whose pictures are compared (`sample_media_frames`
+/// with `compare`): how much the picture changes from one to the other.
+#[derive(Clone, Debug)]
+pub struct CompareRequest {
+    pub request: MediaRequest,
+    pub source: MediaSource,
+    pub pairs: Vec<(f64, f64)>,
+    /// The source picture's size, when known (faces are read at its aspect).
+    pub size: Option<(f64, f64)>,
+}
+/// One pair compared in full (`compare` with `faces: true`, w236): the
+/// picture's change, how far it slid, and the faces on each side.
+#[derive(Clone, Debug, Default)]
+pub struct PictureCompare {
+    pub change: f64,
+    /// The slide that best lines the two pictures up, as a share of the
+    /// frame (its diagonal component, 0 when they line up as they are).
+    pub shift: Option<f64>,
+    /// Faces before and after, `[x0, y0, x1, y1]` fractions of the frame.
+    pub faces: [Vec<[f64; 4]>; 2],
+}
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
     pub request: MediaRequest,
@@ -142,6 +163,8 @@ pub struct MixLoudness {
     pub true_peak_db: Option<f64>,
     pub sample_peak_db: Option<f64>,
     pub clipping: bool,
+    /// The 95th percentile of the sounding 10 ms blocks' sample peaks (dBFS).
+    pub peak_p95_db: Option<f64>,
     pub master_gain: f64,
     pub errors: Vec<(String, String)>,
 }
@@ -524,6 +547,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "loudnessRangeLu": measured.loudness_range_lu.map(|v| round(v, 1)),
             "truePeakDb": measured.true_peak_db.map(|v| round(v, 1)),
             "peakDb": measured.sample_peak_db.map(|v| round(v, 1)),
+            "peakP95Db": measured.peak_p95_db.map(|v| round(v, 1)),
             "clipping": measured.clipping,
         });
         if measured.integrated_lufs.is_none() {
@@ -615,6 +639,50 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     } else {
         "source"
     };
+    if r.operation == MediaOperation::SampleFrames
+        && let Some(asked) = a["compare"].as_array()
+    {
+        // Source seconds, as pairs [from, to]: the picture's change between them.
+        let pairs: Vec<(f64, f64)> = asked
+            .iter()
+            .filter_map(|p| {
+                let p = p.as_array()?;
+                Some((p.first()?.as_f64()?.clamp(0., duration), p.get(1)?.as_f64()?.clamp(0., duration)))
+            })
+            .collect();
+        if pairs.is_empty() || pairs.len() > 64 || pairs.len() != asked.len() {
+            return Err(Error::invalid("compare takes 1–64 pairs of source seconds, [from, to]."));
+        }
+        let request = CompareRequest {
+            request: r.clone(),
+            source: source.clone(),
+            pairs: pairs.clone(),
+            size: size(&probe).ok(),
+        };
+        // `faces: true`: each side's faces and the picture's slide too (w236:
+        // how far a face jumps across a cut decides how to hide it).
+        if a["faces"] == true {
+            let full = engine.compare_pictures(&request)?;
+            let rect = |r: &[f64; 4]| json!([round(r[0], 3), round(r[1], 3), round(r[2], 3), round(r[3], 3)]);
+            let compared: Vec<Value> = pairs
+                .iter()
+                .zip(&full)
+                .map(|(&(x, y), c)| json!({"from": round(x, 3), "to": round(y, 3), "change": round(c.change, 4),
+                    "shift": c.shift.map(|v| round(v, 4)),
+                    "faces": [c.faces[0].iter().map(rect).collect::<Vec<_>>(), c.faces[1].iter().map(rect).collect::<Vec<_>>()]}))
+                .collect();
+            return Ok(ToolOutput::text(json!({"asset": asset(&source), "timeBase": "source", "compare": compared,
+                "note": "change: the mean difference of the two pictures' 8×8 luma grids, 0 (the same picture) to 1; shift: the slide that lines them up, a share of the frame; faces: [before, after], each [x0, y0, x1, y1] fractions of the frame from the top left, largest first."})));
+        }
+        let changes = engine.compare_frames(&request)?;
+        let compared: Vec<Value> = pairs
+            .iter()
+            .zip(&changes)
+            .map(|(&(x, y), c)| json!({"from": round(x, 3), "to": round(y, 3), "change": round(*c, 4)}))
+            .collect();
+        return Ok(ToolOutput::text(json!({"asset": asset(&source), "timeBase": "source", "compare": compared,
+            "note": "change: the mean difference of the two pictures' 8×8 luma grids, 0 (the same picture) to 1."})));
+    }
     if r.operation == MediaOperation::SampleFrames {
         let (w, h) = size(&probe)?;
         let quality = a["quality"].as_str().unwrap_or("small");
@@ -697,13 +765,30 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
                 count(a, "count", a["times"].as_array().map_or(1, Vec::len)).max(1),
             )?
         };
-        let images = engine.sample(&FrameRequest {
+        let request = FrameRequest {
             request: r.clone(),
             source: source.clone(),
             frames: frames.clone(),
             width,
             height,
-        })?;
+        };
+        // `insets: true`: where a picture-in-picture sits across these
+        // frames, instead of the frames themselves.
+        if a["insets"] == true {
+            let found = engine.insets(&request)?;
+            // Faces too: captions keep clear of both (w230).
+            let faces = engine.faces(&request).unwrap_or_default();
+            let rect = |r: &[f64; 4]| json!({"x0":round(r[0],3),"y0":round(r[1],3),"x1":round(r[2],3),"y1":round(r[3],3)});
+            let mut result = json!({"asset":asset(&source),"timeBase":time_base,"frames":frame_digest(&frames),
+                "insets": found.iter().map(rect).collect::<Vec<_>>(),
+                "faces": faces.iter().map(rect).collect::<Vec<_>>(),
+                "note":"Fractions of the source frame (0–1, from the top left)."});
+            if let Some(l) = layer(&source) {
+                result["layer"] = l;
+            }
+            return Ok(ToolOutput::text(result));
+        }
+        let images = engine.sample(&request)?;
         if images.len() != frames.len() {
             return Err(Error::invalid(
                 "Engine did not return every requested media frame",

@@ -136,6 +136,9 @@ pub trait Delegate: 'static {
     fn edit_tool_changed(&self, _tool: EditTool, _cx: &mut App) {}
     /// The skimmer moved to `seconds` (`None`: it left the timeline).
     fn skim(&self, _seconds: Option<f64>, _cx: &mut App) {}
+    /// A review action on what an agent changed (`see_changes`): `cutOpen`,
+    /// `cutPlay`, `cutKeep`, `cutRestore`, `keepAll`, `undoAll`.
+    fn review_action(&self, _action: serde_json::Value, _cx: &mut App) {}
     /// The pointer moved onto the row of `layer` (its name or its bar;
     /// `None`: off every layer row): the viewer outlines that layer.
     fn hover_layer(&self, _layer: Option<String>, _cx: &mut App) {}
@@ -658,6 +661,17 @@ pub struct TimelineSurface {
     media_over: Option<Point<Pixels>>,
     /// An effect from the Effects panel over the timeline: the pointer.
     effect_over: Option<Point<Pixels>>,
+    /// What the latest agent run changed (`see_changes`), each changed
+    /// layer's In for stepping, the ghost under the pointer and the one
+    /// opened, the change the bar last stepped to, and the
+    /// bar's and card's control motion.
+    review: Arc<pm_panel_timeline::changes::Review>,
+    review_starts: std::collections::HashMap<String, f64>,
+    looking: pm_panel_timeline::changes::Looking,
+    review_step: Option<usize>,
+    /// The changed layer the bar last stepped to: its card says what changed.
+    review_mark: Option<String>,
+    review_motion: pm_shell::motion::Motion<u64>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
 /// How often a growing render bar is read again (PM-431).
@@ -794,6 +808,12 @@ impl TimelineSurface {
             tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
             media_over: None,
             effect_over: None,
+            review: Default::default(),
+            review_starts: Default::default(),
+            looking: Default::default(),
+            review_step: None,
+            review_mark: None,
+            review_motion: Default::default(),
             late: None,
         };
         cx.on_release(|s, cx| {
@@ -2444,6 +2464,7 @@ impl TimelineSurface {
                 )
                 .ok()?;
             self.audio_rows(&mut frame);
+            self.review_frame(&mut frame);
             self.frame = Some(Arc::new(frame));
             self.frame_reach = reach;
             self.service_dirty = true;
@@ -2513,6 +2534,7 @@ impl TimelineSurface {
                 )
                 .ok()?;
             self.audio_rows(&mut rows);
+            self.review_frame(&mut rows);
             Arc::new(rows)
         } else {
             base.clone()
@@ -3084,6 +3106,15 @@ impl TimelineSurface {
             )
         {
             return;
+        }
+        self.ensure_frame(cx);
+        if event.button == MouseButton::Left {
+            let (x, y) = self.local(event.position);
+            if let Some((pm_panel_timeline::changes::Step::Ghost(id), _)) = self.review_hit(x, y) {
+                self.open_ghost(Some(id), cx);
+                return;
+            }
+            self.open_ghost(None, cx);
         }
         self.start_pointer_gesture(cx);
         self.ensure_frame(cx);
@@ -5827,6 +5858,15 @@ impl TimelineSurface {
             self.skim_to(x, cx);
         }
         self.ensure_frame(cx);
+        let review_hit = self.review_hit(x, y);
+        let ghost = match &review_hit {
+            Some((pm_panel_timeline::changes::Step::Ghost(id), _)) => Some(id.clone()),
+            _ => None,
+        };
+        if ghost != self.looking.hover {
+            self.looking.hover = ghost;
+            cx.notify();
+        }
         let clip = self.clip_at(x, y);
         let hovered = clip.as_ref().map(|(id, _)| (id.clone(), x));
         // The grip only changes side at the strip's middle: repaint when the
@@ -5929,7 +5969,8 @@ impl TimelineSurface {
         }
         let text = self
             .marker_tip(x, y)
-            .or_else(|| self.frame.as_ref().and_then(|f| f.tooltip_at(x, y)));
+            .or_else(|| self.frame.as_ref().and_then(|f| f.tooltip_at(x, y)))
+            .or_else(|| review_hit.map(|(_, tip)| tip).filter(|tip| !tip.is_empty()));
         let shown = self.tip.as_ref().map(|(t, _)| t.to_string());
         if text != shown {
             if self.tip.take().is_some() {
@@ -7184,6 +7225,11 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
+        let (review, looking, tracks_mode) = (
+            self.review.clone(),
+            self.looking.clone(),
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+        );
         let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
@@ -7410,6 +7456,12 @@ impl Render for TimelineSurface {
         let ruler_tokens = self.tokens.clone();
         let time_thumb_tokens = self.tokens.clone();
         let rows_thumb_tokens = self.tokens.clone();
+        let (ax_review, ax_looking, ax_tracks, ax_tokens) = (
+            self.review.clone(),
+            self.looking.clone(),
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            self.tokens.clone(),
+        );
         let tracks_handle = self.tracks_handle.clone();
         let ruler_handle = self.ruler_handle.clone();
         let time_thumb_handle = self.time_thumb_handle.clone();
@@ -7450,6 +7502,26 @@ impl Render for TimelineSurface {
                         size(px(b.width as f32), px(b.height as f32)),
                     );
                     let id = children.synthetic_node_id(&clip.id);
+                    children.push_child_at(id, node, bounds);
+                }
+                // A cut's ghost: a button over its join, pressed at its centre.
+                for op in pm_panel_timeline::changes::ops(
+                    &frame, &ax_review, &ax_looking, ax_tracks, &ax_tokens,
+                ) {
+                    let Some(cut) = op.id.strip_prefix("ghost:") else { continue };
+                    if region.is_some_and(|r| op.bounds.y >= r.y) {
+                        continue;
+                    }
+                    let mut node = gpui::accesskit::Node::new(Role::Button);
+                    node.set_label(op.detail["tooltip"].as_str().unwrap_or("Removed by the agent"));
+                    node.add_action(gpui::AccessibleAction::Click);
+                    let b = op.bounds;
+                    let w = b.width.max(8.);
+                    let bounds = Bounds::new(
+                        origin + point(px((b.x + b.width / 2. - w / 2.) as f32), px(b.y as f32)),
+                        size(px(w as f32), px(b.height as f32)),
+                    );
+                    let id = children.synthetic_node_id(&format!("ghost:{cut}"));
                     children.push_child_at(id, node, bounds);
                 }
             })
@@ -7807,6 +7879,13 @@ impl Render for TimelineSurface {
                                     pm_panel_timeline::render::decoration_ops(&frame.ops, &decorations)
                                 {
                                     paint(&op, origin, &tracks_tokens, window, cx);
+                                }
+                                if !review.is_empty() || !review.seams.is_empty() {
+                                    for op in pm_panel_timeline::changes::ops(
+                                        &frame, &review, &looking, tracks_mode, &tracks_tokens,
+                                    ) {
+                                        paint(&op, origin, &tracks_tokens, window, cx);
+                                    }
                                 }
                             },
                         )
@@ -8184,6 +8263,331 @@ impl Render for TimelineSurface {
             .children(self.graph_readout_element())
             .children(self.parent_pick_overlay(cx))
             .child(self.audio_overlay(cx))
+            .children(self.ghost_card(window, cx))
+            .children(self.change_bar(window, cx))
+    }
+}
+/// What an agent's run changed, on the timeline (`see_changes`).
+impl TimelineSurface {
+    /// The newest review: ghosts, marks and seams are drawn from it.
+    pub fn set_review(
+        &mut self,
+        review: Arc<pm_panel_timeline::changes::Review>,
+        starts: std::collections::HashMap<String, f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_starts = starts;
+        if *self.review == *review {
+            return;
+        }
+        for id in [&mut self.looking.hover, &mut self.looking.open] {
+            if id.as_ref().is_some_and(|id| review.ghost(id).is_none()) {
+                *id = None;
+            }
+        }
+        if review.is_empty() {
+            self.review_step = None;
+        }
+        self.review = review;
+        self.frame = None;
+        self.rows = None;
+        cx.notify();
+    }
+    /// A prepared frame as the review shows it: in Tracks a cut's pieces
+    /// read as one clip, and an open fold makes room for its ghost.
+    fn review_frame(&self, frame: &mut Frame) {
+        use pm_panel_timeline::changes;
+        if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
+            changes::join(frame, &self.review.seams);
+        }
+        if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
+        {
+            changes::fold_at(frame, g);
+        }
+    }
+    /// The ghost or changed layer under `(x, y)` (panel points), and its tip.
+    fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {
+        let ruler = self.tokens.metrics.ruler as f64;
+        if self.review.is_empty() || x < self.view.layer_column || y < ruler {
+            return None;
+        }
+        let frame = self.frame.as_ref()?;
+        let ops = pm_panel_timeline::changes::ops(
+            frame,
+            &self.review,
+            &self.looking,
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            &self.tokens,
+        );
+        pm_panel_timeline::changes::hit(&ops, x, y)
+    }
+    /// Opens ghost `id` (the playhead goes to its join) or closes the open one.
+    fn open_ghost(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.review_mark.take().is_some() {
+            cx.notify();
+        }
+        if self.looking.open == id {
+            return;
+        }
+        self.looking.open = id.clone();
+        // An open ghost folds the frame open at its join.
+        self.frame = None;
+        self.rows = None;
+        if let Some(id) = id {
+            self.delegate
+                .review_action(serde_json::json!({"type": "cutOpen", "id": id}), cx);
+        }
+        cx.notify();
+    }
+    /// ‹ ›: the previous or next change, in time order. A cut opens at its
+    /// join; a changed layer is selected with the playhead at its In.
+    fn step_review(&mut self, delta: isize, cx: &mut Context<Self>) {
+        use pm_panel_timeline::changes::Step;
+        let starts = &self.review_starts;
+        let steps = self.review.steps(|l| starts.get(l).copied());
+        if steps.is_empty() {
+            return;
+        }
+        let n = steps.len() as isize;
+        let i = match self.review_step {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        } as usize;
+        self.review_step = Some(i);
+        let (time, step) = steps[i].clone();
+        match step {
+            Step::Ghost(id) => self.open_ghost(Some(id), cx),
+            Step::Mark(layer) => {
+                self.open_ghost(None, cx);
+                self.review_mark = Some(layer.clone());
+                self.delegate.seek(time, cx);
+                self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
+                self.pump(cx);
+            }
+        }
+        self.follow_playhead(time, cx);
+        cx.notify();
+    }
+    /// The open ghost's actions under it: what it took, Before, After,
+    /// Restore and Keep (the Review Cuts card's, one Undo step each).
+    fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Button, Kit, Recipes as _};
+        if self.looking.open.is_none() {
+            return self.mark_card(window, cx);
+        }
+        let id = self.looking.open.clone()?;
+        let ghost = self.review.ghost(&id)?.clone();
+        // The frame is prepared lazily (at paint): the card needs it now.
+        self.ensure_frame(cx);
+        let frame = self.frame.clone()?;
+        let ops = pm_panel_timeline::changes::ops(
+            &frame,
+            &self.review,
+            &self.looking,
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            &self.tokens,
+        );
+        let at = ops.iter().find(|o| o.id == format!("ghost:{id}"))?.bounds;
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let action = |kind: &'static str| {
+            let id = id.clone();
+            cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| {
+                let mut action = serde_json::json!({"type": kind, "id": id});
+                match kind {
+                    "before" | "after" => {
+                        action["type"] = "cutPlay".into();
+                        action["side"] = kind.into();
+                    }
+                    "cutKeep" => action["ids"] = serde_json::json!([id]),
+                    _ => {}
+                }
+                s.delegate.review_action(action, cx);
+                cx.stop_propagation();
+            })
+        };
+        let answers = div()
+            .id("ghost-actions")
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .child(kit.button("ghost-before", "Before", Button::Quiet, None, None).on_click(action("before")))
+            .child(kit.button("ghost-after", "After", Button::Quiet, None, None).on_click(action("after")))
+            .child(kit.button("ghost-restore", "Restore", Button::Neutral, None, None).on_click(action("cutRestore")))
+            .child(kit.button("ghost-keep", "Keep", Button::Neutral, None, None).on_click(action("cutKeep")));
+        let height = (t.metrics.control + 2. * t.space.md + t.typography.minimum + t.space.xs) as f64;
+        let room = f32::from(self.bounds.size.height) as f64 - Self::bar_of(self.body, &self.tokens) as f64;
+        let top = if at.y + at.height + height + 8. < room {
+            at.y + at.height + 6.
+        } else {
+            (at.y - height - 6.).max(self.tokens.metrics.ruler as f64)
+        };
+        const CARD: f64 = 540.;
+        let width = f32::from(self.bounds.size.width) as f64;
+        let left = at.x.min(width - CARD - 8.).max(self.view.layer_column + 4.);
+        // What it took, and why (or that the agent asks for a look).
+        let reason = ghost.reason.trim();
+        let why = match (ghost.check, reason.is_empty()) {
+            (true, true) => "The agent asks you to check this one".to_owned(),
+            (true, false) => format!("Check: {reason}"),
+            (false, _) => reason.to_owned(),
+        };
+        let text = div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.))
+            .flex_1()
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(ghost.title()),
+            )
+            .when(!why.is_empty(), |d| {
+                d.child(
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(t.typography.minimum))
+                        .text_color(rgb(if ghost.check { t.colors.warning } else { t.colors.secondary }))
+                        .child(why),
+                )
+            });
+        Some(
+            div()
+                .id("ghost-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px(top as f32))
+                .w(px(CARD as f32))
+                .flex()
+                .items_center()
+                .gap(px(t.space.lg))
+                .p(px(t.space.md))
+                .pl(px(t.space.md * 2.))
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .text_role(t, pm_design::Text::Label)
+                .corner(t, t.radius.lg)
+                .elevated(t, pm_design::Elevation::Menu)
+                .child(text)
+                .child(answers)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element(),
+        )
+    }
+    /// The changed layer the bar stepped to: what the agent did to it, in
+    /// the ghost card's place and look (the strip's hover says the same).
+    fn mark_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Kit, Recipes as _};
+        let layer = self.review_mark.clone()?;
+        let mark = self.review.mark(&layer)?.clone();
+        self.ensure_frame(cx);
+        let frame = self.frame.clone()?;
+        let at = frame.ops.iter().find(|o| o.id == format!("clip:{layer}"))?.bounds;
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let width = f32::from(self.bounds.size.width) as f64;
+        let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
+        let title = match mark.treatment {
+            pm_panel_timeline::changes::Treatment::Added => "Added by the agent",
+            pm_panel_timeline::changes::Treatment::Changed => "Changed by the agent",
+        };
+        let line = |text: String, quiet: bool| {
+            div()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
+                .child(text)
+        };
+        Some(
+            div()
+                .id("change-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px((at.y + at.height + 6.) as f32))
+                .max_w(px(412.))
+                .flex()
+                .flex_col()
+                .py(px(t.space.md))
+                .px(px(t.space.md * 2.))
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .text_role(t, pm_design::Text::Label)
+                .corner(t, t.radius.lg)
+                .elevated(t, pm_design::Elevation::Menu)
+                .child(line(title.into(), false))
+                .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
+                .occlude()
+                .into_any_element(),
+        )
+    }
+    /// While a run's changes wait for review: "Agent changed 17 things · 42 s
+    /// removed", ‹ › through them, Keep All and Undo All.
+    fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Button, Kit};
+        if self.review.is_empty() || self.scene.is_none() {
+            return None;
+        }
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let ids: Vec<String> = self.review.ghosts.iter().map(|g| g.id.clone()).collect();
+        let answers = div()
+            .id("change-bar-actions")
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .child(
+                kit.icon_button("change-previous", "chevron.left", "Previous Change", false)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.step_review(-1, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.icon_button("change-next", "chevron.right", "Next Change", false)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.step_review(1, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.button("change-keep-all", "Keep All", Button::Neutral, None, None)
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "keepAll", "ids": ids}), cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.button("change-undo-all", "Undo All", Button::Quiet, None, None)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "undoAll"}), cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        let bottom = Self::bar_of(self.body, &self.tokens) + t.space.md;
+        Some(
+            div()
+                .absolute()
+                .left(px(self.view.layer_column as f32))
+                .right_0()
+                .bottom(px(bottom))
+                .flex()
+                .justify_center()
+                .child(
+                    kit.action_toast(SharedString::from(self.review.summary()), answers)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+                .into_any_element(),
+        )
     }
 }
 impl TimelineSurface {
@@ -8624,6 +9028,41 @@ impl Cull {
 /// edge, so the line is full along the top, thins round the top corners and
 /// is gone by the straight sides. Both are inset shadows: nothing outside the
 /// edge, nothing over the body's middle, no band that starts or stops.
+/// Which ends of a clip strip meet a neighbour a cut joined it to
+/// (`detail.joined`, `pm_panel_timeline::changes::join`).
+fn joined(op: &Op) -> (bool, bool) {
+    let j = &op.detail["joined"];
+    (j[0] == true, j[1] == true)
+}
+/// Paints a strip's rim so it runs on past a joined end: drawn over a box
+/// reaching past that end, masked to the strip, the two pieces' rims read as
+/// one strip's.
+fn joined_rim(
+    area: Bounds<Pixels>,
+    (left, right): (bool, bool),
+    window: &mut Window,
+    rim: impl FnOnce(Bounds<Pixels>, &mut Window),
+) {
+    if !left && !right {
+        return rim(area, window);
+    }
+    let reach = area.size.height;
+    let mut wide = area;
+    if left {
+        wide.origin.x -= reach;
+        wide.size.width += reach;
+    }
+    if right {
+        wide.size.width += reach;
+    }
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: area,
+            ..Default::default()
+        }),
+        |window| rim(wide, window),
+    );
+}
 fn strip_rim(
     area: Bounds<Pixels>,
     radius: Pixels,
@@ -8686,17 +9125,19 @@ fn strip_hover(op: &Op, pointer_x: f64, origin: Point<Pixels>, t: &Tokens, windo
     );
     let hover = t.strip(op.color, pm_design::StripState::Hover);
     let radius = px(op.radius as f32).min(area.size.height / 2.);
-    strip_rim(
-        area,
-        radius,
-        t.radius.smoothing,
-        hover.ring,
-        px(hover.ring_width),
-        hover.light,
-        // The glow is the body's, painted with it: the hover adds the rim.
-        (0, 0.),
-        window,
-    );
+    joined_rim(area, joined(op), window, |area, window| {
+        strip_rim(
+            area,
+            radius,
+            t.radius.smoothing,
+            hover.ring,
+            px(hover.ring_width),
+            hover.light,
+            // The glow is the body's, painted with it: the hover adds the rim.
+            (0, 0.),
+            window,
+        )
+    });
     let grip = t.trim_grip();
     // A locked layer cannot be trimmed: no grip offers it.
     let locked = op.detail["cursor"] == "notAllowed";
@@ -8845,6 +9286,14 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     }],
                 );
             }
+            // A piece a cut joined to its neighbour meets it square (Tracks).
+            let (left, right) = joined(op);
+            let corners = Corners {
+                top_left: if left { px(0.) } else { radius },
+                bottom_left: if left { px(0.) } else { radius },
+                top_right: if right { px(0.) } else { radius },
+                bottom_right: if right { px(0.) } else { radius },
+            };
             // The body: one ramp from the deep top to the luminous foot.
             window.paint_quad(
                 PaintQuad::new(area)
@@ -8853,7 +9302,7 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                         linear_color_stop(tint(hex("top"), op.opacity), 0.),
                         linear_color_stop(tint(hex("bottom"), op.opacity), 1.),
                     ))
-                    .corner_radii(radius)
+                    .corner_radii(corners)
                     .corner_smoothing(smoothing),
             );
             let (step, grid) = (number("gridStep") as f32, number("gridAlpha"));
@@ -8882,16 +9331,18 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     x += px(step);
                 }
             }
-            strip_rim(
-                area,
-                radius,
-                smoothing,
-                (hex("ring"), number("ringAlpha") as f32),
-                ring,
-                (hex("light"), number("lightAlpha") as f32),
-                (hex("glow"), number("glowAlpha") as f32),
-                window,
-            );
+            joined_rim(area, (left, right), window, |area, window| {
+                strip_rim(
+                    area,
+                    radius,
+                    smoothing,
+                    (hex("ring"), number("ringAlpha") as f32),
+                    ring,
+                    (hex("light"), number("lightAlpha") as f32),
+                    (hex("glow"), number("glowAlpha") as f32),
+                    window,
+                )
+            });
         }
         "square" => {
             if let Some(keyline) = op.detail["keyline"].as_u64() {

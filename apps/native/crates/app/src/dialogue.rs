@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 1;
+const VERSION: u32 = 11;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -158,6 +158,17 @@ pub fn sound(path: &Path, profile: &Path) -> Result<Arc<Sound>, String> {
     save(profile, &id);
     Ok(sound)
 }
+/// The file's sound from `a` to `b` source seconds at the rate levels are
+/// read at (16 kHz mono), its first sample at `a`; read now, not kept.
+pub fn pcm(path: &Path, a: f64, b: f64) -> Option<Vec<f32>> {
+    // A little before, so the resampler has settled by `a`.
+    const LEAD: f64 = 0.05;
+    let from = (a - LEAD).max(0.);
+    let mut pcm = transcription::listen(path, &[(from, b)]).ok()??;
+    let skip = (((a - from) * RATE).round() as usize).min(pcm.len());
+    pcm.drain(..skip);
+    Some(pcm)
+}
 /// The reading of a finished transcript of the whole file, kept, else
 /// worked out now (blocking: it decodes the file and reads its holes again
 /// on the transcription worker).
@@ -214,11 +225,24 @@ pub fn reading(
     }
     words.extend(recovered.iter().cloned());
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // A word the aligner timed implausibly short, re-timed from the sound (w231).
+    let lengthened: Vec<Value> = p::lengthen_short(&mut words, levels)
+        .into_iter()
+        .map(|(i, (a, b))| json!({"word": i, "text": words[i].text.trim(), "was": [a, b], "now": [words[i].start, words[i].end]}))
+        .collect();
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
-    let retakes = p::retakes(&words, levels);
+    let mut retakes = p::retakes(&words, levels);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE).round() as usize, (b * RATE).round() as usize);
+        (x < y && x < pcm.len()).then(|| pcm[x..y.min(pcm.len())].to_vec())
+    };
+    p::same_word_joins(&mut retakes, &words, levels, &sound.quiet, &read);
+    p::restart_candidates(&mut retakes, &words, levels, &sound.quiet);
     let cues = p::cues(&words);
+    // Who says each word (speaker separation on the file's own sound).
+    let speakers = pm_transcribe::speakers::speakers(&words, &pcm, RATE);
     let gaps: Vec<Value> = gaps
         .iter()
         .map(|g| {
@@ -237,9 +261,14 @@ pub fn reading(
         .collect();
     let value = json!({
         "room": room,
-        "words": words.iter().map(|w| json!([w.text.trim(), w.start, w.end])).collect::<Vec<_>>(),
+        "words": words.iter().zip(&speakers.per_word).map(|(w, s)| json!([w.text.trim(), w.start, w.end, s])).collect::<Vec<_>>(),
+        "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
+        // Words said over another voice: their times and speaker are a weak
+        // read (cut edges there say so).
+        "overlapped": speakers.overlapped.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect::<Vec<_>>(),
         "recoveredWords": recovered.len(),
         "wordsOnSound": on_sound,
+        "lengthened": lengthened,
         "gaps": gaps,
         "holes": reread,
         "fillers": fillers,
@@ -339,6 +368,34 @@ fn round3(v: f64) -> f64 {
     (v * 1000.).round() / 1000.
 }
 /// A reading in a clip's composition seconds, keeping only what it shows.
+/// Speakers corrected with pm.media.assignSpeaker, kept on the project's
+/// media record (`[{start, end, speaker}]`, media seconds): each word whose
+/// middle falls in one is that speaker's (the latest wins). The count is the
+/// speakers the words now name.
+pub fn assign_speakers(value: &mut Value, assigned: &Value) {
+    let Some(list) = assigned.as_array().filter(|a| !a.is_empty()) else {
+        return;
+    };
+    let Some(words) = value["words"].as_array_mut() else {
+        return;
+    };
+    for w in words.iter_mut() {
+        let (Some(a), Some(b)) = (w.get(1).and_then(Value::as_f64), w.get(2).and_then(Value::as_f64)) else {
+            continue;
+        };
+        let mid = (a + b) / 2.;
+        let hit = list.iter().rev().find(|r| {
+            r["start"].as_f64().is_some_and(|s| s <= mid + 1e-3) && r["end"].as_f64().is_some_and(|e| mid <= e + 1e-3)
+        });
+        if let (Some(r), Some(arr)) = (hit, w.as_array_mut()) {
+            arr.resize(arr.len().max(4), Value::Null);
+            arr[3] = r["speaker"].clone();
+        }
+    }
+    let named: std::collections::BTreeSet<u64> = words.iter().filter_map(|w| w.get(3).and_then(Value::as_u64)).collect();
+    value["speakers"]["count"] = json!(named.len());
+    value["speakers"]["assigned"] = json!(list.len());
+}
 pub fn in_composition(value: &Value, clip: Linear) -> Value {
     let map = |v: &Value| v.as_f64().map(|s| json!(round3(clip.composition(s))));
     let shown = |item: &Value| {
@@ -497,4 +554,14 @@ mod tests {
         assert_eq!(out["retakes"][0]["deliveries"][0]["start"], 10.0);
         assert_eq!(out["cues"], json!([]));
     }
+    #[test]
+    fn assigned_speakers_override_the_read() {
+        let mut v = json!({"words": [["Blood", 57.68, 57.92, 1], ["of", 57.96, 58.03, 1], ["Jesus.", 58.04, 58.32, 1], ["So", 58.42, 58.5, 1]], "speakers": {"count": 2}});
+        assign_speakers(&mut v, &json!([{"start": 57.68, "end": 58.32, "speaker": 0}]));
+        let who: Vec<u64> = v["words"].as_array().unwrap().iter().map(|w| w[3].as_u64().unwrap()).collect();
+        assert_eq!(who, vec![0, 0, 0, 1]);
+        assert_eq!(v["speakers"]["count"], 2);
+        assert_eq!(v["speakers"]["assigned"], 1);
+    }
+
 }

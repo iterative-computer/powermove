@@ -117,6 +117,8 @@ pub struct SegmentOptions {
     pub linger: f64,
     /// Shortest cue; short cues extend into the following gap.
     pub min_duration: f64,
+    /// Most words a cue shows (0: no limit): reels show 1–4 at a time.
+    pub max_words: usize,
 }
 impl Default for SegmentOptions {
     fn default() -> Self {
@@ -127,6 +129,7 @@ impl Default for SegmentOptions {
             pause: 0.7,
             linger: 0.4,
             min_duration: 0.8,
+            max_words: 0,
         }
     }
 }
@@ -146,6 +149,109 @@ fn clause_end(text: &str) -> bool {
 fn text_of(words: &[CaptionWord]) -> String {
     join_words(words.iter().map(|w| w.text.as_str()))
 }
+/// What was said, with the transcript's mishearings corrected: each key (a
+/// word or a phrase, matched case- and punctuation-insensitively) becomes its
+/// value, a phrase one word spanning the words it replaced. Punctuation the
+/// heard words carried stays around the replacement.
+pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec<CaptionWord> {
+    fn bare(text: &str) -> String {
+        text.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    }
+    let rules: Vec<(Vec<String>, &str)> = replace
+        .iter()
+        .map(|(from, to)| {
+            (
+                from.split_whitespace().map(bare).collect::<Vec<_>>(),
+                to.as_str(),
+            )
+        })
+        .filter(|(from, _)| !from.is_empty() && from.iter().all(|w| !w.is_empty()))
+        .collect();
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    'words: while i < words.len() {
+        for (from, to) in &rules {
+            let n = from.len();
+            if i + n <= words.len() && (0..n).all(|k| bare(&words[i + k].text) == from[k]) {
+                let first = &words[i].text;
+                let last = &words[i + n - 1].text;
+                let lead: String = first.chars().take_while(|c| !c.is_alphanumeric()).collect();
+                let trail: String = {
+                    let mut t: Vec<char> = last
+                        .chars()
+                        .rev()
+                        .take_while(|c| !c.is_alphanumeric())
+                        .collect();
+                    t.reverse();
+                    t.into_iter().collect()
+                };
+                // A replacement that carries its own punctuation keeps it
+                // ("money can." → "money can't." is "can't.", not "can't..").
+                let (lead, trail) = (
+                    if to.starts_with(|c: char| !c.is_alphanumeric()) { String::new() } else { lead },
+                    if to.ends_with(|c: char| !c.is_alphanumeric()) { String::new() } else { trail },
+                );
+                // One caption word per word of the replacement, so cue
+                // lengths (maxWords) still count words (w230: a 3-word
+                // replacement counted as one and a cue ran to 6 words): each
+                // takes the time of the word it replaces when the counts
+                // match, else a share of the span by its letters.
+                let parts: Vec<&str> = to.split_whitespace().collect();
+                let k = parts.len().max(1);
+                let (start, end) = (words[i].start, words[i + n - 1].end);
+                let letters: Vec<f64> = parts.iter().map(|p| p.chars().count().max(1) as f64).collect();
+                let total: f64 = letters.iter().sum::<f64>().max(1.);
+                let mut at = start;
+                for (j, part) in parts.iter().enumerate() {
+                    let (a, b) = if k == n {
+                        (words[i + j].start, words[i + j].end)
+                    } else {
+                        let b = if j + 1 == k { end } else { at + (end - start) * letters[j] / total };
+                        (at, b)
+                    };
+                    at = b;
+                    let text = match (j == 0, j + 1 == k) {
+                        (true, true) => format!("{lead}{part}{trail}"),
+                        (true, false) => format!("{lead}{part}"),
+                        (false, true) => format!("{part}{trail}"),
+                        _ => (*part).to_owned(),
+                    };
+                    out.push(CaptionWord { text, start: a, end: b });
+                }
+                if parts.is_empty() {
+                    out.push(CaptionWord { text: format!("{lead}{to}{trail}"), start, end });
+                }
+                i += n;
+                continue 'words;
+            }
+        }
+        out.push(words[i].clone());
+        i += 1;
+    }
+    out
+}
+/// Cues inside a composition that ends at `end`: a cue starting past it
+/// goes, and one running past it ends there (with its words).
+pub fn within(mut cues: Vec<CaptionCue>, end: f64) -> Vec<CaptionCue> {
+    if !(end.is_finite() && end > 0.) {
+        return cues;
+    }
+    // To the millisecond under it: a cue read back in milliseconds never
+    // reads as past the end.
+    let end = (end * 1000.).floor() / 1000.;
+    cues.retain(|c| c.start < end - 0.05);
+    for c in &mut cues {
+        c.end = c.end.min(end);
+        if let Some(words) = c.words.as_mut() {
+            words.retain(|w| w.start < end);
+            for w in words.iter_mut() {
+                w.end = w.end.min(end);
+            }
+        }
+    }
+    cues
+}
 /// Timed words to cues: at most two lines of about 42 characters, at most six
 /// seconds on screen, a new cue after a pause or a sentence's end, and an
 /// overfull cue broken at its last clause break in the back half.
@@ -154,6 +260,25 @@ pub fn segment_words(
     options: SegmentOptions,
     make_id: &mut impl FnMut() -> String,
 ) -> Vec<CaptionCue> {
+    segment_words_at_joins(input, options, &[], make_id)
+}
+/// As [`segment_words`], with the composition times where one clip cuts to
+/// the next: a cue never spans a join (its words would read across a cut)
+/// and never lingers past one.
+pub fn segment_words_at_joins(
+    input: &[CaptionWord],
+    options: SegmentOptions,
+    joins: &[f64],
+    make_id: &mut impl FnMut() -> String,
+) -> Vec<CaptionCue> {
+    // The first join after `t`, with a little slack for words clipped to it.
+    let join_after = |t: f64| {
+        joins
+            .iter()
+            .copied()
+            .filter(|j| *j > t + 1e-3)
+            .fold(f64::INFINITY, f64::min)
+    };
     let capacity = options.max_chars_per_line.max(8) * options.max_lines.max(1);
     let mut words: Vec<CaptionWord> = input
         .iter()
@@ -175,9 +300,23 @@ pub fn segment_words(
             let length = display_length(&text_of(&grown));
             let duration = word.end - current[0].start;
             if gap >= options.pause
+                || word.start >= join_after(last.start) - 1e-3
                 || sentence_end(&last.text) && display_length(&text_of(&current)) >= 12
             {
                 groups.push(std::mem::take(&mut current));
+            } else if options.max_words > 0 && current.len() >= options.max_words {
+                // Full: break after the last clause or sentence mark in it,
+                // else after its last word.
+                let at = (0..current.len() - 1)
+                    .rev()
+                    .find(|&i| sentence_end(&current[i].text) || clause_end(&current[i].text));
+                match at {
+                    Some(i) => {
+                        let rest = current.split_off(i + 1);
+                        groups.push(std::mem::replace(&mut current, rest));
+                    }
+                    None => groups.push(std::mem::take(&mut current)),
+                }
             } else if (length > capacity || duration > options.max_duration)
                 && !(sentence_end(&word.text)
                     && length <= capacity + capacity / 8
@@ -228,7 +367,9 @@ pub fn segment_words(
     // Linger and the minimum duration only ever extend into free time.
     for i in 0..cues.len() {
         let next = cues.get(i + 1).map(|c| c.start);
-        let limit = next.unwrap_or(f64::INFINITY);
+        let limit = next
+            .unwrap_or(f64::INFINITY)
+            .min(join_after(cues[i].start).max(cues[i].end));
         let lingers = next.is_none_or(|n| n - cues[i].end >= options.pause);
         let wanted = (cues[i].end + if lingers { options.linger } else { 0. })
             .max(cues[i].start + options.min_duration);
@@ -255,6 +396,22 @@ mod tests {
             format!("c{n}")
         }
     }
+    /// w227: a replacement with its own punctuation keeps it, not the heard
+    /// word's too; cues end with the composition.
+    #[test]
+    fn replacement_punctuation_is_not_doubled_and_cues_end_with_the_composition() {
+        let heard = [w("money", 0., 0.3), w("can.", 0.35, 0.6), w("So", 1.0, 1.2)];
+        let fixed = replace_words(&heard, &[("money can.".into(), "money can't.".into())]);
+        assert_eq!((fixed[0].text.as_str(), fixed[1].text.as_str()), ("money", "can't."));
+        assert_eq!((fixed[1].start, fixed[1].end), (0.35, 0.6));
+        let fixed = replace_words(&heard, &[("can".into(), "can't".into())]);
+        assert_eq!(fixed[1].text, "can't.");
+        let cues = segment_words(&heard, SegmentOptions::default(), &mut ids());
+        let inside = within(cues, 1.1);
+        assert!(inside.iter().all(|c| c.end <= 1.1 + 1e-9), "{inside:?}");
+        assert!(inside.iter().all(|c| c.start < 1.1), "{inside:?}");
+        assert!(within(inside, 0.02).is_empty());
+    }
     #[test]
     fn a_trimmed_faster_clip_places_words_on_the_composition() {
         // Starts at 10 s showing source 4 s onward at 2×.
@@ -278,6 +435,84 @@ mod tests {
         };
         let out = map_words_to_composition(&[w("late", 3., 3.5), w("early", 0.5, 1.)], &clip);
         assert_eq!(out, vec![w("late", 0.5, 1.), w("early", 3., 3.5)]);
+    }
+    #[test]
+    fn max_words_keeps_reel_cues_short_and_breaks_at_clauses() {
+        let words: Vec<_> = "The most important thing, in your life is who you spend it with"
+            .split(' ')
+            .enumerate()
+            .map(|(i, t)| w(t, i as f64 * 0.3, i as f64 * 0.3 + 0.25))
+            .collect();
+        let options = SegmentOptions {
+            max_words: 3,
+            ..SegmentOptions::default()
+        };
+        let cues = segment_words(&words, options, &mut ids());
+        let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3),
+            "{texts:?}"
+        );
+        assert_eq!(texts[0], "The most important");
+        assert_eq!(texts[1], "thing,", "a clause mark ends the cue");
+        let all: Vec<_> = cues.iter().flat_map(|c| c.words.clone().unwrap()).collect();
+        assert_eq!(all.len(), words.len());
+    }
+    #[test]
+    fn a_cue_never_spans_or_lingers_past_a_join() {
+        // Two pieces cut together at 1.0 s, words running across the join
+        // with no pause: the cut starts a new cue, and the cue before it
+        // stops at the join instead of lingering over the next shot.
+        let words = [
+            w("you", 0.2, 0.4),
+            w("look", 0.45, 0.7),
+            w("like", 1.02, 1.2),
+            w("your", 1.25, 1.4),
+        ];
+        let options = SegmentOptions {
+            max_words: 3,
+            ..SegmentOptions::default()
+        };
+        let cues = segment_words_at_joins(&words, options, &[1.0], &mut ids());
+        let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["you look", "like your"]);
+        assert!(cues[0].end <= 1.0 + 1e-9, "{}", cues[0].end);
+        // Without joins the first cue reads across the cut.
+        assert_eq!(segment_words(&words, options, &mut ids())[0].text, "you look like");
+    }
+    #[test]
+    fn misheard_words_and_phrases_are_replaced_keeping_their_times() {
+        let words = [
+            w("I", 0., 0.1),
+            w("used", 0.1, 0.3),
+            w("power", 0.3, 0.6),
+            w("move,", 0.6, 0.9),
+            w("Chiki.", 1.0, 1.4),
+        ];
+        let fixed = replace_words(
+            &words,
+            &[
+                ("power move".into(), "Powermove".into()),
+                ("chiki".into(), "Chike".into()),
+            ],
+        );
+        let texts: Vec<_> = fixed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["I", "used", "Powermove,", "Chike."]);
+        assert_eq!((fixed[2].start, fixed[2].end), (0.3, 0.9));
+    }
+    /// w230: a replacement of more words than it replaces still counts its
+    /// words against maxWords (one 6-word cue came out of maxWords 3).
+    #[test]
+    fn a_longer_replacement_keeps_cue_lengths() {
+        let words = [w("We", 0., 0.2), w("use", 0.25, 0.5), w("pm", 0.55, 0.9), w("daily.", 0.95, 1.4)];
+        let fixed = replace_words(&words, &[("pm".into(), "the Powermove app".into())]);
+        let texts: Vec<_> = fixed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["We", "use", "the", "Powermove", "app", "daily."]);
+        assert!((fixed[2].start - 0.55).abs() < 1e-9 && (fixed[4].end - 0.9).abs() < 1e-9);
+        assert!(fixed[2].end <= fixed[3].start + 1e-9 && fixed[3].end <= fixed[4].start + 1e-9);
+        let options = SegmentOptions { max_words: 3, ..SegmentOptions::default() };
+        let cues = segment_words(&fixed, options, &mut ids());
+        assert!(cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3), "{cues:?}");
     }
     #[test]
     fn pauses_and_sentences_start_cues_and_short_cues_linger() {

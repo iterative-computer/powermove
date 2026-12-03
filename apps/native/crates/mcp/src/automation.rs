@@ -83,8 +83,34 @@ pub trait EngineHook: Send + Sync {
     fn sample(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<crate::services::Image>> {
         Err(Error::unavailable("engine native source-frame decoder"))
     }
+    /// How much the picture changes between each pair of source moments
+    /// (0 the same, 1 entirely different).
+    fn compare_frames(&self, _: &crate::media_tools::CompareRequest) -> Result<Vec<f64>> {
+        Err(Error::unavailable("engine native source-frame comparison"))
+    }
+    /// Each pair in full: the change, the picture's slide and each side's
+    /// faces. Without a picture reader beyond `compare_frames`, the change
+    /// alone.
+    fn compare_pictures(&self, r: &crate::media_tools::CompareRequest) -> Result<Vec<crate::media_tools::PictureCompare>> {
+        Ok(self
+            .compare_frames(r)?
+            .into_iter()
+            .map(|change| crate::media_tools::PictureCompare { change, ..Default::default() })
+            .collect())
+    }
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
+    }
+    /// Picture-in-picture insets the frames show throughout (a phone call's
+    /// face, a screen recording's webcam): `[x0, y0, x1, y1]` as fractions
+    /// of the source frame.
+    fn insets(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Err(Error::unavailable("engine inset detection"))
+    }
+    /// Faces in the frames (the union of where each sat): `[x0, y0, x1, y1]`
+    /// as fractions of the source frame. None found when unavailable.
+    fn faces(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Ok(vec![])
     }
     fn sheet(&self, _: &crate::media_tools::SheetRequest) -> Result<crate::services::Image> {
         Err(Error::unavailable(
@@ -191,6 +217,13 @@ impl Drop for Fenced<'_> {
 /// Single owner host. Call on a dedicated worker; do not put this behind a mutex
 /// that a UI thread waits for. It never discovers a profile.
 pub struct Automation {
+    /// Each project's `pm.state` between an agent's sessions (see
+    /// `McpSession::start`), by project and agent run.
+    pub(crate) script_states: HashMap<String, std::collections::BTreeMap<String, Value>>,
+    /// Each project's last oversized script result (`pm.result`) between an
+    /// agent's sessions, by project and agent run: an agent reads its pages
+    /// in the next turn, which is a new session.
+    pub(crate) script_overflows: HashMap<String, String>,
     backend: Backend,
     /// See [`Fenced`].
     document_fence: Option<u64>,
@@ -273,6 +306,8 @@ impl Automation {
             document_fence: None,
             composition: None,
             composition_selections: HashMap::new(),
+            script_states: HashMap::new(),
+            script_overflows: HashMap::new(),
             profile,
             exports,
             active: None,
@@ -1201,10 +1236,38 @@ impl Automation {
         {
             return Err(Error::invalid("Invalid projectId"));
         }
+        if let Some(choice) = choice {
+            // A decision names this host's pending offer. Without one (its
+            // ticket expired, or a host that stopped made it) the project is
+            // opened again and the decision answers the new offer, if any.
+            let pending = match self.app() {
+                Some(host) => host.pending_choice(id, choice),
+                None => self.pending_opens.resolve(id, choice),
+            };
+            let choice = match pending {
+                Some(choice) => choice,
+                // Open here already: the ticket was spent; refuse it.
+                None if self.session(id).is_ok() => choice.clone(),
+                None => {
+                    let opened = self.open_project_choice(id, None)?;
+                    if opened["recoveryRequired"] != true {
+                        return Ok(opened);
+                    }
+                    let mut choice = choice.clone();
+                    choice["ticket"] = opened["ticket"].clone();
+                    choice
+                }
+            };
+            return match self.app() {
+                Some(host) => host.decide_recovery(id, &choice),
+                None => {
+                    let (ticket, decision) = self.pending_opens.take(id, &choice)?;
+                    let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
+                    self.finish_open(id, reply)
+                }
+            };
+        }
         if let Some(host) = self.app() {
-            if let Some(choice) = choice {
-                return host.decide_recovery(id, choice);
-            }
             if host.current().is_none_or(|session| session.project != id) {
                 return host.open(
                     id.into(),
@@ -1215,11 +1278,6 @@ impl Automation {
                 );
             }
             return self.project_identity(id);
-        }
-        if let Some(choice) = choice {
-            let (ticket, decision) = self.pending_opens.take(id, choice)?;
-            let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
-            return self.finish_open(id, reply);
         }
         if !self.sessions.contains_key(id) {
             let reply = self.shell(ShellCall::PrepareOpen {
@@ -1237,7 +1295,8 @@ impl Automation {
     }
     fn finish_open(&mut self, id: &str, reply: ShellReply) -> Result<Value> {
         if let ShellReply::RecoveryRequired { ticket, recovery } = reply {
-            return Ok(self.pending_opens.required(id, ticket, recovery));
+            let work = pm_kernel::journal::pending_work(&self.profile.join("journals").join(id));
+            return Ok(self.pending_opens.required(id, ticket, recovery, work));
         }
         let report = if let ShellReply::Opened { info, .. } = &reply {
             crate::project_extensions::open_report(&info.extension_bundle, &self.profile).0
@@ -1280,7 +1339,12 @@ impl Automation {
         let sessions = self.sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             let store = self.store(&session.project)?;
-            let call = if store.path().is_some() && store.is_dirty() {
+            // Only a working file of its own is left to recovery; a library
+            // project carrying its source's path closes into the library.
+            let own_file = self
+                .own_file(&session.project, store.path().map(Into::into))
+                .is_some();
+            let call = if own_file && store.is_dirty() {
                 ShellCall::DeferClose(session.clone())
             } else {
                 ShellCall::Close(session.clone())
@@ -1319,12 +1383,94 @@ impl Automation {
             other => Err(Error::kernel(other)),
         }
     }
+    /// Keeps a session's `pm.state` for the next session of its project and
+    /// run; an empty one is dropped. At most 64 are kept (each up to 64 KB).
+    pub(crate) fn keep_script_state(
+        &mut self,
+        key: String,
+        state: std::collections::BTreeMap<String, Value>,
+    ) {
+        // Also in the profile: each turn of an external client is a new
+        // connection, often to another host process (w227: Sol's reel ids
+        // were gone the next turn). Kept there for an hour of idle.
+        let file = self.script_side_file("state", &key);
+        if state.is_empty() {
+            self.script_states.remove(&key);
+            let _ = std::fs::remove_file(&file);
+            return;
+        }
+        if self.script_states.get(&key) != Some(&state)
+            && let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&state)
+        {
+            let _ = std::fs::write(&file, text);
+        }
+        if self.script_states.len() >= 64 && !self.script_states.contains_key(&key) {
+            self.script_states.clear();
+        }
+        self.script_states.insert(key, state);
+    }
+    /// A project and run's `pm.state`: this host's, else one a host kept in
+    /// the profile within the last hour.
+    pub(crate) fn script_state(&self, key: &str) -> Option<std::collections::BTreeMap<String, Value>> {
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+        if let Some(state) = self.script_states.get(key) {
+            return Some(state.clone());
+        }
+        let file = self.script_side_file("state", key);
+        let fresh = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < IDLE));
+        if !fresh {
+            let _ = std::fs::remove_file(&file);
+            return None;
+        }
+        serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()
+    }
+    /// Keeps a session's last oversized result for the next session of its
+    /// project and run (at most 16 are kept).
+    pub(crate) fn keep_script_overflow(&mut self, key: String, whole: Option<String>) {
+        let Some(whole) = whole else { return };
+        if self.script_overflows.get(&key) == Some(&whole) {
+            return;
+        }
+        // Also on disk, in the profile: a host that stops between two turns
+        // (and the one that takes over for the next) still has it (w227).
+        let file = self.script_side_file("results", &key);
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let _ = std::fs::write(&file, &whole);
+        }
+        if self.script_overflows.len() >= 16 && !self.script_overflows.contains_key(&key) {
+            self.script_overflows.clear();
+        }
+        self.script_overflows.insert(key, whole);
+    }
+    /// The kept oversized result of a project and run: this host's, else
+    /// the one a host before it kept in the profile.
+    pub(crate) fn script_overflow(&self, key: &str) -> Option<String> {
+        self.script_overflows
+            .get(key)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(self.script_side_file("results", key)).ok())
+    }
+    fn script_side_file(&self, kind: &str, key: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.profile
+            .join("mcp")
+            .join(kind)
+            .join(format!("{:016x}.json", h.finish()))
+    }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before
         // exporting: an associated working file saves like Cmd-S, retaining
         // external links even when their originals are currently offline.
         let view = self.view(id)?;
-        if let Some(path) = view.path {
+        if let Some(path) = self.own_file(id, view.path.clone()) {
             match self.app() {
                 Some(host) => host.save_document(self.session(id)?, view.document)?,
                 None => self.save_library(id)?,
@@ -1332,15 +1478,54 @@ impl Automation {
             self.emit(id, "saved");
             return Ok(json!({"path":path,"projectId":id}));
         }
+        // A library project that carries its source's path (recovered or
+        // brought in) has no working file to save in place: it saves into
+        // the library (as Cmd-S does, so its next open needs no recovery)
+        // and hands off as an exported file.
+        if view.path.is_some() {
+            let library = self.save_library(id).is_ok();
+            if library {
+                self.emit(id, "saved");
+            }
+            let mut out = self.export_project(id)?;
+            out["savedInLibrary"] = json!(library);
+            return Ok(out);
+        }
         self.export_project(id)
     }
 
+    /// The file a project saves to in place, as Cmd-S decides: a file
+    /// session's own. A library project can carry a path (a recovered or
+    /// brought-in one keeps its source's) and still saves into the library,
+    /// so an agent's save of it writes a project file (w221; the same
+    /// mistake as manage_project's save, w188).
+    fn own_file(&self, id: &str, path: Option<PathBuf>) -> Option<PathBuf> {
+        use pm_kernel::session::SessionDestination;
+        let destination = match &self.backend {
+            Backend::Owned(kernel) => kernel.session_metadata(id).map(|m| m.destination),
+            Backend::App(host) => host
+                .kernel
+                .published(id)
+                .and_then(|p| p.session.as_ref().map(|s| s.destination.clone())),
+        };
+        match destination {
+            Some(SessionDestination::File(_)) | None => path,
+            Some(SessionDestination::Library(_)) => None,
+        }
+    }
+
     pub fn export_project(&mut self, id: &str) -> Result<Value> {
+        self.export_project_named(id, None)
+    }
+    /// The export, its file named `name` when given (else the project's).
+    pub fn export_project_named(&mut self, id: &str, name: Option<&str>) -> Result<Value> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
-        let name = identity["name"]
-            .as_str()
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .or(identity["name"].as_str())
             .unwrap_or("Project")
             .chars()
             .map(|c| {
