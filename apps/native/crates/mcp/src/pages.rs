@@ -19,6 +19,7 @@ const BY_WORD: &[&str] = &[
     "retakes",
     "cues",
     "lengthened",
+    "relocated",
     "holes",
     // Word indices said over another voice (w242: the whole list rode on
     // every page): each on its word's page.
@@ -121,7 +122,7 @@ fn item_word(key: &str, item: &Value) -> (Option<i64>, Option<f64>) {
         Value::Array(t) => num(t.first()).or_else(|| num(t.get(1))),
         Value::Object(o) => match key {
             "gaps" => num(o.get("afterWord")).or_else(|| num(o.get("beforeWord"))),
-            "fillers" | "lengthened" => num(o.get("word")),
+            "fillers" | "lengthened" | "relocated" => num(o.get("word")),
             "cues" => num(o.get("fromWord")),
             "restarts" => o
                 .get("deliveries")

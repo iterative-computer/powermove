@@ -341,6 +341,8 @@ declare namespace pm {
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean; full?: boolean }): Promise<Understanding[]>;
     /** The dialogue read of one asset in one return (understand's `dialogue: true` has the full read): words as [i, text, start, end, speaker?] tuples (speaker with two voices or more), sentences as `lines` ([first word, start, end, text]), and gaps, fillers, restarts and cues by word index. Indices are the ones tighten's `cuts` take. */
     function dialogue(asset: MediaId, options?: DialogueOpts): Promise<DialogueCompact>;
+    /** Where word `word` of the dialogue read sounds, by the sound itself (source seconds): a filler's held hum (voiced, level pitch, steady vowel; `hum`), else its onset to offset over its time, with a confidence. `read` is the read's time for it (a filler the aligner put where it doesn't sound is already moved: `transcript` has where the aligner put it). `heardAsFiller`: the transcript wrote a hesitation as this word. `before`/`after`: the words either side, and when said in one breath the `boundary` where the sound changes between them (null: none, so no edge keeps one whole without the other). Cut what it found with a held option, or pm.timeline.cut(clip, [[start, end]] as composition times, { exact: true }) through pm.timeline.toComposition. */
+    function locate(asset: MediaId, word: number): Promise<Located>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
@@ -570,9 +572,9 @@ interface Review {
   ok: boolean;
   /** One line: what blocks, or what is worth a listen. */
   verdict: string;
-  /** How many findings block. */
+  /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. */
   blocking: number;
-  /** Joins by their worst problem's rank (with `transcript`). */
+  /** Joins by their worst problem's rank (with `transcript`), a blocking finding at a join included. */
   joinRanks?: { blocking: number; listen: number; info: number; clean: number };
   composition: CompositionId;
   duration: Seconds;
@@ -712,6 +714,11 @@ interface CutResult {
   /** kind "restart" ranges: the way each was cut and every candidate's verdict (heard at its join); `putBack` when none sounded clean. */
   restarts?: (RestartChoice & { range: [Seconds, Seconds]; putBack?: true; why?: string })[];
 }
+/** pm.media.locate: where a word sounds. */
+interface Located { asset: MediaId; word: number; text: string; start: Seconds; end: Seconds; confidence: number; by: "hum" | "energy" | "transcript"; read: [Seconds, Seconds]; note: string;
+  hum?: { hz: number; wander: number; glide: number; nasal: boolean; likeness: number }; transcript?: [Seconds, Seconds]; relocated?: true; heardAsFiller?: string;
+  before?: { word: string; joined: boolean; boundary?: { at: Seconds; by: "dip" | "brightness"; strength: number } | null; note?: string };
+  after?: { word: string; joined: boolean; boundary?: { at: Seconds; by: "dip" | "brightness"; strength: number } | null; note?: string } }
 /** The dialogue read in one return (pm.media.dialogue(asset, { compact: true })). Times are source seconds to 0.01; every index is a word index (tighten's cuts take them). */
 interface DialogueCompact {
   asset: MediaId;
@@ -727,8 +734,10 @@ interface DialogueCompact {
   reheard?: { was: string; now: string; start: Seconds; end: Seconds; why: string }[];
   /** [afterWord, beforeWord, start, end, "quiet" | "sound <s> s"]: gaps of 0.4 s or more. afterWord is the index of the word the gap follows (null before the first), beforeWord the word it ends at (tighten's `pauses: [{ after: afterWord, leave }]`). Sound in a gap is words the transcript missed: don't cut it as a pause. */
   gaps: [number | null, number | null, Seconds, Seconds, string][];
-  /** [word (null when heard with no word), text, start, end, "transcript" | "sound"] */
-  fillers: [number | null, string | null, Seconds, Seconds, "transcript" | "sound"][];
+  /** [word (null when heard with no word), text, start, end, "transcript" | "sound" | "sound, written as a word"]: times are where each sounds (a filler the aligner timed wrong is moved onto its sound: `relocated`). "sound, written as a word": the transcript wrote a hesitation as a word ("and uh follow" as "and I'll follow"); cutting that word index cuts the filler. */
+  fillers: [number | null, string | null, Seconds, Seconds, "transcript" | "sound" | "sound, written as a word"][];
+  /** Fillers moved onto where they sound: [word, text, transcript start, start, end]. pm.media.locate(asset, word) says how. */
+  relocated?: [number, string, Seconds, Seconds, Seconds][];
   /** Phrases said again: deliveries as [fromWord, toWord] (usually keep the last); sameWord: the cut gate can join them on the repeated word. */
   restarts: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: [number, number][]; sameWord?: true }[];
   /** [fromWord, toWord, text]: words said when abandoning a take. */
@@ -769,8 +778,10 @@ interface Dialogue {
   gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; sound: [Seconds, Seconds][] }[];
   /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
   holes: { start: Seconds; end: Seconds; words: Word[] }[];
-  /** Fillers: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, or a short word drawn out). */
-  fillers: { start: Seconds; end: Seconds; by: "transcript" | "sound"; text: string | null; word: number | null; confidence: number; pitchHz: number | null; levelDb: number }[];
+  /** Fillers, at the times they sound: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, a short word drawn out, or a short word whose sound is a level hum like this speaker's fillers: `note` says which word the transcript wrote). */
+  fillers: { start: Seconds; end: Seconds; by: "transcript" | "sound"; text: string | null; word: number | null; confidence: number; pitchHz: number | null; levelDb: number; note?: string }[];
+  /** Fillers the aligner timed where they don't sound, moved onto their sound (a level, voiced hum between their neighbours; a neighbour whose time held it gives that part up): was, now, confidence, why. */
+  relocated?: { word: number; text: string; was: [Seconds, Seconds]; now: [Seconds, Seconds]; confidence: number; note: string }[];
   /** Phrases said again within about 12 s / 12 words (restart), single-word stumbles within 3 s, and the same word twice (repeat). Each delivery runs to where the next begins. Usually keep the last and cut the earlier ones; the choice is yours. */
   retakes: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string; levelDb: number | null }[];
     /** Cuts of one delivery up to the next that both begin on `word`: `capable` when they match on their sound (r ≥ 0.6), so the cut gate joins them on that word even with no quiet between (`runsTogether`). */
@@ -887,8 +898,8 @@ type HeldId = string;
 interface SpeakerSet { words: [number, number]; text: string; speaker: number; source: [Seconds, Seconds] }
 /** A held cut kept in the project: what was asked, why it wasn't cut, and the ways to settle it. */
 interface HeldCut { id: HeldId; /** the composition it is held in */ composition: CompositionId; kind: string; reason: string; text: string; words: [number, number] | null; /** media seconds */ source: [Seconds, Seconds]; why: string; options?: HeldOption[]; alternatives?: RestartTry[]; heard?: string; mediaId: MediaId; clip: LayerId | null; /** where its range starts now (composition seconds), null when no piece plays it */ at: Seconds | null }
-interface HeldOption { /** the held cut it settles */ held?: HeldId; /** the composition it is held in: pm.cuts.apply acts there, whichever is open */ composition?: CompositionId; take: string; /** a crossfade (s) where the filler runs into the word it keeps (`keeps`); apply listens and puts it back if a word comes out clipped */ fade?: number; fadeEdge?: "start" | "end"; keeps?: string; /** media seconds it cuts, clipped to what still plays (read fresh from pm.cuts.held()) */ source?: [Seconds, Seconds]; /** the range as first offered, when cuts since took part of it */ was?: [Seconds, Seconds]; /** nothing of it plays now: applying it only settles the held cut */ gone?: true; note?: string; now?: [Seconds | null, Seconds | null]; db?: number; belowDb?: number; exact?: true; cut?: WordCut; quietAt?: Seconds | null; asset?: MediaId; kind?: CutKind; reason?: string; words?: string; span?: [Seconds, Seconds] }
-interface CutApplied { applied: boolean; take: string | null; cutIds: CutId[]; removed: Seconds; duration: Seconds; /** the composition it was applied in (the option's own) */ composition?: CompositionId; /** a crossfaded option's join as heard; one heard clipped is put back (applied: false) */ heard?: string; source?: [Seconds, Seconds]; /** the parts of source that still played and were cut, when cuts since had taken some */ cutSource?: [Seconds, Seconds][]; /** nothing of it played any more: the held cut is settled with nothing cut */ already?: true; why?: string; note?: string; at?: Seconds | null; edges?: JsonObject[]; held?: JsonObject[]; ranges?: RemovedRange[]; review?: NeedsReview[]; summary?: string }
+interface HeldOption { /** the held cut it settles */ held?: HeldId; /** the composition it is held in: pm.cuts.apply acts there, whichever is open */ composition?: CompositionId; take: string; /** a crossfade (s) where the filler runs into the word it keeps (`keeps`); apply listens and puts it back if a word comes out clipped */ fade?: number; fadeEdge?: "start" | "end"; keeps?: string; /** where the sound changes between the filler and the word it keeps (a dip, or the voice turning into a hiss): the crossfaded option is offered only where there is one */ boundary?: { at: Seconds; by: "dip" | "brightness"; strength: number }; /** media seconds it cuts, clipped to what still plays (read fresh from pm.cuts.held()) */ source?: [Seconds, Seconds]; /** the range as first offered, when cuts since took part of it */ was?: [Seconds, Seconds]; /** nothing of it plays now: applying it only settles the held cut */ gone?: true; note?: string; now?: [Seconds | null, Seconds | null]; db?: number; belowDb?: number; exact?: true; cut?: WordCut; quietAt?: Seconds | null; asset?: MediaId; kind?: CutKind; reason?: string; words?: string; span?: [Seconds, Seconds] }
+interface CutApplied { applied: boolean; take: string | null; cutIds: CutId[]; removed: Seconds; duration: Seconds; /** the composition it was applied in (the option's own) */ composition?: CompositionId; /** its join as heard (every apply listens; null when it couldn't): clean, clipped:<word>, doubled:<word>, garbled, left:<word> (a word the cut removes still plays), breath-cut or click. A crossfaded option heard clipped, doubled, garbled or left is put back (applied: false); any other verdict but clean comes with `warning`. */ heard?: string | null; warning?: string; source?: [Seconds, Seconds]; /** the parts of source that still played and were cut, when cuts since had taken some */ cutSource?: [Seconds, Seconds][]; /** nothing of it played any more: the held cut is settled with nothing cut */ already?: true; why?: string; note?: string; at?: Seconds | null; edges?: JsonObject[]; held?: JsonObject[]; ranges?: RemovedRange[]; review?: NeedsReview[]; summary?: string }
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */

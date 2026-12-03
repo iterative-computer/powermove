@@ -563,6 +563,68 @@ impl AgentSpeech {
     }
     /// `perceive: "dialogue"`: what an asset's (or a clip's) recording holds
     /// around its words.
+    /// Where word `word` of an asset's dialogue read sounds
+    /// (`pm.media.locate`): its onset and offset by the sound (a filler's
+    /// held hum, else the sound over its time), with a confidence, whether
+    /// it is a hesitation written as a word, and the boundary by sound
+    /// with the words either side when they run together. Source seconds.
+    fn locate(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        use pm_transcribe::{locate as loc, pipeline::Word};
+        if !Self::ready(true) {
+            return Err(model_required("read the dialogue"));
+        }
+        let published = self.published(frozen)?;
+        let asset = args["assetId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("Supply assetId."))?;
+        let i = args["word"].as_u64().ok_or_else(|| Error::invalid("Supply word: an index into the dialogue read's words."))? as usize;
+        let path = captions_generate::originals(&published, &self.profile)
+            .remove(asset)
+            .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
+        let reading = match self.heard_whole(&path, args["language"].as_str().map(str::to_owned), args)? {
+            Ok(r) => r,
+            Err(waiting) => return Ok(waiting),
+        };
+        let words = &reading.words;
+        let w = words.get(i).ok_or_else(|| Error::invalid(format!("No word {i}: the dialogue read has {} words.", words.len())))?;
+        // The sound around it, read now; times shifted to its start.
+        let a = (w.start - 2.).max(0.);
+        let pcm = crate::dialogue::pcm(&path, a, w.end + 2.).ok_or_else(|| Error::invalid("This media has no audio to read."))?;
+        let near: Vec<Word> = words.iter().map(|x| Word { start: x.start - a, end: x.end - a, ..x.clone() }).collect();
+        let l = loc::locate(&near, i, &pcm, 16_000.).ok_or_else(|| Error::invalid("No sound to read there."))?;
+        let r3 = |v: f64| (v * 1000.).round() / 1000.;
+        let mut out = json!({
+            "asset": asset, "word": i, "text": l.text,
+            "start": r3(l.start + a), "end": r3(l.end + a), "confidence": l.confidence, "by": l.by,
+            "read": [r3(w.start), r3(w.end)], "note": l.note,
+        });
+        if let Some(h) = &l.hum {
+            out["hum"] = json!({"hz": h.hz, "wander": h.wander, "glide": h.glide, "nasal": h.nasal, "likeness": h.likeness()});
+        }
+        // The read already moved it (a relocated filler): where the transcript had it.
+        if let Some(r) = reading.value["relocated"].as_array().into_iter().flatten().find(|r| r["word"].as_u64() == Some(i as u64)) {
+            out["transcript"] = r["was"].clone();
+            out["relocated"] = json!(true);
+        }
+        if let Some(f) = reading.value["fillers"].as_array().into_iter().flatten().find(|f| f["word"].as_u64() == Some(i as u64) && f["note"].is_string()) {
+            out["heardAsFiller"] = f["note"].clone();
+        }
+        // Where it meets the words either side when there is no quiet between.
+        let edge = |at: f64| loc::boundary(&pcm, 16_000., at - a, 0.06).map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}));
+        let quiet_between = |x: f64, y: f64| crate::dialogue::sound(&path, &self.profile).ok().is_some_and(|s| {
+            let (p, q) = (s.levels.index(x.min(y)), s.levels.index(x.max(y)));
+            (p..=q).any(|k| s.quiet.get(k).copied().unwrap_or(false))
+        });
+        for (side, other) in [("before", i.checked_sub(1)), ("after", Some(i + 1))] {
+            let Some(o) = other.and_then(|k| words.get(k)) else { continue };
+            let (x, y) = if side == "before" { (o.end, l.start + a) } else { (l.end + a, o.start) };
+            out[side] = if quiet_between(x - 0.01, y + 0.01) || y - x > 0.08 {
+                json!({"word": o.text.trim(), "joined": false})
+            } else {
+                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.),
+                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss); null when it runs straight through and no edge keeps one whole without the other"})
+            };
+        }
+        Ok(out)
+    }
     fn dialogue(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
         if !Self::ready(true) {
             return Err(model_required("read the dialogue"));
@@ -756,6 +818,14 @@ impl AgentSpeech {
                 join["inLayer"] = json!(b.0);
                 join["outSource"] = json!(round(a.2.source(at)));
                 join["inSource"] = json!(round(b.2.trim));
+                // The words the cut removes (the same media skipped forward):
+                // listening flags one that still plays (w244).
+                if a.3 == b.3 && b.2.trim > a.2.source(at) + 1e-3 {
+                    let (x, y) = (a.2.source(at), b.2.trim);
+                    join["gone"] = json!(readings[&a.3].0.words.iter()
+                        .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
+                        .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                }
                 if !b.1 {
                     join["voiceIn"] = Value::Null;
                 }
@@ -1026,9 +1096,20 @@ impl AgentSpeech {
                         // its measurement: a cut there (exact) is the agent's call.
                         let dip = dip.map(|(t, d, below)| json!({"at":round(t),"db":d,"belowDb":below,
                             "note":format!("the lowest point by the edge: {d:.1} dBFS, {below:.1} dB under the speech either side (a clean tight join wants {:.0} dB or more)", p::DIP_BELOW_DB)}));
+                        // Where the sound changes between the cut's word and
+                        // the word it runs into (w244): a dip, or voicing into
+                        // a hiss. None when it runs straight through ("but
+                        // um"): no edge keeps one word whole without the other.
+                        let s = clip.source(range[edge]);
+                        let boundary = crate::dialogue::pcm(&path, (s - 0.12).max(0.), s + 0.12).and_then(|x| {
+                            let lead = s - (s - 0.12).max(0.);
+                            pm_transcribe::locate::boundary(&x, 16_000., lead, 0.06).map(|b| {
+                                json!({"at": round(clip.composition(b.at - lead + s)), "by": b.by, "strength": b.strength})
+                            })
+                        });
                         hold = Some(
                             json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
-                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,"dip":dip,
+                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,"dip":dip,"boundary":boundary,
                             "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
                         );
                         break;
@@ -1467,9 +1548,10 @@ impl pm_mcp::services::Speech for AgentSpeech {
         match args["perceive"].as_str() {
             Some("dialogue") => return self.dialogue(frozen, args),
             Some("joins") => return self.joins(frozen, args),
+            Some("locate") => return self.locate(frozen, args),
             Some(other) => {
                 return Err(Error::invalid(format!(
-                    "perceive is dialogue or joins, not {other}."
+                    "perceive is dialogue, joins or locate, not {other}."
                 )));
             }
             None => {}
