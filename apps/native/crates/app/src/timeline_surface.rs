@@ -1414,15 +1414,27 @@ impl TimelineSurface {
     /// The ruler and the rows: the body less the bottom bar, which a body
     /// too short for both gives up.
     /// The bottom bar's height under the tracks (none in a panel too short).
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t).size.height)
+    /// `dock` is the band the change bar docks in over the bar's controls
+    /// (see [`Self::dock`]); a body too short for it keeps it floating.
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, dock).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens) -> Bounds<Pixels> {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> Bounds<Pixels> {
         let bar = px(t.metrics.ruler);
         if body.size.height < bar * 4. {
             return body;
         }
-        Bounds::new(body.origin, size(body.size.width, body.size.height - bar))
+        let dock = if body.size.height - bar - px(dock) >= bar * 3. { px(dock) } else { px(0.) };
+        Bounds::new(body.origin, size(body.size.width, body.size.height - bar - dock))
+    }
+    /// The band the change bar docks in while a run's changes wait for
+    /// review: part of the bottom chrome, so it never covers a row.
+    fn dock(&self) -> f32 {
+        if self.review.is_empty() || self.scene.is_none() {
+            return 0.;
+        }
+        let t = &self.tokens;
+        t.metrics.control + 2. * t.space.md + 2. * t.space.sm
     }
     /// The bottom bar's layout for the view as it stands.
     pub(crate) fn bar(&self) -> Option<pm_panel_timeline::footer::Layout> {
@@ -1448,6 +1460,8 @@ impl TimelineSurface {
             } else {
                 scene.content_height()
             },
+            // Over the controls, the change bar's band, when one docks there.
+            dock: (height - self.tokens.metrics.ruler as f64).max(0.),
         })
     }
     fn bar_ops(&self) -> Vec<Op> {
@@ -1500,7 +1514,7 @@ impl TimelineSurface {
     fn zoom_about(&mut self, pps: f64, time: f64, cx: &mut Context<Self>) {
         let width = f32::from(self.bounds.size.width) as f64;
         let column = self.view.layer_column;
-        let playhead = column + (time - self.view.scroll_time) * self.view.pps;
+        let playhead = self.x_of(time);
         let about = if playhead >= column && playhead <= width {
             playhead
         } else {
@@ -1752,9 +1766,7 @@ impl TimelineSurface {
     }
     /// The render bars as the ruler draws them now: state and whole points.
     fn drawn_bars(&self, bars: &[pm_panel_timeline::render::Bar]) -> Vec<(BarState, i64, i64)> {
-        let x = |t: f64| {
-            (self.view.layer_column + (t - self.view.scroll_time) * self.view.pps).round() as i64
-        };
+        let x = |t: f64| self.x_of(t).round() as i64;
         bars.iter().map(|b| (b.state, x(b.from), x(b.to))).collect()
     }
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
@@ -2986,7 +2998,42 @@ impl TimelineSurface {
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
+        // An open ghost's room stands for its join; what is after it, later.
+        let x = match self.opened_room() {
+            Some((join, room)) => {
+                let at = self.view.layer_column + (join - self.view.scroll_time) * self.view.pps;
+                if x >= at + room {
+                    x - room
+                } else {
+                    x.min(at)
+                }
+            }
+            None => x,
+        };
         self.view.scroll_time + (x - self.view.layer_column) / self.view.pps
+    }
+    /// The panel x of `seconds`: after an open ghost's join, later by the
+    /// room it opened (as the tracks and the ruler draw).
+    pub fn x_of(&self, seconds: f64) -> f64 {
+        let x = self.view.layer_column + (seconds - self.view.scroll_time) * self.view.pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The playhead's x as drawn (`time_mapping`), through an open ghost.
+    pub fn shown_x(&self, seconds: f64) -> f64 {
+        let (pps, scroll_time, column) = self.shown;
+        let x = column + (seconds - scroll_time) * pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The open ghost's join and the room it opened there, in points.
+    fn opened_room(&self) -> Option<(f64, f64)> {
+        let g = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))?;
+        Some((g.time, pm_panel_timeline::changes::room(g.length, self.view.pps)))
     }
     /// The plot: under the graph's legend strip, clear of its foot (v1's
     /// `top + 42`, `H - 16`), so keys at the value range's ends never clip.
@@ -3052,8 +3099,7 @@ impl TimelineSurface {
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return false;
         }
-        let playhead_x = self.view.layer_column
-            + (self.delegate.time(cx) - self.view.scroll_time) * self.view.pps;
+        let playhead_x = self.x_of(self.delegate.time(cx));
         let reach = self.tokens.playhead().head as f64 / 2. + 2.;
         (x - playhead_x).abs() <= reach
     }
@@ -4906,7 +4952,7 @@ impl TimelineSurface {
                     let at = event.position - self.bounds.origin;
                     (f32::from(at.x) as f64, 0.)
                 };
-                let time = self.view.scroll_time + (x - self.view.layer_column) / self.view.pps;
+                let time = self.time_at(x);
                 let radius = pm_panel_timeline::snap::tolerances(false, self.view.pps).1;
                 // Only a move to another frame seeks: zoomed in, many moves
                 // land in one frame, and each seek is the viewer's command,
@@ -5660,7 +5706,7 @@ impl TimelineSurface {
     pub fn review_hover(&mut self, seconds: Option<f64>, cx: &mut Context<Self>) {
         match seconds {
             Some(t) => {
-                let x = self.view.layer_column + (t - self.view.scroll_time) * self.view.pps;
+                let x = self.x_of(t);
                 let at =
                     self.bounds.origin + point(px(x as f32), px(self.tokens.metrics.ruler / 2.));
                 self.pointer = None;
@@ -5687,9 +5733,7 @@ impl TimelineSurface {
         };
         let m = self.tokens.metrics;
         let y = m.ruler as f64 + top - self.view.scroll_y + m.track_row as f64 / 2.;
-        let x = seconds.map_or(self.view.layer_column / 2., |t| {
-            self.view.layer_column + (t - self.view.scroll_time) * self.view.pps
-        });
+        let x = seconds.map_or(self.view.layer_column / 2., |t| self.x_of(t));
         self.pointer = None;
         self.hover(self.bounds.origin + point(px(x as f32), px(y as f32)), cx);
     }
@@ -5830,7 +5874,7 @@ impl TimelineSurface {
         Some((
             id,
             at,
-            self.view.layer_column + (at - self.view.scroll_time) * self.view.pps,
+            self.x_of(at),
         ))
     }
     /// The layer bar hovered now (tests).
@@ -7301,7 +7345,7 @@ impl Render for TimelineSurface {
         });
         let landing = self.media_over.filter(|_| !empty).map(|position| {
             let (at, _, y) = self.media_slot(position);
-            let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+            let x = self.x_of(at);
             let (width, height) = (self.bounds.size.width, self.bounds.size.height);
             let accent = rgb(self.tokens.colors.accent);
             [
@@ -7410,7 +7454,7 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock());
         let fixed_tokens = self.tokens.clone();
         let content = self.scene.as_ref().map_or(0., |s| s.content_height()) as f32;
         let scroll_y = self.view.scroll_y as f32;
@@ -7636,7 +7680,8 @@ impl Render for TimelineSurface {
                             .update(cx, |s, cx| {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
-                                if Self::bar_of(bounds, &s.tokens) != layout_bar
+                                let dock = s.dock();
+                                if Self::bar_of(bounds, &s.tokens, dock) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -7645,7 +7690,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, dock), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -8304,6 +8349,7 @@ impl TimelineSurface {
         {
             changes::fold_at(frame, g);
         }
+        changes::clear_names(frame, &self.review, &self.looking);
     }
     /// The ghost or changed layer under `(x, y)` (panel points), and its tip.
     fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {
@@ -8330,9 +8376,12 @@ impl TimelineSurface {
             return;
         }
         self.looking.open = id.clone();
-        // An open ghost folds the frame open at its join.
+        // An open ghost folds the frame open at its join, and the playhead
+        // after it stands later by its room.
         self.frame = None;
         self.rows = None;
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.view_moved(cx));
         if let Some(id) = id {
             self.delegate
                 .review_action(serde_json::json!({"type": "cutOpen", "id": id}), cx);
@@ -8417,7 +8466,7 @@ impl TimelineSurface {
             .child(kit.button("ghost-restore", "Restore", Button::Neutral, None, None).on_click(action("cutRestore")))
             .child(kit.button("ghost-keep", "Keep", Button::Neutral, None, None).on_click(action("cutKeep")));
         let height = (t.metrics.control + 2. * t.space.md + t.typography.minimum + t.space.xs) as f64;
-        let room = f32::from(self.bounds.size.height) as f64 - Self::bar_of(self.body, &self.tokens) as f64;
+        let room = f32::from(self.bounds.size.height) as f64;
         let top = if at.y + at.height + height + 8. < room {
             at.y + at.height + 6.
         } else {
@@ -8572,7 +8621,16 @@ impl TimelineSurface {
                         cx.stop_propagation();
                     })),
             );
-        let bottom = Self::bar_of(self.body, &self.tokens) + t.space.md;
+        // In its band in the bottom chrome, over the bar's controls; a panel
+        // too short for the band keeps it floating over the rows.
+        let bar = Self::bar_of(self.body, &self.tokens, self.dock());
+        let docked = bar - t.metrics.ruler;
+        let toast = t.metrics.control + 2. * t.space.md;
+        let bottom = if docked > 0. {
+            t.metrics.ruler + (docked - toast) / 2.
+        } else {
+            bar + t.space.md
+        };
         Some(
             div()
                 .absolute()
@@ -8806,7 +8864,7 @@ impl TimelineSurface {
     /// and its timecode, while it shows.
     fn skimmer_at(&self) -> Option<(f64, String)> {
         let at = self.skimmer?;
-        let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+        let x = self.x_of(at);
         let width = f32::from(self.bounds.size.width) as f64;
         if x < self.view.layer_column || x > width {
             return None;

@@ -25,6 +25,9 @@ pub struct Layout {
     pub rows_top: f64,
     pub scroll_y: f64,
     pub content_height: f64,
+    /// A band at the bar's top that something docks in (the change bar while
+    /// an agent's run waits for review): the controls sit under it.
+    pub dock: f64,
 }
 /// A part of the bar the pointer can be over or hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl Layout {
         t.metrics.inset as f64
     }
     fn middle(self) -> f64 {
-        self.top + self.height / 2.
+        self.top + self.dock + (self.height - self.dock) / 2.
     }
     /// The zoom slider's track: from, to.
     fn zoom_track(self, t: &Tokens) -> Option<(f64, f64)> {
@@ -161,6 +164,9 @@ impl Layout {
             } else {
                 Part::RowsTrack
             });
+        }
+        if y < self.top + self.dock {
+            return None;
         }
         if x >= self.layer_column {
             let (from, length) = self.time_thumb(t)?;
@@ -339,6 +345,7 @@ mod tests {
             rows_top: 24.,
             scroll_y: 120.,
             content_height: 2400.,
+            dock: 0.,
         }
     }
     #[test]
