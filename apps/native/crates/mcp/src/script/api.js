@@ -164,6 +164,50 @@
     }
     return out;
   };
+  // Sentences from timed words: a word ending in . ? ! or … closes one
+  // (titles like "Mr." don't); a transcript with no such marks splits at
+  // pauses of 0.7 s or more.
+  const ABBREV = /^(mr|mrs|ms|dr|st|vs|etc|jr|sr|mt|no)\.$/i;
+  const sentencesOf = (wlist) => {
+    const ws = [...wlist].filter((w) => String(w.text).trim()).sort((a, b) => a.start - b.start);
+    const closes = (w) => /[.?!…]["'”’)\]]*$/.test(w.text.trim()) && !ABBREV.test(w.text.trim());
+    const marked = ws.some(closes);
+    const out = [];
+    let cur = [];
+    ws.forEach((w, i) => {
+      cur.push(w);
+      const next = ws[i + 1];
+      if (marked ? closes(w) : !next || next.start - w.end >= 0.7) {
+        out.push(cur);
+        cur = [];
+      }
+    });
+    if (cur.length) out.push(cur);
+    return out.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
+  };
+  // A range moved onto whole sentences: it starts on the sentence start
+  // nearest its start and ends on the nearest sentence end after that, with
+  // `pad` seconds of air kept clear of the neighbouring words.
+  const snapSentences = (range, wlist, pad = 0.12) => {
+    const [a, b] = range;
+    if (!(b > a)) fail(`A range needs start < end; got [${a}, ${b}].`);
+    const ss = sentencesOf(wlist);
+    if (!ss.length) fail("No words to snap to: transcribe the media first (pm.media.transcribe).");
+    const nearest = (list, f) => list.reduce((best, s) => (f(s) < f(best) ? s : best));
+    const first = nearest(ss, (s) => Math.abs(s.start - a));
+    const last = nearest(ss.filter((s) => s.end > first.start), (s) => Math.abs(s.end - b));
+    const ws = [...wlist].sort((x, y) => x.start - y.start);
+    const before = ws.filter((w) => w.end <= first.start + 1e-6).pop();
+    const after = ws.find((w) => w.start >= last.end - 1e-6);
+    const start = Math.max(0, before ? Math.max(first.start - pad, (before.end + first.start) / 2) : first.start - pad);
+    const end = after ? Math.min(last.end + pad, (last.end + after.start) / 2) : last.end + pad;
+    const inside = ss.filter((s) => s.start >= first.start && s.end <= last.end);
+    return {
+      start: Number(start.toFixed(3)), end: Number(end.toFixed(3)),
+      sentences: inside.length, first: first.text, last: last.text,
+      text: inside.map((s) => s.text).join(" "),
+    };
+  };
 
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
@@ -604,6 +648,103 @@
       return { removed, cuts, clips, duration };
     };
 
+    // Dead space out of talking footage the way an editor tightens it: only
+    // pauses of minPause or longer go, every cut keeps `pad` of air beside the
+    // words (no breath or consonant clipped, never a cut in a word), shorter
+    // pauses stay as delivery, and a cut that jumps inside one continuous shot
+    // gets an alternating punch-in. Returns exactly what was taken out.
+    const TRANSFORM = ["scale.x", "scale.y", "position.x", "position.y"];
+    const tighten = async (clipId, o = {}) => {
+      const minPause = o.minPause ?? 0.7, pad = o.pad ?? 0.12;
+      if (!(pad >= 0.05 && pad <= 0.3)) fail(`pad is the air kept beside words, 0.05–0.3 s (0.08–0.15 s is usual); got ${pad}.`);
+      if (!(minPause >= 2 * pad + 0.1)) fail(`minPause (${minPause} s) must exceed twice the pad (${pad} s) by 0.1 s, or the cuts would be slivers.`);
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const s = strips().find((x) => x.id === clipId) ?? fail(`No layer "${clipId}".`);
+      if (!s.assetId || (s.type !== "video" && s.type !== "audio")) fail(`${s.name} is a ${s.type} layer; tighten works on a video or audio clip with media.`);
+      const speed = s.speed ?? 1, sourceIn = s.sourceIn ?? 0;
+      const toComp = (x) => s.from + (x - sourceIn) / speed;
+      const toSource = (x) => sourceIn + (x - s.from) * speed;
+      const fmt = (x) => Number(x.toFixed(3));
+      const sec = (x) => Number(x.toFixed(1));
+      const heard = o.transcript?.words ?? (await pm.media.transcribe({ asset: s.assetId })).words;
+      const words = heard
+        .map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end) }))
+        .filter((w) => w.text && w.end > s.from + 1e-3 && w.start < s.end - 1e-3)
+        .sort((a, b) => a.start - b.start);
+      const ranges = [];
+      const kept = [];
+      if (words.length) {
+        if (words[0].start - s.from >= minPause) ranges.push([s.from, words[0].start - pad]);
+        for (let i = 0; i + 1 < words.length; i++) {
+          const gap = words[i + 1].start - words[i].end;
+          if (gap >= minPause) ranges.push([words[i].end + pad, words[i + 1].start - pad]);
+          else if (gap >= 0.15) kept.push(gap);
+        }
+        const last = words[words.length - 1];
+        if (s.end - last.end >= minPause) ranges.push([last.end + pad, s.end]);
+      }
+      const keptNote = kept.length ? `; ${kept.length} shorter pause${kept.length === 1 ? "" : "s"} (under ${minPause} s, ${sec(kept.reduce((n, g) => n + g, 0))} s) are delivery and stay` : "";
+      const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
+      if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.` };
+      if (!ranges.length) return { ...base, summary: `There was little dead space: no pause of ${minPause} s or longer in ${s.name}, so nothing was cut${keptNote}.` };
+      const r = video({ operation: "cut", layerId: clipId, ranges: ranges.map(([a, b]) => [fmt(a), fmt(b)]), words: words.map((w) => [w.text, w.start, w.end]) });
+      const spans = r.cut ?? [];
+      const removed = spans.reduce((n, [a, b]) => n + b - a, 0);
+      const around = (a, b) => ({
+        before: words.filter((w) => w.end <= a + 1e-3).slice(-3).map((w) => w.text).join(" "),
+        after: words.filter((w) => w.start >= b - 1e-3).slice(0, 3).map((w) => w.text).join(" "),
+      });
+      const taken = spans.map(([a, b]) => ({ start: fmt(a), end: fmt(b), seconds: fmt(b - a), source: [fmt(toSource(a)), fmt(toSource(b))], ...around(a, b) }));
+      const now = strips();
+      const pieces = (r.pieceIds ?? []).map((id) => now.find((x) => x.id === id)).filter(Boolean).sort((a, b) => a.from - b.from);
+      // A cut is a jump unless a shot change (source seconds) falls in what it removed.
+      const shots = o.shots ?? [];
+      const jumps = [];
+      const levels = [0];
+      for (let i = 0; i + 1 < pieces.length; i++) {
+        const [a, b] = [pieces[i], pieces[i + 1]];
+        const jump = !shots.some((x) => x > a.sourceOut - 1 / fps && x < b.sourceIn + 1 / fps);
+        levels.push(jump ? 1 - levels[i] : levels[i]);
+        jumps.push({ at: fmt(b.from), jump });
+      }
+      const p = o.punchIn === false || s.type !== "video" ? null : { scale: 112, focus: [0.5, 0.4], ...(typeof o.punchIn === "object" ? o.punchIn : {}) };
+      const punchedIn = [];
+      let skipped = 0;
+      if (p && jumps.some((j) => j.jump)) {
+        if (!(p.scale > 100 && p.scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (110–115 is usual); got ${p.scale}.`);
+        const comp = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+        const [fx, fy] = [p.focus[0] * comp.width, p.focus[1] * comp.height];
+        const k = p.scale / 100;
+        const commands = [];
+        for (const d of await getLayers(pieces.filter((_, i) => levels[i] === 1).map((x) => x.id))) {
+          const props = TRANSFORM.map((path) => d.properties.find((x) => x.path === path));
+          if (props.some((x) => !x || typeof x.value !== "number" || x.keyframes.length || x.expression)) {
+            skipped++;
+            continue;
+          }
+          const [sx, sy, px, py] = props.map((x) => x.value);
+          for (const [path, value] of [["scale.x", sx * k], ["scale.y", sy * k], ["position.x", fx + (px - fx) * k], ["position.y", fy + (py - fy) * k]]) {
+            commands.push({ type: "set_property", target: d.id, path, value: fmt(value), mode: "static" });
+          }
+          punchedIn.push(d.id);
+        }
+        if (commands.length) await edit(commands);
+      }
+      const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
+      const little = removed < 0.05 * s.duration;
+      const n = spans.length;
+      const what = `${n} pause${n === 1 ? "" : "s"} (${sec(removed)} s of ${sec(s.duration)} s)`;
+      const punchNote = punchedIn.length
+        ? ` Every other piece is punched in to ${p.scale}% so the ${jumps.filter((j) => j.jump).length} jump cut${jumps.filter((j) => j.jump).length === 1 ? "" : "s"} read as intended.`
+        : "";
+      const skipNote = skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "";
+      return {
+        removed: fmt(removed), cuts: n, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0,
+        ranges: taken, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little,
+        summary: `${little ? "There was little dead space: removed" : "Removed"} ${what}${keptNote}.${punchNote}${skipNote}`,
+      };
+    };
+
     const grade = async (clips, o) => {
       const look = LOOKS[o.look ?? "natural"] ?? fail(`No look "${o.look}". Looks: ${Object.keys(LOOKS).join(", ")}.`);
       const k = Math.min(1, Math.max(0, o.strength ?? 1));
@@ -741,6 +882,53 @@
       const clips = t.strips.filter((x) => (x.type === "video" || x.type === "image") && x.visible !== false);
       for (const c of clips) {
         if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
+      }
+      // Jump cuts: back-to-back pieces of the same footage that skip source
+      // time at the same framing. The frames on both sides show whether it
+      // is one continuous shot.
+      const joins = [];
+      if (rubric.jumpCuts !== false) {
+        const vids = clips.filter((x) => x.type === "video" && x.assetId && typeof x.sourceIn === "number" && typeof x.sourceOut === "number");
+        for (const a of vids) {
+          const b = vids.find((x) => x !== a && x.assetId === a.assetId && Math.abs(x.from - a.end) < 1.5 / fps);
+          if (b && Math.abs(b.sourceIn - a.sourceOut) >= 1 / fps) joins.push([a, b]);
+        }
+      }
+      if (joins.length) {
+        const framing = new Map((await getLayers([...new Set(joins.flat().map((x) => x.id))])).map((d) => [
+          d.id,
+          JSON.stringify(TRANSFORM.map((path) => {
+            const p = d.properties.find((x) => x.path === path);
+            return p ? [p.value, p.keyframes.length ? p.keyframes : null, p.expression] : null;
+          })),
+        ]));
+        for (const [a, b] of joins.sort((x, y) => x[1].from - y[1].from)) {
+          if (framing.get(a.id) !== framing.get(b.id)) continue;
+          const skip = Number((b.sourceIn - a.sourceOut).toFixed(2));
+          add("jump-cut", `Jump cut at ${b.from.toFixed(2)} s: ${a.name} to ${b.name} ${skip >= 0 ? `skips ${skip}` : `goes back ${-skip}`} s of the same footage at the same framing. If it is one continuous shot, punch in on every other piece (pm.timeline.tighten does) or cover the cut.`, b.from, b.id, skip, null);
+        }
+      }
+      // Captions in a vertical frame stay inside the platform safe zone
+      // (clear of the top 12% and the bottom 25%, where the app's own text
+      // and buttons sit).
+      const W = t.width ?? compositions().find((c) => c.id === currentCompId())?.width ?? 0;
+      const H = t.height ?? compositions().find((c) => c.id === currentCompId())?.height ?? 0;
+      const captionLayers = t.strips.filter((x) => x.type === "captions" && x.visible !== false);
+      if (rubric.captionSafeZone !== false && H > W && captionLayers.length) {
+        for (const d of await getLayers(captionLayers.map((x) => x.id))) {
+          const raw = d.content?.style ?? {};
+          const v = (k, dflt) => raw[k]?.v ?? raw[k] ?? dflt;
+          const leading = v("leading", 1.2), size = v("size", 54), lines = v("maxLines", 2);
+          const h = lines * size * leading + (v("box", false) ? 2 * v("boxPadding", 14) : 0);
+          const safe = (H * v("safeMargin", 8)) / 100;
+          const placement = v("placement", "bottom");
+          const top0 = placement === "top" ? safe : placement === "middle" ? H / 2 - h / 2 : H - safe - h;
+          const shift = (d.properties.find((x) => x.path === "position.y")?.value ?? H / 2) - H / 2;
+          const [y0, y1] = [top0 + v("offsetY", 0) + (typeof shift === "number" ? shift : 0), top0 + h + v("offsetY", 0) + (typeof shift === "number" ? shift : 0)];
+          if (y0 < 0.12 * H || y1 > 0.75 * H) {
+            add("caption-safe-zone", `${d.name} sits ${y1 > 0.75 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 25%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.75 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.75 * H ? 0.75 : 0.12);
+          }
+        }
       }
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
@@ -992,6 +1180,7 @@
           const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
           return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
         },
+        tighten: async (clip, o) => tighten(clip, o ?? {}),
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
           void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
@@ -1273,6 +1462,8 @@
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
+        sentences: (ws) => sentencesOf(ws),
+        snapToSentences: (range, ws, o) => snapSentences(range, ws, o?.pad),
         waveform: async (s, o) => wave(await parallel("media_waveform", { ...source(s), image: false, ...(o ?? {}) })),
         transcribe: async (s, o) => {
           const segments = [];
