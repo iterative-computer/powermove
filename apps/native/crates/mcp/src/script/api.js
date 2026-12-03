@@ -1119,8 +1119,26 @@
           const path = c.type === "audio" ? "c.gain" : "c.audioGain";
           const speed = c.speed ?? 1;
           const at = (src) => c.from + (src - (c.sourceIn ?? 0)) / speed;
-          const mine = words.filter((w) => w.end > (c.sourceIn ?? 0) && w.start < (c.sourceOut ?? Infinity));
+          // Only the words this clip plays (w231: a turn keyed off a word past
+          // the cut ramped the gain down over "living." at the clip's end, a
+          // 4–7 dB jump heard as clipped), and a speaker "turn" of a word or
+          // two under 0.5 s at a run's edge is a slip of the speaker read, not
+          // a turn: it keeps the voice around it.
+          const mine = words.filter((w) => (w.start + w.end) / 2 > (c.sourceIn ?? 0) && (w.start + w.end) / 2 < (c.sourceOut ?? Infinity)).map((w) => ({ ...w }));
           if (!mine.length) continue;
+          for (let changed = true; changed; ) {
+            changed = false;
+            const runs = [];
+            for (const w of mine) (runs.length && runs[runs.length - 1].speaker === w.speaker ? runs[runs.length - 1].words.push(w) : runs.push({ speaker: w.speaker, words: [w] }));
+            for (let k = 0; k < runs.length && runs.length > 1; k++) {
+              const r = runs[k], talk = r.words.reduce((n, w) => n + (w.end - w.start), 0);
+              if (r.words.length > 2 || talk >= 0.5) continue;
+              const to = (runs[k - 1] ?? runs[k + 1]).speaker;
+              for (const w of r.words) w.speaker = to;
+              changed = true;
+              break;
+            }
+          }
           // Turns: where the speaker changes, the middle of the gap.
           const turns = [];
           for (let i = 1; i < mine.length; i++) {

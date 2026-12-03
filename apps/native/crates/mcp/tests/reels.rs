@@ -2382,3 +2382,48 @@ fn a_pause_beside_a_filler_cut_sets_its_air() {
     let x = &r["ranges"][0];
     assert!(num(&x["left"]) > 0.2 && num(&x["left"]) < 0.3, "{r}");
 }
+
+/// Two voices: a dialogue read whose words carry speakers.
+struct Voices;
+impl pm_mcp::services::Speech for Voices {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            // "for" (one word, 0.15 s) is a slip of the speaker read; the
+            // last word lies past the clip's end.
+            Some("dialogue") => Ok(json!({"words": [["We", 1.0, 1.3, 0], ["make", 1.35, 1.7, 0], ["money", 1.75, 2.2, 0], ["for", 2.25, 2.4, 1], ["a", 2.42, 2.5, 0],
+                ["living.", 2.55, 3.0, 0], ["Right,", 4.0, 4.6, 1], ["and", 4.7, 4.9, 1], ["then", 4.95, 5.4, 1], ["more.", 5.5, 6.0, 1], ["So", 12.05, 12.3, 0]],
+                "gaps": [], "speakers": {"count": 2, "levelsDb": [-20.0, -30.0], "talkSeconds": [2.0, 2.0]}})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w231: evenSpeakers keys the gain only at turns between words the clip
+/// plays: a one-word slip of the speaker read is no turn, and a word past
+/// the clip's edge keys nothing (the ramp over "living." at a cut).
+#[test]
+fn even_speakers_turns_only_between_played_words() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Voices));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const e = await pm.audio.evenSpeakers([pm.ids.layer(\"clip\")]);\n\
+         const l = await pm.layers.get(pm.ids.layer(\"clip\"));\n\
+         return { e, keys: l.properties.find((x) => x.path === \"c.audioGain\")?.keyframes ?? null };",
+    );
+    let keys: Vec<f64> = r["keys"].as_array().expect("keyed gain").iter().map(|k| num(&k["time"])).collect();
+    // The clip's start, the one turn ("living." → "Right,", source 3.5 s =
+    // composition 3.0 s) either side, and the clip's end.
+    assert_eq!(keys.len(), 4, "{r}");
+    assert!(keys.iter().all(|t| !(1.4..2.6).contains(t)), "{r}");
+    assert!((keys[1] - 2.96).abs() < 0.02 && (keys[2] - 3.04).abs() < 0.02, "{r}");
+}
