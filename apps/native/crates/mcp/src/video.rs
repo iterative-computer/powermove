@@ -1147,6 +1147,9 @@ fn cut(
             if t["sameWord"].is_object() {
                 record["tight"]["sameWord"] = t["sameWord"].clone();
             }
+            if t["overlap"] == true {
+                record["tight"]["overlap"] = json!(true);
+            }
             Some(fade)
         })
         .collect();

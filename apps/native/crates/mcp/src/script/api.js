@@ -4260,15 +4260,22 @@
         assemble: async (takes, o = {}) => {
           const gap = typeof o.gaps === "number" ? o.gaps : 0;
           const known = media();
-          let t = o.at ?? 0;
+          // Every take starts and runs whole frames (w237: a reel rebuilt
+          // from source ranges ran 124.975 frames a piece, each join off
+          // the frame): its out point moves under half a frame.
+          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const onFrame = (x) => Math.round(x * fps) / fps;
+          let t = onFrame(o.at ?? 0);
           const plan = takes.map((take) => {
             const m = known.find((x) => x.id === take.media) ?? fail(`No media asset "${take.media}". pm.media.list() lists them.`);
             const from = take.in ?? 0;
             const to = take.out ?? m.duration ?? fail(`${m.name} has no duration; give its out point.`);
             if (!(to > from)) fail(`A take of ${m.name} ends (${to}) before it starts (${from}).`);
             const at = t;
-            t += to - from + gap;
-            return { media: take.media, at, from, length: to - from };
+            const length = Math.max(1 / fps, onFrame(to - from));
+            const whole = take.out === undefined && length > to - from + 1e-6 ? length - 1 / fps : length;
+            t = onFrame(t + whole + gap);
+            return { media: take.media, at, from, length: whole };
           });
           const end = t - gap;
           const comp = call("get_timeline", { limit: 1 }).duration;

@@ -47,8 +47,9 @@ declare namespace pm {
 
   /** Small scratchpad (64 KB, 128 keys) for this project and agent run: kept across scripts, sessions and connections; a failed script's changes roll back. */
   namespace state {
-    function get<T extends Json = Json>(key: string): T | undefined;
-    function set(key: string, value: Json): void;
+    function get<T = Json>(key: string): T | undefined;
+    /** Any JSON value, a typed read (pm.media.dialogue, a review) included, as long as it fits pm.state's size. */
+    function set(key: string, value: Json | object): void;
     function remove(key: string): void;
     function keys(): string[];
     function clear(): void;
