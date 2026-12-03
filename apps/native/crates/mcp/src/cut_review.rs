@@ -842,10 +842,12 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             return Err(Error::invalid("This cut's record is damaged and can't be put back."));
         }
         let (trim, dur) = (trim_of(l), l["dur"].as_f64().unwrap_or(0.));
+        // Within half a frame: a piece put on whole frames since is still at its join.
+        let slack = 0.5 * rate / fps.max(1.);
         let joined = if r["edge"] == "in" {
-            (trim - sb).abs() < SAME
+            (trim - sb).abs() < slack
         } else {
-            (trim + dur * rate - sa).abs() < SAME
+            (trim + dur * rate - sa).abs() < slack
         };
         if !joined {
             return Err(Error::invalid(
@@ -886,6 +888,10 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         let _ = rate;
     }
     // Seamless neighbours become one clip again, when every holder has one.
+    // Seamless within half a frame (w237: a restore before had put its piece
+    // on whole frames, its far end 6 ms short, and the next restore beside it
+    // left separate clips).
+    let half = 0.5 / fps.max(1.);
     let all = next["layers"].as_array().unwrap().clone();
     let mut planned = vec![];
     for (i, r) in &held {
@@ -897,14 +903,14 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
                 && same_clip(n, l)
                 && !protected(n, &all, &mut HashSet::new())
                 && if r["edge"] == "in" {
-                    (end_of(n) - t).abs() < SAME
+                    (end_of(n) - t).abs() < half
                         && (trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate - trim_of(l)).abs()
-                            < SAME
+                            < half * rate
                 } else {
                     // Its neighbour still starts at the join (before opening up).
-                    (from_of(n) - t).abs() < SAME
+                    (from_of(n) - t).abs() < half
                         && (trim_of(n) - (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate)).abs()
-                            < SAME
+                            < half * rate
                 }
         });
         match neighbour {

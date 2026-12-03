@@ -582,6 +582,8 @@ pub fn uncontract(k: &str) -> &str {
         _ => k,
     }
 }
+/// The words a clause restarts on.
+const SUBJECTS: [&str; 7] = ["i", "you", "we", "he", "she", "they", "it"];
 /// Phrases said twice within a moment, in order: a restart, a retake left
 /// beside the take that replaced it, or a deliberate parallel (which one it
 /// is takes the sentence to tell). Three words or more (two with at most
@@ -673,6 +675,25 @@ pub fn restarts(words: &[Word]) -> (Vec<usize>, Vec<Restart>) {
                 break;
             }
             j += 1;
+        }
+        // One word dropped and said again once its clause restarts on its
+        // subject: "never, [pause] I never stop going" (w237: neither
+        // delivery was in the read, and both played).
+        if best.is_none()
+            && i + 2 < n
+            && same(i, i + 2)
+            && key[i].len() >= 3
+            && SUBJECTS.contains(&key[i + 1].as_str())
+            && !paired.contains(&(i + 2))
+            && !closes(&words[order[i]].text)
+            && (starts[i + 1] - ends[i] >= 0.15 || words[order[i]].text.trim_end().ends_with(','))
+        {
+            best = Some(Restart {
+                at: i,
+                length: 1,
+                next: i + 2,
+                again: None,
+            });
         }
         if best.is_none()
             && !paired.contains(&(i + 1))
@@ -807,7 +828,9 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             *last = r.next;
             continue;
         }
-        let first = delivery(r.at, r.next);
+        // A word dropped before its clause restarts (r.length 1, its subject
+        // between) is only that word: the subject plays once, after it.
+        let first = if r.length == 1 && r.next > r.at + 1 { delivery(r.at, r.at + 1) } else { delivery(r.at, r.next) };
         // The first saying ran on and closed a sentence before the phrase
         // came back: maybe a clarification, not a retake.
         let ran_on = r.next - (r.at + r.length) > 3

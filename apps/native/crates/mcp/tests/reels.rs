@@ -2653,7 +2653,10 @@ fn captions_that_run_off_the_frame_are_found_and_corrections_are_kept() {
          const clear = (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((x) => x.kind === \"caption-fit\").length;\n\
          const cues = await pm.captions.cues(cap);\n\
          await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[2].id, text: \"I interview billionaires\" }, { id: cues[3].id, text: \"his humility\" }] });\n\
-         return { before, flagged, after, clear, corrections: await pm.captions.corrections() };",
+         await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[1].id, text: \"relationships, they can't\" }, { id: cues[3].id, text: \"its humility\" }] });\n\
+         const all = await pm.captions.corrections();\n\
+         const removed = await pm.captions.corrections.remove(\"umbility\");\n\
+         return { before, flagged, after, clear, corrections: all, removed };",
     );
     assert_eq!(r["before"]["fits"], false, "{r}");
     assert_eq!(r["before"]["word"], "RELATIONSHIPS.", "{r}");
@@ -2661,7 +2664,123 @@ fn captions_that_run_off_the_frame_are_found_and_corrections_are_kept() {
     assert!(r["flagged"][0].as_str().unwrap().contains("RELATIONSHIPS."), "{r}");
     assert_eq!(r["after"]["fits"], true, "{r}");
     assert_eq!(r["clear"], 0, "{r}");
-    assert_eq!(r["corrections"], json!({"INEV billionaires": "I interview billionaires", "umbility": "humility"}), "{r}");
+    // w238: only the respelled words are corrections; rewording common
+    // words (his → its) or adding words stays in its cue.
+    assert_eq!(r["corrections"], json!({"INEV": "I interview", "umbility": "humility"}), "{r}");
+    assert_eq!(r["removed"]["removed"], json!(["umbility"]), "{r}");
+    assert_eq!(r["removed"]["corrections"], json!({"INEV": "I interview"}), "{r}");
+}
+
+/// Captions made from the edit, cue by cue as the fake speech service
+/// hands them out; the second generate (the re-flow) is asked `into` the
+/// same layer.
+struct EditCaptions {
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for EditCaptions {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, args: &Value, _: u32) -> pm_mcp::Result<Value> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(args.clone());
+        // After the restore, "I got rich" plays again between the two.
+        let cues = if asked.len() == 1 {
+            json!([{"id":"c1","start":0.5,"end":2.0,"text":"do you know who I am?"},{"id":"c2","start":2.0,"end":3.0,"text":"asking people."}])
+        } else {
+            json!([{"id":"d1","start":0.5,"end":2.0,"text":"Do you know who I am?"},{"id":"d2","start":3.5,"end":4.2,"text":"I got rich"},{"id":"d3","start":4.2,"end":5.4,"text":"asking people."}])
+        };
+        Ok(json!({"status":"done","cues":2,"language":null,"command":{"type":"add_captions","id":"Lcaps","name":"Captions","from":0,"cues":cues}}))
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w238: captions generated from the edit follow it. A restore re-flows them
+/// into the same layer from the words that play, and a cue edited by hand
+/// keeps its text where its words still play as they did; a rewording is
+/// not a correction.
+#[test]
+fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
+    let f = Fixture::new();
+    let speech = Arc::new(EditCaptions { asked: Mutex::new(vec![]) });
+    f.host.lock().unwrap().speech = Some(speech.clone());
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const caps = await pm.captions.generate([], { fromEdit: true, style: \"pop\" });\n\
+         const cues = await pm.captions.cues(caps.layer);\n\
+         const edited = await pm.captions.edit(caps.layer, { op: \"update\", cues: [{ id: cues[0].id, text: \"Do you know who I am??\" }] });\n\
+         const cut = (await pm.cuts.list())[0];\n\
+         const restored = await pm.cuts.restore(cut.id);\n\
+         return { edited: edited ?? null, restored, after: await pm.captions.cues(caps.layer), corrections: await pm.captions.corrections(), layers: (await pm.layers.list({ type: \"captions\" })).length };",
+    );
+    let asked = speech.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1]["into"], "Lcaps", "{asked:?}");
+    assert_eq!(asked[1]["fromEdit"], true, "{asked:?}");
+    assert_eq!(r["edited"], Value::Null, "{r}");
+    assert_eq!(r["corrections"], json!({}), "{r}");
+    assert_eq!(r["layers"], 1, "{r}");
+    let c = &r["restored"]["captions"];
+    assert_eq!(c["reflowed"], true, "{r}");
+    assert_eq!(c["layer"], "Lcaps", "{r}");
+    assert_eq!(c["cues"], 3, "{r}");
+    assert_eq!(c["handEdits"], json!(["Do you know who I am??"]), "{r}");
+    let texts: Vec<&str> = r["after"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Do you know who I am??", "I got rich", "asking people."], "{r}");
+}
+
+/// Faces under each piece: a low face in the first piece's frames, a high
+/// one in the second's (source times past 4.3 s).
+struct PieceFaces;
+impl pm_mcp::EngineHook for PieceFaces {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1080,"height":1920,"fps":30})], audio: vec![], other_streams: 0 })
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        let late = r.frames.first().is_some_and(|f| f.source > 4.3);
+        Ok(vec![if late { [0.25, 0.1, 0.75, 0.3] } else { [0.25, 0.45, 0.75, 0.62] }])
+    }
+}
+
+/// w238: captions keep one band, and only a cue playing while a face is in
+/// that band moves (hold keys on the layer's position.y): per cue, not per
+/// layer.
+#[test]
+fn only_cues_over_a_face_move_off_the_band() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(PieceFaces));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = await pm.layers.list({ type: \"video\" });\n\
+         const late = pieces.find((p) => p.sourceIn > 4)!;\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: late.start + 0.2, end: late.start + 1, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const placed = await (pm as any).__internal.placeCuesByFace(cap);\n\
+         const y = (await pm.layers.get(cap)).properties.find((p) => p.path === \"position.y\")!;\n\
+         return { placed, keys: y.keyframes, late: late.start };",
+    );
+    let moved = r["placed"]["moved"].as_array().unwrap();
+    assert_eq!(moved.len(), 1, "{r}");
+    assert_eq!(moved[0]["text"], "Do you know", "{r}");
+    assert!(num(&moved[0]["by"]).abs() > 0., "{r}");
+    assert_eq!(r["placed"]["over"], json!([]), "{r}");
+    let keys = r["keys"].as_array().unwrap();
+    assert!(keys.len() >= 2, "{r}");
+    let last = keys.last().unwrap();
+    assert!((num(&last["value"]) - num(&r["placed"]["baseY"])).abs() < 0.5, "{r}");
 }
 
 /// A speech service whose join audit hears one join clipped among clean ones.
@@ -2873,7 +2992,7 @@ fn a_reel_set_shares_one_caption_size_and_band() {
     let r = f.script(
         &json!([]),
         "await pm.compositions.set({ duration: 20 });\n\
-         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 2.6 }, { start: 3.9, end: 7.4 }], { tighten: false, loudness: false, evenSpeakers: false, captions: { style: \"pop\", size: 150 } });\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 2.6 }, { start: 3.9, end: 7.4 }], { tighten: false, loudness: false, evenSpeakers: false, frames: false, captions: { style: \"pop\", size: 150 } });\n\
          const sizes = [];\n\
          if (reels.some((x) => x.failed)) return { errors: reels.map((x) => x.error ?? null) } as unknown as Json;\n\
          for (const x of reels) sizes.push(await pm.compositions.with(x.composition, async (p) => (await p.captions.fit(x.captions!.layer)).size));\n\
@@ -3066,4 +3185,195 @@ fn assign_speaker_is_kept_with_the_media() {
     f.script(&json!([]), "return await pm.media.assignSpeaker(\"a\" as MediaId, [1, 2], 0);");
     let doc = f.host.lock().unwrap().read_document(&f.id).unwrap();
     assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
+}
+
+/// w238: pm.progress lines reach the call's client while the script runs:
+/// the session hands them to its sink, and the stdio server writes each as
+/// an MCP progress notification under the client's progressToken.
+#[test]
+fn script_progress_reaches_the_client_as_notifications() {
+    use pm_mcp::transport::{Rpc, ToolConnection};
+    let f = Fixture::new();
+    let mut s = f.session();
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = lines.clone();
+    s.set_progress(Some(Box::new(move |p| seen.lock().unwrap().push(p))));
+    let out = ok(s.call("run_script", json!({"script": "pm.progress(\"Reel 1 of 2\", 0, 2); pm.progress(\"Reel 2 of 2\", 1, 2); return 1;"})));
+    assert_eq!(out["ok"], true, "{out}");
+    let got = lines.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1]["message"], "Reel 2 of 2", "{got:?}");
+    assert_eq!(got[1]["total"], 2, "{got:?}");
+
+    /// A connection whose call reports two progress lines.
+    struct Talky;
+    impl ToolConnection for Talky {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            Ok(json!({"content":[]}))
+        }
+        fn invoke_progress(&mut self, n: &str, a: Value, on: &mut dyn FnMut(Value)) -> pm_mcp::Result<Value> {
+            on(json!({"message":"one"}));
+            on(json!({"message":"two"}));
+            self.invoke(n, a)
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rpc = Rpc::new(Talky);
+    rpc.handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}));
+    let mut sent = vec![];
+    let reply = rpc.handle_with(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_script","arguments":{},"_meta":{"progressToken":"t1"}}}),
+        &mut |n| sent.push(n),
+    );
+    assert_eq!(reply.unwrap()["id"], 1);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0]["method"], "notifications/progress");
+    assert_eq!(sent[0]["params"]["progressToken"], "t1");
+    assert_eq!(sent[1]["params"]["progress"], 2);
+    assert_eq!(sent[1]["params"]["message"], "two");
+    // Without a token, no notifications.
+    let mut none = vec![];
+    rpc.handle_with(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_script","arguments":{}}}), &mut |n| none.push(n));
+    assert!(none.is_empty());
+}
+
+/// w237: a held option applies whatever cuts came since: only the part of
+/// its range that still plays is cut (`cutSource`), one nothing of which
+/// plays settles with nothing cut (`already`), and one that is a whole piece
+/// between two joins is cut as one with the cuts either side.
+#[test]
+fn a_held_option_cuts_only_what_still_plays() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\"), asset = pm.ids.media(\"a\");\n\
+         await pm.timeline.cut(clip, [{ start: 2.0, end: 3.0, kind: \"pause\", reason: \"air\", exact: true }]);\n\
+         const part = await pm.cuts.apply({ take: \"uh only\", source: [3.0, 4.0], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         const gone = await pm.cuts.apply({ take: \"uh only\", source: [2.6, 3.4], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         await pm.cuts.apply({ take: \"air\", source: [4.5, 5.0], exact: true, asset, kind: \"pause\", reason: \"air\" });\n\
+         const whole = await pm.cuts.apply({ take: \"all\", source: [3.9, 4.6], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         const cuts = await pm.cuts.list();\n\
+         return { part, gone, whole, cuts: cuts.map((c) => c.source), clips: (await pm.layers.list({ type: \"video\" })).length } as unknown as Json;",
+    );
+    assert_eq!(r["part"]["applied"], true, "{r}");
+    let cs = &r["part"]["cutSource"][0];
+    assert!((num(&cs[0]) - 3.5).abs() < 0.04 && (num(&cs[1]) - 4.0).abs() < 0.04, "{r}");
+    assert_eq!(r["gone"]["already"], true, "{r}");
+    assert_eq!(r["whole"]["applied"], true, "{r}");
+    let cuts = r["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 1, "one cut where the piece was: {r}");
+    assert!((num(&cuts[0][0]) - 2.5).abs() < 0.04 && (num(&cuts[0][1]) - 5.0).abs() < 0.04, "{r}");
+    assert_eq!(r["clips"], 2, "{r}");
+}
+
+/// w237: `joined: "take"` never takes a conjunction that carries the
+/// sentence ("simple, but um it changed"): the filler goes back to review
+/// with "but" kept (`joinedKept`) unless a cut names it.
+#[test]
+fn a_joined_take_keeps_the_conjunction() {
+    let words = json!([{"text":"It","start":1.0,"end":1.2},{"text":"is","start":1.25,"end":1.4},{"text":"simple,","start":1.45,"end":1.9},
+        {"text":"but","start":2.0,"end":2.15},{"text":"um","start":2.15,"end":2.4},{"text":"it","start":2.6,"end":2.7},{"text":"changed.","start":2.75,"end":3.2}]);
+    let f = measured(Heard { voice: vec![(1.0, 1.4, -20.), (1.45, 1.9, -20.), (2.0, 2.4, -20.), (2.6, 3.2, -20.)] });
+    let r = tighten(&f, &words, ", deadAir: false, minPiece: false, joined: \"take\", cuts: [{ from: 4, to: 4, kind: \"filler\", reason: \"um\" }]");
+    assert_eq!(r["joinedTaken"], json!([]), "{r}");
+    assert_eq!(r["joinedKept"][0]["text"], "but", "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("joinedKept"), "{r}");
+}
+
+/// w237: the transcript reads what plays. A same-word join names "that"
+/// once and takes the first delivery: the second still reads. A word a cut
+/// names that plays whole with no sound at speaking level (its sound went
+/// with the cut) doesn't.
+#[test]
+fn the_transcript_keeps_a_same_word_join_and_drops_a_silent_named_word() {
+    let f = measured(Heard { voice: vec![(1.0, 1.8, -20.), (1.85, 2.15, -20.), (2.2, 2.8, -20.), (3.0, 3.5, -20.), (4.3, 4.8, -20.)] });
+    read234(&f, vec![("I'm", 1.0, 1.3), ("a", 1.32, 1.36), ("believer", 1.38, 1.8), ("that", 1.85, 2.0), ("that", 2.0, 2.15), ("you", 2.2, 2.4), ("do.", 2.45, 2.8),
+        ("Crazy.", 3.0, 3.5), ("Um", 3.5, 3.56), ("anyways", 4.3, 4.8)], vec!["x"]);
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 3.06, end: 3.7, kind: \"filler\", reason: \"Um\", words: \"Um\", exact: true }]);\n\
+         await pm.timeline.cut(clip, [{ start: 1.35, end: 1.53, kind: \"retake\", reason: \"that that\", words: \"that\", exact: true }]);\n\
+         const tr = await pm.timeline.transcript();\n\
+         return { text: tr.text, cut: tr.words.filter((w) => w.cut).map((w) => w.text) } as unknown as Json;",
+    );
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("believer that you"), "{r}");
+    assert!(!text.contains("Um"), "{r}");
+    assert_eq!(r["cut"], json!(["Um"]), "{r}");
+}
+
+/// w237: assembled takes start and run whole frames (a reel rebuilt from
+/// source ranges ran 124.975 frames a piece).
+#[test]
+fn assembled_takes_sit_on_whole_frames() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const a = pm.ids.media(\"a\");\n\
+         const ids = await pm.timeline.assemble([{ media: a, in: 20.0, out: 21.17 }, { media: a, in: 30, out: 31.013 }], { at: 12 });\n\
+         const fps = (await pm.project.state()).composition.fps;\n\
+         return { fps, clips: (await pm.layers.list()).filter((l) => ids.includes(l.id)).map((l) => [l.start, l.duration]) } as unknown as Json;",
+    );
+    let fps = num(&r["fps"]);
+    for c in r["clips"].as_array().unwrap() {
+        for v in [num(&c[0]), num(&c[1])] {
+            assert!((v * fps - (v * fps).round()).abs() < 1e-3, "{r}");
+        }
+    }
+}
+
+/// w237: review re-hears only the joins asked (`joins`: cut ids), and an id
+/// that isn't a cut here says so.
+#[test]
+fn review_joins_takes_cut_ids() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "let bad = \"\"; try { await pm.review({ joins: [\"cutnope\"] }); } catch (e) { bad = String(e); }\n\
+         return { bad };",
+    );
+    assert!(r["bad"].as_str().unwrap().contains("No cut \"cutnope\""), "{r}");
+}
+
+/// w237: putting back two cuts beside one piece leaves one clip, even when
+/// the first restore put its piece on whole frames (its far end moved under
+/// half a frame): "Could not reconnect the two adjacent edits".
+#[test]
+fn restoring_neighbouring_cuts_leaves_one_clip() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 2.013, end: 2.5, kind: \"pause\", reason: \"a\", exact: true }, { start: 2.6, end: 3.111, kind: \"pause\", reason: \"b\", exact: true }]);\n\
+         const cuts = await pm.cuts.list();\n\
+         for (const c of cuts) await pm.cuts.restore(c.id);\n\
+         return { left: (await pm.cuts.list()).length, clips: (await pm.layers.list({ type: \"video\" })).map((l) => [l.sourceIn, l.sourceOut]) } as unknown as Json;",
+    );
+    assert_eq!(r["left"], 0, "{r}");
+    assert_eq!(r["clips"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// w237: an adjusted cut keeps its words and reason, in pm.cuts.list and in
+/// what adjust returns.
+#[test]
+fn an_adjusted_cut_keeps_its_words_and_reason() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, punchIn: false, audio: false, cuts: [{ from: 9, to: 9, kind: \"filler\", reason: \"asking, said twice\" }] });\n\
+         const [c] = await pm.cuts.list();\n\
+         const adj = await pm.cuts.adjust(c.id, { inEdge: 0.02, exact: true });\n\
+         const [after] = await pm.cuts.list();\n\
+         return { before: [c.words, c.reason], adj: [adj.words ?? null, adj.reason ?? null], after: [after.words, after.reason, after.id === c.id] } as unknown as Json;",
+    );
+    assert_eq!(r["after"][0], r["before"][0], "{r}");
+    assert_eq!(r["after"][1], "asking, said twice", "{r}");
+    assert_eq!(r["after"][2], true, "{r}");
+    assert_eq!(r["adj"][1], "asking, said twice", "{r}");
 }

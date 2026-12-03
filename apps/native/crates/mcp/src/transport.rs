@@ -280,6 +280,13 @@ pub trait ToolConnection {
     fn bind_agent_run(&mut self, _token: &str) {}
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
+    /// [`Self::invoke`], with the call's progress lines (`pm.progress`)
+    /// handed to `on` while it runs, where the connection carries them.
+    fn invoke_progress(&mut self, name: &str, args: Value, _on: &mut dyn FnMut(Value)) -> Result<Value> {
+        self.invoke(name, args)
+    }
+    /// Where the next calls' progress lines go (None: nowhere).
+    fn set_progress(&mut self, _sink: Option<Box<dyn FnMut(Value) + Send>>) {}
     fn disconnect(&mut self) -> Result<()>;
     /// Set when the client is gone while a call runs: a script halts and
     /// rolls back. `None`: this connection does not watch.
@@ -296,6 +303,9 @@ impl ToolConnection for McpSession {
     }
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
         Ok(self.call(name, args))
+    }
+    fn set_progress(&mut self, sink: Option<Box<dyn FnMut(Value) + Send>>) {
+        self.progress_sink = sink;
     }
     fn disconnect(&mut self) -> Result<()> {
         self.close()
@@ -316,6 +326,12 @@ impl<T: ToolConnection> Rpc<T> {
         }
     }
     pub fn handle(&mut self, m: Value) -> Option<Value> {
+        self.handle_with(m, &mut |_| {})
+    }
+    /// [`Self::handle`], writing a `tools/call`'s progress notifications
+    /// through `notify` while it runs when the client asked for them
+    /// (`_meta.progressToken`).
+    pub fn handle_with(&mut self, m: Value, notify: &mut dyn FnMut(Value)) -> Option<Value> {
         let error = |id: Value, code: i32, message: &str| {
             Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
         };
@@ -360,9 +376,19 @@ impl<T: ToolConnection> Rpc<T> {
                 if !args.is_object() || !m["params"]["name"].is_string() {
                     return error(id, -32602, "Invalid tool arguments");
                 }
-                match self
-                    .session
-                    .invoke(m["params"]["name"].as_str().unwrap(), args)
+                let name = m["params"]["name"].as_str().unwrap();
+                let token = m["params"]["_meta"]["progressToken"].clone();
+                let outcome = if token.is_string() || token.is_number() {
+                    let mut n = 0u64;
+                    self.session.invoke_progress(name, args, &mut |p| {
+                        n += 1;
+                        notify(json!({"jsonrpc":"2.0","method":"notifications/progress",
+                            "params":{"progressToken":token,"progress":n,"message":p["message"]}}));
+                    })
+                } else {
+                    self.session.invoke(name, args)
+                };
+                match outcome
                 {
                     Ok(v) => v,
                     Err(e) => failure(e),
@@ -443,7 +469,9 @@ pub fn serve_stdio<T: ToolConnection>(
             continue;
         }
         let response = match serde_json::from_slice(&bytes) {
-            Ok(m) => rpc.handle(m),
+            Ok(m) => rpc.handle_with(m, &mut |n| {
+                let _ = write_json(&mut writer, &n);
+            }),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -695,7 +723,18 @@ fn connection_with_handoff<T: ToolConnection>(
                         let _watch = active
                             .lost_flag()
                             .map(|lost| ClientWatch::start(&stream, lost));
-                        json!({"id":id,"result":active.invoke(name,m["arguments"].clone())?})
+                        // Progress lines go back on this connection as the
+                        // call runs, under its id, when the client asked.
+                        if m["progress"] == true {
+                            let mut out = stream.try_clone()?;
+                            let call = id.clone();
+                            active.set_progress(Some(Box::new(move |p| {
+                                let _ = write_json(&mut out, &json!({"id":call,"progress":p}));
+                            })));
+                        }
+                        let result = active.invoke(name, m["arguments"].clone());
+                        active.set_progress(None);
+                        json!({"id":id,"result":result?})
                     } else {
                         json!({"id":id,"error":"Invalid tool arguments."})
                     }
@@ -1238,12 +1277,24 @@ impl Bridge {
         self.channel.is_some()
     }
     fn request(&mut self, method: &str, name: Option<&str>, args: Value) -> Result<Value> {
+        self.request_with(method, name, args, None)
+    }
+    fn request_with(
+        &mut self,
+        method: &str,
+        name: Option<&str>,
+        args: Value,
+        mut on: Option<&mut dyn FnMut(Value)>,
+    ) -> Result<Value> {
         let id = self.next;
         self.next += 1;
         let mut request = json!({"id":id,"method":method});
         if let Some(name) = name {
             request["name"] = json!(name);
             request["arguments"] = args;
+        }
+        if on.is_some() {
+            request["progress"] = json!(true);
         }
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
@@ -1253,11 +1304,21 @@ impl Bridge {
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
             write_json(stream, &request)?;
-            let response: Value =
-                serde_json::from_slice(&reply_line(reader)?.ok_or_else(|| {
-                    Error::invalid("MCP host disconnected; inspect before repeating edits")
-                })?)
-                .map_err(|_| Error::invalid("Invalid MCP response"))?;
+            let response: Value = loop {
+                let line: Value =
+                    serde_json::from_slice(&reply_line(reader)?.ok_or_else(|| {
+                        Error::invalid("MCP host disconnected; inspect before repeating edits")
+                    })?)
+                    .map_err(|_| Error::invalid("Invalid MCP response"))?;
+                // The call's progress lines come before its reply.
+                if line["id"] == id && line.get("progress").is_some() && line.get("result").is_none() && line.get("error").is_none() {
+                    if let Some(on) = on.as_mut() {
+                        on(line["progress"].clone());
+                    }
+                    continue;
+                }
+                break line;
+            };
             if response["id"] != id {
                 return Err(Error::invalid("MCP response id mismatch"));
             }
@@ -1286,6 +1347,9 @@ impl ToolConnection for Bridge {
     }
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
         self.request("tools/call", Some(name), args)
+    }
+    fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
+        self.request_with("tools/call", Some(name), args, Some(on))
     }
     fn disconnect(&mut self) -> Result<()> {
         if let Some((stream, _)) = self.channel.take() {

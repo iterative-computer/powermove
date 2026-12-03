@@ -28,6 +28,9 @@ pub const SKILLS: &str = "script.skills";
 /// The pseudo-call a join card makes: a PNG drawn from the levels and words
 /// the script read (see `crate::join_card`), kept as a frame.
 pub const CARD: &str = "script.card";
+/// The pseudo-call `pm.progress` makes: a line on the call's progress
+/// channel while the script runs (dropped when nothing listens).
+pub const PROGRESS: &str = "script.progress";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -610,6 +613,12 @@ impl McpSession {
         }
         if name == SKILLS {
             return script_skills_call(args).map(Ok);
+        }
+        if name == PROGRESS {
+            if let Some(sink) = self.progress_sink.as_mut() {
+                sink(json!({"message":args["message"].as_str().unwrap_or_default(),"done":args["done"],"total":args["total"]}));
+            }
+            return Ok(Ok(json!({})));
         }
         if name == CARD {
             let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;

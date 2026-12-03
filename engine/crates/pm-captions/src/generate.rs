@@ -149,6 +149,28 @@ fn clause_end(text: &str) -> bool {
 fn text_of(words: &[CaptionWord]) -> String {
     join_words(words.iter().map(|w| w.text.as_str()))
 }
+/// The words as they play, each sentence starting on a capital: a word that
+/// follows a sentence's end (or opens the edit) and starts in lower case is
+/// capitalised, so a cut that took a sentence's first words leaves "What do
+/// you", not "what do you" (w238). Sentence ends inside quotes count.
+pub fn capitalize_sentence_starts(words: &mut [CaptionWord]) {
+    let mut starts = true;
+    for w in words.iter_mut() {
+        let trimmed = w.text.trim_start_matches(['"', '\'', '“', '‘', '(', '[', '¿', '¡']);
+        if starts
+            && let Some(first) = trimmed.chars().next()
+            && first.is_lowercase()
+        {
+            let at = w.text.len() - trimmed.len();
+            let upper: String = first.to_uppercase().collect();
+            w.text = format!("{}{}{}", &w.text[..at], upper, &trimmed[first.len_utf8()..]);
+        }
+        if !w.text.trim().is_empty() {
+            let bare = w.text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+            starts = sentence_end(bare);
+        }
+    }
+}
 /// What was said, with the transcript's mishearings corrected: each key (a
 /// word or a phrase, matched case- and punctuation-insensitively) becomes its
 /// value, a phrase one word spanning the words it replaced. Punctuation the
@@ -388,6 +410,26 @@ mod tests {
             start,
             end,
         }
+    }
+    /// w238: the first word playing after a sentence's end, or opening the
+    /// edit, starts on a capital; mid-sentence words and "iPhone"-style
+    /// words after a comma are left alone.
+    #[test]
+    fn sentence_starts_are_capitalised_after_a_cut() {
+        let mut words = vec![
+            w("so", 0., 0.2),
+            w("right?", 0.2, 0.5),
+            w("what", 0.6, 0.8),
+            w("do", 0.8, 0.9),
+            w("you", 0.9, 1.),
+            w("think,", 1., 1.2),
+            w("iPhone.\"", 1.2, 1.5),
+            w("“okay", 1.6, 1.8),
+            w("élan", 1.8, 2.),
+        ];
+        capitalize_sentence_starts(&mut words);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["So", "right?", "What", "do", "you", "think,", "iPhone.\"", "“Okay", "élan"]);
     }
     fn ids() -> impl FnMut() -> String {
         let mut n = 0;
