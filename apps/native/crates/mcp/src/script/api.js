@@ -887,6 +887,16 @@
       const kept = words.filter((w) => !cutAt.has(w.i));
       // The joins to make: between each pair of kept words (and at the
       // clip's head and tail), what goes and the air to leave.
+      // Sound of 0.15 s or more inside a gap that no word explains.
+      const soundIn = (lo, hi) => {
+        if (!q) return false;
+        let run = 0;
+        for (let t = lo + 0.1; t < hi - 0.1; t += q.step) {
+          run = q.quiet(t) ? 0 : run + q.step;
+          if (run >= 0.15) return true;
+        }
+        return false;
+      };
       const plan = [];
       const shorter = [];
       const used = new Set();
@@ -912,7 +922,7 @@
         const leave = asked ? asked.leave : edge ? between : fallback;
         if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           plan.push({
-            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
+            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
             a: L ? lo + (R ? leave / 2 : leave) : sourceIn, b: R ? hi - (L ? leave / 2 : leave) : sourceOut, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (L && R && gap >= 0.15) shorter.push(gap);
