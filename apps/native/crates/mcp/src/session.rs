@@ -465,9 +465,11 @@ impl McpSession {
             return Err(Error::invalid(format!("Unknown Powermove tool: {name}")));
         }
         if session.access == "editor" && !session.editor_permits(name) {
-            return Err(Error::invalid(
-                "This connection can only inspect the project.",
-            ));
+            return Err(Error::invalid(if session.internal {
+                "This run has Composition-only access. Switch Approvals to Supervised, Auto, or Full access to use this tool."
+            } else {
+                "This connection can only inspect the project."
+            }));
         }
         if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) {
             return Err(Error::invalid(
@@ -1608,7 +1610,10 @@ impl McpSession {
             .host
             .lock()
             .map_err(|_| Error::unavailable("headless host stopped"))?;
-        // A provider run's session never exceeds that run's access.
+        // A provider run's session follows its granted access: it never exceeds
+        // its grant, and a Project / Full access run never accidentally
+        // downgrades itself to Composition-only ("editor") by passing
+        // access:"editor".
         let granted = match self.agent_token.as_deref() {
             Some(token) => Some(
                 agent(Some(token), &host)
@@ -1617,15 +1622,20 @@ impl McpSession {
             ),
             None => None,
         };
-        let access = args["access"]
-            .as_str()
-            .or(granted.as_deref())
-            .unwrap_or("project");
-        if granted.as_deref() == Some("editor") && access != "editor" {
+        let requested = args["access"].as_str();
+        if granted.as_deref() == Some("editor")
+            && requested.is_some_and(|access| access != "editor")
+        {
             return Err(Error::invalid(
-                "This run has Editor access: start the session with access \"editor\".",
+                "This run has Composition-only (\"editor\") access: start the session with access \"editor\" or omit access.",
             ));
         }
+        let access = match granted.as_deref() {
+            Some("project") => "project",
+            Some("editor") => "editor",
+            Some(other) => requested.unwrap_or(other),
+            None => requested.unwrap_or("project"),
+        };
         let context = args["context"].as_str().unwrap_or("project");
         // A run works in its thread's project, not whichever window is in front.
         let pinned = self.aero_project.clone().or_else(|| {

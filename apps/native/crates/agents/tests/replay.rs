@@ -256,7 +256,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/mcp-speed-catalog.json");
     assert_eq!(
         replay::sha256(source),
-        "f323b586ad772c8acf483bc5f3fc2c34eb47def0f862e88a4b4d0fde0f493d1d"
+        "fa629884dbc0c0c119b266f40dd35357fca4e607b285bd9a32faa99ab7f34429"
     );
     let speed: Value = serde_json::from_slice(source).unwrap();
     let tools = catalog["tools"].as_array_mut().unwrap();

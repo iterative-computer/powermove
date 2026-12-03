@@ -1369,6 +1369,17 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
     ] {
         assert!(s.dispatch(name, &json!({})).is_err(), "{name}");
     }
+    let denied = s.dispatch("list_commands", &json!({})).unwrap_err();
+    assert!(
+        denied.message.contains("Composition-only"),
+        "internal editor refusal should name Composition-only, not inspection-only: {}",
+        denied.message
+    );
+    assert!(
+        !denied.message.contains("only inspect"),
+        "{}",
+        denied.message
+    );
     value(s.call("finish_session", json!({"commit":true})));
     assert!(
         s.dispatch(
@@ -1399,6 +1410,29 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
         forged
             .dispatch("start_session", &json!({"prompt":"Build"}))
             .is_err()
+    );
+}
+
+#[test]
+fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_access() {
+    let f = Fixture::new();
+    f.create();
+    f.host.lock().unwrap().agent_grants = Some(Arc::new(|token| {
+        (token == "synthetic-full-token").then(|| ("run-full".into(), "project".into()))
+    }));
+    let mut s = f.session();
+    s.set_agent_run("synthetic-full-token");
+    let started = value(s.call(
+        "start_session",
+        json!({"prompt":"Switch workspace theme","access":"editor"}),
+    ));
+    assert_eq!(started["access"], "project", "{started}");
+    // Editor-wide tools must not be blocked as inspection-only or Composition-only.
+    let err = s.dispatch("list_commands", &json!({})).unwrap_err();
+    assert!(
+        !err.message.contains("only inspect") && !err.message.contains("Composition-only"),
+        "expected backing-availability check, not access refusal: {}",
+        err.message
     );
 }
 

@@ -1,7 +1,7 @@
 {
   "overlays": {
     "start_session": {
-      "note": "Native project sessions return a bounded composition and layer summary by default. Use get_project_state for paged detail, or detail:\"full\" to include the full agent project snapshot in this reply. The tool schemas are in tools/list and the on-disk API pack, not in the reply.",
+      "note": "Native project sessions return a bounded composition and layer summary by default. Use get_project_state for paged detail, or detail:\"full\" to include the full agent project snapshot in this reply. Omit access (or use \"project\") for full project and editor tools; \"editor\" is the restricted Composition-only (internal) or inspection-only (external) mode. The tool schemas are in tools/list and the on-disk API pack, not in the reply.",
       "properties": {
         "detail": { "type": "string", "enum": ["summary", "full"], "default": "summary" }
       }
