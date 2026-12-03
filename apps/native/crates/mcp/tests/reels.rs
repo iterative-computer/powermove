@@ -2786,6 +2786,53 @@ fn only_cues_over_a_face_move_off_the_band() {
     assert!((num(&last["value"]) - num(&r["placed"]["baseY"])).abs() < 0.5, "{r}");
 }
 
+/// w242: a cue over a face glides off the band and back (eased keys, no
+/// hold jumps); `lock` keeps every cue in one band; `band: "upper"` puts it
+/// above the middle; a restyle keeps the placement.
+#[test]
+fn captions_glide_off_a_face_lock_in_one_band_and_keep_it_through_a_restyle() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(PieceFaces));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: 1.5, end: 2.4, text: \"what I mean\" }, { start: 5.2, end: 6, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const y = async () => (await pm.layers.get(cap)).properties.find((p) => p.path === \"position.y\")!;\n\
+         const free = await pm.captions.place(cap);\n\
+         const glide = (await y()).keyframes;\n\
+         await pm.captions.style(cap, { size: 60 });\n\
+         const restyled = (await y()).keyframes;\n\
+         await pm.captions.place(cap);\n\
+         const replaced = (await y()).keyframes;\n\
+         const locked = await pm.captions.place(cap, { lock: true });\n\
+         const still = await y();\n\
+         const upper = await pm.captions.place(cap, { band: \"upper\", lock: true });\n\
+         const H = (await pm.project.state()).composition.height;\n\
+         return { free, glide, restyled, replaced, locked, still: { keys: still.keyframes.length, value: still.value }, upper, H };",
+    );
+    let glide = r["glide"].as_array().unwrap();
+    assert!(r["free"]["movedCues"].as_array().unwrap().len() >= 1, "{r}");
+    assert!(glide.len() >= 3, "{r}");
+    assert!(glide.iter().all(|k| k["hold"] != true), "no hold jumps: {r}");
+    // Every change of height takes a glide, never one instant.
+    for w in glide.windows(2) {
+        if (num(&w[1]["value"]) - num(&w[0]["value"])).abs() > 0.5 {
+            assert!(num(&w[1]["time"]) - num(&w[0]["time"]) >= 0.1, "a jump: {r}");
+        }
+    }
+    // A restyle places the cues as placing the restyled layer does.
+    assert_eq!(r["restyled"], r["replaced"], "{r}");
+    assert_eq!(r["locked"]["locked"], true, "{r}");
+    assert_eq!(r["locked"]["movedCues"], json!([]), "{r}");
+    assert_eq!(r["still"]["keys"], 0, "{r}");
+    let h = num(&r["H"]);
+    assert!((num(&r["still"]["value"]) - h / 2.).abs() < 0.5, "{r}");
+    let lower = &r["locked"]["band"];
+    assert!((num(&lower[0]) + num(&lower[1])) / 2. >= h / 2., "{r}");
+    let upper = &r["upper"]["band"];
+    assert!((num(&upper[0]) + num(&upper[1])) / 2. < h / 2., "{r}");
+}
+
 /// A speech service whose join audit hears one join clipped among clean ones.
 struct HeardJoins;
 impl pm_mcp::services::Speech for HeardJoins {
