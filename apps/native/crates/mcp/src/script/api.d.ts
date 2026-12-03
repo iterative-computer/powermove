@@ -132,7 +132,7 @@ declare namespace pm {
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
     function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Remove dead space from a talking clip like an editor (one Undo): only pauses of `minPause` (default 0.7 s) or longer go, each cut keeps `pad` (default 0.12 s) of air beside the words and never lands in one, shorter pauses stay as delivery. Jump cuts inside one shot get an alternating punch-in (`punchIn`, default 112% around `focus` [0.5, 0.4] of the frame; `false` for none); pass `shots` (source seconds where shots change, from pm.media.shots) so real shot changes aren't treated as jumps. `transcript` is the clip's media transcript (source seconds; transcribed when left out). Returns every removed range with the words around it, and a summary that says when there was little dead space. */
-    function tighten(clip: LayerId, options?: { transcript?: { words: readonly Word[] }; minPause?: Seconds; pad?: Seconds; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[] }): Promise<TightenResult>;
+    function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
@@ -270,8 +270,8 @@ declare namespace pm {
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** A transcript's words as sentences (closed by . ? ! or …; by pauses of 0.7 s or more when it has no punctuation). Times are the words' own. */
     function sentences(words: readonly Word[]): Sentence[];
-    /** Move a range onto whole sentences: it starts on the sentence start nearest its start and ends on the nearest sentence end, with `pad` (default 0.12 s) of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
-    function snapToSentences(range: readonly [Seconds, Seconds], words: readonly Word[], options?: { pad?: Seconds }): SentenceRange;
+    /** Move a range onto whole sentences: it starts on the sentence start nearest its start and ends on the nearest sentence end, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
+    function snapToSentences(range: readonly [Seconds, Seconds], words: readonly Word[]): SentenceRange;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -524,6 +524,7 @@ interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visib
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
+interface TightenOptions { transcript?: { words: readonly Word[] }; minPause?: Seconds; pad?: Seconds; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[] }
 /** One removed pause: composition time before the cut, its source seconds, and the words either side. */
 interface RemovedRange { start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string }
 /** What tighten removed (tell the person), the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */

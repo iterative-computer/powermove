@@ -180,10 +180,9 @@ const LOOP_EXAMPLE: &str = r#"// Example: understand, assemble, tighten, finish,
 const files = await pm.media.understand();
 const talk = files.find((f) => f.transcript && f.video)!;
 const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
-const tight = await pm.timeline.tighten(clip, { transcript: talk.transcript!, shots: (await pm.media.shots(talk.asset)).map((s) => s.start) });
-const clips = tight.clips;
-await pm.captions.generate(clips, { style: "boxed" });
-await pm.color.grade(clips, { look: "cinematic" });
+const tight = await pm.timeline.tighten(clip);
+await pm.captions.generate(tight.clips, { style: "boxed" });
+await pm.color.grade(tight.clips, { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));

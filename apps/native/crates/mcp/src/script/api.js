@@ -187,8 +187,9 @@
   };
   // A range moved onto whole sentences: it starts on the sentence start
   // nearest its start and ends on the nearest sentence end after that, with
-  // `pad` seconds of air kept clear of the neighbouring words.
-  const snapSentences = (range, wlist, pad = 0.12) => {
+  // 0.12 s of air kept clear of the neighbouring words.
+  const snapSentences = (range, wlist) => {
+    const pad = 0.12;
     const [a, b] = range;
     if (!(b > a)) fail(`A range needs start < end; got [${a}, ${b}].`);
     const ss = sentencesOf(wlist);
@@ -675,13 +676,16 @@
       const kept = [];
       if (words.length) {
         if (words[0].start - s.from >= minPause) ranges.push([s.from, words[0].start - pad]);
+        // A pause runs from the latest end so far: word timings can overlap.
+        let reach = words[0].end;
         for (let i = 0; i + 1 < words.length; i++) {
-          const gap = words[i + 1].start - words[i].end;
-          if (gap >= minPause) ranges.push([words[i].end + pad, words[i + 1].start - pad]);
+          reach = Math.max(reach, words[i].end);
+          const gap = words[i + 1].start - reach;
+          if (gap >= minPause) ranges.push([reach + pad, words[i + 1].start - pad]);
           else if (gap >= 0.15) kept.push(gap);
         }
-        const last = words[words.length - 1];
-        if (s.end - last.end >= minPause) ranges.push([last.end + pad, s.end]);
+        reach = Math.max(reach, words[words.length - 1].end);
+        if (s.end - reach >= minPause) ranges.push([reach + pad, s.end]);
       }
       const keptNote = kept.length ? `; ${kept.length} shorter pause${kept.length === 1 ? "" : "s"} (under ${minPause} s, ${sec(kept.reduce((n, g) => n + g, 0))} s) are delivery and stay` : "";
       const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
@@ -1463,7 +1467,7 @@
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
         sentences: (ws) => sentencesOf(ws),
-        snapToSentences: (range, ws, o) => snapSentences(range, ws, o?.pad),
+        snapToSentences: (range, ws) => snapSentences(range, ws),
         waveform: async (s, o) => wave(await parallel("media_waveform", { ...source(s), image: false, ...(o ?? {}) })),
         transcribe: async (s, o) => {
           const segments = [];
