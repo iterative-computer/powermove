@@ -2304,6 +2304,11 @@
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // Of those, the ones that carry a sentence's meaning (joined: "take" leaves them).
     const CONJUNCTIONS = new Set(["and", "but", "so", "or", "because", "cause"]);
+    // A kept word's release (a stop's burst after its closure, a decay) may
+    // sound this long past its time; quiet this long ends it (s).
+    const RELEASE_REACH = 0.15, RELEASE_GAP = 0.06;
+    // The least air between sentences, natural pacing (s).
+    const BETWEEN_MIN = 0.15;
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
@@ -2942,7 +2947,9 @@
           else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.02, "a line that lands"];
           if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.02, `${why}, then a breath before a new thought`];
           if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.04;
-          return { leave: Number(Math.min(between + 0.06, Math.max(between - 0.04, leave)).toFixed(3)), why };
+          // Never under BETWEEN_MIN between sentences (w241: a join met the
+          // next sentence with no air while it said "then a breath").
+          return { leave: Number(Math.max(BETWEEN_MIN, Math.min(between + 0.06, Math.max(between - 0.04, leave))).toFixed(3)), why };
         }
         let leave = within - 0.03, why = "mid-thought";
         if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within, "a clause ends"];
@@ -3050,9 +3057,24 @@
         }
         return toSource(Math.round((toComp(t) - s.from) * fps) / fps + s.from);
       };
+      // Where a kept word stops sounding, by the measured sound (w241: the
+      // "k" of "trick." sounds after its closure, past the word's time):
+      // its air is counted from there, never from inside its release.
+      const releaseEnd = (w, limit) => {
+        if (!q || !w) return w ? w.end : 0;
+        const stop = Math.min(w.end + RELEASE_REACH, limit);
+        let last = w.end, run = 0;
+        for (let t = w.end; t < stop - 1e-9; t += q.step) {
+          if (q.quiet(t)) { run += q.step; if (run >= RELEASE_GAP - 1e-9) break; }
+          else { run = 0; last = Math.min(stop, t + q.step); }
+        }
+        return last;
+      };
       const join = (L, R) => {
         const gone = words.filter((w) => cutAt.has(w.i) && (!L || w.i > L.i) && (!R || w.i < R.i));
         const lo = L ? L.end : sourceIn, hi = R ? R.start : sourceOut;
+        // The out edge's air starts where L stops sounding.
+        const la = L ? Math.max(lo, releaseEnd(L, gone.length ? gone[0].start : hi)) : lo;
         const paced = leaveFor(L, R, !L || !R || ends.has(L.end) ? between : within, !gone.length);
         const fallback = paced.leave;
         if (gone.length) {
@@ -3073,7 +3095,7 @@
               plan.push({
                 kind: preSpecs[0].kind, reason: [...new Set(preSpecs.map((c) => c.reason).filter(Boolean))].join("; ") || `${preSpecs[0].kind} removed`,
                 parts: preParts.length > 1 ? preParts : null, exact: false, words: [pre[0].i, pre[pre.length - 1].i], text: textOf(pre), gone: pre, L, R: restartGone[0], leave,
-                a: L ? Math.max(lo, Math.min(lo + leave / 2, pre[0].start)) : sourceIn, b: joint, pinB: true, jointB: joint, spanA: [lo, pre[0].start], spanB: [joint, joint],
+                a: L ? Math.max(lo, Math.min(la + leave / 2, pre[0].start)) : sourceIn, b: joint, pinB: true, jointB: joint, spanA: [lo, pre[0].start], spanB: [joint, joint],
               });
               const rest = gone.filter((w) => w.i >= restartGone[0].i);
               const restSpecs = [...new Set(rest.map((w) => cutAt.get(w.i)))];
@@ -3110,7 +3132,7 @@
             ...(paced.why && leave === fallback ? { paced: paced.why } : {}),
             // A word cut is at least MIN_WORD_CUT wide around its words (a
             // 20 ms "uh" timed at its onset), within the words either side.
-            a: L ? Math.max(lo, Math.min(lo + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
+            a: L ? Math.max(lo, Math.min(la + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
             b: R ? Math.min(hi, Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end, (gone[0].start + gone[gone.length - 1].end) / 2 + MIN_WORD_CUT / 2)) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
@@ -3132,12 +3154,12 @@
         if (!asked && gap >= deadAir && voiced >= 0.05 && voiced < BLIP_SOUND) {
           plan.push({
             asked: false, kind: "pause", reason: `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
-            parts: null, exact: !!o.exact, a: lo + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
+            parts: null, exact: !!o.exact, a: la + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
-          let [pa, pb] = [L ? lo + (R ? leave / 2 : leave) : sourceIn, R ? hi - (L ? leave / 2 : leave) : sourceOut];
+          let [pa, pb] = [L ? la + (R ? leave / 2 : leave) : sourceIn, R ? hi - (L ? leave / 2 : leave) : sourceOut];
           // A word that sounds past its transcript time (or before it) holds
           // no edge there: the edge moves onto the measured quiet inside the
           // gap, leaving more air on that side (w234: "action | day", a
@@ -3152,6 +3174,8 @@
             const [sa, sb] = [slid(pa, 1), slid(pb, -1)];
             if (sa !== null && sb !== null && sb - sa >= 0.08 && (sa > pa + 1e-6 || sb < pb - 1e-6)) [pa, pb] = [Math.max(pa, sa), Math.min(pb, sb)];
           }
+          // A release that fills the gap leaves nothing to trim.
+          if (L && R && pb - pa < 0.04) { shorter.push(gap); return; }
           plan.push({
             asked: !!asked,
             kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,

@@ -1664,6 +1664,84 @@ pub fn splits_word<'a>(clip: &Clip<'a>, x: f64, cut: (f64, f64)) -> Option<&'a W
             && !(w.start >= cut.0 - 0.02 && w.end <= cut.1 + 0.02)
     })
 }
+/// How far past a word's timed end its release may still sound: a stop's
+/// burst after its closure ("trick." ends on a "k"), a vowel's decay.
+pub const RELEASE_REACH: f64 = 0.15;
+/// Quiet this long after a word's sound ends it (a stop's closure is shorter).
+pub const RELEASE_GAP: f64 = 0.06;
+/// A step this much (dB, by peak) over the low between an edge and it is a
+/// release the edge cut off (w241: the edge sat in the "k"'s closure and
+/// the burst after it went with the cut).
+pub const RELEASE_RISE_DB: f64 = 6.;
+/// Where a word that ends at `end` (source seconds) stops sounding,
+/// measured on the sound, not the word's time: past its release and decay,
+/// up to `RELEASE_REACH` and never past `limit` (the next word's start).
+/// Quiet `RELEASE_GAP` long ends it.
+pub fn release_end(levels: &Levels, quiet: &[bool], end: f64, limit: f64) -> f64 {
+    if levels.rms.is_empty() || limit <= end {
+        return end;
+    }
+    let stop = (end + RELEASE_REACH).min(limit);
+    let (mut last, mut run) = (end, 0.);
+    let mut i = levels.index(end.max(0.));
+    while (i as f64) * levels.step < stop - 1e-9 && i < levels.rms.len() {
+        if quiet.get(i).copied().unwrap_or(true) {
+            run += levels.step;
+            if run >= RELEASE_GAP - 1e-9 {
+                break;
+            }
+        } else {
+            run = 0.;
+            last = ((i + 1) as f64 * levels.step).min(stop);
+        }
+        i += 1;
+    }
+    last.max(end)
+}
+/// Whether an out edge at `edge` (source seconds) cuts off the release of
+/// the word before it: sound past the edge, before the word's sound ends
+/// (`release_end`), rises `RELEASE_RISE_DB` over the low between them (a
+/// stop's burst after its closure).
+pub fn cuts_release(levels: &Levels, quiet: &[bool], edge: f64, word_end: f64, limit: f64) -> bool {
+    if levels.rms.is_empty() || edge < word_end - 0.04 || edge > word_end + RELEASE_REACH {
+        return false;
+    }
+    let tail = release_end(levels, quiet, word_end, limit);
+    if edge >= tail - levels.step / 2. {
+        return false;
+    }
+    let peak = |i: usize| db(f64::from(levels.peak.get(i).copied().unwrap_or(0.)));
+    let (i0, i1) = (levels.index(edge.max(0.)), levels.index((tail - 1e-6).max(0.)));
+    let mut low = peak(i0);
+    for i in i0..=i1 {
+        let d = peak(i);
+        if !quiet.get(i).copied().unwrap_or(true) && d - low >= RELEASE_RISE_DB {
+            return true;
+        }
+        low = low.min(d);
+    }
+    false
+}
+impl Clip<'_> {
+    /// The release end (source seconds) of the spoken word that ends at
+    /// `kept` (composition seconds), and the word: an out edge after it
+    /// never sits before it.
+    fn release_of(&self, kept: f64) -> Option<(f64, &Word)> {
+        let k = (self.source)(kept);
+        let w = self
+            .words
+            .iter()
+            .filter(|w| spoken(w) && (w.end - k).abs() <= 0.03)
+            .min_by(|a, b| (a.end - k).abs().total_cmp(&(b.end - k).abs()))?;
+        let next = self
+            .words
+            .iter()
+            .filter(|x| spoken(x) && x.start >= w.end - 1e-6)
+            .map(|x| x.start)
+            .fold(f64::INFINITY, f64::min);
+        Some((release_end(self.levels, self.quiet, w.end, next), w))
+    }
+}
 /// The gate on one cut edge (composition seconds): `out` for an edge where
 /// a kept piece ends (a range's start), else where one begins.
 pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
@@ -1690,7 +1768,12 @@ pub fn onto_dip(
     named: Option<f64>,
     kept: Option<f64>,
 ) -> Option<(f64, f64, f64)> {
-    let (n, k) = (named?, kept?);
+    let (n, mut k) = (named?, kept?);
+    // Never back into the kept word's release (w241).
+    if out && let Some((tail, _)) = clip.release_of(k) {
+        let rate = ((clip.source)(clip.from + 1.) - (clip.source)(clip.from)).abs().max(1e-6);
+        k = k.max(k + (tail - (clip.source)(k)) / rate).min(n.max(k));
+    }
     let (lo, hi) = if out { (k, n) } else { (n, k) };
     // An edge already on quiet is where it should be.
     if clip.quiet_at((clip.source)(at)) {
@@ -1763,6 +1846,30 @@ pub fn place_edge_within(
     let half = clip.levels.step / 2.;
     if s <= half || (!clip.levels.rms.is_empty() && s >= clip.levels.duration() - half) {
         return Placed::Kept;
+    }
+    // An out edge never sits in the release of the kept word before it
+    // (w241: on the quiet of a "k"'s closure, it cut the burst after it):
+    // it moves to the first frame past the word's measured sound, within
+    // the words the cut names.
+    if out
+        && let Some(k) = kept
+        && let Some((tail, w)) = clip.release_of(k)
+        && s < tail - 1e-6
+        && s >= w.end - 0.04
+    {
+        let rate = ((clip.source)(clip.from + 1.) - (clip.source)(clip.from)).abs().max(1e-6);
+        let want = at + (tail - s) / rate;
+        let frame = 1. / clip.fps;
+        let mut to = clip.from + ((want - clip.from) * clip.fps - 1e-6).ceil() * frame;
+        if let Some(n) = limit {
+            to = to.min(n.max(at));
+        }
+        if to > at + 1e-6 && to <= clip.end + 1e-6 {
+            return Placed::Snapped {
+                to: r3(to),
+                word: format!("past the release of “{}” (its sound ends {:.2} s after its time)", w.text.trim(), tail - w.end),
+            };
+        }
     }
     let Some(word) = clip.sounding(s) else {
         return Placed::Kept;
@@ -2206,6 +2313,18 @@ impl Side<'_> {
             .find(|w| spoken(w) && w.start + 0.02 < self.edge && self.edge < w.end - 0.02)
             .filter(|_| !quiet(self.edge))
     }
+    /// The word before an out edge whose release the edge cuts off (a
+    /// stop's burst after its closure), by the sound, not the word's time.
+    fn release_clipped(&self) -> Option<&Word> {
+        let w = *self.played(false).first()?;
+        let next = self
+            .words
+            .iter()
+            .filter(|x| spoken(x) && x.start >= w.end - 1e-6)
+            .map(|x| x.start)
+            .fold(f64::INFINITY, f64::min);
+        cuts_release(self.levels, self.quiet, self.edge, w.end, next).then_some(w)
+    }
     /// Spoken words played before the edge (out) or after it (in), nearest first.
     fn played(&self, ahead: bool) -> Vec<&Word> {
         let mut ws: Vec<&Word> = self
@@ -2516,7 +2635,7 @@ pub fn join_in_mix(out: &Side, into: &Side, gain_db: [f64; 2]) -> Value {
             doubled = Some(format!("{} ‖ {}", a.text.trim(), b.text.trim()));
         }
     }
-    let clip_out = out.clipped();
+    let clip_out = out.clipped().or_else(|| out.release_clipped());
     let clip_in = into.clipped();
     let voice_in = next
         .first()

@@ -3434,3 +3434,19 @@ fn held_cuts_apply_and_dismiss_in_their_own_composition() {
     assert_eq!(r["dismissed"]["dismissed"].as_array().map(Vec::len), Some(1), "{r}");
     assert_eq!(r["left"], 0, "{r}");
 }
+
+/// w241: a kept word's release is measured on the sound. "trick." is timed
+/// to 2.00 s, its voice runs to 2.03, its "k" closes until 2.08 and bursts
+/// to 2.12: the pause after it starts past the burst (the edge used to sit
+/// in the closure's quiet and cut the "k"), and the sentences keep at least
+/// 0.15 s of air between them.
+#[test]
+fn a_pause_never_cuts_a_words_release_and_sentences_keep_their_air() {
+    let words = json!([{"text":"That's","start":1.0,"end":1.3},{"text":"the","start":1.32,"end":1.45},{"text":"whole","start":1.47,"end":1.7},
+        {"text":"trick.","start":1.72,"end":2.0},{"text":"And","start":4.4,"end":4.6},{"text":"I","start":4.65,"end":4.75},{"text":"know.","start":4.8,"end":5.2}]);
+    let f = measured(Heard { voice: vec![(1.0, 1.3, -20.), (1.32, 1.45, -20.), (1.47, 1.7, -20.), (1.72, 2.03, -20.), (2.08, 2.12, -28.), (4.4, 4.6, -20.), (4.65, 4.75, -20.), (4.8, 5.2, -20.)] });
+    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, punchIn: false, minPiece: false });");
+    let pause = ranges(&r).into_iter().find(|x| x["kind"] == "pause" && num(&x["source"][0]) > 1.9 && num(&x["source"][1]) < 4.5).unwrap_or_else(|| panic!("{r}"));
+    assert!(num(&pause["source"][0]) >= 2.12, "the cut starts past the burst: {pause}");
+    assert!(num(&pause["left"]) >= 0.14 && num(&pause["leave"]) >= 0.15, "air between the sentences (~0.15 s, on frames): {pause}");
+}
