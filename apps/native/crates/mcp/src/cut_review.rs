@@ -661,9 +661,9 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
     for (holder, mut group, edge) in groups {
         let l = &layers[holder];
         group.sort_by(|(_, a), (_, b)| {
-            let key = |r: &Value| (r["at"].as_u64().unwrap_or(u64::MAX), r["source"][0].as_f64().unwrap_or(0.));
+            let key = |r: &Value| (r["at"].as_f64().unwrap_or(f64::INFINITY), r["source"][0].as_f64().unwrap_or(0.));
             let (ka, kb) = (key(a), key(b));
-            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+            ka.0.total_cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
         });
         let span = |r: &Value| (r["source"][0].as_f64().unwrap_or(f64::NAN), r["source"][1].as_f64().unwrap_or(f64::NAN));
         let (lo, hi) = group

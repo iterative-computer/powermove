@@ -4096,3 +4096,24 @@ fn locate_runs_through_run_script() {
     assert_eq!(r["a"]["asset"], "a", "{r}");
     assert_eq!(r["b"]["offset"], 69.83, "{r}");
 }
+
+/// The energy guard (w246): a word timed before it sounds ("Okay" at 2.0–2.2
+/// while its voice is at 2.55–2.70) leaves speaking-level sound in the gap
+/// after its time. The pause cut there never takes that sound: it trims the
+/// quiet on one side of it and says the sound stays.
+#[test]
+fn a_pause_cut_never_takes_speaking_level_sound() {
+    let w = [("guess.", 1.0, 1.9), ("Okay,", 2.0, 2.2), ("bye.", 3.6, 3.9)];
+    let voice = vec![(1.0, 1.9, -20.), (2.0, 2.2, -22.), (2.55, 2.70, -18.), (3.6, 3.9, -20.)];
+    let words = json!(w.iter().map(|(t, s, e)| json!({"text":t,"start":s,"end":e})).collect::<Vec<_>>());
+    let f = measured(Heard { voice });
+    let r = tighten(&f, &words, ", deadAir: 0.3");
+    let cut = ranges(&r);
+    for x in &cut {
+        let (a, b) = (num(&x["source"][0]), num(&x["source"][1]));
+        assert!(b <= 2.55 || a >= 2.70, "a pause cut takes the sound at 2.55–2.70: {x}");
+    }
+    let beside: Vec<&Value> = cut.iter().filter(|x| num(&x["source"][0]) >= 2.2 && num(&x["source"][1]) <= 3.6).collect();
+    assert_eq!(beside.len(), 1, "{r}");
+    assert!(beside[0]["reason"].as_str().unwrap().contains("which stays"), "{r}");
+}
