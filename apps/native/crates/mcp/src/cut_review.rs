@@ -737,6 +737,103 @@ pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
     Ok((next, json!({"kept": kept})))
 }
 
+/// `edit_video` record_cut: describes a cut made by hand (split, trim,
+/// ripple) at the join where clip `layerId` begins, so it is reviewed and
+/// restorable like any other. The removed source is read from the pieces
+/// either side: the one ending at the join plays the same media up to where
+/// the removed part began. A join already recorded is described again.
+pub(crate) fn record(p: &Value, a: &Value, fps: f64, now: u64) -> Result<(Value, Value)> {
+    let id = a["layerId"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("record_cut needs layerId: the clip that begins at the join."))?;
+    let layers = p["layers"].as_array().cloned().unwrap_or_default();
+    let into = layers
+        .iter()
+        .find(|l| l["id"] == id)
+        .ok_or_else(|| Error::invalid(format!("No clip {id} in this composition.")))?;
+    let asset = into["d"]["asset"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("record_cut records a cut in a video or audio clip."))?;
+    let half = 0.5 / fps.max(1.);
+    let at = from_of(into);
+    let rate = rate_of(into);
+    let out = layers
+        .iter()
+        .filter(|l| l["id"] != id && l["d"]["asset"] == asset && l["type"] == into["type"])
+        .filter(|l| (end_of(l) - at).abs() <= half)
+        .min_by(|x, y| {
+            let gap = |l: &Value| (trim_of(into) - (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate_of(l))).abs();
+            gap(x).total_cmp(&gap(y))
+        })
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "No clip of the same media ends where {id} begins ({at:.3} s): record_cut describes the join a hand cut left."
+            ))
+        })?;
+    let out_end = trim_of(out) + out["dur"].as_f64().unwrap_or(0.) * rate_of(out);
+    let in_start = trim_of(into);
+    if (rate_of(out) - rate).abs() > EPS || in_start - out_end < half * rate {
+        return Err(Error::invalid(format!(
+            "Nothing was removed at this join: the clip before plays its media to {out_end:.3} s and {id} picks up at {in_start:.3} s. record_cut describes a join where media was left out."
+        )));
+    }
+    let note = &a["notes"][0];
+    let kind = note["kind"].as_str().unwrap_or("other");
+    if !KINDS.contains(&kind) {
+        return Err(Error::invalid(format!("kind is one of {}.", KINDS.join(", "))));
+    }
+    let reason = note["reason"].as_str().unwrap_or("").trim();
+    if reason.is_empty() {
+        return Err(Error::invalid("Say why in reason: one line the person reads when reviewing the cut."));
+    }
+    let check = note["check"].as_str();
+    if check.is_some_and(|c| !CHECKS.contains(&c)) {
+        return Err(Error::invalid(format!("check is one of {}.", CHECKS.join(", "))));
+    }
+    let source = (round6(out_end), round6(in_start));
+    let mut next = p.clone();
+    let mut cut_id = None;
+    // The clip and any linked piece of the same media beginning at the join.
+    for l in next["layers"].as_array_mut().unwrap() {
+        if l["d"]["asset"] != asset || (from_of(l) - at).abs() > half || (trim_of(l) - in_start).abs() > SAME {
+            continue;
+        }
+        if !l["cuts"].is_array() {
+            l["cuts"] = json!([]);
+        }
+        let cuts = l["cuts"].as_array_mut().unwrap();
+        let same = |r: &Value| {
+            r["edge"] == "in"
+                && r["source"][0].as_f64().is_some_and(|x| (x - source.0).abs() < SAME)
+                && r["source"][1].as_f64().is_some_and(|x| (x - source.1).abs() < SAME)
+        };
+        let record = match cuts.iter_mut().find(|r| same(r)) {
+            Some(r) => r,
+            None => {
+                cuts.push(json!({
+                    "id": cut_id.clone().unwrap_or_else(|| pm_kernel::new_id("cut")),
+                    "edge": "in",
+                    "source": [source.0, source.1],
+                    "length": round6((source.1 - source.0) / rate),
+                    "at": now,
+                    "state": null,
+                }));
+                cuts.last_mut().unwrap()
+            }
+        };
+        record["kind"] = json!(kind);
+        record["reason"] = json!(reason);
+        record["words"] = json!(note["words"].as_str().unwrap_or(""));
+        record["check"] = json!(check);
+        cut_id.get_or_insert_with(|| record["id"].as_str().unwrap_or_default().to_owned());
+    }
+    let cut_id = cut_id.unwrap_or_default();
+    Ok((
+        next,
+        json!({"cutId": cut_id, "at": round6(at), "source": [source.0, source.1], "length": round6((source.1 - source.0) / rate)}),
+    ))
+}
+
 /// The write that takes `p` to `after`.
 pub(crate) fn body(p: &Value, after: &Value) -> Result<pm_kernel::WriteBody> {
     media::body(p, after)

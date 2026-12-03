@@ -29,6 +29,7 @@ pub fn describe(a: &Value) -> String {
         "cut" => "Cut ranges",
         "restore_cut" => "Restore cut",
         "keep_cuts" => "Keep cuts",
+        "record_cut" => "Record cut",
         other => other,
     };
     let target = a["layerId"]
@@ -216,9 +217,14 @@ pub fn plan(
             .duration
             .or_else(|| p["assets"][asset]["dur"].as_f64())
     };
-    if op == "restore_cut" || op == "keep_cuts" {
+    if op == "restore_cut" || op == "keep_cuts" || op == "record_cut" {
         let (after, clip) = if op == "restore_cut" {
             crate::cut_review::restore(p, a, fps, comp_dur)?
+        } else if op == "record_cut" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            crate::cut_review::record(p, a, fps, now)?
         } else {
             crate::cut_review::keep(p, a)?
         };

@@ -1119,6 +1119,16 @@
           id: c.id, kind: c.kind, reason: c.reason ?? "", words: c.words ?? "", check: c.check ?? null,
           time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId, kept: c.state === "kept",
         })),
+        record: async (cut) => {
+          if (!isObj(cut) || typeof cut.at !== "number") fail("pm.cuts.record({ at, kind, reason }): at is the join's composition time.");
+          if (typeof cut.reason !== "string" || !cut.reason.trim()) fail("pm.cuts.record: say why in reason, one line the person reads.");
+          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const starts = strips().filter((x) => x.assetId && Math.abs(x.from - cut.at) <= 0.5 / fps);
+          const clip = cut.clip ?? (starts.find((x) => x.type === "video") ?? starts[0])?.id
+            ?? fail(`No clip begins at ${cut.at} s. pm.cuts.record describes the join a split, trim or ripple left: give the time where the later piece begins.`);
+          const note = { kind: cut.kind ?? "other", reason: cut.reason, ...(cut.words !== undefined ? { words: cut.words } : {}), ...(cut.check !== undefined ? { check: cut.check } : {}) };
+          return video({ operation: "record_cut", layerId: clip, notes: [note] }).cutId;
+        },
         restore: async (id) => {
           if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");
           const r = video({ operation: "restore_cut", cutId: id });
@@ -1614,6 +1624,7 @@
     "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.words": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
+    "cuts.record": [{ cut: { clip: "layer" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
     "extensions.updateSvg": ["layer:layer"],
     "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"],

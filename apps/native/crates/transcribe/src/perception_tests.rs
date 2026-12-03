@@ -401,3 +401,67 @@ fn word_timings_that_run_over_quiet_come_in_to_the_sound() {
         "{g:?}"
     );
 }
+
+#[test]
+fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
+    // "the" then a breath that the out edge splits; after the cut a mouth
+    // click, then "cat" said 6 dB louder.
+    let mut pcm = sound(5., &[(0.5, 1.0, "voice"), (3.0, 3.5, "voice")]);
+    let at = |t: f64| (t * RATE) as usize;
+    let mut seed = 11u32;
+    for v in &mut pcm[at(1.05)..at(1.35)] {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        *v += (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) as f32 * 0.02;
+    }
+    for v in &mut pcm[at(3.0)..at(3.5)] {
+        *v *= 2.;
+    }
+    pcm[at(2.95)] = 0.6;
+    let (levels, room, quiet) = read(&pcm);
+    let words = [w("the", 0.5, 1.0), w("cat", 3.0, 3.5)];
+    let side = |edge: f64| Side {
+        words: &words,
+        levels: &levels,
+        room: &room,
+        quiet: &quiet,
+        edge,
+        rate: 1.,
+    };
+    let j = join(&side(1.2), &side(2.9));
+    let a = &j["audio"];
+    assert_eq!(a["envelopeDb"]["out"].as_array().unwrap().len(), 6, "{a}");
+    assert_eq!(a["envelopeDb"]["in"].as_array().unwrap().len(), 6, "{a}");
+    // The envelope reads the breath at the cut and the voice 0.1 s after it.
+    let out_last = a["envelopeDb"]["out"][5].as_f64().unwrap();
+    let in_late = a["envelopeDb"]["in"][3].as_f64().unwrap();
+    assert!(out_last < room.sound_db && out_last > room.room_db + 8., "{a}");
+    assert!(in_late > room.sound_db, "{a}");
+    assert_eq!(a["voiceEnds"], "low sound", "{a}");
+    assert_eq!(a["voiceStarts"], "clean", "{a}");
+    assert_eq!(a["breaths"][0]["side"], "out", "{a}");
+    assert_eq!(a["breaths"][0]["touchesCut"], true, "{a}");
+    assert_eq!(a["clicks"][0]["side"], "in", "{a}");
+    assert!((a["clicks"][0]["at"].as_f64().unwrap() - 0.05).abs() <= 0.02, "{a}");
+    let jump = a["levelJumpDb"].as_f64().unwrap();
+    assert!((jump - 6.).abs() <= 1., "{a}");
+    assert_eq!(a["clean"], false);
+    let problems: Vec<&str> = j["problems"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(problems.contains(&"the cut splits a breath"), "{problems:?}");
+    assert!(problems.iter().any(|p| p.starts_with("a click 0.0") && p.ends_with("after the cut")), "{problems:?}");
+    assert!(problems.iter().any(|p| p.contains("dB louder after the cut")), "{problems:?}");
+    // A clean join between two even reads says so.
+    let even = sound(5., &[(0.5, 1.0, "voice"), (3.0, 3.5, "voice")]);
+    let (levels, room, quiet) = read(&even);
+    let side = |edge: f64| Side {
+        words: &words,
+        levels: &levels,
+        room: &room,
+        quiet: &quiet,
+        edge,
+        rate: 1.,
+    };
+    let j = join(&side(1.15), &side(2.9));
+    assert_eq!(j["audio"]["clean"], true, "{j}");
+    assert_eq!(j["audio"]["voiceEnds"], "clean", "{j}");
+    assert!(j["audio"]["levelJumpDb"].as_f64().unwrap().abs() < 1., "{j}");
+}

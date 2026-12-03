@@ -135,6 +135,8 @@ declare namespace pm {
   namespace cuts {
     /** Every recorded cut, in time order: kind, reason, words removed, check, where its join is now, and whether the person kept it. */
     function list(): Promise<Cut[]>;
+    /** Describe a cut you made by hand (split, trim, ripple) so the person can review and restore it like any other: `at` is the join's composition time (where the later piece begins); the removed media is read from the pieces either side. Recording a join again revises its description. Returns the cut's id. */
+    function record(cut: { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }): Promise<CutId>;
     /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
     function restore(id: CutId): Promise<Restored>;
   }
@@ -582,6 +584,25 @@ interface Join {
   /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
   doubled: string | null;
   problems: string[];
+  /** What the join sounds like, to judge it without hearing it (null when the sound can't be read). Its problems are in `problems` too. */
+  audio: JoinAudio | null;
+}
+/** A join's sound: levels are dBFS, times composition seconds from the cut (negative before it). */
+interface JoinAudio {
+  /** Loudness every `step` s for 0.3 s either side: `out` ends at the cut, `in` starts there (null past the file's ends). Room tone sits near the low end, speech near the top. */
+  envelopeDb: { step: Seconds; out: (number | null)[]; in: (number | null)[] };
+  /** The last and first 40 ms at the cut: "clean" (room tone), "low sound" (a breath or tail), "sounding" (speaking level). */
+  voiceEnds: "clean" | "low sound" | "sounding" | "no sound";
+  voiceStarts: "clean" | "low sound" | "sounding" | "no sound";
+  /** Sound over the room but under speaking level, 0.1 s or more, with no word on it; touchesCut: the cut splits it. */
+  breaths: { side: "out" | "in"; start: Seconds; end: Seconds; touchesCut: boolean }[];
+  /** Short transients standing far over their own level while the voice is quiet (mouth clicks, bumps). */
+  clicks: { side: "out" | "in"; at: Seconds; peakDb: number }[];
+  /** The speech level after the cut minus before it (within 1.5 s): ±4 dB or more is heard as a jump. */
+  levelJumpDb: number | null;
+  /** The level just after the cut minus just before it (40 ms each). */
+  edgeJumpDb: number | null;
+  clean: boolean;
 }
 type CutId = string;
 type CutKind = "pause" | "filler" | "retake" | "aside" | "other";

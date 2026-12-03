@@ -1061,8 +1061,184 @@ impl Side<'_> {
         ws
     }
 }
+/// How far either side of a join its sound is summarised, in composition seconds.
+pub const HEARD_SPAN: f64 = 0.3;
+/// The steps of a join's loudness envelope, in composition seconds.
+pub const HEARD_STEP: f64 = 0.05;
+impl Side<'_> {
+    /// Source seconds `d` composition seconds before (out) or after (in) the edge.
+    fn at(&self, ahead: bool, d: f64) -> f64 {
+        if ahead {
+            self.edge + d * self.rate
+        } else {
+            self.edge - d * self.rate
+        }
+    }
+    /// Steps between composition offsets `a` and `b` from the edge (a < b).
+    fn steps(&self, ahead: bool, a: f64, b: f64) -> std::ops::Range<usize> {
+        let (x, y) = if ahead {
+            (self.at(true, a), self.at(true, b))
+        } else {
+            (self.at(false, b), self.at(false, a))
+        };
+        let end = self.levels.rms.len();
+        if y <= 0. || x >= self.levels.duration() {
+            return 0..0;
+        }
+        let i = ((x.max(0.) / self.levels.step).floor() as usize).min(end);
+        let j = ((y / self.levels.step).ceil() as usize).clamp(i, end);
+        i..j
+    }
+    /// The level (RMS power mean, dBFS) of those steps; none outside the file.
+    fn level(&self, ahead: bool, a: f64, b: f64) -> Option<f64> {
+        let r = self.steps(ahead, a, b);
+        if r.is_empty() {
+            return None;
+        }
+        let n = r.len() as f64;
+        let power: f64 = self.levels.rms[r].iter().map(|v| f64::from(*v).powi(2)).sum();
+        Some(db((power / n).sqrt()))
+    }
+    /// Where the speech on this side sits (85th percentile of its speaking
+    /// steps within 1.5 s), dBFS.
+    fn speech_level(&self, ahead: bool) -> Option<f64> {
+        let mut s: Vec<f64> = self
+            .steps(ahead, 0., 1.5)
+            .map(|i| self.levels.db_at(i))
+            .filter(|d| *d >= self.room.sound_db)
+            .collect();
+        if s.len() < 5 {
+            return None;
+        }
+        s.sort_by(f64::total_cmp);
+        Some(s[(s.len() as f64 * 0.85) as usize])
+    }
+    /// Composition offset of step `i` from the edge (negative before it).
+    fn offset(&self, i: usize) -> f64 {
+        let t = (i as f64 + 0.5) * self.levels.step;
+        (t - self.edge) / self.rate
+    }
+    fn covered(&self, i: usize) -> bool {
+        let (a, b) = (i as f64 * self.levels.step, (i + 1) as f64 * self.levels.step);
+        self.words.iter().any(|w| spoken(w) && w.start < b && a < w.end)
+    }
+}
+/// What a join sounds like, for a model that can't hear it: the loudness
+/// envelope [`HEARD_SPAN`] either side, whether the voice stops and starts
+/// cleanly, breaths and clicks near the cut, and the jump in level across it.
+fn heard(out: &Side, into: &Side) -> (Value, Vec<String>) {
+    if out.levels.rms.is_empty() || into.levels.rms.is_empty() {
+        return (Value::Null, vec![]);
+    }
+    let n = (HEARD_SPAN / HEARD_STEP).round() as usize;
+    let envelope = |s: &Side, ahead: bool| -> Vec<Value> {
+        let mut v: Vec<Value> = (0..n)
+            .map(|k| {
+                let (a, b) = (k as f64 * HEARD_STEP, (k + 1) as f64 * HEARD_STEP);
+                s.level(ahead, a, b).map_or(Value::Null, |d| json!(d.round()))
+            })
+            .collect();
+        if !ahead {
+            v.reverse();
+        }
+        v
+    };
+    // The voice at the cut: the last (or first) 40 ms.
+    let edge_state = |s: &Side, ahead: bool| -> (&'static str, Option<f64>) {
+        let Some(d) = s.level(ahead, 0., 0.04) else {
+            return ("no sound", None);
+        };
+        let state = if d >= s.room.sound_db {
+            "sounding"
+        } else if d >= s.room.room_db + 8. {
+            "low sound"
+        } else {
+            "clean"
+        };
+        (state, Some(d))
+    };
+    let (ends, out_db) = edge_state(out, false);
+    let (starts, in_db) = edge_state(into, true);
+    // Breaths: 0.1 s or more over the room but under speaking level, with
+    // no word on it. Clicks: a step whose peak stands far over its own level
+    // and the room while the voice is quiet.
+    let mut breaths = vec![];
+    let mut clicks = vec![];
+    let mut problems = vec![];
+    for (s, ahead, side) in [(out, false, "out"), (into, true, "in")] {
+        let r = s.steps(ahead, 0., HEARD_SPAN + 0.2);
+        let mut run: Option<(usize, usize)> = None;
+        let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
+            if let Some((a, b)) = run.take() {
+                let secs = (b - a) as f64 * s.levels.step / s.rate;
+                if secs >= 0.1 {
+                    let (x, y) = (s.offset(a) - 0.01 / s.rate, s.offset(b - 1) + 0.01 / s.rate);
+                    let touches = (if ahead { x } else { -y }) <= s.levels.step / s.rate;
+                    breaths.push(json!({"side": side, "start": r2(x), "end": r2(y), "touchesCut": touches}));
+                }
+            }
+        };
+        for i in r {
+            let d = s.levels.db_at(i);
+            let breathy = d >= s.room.room_db + 8. && d < s.room.sound_db && !s.covered(i);
+            if breathy {
+                run = Some(run.map_or((i, i + 1), |(a, _)| (a, i + 1)));
+            } else {
+                close(&mut run, &mut breaths);
+            }
+            let peak = db(f64::from(s.levels.peak[i]));
+            if d < s.room.sound_db && peak >= s.room.room_db + 30. && peak - d >= 15. {
+                let at = s.offset(i);
+                if at.abs() <= HEARD_SPAN {
+                    clicks.push(json!({"side": side, "at": r2(at), "peakDb": peak.round()}));
+                }
+            }
+        }
+        close(&mut run, &mut breaths);
+    }
+    let level_jump = match (out.speech_level(false), into.speech_level(true)) {
+        (Some(a), Some(b)) => Some(r1(b - a)),
+        _ => None,
+    };
+    let edge_jump = out_db.zip(in_db).map(|(a, b)| r1(b - a));
+    if let Some(j) = level_jump.filter(|j| j.abs() >= 4.) {
+        problems.push(format!(
+            "the voice is {:.1} dB {} after the cut",
+            j.abs(),
+            if j > 0. { "louder" } else { "quieter" }
+        ));
+    }
+    if breaths.iter().any(|b| b["touchesCut"] == true) {
+        problems.push("the cut splits a breath".into());
+    }
+    for c in &clicks {
+        problems.push(format!(
+            "a click {:.2} s {} the cut",
+            c["at"].as_f64().unwrap_or(0.).abs(),
+            if c["side"] == "out" { "before" } else { "after" }
+        ));
+    }
+    if ends == "sounding" && starts != "sounding" {
+        problems.push("sound stops abruptly at the cut".into());
+    }
+    let audio = json!({
+        "envelopeDb": {"step": HEARD_STEP, "out": envelope(out, false), "in": envelope(into, true)},
+        "voiceEnds": ends,
+        "voiceStarts": starts,
+        "breaths": breaths,
+        "clicks": clicks,
+        "levelJumpDb": level_jump,
+        "edgeJumpDb": edge_jump,
+        "clean": problems.is_empty(),
+    });
+    (audio, problems)
+}
+fn r1(v: f64) -> f64 {
+    (v * 10.).round() / 10.
+}
 /// A join as heard: the quiet it plays, an edge in a sounding word, the
-/// voice's entry after the cut, and words said on both sides of it.
+/// voice's entry after the cut, words said on both sides of it, and what it
+/// sounds like (`audio`, see [`heard`]).
 pub fn join(out: &Side, into: &Side) -> Value {
     let after = r2(out.air(false));
     let before = r2(into.air(true));
@@ -1123,6 +1299,8 @@ pub fn join(out: &Side, into: &Side) -> Value {
     if let Some(d) = &doubled {
         problems.push(format!("plays “{d}” on both sides"));
     }
+    let (audio, heard_problems) = heard(out, into);
+    problems.extend(heard_problems);
     json!({
         "pause": r2(after + before), "airAfter": after, "airBefore": before,
         "outWords": quote(&tail), "inWords": quote(&head),
@@ -1133,6 +1311,7 @@ pub fn join(out: &Side, into: &Side) -> Value {
         "voiceIn": voice_in,
         "doubled": doubled,
         "problems": problems,
+        "audio": audio,
     })
 }
 

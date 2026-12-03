@@ -2917,6 +2917,57 @@ mod tests {
         assert_eq!(result(&off)["value"], Value::Null, "{off}");
     }
 
+    /// A cut made by hand (split, trim, move) is recorded with its kind and
+    /// reason, listed like any other, revised by recording it again, and
+    /// restored.
+    #[test]
+    fn a_hand_cut_is_recorded_listed_revised_and_restored() {
+        let (f, _) = talking();
+        let mut session = f.session("project");
+        let placed = session.call(
+            "apply_commands",
+            json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+        );
+        assert_eq!(placed["isError"], false, "{placed}");
+        let cut = session.call(
+            script::TOOL,
+            json!({"script":"const v = pm.ids.layer('voice');
+const tail = await pm.timeline.split(v, 4);
+await pm.timeline.trim(tail, { start: 5 });
+await pm.timeline.move(tail, { at: 4 });
+const id = await pm.cuts.record({ at: 4, kind: 'filler', reason: 'An um between the two thoughts.', words: 'um' });
+const again = await pm.cuts.record({ at: 4, kind: 'retake', reason: 'The first try at the line.' });
+return { same: id === again, cuts: await pm.cuts.list() };"}),
+        );
+        assert_eq!(cut["isError"], false, "{cut}");
+        let out = result(&cut)["value"].clone();
+        assert_eq!(out["same"], true, "{out}");
+        let cuts = out["cuts"].as_array().unwrap();
+        assert_eq!(cuts.len(), 1, "{out}");
+        assert_eq!(cuts[0]["kind"], "retake", "{out}");
+        assert_eq!(cuts[0]["reason"], "The first try at the line.", "{out}");
+        assert_eq!(cuts[0]["source"], json!([4, 5]), "{out}");
+        assert_eq!(cuts[0]["time"], 4, "{out}");
+        let restored = session.call(
+            script::TOOL,
+            json!({"script":"const [c] = await pm.cuts.list();
+const r = await pm.cuts.restore(c.id);
+return { seconds: r.seconds, left: (await pm.cuts.list()).length };"}),
+        );
+        assert_eq!(restored["isError"], false, "{restored}");
+        assert_eq!(result(&restored)["value"], json!({"seconds": 1, "left": 0}), "{restored}");
+        // A join where nothing was left out has nothing to record.
+        let none = session.call(
+            script::TOOL,
+            json!({"script":"const v = (await pm.layers.list()).find((l) => l.type === 'video')!;
+await pm.timeline.split(v.id, 2);
+return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
+        );
+        assert_eq!(none["isError"], true, "{none}");
+        assert!(result(&none)["error"].as_str().unwrap().contains("Nothing was removed"), "{none}");
+    }
+
     /// A host with no window lists the commands a script runs.
     #[test]
     fn list_commands_answers_headless_with_the_script_commands() {
