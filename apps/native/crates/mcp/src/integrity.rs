@@ -50,6 +50,12 @@ fn clips(doc: &Value) -> Vec<Clip> {
             if !matches!(kind, "video" | "audio") || l["group"].is_string() {
                 return None;
             }
+            // A backdrop (a muted copy of a clip playing under it, as the
+            // blurred fill behind a fitted shot: w263) is the clip's, not a
+            // clip of the programme: it follows its clip after the edit.
+            if l["d"]["backdrop"].is_string() {
+                return None;
+            }
             let asset = l["d"]["asset"].as_str().filter(|a| !a.is_empty())?;
             let from = l["from"].as_f64()?;
             let end = from + l["dur"].as_f64()?;
@@ -338,6 +344,18 @@ mod tests {
         // Frames summed in seconds meet within float noise: not a gap.
         let exact = json!({"layers": [clip("La", 0., 1001. / 30000. * 798.), clip("Lb", 798. * 1001. / 30000. + 1e-13, 2.)]});
         assert!(broken(&before, &exact, &HashSet::new(), 29.97).is_empty());
+    }
+
+    #[test]
+    fn a_backdrop_under_its_clip_is_not_a_programme_clip() {
+        // A restore lengthens Lb and moves Lc on; Lb's blurred fill follows
+        // only after the edit (w263: refused as an overlap with Lc).
+        let fill = |from: f64, dur: f64| json!({"id": "Lf", "type": "video", "from": from, "dur": dur, "d": {"asset": "a", "backdrop": "Lb"}});
+        let before = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2., 2.), fill(2., 2.), clip("Lc", 4., 2.)]});
+        let after = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2., 3.), fill(2., 4.), clip("Lc", 5., 2.)]});
+        assert!(broken(&before, &after, &HashSet::new(), 30.).is_empty());
+        let unmarked = |v: &Value| json!({"layers": v["layers"].as_array().unwrap().iter().map(|l| { let mut l = l.clone(); l["d"].as_object_mut().unwrap().remove("backdrop"); l }).collect::<Vec<_>>()});
+        assert!(!broken(&unmarked(&before), &unmarked(&after), &HashSet::new(), 30.).is_empty());
     }
 
     #[test]
