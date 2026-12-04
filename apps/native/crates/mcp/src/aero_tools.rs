@@ -1778,6 +1778,25 @@ mod tests {
         .unwrap()
     }
 
+    /// w255: a script's return up to its 64 KB reaches Aero's model whole:
+    /// the text Aero hands the core (value, trace and all) fits the core's
+    /// tool-result limit, which refuses a bigger result outright.
+    #[test]
+    fn a_64_kb_script_return_reaches_aero_whole() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let input = json!({"op":"run","args":{"script":"return { words: Array(2400).fill(['hello', 1.234, 1.5]) };"}}).to_string();
+        let result = pm_agents::aero::Session::call(&mut tools, "script", &input, &mut |_| true).unwrap();
+        let value: Value = serde_json::from_str(&result.text).unwrap();
+        assert!(value["value"]["overflow"].is_null(), "outlined: {}", result.text.len());
+        assert_eq!(value["value"]["words"].as_array().unwrap().len(), 2400);
+        assert!(result.text.len() > 40 * 1024, "{}", result.text.len());
+        assert!(
+            pm_runtime_v8::OUTPUT_BYTES * 2 <= pm_agents::aero::MAX_TOOL_RESULT_BYTES as usize,
+            "Aero's limit must hold a full return with its trace"
+        );
+    }
+
     /// A colour grade through a script: the script's types name the
     /// installed grading effects, an id that names no effect is refused with
     /// the right one (an owner's turn guessed "curves"), and effects go on by

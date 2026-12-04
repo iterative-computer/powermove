@@ -5,6 +5,9 @@
 {
   const raw = globalThis.__call;
   const begin = globalThis.__start;
+  // What a script returns with its logs (pm_runtime_v8::OUTPUT_BYTES, w255:
+  // 64 KB): the compact reads and pages are sized inside it.
+  const RETURN_BYTES = 64 * 1024, RETURN_KB = RETURN_BYTES / 1024;
   delete globalThis.__call;
   delete globalThis.__start;
   // Parallel reads: the host runs them off the script's thread and settles
@@ -1490,7 +1493,7 @@
       // A read past what a script returns says where the compact reads are.
       for (const u of out) {
         const kb = JSON.stringify(u).length / 1024;
-        if (o.full && kb > 12 && (u.transcript || u.dialogue)) u.note = `This read is ${kb.toFixed(1)} KB, more than a script returns with the rest: return the parts you need, or read the words compactly with pm.media.dialogue(asset, { compact: true }) (words as [i, text, start, end], sentence lines and gaps, paged) or pm.media.words(asset, { dialogue: true, start, end }).`;
+        if (o.full && kb > RETURN_KB * 0.75 && (u.transcript || u.dialogue)) u.note = `This read is ${kb.toFixed(1)} KB, more than a script returns with the rest: return the parts you need, or read the words compactly with pm.media.dialogue(asset, { compact: true }) (words as [i, text, start, end], sentence lines and gaps, paged) or pm.media.words(asset, { dialogue: true, start, end }).`;
       }
       // Compact unless asked in full (w245: a 5-minute interview read 160 KB,
       // ten times what a script returns): the transcript as lines, the
@@ -1498,7 +1501,7 @@
       // its words page with pm.media.dialogue(asset, { compact: true }).
       return o.full ? out : out.map((u) => compactUnderstanding(u, Math.floor(UNDERSTAND_BUDGET / Math.max(1, out.length))));
     };
-    const UNDERSTAND_BUDGET = 14000;
+    const UNDERSTAND_BUDGET = Math.floor(RETURN_BYTES * 0.85);
     const compactUnderstanding = (u, budget) => {
       const r2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
       const t = u.transcript, d = u.dialogue;
@@ -3564,6 +3567,10 @@
     // Speaking-level sound this long inside a pause cut stops it (a word,
     // not a click or a breath's peak).
     const SPEECH_IN_PAUSE = 0.06;
+    // A rough cut (pm.timeline.roughCut) hears a join only where an edge
+    // has less measured quiet than this before the voice (s), and cuts
+    // pauses this long or longer by default.
+    const NEAR_SPEECH = 0.04, ROUGH_DEAD_AIR = 0.5;
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // A word said twice for emphasis ("very, very"), not a restart (w245).
     const EMPHASIS_WORDS = /^(very|really|so|super|too|much|far|way|many|more|never|ever)$/;
@@ -3823,7 +3830,7 @@
     // cues by word index. A long clip's words come a page at a time (w232:
     // the 5.6-minute clip returned none): the first page has everything
     // else and as many words as fit; `nextCursor` reads the next page.
-    const COMPACT_BUDGET = 13500;
+    const COMPACT_BUDGET = Math.floor(RETURN_BYTES * 0.82);
     const dialogueOf = async (asset, o = {}) => {
       if (typeof asset !== "string" || !asset) fail("pm.media.dialogue(asset, { compact?, cursor? }): a media asset id (pm.media.list()).");
       if (o.cursor !== undefined && !(Number.isInteger(o.cursor) && o.cursor >= 0)) fail(`pm.media.dialogue: cursor is the word index to read from (the last page's nextCursor); got ${JSON.stringify(o.cursor)}.`);
@@ -3876,7 +3883,7 @@
       if (typeof paged.next === "number") {
         const [a, b] = paged.words ?? [cursor, paged.next - 1];
         page.nextCursor = paged.next;
-        page.note = `Words ${a}–${b} of ${tuples.length}, with their sentence lines, gaps, fillers, restarts and cues (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${paged.next} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).`;
+        page.note = `Words ${a}–${b} of ${tuples.length}, with their sentence lines, gaps, fillers, restarts and cues (the ${RETURN_KB} KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${paged.next} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).`;
       }
       return alias(page, "retakes", "restarts");
     };
@@ -4431,6 +4438,18 @@
       const n = (re) => rows.filter((x) => x.did.some((d) => re.test(d))).length;
       const parts = [gained.size ? `${gained.size} piece${gained.size === 1 ? "" : "s"} evened with clip gain` : "", eased.size ? `${eased.size} voice step${eased.size === 1 ? "" : "s"} eased at the join` : "", n(/crossfade/) ? `${n(/crossfade/)} room-tone step${n(/crossfade/) === 1 ? "" : "s"} bridged` : ""].filter(Boolean);
       return { joins: rows, summary: parts.length ? parts.join(", ") : "no level or room-tone steps to fix" };
+    };
+    // A dead-space rough cut (w255: "cut out the dead space" ran 16–22 s,
+    // reading faces for punch-ins and hearing every join): tighten with dead
+    // air only, its edges on quiet at the words by sound, the joins left as
+    // plain cuts, and only the joins near speech heard. Programme (cards,
+    // music, fades) stays whole as in tighten.
+    const ROUGH_KEYS = new Set(["deadAir", "leave", "rhythm", "minPiece", "breaths", "protect", "structure", "jumpCuts", "punchIn", "shots", "sound", "audio", "listen", "voice"]);
+    const roughCut = async (clipId, o = {}) => {
+      for (const k of Object.keys(o)) if (!ROUGH_KEYS.has(k)) fail(`pm.timeline.roughCut takes ${[...ROUGH_KEYS].join(", ")}; got ${k}. Word cuts (fillers, restarts) are pm.timeline.tighten's.`);
+      if (o.deadAir === false) fail("pm.timeline.roughCut cuts dead air: deadAir is the shortest pause to cut, in seconds (0.5 by default).");
+      const r = await tighten(clipId, { ...o, deadAir: o.deadAir ?? ROUGH_DEAD_AIR, jumpCuts: o.jumpCuts ?? (o.punchIn !== undefined ? undefined : false), listen: o.listen === true ? undefined : o.listen ?? "near" });
+      return { ...r, roughCut: true, summary: `Rough cut: ${r.summary}${o.jumpCuts === undefined && o.punchIn === undefined && (r.clips ?? []).length > 1 ? " Joins are plain cuts (a rough cut); pm.timeline.tighten hides jump cuts with punch-ins and dissolves." : ""}` };
     };
     const tighten = async (clipId, o = {}) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
@@ -5293,13 +5312,22 @@
       const restoredIds = [];
       const swapped = new Map();
       const listening = { joins: 0, widened: [], restored: [], heard: {} };
-      if (gated && ranges.length && o.listen !== false) {
+      if (o.listen !== undefined && o.listen !== false && o.listen !== "near") fail(`listen is false (keep joins unheard) or "near" (hear only joins near speech); every join is heard by default; got ${JSON.stringify(o.listen)}.`);
+      // listen: "near" (the rough cut, w255): only joins that could clip a
+      // word are heard: a cut that names words, a same-word or restart join,
+      // an exact edge, or an edge with under NEAR_SPEECH of measured quiet
+      // before the voice. A pause cut with quiet on both sides is left as
+      // the gate placed it.
+      const nearSpeech = (x) => !q || x.words || x.sameWord || x.restart || x.exact || toSpeech(q, x.source[0], -1) < NEAR_SPEECH || toSpeech(q, x.source[1], 1) < NEAR_SPEECH;
+      const toHear = o.listen === "near" ? ranges.filter(nearSpeech) : ranges;
+      if (o.listen === "near") listening.quiet = ranges.length - toHear.length;
+      if (gated && toHear.length && o.listen !== false) {
         const joinNow = (t) => fmt(t - spans.filter(([, y]) => y <= t + 1e-6).reduce((n, [u, v]) => n + v - u, 0));
         const hear = async (at) => (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at })).joins ?? [];
         const cutsAt = () => call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
         const tok = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9']/g, "");
         let heardJoins = null;
-        try { heardJoins = await hear(ranges.map((x) => joinNow(x.start))); } catch { /* no listening here: the joins stay as the gate made them */ }
+        try { heardJoins = await hear(toHear.map((x) => joinNow(x.start))); } catch { /* no listening here: the joins stay as the gate made them */ }
         if (heardJoins) {
           listening.joins = heardJoins.length;
           let cutsNow = cutsAt();
@@ -5588,7 +5616,7 @@
           (sameCount ? ` ${sameCount} restart${sameCount === 1 ? " said" : "s said"} on the same word with no quiet between ${sameCount === 1 ? "was" : "were"} joined on that word (sameWord).` : "") +
           (otherWay.length ? ` ${otherWay.length} restart${otherWay.length === 1 ? " was" : "s were"} cut another way: ${otherWay.map((x) => `"${x.text}" (${x.restart.won}: ${x.restart.does})`).join(", ")} (restart).` : "") +
           (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") +
-          (listening.joins ? ` Heard every join: ${Object.entries(listening.heard).map(([k, n]) => `${n} ${k}`).join(", ")}${listening.widened.length ? `; ${listening.widened.length} widened after a clipped word (${listening.widened.map((w) => `"${w.text}"`).join(", ")})` : ""}${listening.restored.length ? `; ${listening.restored.length} put back (${listening.restored.map((w) => `"${w.text}"`).join(", ")})` : ""} (listened).` : "") +
+          (listening.joins ? ` ${listening.quiet ? `Heard the ${listening.joins} join${listening.joins === 1 ? "" : "s"} near speech (${listening.quiet} with quiet either side were not heard)` : "Heard every join"}: ${Object.entries(listening.heard).map(([k, n]) => `${n} ${k}`).join(", ")}${listening.widened.length ? `; ${listening.widened.length} widened after a clipped word (${listening.widened.map((w) => `"${w.text}"`).join(", ")})` : ""}${listening.restored.length ? `; ${listening.restored.length} put back (${listening.restored.map((w) => `"${w.text}"`).join(", ")})` : ""} (listened).` : "") +
           (airShort ? ` ${airShort} join${airShort === 1 ? " has" : "s have"} less air than asked: the words beside ${airShort === 1 ? "it" : "them"} leave no room (airShort).` : "") +
           (air.length ? ` Dead air beside ${heldPlans.length === 1 ? "the held cut" : "held cuts"} was still trimmed (besideHeld).` : "") +
           (ranges.some((x) => x.overlap) ? ` ${ranges.filter((x) => x.overlap).length} edge${ranges.filter((x) => x.overlap).length === 1 ? " sits" : "s sit"} in speech said over another voice (overlap): listen there.` : "") +
@@ -6128,7 +6156,7 @@
       const joinOf = (f) => (typeof f.time === "number" ? joins.find((j) => Math.abs(j.at - f.time) < 1e-3) ?? null : null);
       for (const f of findings) if (f.rank === "blocking") { const j = joinOf(f); if (j) j.rank = "blocking"; }
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
-      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > 12000);
+      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > RETURN_BYTES * 0.73);
       // Compact joins carry what to act on (where, the words, the problems,
       // the verdict), not the measures behind them (w242: 20 flagged joins
       // passed 16 KB even compact). Their problems already say what the
@@ -6170,7 +6198,7 @@
         ...(scopedOut.length ? { outside: scopedOut.slice(0, 12).map((f) => ({ kind: f.kind, rank: f.rank, time: f.time ?? null, message: String(f.message).slice(0, 200) })) } : {}),
         joins: shown,
         ...(compact && findings.some(atListedJoin) ? { findingsInJoins: findings.filter(atListedJoin).length } : {}),
-        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
+        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? ` (it would pass the ${RETURN_KB} KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)` : ""}.` } : {}),
         ...(listened ? { listened } : {}),
         took,
         loudness: {
@@ -7233,6 +7261,7 @@
           return edges.length ? { ...r, edges } : r;
         },
         tighten: async (clip, o) => withReflow(await tighten(clip, o ?? {})),
+        roughCut: async (clip, o) => withReflow(await roughCut(clip, o ?? {})),
         toComposition: (sourceTime, clip) => {
           if (typeof sourceTime !== "number" || !Number.isFinite(sourceTime)) fail("pm.timeline.toComposition(sourceTime, clip?): source seconds of the clip's media.");
           let asset = null;

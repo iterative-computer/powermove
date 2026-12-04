@@ -16,7 +16,7 @@ pub const STATE: &str = "script.state";
 /// The pseudo-call `pm.result` makes: the last returned value.
 pub const RESULT: &str = "script.result";
 /// One page of an oversized returned value, leaving room for logs.
-const RESULT_PAGE_BYTES: usize = 12 * 1024;
+const RESULT_PAGE_BYTES: usize = pm_runtime_v8::OUTPUT_BYTES * 3 / 4;
 /// The pseudo-call `pm.ui` makes for what no tool answers: the stored keymap,
 /// the app's settings as data, and `present` (acting in the person's view on
 /// their explicit ask).
@@ -1397,7 +1397,7 @@ fn overflow_page(whole: &str) -> Value {
         "overflow": format!(
             "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {} (each page is the value with its largest list cut to a run of items: `part`, `items`). In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
             kb(whole.len()),
-            kb(pm_runtime_v8::ScriptLimits::default().output_bytes),
+            kb(pm_runtime_v8::OUTPUT_BYTES),
             pages.len()
         ),
         "bytes": whole.len(),
@@ -2352,7 +2352,7 @@ mod tests {
         for page in 1..=pages {
             let read = super::script_skills_call(&json!({"op":"read","name":"all","page":page})).unwrap();
             let text = read["text"].as_str().unwrap();
-            assert!(text.len() <= 12 * 1024, "page {page}: {} bytes", text.len());
+            assert!(text.len() <= SKILL_PAGE + 1024, "page {page}: {} bytes", text.len());
             assert_eq!(text.contains("pm.skills.read(names, { page:"), page < pages, "{text}");
             seen.push_str(text);
         }
@@ -3260,7 +3260,25 @@ mod tests {
         );
     }
 
-    /// A returned value past the 16 KB a script returns comes back as an
+    /// A value up to the 64 KB a script returns comes back whole (w255: at
+    /// 16 KB agents spent scripts paging around reads this size).
+    #[test]
+    fn a_return_under_64_kb_comes_back_whole() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"text('read the words');\nreturn { name: 'IMG_6254', words: Array(2400).fill(['hello', 1.234, 1.5]) };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert!(out["value"]["overflow"].is_null(), "outlined: {}", out["value"]);
+        assert_eq!(out["value"]["words"].as_array().unwrap().len(), 2400);
+        assert!(out["value"].to_string().len() > 40 * 1024, "{}", out["value"].to_string().len());
+        assert!(out["truncated"].is_null() && out["text"] == "read the words", "{out}");
+    }
+
+    /// A returned value past the 64 KB a script returns comes back as an
     /// outline with page 1, and the next script reads it whole or by page.
     #[test]
     fn an_oversized_return_comes_back_outlined_and_pages_from_the_next_script() {
@@ -3268,7 +3286,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return { name: 'IMG_6254', words: Array(3000).fill(['hello', 1.234, 1.5]) };"}),
+            json!({"script":"return { name: 'IMG_6254', words: Array(12000).fill(['hello', 1.234, 1.5]) };"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         let out = result(&big);
@@ -3276,7 +3294,8 @@ mod tests {
         assert!(value["overflow"].as_str().unwrap().contains("pm.result.last()"), "{value}");
         assert!(value["pages"].as_u64().unwrap() >= 5, "{value}");
         assert_eq!(value["outline"]["name"], "IMG_6254", "{value}");
-        assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 3000"), "{value}");
+        assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 12000"), "{value}");
+        assert!(value["overflow"].as_str().unwrap().contains("(64.0 KB with its logs)"), "{value}");
         assert!(value["page1"].to_string().len() <= RESULT_PAGE_BYTES + 512);
         assert_eq!(value["page1"]["value"]["name"], "IMG_6254", "{value}");
         assert_eq!(value["page1"]["part"], "words", "{value}");
@@ -3285,7 +3304,7 @@ mod tests {
             script::TOOL,
             json!({"script":"const v = pm.result.last<{ words: [string, number, number][] }>();\nreturn v?.words.length;"}),
         );
-        assert_eq!(result(&sliced)["value"], 3000, "{sliced}");
+        assert_eq!(result(&sliced)["value"], 12000, "{sliced}");
         let page = session.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
         let second = &result(&page)["value"];
         assert_eq!(second["value"]["name"], "IMG_6254", "{page}");
@@ -3677,8 +3696,8 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
 /// `pm.skills`: list, read and (after the person's OK) learn into the
 /// editing skills, from the one library Aero's `skill` tool also reads.
 /// The most a page of `pm.skills.read([...])` holds: well inside a
-/// script's 16 KB return with whatever else the script returns.
-const SKILL_PAGE: usize = 10 * 1024;
+/// script's return with whatever else the script returns.
+const SKILL_PAGE: usize = pm_runtime_v8::OUTPUT_BYTES * 5 / 8;
 fn script_skills_call(args: &Value) -> Result<Value> {
     use pm_agents::skills;
     let name = || {

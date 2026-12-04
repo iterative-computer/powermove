@@ -370,3 +370,17 @@ fn types_take_any_declared_name() {
     }
     assert!(topic(&builtin(), "nosuchthing").is_err());
 }
+
+/// The library sizes its compact reads and pages inside what a script
+/// returns: its RETURN_BYTES is the runtime's output limit, and the tool's
+/// description states that limit (w255: 64 KB).
+#[test]
+fn the_library_and_the_tool_state_the_runtime_output_limit() {
+    let kb = pm_runtime_v8::OUTPUT_BYTES / 1024;
+    assert_eq!(kb, 64);
+    assert!(API_JS.contains(&format!("const RETURN_BYTES = {kb} * 1024")), "api.js RETURN_BYTES differs from OUTPUT_BYTES");
+    let spec = spec_for(&builtin());
+    let description = spec["description"].as_str().unwrap();
+    assert!(description.contains(&format!("{kb} KB of output")), "{description}");
+    assert!(!API_JS.contains("16 KB a script returns holds"));
+}

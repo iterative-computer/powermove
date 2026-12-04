@@ -100,6 +100,12 @@ impl Failing {
     }
 }
 
+/// The most one tool result may hold for the model. A script returns up to
+/// 64 KB with its logs (pm_runtime_v8::OUTPUT_BYTES), and its result carries
+/// its call trace and the project check beside it; the core's 64 KiB default
+/// refused such a result whole (w255).
+pub const MAX_TOOL_RESULT_BYTES: u32 = 256 * 1024;
+
 pub struct ToolResult {
     pub text: String,
     pub images: Vec<(String, Vec<u8>)>,
@@ -890,6 +896,7 @@ fn drive(
             max_agent_steps: options.steps,
             max_concurrent_tools: 1,
             max_stop_continuations: options.continuations,
+            max_tool_result_bytes: MAX_TOOL_RESULT_BYTES,
             ..Config::default()
         },
         Arc::new(Mailbox {

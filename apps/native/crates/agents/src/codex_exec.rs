@@ -62,6 +62,10 @@ impl Options {
         }
         a.extend(self.mcp_config.clone());
         a.extend([
+            "--config".into(),
+            format!("tool_output_token_limit={}", crate::launch::MCP_OUTPUT_TOKENS),
+        ]);
+        a.extend([
             "--output-schema".into(),
             self.schema_path.clone(),
             "--output-last-message".into(),
