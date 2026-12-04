@@ -3010,7 +3010,7 @@
     // takes in its own transitions (the dissolve or fade into and out of a
     // card), so a cut that meets it keeps them. Protected sections are what
     // tighten, reels.make and cleanup never shorten.
-    const STRUCTURE_GAP = 1, MUSIC_MIN = 2, SHOT_UNSPOKEN = 0.25;
+    const STRUCTURE_GAP = 1, MUSIC_MIN = 2, SHOT_UNSPOKEN = 0.25, SHOT_SPOKEN_MAX = 1;
     const structureKept = new Map();
     const structureOf = async (asset, o = {}) => {
       const m = media().find((x) => x.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`);
@@ -3040,8 +3040,11 @@
       for (const sh of shots) {
         const len = sh.end - sh.start;
         if (len < 0.4) continue;
-        const share = spoken(sh.start, sh.end) / len;
-        if (share >= SHOT_UNSPOKEN) continue;
+        // Programme picture holds (almost) no speech: under a quarter of it
+        // and a second at most (a word at its edge); a speaker's own shot,
+        // however long its pauses, holds more.
+        const said = spoken(sh.start, sh.end), share = said / len;
+        if (share >= SHOT_UNSPOKEN || said > SHOT_SPOKEN_MAX) continue;
         const textArea = (sh.text ?? []).reduce((n, r) => n + (r[2] - r[0]) * (r[3] - r[1]), 0);
         const faces = sh.faces ?? null;
         const [kind, why, confidence] = sh.black

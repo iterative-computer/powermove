@@ -4655,3 +4655,86 @@ fn a_scoped_review_counts_only_the_joins_asked() {
     assert_eq!(r["blocking"].as_u64().unwrap(), at_joins, "{r}");
     assert!(r["scope"]["outsideBlocking"].as_u64().unwrap_or(0) >= 1, "{r}");
 }
+
+/// The picture as an app reads it: a speaker shot, a title card (text, no
+/// face; in on a cut, out on a dissolve), the speaker again.
+struct Pictured(Heard);
+impl pm_mcp::EngineHook for Pictured {
+    fn capture(&self, r: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        pm_mcp::EngineHook::capture(&self.0, r)
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        pm_mcp::EngineHook::resolve_media(&self.0, r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, s: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        pm_mcp::EngineHook::probe(&self.0, r, s)
+    }
+    fn mix_loudness(&self, r: &pm_mcp::media_tools::MixLoudnessRequest) -> pm_mcp::Result<pm_mcp::media_tools::MixLoudness> {
+        pm_mcp::EngineHook::mix_loudness(&self.0, r)
+    }
+    fn waveform(&self, r: &pm_mcp::media_tools::WaveformRequest) -> pm_mcp::Result<pm_mcp::media_tools::Waveform> {
+        pm_mcp::EngineHook::waveform(&self.0, r)
+    }
+    fn structure(&self, _: &pm_mcp::media_tools::StructureRequest) -> pm_mcp::Result<pm_mcp::media_tools::Structure> {
+        use pm_mcp::structure::{Boundary, Shot, Transition};
+        let cut = Boundary { kind: Transition::Cut, start: 2.567, end: 2.6 };
+        let dissolve = Boundary { kind: Transition::Dissolve, start: 7.5, end: 7.9 };
+        let shot = |start: f64, end: f64, opened: Option<Boundary>, closed: Option<Boundary>| Shot { start, end, opened, closed, motion: 0.01, luma: 0.4, black: false };
+        let face = vec![[0.4, 0.2, 0.6, 0.5]];
+        Ok(pm_mcp::media_tools::Structure {
+            step: 0.25,
+            boundaries: vec![cut.clone(), dissolve.clone()],
+            shots: vec![
+                pm_mcp::media_tools::StructureShot { shot: shot(0., 2.567, None, Some(cut.clone())), faces: Some(face.clone()), text: Some(vec![]) },
+                pm_mcp::media_tools::StructureShot { shot: shot(2.6, 7.5, Some(cut), Some(dissolve.clone())), faces: Some(vec![]), text: Some(vec![[0.2, 0.4, 0.8, 0.55]]) },
+                pm_mcp::media_tools::StructureShot { shot: shot(7.9, 60., Some(dissolve), None), faces: Some(face), text: Some(vec![]) },
+            ],
+        })
+    }
+}
+/// A dialogue read with a music bed under the card.
+struct Scored(Value);
+impl pm_mcp::services::Speech for Scored {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = self.0.as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => json!({"joins": []}),
+            Some("dialogue") => json!({"words": tuples, "gaps": [], "music": [{"start": 2.9, "end": 7.3, "confidence": 0.8, "overNoiseDb": 15.0}]}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// pm.media.structure reads the card from the picture and the music from
+/// the sound as one section, its dissolve out included; a cleanup keeps it
+/// whole with no protect asked, and pm.media.shots fills in faces.
+#[test]
+fn a_title_card_is_found_and_kept_whole_through_a_cleanup() {
+    let (words, heard) = carded();
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Pictured(heard)));
+    f.host.lock().unwrap().speech = Some(Arc::new(Scored(words)));
+    let r = f.script(
+        &json!([]),
+        "const st = await pm.media.structure(pm.ids.media(\"a\"));\n\
+         const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: 0.3, punchIn: false, rhythm: \"even\" });\n\
+         return { st, protected: t.protected ?? null, summary: t.summary } as unknown as Json;",
+    );
+    let sections = r["st"]["sections"].as_array().unwrap();
+    let card = sections.iter().find(|s| s["kind"] == "card").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(card["protect"], true, "{r}");
+    assert_eq!(card["music"], true, "{r}");
+    assert!((num(&card["start"]) - 2.6).abs() < 0.06, "{r}");
+    assert!(num(&card["end"]) >= 7.9, "{r}");
+    assert_eq!(card["transitions"]["out"], "dissolve", "{r}");
+    // The speaker's shots hold speech: no section.
+    assert!(sections.iter().all(|s| num(&s["start"]) > 2.0), "{r}");
+    assert!(plays(&f, 2.6, 7.9), "{:?} {r}", played(&f));
+    assert_eq!(r["protected"].as_array().map(Vec::len), Some(1), "{r}");
+}
