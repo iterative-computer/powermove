@@ -4,7 +4,7 @@ use pm_kernel::{
     OpenSource, Origin, PropertyCommand, Reply, Request, SelectionCall, WriteBody,
 };
 use pm_model::{Value, json::parse};
-use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Target};
+use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Lock, Target};
 use pm_panel_timeline::*;
 use std::{
     future::Future,
@@ -1858,6 +1858,7 @@ fn track_layout_matches_forty_tag_generated_group_audio_caption_and_overlap_case
 }
 #[test]
 fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_changes() {
+    let recaught = &mut 0;
     for case in oracle().get("snapping").unwrap().as_array().unwrap() {
         let anchors: Vec<_> = case
             .get("anchors")
@@ -1883,14 +1884,39 @@ fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_chang
             })
             .collect();
         let mut snap = DirectionalSnap::default();
+        // The catch last let go of: the one departure from v1 is catching it
+        // again when the hand comes back toward it within range.
+        let mut let_go: Option<(usize, f64)> = None;
         for step in case.get("steps").unwrap().as_array().unwrap() {
-            let delta = snap.resolve(
-                &anchors,
-                n(step, "raw"),
-                &targets,
-                0.15,
-                step.get("enabled").unwrap().as_bool().unwrap(),
-            );
+            let held = snap.lock;
+            let enabled = step.get("enabled").unwrap().as_bool().unwrap();
+            let delta = snap.resolve(&anchors, n(step, "raw"), &targets, 0.15, enabled);
+            if let Some(l) = held
+                && snap.lock != Some(l)
+            {
+                let_go = Some((l.anchor, l.target));
+            }
+            if !enabled {
+                let_go = None;
+            }
+            if let Some(lock) = snap.lock
+                && held.is_none_or(|h| h.direction != lock.direction)
+                && (delta - n(step, "delta")).abs() > 1e-9
+            {
+                assert_eq!(let_go, Some((lock.anchor, lock.target)), "only a re-catch departs from v1");
+                assert!((delta - (lock.target - anchors[lock.anchor].time)).abs() < 1e-9);
+                *recaught += 1;
+                // Follow v1 from here.
+                snap.lock = match step.get("lock").unwrap() {
+                    Value::Null => None,
+                    want => Some(Lock {
+                        anchor: n(want, "anchor") as usize,
+                        target: n(want, "target"),
+                        direction: n(want, "direction") as i8,
+                    }),
+                };
+                continue;
+            }
             assert!((delta - n(step, "delta")).abs() < 1e-9);
             match step.get("lock").unwrap() {
                 Value::Null => assert!(snap.lock.is_none()),
@@ -1903,6 +1929,36 @@ fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_chang
             }
         }
     }
+    // Overshoots that come back are in the samples, and caught again.
+    assert!(*recaught > 0);
+}
+#[test]
+fn an_overshoot_coming_back_catches_the_target_again_once() {
+    let mut s = DirectionalSnap::default();
+    let a = [Anchor {
+        time: 1.,
+        edge: None,
+    }];
+    let start = [Target::at(0.)];
+    // Dragging left: 0:00 is crossed and caught.
+    assert_eq!(s.resolve(&a, -0.95, &start, 0.1, true), -0.95);
+    assert_eq!(s.resolve(&a, -1.05, &start, 0.1, true), -1.);
+    // The hand overshoots past the range: let go.
+    assert_eq!(s.resolve(&a, -1.3, &start, 0.1, true), -1.3);
+    // Coming back, still short of 0:00 but within range: caught again.
+    assert_eq!(s.resolve(&a, -1.08, &start, 0.1, true), -1.);
+    let caught = s.lock;
+    assert!(caught.is_some_and(|l| l.direction == 1));
+    // Holding on the way back is the same catch (one haptic).
+    assert_eq!(s.resolve(&a, -1.04, &start, 0.1, true), -1.);
+    assert_eq!(s.lock, caught);
+    // Turning away lets go, as a directional catch does; turning back
+    // toward it within range catches it again.
+    assert_eq!(s.resolve(&a, -1.06, &start, 0.1, true), -1.06);
+    assert_eq!(s.resolve(&a, -1.02, &start, 0.1, true), -1.);
+    // Snapping off forgets it.
+    assert_eq!(s.resolve(&a, -1.3, &start, 0.1, false), -1.3);
+    assert_eq!(s.resolve(&a, -1.05, &start, 0.1, true), -1.05);
 }
 #[test]
 fn snap_does_not_attract_nearby_edges_before_crossing() {

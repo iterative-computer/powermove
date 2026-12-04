@@ -48,12 +48,16 @@ pub struct Lock {
 pub struct DirectionalSnap {
     previous: f64,
     pub lock: Option<Lock>,
+    /// The catch the drag last let go of (anchor, target): a hand that
+    /// overshoots and comes back toward it catches it again within range.
+    recent: Option<(usize, f64)>,
 }
 impl DirectionalSnap {
     pub fn new(initial: f64) -> Self {
         Self {
             previous: if initial.is_finite() { initial } else { 0. },
             lock: None,
+            recent: None,
         }
     }
     pub fn reset(&mut self, delta: f64) {
@@ -61,6 +65,7 @@ impl DirectionalSnap {
             self.previous = delta;
         }
         self.lock = None;
+        self.recent = None;
     }
     pub fn resolve(
         &mut self,
@@ -88,6 +93,7 @@ impl DirectionalSnap {
         };
         if !enabled {
             self.lock = None;
+            self.recent = None;
             return raw;
         }
         let released = self.lock;
@@ -104,6 +110,7 @@ impl DirectionalSnap {
                 }
             }
             self.lock = None;
+            self.recent = Some((lock.anchor, lock.target));
         }
         if direction == 0 {
             return raw;
@@ -133,17 +140,23 @@ impl DirectionalSnap {
                 if target.edge.is_some() && target.edge != anchor.edge {
                     continue;
                 }
-                if released.is_some_and(|l| l.anchor == index && l.target == target.time) {
+                let at = target.time - anchor.time;
+                // Coming back toward the catch it let go of (an overshoot
+                // past 0:00 and back), within range: it may catch again.
+                let returning = self.recent == Some((index, target.time))
+                    && (at - raw) * direction as f64 > 1e-9;
+                if !returning
+                    && released.is_some_and(|l| l.anchor == index && l.target == target.time)
+                {
                     continue;
                 }
-                let at = target.time - anchor.time;
                 let crossed = if direction > 0 {
                     at > before + 1e-9 && at <= raw + 1e-9
                 } else {
                     at < before - 1e-9 && at >= raw - 1e-9
                 };
                 let distance = (raw - at).abs();
-                if !crossed || distance > radius + 1e-9 {
+                if !(crossed || returning) || distance > radius + 1e-9 {
                     continue;
                 }
                 let weight = if target.weight.is_finite() {
@@ -163,6 +176,11 @@ impl DirectionalSnap {
                     });
                 }
             }
+        }
+        if let Some(l) = self.lock
+            && self.recent.is_some_and(|(a, t)| a != l.anchor || t != l.target)
+        {
+            self.recent = None;
         }
         self.lock.map_or(raw, |l| l.target - anchors[l.anchor].time)
     }
