@@ -851,6 +851,16 @@ impl McpSession {
                 _ => None,
             };
             let owner = agent(self.agent_token.as_deref(), &host).map(|(run, _)| run);
+            // A capture is also written to the run's artifacts as a file.
+            let captures = (name == "capture_panel")
+                .then(|| {
+                    session.workspace.as_ref().map(|root| root.join("artifacts")).or_else(|| {
+                        let token = self.agent_token.as_deref()?;
+                        host.agent_workspace.as_ref()?(token)
+                    })
+                })
+                .flatten()
+                .map(|dir| dir.join("captures"));
             drop(host);
             let mut surface_args = args.clone();
             if ["panel_begin", "panel_build"].contains(&name) {
@@ -870,7 +880,10 @@ impl McpSession {
                     tx.revision = revision;
                 }
             }
-            let live = live?;
+            let mut live = live?;
+            if let Some(dir) = captures {
+                keep_capture(&dir, args["panelId"].as_str().unwrap_or("panel"), &mut live);
+            }
             return Ok(match (name, base) {
                 ("get_workspace_state", Some(mut state)) => {
                     let layout = live_layout(state["layout"].take(), &live["layout"]);
@@ -2735,6 +2748,48 @@ fn publish(
     )
 }
 
+/// Writes a capture's image to `dir` and puts its absolute `path` in the
+/// capture's facts, so an agent opens the file rather than decoding base64;
+/// a failed write says so in `pathError`.
+fn keep_capture(dir: &std::path::Path, panel: &str, result: &mut Value) {
+    use base64::Engine as _;
+    let Some(items) = result.as_array_mut() else {
+        return;
+    };
+    let Some(data) = items
+        .iter()
+        .find(|item| item["type"] == "image" && item["mimeType"] == "image/png")
+        .and_then(|item| item["data"].as_str())
+    else {
+        return;
+    };
+    let name: String = panel
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{name}-{}.png", pm_kernel::new_id("cap")));
+    let written = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::write(&path, bytes))
+                .map_err(|e| e.to_string())
+        });
+    let Some(text) = items.iter_mut().find(|item| item["type"] == "text") else {
+        return;
+    };
+    let mut facts: Value = text["text"]
+        .as_str()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or_else(|| json!({}));
+    match written {
+        Ok(()) => facts["path"] = json!(std::path::absolute(&path).unwrap_or(path)),
+        Err(error) => facts["pathError"] = json!(format!("The capture was not saved as a file: {error}")),
+    }
+    text["text"] = Value::String(facts.to_string());
+}
+
 /// N4: retiring an agent workspace must preserve its authored files. Moving
 /// within the explicit profile is atomic and never follows staged symlinks.
 fn archive_workspace(root: &std::path::Path, commit: bool) -> Result<()> {
@@ -2756,4 +2811,40 @@ fn archive_workspace(root: &std::path::Path, commit: bool) -> Result<()> {
         std::fs::rename(root, archive.join("workspace"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_files {
+    use super::*;
+    use base64::Engine as _;
+    fn capture(bytes: &[u8]) -> Value {
+        json!([
+            {"type":"text","text":json!({"panelId":"window","image":{"width":2,"height":1}}).to_string()},
+            {"type":"image","data":base64::engine::general_purpose::STANDARD.encode(bytes),"mimeType":"image/png"}
+        ])
+    }
+    #[test]
+    fn a_capture_is_written_to_the_run_artifacts_and_its_path_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let captures = dir.path().join("artifacts/captures");
+        let mut result = capture(b"\x89PNG\r\n\x1a\n");
+        keep_capture(&captures, "window", &mut result);
+        let facts: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
+        let path = std::path::PathBuf::from(facts["path"].as_str().expect("path"));
+        assert!(path.is_absolute() && path.starts_with(&captures));
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(facts["panelId"], "window");
+        assert_eq!(result[1]["type"], "image", "the image stays in the result");
+    }
+    #[test]
+    fn a_capture_that_cannot_be_written_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, b"").unwrap();
+        let mut result = capture(b"png");
+        keep_capture(&blocked.join("captures"), "timeline", &mut result);
+        let facts: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
+        assert!(facts.get("path").is_none());
+        assert!(facts["pathError"].as_str().unwrap().contains("not saved"));
+    }
 }
