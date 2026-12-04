@@ -89,6 +89,23 @@ pub struct PictureCompare {
     /// Faces before and after, `[x0, y0, x1, y1]` fractions of the frame.
     pub faces: [Vec<[f64; 4]>; 2],
 }
+/// What the picture holds at each sampled frame (`sample_media_frames` with
+/// `layout`): its faces and the text drawn into it, as fractions of the frame
+/// from the top left, and the graphics that hold still across the frames.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    /// One per sampled frame, in the request's order.
+    pub frames: Vec<FrameLayout>,
+    /// Graphics laid over the footage that stay put while the picture
+    /// changes (a logo, a channel bug, a location tag's icon).
+    pub graphics: Vec<[f64; 4]>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct FrameLayout {
+    pub faces: Vec<[f64; 4]>,
+    /// Lines of text in the frame (any script), each one box.
+    pub text: Vec<[f64; 4]>,
+}
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
     pub request: MediaRequest,
@@ -821,6 +838,28 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             width,
             height,
         };
+        // `layout: true`: what each frame holds (faces, text drawn into the
+        // picture) and the graphics that hold still across them, instead of
+        // the frames themselves (w252: a 9:16 fill cut burnt-in subtitles,
+        // a name banner and a location tag in half).
+        if a["layout"] == true {
+            let read = engine.layout(&request)?;
+            let none = FrameLayout::default();
+            let rect = |r: &[f64; 4]| json!([round(r[0], 3), round(r[1], 3), round(r[2], 3), round(r[3], 3)]);
+            let per: Vec<Value> = frames
+                .iter()
+                .zip(read.frames.iter().chain(std::iter::repeat(&none)))
+                .map(|(f, l)| json!({"source": round(f.source, 3), "faces": l.faces.iter().map(rect).collect::<Vec<_>>(),
+                    "text": l.text.iter().map(rect).collect::<Vec<_>>()}))
+                .collect();
+            let mut result = json!({"asset":asset(&source),"timeBase":"source","frames":per,
+                "graphics": read.graphics.iter().map(rect).collect::<Vec<_>>(),
+                "note":"Per sampled frame (source seconds): faces and lines of text drawn into the picture; graphics: what stays put across the frames while the picture changes. Each [x0, y0, x1, y1] as fractions of the source frame from the top left."});
+            if let Some(l) = layer(&source) {
+                result["layer"] = l;
+            }
+            return Ok(ToolOutput::text(result));
+        }
         // `insets: true`: where a picture-in-picture sits across these
         // frames, instead of the frames themselves.
         if a["insets"] == true {

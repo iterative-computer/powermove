@@ -681,6 +681,10 @@ impl McpSession {
             return self.script_ui_call(args).map(Ok);
         }
         if name == SKILLS {
+            if matches!(args["op"].as_str(), Some("house" | "saveHouse")) {
+                let project = self.active.as_ref().and_then(|a| a.project.clone());
+                return script_house_call(args, project.as_deref()).map(Ok);
+            }
             return script_skills_call(args).map(Ok);
         }
         if name == PROGRESS {
@@ -2341,6 +2345,55 @@ mod tests {
         assert_eq!(turn("return pm.state.get('lines') ?? null;"), json!(["a", "b"]));
     }
 
+    /// w254: a caption house style saved once is the project's (and wins
+    /// over the person's); a bad style is refused; cinematic fades each cue
+    /// in and out (cues that butt stay up), and another look takes it off.
+    #[test]
+    fn a_house_style_is_saved_and_cinematic_fades_each_cue() {
+        let f = Fixture::new();
+        let profile = f.root.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        pm_agents::skills::install(&profile);
+        let mut session = f.session("project");
+        let script = "const before = pm.presets.saved();\n\
+            const user = pm.presets.save('caption', { preset: 'documentary', size: 36 });\n\
+            const project = pm.presets.save('caption', 'cinematic', { scope: 'project' });\n\
+            let bad: string | null = null; try { pm.presets.save('caption', { sizee: 3 } as unknown as CaptionStyle); } catch (e) { bad = String((e as Error)?.message ?? e); }\n\
+            const solid = await pm.layers.add('solid', { name: 'Picture', duration: 6 });\n\
+            const cap = await pm.captions.add([{ start: 0, end: 1.5, text: 'One' }, { start: 1.55, end: 3, text: 'two' }, { start: 4, end: 5, text: 'three' }]);\n\
+            await pm.captions.style(cap, 'cinematic');\n\
+            const keys = async () => ((await pm.layers.get(cap)).properties.find((p) => p.path === 'opacity')?.keyframes ?? []).map((k) => [Number(k.time.toFixed(3)), k.value]);\n\
+            const faded = await keys();\n\
+            const last = (await pm.captions.cues(cap))[2].id;\n\
+            await pm.captions.edit(cap, { op: 'delete', ids: [last] });\n\
+            const split = await keys();\n\
+            await pm.captions.style(cap, 'classic');\n\
+            return { before, user, project, after: pm.presets.saved(), bad, faded, split, cleared: await keys(), presets: pm.presets.list('caption').map((p) => p.id) };";
+        let ran = session.call(script::TOOL, json!({ "script": script }));
+        assert_eq!(ran["isError"], false, "{ran}");
+        let r = result(&ran)["value"].clone();
+        assert_eq!(r["before"], json!({"project": null, "user": null, "uses": null}), "{r}");
+        assert_eq!(r["user"]["scope"], "user", "{r}");
+        assert_eq!(r["project"]["style"], "cinematic", "{r}");
+        assert_eq!(r["after"]["uses"], "project", "{r}");
+        assert_eq!(r["after"]["user"], json!({"preset": "documentary", "size": 36}), "{r}");
+        assert!(r["bad"].as_str().unwrap().contains("sizee is not a caption style key"), "{r}");
+        // In at 0, up across the butt at 1.5, out at 3; in and out again for
+        // 4–5 (keys land on whole frames).
+        let want = [(0.0, 0), (0.25, 100), (2.75, 100), (3.0, 0), (4.0, 0), (4.25, 100), (4.75, 100), (5.0, 0)];
+        let got = r["faded"].as_array().unwrap();
+        assert_eq!(got.len(), want.len(), "{r}");
+        for (k, (t, v)) in got.iter().zip(want) {
+            assert!((k[0].as_f64().unwrap() - t).abs() < 0.035 && k[1] == v, "{r}");
+        }
+        // Edited cues fade on their new times: the 4–5 cue's keys go with it.
+        assert_eq!(r["split"].as_array().unwrap().len(), 4, "{r}");
+        assert!(r["cleared"].as_array().unwrap().len() <= 1, "{r}");
+        for id in ["cinematic", "documentary"] {
+            assert!(r["presets"].as_array().unwrap().contains(&json!(id)), "{r}");
+        }
+    }
+
     /// Reading every skill at once comes in pages that fit a script's return
     /// (w224: reading the skills overflowed the 16 KB limit).
     #[test]
@@ -3472,14 +3525,16 @@ mod tests {
     }
 
     /// pm.media.words: compact [i, text, start, end] tuples to the millisecond,
-    /// across transcript pages, and the dialogue words of an asset.
+    /// the dialogue read's by default (w252: one index space with
+    /// pm.media.dialogue and tighten's cuts), the raw transcript's across its
+    /// pages with dialogue: false.
     #[test]
     fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
         let (f, _) = talking();
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
-            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id);\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nreturn { w, d };"}),
+            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id, { dialogue: false });\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nconst plain = await pm.media.words(id, { start: 1 });\nreturn { w, d, plain };"}),
         );
         assert_eq!(ran["isError"], false, "{ran}");
         assert_eq!(
@@ -3487,6 +3542,7 @@ mod tests {
             json!({
                 "w": [[0, "Hello", 0.123, 0.5], [1, "there", 0.55, 0.988], [2, "friend", 1.1, 1.667]],
                 "d": [[1, "um", 1.033, 1.467]],
+                "plain": [[1, "um", 1.033, 1.467]],
             }),
             "{ran}"
         );
@@ -3549,6 +3605,68 @@ mod tests {
         assert_eq!(result(&off)["value"], Value::Null, "{off}");
     }
 
+    /// A limiter whose true peak runs `leak` dB over its ceiling (w252: a
+    /// sample-peak limiter let −0.4 dBTP through a −1 ceiling); `stuck`
+    /// keeps the true peak there whatever the gain.
+    struct Leaky {
+        inner: MeasuredEngine,
+        leak: f64,
+        stuck: bool,
+    }
+    impl crate::EngineHook for Leaky {
+        fn capture(&self, r: &crate::CaptureRequest) -> Result<Value> {
+            self.inner.capture(r)
+        }
+        fn resolve_media(&self, r: &crate::services::MediaRequest) -> Result<crate::media_tools::MediaSource> {
+            self.inner.resolve_media(r)
+        }
+        fn probe(&self, r: &crate::services::MediaRequest, m: &crate::media_tools::MediaSource) -> Result<crate::media_tools::Probe> {
+            self.inner.probe(r, m)
+        }
+        fn waveform(&self, r: &crate::media_tools::WaveformRequest) -> Result<crate::media_tools::Waveform> {
+            self.inner.waveform(r)
+        }
+        fn mix_loudness(&self, r: &crate::media_tools::MixLoudnessRequest) -> Result<crate::media_tools::MixLoudness> {
+            let mut m = self.inner.mix_loudness(r)?;
+            let comp = &r.request.snapshot.project;
+            let peak = -1.0 + 20.0 * comp["audioGain"].as_f64().unwrap_or(1.0).log10();
+            if let Some(c) = comp["audioLimit"].as_f64() {
+                m.true_peak_db = Some(if self.stuck { -1.0 + self.leak } else if peak > c { c + self.leak } else { peak });
+            }
+            Ok(m)
+        }
+    }
+
+    /// w252: mixLoudness({ maxTruePeakDb }) holds the ceiling as measured: a
+    /// limiter that lets the true peak past it gets the master gain lowered
+    /// under it, and one that can't be brought under is said, never
+    /// reported as reached.
+    #[test]
+    fn mix_loudness_honours_the_true_peak_ceiling_as_measured() {
+        let run = |stuck: bool| {
+            let (f, _) = talking();
+            f.host.lock().unwrap().engine = Some(Arc::new(Leaky { inner: MeasuredEngine(Mutex::default()), leak: 0.6, stuck }));
+            let mut session = f.session("project");
+            let placed = session.call(
+                "apply_commands",
+                json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                    "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+            );
+            assert_eq!(placed["isError"], false, "{placed}");
+            let ran = session.call(script::TOOL, json!({"script":"return await pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 });"}));
+            assert_eq!(ran["isError"], false, "{ran}");
+            result(&ran)["value"].clone()
+        };
+        let held = run(false);
+        assert!(held["truePeakDb"].as_f64().unwrap() <= -0.95, "{held}");
+        assert_eq!((held["ceiling"]["asked"].as_f64(), held["ceiling"]["met"].clone()), (Some(-1.0), json!(true)), "{held}");
+        assert!(held["limiter"].as_f64().unwrap() < -1.0, "the limiter's own ceiling came down: {held}");
+        let stuck = run(true);
+        assert_eq!(stuck["ceiling"]["met"], false, "{stuck}");
+        assert_eq!(stuck["reached"], false, "{stuck}");
+        assert!(stuck["note"].as_str().unwrap().contains("dBTP"), "{stuck}");
+    }
+
     /// A cut made by hand (split, trim, move) is recorded with its kind and
     /// reason, listed like any other, revised by recording it again, and
     /// restored.
@@ -3606,6 +3724,33 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
         let listed = headless_commands("seek");
         assert_eq!(listed["commands"][0]["command"], "transport.seek", "{listed}");
         assert_eq!(headless_commands("")["commands"].as_array().unwrap().len(), SCRIPT_ALLOWED_COMMANDS.len());
+    }
+}
+
+/// `pm.presets.saved` / `pm.presets.save`: house styles kept in the
+/// profile, the open project's beside the person's.
+fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
+    use pm_agents::skills;
+    let kind = args["kind"].as_str().unwrap_or("caption");
+    match args["op"].as_str() {
+        Some("house") => {
+            let user = skills::house(kind, None).map(|(s, _)| s);
+            let project_style = project.and_then(|p| skills::house(kind, Some(p))).filter(|(_, w)| *w == "project").map(|(s, _)| s);
+            let uses = if project_style.is_some() { json!("project") } else if user.is_some() { json!("user") } else { Value::Null };
+            Ok(json!({"kind": kind, "project": project_style, "user": user, "uses": uses}))
+        }
+        Some("saveHouse") => {
+            let scope = args["scope"].as_str().unwrap_or("user");
+            let project = match scope {
+                "user" => None,
+                "project" => Some(project.ok_or_else(|| Error::invalid("No project is open: save the house style for the person (scope: \"user\"), or open a project first."))?),
+                other => return Err(Error::invalid(format!("scope is \"project\" or \"user\", not \"{other}\"."))),
+            };
+            let style = args.get("style").filter(|s| !s.is_null());
+            skills::save_house(kind, project, style).map_err(|e| Error::invalid(e.to_string()))?;
+            Ok(json!({"kind": kind, "scope": scope, "style": style.cloned().unwrap_or(Value::Null)}))
+        }
+        _ => Err(Error::invalid("pm.presets: use saved or save.")),
     }
 }
 

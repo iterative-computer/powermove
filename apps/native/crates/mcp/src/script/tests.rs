@@ -355,6 +355,100 @@ fn every_pm_call_a_skill_names_is_declared() {
     assert!(checked > 40, "{checked} calls checked");
 }
 
+/// The code in a skill's backticks and code blocks.
+fn skill_code(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let (before, after) = rest.split_at(open);
+        out.extend(before.split('`').skip(1).step_by(2).map(str::to_owned));
+        let body = &after[3..];
+        let close = body.find("```").unwrap_or(body.len());
+        out.push(body[..close].to_owned());
+        rest = body.get(close + 3..).unwrap_or("");
+    }
+    out.extend(rest.split('`').skip(1).step_by(2).map(str::to_owned));
+    out
+}
+
+/// Every option, field and value a skill names in code is one the API
+/// declares (w254: skills named options and defaults the API had changed):
+/// `key: value` keys are declared fields, a quoted value after a key is a
+/// declared literal, and a bare `name` is a declared field or literal. A
+/// renamed option or result field fails here, not in an agent's script.
+#[test]
+fn every_option_and_field_a_skill_names_is_declared() {
+    let surface = declarations(&builtin());
+    let field = |name: &str| {
+        [format!(" {name}?:"), format!(" {name}:"), format!("{{{name}?:"), format!("{{{name}:"), format!("({name}?:"), format!("({name}:"), format!("\"{name}\"")]
+            .iter()
+            .any(|form| surface.contains(form.as_str()))
+    };
+    let ident = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut checked = 0;
+    let mut missing = vec![];
+    for skill in pm_agents::skills::library_in(None) {
+        for code in skill_code(&skill.text) {
+            let code = code.trim();
+            if ident(code) {
+                checked += 1;
+                if !field(code) {
+                    missing.push(format!("{}: `{code}`", skill.name));
+                }
+                continue;
+            }
+            if !code.contains("pm.") && !code.starts_with('{') && !code.contains(": ") {
+                continue;
+            }
+            // Strings are values, not keys: blank them first, keeping the
+            // ones that follow a key.
+            let bytes = code.as_bytes();
+            let mut i = 0;
+            let mut plain = String::new();
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c == '"' {
+                    let end = code[i + 1..].find('"').map_or(code.len(), |e| i + 1 + e);
+                    let literal = &code[i + 1..end.min(code.len())];
+                    // Free text (a reason, a name) is anything.
+                    let key = plain.trim_end().strip_suffix(':').map(|h| h.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or(""));
+                    let after_key = key.is_some_and(|k| !k.is_empty() && !["reason", "name", "summary", "subtitle", "ask", "id", "font", "color", "accent", "text"].contains(&k));
+                    if after_key && ident(literal) {
+                        checked += 1;
+                        if !surface.contains(&format!("\"{literal}\"")) {
+                            missing.push(format!("{}: value \"{literal}\" in `{code}`", skill.name));
+                        }
+                    }
+                    plain.push_str("\"\"");
+                    i = end + 1;
+                    continue;
+                }
+                plain.push(c);
+                i += 1;
+            }
+            let plain = plain.as_bytes();
+            for (at, _) in std::str::from_utf8(plain).unwrap().match_indices(':') {
+                let head = &plain[..at];
+                let start = head.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+                let key = std::str::from_utf8(&head[start..]).unwrap();
+                let opens = start > 0 && matches!(plain[..start].iter().rev().find(|c| **c != b' '), Some(b'{' | b',')) || plain[..start].iter().rev().find(|c| !c.is_ascii_whitespace()).is_some_and(|c| matches!(c, b'{' | b','));
+                if !ident(key) || !(opens || start == 0) {
+                    continue;
+                }
+                checked += 1;
+                if !field(key) {
+                    missing.push(format!("{}: option `{key}` in `{}`", skill.name, String::from_utf8_lossy(plain)));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not declared:\n{}", missing.join("\n"));
+    assert!(checked > 100, "{checked} names checked");
+}
+
 /// Every documented name is a topic: a namespace, a function or a type.
 #[test]
 fn types_take_any_declared_name() {

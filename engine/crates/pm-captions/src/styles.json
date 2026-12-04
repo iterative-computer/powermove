@@ -104,6 +104,38 @@
       }
     },
     {
+      "id": "cinematic",
+      "label": "Cinematic",
+      "description": "A thin, airy sentence-case line in the lower third that fades in and out. For film, documentary and brand stories.",
+      "style": {
+        "weight": 300,
+        "size": 44,
+        "tracking": 3,
+        "leading": 1.35,
+        "stroke": 2,
+        "strokeColor": "#00000066",
+        "maxWidth": 68,
+        "maxLines": 2,
+        "safeMargin": 9
+      }
+    },
+    {
+      "id": "documentary",
+      "label": "Documentary",
+      "description": "Clean, small subtitles low in the frame, as in documentaries and interviews.",
+      "style": {
+        "weight": 500,
+        "size": 40,
+        "tracking": 0.5,
+        "leading": 1.25,
+        "stroke": 2,
+        "strokeColor": "#000000B3",
+        "maxWidth": 72,
+        "maxLines": 2,
+        "safeMargin": 6
+      }
+    },
+    {
       "id": "paper",
       "label": "Paper",
       "description": "Dark type on a white card. Calm and editorial.",

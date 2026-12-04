@@ -4503,6 +4503,240 @@ fn a_lower_band_clear_for_most_beats_a_clear_band_over_the_head() {
     assert!(y0 >= 690. && y1 <= 1176., "{r}");
 }
 
+/// w252: 16:9 interview footage with burnt-in subtitles across the bottom,
+/// a graphic in the top right and a camera change at source 6 s (the face
+/// at x 0.42–0.52 before it, 0.62–0.70 after).
+struct Burnt;
+impl Burnt {
+    fn face(t: f64) -> [f64; 4] {
+        if t < 6. { [0.42, 0.15, 0.52, 0.40] } else { [0.62, 0.20, 0.70, 0.42] }
+    }
+}
+impl pm_mcp::EngineHook for Burnt {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1920,"height":1080,"fps":25})], audio: vec![], other_streams: 0 })
+    }
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<f64>> {
+        Ok(r.pairs.iter().map(|&(a, b)| if a < 6. - 1e-6 && b >= 6. - 1e-6 { 0.6 } else { 0.01 }).collect())
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![Self::face(r.frames.first().map_or(0., |f| f.source))])
+    }
+    fn layout(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<pm_mcp::media_tools::Layout> {
+        Ok(pm_mcp::media_tools::Layout {
+            frames: r.frames.iter().map(|f| pm_mcp::media_tools::FrameLayout {
+                faces: vec![Self::face(f.source)],
+                text: vec![[0.2, 0.82, 0.8, 0.875], [0.27, 0.885, 0.73, 0.935]],
+            }).collect(),
+            graphics: vec![[0.88, 0.04, 0.97, 0.10]],
+        })
+    }
+}
+
+/// A 16:9 clip of the Burnt footage in the 9:16 composition, letterboxed
+/// as an insert places it (source = composition + 0.5).
+fn burnt() -> Fixture {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Burnt));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_layer","target":"clip","patch":{"name":"Talk"}},
+        {"type":"set_property","target":"clip","path":"c.fit","value":"contain","mode":"static"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f
+}
+
+/// Each piece's window on its source (fractions of the frame) from its
+/// transform: the 1920×1080 picture contained in the clip's own box.
+fn window(layer: &Value) -> [f64; 4] {
+    let v = |path: &str| layer["p"][path]["v"].as_f64().or_else(|| layer["p"][path].as_f64()).unwrap();
+    let (s, px, py) = (v("scale.x") / 100., v("position.x"), v("position.y"));
+    let box_ = |k: &str| layer["d"][k].as_f64().or_else(|| layer["content"][k].as_f64()).unwrap_or(if k == "w" { 1080. } else { 1920. });
+    let k = (box_("w") / 1920.).min(box_("h") / 1080.);
+    let (vw, vh) = (1920. * k * s, 1080. * k * s);
+    let (cw, ch) = (1080. / vw, 1920. / vh);
+    let (cu, cv) = (0.5 - (px - 540.) / vw, 0.5 - (py - 960.) / vh);
+    [cu - cw / 2., cv - ch / 2., cu + cw / 2., cv + ch / 2.]
+}
+fn whole_or_out(b: [f64; 4], w: [f64; 4]) -> bool {
+    let inside = b[0] >= w[0] - 1e-6 && b[2] <= w[2] + 1e-6 && b[1] >= w[1] - 1e-6 && b[3] <= w[3] + 1e-6;
+    let out = b[2] <= w[0] + 1e-6 || b[0] >= w[2] - 1e-6 || b[3] <= w[1] + 1e-6 || b[1] >= w[3] - 1e-6;
+    inside || out
+}
+
+/// w252: reframing a 16:9 clip into 9:16 splits it at the camera change,
+/// frames each shot on its face and keeps the burnt-in subtitles and the
+/// graphic wholly in frame or wholly out, never cut.
+#[test]
+fn reframe_frames_each_shot_and_keeps_burnt_in_text_whole_or_out() {
+    let f = burnt();
+    let r = f.script(&talk(), "return await pm.reframe.clips();");
+    assert_eq!(r["shots"], json!(2), "{r}");
+    assert_eq!(r["split"].as_array().map(Vec::len), Some(1), "split at the camera change: {r}");
+    assert!((num(&r["split"][0]["at"]) - 5.5).abs() < 0.07, "within a frame or two of source 6 s: {r}");
+    let mut pieces: Vec<Value> = f.layers().into_iter().filter(|l| l["type"] == "video").collect();
+    pieces.sort_by(|a, b| a["from"].as_f64().unwrap().total_cmp(&b["from"].as_f64().unwrap()));
+    assert_eq!(pieces.len(), 2, "{r}");
+    for (k, l) in pieces.iter().enumerate() {
+        let w = window(l);
+        assert!(w[0] >= -1e-6 && w[2] <= 1. + 1e-6 && w[1] >= -1e-6 && w[3] <= 1. + 1e-6, "the frame stays covered: {w:?} {} {}", l["d"], l["p"]);
+        for b in [[0.2, 0.82, 0.8, 0.875], [0.27, 0.885, 0.73, 0.935], [0.88, 0.04, 0.97, 0.10]] {
+            assert!(whole_or_out(b, w), "piece {k}: {b:?} cut by the window {w:?}: {r}");
+        }
+        let face = Burnt::face(if k == 0 { 1. } else { 8. });
+        let (fx, cu) = ((face[0] + face[2]) / 2., (w[0] + w[2]) / 2.);
+        assert!((fx - cu).abs() < 0.12 * (w[2] - w[0]), "piece {k}: the face is placed in the middle: face {fx}, window {w:?}");
+        assert!(face[1] >= w[1] && face[3] <= w[3], "piece {k}: the whole face in frame: {w:?}");
+        // The subtitles go out of frame by zooming past the fill, not off a face.
+        assert!(w[3] <= 0.82 + 1e-6, "piece {k}: the subtitles are out: {w:?}");
+    }
+    assert!(r["summary"].as_str().unwrap().contains("kept out"), "{r}");
+}
+
+/// w252: reels.make frames each reel per shot, and the dissolves it laid
+/// between pieces whose framing then differs become cuts.
+#[test]
+fn reels_frame_per_shot_and_no_dissolve_spans_a_framing_change() {
+    let f = burnt();
+    let r = f.script(
+        &talk(),
+        "await pm.compositions.set({ duration: 20 });\n\
+         const [reel] = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 11.5 }], { tighten: { transcript: { words }, audio: false }, captions: false, loudness: false, evenSpeakers: false, quick: true, snap: false });\n\
+         const ls = await pm.compositions.with(reel.composition, async (p) => p.layers.get((await p.layers.list({ type: \"video\" })).map((x) => x.id)));\n\
+         return { framing: reel.framing, layers: (ls as any[]).map((d) => ({ id: d.id, start: d.start, transitions: d.transitions ?? null, content: { w: d.content?.w?.v ?? d.content?.w, h: d.content?.h?.v ?? d.content?.h }, p: Object.fromEntries(d.properties.filter((q: any) => /^(scale|position)\\.[xy]$/.test(q.path)).map((q: any) => [q.path, { v: q.value }])) })) };",
+    );
+    assert!(r["framing"]["summary"].is_string(), "{r}");
+    assert_eq!(r["framing"]["shots"], json!(2), "{r}");
+    let layers = r["layers"].as_array().unwrap();
+    for l in layers {
+        let w = window(l);
+        for b in [[0.2, 0.82, 0.8, 0.875], [0.27, 0.885, 0.73, 0.935]] {
+            assert!(whole_or_out(b, w), "{b:?} cut by {w:?}: {r}");
+        }
+    }
+    let mut sorted: Vec<&Value> = layers.iter().collect();
+    sorted.sort_by(|a, b| num(&a["start"]).total_cmp(&num(&b["start"])));
+    for pair in sorted.windows(2) {
+        let differ = ["scale.x", "position.x", "position.y"].iter().any(|k| (num(&pair[0]["p"][k]["v"]) - num(&pair[1]["p"][k]["v"])).abs() > 0.5);
+        if differ {
+            assert!(pair[0]["transitions"]["out"].is_null(), "a dissolve across a framing change: {r}");
+        }
+    }
+}
+
+/// w252: keyframes.set takes composition times: the keys land at the
+/// layer's own times (composition − start), and keep their composition
+/// times through a split and a head trim of the piece holding them.
+#[test]
+fn keyframes_land_at_composition_times_through_split_and_trim() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const tail = await pm.timeline.split(pm.ids.layer(\"clip\"), 3);\n\
+         await pm.keyframes.set(tail, \"position.x\", [{ time: 4, value: 0 }, { time: 10, value: 1080 }]);\n\
+         await pm.keyframes.set(tail, \"scale.x\", [{ time: 4, value: 100 }, { time: 10, value: 150 }]);\n\
+         const read = async () => ((await pm.layers.get(tail)) as any).properties.filter((q: any) => q.path === \"position.x\" || q.path === \"scale.x\").map((q: any) => q.keyframes.map((k: any) => k.time));\n\
+         const set = await read();\n\
+         const back = await pm.timeline.split(tail, 7);\n\
+         const split = await read();\n\
+         await pm.timeline.trim(tail, { start: 3.6 });\n\
+         const trimmed = await read();\n\
+         return { tail, set, split, trimmed, back };",
+    );
+    let doc = f.layers();
+    let tail = doc.iter().find(|l| l["id"] == r["tail"]).unwrap();
+    let from = tail["from"].as_f64().unwrap();
+    assert!((from - 3.6).abs() < 0.04, "{r}");
+    let local: Vec<f64> = tail["p"]["position.x"]["kf"].as_array().unwrap().iter().map(|k| k["t"].as_f64().unwrap()).collect();
+    assert!((local[0] + from - 4.).abs() < 1e-3 && (local[1] + from - 10.).abs() < 1e-3, "keys at composition 4 and 10 s: local {local:?} from {from}: {r}");
+    for k in ["set", "split", "trimmed"] {
+        assert_eq!(r[k], json!([[4, 10], [4, 10]]), "{k}: {r}");
+    }
+    let back = doc.iter().find(|l| l["id"] == r["back"]).unwrap();
+    let bl: Vec<f64> = back["p"]["position.x"]["kf"].as_array().unwrap().iter().map(|k| k["t"].as_f64().unwrap() + back["from"].as_f64().unwrap()).collect();
+    assert!((bl[0] - 4.).abs() < 1e-3 && (bl[1] - 10.).abs() < 1e-3, "the split-off piece keeps them too: {bl:?}");
+}
+
+/// w252: after a split, a ripple delete, a move and a trim by hand, every
+/// recorded cut still says where its join is, joins the pieces either side
+/// of it, and can be put back.
+#[test]
+fn cut_records_stay_true_through_hand_edits() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, leave: {}, audio: false, punchIn: false, jumpCuts: false });\n\
+         const pieces = (await pm.layers.list({ type: \"video\" })).sort((a, b) => a.start - b.start);\n\
+         // Split the second piece in its middle: the join before it is still one record.\n\
+         const p1 = pieces[1];\n\
+         const at = Math.round(((p1.start + p1.end) / 2) * 30) / 30;\n\
+         await pm.timeline.split(p1.id, at);\n\
+         const listed = await pm.cuts.list();\n\
+         const layers = (await pm.layers.list({ type: \"video\" })).map((l) => ({ id: l.id, start: l.start, end: l.end }));\n\
+         const restored = await pm.cuts.restore(listed[0].id);\n\
+         return { at, cuts: t.cuts, listed: listed.map((c) => ({ id: c.id, at: c.at, joins: c.joins })), layers, restored: restored.restored };",
+    );
+    let listed = r["listed"].as_array().unwrap();
+    assert!(!listed.is_empty(), "{r}");
+    let layers = r["layers"].as_array().unwrap();
+    for c in listed {
+        let at = num(&c["at"]);
+        // No record at the split (it leaves nothing out).
+        assert!((at - num(&r["at"])).abs() > 1e-3, "{c} is listed at the split: {r}");
+        let side = |k: &str| layers.iter().find(|l| l["id"] == c["joins"][k]);
+        let (inn, out) = (side("in"), side("out"));
+        assert!(inn.is_some() || out.is_some(), "{c} joins no piece: {r}");
+        if let Some(l) = inn {
+            assert!((num(&l["start"]) - at).abs() < 1e-3, "{c} isn't where its later piece begins: {r}");
+        }
+        if let Some(l) = out {
+            assert!((num(&l["end"]) - at).abs() < 1e-3, "{c} isn't where its earlier piece ends: {r}");
+        }
+        // A side with no piece is the composition's end (a cut of the tail).
+        if inn.is_none() {
+            assert!(layers.iter().all(|l| num(&l["end"]) <= at + 1e-3), "{c} lost the piece after it: {r}");
+        }
+    }
+    assert_eq!(r["restored"], r["listed"][0]["id"], "{r}");
+}
+
+/// w252: a move past the composition's end grows it (unless extend: false),
+/// and a ripple trim closes up what it takes out.
+#[test]
+fn moves_past_the_end_grow_the_composition_and_ripple_trims_close_up() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const tail = await pm.timeline.split(pm.ids.layer(\"clip\"), 6);\n\
+         const moved = await pm.timeline.move(tail, { delta: 2 });\n\
+         const grown = (await pm.project.state()).composition.duration;\n\
+         let refused = null;\n\
+         try { await pm.timeline.move(tail, { delta: 2, extend: false }); } catch (e) { refused = String(e); }\n\
+         await pm.timeline.move(tail, { delta: -2 });\n\
+         const before = (await pm.project.state()).composition.duration;\n\
+         const trimmed = await pm.timeline.trim(pm.ids.layer(\"clip\"), { end: 5 }, { ripple: true, reason: \"tighter ending\" });\n\
+         const after = (await pm.project.state()).composition.duration;\n\
+         const tailNow = (await pm.layers.list({ type: \"video\" })).find((l) => l.id === tail)!;\n\
+         return { moved, grown, refused, before, after, tailStart: tailNow.start, trimmed, cuts: (await pm.cuts.list()).map((c) => c.kind) };",
+    );
+    assert!((num(&r["grown"]) - 13.5).abs() < 0.05, "{r}");
+    assert!(r["moved"]["extended"].is_object(), "{r}");
+    assert!(r["refused"].as_str().is_some_and(|e| e.contains("extend: false")), "{r}");
+    assert!((num(&r["tailStart"]) - 5.).abs() < 0.04, "the clip after closes up: {r}");
+    assert!((num(&r["before"]) - num(&r["after"]) - 1.).abs() < 0.05, "{r}");
+    assert_eq!(r["cuts"], json!(["other"]), "the ripple trim is recorded: {r}");
+}
+
 // ---- Programme sections and cut mechanics (w251) ----
 
 /// The source spans the clip's pieces play, in order.

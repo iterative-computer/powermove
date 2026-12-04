@@ -117,6 +117,15 @@ pub trait EngineHook: Send + Sync {
     fn faces(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
         Ok(vec![])
     }
+    /// Faces and drawn-in text per frame, and graphics that hold still
+    /// across the frames. Without a picture reader: faces only, no text.
+    fn layout(&self, r: &crate::media_tools::FrameRequest) -> Result<crate::media_tools::Layout> {
+        let faces = self.faces(r)?;
+        Ok(crate::media_tools::Layout {
+            frames: r.frames.iter().map(|_| crate::media_tools::FrameLayout { faces: faces.clone(), text: vec![] }).collect(),
+            graphics: vec![],
+        })
+    }
     fn sheet(&self, _: &crate::media_tools::SheetRequest) -> Result<crate::services::Image> {
         Err(Error::unavailable(
             "engine labelled contact-sheet assembler",

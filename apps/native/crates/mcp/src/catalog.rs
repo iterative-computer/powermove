@@ -94,6 +94,14 @@ pub fn catalog() -> &'static Value {
                 // Reels show 1–4 words at a time, and a transcript mishears
                 // names: both asked at generation, not cue by cue (w221).
                 let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                // Every caption preset the caption engine ships (w254 added
+                // cinematic and documentary to the frozen six).
+                let styles: Value = serde_json::from_str(include_str!(
+                    "../../../../../engine/crates/pm-captions/src/styles.json"
+                ))
+                .expect("caption styles");
+                let ids: Vec<Value> = styles["presets"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+                properties.insert("style".into(), serde_json::json!({"type":"string","enum":ids}));
                 properties.insert("maxWords".into(), serde_json::json!({
                     "type":"integer","minimum":1,"maximum":12,
                     "description":"Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."
@@ -115,6 +123,10 @@ pub fn catalog() -> &'static Value {
                 tool["inputSchema"]["properties"]["insets"] = serde_json::json!({
                     "type":"boolean",
                     "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
+                });
+                tool["inputSchema"]["properties"]["layout"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
                 });
                 tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
                     "type":"boolean",

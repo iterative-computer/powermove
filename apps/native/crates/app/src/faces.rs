@@ -87,6 +87,10 @@ fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64
 
 /// Faces across `frames` (RGBA8): one rectangle per face, the union of
 /// where it sat in the frames it was found in, largest first.
+/// Faces in one RGBA8 frame, as found (no merging across frames).
+pub(crate) fn in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, w, h, c"VNDetectFaceRectanglesRequest"))).unwrap_or_default()
+}
 pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
     let found: Vec<[f64; 4]> = frames
         .iter()
