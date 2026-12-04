@@ -1378,3 +1378,34 @@ fn a_list_is_no_restart_and_a_phrase_redone_after_a_reset_is_a_retake() {
         .collect();
     assert!(retakes(&again, &levels).iter().any(|g| g.kind == "restart"));
 }
+
+/// w258, five-tips: speech the transcript timed short ("million" ends at
+/// 1.4 s by its time but sounds on to 1.62 s, at speaking level, with a
+/// sound gap after it). A pause cut whose start falls in that sound is not
+/// kept where asked: it moves onto the quiet after it, or is held; and an
+/// edge whose kept side approaches on quiet stays put.
+#[test]
+fn an_edge_at_speech_level_no_word_explains_is_moved_or_held() {
+    let pcm = sound(3., &[(1.0, 1.62, "voice"), (2.1, 2.8, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("million", 1.0, 1.4), w("views", 2.1, 2.8)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge_within(&c, 1.6, true, None, Some(1.4)) {
+        Placed::Snapped { to, .. } => assert!(to >= 1.62, "{to}"),
+        Placed::Held { .. } => {}
+        other => panic!("an edge in speech was kept: {other:?}"),
+    }
+    // Just past the sound: quiet at the instant, but the kept piece would
+    // play the voice right up to the cut and stop it dead.
+    let past = (1.62 * 30_f64).ceil() / 30.;
+    assert!(c.approach(past, true).is_some());
+    match place_edge_within(&c, past, true, None, Some(1.4)) {
+        Placed::Snapped { to, .. } => assert!(to >= 1.62 + EDGE_APPROACH - 1. / 30., "{to}"),
+        Placed::Held { .. } => {}
+        other => panic!("an edge right after speech was kept: {other:?}"),
+    }
+    assert!(c.approach(1.6, true).is_some());
+    assert!(c.approach(1.8, true).is_none());
+    assert_eq!(place_edge_within(&c, 1.8, true, None, Some(1.4)), Placed::Kept);
+}

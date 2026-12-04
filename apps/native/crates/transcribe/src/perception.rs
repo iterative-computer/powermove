@@ -49,6 +49,9 @@ pub const JOIN_FADE: f64 = 0.004;
 pub const PCM_RATE: f64 = 16000.;
 /// Phrases said again within this many seconds and words are restarts.
 pub const RESTART_WITHIN_SECONDS: f64 = 12.;
+/// How much of the kept side an edge's level is read over (s): the join
+/// listener's measure of the voice at a cut.
+pub const EDGE_APPROACH: f64 = 0.04;
 pub const RESTART_WITHIN_WORDS: usize = 12;
 /// A cut-off word finished within this many seconds is a stumble.
 pub const STUMBLE_WITHIN_SECONDS: f64 = 3.;
@@ -1685,6 +1688,22 @@ impl Clip<'_> {
         (self.levels.db_at(self.levels.index(s)) >= self.sound_db)
             .then(|| "sound at speaking level no word explains".to_owned())
     }
+    /// Sound at speaking level running up to an edge on its kept side: the
+    /// 40 ms the kept piece plays into an out edge (`out`, the cut's start)
+    /// or out of an in edge, measured as the join listener measures a cut's
+    /// edge, so the gate and review hold one definition of an edge in
+    /// speech (w258: a pause cut stopped mid-sound and the listener's
+    /// "stops abruptly" ranked it info). None: it approaches on quiet.
+    pub fn approach(&self, s: f64, out: bool) -> Option<String> {
+        if self.levels.rms.is_empty() {
+            return None;
+        }
+        let (a, b) = if out { (s - EDGE_APPROACH, s) } else { (s, s + EDGE_APPROACH) };
+        let (i, j) = (self.levels.index(a.max(0.)), self.levels.index(b.max(0.)));
+        let steps: Vec<f64> = (i..=j.max(i)).map(|k| f64::from(self.levels.rms[k]).powi(2)).collect();
+        let level = db((steps.iter().sum::<f64>() / steps.len() as f64).sqrt());
+        (level >= self.sound_db).then(|| format!("sound at speaking level ({level:.1} dBFS) running {} the edge", if out { "up to" } else { "on from" }))
+    }
     /// The nearest junction of two spoken words that touch or nearly touch
     /// (under 0.1 s apart), within `SNAP_LIMIT` of a source moment: its
     /// middle, and the two words.
@@ -2123,7 +2142,7 @@ pub fn place_edge_within(
             };
         }
     }
-    let Some(word) = clip.sounding(s) else {
+    let Some(word) = clip.sounding(s).or_else(|| clip.approach(s, out)) else {
         return Placed::Kept;
     };
     let frame = 1. / clip.fps;
@@ -2152,7 +2171,8 @@ pub fn place_edge_within(
     };
     frames.retain(|t| allowed(*t) && release_floor.as_ref().is_none_or(|(floor, ..)| *t >= floor - 1e-6));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
-    let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
+    // Quiet there, and the kept side approaches it on quiet too.
+    let quiet = |t: &f64| clip.quiet_at((clip.source)(*t)) && clip.approach((clip.source)(*t), out).is_none();
     if let Some(&to) = frames
         .iter()
         .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
@@ -2703,7 +2723,7 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     };
     // The voice at the cut: the last (or first) 40 ms.
     let edge_state = |s: &Side, ahead: bool| -> (&'static str, Option<f64>) {
-        let Some(d) = s.level(ahead, 0., 0.04) else {
+        let Some(d) = s.level(ahead, 0., EDGE_APPROACH) else {
             return ("no sound", None);
         };
         let state = if d >= s.room.sound_db {

@@ -6384,8 +6384,8 @@
         says: `The breath runs ${s0}–${s1} s (composition), ${before ? "before the cut, cut off at its end" : "after the cut, starting at it"}: move the ${before ? "out edge" : "in edge"} ${by} s ${before ? "earlier" : "later"} (pm.cuts.adjust(cutId, { ${before ? "outEdge" : "inEdge"}: ${before ? -by : by} })) so the cut takes the whole breath${before ? "" : ""}.${noisy ? ` The room is noisy (${`speech stands only ${r2(room.speechDb - room.db)} dB over it`}): this may be the room, not a breath; worth a listen, not a fix.` : ""}` };
     };
     // One join's problems ranked (w241): "blocking" (a word cut while it
-    // sounds, words doubled or heard wrong), "listen" (a breath split, a
-    // click, an abrupt stop, a level or room step of ROOM_LISTEN_DB or more,
+    // sounds, an edge at speech level, words doubled or heard wrong),
+    // "listen" (a breath split, a click, a level or room step of ROOM_LISTEN_DB or more,
     // a breath cut or click by ear) or "info" (the rest). The ear settles
     // the static ones: a join heard clean has no blocking static problem.
     const ROOM_LISTEN_DB = 6;
@@ -6396,7 +6396,11 @@
       const rankOf = (x) => {
         if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
-        if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
+        // An edge at speech level is cut mid-sound whatever the ear's words
+        // say (w258: the transcript heard "million views" fine across a cut
+        // that stopped the voice dead): blocking, as the cut gate holds it.
+        if (/stops abruptly/.test(x)) return "blocking";
+        if (/splits a breath|a click/.test(x)) return clean ? "info" : "listen";
         if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
         return "info";
       };
