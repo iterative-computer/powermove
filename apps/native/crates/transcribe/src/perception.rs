@@ -1450,6 +1450,9 @@ fn hum(pcm: &[f32], rate: f64, a: f64, b: f64) -> (f64, Option<f64>, f64) {
 }
 /// Fillers by the transcript's words and by sound. `pcm` is the 16 kHz
 /// mono sound the levels were read from.
+/// A drawn-out word is followed by at least this pause (s) to be heard as a
+/// hesitation.
+pub const HESITATION_PAUSE: f64 = 0.15;
 /// Short words a held hesitation is often written as.
 const HESITANT: &[&str] = &[
     "a", "i", "the", "and", "so", "to", "er", "eh", "ah", "oh", "mm", "an", "but", "or",
@@ -1491,9 +1494,14 @@ pub fn fillers(
         // Never from its identity alone (w250: a slow read's "and", "the"
         // and "or" were listed): the second ear must not hear the word
         // itself there; it hears the hesitation instead, or nothing.
+        // And a hesitation stops the speech: a pause or a filler follows it
+        // (a slow read's "and" runs straight into the next word).
         let d = w.end - w.start;
+        let next = words[i + 1..].iter().find(|n| spoken(n));
+        let stops = next.is_none_or(|n| n.start - w.end >= HESITATION_PAUSE || is_filler(&token(&n.text)));
         if HESITANT.contains(&k.as_str())
             && d >= 0.35
+            && stops
             && !pcm.is_empty()
             && !ear.is_some_and(|e| crate::hesitation::ear_hears(e, w))
         {

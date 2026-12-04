@@ -371,10 +371,12 @@ pub fn ear_hears(ear: &[Word], word: &Word) -> bool {
     if t.is_empty() {
         return false;
     }
-    heard_over(ear, word.start - 0.06, word.end + 0.06).any(|e| {
-        let h = p::token(&e.text);
-        h == t || (t.len() >= 3 && h.len() >= 2 && h.chars().next() == t.chars().next() && common(&h, &t) * 3 >= t.len().max(h.len()) * 2)
-    })
+    heard_over(ear, word.start - 0.06, word.end + 0.06).any(|e| spells(e, word))
+}
+/// Whether the ear's word `e` spells the transcript's word `w`.
+fn spells(e: &Word, w: &Word) -> bool {
+    let (h, t) = (p::token(&e.text), p::token(&w.text));
+    !t.is_empty() && (h == t || (t.len() >= 3 && h.len() >= 2 && h.chars().next() == t.chars().next() && common(&h, &t) * 3 >= t.len().max(h.len()) * 2))
 }
 /// Letters two spellings share in order (longest common subsequence).
 fn common(a: &str, b: &str) -> usize {
@@ -407,6 +409,9 @@ pub struct Heard {
     /// "ear": the second ear spelled it as a hesitation; "sound": its
     /// sound alone (held, voiced, flat or falling, the voice's own).
     pub by: &'static str,
+    /// Words it reaches into: (index, whether the word now starts at the
+    /// edge (else ends there), the edge).
+    pub trims: Vec<(usize, bool, f64)>,
 }
 /// A heard hesitation's pitch lies within this ratio of the voice around it
 /// (a music bed or a mains hum an octave under it is no voice).
@@ -416,7 +421,7 @@ pub const VOICE_PITCH: (f64, f64) = (0.65, 1.6);
 pub const EAR_UNDER_DB: f64 = 12.;
 pub const SOUND_UNDER_DB: f64 = 6.;
 /// On its sound alone it is held at least this long (s), its pitch falls at
-/// least this fast or stays level (semitones a second) and moves little.
+/// least this fast (semitones a second) and moves little.
 pub const SOUND_SECONDS: f64 = 0.12;
 pub const SOUND_SLOPE: f64 = -1.;
 pub const SOUND_WANDER: f64 = 3.;
@@ -425,7 +430,7 @@ pub const EAR_SECONDS: f64 = 0.08;
 /// Laughter as the ear spells it ("ha", "heh"): no hesitation.
 fn laugh(text: &str) -> bool {
     let t = p::token(text);
-    t.len() >= 2 && t.starts_with('h') && t.chars().skip(1).all(|c| "ae".contains(c) || c == 'h')
+    t.len() >= 2 && t.starts_with('h') && t.chars().skip(1).all(|c| "aeh".contains(c)) && (t.contains('a') || t.ends_with("eh"))
 }
 /// Whether the ear's vowel `e` belongs to the transcript's neighbouring
 /// word `w` (before it or after it), mistimed by the transcript: the ear's
@@ -439,6 +444,12 @@ fn part_of(ear: &[Word], e: &Word, w: &Word, before: bool) -> bool {
     if p::token(&e.text) == t {
         return true;
     }
+    // Inside the word's own time, and the ear spells the word nowhere else
+    // ("I" heard as "a"): the word's own sound.
+    let inside = if before { e.end <= w.end + 0.03 } else { e.start >= w.start - 0.03 };
+    if inside && !heard_over(ear, w.start - 0.1, w.end + 0.1).any(|x| !std::ptr::eq(x, e) && spells(x, w)) {
+        return true;
+    }
     let (a, b) = if before { (w.start - 0.06, e.end) } else { (e.start, w.end + 0.06) };
     let with: String = heard_over(ear, a, b).map(|x| p::token(&x.text)).collect();
     let without: String = heard_over(ear, a, b).filter(|x| !std::ptr::eq(*x, e)).map(|x| p::token(&x.text)).collect();
@@ -446,71 +457,151 @@ fn part_of(ear: &[Word], e: &Word, w: &Word, before: bool) -> bool {
 }
 /// A gap this long or longer is no hesitation's (a bed between answers).
 pub const GAP_MOST: f64 = 3.;
-/// Hesitations between words where the transcript wrote none: in each gap
-/// between spoken words (`after` the word index, from `a` to `b`), the
-/// steady voiced stretches in the voice's own pitch and near its level;
-/// the second ear's spelling of one as a hesitation ("a", "uh", "um")
-/// confirms it, the ear hearing a word there rules it out, and with the
-/// ear silent the sound alone must be a held, flat or falling hum.
+/// How far a hesitation may reach into the word after it (s): a speech
+/// model often times the next word from the hesitation's start ("uh so"
+/// written "So" from the "uh").
+pub const INTO_NEXT: f64 = 0.3;
+/// ... and back into the word before it.
+pub const INTO_PREVIOUS: f64 = 0.15;
+/// Hesitations at the boundaries between words where the transcript wrote
+/// none. At each boundary (`after` a word, the next spoken word after it),
+/// the steady voiced stretches in the voice's own pitch and near its level,
+/// from a little inside the word before to a little inside the word after
+/// (a hesitation the transcript timed into a word). The second ear's
+/// spelling of one as a hesitation ("a", "uh", "um") confirms it, the ear
+/// hearing another word there rules it out, and with no ear the sound
+/// alone must be a held, falling hum in the gap. A hesitation that
+/// reaches into a word takes that part of it (`trims`: the word and its new
+/// edge).
 pub fn heard_in_gaps(words: &[Word], gaps: &[(usize, f64, f64)], track: &Track, profile: &Profile, ear: Option<&[Word]>) -> Vec<Heard> {
-    let mut out = vec![];
+    let mut out: Vec<Heard> = vec![];
     for &(after, a, b) in gaps {
-        if b - a < 0.1 || b - a > GAP_MOST || after + 1 >= words.len() {
+        if b - a > GAP_MOST || after + 1 >= words.len() {
             continue;
         }
+        let (before, next) = (&words[after], &words[after + 1]);
         let Some((voice_db, voice_hz)) = profile.around(after.saturating_sub(1), (after + 2).min(words.len() - 1)) else {
             continue;
         };
-        let mut found: Vec<Heard> = vec![];
-        for h in hums(track, profile, a + 0.02, b - 0.02) {
+        // Each word keeps at least its plausible length.
+        let lo = (a - INTO_PREVIOUS).max(before.start + p::plausible_length(&before.text));
+        let hi = (b + INTO_NEXT).min(next.end - p::plausible_length(&next.text));
+        if hi - lo < EAR_SECONDS {
+            continue;
+        }
+        // Voice-like stretches, those close together as one.
+        let mut runs: Vec<(f64, f64, f64, Vec<Hum>)> = vec![];
+        for h in hums(track, profile, lo, hi) {
             let ratio = h.hz / voice_hz;
             if !(VOICE_PITCH.0..=VOICE_PITCH.1).contains(&ratio) || h.db < voice_db - EAR_UNDER_DB {
                 continue;
             }
-            let (x, y) = (h.start - 0.06, h.end + 0.06);
-            let mut by = None;
-            if let Some(ear) = ear {
-                let said: Vec<&Word> = heard_over(ear, x, y).collect();
-                if said.iter().any(|e| (!spelled_like_filler(&e.text) && p::token(&e.text).len() >= 2) || laugh(&e.text)) {
-                    continue;
+            match runs.last_mut() {
+                Some(r) if h.start - r.1 <= 0.06 => {
+                    r.1 = h.end;
+                    r.3.push(h);
                 }
-                let (before, next) = (&words[after], &words[after + 1]);
-                if h.seconds() >= EAR_SECONDS
-                    && said.iter().any(|e| spelled_like_filler(&e.text) && !part_of(ear, e, before, true) && !part_of(ear, e, next, false))
-                {
-                    by = Some(("ear", 0.9));
-                }
-            }
-            // With the ear there and not hearing a hesitation, the sound
-            // alone doesn't make one (w250: the tail of a mistimed word and
-            // a music bed's held note were heard as "uh").
-            if by.is_none()
-                && ear.is_none()
-                && h.seconds() >= SOUND_SECONDS
-                && h.slope <= SOUND_SLOPE.abs()
-                && (h.slope <= SOUND_SLOPE || h.wander <= 1.)
-                && h.wander <= SOUND_WANDER
-                && h.db >= voice_db - SOUND_UNDER_DB
-                && h.central <= 1.2
-            {
-                by = Some(("sound", 0.6));
-            }
-            if let Some((by, confidence)) = by {
-                match found.last_mut() {
-                    Some(f) if h.start - f.end <= 0.1 => {
-                        f.end = h.end;
-                        f.confidence = f.confidence.max(confidence);
-                        if by == "ear" {
-                            f.by = "ear";
-                        }
-                    }
-                    _ => found.push(Heard { start: h.start, end: h.end, hz: h.hz, confidence, by }),
-                }
+                _ => runs.push((h.start, h.end, h.hz, vec![h])),
             }
         }
-        out.extend(found);
+        let debug = std::env::var("PM_HES_DEBUG").ok().and_then(|v| v.parse::<f64>().ok()).filter(|t| (a - 0.5..=b + 0.5).contains(t)).is_some();
+        if debug {
+            eprintln!("boundary {:?} {:.2}-{:.2} | {:?} {:.2}-{:.2} window {lo:.2}-{hi:.2} voice {voice_db:.1} dB {voice_hz:.0} Hz runs {:?}", before.text, before.start, before.end, next.text, next.start, next.end,
+                runs.iter().map(|r| (r.0, r.1, r.3.iter().map(|h| (h.start, h.end, h.hz.round(), h.db.round(), h.central)).collect::<Vec<_>>())).collect::<Vec<_>>());
+            for h in hums(track, profile, lo, hi) { eprintln!("   hum {:.2}-{:.2} {:.0} Hz {:.1} dB slope {:.1} wander {:.1} central {:.2}", h.start, h.end, h.hz, h.db, h.slope, h.wander, h.central); }
+        }
+        for (mut x, mut y, hz, parts) in runs {
+            // It begins in the gap or within reach of it, not deep inside a word.
+            if y <= a - 0.02 || x >= b + INTO_NEXT - EAR_SECONDS {
+                continue;
+            }
+            let mut by = None;
+            if let Some(ear) = ear {
+                // The ear's own spelling of the neighbours bounds it.
+                for e in heard_over(ear, x - 0.04, y + 0.04) {
+                    if spells(e, before) && e.start < x + 0.04 {
+                        x = x.max(e.end);
+                    } else if spells(e, next) && e.end > y - 0.04 {
+                        y = y.min(e.start);
+                    }
+                }
+                // It takes part of a word only where the ear hears that word
+                // itself apart from it (w250: "I", "he", "it" spelled "a",
+                // "i", "an" by the ear were heard as hesitations).
+                let apart = |w: &Word, edge: f64, after_it: bool| {
+                    heard_over(ear, w.start - 0.1, w.end + 0.1).any(|e| spells(e, w) && if after_it { e.start >= edge - 0.04 } else { e.end <= edge + 0.04 })
+                };
+                if y > next.start + 0.02 && !apart(next, y, true) {
+                    y = y.min(next.start);
+                }
+                if x < before.end - 0.02 && !apart(before, x, false) {
+                    x = x.max(before.end);
+                }
+                if y - x < EAR_SECONDS - 0.005 {
+                    continue;
+                }
+                let said: Vec<&Word> = heard_over(ear, x - 0.04, y + 0.04).collect();
+                let other = said.iter().any(|e| {
+                    let core = e.end > x + 0.02 && e.start < y - 0.02;
+                    core && ((!spelled_like_filler(&e.text) && p::token(&e.text).len() >= 2) || laugh(&e.text))
+                });
+                if other {
+                    continue;
+                }
+                if said.iter().any(|e| spelled_like_filler(&e.text) && !part_of(ear, e, before, true) && !part_of(ear, e, next, false)) {
+                    by = Some(("ear", 0.9));
+                }
+            } else if x >= a - 0.02 && y <= b + 0.02 {
+                // No ear: a held, flat or falling hum in the gap itself.
+                let h = parts.iter().copied().max_by(|p, q| p.seconds().total_cmp(&q.seconds()));
+                if h.is_some_and(|h| {
+                    h.seconds() >= SOUND_SECONDS
+                        && h.slope <= SOUND_SLOPE
+                        && h.wander <= SOUND_WANDER
+                        && h.db >= voice_db - SOUND_UNDER_DB
+                }) {
+                    by = Some(("sound", 0.6));
+                }
+            }
+            let Some((by, confidence)) = by else { continue };
+            let mut trims = vec![];
+            if x < before.end {
+                trims.push((after, false, x));
+            }
+            if y > next.start {
+                trims.push((after + 1, true, y));
+            }
+            out.push(Heard { start: x, end: y, hz, confidence, by, trims });
+        }
     }
     out
+}
+/// Puts heard hesitations into the words as "uh" (the words they reach into
+/// trimmed back to their edges), in time order; returns the words put in.
+pub fn put_in(words: &mut Vec<Word>, heard: &[Heard]) -> Vec<Word> {
+    let mut put = vec![];
+    for h in heard {
+        // Never leaves a word shorter than it plausibly lasts (two
+        // hesitations either side of one word).
+        let fits = h.trims.iter().all(|&(i, starts, at)| {
+            let (a, b) = if starts { (at.max(words[i].start), words[i].end) } else { (words[i].start, at.min(words[i].end)) };
+            b - a >= p::plausible_length(&words[i].text)
+        });
+        if !fits {
+            continue;
+        }
+        for &(i, starts, at) in &h.trims {
+            if starts {
+                words[i].start = words[i].start.max(at);
+            } else {
+                words[i].end = words[i].end.min(at);
+            }
+        }
+        put.push(Word { text: "uh".into(), start: (h.start * 1000.).round() / 1000., end: (h.end * 1000.).round() / 1000., confidence: Some(h.confidence) });
+    }
+    words.extend(put.iter().cloned());
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    put
 }
 
 /// Whether a word a speech model re-read from a hole in the transcript is
@@ -524,4 +615,169 @@ pub fn made_up(ear: &[Word], w: &Word, said: &[Word]) -> bool {
     }
     let t = p::token(&w.text);
     !ear_hears(ear, w) && said.iter().rev().take(4).any(|s| p::token(&s.text) == t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RATE: f64 = 16000.;
+    fn w(text: &str, start: f64, end: f64) -> Word {
+        Word { text: text.into(), start, end, confidence: None }
+    }
+    /// Room noise with sounds laid over it: (start, end, kind) where kind is
+    /// "word" (a voiced syllable whose pitch glides, 110–170 Hz), "uh" (a
+    /// held voiced sound on one pitch, falling a little, 130→124 Hz), "rise"
+    /// (held, but gliding up an octave), or "low" (a steady tone an octave
+    /// under the voice, as a music bed's or a mains hum's).
+    fn sound(seconds: f64, parts: &[(f64, f64, &str)]) -> Vec<f32> {
+        let n = (seconds * RATE) as usize;
+        let mut seed = 11u32;
+        let mut pcm: Vec<f32> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) as f32 * 0.0008
+            })
+            .collect();
+        for &(a, b, kind) in parts {
+            let (x, y) = ((a * RATE) as usize, ((b * RATE) as usize).min(n));
+            let mut phase = 0f64;
+            for (k, v) in pcm[x..y].iter_mut().enumerate() {
+                let t = k as f64 / RATE;
+                let u = t / (b - a);
+                let hz = match kind {
+                    "word" => 140. + 30. * (t * 9.).sin(),
+                    "uh" => 130. - 6. * u,
+                    "rise" => 120. * 2f64.powf(u),
+                    _ => 65.,
+                };
+                phase += std::f64::consts::TAU * hz / RATE;
+                // A word's vowels move (its harmonics' balance changes); a
+                // hesitation holds the vowel in the middle of them.
+                let (h2, h3) = if kind == "word" { (0.12 + 0.1 * (t * 11.).sin(), 0.06 + 0.05 * (t * 7.).cos()) } else { (0.12, 0.06) };
+                let s = 0.25 * phase.sin() + h2 * (2. * phase).sin() + h3 * (3. * phase).sin();
+                *v += s as f32;
+            }
+        }
+        pcm
+    }
+    fn read(pcm: &[f32], words: &[Word]) -> (Track, Profile) {
+        let track = Track::read(pcm, RATE);
+        let profile = Profile::of(&track, words);
+        (track, profile)
+    }
+    fn boundaries(words: &[Word]) -> Vec<(usize, f64, f64)> {
+        (0..words.len() - 1).map(|i| (i, words[i].end, words[i + 1].start)).collect()
+    }
+
+    #[test]
+    fn the_track_reads_a_held_sounds_pitch() {
+        let pcm = sound(1., &[(0.2, 0.8, "uh")]);
+        let track = Track::read(&pcm, RATE);
+        let voiced: Vec<&Frame> = track.span(0.3, 0.7).iter().filter(|f| f.voiced()).collect();
+        assert!(voiced.len() >= 35, "{}", voiced.len());
+        assert!(voiced.iter().all(|f| (f.hz - 127.).abs() < 6.), "{:?}", voiced.iter().map(|f| f.hz).collect::<Vec<_>>());
+        assert!(track.span(0.85, 0.95).iter().all(|f| !f.voiced()));
+    }
+
+    /// "so [uh] then": the second ear spells the held sound "a"; it is heard
+    /// and put into the words as "uh". Where the ear hears a word there
+    /// ("the"), the sound is that word, not a hesitation.
+    #[test]
+    fn a_hesitation_the_ear_spells_is_heard_between_words() {
+        let words = vec![w("so", 0.3, 0.7), w("then", 1.4, 1.8), w("we", 1.9, 2.3)];
+        let pcm = sound(3., &[(0.3, 0.7, "word"), (0.9, 1.2, "uh"), (1.4, 1.8, "word"), (1.9, 2.3, "word")]);
+        let (track, profile) = read(&pcm, &words);
+        let ear = vec![w("so", 0.32, 0.4), w("a", 1.0, 1.04), w("then", 1.42, 1.6), w("we", 1.92, 2.0)];
+        let heard = heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear));
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].by, "ear");
+        assert!(heard[0].start >= 0.85 && heard[0].start <= 0.95 && heard[0].end >= 1.15 && heard[0].end <= 1.25, "{heard:?}");
+        let mut all = words.clone();
+        let put = put_in(&mut all, &heard);
+        assert_eq!(put.len(), 1);
+        assert_eq!(all.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["so", "uh", "then", "we"]);
+        // The ear hears a word there: a word the transcript missed, no filler.
+        let ear = vec![w("so", 0.32, 0.4), w("the", 1.0, 1.08), w("then", 1.42, 1.6), w("we", 1.92, 2.0)];
+        assert!(heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear)).is_empty());
+        // Laughter isn't a hesitation either.
+        let ear = vec![w("so", 0.32, 0.4), w("ha", 1.0, 1.04), w("then", 1.42, 1.6)];
+        assert!(heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear)).is_empty());
+    }
+
+    /// A steady tone an octave under the voice (a music bed, a mains hum) is
+    /// no hesitation, even where the ear writes a vowel.
+    #[test]
+    fn a_tone_off_the_voices_pitch_is_no_hesitation() {
+        let words = vec![w("so", 0.3, 0.7), w("then", 1.4, 1.8), w("we", 1.9, 2.3)];
+        let pcm = sound(3., &[(0.3, 0.7, "word"), (0.9, 1.2, "low"), (1.4, 1.8, "word"), (1.9, 2.3, "word")]);
+        let (track, profile) = read(&pcm, &words);
+        let ear = vec![w("a", 1.0, 1.04)];
+        assert!(heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear)).is_empty());
+    }
+
+    /// "[uh] so" written "So" from the hesitation's start: the ear spells
+    /// "so" after the held sound, so the hesitation takes the word's start.
+    /// Where the ear has no other spelling for the word ("I" heard as "a"),
+    /// the vowel is the word's own and nothing is heard.
+    #[test]
+    fn a_hesitation_timed_into_the_next_word_takes_its_start() {
+        let words = vec![w("go.", 0.3, 0.7), w("So", 1.0, 1.6), w("we", 1.7, 2.1)];
+        let pcm = sound(2.5, &[(0.3, 0.7, "word"), (1.0, 1.25, "uh"), (1.3, 1.6, "word"), (1.7, 2.1, "word")]);
+        let (track, profile) = read(&pcm, &words);
+        let ear = vec![w("go", 0.32, 0.4), w("an", 1.06, 1.1), w("so", 1.32, 1.4), w("we", 1.72, 1.8)];
+        let heard = heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear));
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].trims.len(), 1, "{heard:?}");
+        let (i, starts, at) = heard[0].trims[0];
+        assert!(i == 1 && starts && (1.2..=1.33).contains(&at), "{heard:?}");
+        let mut all = words.clone();
+        put_in(&mut all, &heard);
+        assert_eq!(all[1].text, "uh");
+        assert!(all[2].text == "So" && all[2].start >= 1.2, "{all:?}");
+        // "I" spelled "a" by the ear, inside the word's own time.
+        let words = vec![w("go.", 0.3, 0.7), w("I", 1.0, 1.25), w("we", 1.7, 2.1)];
+        let ear = vec![w("go", 0.32, 0.4), w("a", 1.06, 1.1), w("we", 1.72, 1.8)];
+        assert!(heard_in_gaps(&words, &boundaries(&words), &track, &profile, Some(&ear)).is_empty());
+    }
+
+    /// With no ear (the aligner not downloaded), the sound alone: a held,
+    /// level or falling hum in the gap is heard; one that glides up an
+    /// octave is not.
+    #[test]
+    fn without_the_ear_a_held_falling_hum_is_heard_and_a_glide_is_not() {
+        let words = vec![w("so", 0.3, 0.7), w("then", 1.4, 1.8), w("we", 1.9, 2.3)];
+        let held = sound(3., &[(0.3, 0.7, "word"), (0.9, 1.2, "uh"), (1.4, 1.8, "word"), (1.9, 2.3, "word")]);
+        let (track, profile) = read(&held, &words);
+        let heard = heard_in_gaps(&words, &boundaries(&words), &track, &profile, None);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].by, "sound");
+        let glide = sound(3., &[(0.3, 0.7, "word"), (0.9, 1.2, "rise"), (1.4, 1.8, "word"), (1.9, 2.3, "word")]);
+        let (track, profile) = read(&glide, &words);
+        assert!(heard_in_gaps(&words, &boundaries(&words), &track, &profile, None).is_empty());
+    }
+
+    #[test]
+    fn the_ear_spells_hesitations_with_vowels() {
+        for t in ["a", "ah", "uh", "um", "er", "m", "an", "am"] {
+            assert!(spelled_like_filler(t), "{t}");
+        }
+        for t in ["the", "and", "no", "in", "you", "so", "oh", "or"] {
+            assert!(!spelled_like_filler(t), "{t}");
+        }
+        assert!(laugh("ha") && laugh("haha") && laugh("heh") && !laugh("he") && !laugh("hum"));
+    }
+
+    /// A word re-read from a hole is kept when the ear hears it; made up of
+    /// music when the ear hears nothing there, or when the ear hears
+    /// something else and the word repeats one just said.
+    #[test]
+    fn a_reread_word_the_ear_does_not_hear_is_made_up() {
+        let said = vec![w("that", 1.0, 1.2), w("by", 1.3, 1.5)];
+        let ear = vec![w("twenty", 2.0, 2.4), w("thirty", 2.5, 2.9), w("tell", 5.0, 5.2)];
+        assert!(made_up(&ear, &w("I", 3.6, 3.8), &said), "nothing heard there");
+        assert!(made_up(&ear, &w("by", 2.5, 2.9), &said), "a repeat the ear hears as something else");
+        assert!(!made_up(&ear, &w("thirty", 2.5, 2.9), &said));
+        assert!(!made_up(&ear, &w("tell", 5.0, 5.25), &said));
+        assert!(ear_hears(&ear, &w("Thirty.", 2.5, 2.9)) && !ear_hears(&ear, &w("by", 2.5, 2.9)));
+    }
 }

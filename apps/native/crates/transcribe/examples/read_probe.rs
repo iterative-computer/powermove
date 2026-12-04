@@ -41,9 +41,7 @@ fn main() {
     let profile = h::Profile::of(&track, &words);
     let gaps: Vec<(usize, f64, f64)> = (0..words.len().saturating_sub(1)).filter(|&i| p::spoken(&words[i]) && p::spoken(&words[i + 1])).map(|i| (i, words[i].end, words[i + 1].start)).collect();
     let found = h::heard_in_gaps(&words, &gaps, &track, &profile, ear_ref);
-    let inserted: Vec<Word> = found.iter().map(|f| Word { text: "uh".into(), start: f.start, end: f.end, confidence: Some(f.confidence) }).collect();
-    words.extend(inserted.iter().cloned());
-    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let inserted = h::put_in(&mut words, &found);
     let mut fillers = p::fillers(&words, &levels, &pcm, rate, ear_ref);
     for f in &mut fillers {
         if let Some(i) = f.word && inserted.iter().any(|x| x.start == words[i].start) {

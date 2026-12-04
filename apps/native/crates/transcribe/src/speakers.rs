@@ -79,6 +79,10 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
             s.print[d] = (s.print[d] - mean) / sd * weight;
         }
     }
+    if let Ok(path) = std::env::var("PM_SPEAKERS_DUMP") {
+        let rows: Vec<String> = stretches.iter().map(|s| format!("{:.2}\t{:.2}\t{}", s.start, s.end, s.raw.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join("\t"))).collect();
+        let _ = std::fs::write(path, rows.join("\n"));
+    }
     let points: Vec<&[f64]> = stretches.iter().map(|s| s.print.as_slice()).collect();
     let mut best = (vec![0usize; stretches.len()], 1usize, SEPARATE);
     for k in 2..=4.min(stretches.len() / 3) {
@@ -156,10 +160,6 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
 }
 /// Two voices this close (seconds) where the speaker changes overlap.
 const OVERLAP_GAP: f64 = 0.05;
-/// Two groups this far apart in level (dB) with the same pitch are one voice
-/// near and off the microphone (w233: an off-mic aside read as a second
-/// speaker on a one-person clip).
-const OFF_MIC_DB: f64 = 3.;
 /// Speakers whose pitches differ by this (ln Hz, about 25%) can be told
 /// apart word by word.
 const PITCH_APART: f64 = 0.22;
@@ -285,10 +285,10 @@ fn pitch_track(pcm: &[f32], rate: f64) -> Vec<Option<f64>> {
     }
     out
 }
-/// Every two groups differ the way two voices do: pitch by more than 10%,
-/// or the spectral envelope by more than a voice's own variation (cepstra,
-/// RMS over the twelve, in ln-energy units) at about one level (within
-/// [`OFF_MIC_DB`]).
+/// Every two groups differ the way two voices do: pitch by more than
+/// [`PITCH_APART_LN`] and the spectral envelope by more than a voice's own
+/// variation (cepstra, RMS over the twelve, in ln-energy units) both, or
+/// the channel the sound comes through ([`CHANNEL_APART`]).
 fn audibly_apart(stretches: &[Stretch], labels: &[usize], k: usize) -> bool {
     let centre = |c: usize| -> Option<Vec<f64>> {
         let mine: Vec<&Stretch> = stretches.iter().zip(labels).filter(|(_, l)| **l == c).map(|(s, _)| s).collect();
@@ -310,20 +310,28 @@ fn audibly_apart(stretches: &[Stretch], labels: &[usize], k: usize) -> bool {
         for b in a + 1..k {
             let (x, y) = (&centres[a], &centres[b]);
             let pitch = (x[2 * CEPS] - y[2 * CEPS]).abs();
-            let level = (x[2 * CEPS + 1] - y[2 * CEPS + 1]).abs();
             let ceps = ((0..CEPS).map(|d| (x[d] - y[d]).powi(2)).sum::<f64>() / CEPS as f64).sqrt();
-            // The voice differs (pitch), or the envelope does at about one
-            // distance: a level step alone is one voice off the microphone.
-            if !(pitch > 0.10 || (ceps > ENVELOPE_APART && level < OFF_MIC_DB)) {
+            let channel = (x[2 * CEPS + 2] - y[2 * CEPS + 2]).abs();
+            // Two voices differ in pitch and in envelope both (w250: one
+            // voice's pitch read an octave off, or its envelope dulled off
+            // the microphone, split one speaker in two; a level step alone
+            // is one voice at another distance), or the sound comes through
+            // another channel (a radio downlink's band against a hall's).
+            if !((pitch > PITCH_APART_LN && ceps > ENVELOPE_APART) || channel > CHANNEL_APART) {
                 return false;
             }
         }
     }
     true
 }
+/// Two channels: the share of sound past a radio band's top differs by this
+/// much (ln energy, about 9 dB).
+const CHANNEL_APART: f64 = 2.;
 /// Cepstral distance (RMS over c1–c12) beyond one voice's stretch-to-stretch
 /// variation.
-const ENVELOPE_APART: f64 = 0.6;
+const ENVELOPE_APART: f64 = 0.9;
+/// Pitch apart (ln, about 13%).
+const PITCH_APART_LN: f64 = 0.12;
 /// When the voices sit far apart in level (two microphones, two distances),
 /// a word much louder than its speaker and near a louder voice's level is
 /// that voice's: an interjection said over the end of a turn joins the
@@ -404,13 +412,17 @@ fn distance(s: &Stretch, t: f64) -> f64 {
         0.
     }
 }
-/// Mean cepstra, their spread, pitch, level.
+/// What groups the stretches: the envelope's broad shape (c1–c6), pitch
+/// twice over, and the channel (past the top of a radio band). The finer
+/// cepstra, their spread and the level move with the words and the
+/// distance more than with the voice (w250: they split one speaker by the
+/// room's music beds and pulled two apart voices together).
 fn weight(d: usize) -> f64 {
     match d {
-        d if d < CEPS => 1.0,
-        d if d < 2 * CEPS => 0.5,
-        d if d == 2 * CEPS => 1.5,
-        _ => 1.5,
+        d if d < 6 => 1.0,
+        d if d == 2 * CEPS => 2.0,
+        d if d == 2 * CEPS + 2 => 1.0,
+        _ => 0.,
     }
 }
 
@@ -498,7 +510,7 @@ fn voice_print(
     let window: Vec<f32> = (0..FRAME)
         .map(|i| 0.5 - 0.5 * (2. * std::f32::consts::PI * i as f32 / (FRAME - 1) as f32).cos())
         .collect();
-    let mut frames: Vec<(f64, Vec<f64>, Option<f64>)> = vec![];
+    let mut frames: Vec<(f64, Vec<f64>, Option<f64>, [f64; 2])> = vec![];
     let mut input = forward.make_input_vec();
     let mut spectrum = forward.make_output_vec();
     let mut back = inverse.make_output_vec();
@@ -545,14 +557,24 @@ fn voice_print(
         } else {
             None
         };
-        frames.push((energy, ceps, pitch));
+        // The channel: how much of the sound reaches past a phone or radio
+        // band's top (3.6–7 kHz over 0.3–3.4 kHz) and under its bottom
+        // (60–250 Hz), ln-energy (w250: a downlink and a conference hall
+        // differ in the band the sound comes through, whoever speaks).
+        let band = |a: f64, b: f64| -> f64 {
+            let (x, y) = (((a / rate) * FFT as f64) as usize, (((b / rate) * FFT as f64) as usize).min(FFT / 2));
+            f64::from(power[x..y.max(x + 1)].iter().sum::<f32>()).max(1e-12)
+        };
+        let mid = band(300., 3400.);
+        let channel = [(band(3600., 7000f64.min(rate / 2. - 100.)) / mid).ln(), (band(60., 250.) / mid).ln()];
+        frames.push((energy, ceps, pitch, channel));
     }
     // The voice: frames within 15 dB of the stretch's loudest.
     let top = frames.iter().map(|f| f.0).fold(0f64, f64::max);
     if top <= 1e-10 {
         return None;
     }
-    let voiced: Vec<&(f64, Vec<f64>, Option<f64>)> =
+    let voiced: Vec<&(f64, Vec<f64>, Option<f64>, [f64; 2])> =
         frames.iter().filter(|f| f.0 >= top * 10f64.powf(-1.5)).collect();
     if voiced.len() < 3 {
         return None;
@@ -573,6 +595,9 @@ fn voice_print(
     print.extend(spread);
     print.push(pitch);
     print.push(level_db);
+    for c in 0..2 {
+        print.push(voiced.iter().map(|f| f.3[c]).sum::<f64>() / n);
+    }
     Some((print, level_db))
 }
 
