@@ -371,6 +371,11 @@ pub fn plan(
             }
             "trim" => {
                 let (asked_start, mut asked_stop) = (n(a, "start", 0.)?, n(a, "end", 0.)?);
+                // A composition a sliver short of a whole frame holds that
+                // frame (w262: a length read from a 29.97 container came to
+                // 7173.99 frames, and every trim to the end lost frame 7174).
+                let whole = (comp_dur * fps).round() / fps;
+                let comp_dur = if (whole - comp_dur).abs() < 0.25 / fps { comp_dur.max(whole) } else { comp_dur };
                 // Under a frame past the composition's end is its end
                 // (a duration read from the media rounds differently, w221).
                 if asked_stop > comp_dur && asked_stop - comp_dur < 1. / fps {

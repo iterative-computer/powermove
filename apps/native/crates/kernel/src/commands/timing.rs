@@ -1140,9 +1140,9 @@ fn leaves(cx: &Cx<'_>, ids: &[String]) -> Result<(Option<String>, Vec<Value>), C
 /// `at`: the one ending there (`before`) or starting there.
 fn abutting(layers: &[Value], layer: &Value, at: f64, before: bool) -> Option<Value> {
     let track = |l: &Value| values::num(l, "track").unwrap_or(0.0);
-    layers
+    let meets: Vec<&Value> = layers
         .iter()
-        .find(|l| {
+        .filter(|l| {
             let (from, end) = ends(l);
             values::text(l, "id") != values::text(layer, "id")
                 && values::text(l, "type") != Some("group")
@@ -1152,7 +1152,16 @@ fn abutting(layers: &[Value], layer: &Value, at: f64, before: bool) -> Option<Va
                 && !locked_here(layers, l)
                 && ((if before { end } else { from }) - at).abs() < EDGE_EPS
         })
-        .cloned()
+        .collect();
+    // The neighbour of the same kind first: a picture's cut rolls with the
+    // next picture, a sound's with the next sound (w263: a separated sound
+    // or a title starting at the cut was taken for the next clip).
+    let kind = values::text(layer, "type");
+    meets
+        .iter()
+        .find(|l| values::text(l, "type") == kind)
+        .or_else(|| meets.first())
+        .map(|l| (*l).clone())
 }
 
 fn put(cx: &mut Cx<'_>, layer: Value) -> Result<(), CommandError> {

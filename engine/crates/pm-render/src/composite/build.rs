@@ -129,11 +129,11 @@ fn mask_values<'d>(
         } else {
             MaskShape::Rect
         },
-        mode: if mode == JsValue::from("subtract") {
-            MaskMode::Subtract
-        } else {
-            MaskMode::Add
+        mode: match &mode {
+            JsValue::String(name) => MaskMode::from_name(&name.to_string_lossy()),
+            _ => MaskMode::Add,
         },
+        inverted: node::truthy(node::member(Some(m), "inverted")),
         path,
     })
 }

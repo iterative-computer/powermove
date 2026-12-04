@@ -3527,6 +3527,61 @@ fn assign_speaker_is_kept_with_the_media() {
     assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
 }
 
+/// A dialogue read that names its speakers as the project's media record
+/// corrects them, the way the app's speech service does.
+struct Corrected;
+impl pm_mcp::services::Speech for Corrected {
+    fn transcribe(&self, frozen: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let assigned = frozen.project["assets"][args["assetId"].as_str().unwrap_or("")]["speakers"].clone();
+        let words: Vec<Value> = [("One", 1.0, 1.3, 0), ("two", 1.4, 1.7, 0), ("three", 2.0, 2.3, 1), ("four", 2.4, 2.7, 1)]
+            .iter()
+            .map(|(t, a, b, s)| {
+                let mid = (a + b) / 2.;
+                let s = assigned.as_array().into_iter().flatten().rev()
+                    .find(|r| r["start"].as_f64().unwrap() <= mid && mid <= r["end"].as_f64().unwrap())
+                    .map_or(json!(s), |r| r["speaker"].clone());
+                json!([t, a, b, s])
+            })
+            .collect();
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": words, "gaps": [], "speakers": {"count": 2}})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w262: a read kept for the same file (the second dialogue read answers at
+/// once) names the speakers as corrected since: assignSpeaker counts in the
+/// next script's words.
+#[test]
+fn a_kept_dialogue_read_follows_speaker_corrections() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Corrected));
+    {
+        let mut h = f.host.lock().unwrap();
+        let r = h.revision(&f.id).unwrap();
+        h.apply_commands(
+            &f.id,
+            vec![MediaCommand::AddAsset{asset_id:"k".into(),asset:pm_model::json::parse(r#"{"id":"k","name":"Kept talk","kind":"video","dur":60,"w":1080,"h":1920,"persisted":true,"fingerprint":"v2:kept","sourcePath":"/synthetic/kept.mp4"}"#).unwrap()}.into()],
+            "Synthetic fixture",
+            Origin::Mcp,
+            r,
+            1,
+        )
+        .unwrap();
+    }
+    let speakers = "return (await pm.media.words({ asset: \"k\" as MediaId })).map((w) => w[4] ?? null) as unknown as Json;";
+    assert_eq!(f.script(&json!([]), speakers), json!([0, 0, 1, 1]));
+    f.script(&json!([]), "return await pm.media.assignSpeaker(\"k\" as MediaId, [1, 2], 0);");
+    assert_eq!(f.script(&json!([]), speakers), json!([0, 0, 0, 1]));
+}
+
 /// w238: pm.progress lines reach the call's client while the script runs:
 /// the session hands them to its sink, and the stdio server writes each as
 /// an MCP progress notification under the client's progressToken.
@@ -5172,4 +5227,21 @@ fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
     );
     let text = refused.to_string();
     assert!(text.contains("pm.timeline.roughCut takes") && text.contains("tighten"), "{refused}");
+}
+
+/// pm.timeline.duplicate answers with the copy's id (w263: the strips
+/// planner's answer rides under `strips`, and every duplicate, the blurred
+/// fill behind a fitted shot among them, failed for want of it).
+#[test]
+fn a_duplicate_returns_its_copy() {
+    let f = Fixture::new();
+    let out = f.script(
+        &json!([]),
+        "const [copy] = await pm.timeline.duplicate([pm.ids.layer(\"clip\")], { at: 0 });\nconst l = (await pm.layers.list()).find((x) => x.id === copy);\nreturn { copy, start: l?.start ?? null, type: l?.type ?? null };",
+    );
+    let copy = out["copy"].as_str().unwrap_or_default();
+    assert!(copy.starts_with('L') && copy != "clip", "{out}");
+    assert_eq!(out["type"], "video", "{out}");
+    assert_eq!(num(&out["start"]), 0., "{out}");
+    assert_eq!(f.layers().len(), 2);
 }
