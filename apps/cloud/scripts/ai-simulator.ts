@@ -7,8 +7,13 @@
    next replies (`queue`): the provider's raw usage JSON to report, or a failure (an HTTP error, an error event
    mid-stream, a stream cut off before its usage).
 
+   It also stands in for ElevenLabs Scribe (`POST /elevenlabs/v1/speech-to-text`): it reads the FLAC upload's length
+   and answers a canned verbatim transcript (fillers kept) spread across it, in Scribe's JSON shape.
+
    bun scripts/ai-simulator.ts [--port 4010]
-   AERO_OPENAI_BASE_URL=http://localhost:4010/openai/v1  AERO_ANTHROPIC_BASE_URL=http://localhost:4010/anthropic/v1 */
+   AERO_OPENAI_BASE_URL=http://localhost:4010/openai/v1  AERO_ANTHROPIC_BASE_URL=http://localhost:4010/anthropic/v1
+   ELEVENLABS_BASE_URL=http://localhost:4010/elevenlabs */
+import { streamInfo } from '../src/transcribe/flac';
 
 export interface SimulatorRequest { provider: 'openai' | 'anthropic'; body: Record<string, any>; headers: Record<string, string> }
 /** One scripted reply. `usage` is the provider's own usage JSON: Anthropic's `start` (message_start) and `delta`
@@ -28,8 +33,15 @@ export interface Simulator {
   queue: Script[];
   /** Streams the client cut off before the end. */
   aborted: number;
+  /** Scribe uploads: the form's fields and the file's size. */
+  transcriptions: ScribeRequest[];
+  /** Replies for the next Scribe uploads: 'http400' refuses the audio, 'http500' fails, 'garbage' answers non-JSON. */
+  scribeQueue: Array<'http400' | 'http500' | 'garbage'>;
   stop(): Promise<void>;
 }
+export interface ScribeRequest { fields: Record<string, string>; bytes: number; seconds: number | null; headers: Record<string, string> }
+/** The simulator's transcript: a talking-head take with its fillers and a restart. */
+export const SCRIBE_WORDS = ['Okay,', 'um,', 'so', 'this', 'is', 'the', 'the', 'simulator', 'speaking.'];
 
 const encoder = new TextEncoder();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -52,7 +64,41 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
   const requests: SimulatorRequest[] = [];
   const counts: SimulatorRequest[] = [];
   const queue: Script[] = [];
+  const transcriptions: ScribeRequest[] = [];
+  const scribeQueue: Simulator['scribeQueue'] = [];
   const seenThreads = new Set<string>();
+
+  async function scribe(request: Request): Promise<Response> {
+    const headers: Record<string, string> = {};
+    request.headers.forEach((value, key) => { headers[key] = value; });
+    if (!headers['xi-api-key']) return Response.json({ detail: { message: 'Missing API key' } }, { status: 401 });
+    const form = await request.formData();
+    const fields: Record<string, string> = {};
+    let bytes = 0, seconds: number | null = null;
+    for (const [name, value] of form.entries()) {
+      if (typeof value === 'string') { fields[name] = value; continue; }
+      const file = new Uint8Array(await (value as Blob).arrayBuffer());
+      bytes = file.length;
+      const info = streamInfo(file);
+      seconds = info ? info.totalSamples / info.sampleRate : null;
+    }
+    transcriptions.push({ fields, bytes, seconds, headers });
+    const scripted = scribeQueue.shift();
+    if (scripted === 'http400') return Response.json({ detail: { message: 'Invalid audio' } }, { status: 400 });
+    if (scripted === 'http500') return Response.json({ detail: { message: 'Internal error' } }, { status: 500 });
+    if (scripted === 'garbage') return new Response('<html>oops</html>', { headers: { 'content-type': 'text/html' } });
+    if (seconds === null) return Response.json({ detail: { message: 'Unsupported audio' } }, { status: 400 });
+    // The words spread over the audio, a space between each, a sound tag at the end.
+    const step = seconds / (SCRIBE_WORDS.length + 1);
+    const words: Array<Record<string, unknown>> = [];
+    SCRIBE_WORDS.forEach((text, i) => {
+      const start = Number((step * (i + 0.5)).toFixed(3)), end = Number((step * (i + 1.2)).toFixed(3));
+      if (i > 0) words.push({ text: ' ', start: Number((step * (i + 0.2)).toFixed(3)), end: start, type: 'spacing', speaker_id: 'speaker_0' });
+      words.push({ text, start, end, type: 'word', speaker_id: 'speaker_0', logprob: -0.01 });
+    });
+    words.push({ text: '(laughter)', start: Number((step * SCRIBE_WORDS.length + step * 0.3).toFixed(3)), end: Number((seconds - 0.01).toFixed(3)), type: 'audio_event', speaker_id: 'speaker_0' });
+    return Response.json({ language_code: fields.language_code ?? 'en', language_probability: 0.99, text: SCRIBE_WORDS.join(' ') + ' (laughter)', words, transcription_id: crypto.randomUUID() });
+  }
 
   const server = Bun.serve({
     port: options.port ?? 0,
@@ -61,6 +107,7 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
       const url = new URL(request.url);
       if (request.method === 'GET' && url.pathname === '/health') return new Response('ok');
       if (request.method !== 'POST') return new Response('not found', { status: 404 });
+      if (url.pathname === '/elevenlabs/v1/speech-to-text') return scribe(request);
       const body = await request.json().catch(() => null) as Record<string, any> | null;
       if (!body) return Response.json({ error: { message: 'bad json' } }, { status: 400 });
       const headers: Record<string, string> = {};
@@ -215,7 +262,7 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
     });
   }
 
-  const simulator: Simulator = { url: `http://localhost:${server.port}`, requests, counts, queue, countScale: 1, aborted: 0, stop: async () => { await server.stop(true); } };
+  const simulator: Simulator = { url: `http://localhost:${server.port}`, requests, counts, queue, countScale: 1, aborted: 0, transcriptions, scribeQueue, stop: async () => { await server.stop(true); } };
   return simulator;
 }
 
@@ -225,4 +272,5 @@ if (import.meta.main) {
   console.log(`AI simulator on ${simulator.url}`);
   console.log(`AERO_OPENAI_BASE_URL=${simulator.url}/openai/v1`);
   console.log(`AERO_ANTHROPIC_BASE_URL=${simulator.url}/anthropic/v1`);
+  console.log(`ELEVENLABS_BASE_URL=${simulator.url}/elevenlabs`);
 }
