@@ -3,6 +3,7 @@ use crate::{
     Access, Effects, Event, RunResult,
     approvals::{Approvals, Authority, question_card},
     codex::clip,
+    continuation_guard::{self, ToolEffect, TurnGuardInput},
     text,
 };
 use serde_json::{Value, json};
@@ -51,6 +52,14 @@ pub struct Client {
     done: bool,
     steered: bool,
     last_result: Option<RunResult>,
+    guard_prompt: Option<String>,
+    auto_continuations: u8,
+    total_auto_continuations: u8,
+    wrote_in_turn: bool,
+    wrote_any_turn: bool,
+    delegated_in_turn: bool,
+    unverified_ui_mod: bool,
+    tool_uses: BTreeMap<String, (String, Value)>,
     deadline: u64,
 }
 impl Client {
@@ -62,6 +71,8 @@ impl Client {
             return Err("Claude has finished reading input.".into());
         }
         self.steered = true;
+        self.auto_continuations = 0;
+        self.unverified_ui_mod = false;
         if self.text_emitted {
             self.answer_ended = true;
         }
@@ -95,8 +106,20 @@ impl Client {
             done: false,
             steered: false,
             last_result: None,
+            guard_prompt: None,
+            auto_continuations: 0,
+            total_auto_continuations: 0,
+            wrote_in_turn: false,
+            wrote_any_turn: false,
+            delegated_in_turn: false,
+            unverified_ui_mod: false,
+            tool_uses: BTreeMap::new(),
             deadline: now.saturating_add(3_600_000),
         }
+    }
+    pub fn with_guard_prompt(mut self, prompt: String) -> Self {
+        self.guard_prompt = Some(prompt);
+        self
     }
     pub fn receive(&mut self, v: Value) -> Effects {
         let mut e = Effects::default();
@@ -160,13 +183,41 @@ impl Client {
             }
             "user" => {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
-                    if b["type"] == "tool_result" && !self.hidden.contains(&text(b, "tool_use_id"))
-                    {
-                        let mut trace = json!({"kind":"tool-end","itemId":b["tool_use_id"],"isError":b["is_error"]==true});
-                        if let Some(output) = b.get("content") {
-                            trace["output"] = json!(crate::trace::excerpt(output));
+                    if b["type"] == "tool_result" {
+                        let tool_use_id = text(b, "tool_use_id");
+                        let is_error = b["is_error"] == true;
+                        if let Some((tool_name, tool_input)) = self.tool_uses.remove(&tool_use_id) {
+                            match continuation_guard::classify_tool_call(
+                                &tool_name,
+                                &tool_input,
+                                b.get("content"),
+                                is_error,
+                            ) {
+                                ToolEffect::ReadOnly => {}
+                                ToolEffect::Write => {
+                                    self.wrote_in_turn = true;
+                                    self.wrote_any_turn = true;
+                                }
+                                ToolEffect::UiWrite => {
+                                    self.wrote_in_turn = true;
+                                    self.wrote_any_turn = true;
+                                    self.unverified_ui_mod = true;
+                                }
+                                ToolEffect::CapturePanel => {
+                                    self.unverified_ui_mod = false;
+                                }
+                                ToolEffect::Delegation => {
+                                    self.delegated_in_turn = true;
+                                }
+                            }
                         }
-                        e.trace(&self.run, trace);
+                        if !self.hidden.contains(&tool_use_id) {
+                            let mut trace = json!({"kind":"tool-end","itemId":b["tool_use_id"],"isError":is_error});
+                            if let Some(output) = b.get("content") {
+                                trace["output"] = json!(crate::trace::excerpt(output));
+                            }
+                            e.trace(&self.run, trace);
+                        }
                     }
                 }
             }
@@ -184,6 +235,49 @@ impl Client {
                     || v["subtype"]
                         .as_str()
                         .is_some_and(|s| s.starts_with("error_"));
+                if !failed && !self.steered && self.held.is_empty() {
+                    let output = v
+                        .get("structured_output")
+                        .filter(|v| !v.is_null())
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| text(&v, "result"));
+                    let brief = self
+                        .guard_prompt
+                        .as_deref()
+                        .map(continuation_guard::user_brief)
+                        .unwrap_or("");
+                    if let Some(cont) = continuation_guard::evaluate(&TurnGuardInput {
+                        enabled: self.guard_prompt.is_some(),
+                        cancelled: self.done,
+                        reported: self.done,
+                        has_open_questions: !self.held.is_empty(),
+                        auto_continuations: self.auto_continuations,
+                        total_auto_continuations: self.total_auto_continuations,
+                        brief,
+                        reply: &output,
+                        wrote_in_turn: self.wrote_in_turn,
+                        wrote_any_turn: self.wrote_any_turn,
+                        delegated_in_turn: self.delegated_in_turn,
+                        unverified_ui_mod: self.unverified_ui_mod,
+                        use_aero_tools: false,
+                    }) {
+                        self.auto_continuations += 1;
+                        self.total_auto_continuations += 1;
+                        self.wrote_in_turn = false;
+                        self.delegated_in_turn = false;
+                        self.tool_uses.clear();
+                        self.streaming = false;
+                        if self.text_emitted {
+                            e.trace(&self.run, json!({"kind":"answer-end"}));
+                        }
+                        self.text_emitted = false;
+                        self.active_text_block = None;
+                        self.answer_ended = false;
+                        e.progress(&self.run, cont.progress());
+                        e.outgoing.push(user_message(cont.prompt(false), &[]));
+                        return e;
+                    }
+                }
                 let result = if failed {
                     RunResult::failure(
                         if text(&v, "result").is_empty() {
@@ -505,10 +599,14 @@ impl Client {
             "thinking" => e.trace(&self.run, json!({"kind":"thought","text":b["thinking"]})),
             "tool_use" => {
                 let name = text(b, "name");
+                let id = text(b, "id");
                 if name == "AskUserQuestion" {
-                    self.hidden.insert(text(b, "id"));
+                    self.hidden.insert(id);
                     self.end_answer_for_hidden_tool(e);
                     return;
+                }
+                if !id.is_empty() {
+                    self.tool_uses.insert(id, (name.clone(), b["input"].clone()));
                 }
                 let tool = name.to_lowercase();
                 let label = crate::trace::label(&name);
@@ -759,5 +857,37 @@ mod steering_tests {
         );
         let q = c.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"ask-1","name":"AskUserQuestion"}}}));
         assert!(q.events.iter().any(|ev| matches!(ev, Event::Trace { value, .. } if value == &json!({"kind":"answer-end"}))));
+    }
+    #[test]
+    fn continuation_guard_catches_unexecuted_plan_and_unverified_ui_mod() {
+        let mut c = Client::new(
+            "run".into(),
+            Authority::new(Access::Project, crate::ApprovalMode::Auto, false).unwrap(),
+            0,
+        )
+        .with_guard_prompt("Style the editor like After Effects".into());
+
+        // Case A: announces plan with 0 writes -> keeps stdin open and sends continuation user_message.
+        let _ = c.receive(json!({"type":"assistant","message":{"content":[{"type":"text","text":"I'll restyle the workspace now."}]}}));
+        let r1 = c.receive(json!({"type":"result","result":"I'll restyle the workspace now."}));
+        assert!(!r1.close_stdin);
+        assert!(!r1.events.iter().any(|e| matches!(e, Event::Completed { .. })));
+        assert_eq!(r1.outgoing.len(), 1);
+        assert!(r1.events.iter().any(|e| matches!(e, Event::Trace { value, .. } if value == &json!({"kind":"answer-end"}))));
+
+        // Case B: modifies UI via run_script without capture_panel -> continues with capture_panel prompt.
+        let _ = c.receive(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__powermove__run_script","input":{"script":"await pm.theme.patch({ accent: '#3d7eff' });"}}]}}));
+        let _ = c.receive(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"{\"ok\":true,\"changed\":true}"}],"is_error":false}]}}));
+        let r2 = c.receive(json!({"type":"result","result":"Updated the theme."}));
+        assert!(!r2.close_stdin);
+        assert_eq!(r2.outgoing.len(), 1);
+        assert!(r2.outgoing[0]["message"]["content"][0]["text"].as_str().unwrap().contains("capture_panel"));
+
+        // After capture_panel, result finishes normally.
+        let _ = c.receive(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__powermove__capture_panel","input":{"panelId":"window"}}]}}));
+        let _ = c.receive(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"{\"ok\":true}"}],"is_error":false}]}}));
+        let r3 = c.receive(json!({"type":"result","result":"Verified."}));
+        assert!(r3.close_stdin);
+        assert!(r3.events.iter().any(|e| matches!(e, Event::Completed { .. })));
     }
 }

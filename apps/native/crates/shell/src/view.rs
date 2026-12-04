@@ -877,6 +877,55 @@ impl Editor {
         plane.layout.validate().map_err(|e| e.to_string())?;
         crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
         let table = crate::keymap::set_active_keymap(plane.keymap.clone())?;
+        let prev_active_id = self.layout.workspace.clone();
+        let prev_record = self.record.clone();
+        let prev_records = self.workspaces.records.clone();
+        let prev_trashed = self.workspaces.trashed.clone();
+
+        for id in &plane.workspace_trash {
+            if !prev_trashed.iter().any(|t| t == id) {
+                self.outbox.push(workspace::Write::Archive(id.clone()));
+            }
+        }
+        for rec in &plane.workspaces {
+            let changed = match workspace::record_id(rec) {
+                Some(id) => {
+                    prev_records
+                        .iter()
+                        .find(|p| workspace::record_id(p) == Some(id))
+                        != Some(rec)
+                }
+                None => !prev_records.contains(rec),
+            };
+            if changed {
+                self.outbox.push(workspace::Write::Upsert(rec.clone()));
+            }
+        }
+
+        let store = Rc::make_mut(&mut self.workspaces);
+        store.records = plane.workspaces.clone();
+        store.current = Some(plane.active_workspace_id.clone());
+        store.trashed = plane.workspace_trash.clone();
+
+        let active_rec = plane
+            .workspaces
+            .iter()
+            .find(|r| workspace::record_id(r) == Some(plane.active_workspace_id.as_str()))
+            .cloned()
+            .or_else(|| workspace::preset(&plane.active_workspace_id))
+            .or_else(|| workspace::named_preset_record(&plane.active_workspace_id));
+        let active_changed = plane.active_workspace_id != prev_active_id;
+        let active_record_updated = active_rec
+            .as_ref()
+            .is_some_and(|rec| *rec != prev_record);
+        if (active_changed || active_record_updated)
+            && let Some(rec) = active_rec
+        {
+            let mut synced_rec = workspace::write(&plane.layout, &rec);
+            workspace::write_floating_panels(&mut synced_rec, &plane.chrome.floating_panels);
+            self.activate_record(synced_rec);
+        }
+
         self.slides.armed = true;
         self.layout = plane.layout.clone();
         self.maximized_panel = plane.maximized_panel.clone();
@@ -884,10 +933,6 @@ impl Editor {
         self.chrome = plane.chrome.clone();
         self.controls = plane.controls.clone();
         self.prune_mounted_component_state();
-        let store = Rc::make_mut(&mut self.workspaces);
-        store.records = plane.workspaces.clone();
-        store.current = Some(plane.active_workspace_id.clone());
-        store.trashed = plane.workspace_trash.clone();
         self.rebuild_tokens();
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
@@ -12324,5 +12369,102 @@ mod chrome_rail_tests {
             assert_eq!(v.dock_bounds.y, m.toolbar);
             assert_eq!(v.dock_bounds.h, vh - m.toolbar - m.status - 42. - m.dock_gap);
         });
+    }
+
+    #[gpui::test]
+    fn apply_control_plane_persists_workspace_crud_and_presets_across_sync_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        #[derive(Default)]
+        struct LiveStore(RefCell<workspace::Store>);
+        struct LiveIntegration(Rc<LiveStore>);
+        impl crate::integration::Integration for LiveIntegration {
+            fn observe(&self, _: &mut gpui::Context<Editor>) {}
+            fn command(&self, _: &crate::native::Command, _: &mut Window, _: &mut App) -> bool {
+                false
+            }
+            fn panel(
+                &self,
+                _: &str,
+                _: crate::layout::Rect,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<AnyElement> {
+                None
+            }
+            fn workspaces(&self, _: &App) -> Option<Rc<workspace::Store>> {
+                Some(Rc::new(self.0.0.borrow().clone()))
+            }
+            fn write_workspace(&self, write: workspace::Write, _: &mut App) {
+                self.0.0.borrow_mut().apply(&write);
+            }
+            fn project_id(&self, _: &App) -> Option<String> {
+                Some("proj-1".into())
+            }
+            fn status(&self, _: &App) -> String {
+                String::new()
+            }
+            fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+        }
+
+        let live = Rc::new(LiveStore(RefCell::new(workspace::Store {
+            records: workspace::seeded(&[]),
+            current: Some("design".into()),
+            default: None,
+            project: workspace::preset("design"),
+            project_id: Some("proj-1".into()),
+            trashed: Vec::new(),
+        })));
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let integration = Rc::new(LiveIntegration(live.clone()));
+        let window = cx.add_window(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(integration.clone());
+            e.project = "proj-1".into();
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.sync_workspaces(cx);
+
+                // 1. Create, duplicate, rename, and update a custom workspace -> survives next sync_workspaces.
+                let mut plane = v.control_plane();
+                let created = plane.create_workspace("Custom Flow", None).unwrap();
+                let created_id = workspace::record_id(&created).unwrap().to_owned();
+                let dup = plane
+                    .duplicate_workspace(&created_id, Some("Dup Flow"))
+                    .unwrap();
+                let dup_id = workspace::record_id(&dup).unwrap().to_owned();
+                plane.rename_workspace(&created_id, "Renamed Flow").unwrap();
+                v.apply_control_plane(&plane, cx).unwrap();
+                v.sync_workspaces(cx);
+
+                assert_eq!(
+                    workspace::record_name(v.workspaces.get(&created_id).unwrap()),
+                    "Renamed Flow"
+                );
+                assert!(v.workspaces.get(&dup_id).is_some());
+
+                // 2. Apply preset "davinci-resolve" -> active_workspace_id & record survive sync_workspaces.
+                let mut plane = v.control_plane();
+                plane.apply_named_preset("davinci-resolve").unwrap();
+                v.apply_control_plane(&plane, cx).unwrap();
+                v.sync_workspaces(cx);
+
+                assert_eq!(v.layout.workspace, "davinci-resolve");
+                assert!(v.layout.full_width_bottom);
+                assert!(v.workspaces.get("davinci-resolve").is_some());
+                assert!(v.control_plane().export_workspace_json(None).is_ok());
+
+                // 3. Delete custom workspace -> stays archived across sync_workspaces.
+                let mut plane = v.control_plane();
+                plane.delete_workspace(&dup_id).unwrap();
+                v.apply_control_plane(&plane, cx).unwrap();
+                v.sync_workspaces(cx);
+
+                assert!(v.workspaces.get(&dup_id).is_none());
+                assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
+            })
+            .unwrap();
     }
 }

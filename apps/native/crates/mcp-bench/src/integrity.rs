@@ -207,7 +207,7 @@ fn check_oversplits() -> usize {
     defects
 }
 
-const STALE_DIRECT_TOOLS: &[&str] = &[
+pub(crate) const STALE_DIRECT_TOOLS: &[&str] = &[
     "get_panel_state",
     "set_panel_layout",
     "get_panel_layout",
@@ -239,7 +239,7 @@ const STALE_DIRECT_TOOLS: &[&str] = &[
     "list_commands",
 ];
 
-fn contains_word_token(line: &str, token: &str) -> bool {
+pub(crate) fn contains_word_token(line: &str, token: &str) -> bool {
     let bytes = line.as_bytes();
     let tbytes = token.as_bytes();
     let mut pos = 0usize;
@@ -290,18 +290,39 @@ fn is_rust_dispatch_or_table_line(line: &str, tool: &str) -> bool {
 
 pub fn audit_guidance_files() -> Vec<GuidanceFinding> {
     let root = repo_root();
-    let files = [
+    let mut files: Vec<String> = [
         "apps/native/crates/agents/src/context.rs",
         "apps/native/crates/agents/src/agent/instructions.md",
         "apps/native/crates/agents/src/aero/addendum.md",
         "apps/native/crates/mcp/src/session.rs",
         "apps/native/js/v4/api-pack/EXTENSIONS.md",
         "apps/native/js/compat/api-pack/HANDOFF.md",
-    ];
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let skills_dir = root.join("apps/native/crates/agents/skills");
+    if let Ok(entries) = fs::read_dir(&skills_dir) {
+        let mut skill_files: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let p = e.path().join("SKILL.md");
+                p.is_file().then(|| {
+                    format!(
+                        "apps/native/crates/agents/skills/{}/SKILL.md",
+                        e.file_name().to_string_lossy()
+                    )
+                })
+            })
+            .collect();
+        skill_files.sort();
+        files.extend(skill_files);
+    }
 
     let mut findings = Vec::new();
     for rel in files {
-        let path = root.join(rel);
+        let path = root.join(&rel);
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };

@@ -1,7 +1,8 @@
-//! Suite 4: Control surface coverage across 12 native editor subsystems.
+//! Suite 4: Control surface coverage across 16 native editor subsystems.
 use crate::harness::BenchSession;
 use pm_kernel::state::UiState;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubsystemStatus {
@@ -73,6 +74,13 @@ pub fn run(session: &mut BenchSession) -> ControlSurfaceReport {
         .iter()
         .any(|s| s.starts_with("inspector.section:"))
         || pm_builtins::is_valid_slot("inspector.section:bench");
+    let vision_targets_ok = [
+        "window", "toolbar", "home", "recents", "trash", "store", "editor",
+    ]
+    .iter()
+    .all(|surface| {
+        pm_mcp::catalog::validate("capture_panel", &json!({ "panelId": surface })).is_ok()
+    });
 
     let subsystems = vec![
         probe_rw(
@@ -178,6 +186,41 @@ pub fn run(session: &mut BenchSession) -> ControlSurfaceReport {
             Some((
                 "api.d.ts lacks pm.fonts and pm.timeline ripple/roll/slide/link/unlink",
                 decls.contains("namespace fonts") && decls.contains("ripple("),
+            )),
+        ),
+        probe_rw(
+            "controls_and_liquid_glass",
+            "Controls & Liquid Glass Targets",
+            session,
+            "return { inv: await pm.controls.inventory(), cur: await pm.controls.get() };",
+            "await pm.controls.set('glass.popover', { material: 'flat', shape: 'square', radius: 2, shadow: false }); await pm.controls.reset('glass.*'); return true;",
+            None,
+        ),
+        probe_rw(
+            "chrome_rails_and_mounts",
+            "Chrome Rails & Sanctioned Component Mounts",
+            session,
+            "return { inv: await pm.controls.inventory(), top: await pm.controls.get('chrome.topBar') };",
+            "await pm.controls.mount('chrome.topBar', { id: 'surface.badge', kind: 'badge', label: 'MOD' }, 'replace'); await pm.controls.unmount('chrome.topBar'); return true;",
+            None,
+        ),
+        probe_rw(
+            "inline_timeline_columns",
+            "Inline Timeline Columns & Headers",
+            session,
+            "return await pm.chrome.timeline.get();",
+            "await pm.chrome.timeline.set({ columns: ['visibility', 'audio', 'solo', 'lock', 'label'], showColumnHeaders: true }); return true;",
+            None,
+        ),
+        probe_rw(
+            "surface_vision_targets",
+            "Surface Vision Targets (window/toolbar/home/recents/trash/store/editor)",
+            session,
+            "return await pm.ui.surfaces();",
+            "return await pm.ui.read('toolbar');",
+            Some((
+                "capture_panel rejected one or more of the 7 vision surface targets",
+                vision_targets_ok,
             )),
         ),
     ];

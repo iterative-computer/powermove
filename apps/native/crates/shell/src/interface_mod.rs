@@ -249,7 +249,13 @@ pub fn build_interface_mods_fact(
     let window_bg = hex(tokens.colors.window);
     let panel_bg = hex(tokens.colors.panel);
     let has_theme = plane.theme != ThemeOverride::default();
-    let has_toolbar = plane.chrome.toolbar != crate::control_plane::ToolbarOverride::default();
+    let has_toolbar = {
+        let mut tb = plane.chrome.toolbar.clone();
+        if plane.active_workspace_id == crate::workspace::FALLBACK {
+            tb.hide_extension_items = None;
+        }
+        !tb.is_empty()
+    };
     let has_bottom_rail = plane.controls.components.contains_key("chrome.bottomBar");
     let has_top_rail = plane.controls.components.contains_key("chrome.topBar");
     let has_left_rail = plane.controls.components.contains_key("chrome.leftRail");
@@ -474,6 +480,8 @@ pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfa
             let _ = controls.mount("chrome.bottomBar", UiMountMode::Replace, spec);
         }
         chrome.status_bar.visible = Some(false);
+    } else {
+        chrome.toolbar.hide_extension_items = Some(true);
     }
 
     // Add Blender left tool rail if Blender is in the blend.

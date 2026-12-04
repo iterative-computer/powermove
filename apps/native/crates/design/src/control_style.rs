@@ -1386,7 +1386,17 @@ impl ControlStyleRegistry {
         Ok(self.components.remove(trimmed).is_some())
     }
 
+    /// Removes every mounted component from [`Self::components`].
+    pub fn clear_components(&mut self) {
+        self.components.clear();
+    }
+
     /// Resets a specific target (`Some`) or the entire registry (`None`).
+    ///
+    /// Supports `"global"`, `"class:<kind>"`, `"surface:<surface>"`, exact
+    /// control/mount IDs, and `.*` prefix globs (e.g. `"toolbar.*"`,
+    /// `"glass.*"`, `"chrome.*"`, `"panel.*"`), clearing matching entries from
+    /// both `controls` and `components`. Protected targets are rejected.
     pub fn reset(&mut self, target: Option<&str>) -> Result<(), String> {
         match target {
             None => {
@@ -1407,6 +1417,24 @@ impl ControlStyleRegistry {
                     self.classes.remove(cls);
                 } else if let Some(surf) = trimmed.strip_prefix("surface:") {
                     self.surfaces.remove(surf);
+                } else if trimmed.contains('*') {
+                    let Some(prefix) = trimmed.strip_suffix(".*") else {
+                        return Err(format!(
+                            "Invalid wildcard target {trimmed:?}; only prefix globs ending in '.*' (e.g. 'toolbar.*') are supported"
+                        ));
+                    };
+                    if prefix.is_empty() || prefix.contains('*') {
+                        return Err(format!(
+                            "Invalid wildcard target {trimmed:?}; prefix before '.*' must be non-empty without extra '*'"
+                        ));
+                    }
+                    if let Some(reason) = is_protected_ui_target(prefix) {
+                        return Err(reason.to_owned());
+                    }
+                    let dot_prefix = format!("{prefix}.");
+                    self.controls
+                        .retain(|k, _| k != trimmed && !k.starts_with(&dot_prefix));
+                    self.components.retain(|k, _| !k.starts_with(&dot_prefix));
                 } else {
                     self.controls.remove(trimmed);
                     self.components.remove(trimmed);
@@ -2105,6 +2133,9 @@ mod tests {
             "surface:settings",
             "class:settings",
             "system.trafficLights",
+            "system.menuBar",
+            "system.menubar",
+            "system.menu_bar",
             "chrome.trafficLights",
             "chrome.windowButtons",
             "chrome.menuBar",
@@ -2426,8 +2457,64 @@ mod tests {
             reg.mount(target, UiMountMode::Replace, label.clone()).unwrap();
         }
         assert!(
-            reg.mount("chrome.trafficLights", UiMountMode::Replace, label)
+            reg.mount("chrome.trafficLights", UiMountMode::Replace, label.clone())
                 .is_err()
         );
+
+        // Prefix glob reset clears matching controls AND components while preserving others.
+        reg.set(
+            "toolbar.tools",
+            ControlStyle {
+                radius: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        reg.set(
+            "toolbar.*",
+            ControlStyle {
+                fill: Some(0x232323),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        reg.mount("toolbar.ext", UiMountMode::Replace, label.clone()).unwrap();
+        reg.mount("panel.custom", UiMountMode::Replace, label).unwrap();
+        reg.reset(Some("chrome.*")).unwrap();
+        assert!(!reg.components.keys().any(|k| k.starts_with("chrome.")));
+        assert!(reg.components.contains_key("toolbar.ext"));
+        assert!(reg.components.contains_key("panel.custom"));
+
+        reg.reset(Some("toolbar.*")).unwrap();
+        assert!(!reg.controls.keys().any(|k| k.starts_with("toolbar.")));
+        assert!(!reg.components.contains_key("toolbar.ext"));
+        assert!(reg.components.contains_key("panel.custom"));
+
+        reg.reset(Some("panel.*")).unwrap();
+        assert!(!reg.components.contains_key("panel.custom"));
+
+        reg.mount(
+            "chrome.bottomBar",
+            UiMountMode::Replace,
+            UiComponentSpec {
+                id: "rail.bottom".into(),
+                kind: UiComponentKind::Label,
+                label: Some("Bottom".into()),
+                icon: None,
+                tooltip: None,
+                accessibility_label: None,
+                command: None,
+                command_args: None,
+                state_key: None,
+                value: None,
+                options: Vec::new(),
+                variant: None,
+                style: None,
+                children: Vec::new(),
+            },
+        )
+        .unwrap();
+        reg.clear_components();
+        assert!(reg.components.is_empty());
     }
 }

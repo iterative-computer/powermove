@@ -17,6 +17,8 @@ pub struct WireEfficiencyReport {
     pub ae_transform_calls: usize,
     pub ae_transform_bytes: usize,
     pub ae_transform_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub ae_transform_ts_diagnostics: usize,
 }
 
 pub fn run(session: &mut BenchSession) -> WireEfficiencyReport {
@@ -78,17 +80,42 @@ pub fn run(session: &mut BenchSession) -> WireEfficiencyReport {
         }
     }
 
-    // 3. Full After Effects transformation via run_script.
-    let ae_script = r#"
+    // 3. Full After Effects 1-shot transformation via run_script + strict TS check.
+    let ae_script = r##"
 await pm.workspace.applyPreset("after-effects");
 await pm.layout.set({ fullWidthBottom: true });
 await pm.theme.setMode("dark");
+await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#161616", "colors.panel": "#232323" }, { scheme: "dark" });
 await pm.keymap.setPreset("after-effects");
-await pm.chrome.toolbar.set({ order: ["tools", "add", "title"], toolSegments: ["select", "text", "shape", "pen"] });
+await pm.controls.preset("after-effects");
+await pm.chrome.toolbar.set({
+    order: ["tools", "add", "title", "flexibleSpace", "export", "settings"],
+    hideExtensionItems: true,
+    toolSegments: ["toolSelect", "toolHand", "toolZoom", "toolRotate", "toolAnchor", "toolShape", "toolPen", "toolText"],
+});
+await pm.chrome.timeline.set({
+    columns: ["visibility", "audio", "solo", "lock", "shy", "threeD", "blendMode", "parent", "inOut", "duration", "label"],
+    showColumnHeaders: true,
+});
 await pm.chrome.panelHeaders.set("timeline", { title: "Timeline", badge: "AE" });
+await pm.controls.mount("chrome.topBar", { id: "ae.topBar.badge", kind: "badge", label: "AE" }, "replace");
 return { applied: true };
-"#;
+"##;
+    let reg = pm_mcp::script::registry(&pm_kernel::state::StateSnapshot::seeded(), None);
+    let decls = pm_mcp::script::declarations(&reg);
+    let wrapped = format!("async function __main() {{\n{ae_script}\n}}");
+    let ts_diags = pm_runtime_v8::type_check(&decls, &wrapped).unwrap_or_default();
+    let ae_transform_ts_diagnostics = ts_diags.len();
     let ae = session.run_script(ae_script);
+    let ae_transform_available = ae.ok && ae_transform_ts_diagnostics == 0;
+    let ae_transform_blocked_reason = if ae_transform_available {
+        None
+    } else if ae_transform_ts_diagnostics > 0 {
+        let msgs: Vec<String> = ts_diags.iter().map(|d| d.message.clone()).collect();
+        Some(format!("TS diagnostics ({ae_transform_ts_diagnostics}): {}", msgs.join("; ")))
+    } else {
+        Some(ae.error.unwrap_or_default())
+    };
 
     WireEfficiencyReport {
         overview_bytes,
@@ -99,9 +126,10 @@ return { applied: true };
         full_discovery_bytes,
         full_discovery_surfaces_missing,
         full_discovery_fallback_probe_bytes,
-        ae_transform_available: ae.ok,
+        ae_transform_available,
         ae_transform_calls: 1,
         ae_transform_bytes: ae.response_bytes,
-        ae_transform_blocked_reason: (!ae.ok).then(|| ae.error.unwrap_or_default()),
+        ae_transform_blocked_reason,
+        ae_transform_ts_diagnostics,
     }
 }

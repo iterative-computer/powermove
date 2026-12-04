@@ -142,6 +142,8 @@ fn check_full_width_bottom_dock(
             collapsed: false,
         }],
         full_width_bottom: true,
+        horizontal_docks: Default::default(),
+        row_groups: Default::default(),
     };
 
     let script = session.run_script(

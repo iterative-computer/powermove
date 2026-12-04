@@ -21,6 +21,9 @@ type Seconds = number;
 /** A CSS hex colour, "#RRGGBB" or "#RRGGBBAA". */
 type Color = `#${string}`;
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+type JsonInput = string | number | boolean | null | undefined | readonly JsonInput[] | { readonly [key: string]: JsonInput };
+type JsonObjectInput = { readonly [key: string]: JsonInput };
+type ToolId = "toolSelect" | "toolHand" | "toolZoom" | "toolRotate" | "toolAnchor" | "toolShape" | "toolPen" | "toolText" | "toolRazor" | "toolSlice";
 /** Cubic-bezier handles [x1, y1, x2, y2], or a preset name. */
 type Ease = EasePreset | readonly [number, number, number, number];
 
@@ -548,6 +551,7 @@ declare namespace pm {
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" | "themes" (where extensions reach and how), "extensions" (installed and forkable built-ins). */
+    function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
     function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
@@ -573,23 +577,16 @@ declare namespace pm {
   // #topic tools
   namespace tools {
     function get(): Promise<{ tool: string; variant: string | null; shapeVariant: string; defaults: JsonObject }>;
-    function set(tool: string, options?: { variant?: string }): Promise<JsonObject>;
+    function set(tool: ToolId | (string & {}), options?: { variant?: string }): Promise<JsonObject>;
     function list(): Promise<JsonObject>;
     function getDefaults(tool?: "text" | "shape" | "pen"): Promise<JsonObject>;
-    function setDefaults(tool: "text" | "shape" | "pen", patch: JsonObject): Promise<JsonObject>;
+    function setDefaults(tool: "text" | "shape" | "pen", patch: JsonObjectInput): Promise<JsonObject>;
   }
 
   // #topic layout
-  interface LayoutSpec {
-    fullWidthBottom?: boolean;
-    horizontalDocks?: string[];
-    direction?: "horizontal" | "vertical";
-    rowGroup?: string;
-    docks?: JsonObject;
-  }
   namespace layout {
     function get(): Promise<JsonObject>;
-    function set(spec: LayoutSpec | JsonObject): Promise<JsonObject>;
+    function set(spec: LayoutSpec | JsonObjectInput): Promise<JsonObject>;
     function movePanel(id: string, target: string | { dock: string; index?: number }): Promise<JsonObject>;
     function tabWith(id: string, targetId: string, index?: number): Promise<JsonObject>;
     function setSizes(sizesByDock: { left?: number; right?: number; bottom?: number; top?: number }): Promise<JsonObject>;
@@ -607,16 +604,16 @@ declare namespace pm {
     list(): Promise<JsonObject[]>;
     get(id?: string): Promise<JsonObject>;
     activate(id: string): Promise<JsonObject>;
-    create(spec: { name: string; layout?: JsonObject }): Promise<string>;
-    update(id: string, patch: JsonObject): Promise<JsonObject>;
+    create(spec: { name: string; layout?: LayoutSpec | JsonObjectInput }): Promise<string>;
+    update(id: string, patch: JsonObjectInput): Promise<JsonObject>;
     rename(id: string, newName: string): Promise<JsonObject>;
     duplicate(id: string, newName?: string): Promise<string>;
     delete(id: string): Promise<JsonObject>;
     reset(id?: string): Promise<JsonObject>;
     exportJson(id?: string): Promise<string>;
-    importJson(json: string | JsonObject, activate?: boolean): Promise<string>;
+    importJson(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     export(id?: string): Promise<string>;
-    import(json: string | JsonObject, activate?: boolean): Promise<string>;
+    import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     applyPreset(id: string): Promise<JsonObject>;
   };
 
@@ -642,7 +639,7 @@ declare namespace pm {
     }
     namespace statusBar {
       function get(): Promise<JsonObject>;
-      function set(patch: { visible?: boolean; hideDefaults?: boolean; hideState?: boolean; hideDimensions?: boolean; hideWorkspace?: boolean; items?: JsonObject[]; [key: string]: Json | undefined }): Promise<JsonObject>;
+      function set(patch: { visible?: boolean; hideDefaults?: boolean; hideState?: boolean; hideDimensions?: boolean; hideWorkspace?: boolean; items?: readonly JsonInput[]; [key: string]: JsonInput }): Promise<JsonObject>;
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
@@ -684,185 +681,6 @@ declare namespace pm {
   }
 
   // #topic controls
-  /** Surface material for a UI control or Liquid Glass container (Settings, system chrome, and auth/consent/recovery UI are strictly protected). */
-  type ControlMaterial = "auto" | "flat" | "solid" | "raised" | "glass" | "liquidGlass" | "tintedGlass" | "transparent";
-  /** Geometry shape for a UI control or container. */
-  type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
-  /** Color accepted by control style fields (`#RGB`, `#RRGGBB`, `0xRRGGBB`, or 24-bit integer). */
-  type ControlColor = Color | `0x${string}` | number;
-  /** Semantic style variant for controls and sanctioned components. */
-  type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
-  /** Named control-style presets. */
-  type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
-  /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
-  interface ControlStylePatch {
-    material?: ControlMaterial;
-    shape?: ControlShape;
-    radius?: number;
-    fill?: ControlColor;
-    background?: ControlColor;
-    hoverFill?: ControlColor;
-    activeFill?: ControlColor;
-    selectedFill?: ControlColor;
-    disabledFill?: ControlColor;
-    textColor?: ControlColor;
-    activeTextColor?: ControlColor;
-    mutedTextColor?: ControlColor;
-    borderColor?: ControlColor;
-    borderWidth?: number;
-    accent?: ControlColor;
-    glassTint?: ControlColor;
-    glassOpacity?: number;
-    opacity?: number;
-    shadow?: boolean;
-    height?: number;
-    paddingX?: number;
-    paddingY?: number;
-    gap?: number;
-    fontSize?: number;
-    fontWeight?: number;
-    variant?: ControlVariant;
-    hidden?: boolean;
-    disabled?: boolean;
-  }
-  /** Sanctioned component kinds for developer-authored UI replacement and mounting. */
-  type UiComponentKind =
-    | "row"
-    | "column"
-    | "stack"
-    | "group"
-    | "card"
-    | "section"
-    | "divider"
-    | "spacer"
-    | "button"
-    | "iconButton"
-    | "segmented"
-    | "toggle"
-    | "switch"
-    | "checkbox"
-    | "slider"
-    | "input"
-    | "select"
-    | "menuButton"
-    | "tabBar"
-    | "label"
-    | "badge"
-    | "icon"
-    | "progress";
-  /** How a sanctioned component tree mounts onto a host slot. */
-  type UiMountMode = "replace" | "append" | "prepend";
-  /** Option entry for `segmented`, `select`, `menuButton`, or `tabBar` components. */
-  interface UiComponentOption {
-    id: string;
-    label: string;
-    icon?: string;
-    tooltip?: string;
-    command?: string;
-    shortcut?: string;
-    active?: boolean;
-  }
-  /** Recursive specification for a sanctioned UI component tree (depth <= 8, nodes <= 128). */
-  interface UiComponentSpec {
-    id: string;
-    kind: UiComponentKind;
-    label?: string;
-    icon?: string;
-    tooltip?: string;
-    accessibilityLabel?: string;
-    command?: string;
-    commandArgs?: Json;
-    stateKey?: string;
-    value?: Json;
-    options?: readonly UiComponentOption[];
-    variant?: ControlVariant;
-    style?: ControlStylePatch;
-    children?: readonly UiComponentSpec[];
-  }
-  /** Mounted component binding stored in the control registry. */
-  interface UiComponentMount {
-    target: string;
-    mode: UiMountMode;
-    component: UiComponentSpec;
-  }
-  /** Truthful inventory entry for a real Powermove UI control or surface. */
-  interface ControlInventoryEntry {
-    id: string;
-    backend: string;
-    class: string;
-    surface: string;
-    description: string;
-    supportsLiquidGlass: boolean;
-    supportsReplacement: boolean;
-  }
-  /** Explicit non-mutable protected surface entry reported by `pm.controls.inventory()`. */
-  interface ProtectedSurfaceEntry {
-    target: string;
-    mutable: boolean;
-    reason: string;
-  }
-  /** Full catalog of stylable controls, protected surfaces, and valid namespaces. */
-  interface ControlInventory {
-    controls: ControlInventoryEntry[];
-    protected: ProtectedSurfaceEntry[];
-    validClasses: string[];
-    validSurfaces: string[];
-    validPresets: string[];
-    validComponentKinds: string[];
-    validMountPrefixes: string[];
-  }
-  /** Concrete resolved style values after cascade inheritance and accessibility clamps. */
-  interface ResolvedControlStyle {
-    hasOverride: boolean;
-    material: ControlMaterial;
-    shape: ControlShape;
-    radius: number;
-    fill: Color | null;
-    hoverFill: Color | null;
-    activeFill: Color | null;
-    selectedFill: Color | null;
-    disabledFill: Color | null;
-    textColor: Color | null;
-    activeTextColor: Color | null;
-    mutedTextColor: Color | null;
-    borderColor: Color | null;
-    borderWidth: number;
-    accent: Color | null;
-    glassTint: Color | null;
-    glassOpacity: number | null;
-    opacity: number;
-    shadow: boolean | null;
-    height: number | null;
-    paddingX: number | null;
-    paddingY: number | null;
-    gap: number | null;
-    fontSize: number | null;
-    fontWeight: number | null;
-    variant: string | null;
-    hidden: boolean;
-    disabled: boolean;
-    reduceMotion: boolean;
-    reduceTransparency: boolean;
-    increaseContrast: boolean;
-  }
-  /** Control style state for a single target or the whole control registry. */
-  interface ControlStyleState {
-    target?: string;
-    protected?: boolean;
-    protectedReason?: string | null;
-    resolved?: ResolvedControlStyle;
-    override?: ControlStylePatch | null;
-    component?: UiComponentMount | null;
-    isEmpty?: boolean;
-    global?: ControlStylePatch;
-    classes?: Record<string, ControlStylePatch>;
-    surfaces?: Record<string, ControlStylePatch>;
-    controls?: Record<string, ControlStylePatch>;
-    components?: Record<string, UiComponentMount>;
-    preset?: string;
-    registry?: ControlStyleState;
-    removed?: boolean;
-  }
   /** Developer-level control styling, Liquid Glass material overrides, and sanctioned UI component mounting (Settings/system/auth protected). */
   namespace controls {
     function inventory(): Promise<ControlInventory>;
@@ -1428,16 +1246,17 @@ interface ExportResult { status: "done" | "running" | "failed" | string; /** the
 type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "automatic";
 type ToolbarDisplayMode = "iconOnly" | "iconAndLabel" | "labelOnly" | "default";
 type ToolbarSpacerItem = "space" | "flexibleSpace" | { type: "space" | "flexibleSpace"; zone?: string; order?: number };
-type ToolbarCustomItem = ToolbarSpacerItem | { id: string; label?: string; command?: string; icon?: string; tooltip?: string; active?: boolean; badge?: string; zone?: string; order?: number; variant?: string; disabled?: boolean; [key: string]: Json | undefined };
+type ToolbarCustomItem = ToolbarSpacerItem | { id: string; label?: string; command?: string; icon?: string; tooltip?: string; active?: boolean; badge?: string; zone?: string; order?: number; variant?: string; disabled?: boolean; [key: string]: JsonInput };
 interface ToolbarPatch {
   order?: readonly string[] | null;
   hidden?: readonly string[] | null;
-  toolSegments?: readonly string[] | null;
+  toolSegments?: readonly (ToolId | (string & {}))[] | null;
   customItems?: readonly ToolbarCustomItem[] | null;
   centered?: readonly string[] | null;
   style?: ToolbarStyle | null;
   displayMode?: ToolbarDisplayMode | null;
   visible?: boolean | null;
+  hideExtensionItems?: boolean | null;
   reset?: boolean;
 }
 interface ToolbarState {
@@ -1449,8 +1268,199 @@ interface ToolbarState {
   style: ToolbarStyle | null;
   displayMode: ToolbarDisplayMode | null;
   visible: boolean | null;
+  hideExtensionItems?: boolean;
 }
-interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
+// #layout-types
+interface LayoutSpec {
+  fullWidthBottom?: boolean;
+  horizontalDocks?: readonly string[];
+  direction?: "horizontal" | "vertical";
+  rowGroup?: string;
+  docks?: JsonInput;
+}
+// #end-layout-types
+// #controls-types
+/** Surface material for a UI control or Liquid Glass container (Settings, system chrome, and auth/consent/recovery UI are strictly protected). */
+type ControlMaterial = "auto" | "flat" | "solid" | "raised" | "glass" | "liquidGlass" | "tintedGlass" | "transparent";
+/** Geometry shape for a UI control or container. */
+type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
+/** Color accepted by control style fields (`#RGB`, `#RRGGBB`, `0xRRGGBB`, or 24-bit integer). */
+type ControlColor = Color | `0x${string}` | (string & {}) | number;
+/** Semantic style variant for controls and sanctioned components. */
+type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
+/** Named control-style presets. */
+type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
+/** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
+interface ControlStylePatch {
+  material?: ControlMaterial | (string & {});
+  shape?: ControlShape | (string & {});
+  radius?: number;
+  fill?: ControlColor;
+  background?: ControlColor;
+  hoverFill?: ControlColor;
+  activeFill?: ControlColor;
+  selectedFill?: ControlColor;
+  disabledFill?: ControlColor;
+  textColor?: ControlColor;
+  activeTextColor?: ControlColor;
+  mutedTextColor?: ControlColor;
+  borderColor?: ControlColor;
+  borderWidth?: number;
+  accent?: ControlColor;
+  glassTint?: ControlColor;
+  glassOpacity?: number;
+  opacity?: number;
+  shadow?: boolean;
+  height?: number;
+  paddingX?: number;
+  paddingY?: number;
+  gap?: number;
+  fontSize?: number;
+  fontWeight?: number;
+  variant?: ControlVariant | (string & {});
+  hidden?: boolean;
+  disabled?: boolean;
+}
+/** Sanctioned component kinds for developer-authored UI replacement and mounting. */
+type UiComponentKind =
+  | "row"
+  | "column"
+  | "stack"
+  | "group"
+  | "card"
+  | "section"
+  | "divider"
+  | "spacer"
+  | "button"
+  | "iconButton"
+  | "segmented"
+  | "toggle"
+  | "switch"
+  | "checkbox"
+  | "slider"
+  | "input"
+  | "select"
+  | "menuButton"
+  | "tabBar"
+  | "label"
+  | "badge"
+  | "icon"
+  | "progress";
+/** How a sanctioned component tree mounts onto a host slot. */
+type UiMountMode = "replace" | "append" | "prepend";
+/** Option entry for `segmented`, `select`, `menuButton`, or `tabBar` components. */
+interface UiComponentOption {
+  id: string;
+  label: string;
+  icon?: string;
+  tooltip?: string;
+  command?: string;
+  shortcut?: string;
+  active?: boolean;
+}
+/** Recursive specification for a sanctioned UI component tree (depth <= 8, nodes <= 128). */
+interface UiComponentSpec {
+  id: string;
+  kind: UiComponentKind;
+  label?: string;
+  icon?: string;
+  tooltip?: string;
+  accessibilityLabel?: string;
+  command?: string;
+  commandArgs?: JsonInput;
+  stateKey?: string;
+  value?: JsonInput;
+  options?: readonly UiComponentOption[];
+  variant?: ControlVariant | (string & {});
+  style?: ControlStylePatch;
+  children?: readonly UiComponentSpec[];
+}
+/** Mounted component binding stored in the control registry. */
+interface UiComponentMount {
+  target: string;
+  mode: UiMountMode;
+  component: UiComponentSpec;
+}
+/** Truthful inventory entry for a real Powermove UI control or surface. */
+interface ControlInventoryEntry {
+  id: string;
+  backend: string;
+  class: string;
+  surface: string;
+  description: string;
+  supportsLiquidGlass: boolean;
+  supportsReplacement: boolean;
+}
+/** Explicit non-mutable protected surface entry reported by `pm.controls.inventory()`. */
+interface ProtectedSurfaceEntry {
+  target: string;
+  mutable: boolean;
+  reason: string;
+}
+/** Full catalog of stylable controls, protected surfaces, and valid namespaces. */
+interface ControlInventory {
+  controls: ControlInventoryEntry[];
+  protected: ProtectedSurfaceEntry[];
+  validClasses: string[];
+  validSurfaces: string[];
+  validPresets: string[];
+  validComponentKinds: string[];
+  validMountPrefixes: string[];
+}
+/** Concrete resolved style values after cascade inheritance and accessibility clamps. */
+interface ResolvedControlStyle {
+  hasOverride: boolean;
+  material: ControlMaterial;
+  shape: ControlShape;
+  radius: number;
+  fill: Color | null;
+  hoverFill: Color | null;
+  activeFill: Color | null;
+  selectedFill: Color | null;
+  disabledFill: Color | null;
+  textColor: Color | null;
+  activeTextColor: Color | null;
+  mutedTextColor: Color | null;
+  borderColor: Color | null;
+  borderWidth: number;
+  accent: Color | null;
+  glassTint: Color | null;
+  glassOpacity: number | null;
+  opacity: number;
+  shadow: boolean | null;
+  height: number | null;
+  paddingX: number | null;
+  paddingY: number | null;
+  gap: number | null;
+  fontSize: number | null;
+  fontWeight: number | null;
+  variant: string | null;
+  hidden: boolean;
+  disabled: boolean;
+  reduceMotion: boolean;
+  reduceTransparency: boolean;
+  increaseContrast: boolean;
+}
+/** Control style state for a single target or the whole control registry. */
+interface ControlStyleState {
+  target?: string;
+  protected?: boolean;
+  protectedReason?: string | null;
+  resolved?: ResolvedControlStyle;
+  override?: ControlStylePatch | null;
+  component?: UiComponentMount | null;
+  isEmpty?: boolean;
+  global?: ControlStylePatch;
+  classes?: Record<string, ControlStylePatch>;
+  surfaces?: Record<string, ControlStylePatch>;
+  controls?: Record<string, ControlStylePatch>;
+  components?: Record<string, UiComponentMount>;
+  preset?: string;
+  registry?: ControlStyleState;
+  removed?: boolean;
+}
+// #end-controls-types
+type AppCommand = { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] };
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
@@ -1480,7 +1490,7 @@ type DockId = "left" | "center" | "right" | "bottom";
 /** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
 /** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
-interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: readonly { id: DockId; size?: number | null; panels: readonly { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
 type Keys = string | readonly string[];
 interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
 /** A panel control by its label or ref, the value to fill or select, the key to press. */

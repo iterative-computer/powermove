@@ -100,7 +100,7 @@ impl Default for TimelineUiState {
             shy: false,
             graph: false,
             disclosed_layers: Vec::new(),
-            columns: vec!["label".into(), "mode".into(), "parent".into()],
+            columns: vec!["label".into(), "blendMode".into(), "parent".into()],
             current_time: 0.0,
             playing: false,
         }
@@ -140,6 +140,58 @@ pub struct TimelineChromeState {
 
 fn default_true_bool() -> bool {
     true
+}
+
+impl TimelineChromeState {
+    pub fn from_override(tl: &pm_shell::control_plane::TimelineChromeOverride) -> Self {
+        let mut s = Self::default();
+        if let Some(n) = tl.row_height {
+            s.row_height = n;
+        }
+        if let Some(n) = tl.clip_radius {
+            s.clip_radius = n;
+        }
+        if let Some(n) = tl.gutter_width {
+            s.gutter_width = n;
+        }
+        if let Some(n) = tl.ruler_height {
+            s.ruler_height = n;
+        }
+        if let Some(n) = tl.keyframe_size {
+            s.keyframe_size = n;
+        }
+        if let Some(b) = tl.show_transport {
+            s.show_transport = b;
+        }
+        if let Some(b) = tl.show_timecode {
+            s.show_timecode = b;
+        }
+        if let Some(b) = tl.show_zoom_slider {
+            s.show_zoom_slider = b;
+        }
+        if let Some(b) = tl.show_footer {
+            s.show_footer = b;
+        }
+        if let Some(b) = tl.show_graph_toggle {
+            s.show_graph_toggle = b;
+        }
+        if let Some(b) = tl.show_mode_switch {
+            s.show_mode_switch = b;
+        }
+        if let Some(b) = tl.show_comp_tabs {
+            s.show_comp_tabs = b;
+        }
+        if let Some(b) = tl.show_empty_prompt {
+            s.show_empty_prompt = b;
+        }
+        if tl.columns.is_some() {
+            s.columns = tl.columns.clone();
+        }
+        if let Some(b) = tl.show_column_headers {
+            s.show_column_headers = b;
+        }
+        s
+    }
 }
 
 impl Default for TimelineChromeState {
@@ -1269,57 +1321,16 @@ fn dispatch_local_control(
             cp.editor.chrome.set_status_bar(next);
             Ok(status_bar_json(&cp.editor.chrome.status_bar))
         }
-        "chrome.timeline.get" => Ok(json!(cp.timeline_chrome)),
+        "chrome.timeline.get" => {
+            cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
+            Ok(json!(cp.timeline_chrome))
+        }
         "chrome.timeline.set" => {
             let p = args.get("patch").unwrap_or(args);
             let mut tl = cp.editor.chrome.timeline.clone();
             tl.apply_patch(p);
-            cp.editor.chrome.set_timeline(tl.clone());
-            if let Some(n) = tl.row_height {
-                cp.timeline_chrome.row_height = n;
-            }
-            if let Some(n) = tl.clip_radius {
-                cp.timeline_chrome.clip_radius = n;
-            }
-            if let Some(n) = tl.gutter_width {
-                cp.timeline_chrome.gutter_width = n;
-            }
-            if let Some(n) = tl.ruler_height {
-                cp.timeline_chrome.ruler_height = n;
-            }
-            if let Some(n) = tl.keyframe_size {
-                cp.timeline_chrome.keyframe_size = n;
-            }
-            if let Some(b) = tl.show_transport {
-                cp.timeline_chrome.show_transport = b;
-            }
-            if let Some(b) = tl.show_timecode {
-                cp.timeline_chrome.show_timecode = b;
-            }
-            if let Some(b) = tl.show_zoom_slider {
-                cp.timeline_chrome.show_zoom_slider = b;
-            }
-            if let Some(b) = tl.show_footer {
-                cp.timeline_chrome.show_footer = b;
-            }
-            if let Some(b) = tl.show_graph_toggle {
-                cp.timeline_chrome.show_graph_toggle = b;
-            }
-            if let Some(b) = tl.show_mode_switch {
-                cp.timeline_chrome.show_mode_switch = b;
-            }
-            if let Some(b) = tl.show_comp_tabs {
-                cp.timeline_chrome.show_comp_tabs = b;
-            }
-            if let Some(b) = tl.show_empty_prompt {
-                cp.timeline_chrome.show_empty_prompt = b;
-            }
-            if p.get("columns").is_some() {
-                cp.timeline_chrome.columns = tl.columns.clone();
-            }
-            if let Some(b) = tl.show_column_headers {
-                cp.timeline_chrome.show_column_headers = b;
-            }
+            cp.editor.chrome.set_timeline(tl);
+            cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
         }
 

@@ -50,6 +50,35 @@ pub const VALID_TOOLBAR_DISPLAY_MODES: &[&str] = &[
     "default",
 ];
 
+/// Valid canonical tool segment IDs supported by `ToolbarOverride::tool_segments`.
+pub const VALID_TOOL_SEGMENTS: &[&str] = &[
+    "toolSelect",
+    "toolAnchor",
+    "toolShape",
+    "toolPen",
+    "toolText",
+    "toolHand",
+    "toolZoom",
+    "toolRotate",
+];
+
+fn normalize_tool_segment(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "select" | "toolselect" => Ok("toolSelect".into()),
+        "anchor" | "toolanchor" => Ok("toolAnchor".into()),
+        "shape" | "toolshape" => Ok("toolShape".into()),
+        "pen" | "toolpen" => Ok("toolPen".into()),
+        "text" | "tooltext" => Ok("toolText".into()),
+        "hand" | "toolhand" => Ok("toolHand".into()),
+        "zoom" | "toolzoom" => Ok("toolZoom".into()),
+        "rotate" | "toolrotate" => Ok("toolRotate".into()),
+        _ => Err(format!(
+            "Unknown tool segment {raw:?}; valid tools: {}",
+            VALID_TOOL_SEGMENTS.join(", ")
+        )),
+    }
+}
+
 /// Programmatic override for the window toolbar.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolbarOverride {
@@ -69,6 +98,12 @@ pub struct ToolbarOverride {
     pub display_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hideExtensionItems"
+    )]
+    pub hide_extension_items: Option<bool>,
 }
 
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
@@ -120,6 +155,11 @@ fn validate_toolbar_custom_item(item: &Value) -> Result<(), String> {
 }
 
 impl ToolbarOverride {
+    /// Returns `true` when no toolbar override fields are set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Validates toolbar override fields against supported AppKit options and
     /// `"settings"` / protected surface exclusions.
     pub fn validate(&self) -> Result<(), String> {
@@ -129,6 +169,11 @@ impl ToolbarOverride {
             }
             if let Some(reason) = is_protected_ui_target(id) {
                 return Err(format!("Toolbar item {id:?} cannot be hidden: {reason}"));
+            }
+        }
+        if let Some(segments) = &self.tool_segments {
+            for seg in segments {
+                normalize_tool_segment(seg)?;
             }
         }
         if let Some(centered) = &self.centered {
@@ -189,7 +234,12 @@ impl ToolbarOverride {
             next.tool_segments = if v.is_null() {
                 None
             } else {
-                Some(parse_string_list(v, "toolSegments")?)
+                let raw = parse_string_list(v, "toolSegments")?;
+                let normalized = raw
+                    .iter()
+                    .map(|s| normalize_tool_segment(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(normalized)
             };
         }
         if let Some(v) = obj
@@ -246,6 +296,18 @@ impl ToolbarOverride {
                 )
             };
         }
+        if let Some(v) = obj
+            .get("hideExtensionItems")
+            .or_else(|| obj.get("hide_extension_items"))
+        {
+            next.hide_extension_items = if v.is_null() {
+                None
+            } else {
+                Some(v.as_bool().ok_or_else(|| {
+                    "Toolbar hideExtensionItems must be a boolean or null".to_owned()
+                })?)
+            };
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -262,6 +324,7 @@ impl ToolbarOverride {
             "style": self.style,
             "displayMode": self.display_mode,
             "visible": self.visible,
+            "hideExtensionItems": self.hide_extension_items,
         })
     }
 }
@@ -962,24 +1025,25 @@ impl EditorControlPlane {
             .collect()
     }
 
-    /// Gets a workspace record by `id`.
+    /// Gets a workspace record by `id`, falling back to built-in and named presets.
     pub fn get_workspace(&self, id: &str) -> Option<Value> {
         self.workspaces
             .iter()
             .find(|r| workspace::record_id(r) == Some(id))
             .cloned()
+            .or_else(|| workspace::preset(id))
+            .or_else(|| workspace::named_preset_record(id))
     }
 
     /// Activates workspace `id` (or built-in preset if not yet stored).
     pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
         let record = self
             .get_workspace(id)
-            .or_else(|| workspace::preset(id))
-            .or_else(|| workspace::named_preset_record(id))
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
+        let resolved_id = workspace::record_id(&record).unwrap_or(id);
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
                 serde_json::from_value(mod_val.clone())
@@ -994,13 +1058,41 @@ impl EditorControlPlane {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
         } else {
-            self.chrome.floating_panels = workspace::floating_panels(&record);
+            let snap = self.capture_ui_snapshot();
+            let reset_result = (|| -> Result<(), String> {
+                if matches!(
+                    resolved_id,
+                    "after-effects" | "premiere-pro" | "davinci-resolve"
+                ) {
+                    let (theme_preset, controls, headers, toolbar) =
+                        preset_chrome_and_styles(resolved_id)?;
+                    theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
+                    self.theme = theme_preset;
+                    self.controls = controls;
+                    self.chrome.panel_headers = headers;
+                    self.chrome.set_toolbar(toolbar)?;
+                    self.chrome.status_bar = StatusBarOverride::default();
+                    self.chrome.timeline = TimelineChromeOverride::default();
+                    self.chrome.floating_panels = workspace::floating_panels(&record);
+                } else {
+                    theme::set_override(ThemeOverride::default()).map_err(|e| e.0)?;
+                    self.theme = ThemeOverride::default();
+                    self.controls = ControlStyleRegistry::default();
+                    self.chrome = EditorChromeState {
+                        floating_panels: workspace::floating_panels(&record),
+                        ..EditorChromeState::default()
+                    };
+                }
+                Ok(())
+            })();
+            if let Err(err) = reset_result {
+                let _ = self.restore_ui_snapshot(&snap);
+                return Err(err);
+            }
         }
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
-        self.active_workspace_id = workspace::record_id(&record)
-            .unwrap_or(id)
-            .to_owned();
+        self.active_workspace_id = resolved_id.to_owned();
         self.maximized_panel = None;
         Ok(record)
     }
@@ -1161,6 +1253,8 @@ impl EditorControlPlane {
         let target = id.unwrap_or(&self.active_workspace_id);
         let record = self
             .get_workspace(target)
+            .or_else(|| workspace::preset(target))
+            .or_else(|| workspace::named_preset_record(target))
             .ok_or_else(|| format!("Unknown workspace: {target}"))?;
         if target == self.active_workspace_id {
             let mut out = workspace::write(&self.layout, &record);
@@ -1225,40 +1319,16 @@ impl EditorControlPlane {
     pub fn apply_named_preset(&mut self, preset_id: &str) -> Result<(), String> {
         let snap = self.capture_ui_snapshot();
         let result = (|| -> Result<(), String> {
-            let (layout, headers, toolbar) = match preset_id {
-                "after-effects" => (
-                    Layout::after_effects_preset(),
-                    after_effects_headers(),
-                    after_effects_toolbar(),
-                ),
-                "premiere-pro" => (
-                    Layout::premiere_pro_preset(),
-                    premiere_pro_headers(),
-                    premiere_pro_toolbar(),
-                ),
-                "davinci-resolve" => (
-                    Layout::davinci_resolve_preset(),
-                    davinci_resolve_headers(),
-                    davinci_resolve_toolbar(),
-                ),
-                "powermove" | "default" => (
-                    Layout::preset(workspace::FALLBACK),
-                    BTreeMap::new(),
-                    ToolbarOverride::default(),
-                ),
+            let layout = match preset_id {
+                "after-effects" => Layout::after_effects_preset(),
+                "premiere-pro" => Layout::premiere_pro_preset(),
+                "davinci-resolve" => Layout::davinci_resolve_preset(),
+                "powermove" | "default" => Layout::preset(workspace::FALLBACK),
                 other => return Err(format!("Unknown editor preset: {other}")),
             };
             layout.validate().map_err(|e| e.to_string())?;
-            let theme_preset = ThemeOverride::preset(preset_id)
-                .ok_or_else(|| format!("Unknown theme preset: {preset_id}"))?;
-            let mut next_controls = self.controls.clone();
-            match preset_id {
-                "after-effects" => next_controls.apply_preset("after-effects")?,
-                "premiere-pro" => next_controls.apply_preset("premiere-pro")?,
-                "davinci-resolve" => next_controls.apply_preset("davinci-resolve")?,
-                "powermove" | "default" => next_controls.apply_preset("default")?,
-                _ => {}
-            }
+            let (theme_preset, next_controls, headers, toolbar) =
+                preset_chrome_and_styles(preset_id)?;
             theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
             let km = keymap::apply_preset(preset_id)?;
 
@@ -1269,6 +1339,8 @@ impl EditorControlPlane {
             self.controls = next_controls;
             self.chrome.panel_headers = headers;
             self.chrome.set_toolbar(toolbar)?;
+            self.chrome.status_bar = StatusBarOverride::default();
+            self.chrome.timeline = TimelineChromeOverride::default();
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
             if let Some(record) = workspace::named_preset_record(preset_id) {
@@ -1606,6 +1678,51 @@ fn validate_floating_target(panel_id: &str, rect: &FloatingPanelRect) -> Result<
     Ok(())
 }
 
+fn preset_chrome_and_styles(
+    preset_id: &str,
+) -> Result<
+    (
+        ThemeOverride,
+        ControlStyleRegistry,
+        BTreeMap<String, PanelHeaderOverride>,
+        ToolbarOverride,
+    ),
+    String,
+> {
+    let (headers, toolbar, control_preset) = match preset_id {
+        "after-effects" => (
+            after_effects_headers(),
+            after_effects_toolbar(),
+            "after-effects",
+        ),
+        "premiere-pro" => (
+            premiere_pro_headers(),
+            premiere_pro_toolbar(),
+            "premiere-pro",
+        ),
+        "davinci-resolve" => (
+            davinci_resolve_headers(),
+            davinci_resolve_toolbar(),
+            "davinci-resolve",
+        ),
+        "powermove" | "default" => (
+            BTreeMap::new(),
+            ToolbarOverride {
+                hide_extension_items: Some(true),
+                ..ToolbarOverride::default()
+            },
+            "default",
+        ),
+        other => return Err(format!("Unknown editor preset: {other}")),
+    };
+    let theme_preset = ThemeOverride::preset(preset_id)
+        .ok_or_else(|| format!("Unknown theme preset: {preset_id}"))?;
+    let mut next_controls = ControlStyleRegistry::default();
+    next_controls.apply_preset(control_preset)?;
+    next_controls.clear_components();
+    Ok((theme_preset, next_controls, headers, toolbar))
+}
+
 fn header_title(title: &str) -> PanelHeaderOverride {
     PanelHeaderOverride {
         title: Some(title.to_owned()),
@@ -1654,6 +1771,7 @@ fn after_effects_toolbar() -> ToolbarOverride {
         style: Some("unifiedCompact".into()),
         display_mode: None,
         visible: None,
+        hide_extension_items: Some(true),
     }
 }
 
@@ -1678,6 +1796,7 @@ fn premiere_pro_toolbar() -> ToolbarOverride {
             "panelLibrary".into(),
             "settings".into(),
         ]),
+        hide_extension_items: Some(true),
         ..ToolbarOverride::default()
     }
 }
@@ -2064,6 +2183,8 @@ mod tests {
             "route.settings",
             "menu.settings",
             "system.trafficLights",
+            "system.menuBar",
+            "system.menubar",
             "auth.signIn",
             "security.consent",
             "security.approval",
@@ -2348,7 +2469,12 @@ mod tests {
 
         // Forbidden protected targets inside interfaceMod are rejected atomically.
         let snap = plane.capture_ui_snapshot();
-        for forbidden_target in ["settings.general", "system.trafficLights", "toolbar.settings"] {
+        for forbidden_target in [
+            "settings.general",
+            "system.trafficLights",
+            "system.menuBar",
+            "toolbar.settings",
+        ] {
             let bad = json!({
                 "name": "Malicious Mod",
                 "layout": legacy["layout"],
@@ -2367,5 +2493,121 @@ mod tests {
             );
         }
         assert_eq!(plane.capture_ui_snapshot(), snap);
+    }
+
+    #[test]
+    fn resolve_to_after_effects_preset_switch_isolates_mounts_chrome_and_presets() {
+        let mut plane = EditorControlPlane::default();
+
+        // Start in DaVinci Resolve with mounted rails, custom status bar, and timeline chrome.
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, None);
+        assert!(plane.get_workspace("davinci-resolve").is_some());
+        assert!(plane.export_workspace_json(Some("davinci-resolve")).is_ok());
+
+        plane
+            .controls_mount(
+                "chrome.bottomBar",
+                &json!({ "id": "resolve.pages", "kind": "label", "label": "Pages" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane
+            .controls_mount(
+                "toolbar.ext",
+                &json!({ "id": "resolve.quickExport", "kind": "button", "label": "Quick Export" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane
+            .controls_mount(
+                "panel.custom",
+                &json!({ "id": "resolve.panel", "kind": "label", "label": "Custom" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane.chrome.status_bar.apply_patch(&json!({
+            "visible": false,
+            "hideDefaults": true,
+            "items": [{ "id": "resolve.badge", "text": "RESOLVE" }]
+        }));
+        plane.chrome.timeline.apply_patch(&json!({
+            "rowHeight": 42.0,
+            "showTransport": false
+        }));
+
+        // Switch to After Effects: zero stale mounts, reset status_bar & timeline, hide extension items.
+        plane.apply_named_preset("after-effects").unwrap();
+        assert!(
+            plane.controls.components.is_empty(),
+            "stale mounts leaked into AE: {:?}",
+            plane.controls.components.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(plane.chrome.status_bar, StatusBarOverride::default());
+        assert_eq!(plane.chrome.timeline, TimelineChromeOverride::default());
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+        assert!(plane.get_workspace("after-effects").is_some());
+        assert!(plane.export_workspace_json(None).is_ok());
+        assert!(plane.export_workspace_json(Some("after-effects")).is_ok());
+
+        // Switching to a built-in workspace with no interfaceMod resets stale theme, controls, and chrome.
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        plane
+            .controls_mount(
+                "chrome.bottomBar",
+                &json!({ "id": "resolve.pages", "kind": "label", "label": "Pages" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane.activate_workspace("design").unwrap();
+        assert_eq!(plane.active_workspace_id, "design");
+        assert_eq!(plane.theme, ThemeOverride::default());
+        assert!(plane.controls.is_empty());
+        assert!(plane.chrome.panel_headers.is_empty());
+        assert_eq!(plane.chrome.toolbar, ToolbarOverride::default());
+        assert_eq!(plane.chrome.status_bar, StatusBarOverride::default());
+
+        // Switching back to stock Powermove clears components and hides stale global extension items.
+        plane.apply_named_preset("powermove").unwrap();
+        assert!(plane.controls.components.is_empty());
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+    }
+
+    #[test]
+    fn tool_segments_patch_normalizes_all_8_tools_and_rejects_unknown() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({
+            "toolSegments": ["select", "anchor", "shape", "pen", "text", "hand", "zoom", "rotate"]
+        }))
+        .unwrap();
+        assert_eq!(
+            tb.tool_segments.as_deref(),
+            Some(
+                &[
+                    "toolSelect".to_owned(),
+                    "toolAnchor".to_owned(),
+                    "toolShape".to_owned(),
+                    "toolPen".to_owned(),
+                    "toolText".to_owned(),
+                    "toolHand".to_owned(),
+                    "toolZoom".to_owned(),
+                    "toolRotate".to_owned(),
+                ][..]
+            )
+        );
+
+        let err = tb
+            .apply_patch(&json!({ "toolSegments": ["select", "laserPointer"] }))
+            .unwrap_err();
+        for expected in VALID_TOOL_SEGMENTS {
+            assert!(
+                err.contains(expected),
+                "error {err:?} should list {expected}"
+            );
+        }
+
+        tb.apply_patch(&json!({ "hideExtensionItems": true })).unwrap();
+        assert_eq!(tb.hide_extension_items, Some(true));
+        assert_eq!(tb.to_camel_json()["hideExtensionItems"], json!(true));
     }
 }

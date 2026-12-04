@@ -1,14 +1,15 @@
 //! CLI binary `pm-mcp-bench` for saving baselines and comparing BEFORE vs AFTER reports.
 use pm_mcp_bench::{
-    compare_reports, load_report, render_markdown_scorecard, run_benchmark, save_json,
-    write_text_file,
+    BenchSuite, compare_reports, load_report, render_markdown_scorecard, run_benchmark_suite,
+    save_json, write_text_file,
 };
 use std::{env, path::PathBuf, process};
 
 fn usage() -> &'static str {
     "Usage:
-  pm-mcp-bench --save-baseline <path>
-  pm-mcp-bench --compare <baseline_path> [--out-json <path>] [--out-md <path>]
+  pm-mcp-bench [--suite all|malleability|editing|core] --save-baseline <path>
+  pm-mcp-bench [--suite all|malleability|editing|core] --compare <baseline_path> [--out-json <path>] [--out-md <path>]
+  pm-mcp-bench [--suite all|malleability|editing|core]
   pm-mcp-bench --help"
 }
 
@@ -19,6 +20,7 @@ fn main() {
         return;
     }
 
+    let mut suite = BenchSuite::All;
     let mut save_baseline: Option<PathBuf> = None;
     let mut compare_path: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
@@ -27,6 +29,20 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--suite" => {
+                i += 1;
+                let Some(s) = args.get(i) else {
+                    eprintln!("--suite requires a value\n{}", usage());
+                    process::exit(2);
+                };
+                suite = match BenchSuite::parse(s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{e}\n{}", usage());
+                        process::exit(2);
+                    }
+                };
+            }
             "--save-baseline" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -72,7 +88,7 @@ fn main() {
         process::exit(2);
     }
 
-    let report = match run_benchmark() {
+    let report = match run_benchmark_suite(suite) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Benchmark failed: {e}");
@@ -129,6 +145,18 @@ fn main() {
             report.streaming_and_guidance_integrity.streaming_cases_total,
             report.streaming_and_guidance_integrity.oversplit_defects,
             report.streaming_and_guidance_integrity.stale_guidance_refs
+        );
+        println!(
+            "  6. malleability: {}/{} ({:.1}%)",
+            report.malleability.passed,
+            report.malleability.total,
+            report.malleability.pass_rate_pct
+        );
+        println!(
+            "  7. editing_integrity: {}/{} ({:.1}%)",
+            report.editing_integrity.passed,
+            report.editing_integrity.total,
+            report.editing_integrity.pass_rate_pct
         );
         return;
     }

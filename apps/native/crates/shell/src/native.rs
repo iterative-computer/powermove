@@ -1525,7 +1525,7 @@ impl Target {
                     sender,
                     pending_menu: RefCell::new(None),
                     join: RefCell::new(None),
-                    tool_segments: RefCell::new((0..TOOLS.len()).collect()),
+                    tool_segments: RefCell::new(DEFAULT_TOOL_SEGMENTS.to_vec()),
                 })),
                 init
             ]
@@ -1941,13 +1941,31 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
     items
 }
-const TOOLS: [(&str, &str, &str); 5] = [
+const TOOLS: [(&str, &str, &str); 8] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
     ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolText", "textformat", "Text (⌘T)"),
+    ("toolHand", "hand.raised", "Hand (H)"),
+    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
+    ("toolRotate", "rotate.right", "Rotate (W)"),
 ];
+const DEFAULT_TOOL_SEGMENTS: [usize; 5] = [0, 1, 2, 3, 4];
+
+fn tool_index_from_name(name: &str) -> Option<usize> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "select" | "toolselect" => Some(0),
+        "anchor" | "toolanchor" => Some(1),
+        "shape" | "toolshape" => Some(2),
+        "pen" | "toolpen" => Some(3),
+        "text" | "tooltext" => Some(4),
+        "hand" | "toolhand" => Some(5),
+        "zoom" | "toolzoom" => Some(6),
+        "rotate" | "toolrotate" => Some(7),
+        _ => None,
+    }
+}
 const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),
     ("toolPen", "pencil.tip", "Pen (G)"),
@@ -3300,7 +3318,7 @@ const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// kept between the strip and the tools.
 const TAB_LEADING: f64 = 92.;
 const TAB_TOOLS: f64 =
-    TOOL_SEGMENT * TOOLS.len() as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
+    TOOL_SEGMENT * DEFAULT_TOOL_SEGMENTS.len() as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
 const TAB_CLEAR: f64 = 16.;
 /// How far the pointer travels on a tab before it is a drag, not a click.
 const TAB_DRAG_SLOP: f64 = 4.;
@@ -3321,6 +3339,8 @@ struct ToolbarState {
     /// segmented control that is a toolbar item's view to the toolbar's glass
     /// pill, and one nested in a stack at its smaller intrinsic height.
     tool_groups: RefCell<Option<(Retained<SegmentedControl>, Retained<NSStackView>)>>,
+    select_menu: RefCell<Option<Retained<NSMenu>>>,
+    shape_menu: RefCell<Option<Retained<NSMenu>>>,
     flat_tools: RefCell<Option<Retained<PMFlatToolsView>>>,
     flat_items: RefCell<HashMap<String, Retained<PMFlatToolbarButton>>>,
     add_menu: RefCell<Option<Retained<NSMenu>>>,
@@ -3561,24 +3581,32 @@ fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {
     image
 }
 
+fn update_shape_menu(menu: &NSMenu, variant: &str) {
+    for entry in menu.itemArray().to_vec() {
+        let on = entry
+            .representedObject()
+            .and_then(|o| o.downcast::<NSString>().ok())
+            .is_some_and(|id| id.to_string() == variant);
+        entry.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+}
+
+fn show_shape_at(control: &SegmentedControl, segment: isize, variant: &str) {
+    let Some((_, label, _)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
+        return;
+    };
+    if let Some(menu) = control.menuForSegment(segment) {
+        update_shape_menu(&menu, variant);
+    }
+    let title = format!("Shape: {label} (Q)");
+    control.setToolTip_forSegment(Some(&NSString::from_str(&title)), segment);
+}
+
 /// Checks the Shape variant in the Shape segment's menu. The segment keeps
 /// the generic shapes symbol whatever the shape (the check names it), so its
 /// symbol and highlight never change when a shape is chosen.
 fn show_shape(control: &SegmentedControl, variant: &str) {
-    let Some((_, label, _)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
-        return;
-    };
-    if let Some(menu) = control.menuForSegment(SHAPE_SEGMENT) {
-        for entry in menu.itemArray().to_vec() {
-            let on = entry
-                .representedObject()
-                .and_then(|o| o.downcast::<NSString>().ok())
-                .is_some_and(|id| id.to_string() == variant);
-            entry.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-        }
-    }
-    let title = format!("Shape: {label} (Q)");
-    control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SHAPE_SEGMENT);
+    show_shape_at(control, SHAPE_SEGMENT, variant);
 }
 
 /// The Tools item's geometry as AppKit lays it out in a unified toolbar
@@ -4344,6 +4372,9 @@ fn tool_ax_suffix(command: &str) -> &str {
         "toolShape" => "shape",
         "toolPen" => "pen",
         "toolText" => "text",
+        "toolHand" => "hand",
+        "toolZoom" => "zoom",
+        "toolRotate" => "rotate",
         "toolEditPoints" => "editPoints",
         "toolBend" => "bend",
         "toolCut" => "cut",
@@ -5583,18 +5614,22 @@ fn apply_toolbar_controls_on_delegate(
             if want_flat {
                 let mut flat_slot = delegate.ivars().flat_tools.borrow_mut();
                 let flat = flat_slot.get_or_insert_with(|| {
-                    let (select_menu, shape_menu) = delegate
-                        .ivars()
-                        .tool_groups
-                        .borrow()
-                        .as_ref()
-                        .map(|(normal, _)| {
-                            (
-                                normal.menuForSegment(SELECT_SEGMENT),
-                                normal.menuForSegment(SHAPE_SEGMENT),
-                            )
+                    let select_menu = delegate.ivars().select_menu.borrow().clone().or_else(|| {
+                        delegate.ivars().tool_groups.borrow().as_ref().and_then(|(normal, _)| {
+                            mapped
+                                .iter()
+                                .position(|&m| m == SELECT_SEGMENT as usize)
+                                .and_then(|seg| normal.menuForSegment(seg as isize))
                         })
-                        .unwrap_or((None, None));
+                    });
+                    let shape_menu = delegate.ivars().shape_menu.borrow().clone().or_else(|| {
+                        delegate.ivars().tool_groups.borrow().as_ref().and_then(|(normal, _)| {
+                            mapped
+                                .iter()
+                                .position(|&m| m == SHAPE_SEGMENT as usize)
+                                .and_then(|seg| normal.menuForSegment(seg as isize))
+                        })
+                    });
                     PMFlatToolsView::new(
                         mtm,
                         delegate.ivars().target.clone(),
@@ -5901,6 +5936,8 @@ impl ToolbarDelegate {
                         baselines: RefCell::default(),
                         mods: RefCell::default(),
                         tool_groups: RefCell::default(),
+                        select_menu: RefCell::default(),
+                        shape_menu: RefCell::default(),
                         flat_tools: RefCell::default(),
                         flat_items: RefCell::default(),
                         add_menu: RefCell::default(),
@@ -5941,18 +5978,23 @@ impl ToolbarDelegate {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
         let name = id.to_string();
         if name == "tools" {
-            let control = SegmentedControl::new(mtm, NSControlSize::Regular, TOOLS.len());
+            let control = SegmentedControl::new(
+                mtm,
+                NSControlSize::Regular,
+                DEFAULT_TOOL_SEGMENTS.len(),
+            );
             unsafe {
                 control.setTarget(Some(target));
                 control.setAction(Some(sel!(tool:)));
             }
-            for (i, (_, symbol, label)) in TOOLS.iter().enumerate() {
+            for (i, &tool_idx) in DEFAULT_TOOL_SEGMENTS.iter().enumerate() {
+                let (_, symbol, label) = TOOLS[tool_idx];
                 let i = i as isize;
                 control.set_segment_image(i, &toolbar_symbol(symbol, label, t), label);
                 control.setToolTip_forSegment(Some(&NSString::from_str(label)), i);
                 // Keep the symbol at the same size when a segment has a menu.
                 let width = TOOL_SEGMENT
-                    + if VARIANT_SEGMENTS.contains(&i) {
+                    + if VARIANT_SEGMENTS.contains(&(tool_idx as isize)) {
                         SEGMENT_MENU_INDICATOR
                     } else {
                         0.
@@ -5987,6 +6029,7 @@ impl ToolbarDelegate {
                 menu.addItem(&item);
             }
             control.set_variants(SHAPE_SEGMENT, &menu);
+            *self.ivars().shape_menu.borrow_mut() = Some(menu);
             // Holding Select lists the timeline's edit tools, with their keys
             // shown (the timeline answers them; the menu never matches them).
             let menu = NSMenu::new(mtm);
@@ -6019,6 +6062,7 @@ impl ToolbarDelegate {
             menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             TOOLBAR_MENU_DELEGATES.with(|v| v.borrow_mut().push(delegate));
             control.set_variants(SELECT_SEGMENT, &menu);
+            *self.ivars().select_menu.borrow_mut() = Some(menu);
             control.sizeToFit();
             let vector = SegmentedControl::new(mtm, NSControlSize::Regular, VECTOR_TOOLS.len());
             unsafe {
@@ -6397,15 +6441,38 @@ impl Host {
         self.sync_toolbar_items();
     }
 
+    fn ext_toolbar_item_hidden(&self, entry: &ExtensionToolbarItem, strip: &str) -> bool {
+        if self.hide_extension_items {
+            return true;
+        }
+        let zone_target = format!("toolbar.{}", entry.zone);
+        let item_target = format!("toolbar.{}", entry.id);
+        self.control_toolbar_hidden.iter().any(|h| {
+            let h = h.trim();
+            h.eq_ignore_ascii_case("toolbar.ext")
+                || h.eq_ignore_ascii_case("extensions")
+                || h.eq_ignore_ascii_case(strip)
+                || h.eq_ignore_ascii_case(&zone_target)
+                || h.eq_ignore_ascii_case(&entry.id)
+                || h.eq_ignore_ascii_case(&item_target)
+        })
+    }
+
     fn sync_toolbar_items(&self) {
-        let combined: Vec<ExtensionToolbarItem> = self
-            .ext_toolbar_items
-            .iter()
-            .cloned()
-            .chain(self.control_toolbar_items.iter().cloned())
-            .collect();
         for (strip, zone) in EXT_TOOLBAR_ZONES {
-            let mut entries: Vec<_> = combined.iter().filter(|item| item.zone == zone).collect();
+            let combined: Vec<ExtensionToolbarItem> = self
+                .ext_toolbar_items
+                .iter()
+                .filter(|item| item.zone == zone && !self.ext_toolbar_item_hidden(item, strip))
+                .cloned()
+                .chain(
+                    self.control_toolbar_items
+                        .iter()
+                        .filter(|item| item.zone == zone)
+                        .cloned(),
+                )
+                .collect();
+            let mut entries: Vec<_> = combined.iter().collect();
             entries.sort_by_key(|item| item.order);
             self.set_extension_toolbar_zone(strip, &entries);
         }
@@ -6599,8 +6666,18 @@ impl Host {
     }
 
     fn sync_toolbar_mods(&self) {
-        let mut combined = self.ext_toolbar_mods.clone();
-        combined.extend(self.control_toolbar_mods.iter().cloned());
+        let mut combined = self.control_toolbar_mods.clone();
+        if !self.hide_extension_items {
+            for ext_mod in &self.ext_toolbar_mods {
+                if !self
+                    .control_toolbar_mods
+                    .iter()
+                    .any(|c| c.target == ext_mod.target)
+                {
+                    combined.push(ext_mod.clone());
+                }
+            }
+        }
         *self._delegate.ivars().mods.borrow_mut() = toolbar_mods(&combined);
         for item in self._toolbar.items().to_vec() {
             self.apply_toolbar_appearance(&item);
@@ -6618,6 +6695,8 @@ impl Host {
         &mut self,
         override_: &crate::control_plane::ToolbarOverride,
     ) {
+        self.hide_extension_items = override_.hide_extension_items.unwrap_or(false);
+        self.control_toolbar_hidden = override_.hidden.clone();
         self.control_toolbar_order = override_.order.clone();
         self.control_toolbar_mods = override_
             .hidden
@@ -6645,7 +6724,11 @@ impl Host {
             .iter()
             .map(|id| id.to_ascii_lowercase())
             .collect();
-        let has_leading_ext = !self.ext_toolbar_items.iter().chain(self.control_toolbar_items.iter())
+        let has_leading_ext = !self
+            .ext_toolbar_items
+            .iter()
+            .filter(|item| !self.ext_toolbar_item_hidden(item, "extToolbarLeading"))
+            .chain(self.control_toolbar_items.iter())
             .filter(|item| item.zone == "leading")
             .collect::<Vec<_>>()
             .is_empty();
@@ -6705,28 +6788,23 @@ impl Host {
         // Toolbar visibility.
         self._toolbar.setVisible(override_.visible.unwrap_or(true));
 
-        // Apply tool segment subset (or restore all 5 segments when `None`).
+        // Apply tool segment subset (or restore default 5 segments when `None`).
         if let Some((control, _)) = self.tool_groups() {
             let mapped: Vec<usize> = match &override_.tool_segments {
                 Some(wanted) => wanted
                     .iter()
-                    .filter_map(|name| match name.trim().to_ascii_lowercase().as_str() {
-                        "select" | "toolselect" => Some(0),
-                        "anchor" | "toolanchor" => Some(1),
-                        "shape" | "toolshape" => Some(2),
-                        "pen" | "toolpen" => Some(3),
-                        "text" | "tooltext" => Some(4),
-                        _ => None,
-                    })
+                    .filter_map(|name| tool_index_from_name(name))
                     .collect(),
-                None => (0..TOOLS.len()).collect(),
+                None => DEFAULT_TOOL_SEGMENTS.to_vec(),
             };
             let mapped = if mapped.is_empty() {
-                (0..TOOLS.len()).collect()
+                DEFAULT_TOOL_SEGMENTS.to_vec()
             } else {
                 mapped
             };
             *self._target.ivars().tool_segments.borrow_mut() = mapped.clone();
+            let select_menu = self._delegate.ivars().select_menu.borrow().clone();
+            let shape_menu = self._delegate.ivars().shape_menu.borrow().clone();
             control.setSegmentCount(mapped.len() as isize);
             for (seg_idx, &tool_idx) in mapped.iter().enumerate() {
                 let seg = seg_idx as isize;
@@ -6737,12 +6815,51 @@ impl Host {
                     label,
                 );
                 control.setToolTip_forSegment(Some(&NSString::from_str(label)), seg);
-                let has_menu = VARIANT_SEGMENTS.contains(&(tool_idx as isize));
-                let width = TOOL_SEGMENT + if has_menu { SEGMENT_MENU_INDICATOR } else { 0. };
+                let menu = if tool_idx == SELECT_SEGMENT as usize {
+                    select_menu.as_deref()
+                } else if tool_idx == SHAPE_SEGMENT as usize {
+                    shape_menu.as_deref()
+                } else {
+                    None
+                };
+                control.setMenu_forSegment(menu, seg);
+                control.setShowsMenuIndicator_forSegment(menu.is_some(), seg);
+                let width = TOOL_SEGMENT
+                    + if menu.is_some() {
+                        SEGMENT_MENU_INDICATOR
+                    } else {
+                        0.
+                    };
                 control.setWidth_forSegment(width, seg);
                 control.setImageScaling_forSegment(NSImageScaling::ScaleNone, seg);
             }
+            if let Some(select_seg) = mapped.iter().position(|&m| m == SELECT_SEGMENT as usize) {
+                let (glyph, name) = self.timeline_tool.borrow().clone();
+                let image = toolbar_symbol(glyph, &name, &self.tokens);
+                control.set_segment_image(select_seg as isize, &image, &name);
+                control.setToolTip_forSegment(
+                    Some(&NSString::from_str(&name)),
+                    select_seg as isize,
+                );
+            }
+            if let Some(shape_seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
+                let variant = self.shape_variant.borrow().clone();
+                show_shape_at(&control, shape_seg as isize, &variant);
+            }
+            if let Some(tools_item) = self
+                ._toolbar
+                .items()
+                .to_vec()
+                .into_iter()
+                .find(|i| i.itemIdentifier().to_string() == "tools")
+            {
+                self.apply_toolbar_appearance(&tools_item);
+            }
             control.sizeToFit();
+            let disabled = self.disabled_tools.borrow().clone();
+            self.enable_tools(&disabled);
+            let selected = self.selected_tool.borrow().clone();
+            self.select_tool(&selected);
         }
         if !self.control_styles.is_empty() {
             let registry = self.control_styles.clone();
@@ -6802,25 +6919,29 @@ impl Host {
         if target == "tools"
             && let Some((control, _)) = self.tool_groups()
         {
-            let (glyph, name) = self.timeline_tool.borrow().clone();
-            let fallback = toolbar_symbol(glyph, &name, &self.tokens);
-            control.set_segment_image(SELECT_SEGMENT, icon.as_deref().unwrap_or(&fallback), &name);
-            control.setAccessibilityLabel(Some(&item.label()));
-            control.setToolTip(tip.as_deref());
-            control.setLabel_forSegment(
-                title.as_deref().unwrap_or(objc2_foundation::ns_string!("")),
-                SELECT_SEGMENT,
-            );
-            // Select keeps the room its chevron needs, as Shape does.
-            control.setWidth_forSegment(
-                if title.is_some() {
-                    0.
-                } else {
-                    TOOL_SEGMENT + SEGMENT_MENU_INDICATOR
-                },
-                SELECT_SEGMENT,
-            );
-            control.sizeToFit();
+            let mapped = self._target.ivars().tool_segments.borrow().clone();
+            if let Some(select_seg) = mapped.iter().position(|&m| m == SELECT_SEGMENT as usize) {
+                let seg = select_seg as isize;
+                let (glyph, name) = self.timeline_tool.borrow().clone();
+                let fallback = toolbar_symbol(glyph, &name, &self.tokens);
+                control.set_segment_image(seg, icon.as_deref().unwrap_or(&fallback), &name);
+                control.setAccessibilityLabel(Some(&item.label()));
+                control.setToolTip(tip.as_deref());
+                control.setLabel_forSegment(
+                    title.as_deref().unwrap_or(objc2_foundation::ns_string!("")),
+                    seg,
+                );
+                // Select keeps the room its chevron needs, as Shape does.
+                control.setWidth_forSegment(
+                    if title.is_some() {
+                        0.
+                    } else {
+                        TOOL_SEGMENT + SEGMENT_MENU_INDICATOR
+                    },
+                    seg,
+                );
+                control.sizeToFit();
+            }
         }
         if let Some(flat_btn) = state.flat_items.borrow().get(&target).cloned()
             && item
@@ -8310,6 +8431,8 @@ pub struct Host {
     ext_toolbar_mods: Vec<ExtensionToolbarMod>,
     control_toolbar_mods: Vec<ExtensionToolbarMod>,
     control_toolbar_order: Option<Vec<String>>,
+    control_toolbar_hidden: Vec<String>,
+    hide_extension_items: bool,
     control_styles: ControlStyleRegistry,
     selected_tool: RefCell<String>,
     disabled_tools: RefCell<std::collections::BTreeSet<String>>,
@@ -8566,6 +8689,8 @@ impl Host {
             ext_toolbar_mods: Vec::new(),
             control_toolbar_mods: Vec::new(),
             control_toolbar_order: None,
+            control_toolbar_hidden: Vec::new(),
+            hide_extension_items: false,
             control_styles: ControlStyleRegistry::default(),
             selected_tool: RefCell::new("toolSelect".into()),
             disabled_tools: RefCell::default(),
@@ -11628,23 +11753,34 @@ impl Host {
             if item.itemIdentifier().to_string() == "tools"
                 && let Some((normal, vector)) = self.tool_groups()
             {
-                let set_enabled = |control: &SegmentedControl, tools: &[(&str, &str, &str)]| {
-                    for (index, (command, _, _)) in tools.iter().enumerate() {
+                let mapped = self._target.ivars().tool_segments.borrow();
+                for (seg_idx, &tool_idx) in mapped.iter().enumerate() {
+                    if let Some((command, _, _)) = TOOLS.get(tool_idx) {
+                        normal.setEnabled_forSegment(!disabled.contains(*command), seg_idx as isize);
+                    }
+                }
+                if let Some(control) = vector_segments(&vector) {
+                    for (index, (command, _, _)) in VECTOR_TOOLS.iter().enumerate() {
                         control.setEnabled_forSegment(!disabled.contains(*command), index as isize);
                     }
-                };
-                set_enabled(&normal, &TOOLS);
-                if let Some(control) = vector_segments(&vector) {
-                    set_enabled(&control, &VECTOR_TOOLS);
                 }
             }
+        }
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_enabled(disabled);
         }
     }
     /// Checks the Shape variant in its segment menu and shows its symbol.
     pub fn select_shape(&self, variant: &str) {
         *self.shape_variant.borrow_mut() = variant.to_owned();
+        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
+            update_shape_menu(menu, variant);
+        }
         if let Some((control, _)) = self.tool_groups() {
-            show_shape(&control, variant);
+            let mapped = self._target.ivars().tool_segments.borrow();
+            if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
+                show_shape_at(&control, seg as isize, variant);
+            }
         }
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_shape_variant(variant);
@@ -11671,29 +11807,49 @@ impl Host {
             _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
             _ => format!("Select: {label}"),
         };
-        for item in self._toolbar.items().to_vec() {
-            if item.itemIdentifier().to_string() != "tools" {
-                continue;
+        if let Some(menu) = self._delegate.ivars().select_menu.borrow().as_ref() {
+            for entry in menu.itemArray().to_vec() {
+                let on = entry
+                    .representedObject()
+                    .and_then(|o| o.downcast::<NSString>().ok())
+                    .is_some_and(|c| c.to_string() == command);
+                entry.setState(if on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
             }
-            let Some((control, _)) = self.tool_groups() else {
-                continue;
-            };
-            if let Some(menu) = control.menuForSegment(SELECT_SEGMENT) {
-                for entry in menu.itemArray().to_vec() {
-                    let on = entry
-                        .representedObject()
-                        .and_then(|o| o.downcast::<NSString>().ok())
-                        .is_some_and(|c| c.to_string() == command);
-                    entry.setState(if on {
-                        NSControlStateValueOn
-                    } else {
-                        NSControlStateValueOff
-                    });
+        }
+        let mapped = self._target.ivars().tool_segments.borrow().clone();
+        if let Some(seg) = mapped
+            .iter()
+            .position(|&m| m == SELECT_SEGMENT as usize)
+            .map(|i| i as isize)
+        {
+            for item in self._toolbar.items().to_vec() {
+                if item.itemIdentifier().to_string() != "tools" {
+                    continue;
                 }
+                let Some((control, _)) = self.tool_groups() else {
+                    continue;
+                };
+                if let Some(menu) = control.menuForSegment(seg) {
+                    for entry in menu.itemArray().to_vec() {
+                        let on = entry
+                            .representedObject()
+                            .and_then(|o| o.downcast::<NSString>().ok())
+                            .is_some_and(|c| c.to_string() == command);
+                        entry.setState(if on {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                    }
+                }
+                let image = toolbar_symbol(glyph, &title, &self.tokens);
+                control.set_segment_image(seg, &image, &title);
+                control.setToolTip_forSegment(Some(&NSString::from_str(&title)), seg);
             }
-            let image = toolbar_symbol(glyph, &title, &self.tokens);
-            control.set_segment_image(SELECT_SEGMENT, &image, &title);
-            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SELECT_SEGMENT);
         }
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_timeline_tool(glyph, &title);
@@ -11771,22 +11927,13 @@ impl Host {
     /// `ellipse`, `polygon`, `star`).
     pub fn set_shape_variant(&self, variant: &str) {
         *self.shape_variant.borrow_mut() = variant.to_owned();
+        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
+            update_shape_menu(menu, variant);
+        }
         if let Some((control, _)) = self.tool_groups() {
             let mapped = self._target.ivars().tool_segments.borrow();
             if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
-                if let Some(menu) = control.menuForSegment(seg as isize) {
-                    for entry in menu.itemArray().to_vec() {
-                        let on = entry
-                            .representedObject()
-                            .and_then(|o| o.downcast::<NSString>().ok())
-                            .is_some_and(|id| id.to_string() == variant);
-                        entry.setState(if on {
-                            NSControlStateValueOn
-                        } else {
-                            NSControlStateValueOff
-                        });
-                    }
-                }
+                show_shape_at(&control, seg as isize, variant);
             }
         }
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {

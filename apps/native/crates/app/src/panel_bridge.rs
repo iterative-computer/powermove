@@ -754,13 +754,22 @@ async fn handle(
             let event = args["event"].as_str().unwrap_or_default();
             let row = args["row"].as_u64().unwrap_or(0) as usize;
             let target_id = args["panelId"].as_str().unwrap_or_default().to_owned();
-            target.with(cx, |c, editor, _, cx| {
+            let already_docked = target.with(cx, |c, editor, _, cx| {
                 authorize_build(c.read(cx).agent_panel_builds.get(&id), &args)?;
                 if (event == "ready" || (event == "commit" && !target_id.is_empty())) && (!registered(editor, &target_id, cx) || target_id == id || c.read(cx).agent_panel_builds.contains_key(&target_id)) {
                     return Err(Error::invalid("Publish the new panel first, then supply its registered panelId."));
                 }
                 if event == "ready" && editor.read(cx).layout.docks.iter().flat_map(|d| &d.groups).any(|g| g.tabs.contains(&target_id)) {
-                    return Err(Error::invalid("The target is already docked. Finish with a newly published panel."));
+                    editor.update(cx, |e, cx| {
+                        e.release_agent_panel(&id);
+                        let _ = e.layout.set_active_tab(&target_id);
+                        e.commit_agent_panel_layout(cx);
+                    });
+                    c.update(cx, |v, cx| {
+                        v.forget_agent_build(&id);
+                        cx.notify();
+                    });
+                    return Ok(true);
                 }
                 c.update(cx, |v, cx| {
                     let state = v.panel_builds.get_mut(&id).unwrap();
@@ -785,8 +794,11 @@ async fn handle(
                     }
                     cx.notify();
                 });
-                Ok(())
+                Ok(false)
             })?;
+            if already_docked {
+                return Ok(json!({"build_id":id,"event":event,"panelId":target_id,"accepted":true,"alreadyDocked":true}));
+            }
             if ["ready", "cancel", "error"].contains(&event) {
                 if event == "ready" {
                     let rendered = until(call, &target, cx, Duration::from_secs(90), |c, _, cx| {
@@ -1058,9 +1070,9 @@ async fn handle(
                 if let Some((prev_home, prev_store, prev_section)) = restore {
                     let _ = target.with(cx, |c, _, _, cx| {
                         c.update(cx, |ctrl, cx| {
-                            if let Some(sec) = prev_section
-                                && let Some(lib) = ctrl.library.clone()
-                            {
+                            if let Some(lib) = ctrl.library.clone() {
+                                let sec = prev_section
+                                    .unwrap_or(crate::library_surface::model::Section::Recents);
                                 lib.update(cx, |v, cx| v.set_section(sec, cx));
                             }
                             if prev_store {

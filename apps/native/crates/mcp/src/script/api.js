@@ -1,6 +1,6 @@
 // The `pm` library a script edits with (declared in api.d.ts). Each function
 // is one host tool call, made with the same access, revision and Undo rules
-// as a direct call. `__registry` and `__help` are prepended by the host.
+// as a direct call. `__registry` is prepended by the host.
 "use strict";
 {
   const raw = globalThis.__call;
@@ -6530,7 +6530,14 @@
         }
       },
       context: async () => control("context.get", {}),
-      help: (topic) => control("script.help", { topic: topic ?? "overview" }).text,
+      help: (topic) => {
+        const t = typeof topic === "string" ? topic.trim() : "";
+        try {
+          return control("script.help", { topic: t || "overview" }).text;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
       state: stateApi,
       result: resultApi,
       skills: skillsApi,
@@ -7787,7 +7794,11 @@
         add: async (src, o = {}) => {
           const body = Array.isArray(src) ? { cues: src.map((c) => ({ ...c })) } : { text: src.text, ...(src.format ? { format: src.format } : {}) };
           const r = await one({ type: "add_captions", ...body, ...(o.name ? { name: o.name } : {}), ...(o.style ? { style: typeof o.style === "string" ? { preset: o.style } : o.style } : {}), ...(o.language ? { language: o.language } : {}) });
-          return needId(r.id, "pm.captions.add");
+          const layer = needId(r.id, "pm.captions.add");
+          const preset = presetOf(o.style);
+          const fade = typeof o?.fade === "number" ? Math.max(0, Math.min(1, o.fade)) : (preset ? CUE_FADE[preset] ?? 0 : 0);
+          if (fade > 0) await cueFades(layer, fade).catch(() => null);
+          return layer;
         },
         cues: async (layerId) => {
           const out = [];

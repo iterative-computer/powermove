@@ -17,6 +17,7 @@ pub mod codex_auth;
 pub mod codex_exec;
 pub mod compatible;
 pub mod context;
+pub(crate) mod continuation_guard;
 pub mod conversation;
 pub mod delivery;
 pub mod edge;

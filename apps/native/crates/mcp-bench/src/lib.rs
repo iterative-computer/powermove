@@ -1,15 +1,19 @@
 //! Automated, real-execution benchmark crate for Powermove MCP & Agent surfaces.
 pub mod capability;
+pub mod editing;
 pub mod harness;
 pub mod integrity;
 pub mod latency;
+pub mod malleability;
 pub mod surface;
 pub mod wire;
 
 use capability::CapabilityBatteryReport;
+use editing::EditingIntegrityReport;
 use harness::{BenchSession, repo_root};
 use integrity::StreamingAndGuidanceReport;
-use latency::ScriptLatencyReport;
+use latency::{LatencyStats, ScriptLatencyReport};
+use malleability::MalleabilityReport;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -19,6 +23,29 @@ use std::{
 };
 use surface::ControlSurfaceReport;
 use wire::WireEfficiencyReport;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BenchSuite {
+    #[default]
+    All,
+    Malleability,
+    Editing,
+    Core,
+}
+
+impl BenchSuite {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "malleability" => Ok(Self::Malleability),
+            "editing" => Ok(Self::Editing),
+            "core" => Ok(Self::Core),
+            other => Err(format!(
+                "Unknown suite {other:?}; expected all|malleability|editing|core"
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchReport {
@@ -31,6 +58,10 @@ pub struct BenchReport {
     pub wire_efficiency: WireEfficiencyReport,
     pub control_surface: ControlSurfaceReport,
     pub streaming_and_guidance_integrity: StreamingAndGuidanceReport,
+    #[serde(default)]
+    pub malleability: MalleabilityReport,
+    #[serde(default)]
+    pub editing_integrity: EditingIntegrityReport,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +85,14 @@ pub struct ComparisonReport {
     pub fixed_tasks: Vec<usize>,
     pub regressed_tasks: Vec<usize>,
     pub newly_mutable_subsystems: Vec<String>,
+    #[serde(default)]
+    pub fixed_malleability: Vec<String>,
+    #[serde(default)]
+    pub regressed_malleability: Vec<String>,
+    #[serde(default)]
+    pub fixed_editing: Vec<String>,
+    #[serde(default)]
+    pub regressed_editing: Vec<String>,
 }
 
 fn git_head() -> String {
@@ -76,27 +115,137 @@ fn build_profile() -> &'static str {
     }
 }
 
+fn empty_capability_report() -> CapabilityBatteryReport {
+    CapabilityBatteryReport {
+        passed: 0,
+        total: 0,
+        pass_rate_pct: 0.0,
+        walls_hit: 0,
+        tasks: Vec::new(),
+    }
+}
+
+fn empty_latency_stats() -> LatencyStats {
+    LatencyStats {
+        median_ms: 0.0,
+        p95_ms: 0.0,
+        mean_ms: 0.0,
+        min_ms: 0.0,
+        max_ms: 0.0,
+        scripts_per_sec: 0.0,
+    }
+}
+
+fn empty_latency_report() -> ScriptLatencyReport {
+    ScriptLatencyReport {
+        warmup_iterations: 0,
+        measured_iterations: 0,
+        noop_script_ms: empty_latency_stats(),
+        edit_script_ms: empty_latency_stats(),
+        burst_10_scripts_total_ms: 0.0,
+        burst_scripts_per_sec: 0.0,
+    }
+}
+
+fn empty_wire_report() -> WireEfficiencyReport {
+    WireEfficiencyReport {
+        overview_bytes: 0,
+        overview_text_bytes: 0,
+        compact_overview_available: false,
+        compact_overview_bytes: None,
+        full_discovery_calls: 0,
+        full_discovery_bytes: 0,
+        full_discovery_surfaces_missing: Vec::new(),
+        full_discovery_fallback_probe_bytes: 0,
+        ae_transform_available: false,
+        ae_transform_calls: 0,
+        ae_transform_bytes: 0,
+        ae_transform_blocked_reason: None,
+        ae_transform_ts_diagnostics: 0,
+    }
+}
+
+fn empty_surface_report() -> ControlSurfaceReport {
+    ControlSurfaceReport {
+        mutable_subsystems: 0,
+        total_subsystems: 0,
+        coverage_pct: 0.0,
+        subsystems: Vec::new(),
+    }
+}
+
+fn empty_integrity_report() -> StreamingAndGuidanceReport {
+    StreamingAndGuidanceReport {
+        streaming_cases_total: 0,
+        glue_defects: 0,
+        oversplit_defects: 0,
+        streaming_defect_examples: Vec::new(),
+        stale_guidance_refs: 0,
+        guidance_findings: Vec::new(),
+    }
+}
+
 pub fn run_benchmark() -> Result<BenchReport, String> {
+    run_benchmark_suite(BenchSuite::All)
+}
+
+pub fn run_benchmark_suite(suite: BenchSuite) -> Result<BenchReport, String> {
     let timestamp_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
-    let mut cap_session = BenchSession::new("pm-mcp-bench capability")?;
-    let capability_battery = capability::run(&mut cap_session);
+    let run_core = matches!(suite, BenchSuite::All | BenchSuite::Core);
+    let run_malleability = matches!(suite, BenchSuite::All | BenchSuite::Malleability);
+    let run_editing = matches!(suite, BenchSuite::All | BenchSuite::Editing);
 
-    let mut lat_session = BenchSession::new("pm-mcp-bench latency")?;
-    let script_latency = latency::run(&mut lat_session)?;
+    let capability_battery = if run_core {
+        let mut cap_session = BenchSession::new("pm-mcp-bench capability")?;
+        capability::run(&mut cap_session)
+    } else {
+        empty_capability_report()
+    };
 
-    let mut wire_session = BenchSession::new("pm-mcp-bench wire")?;
-    let wire_efficiency = wire::run(&mut wire_session);
+    let script_latency = if run_core {
+        let mut lat_session = BenchSession::new("pm-mcp-bench latency")?;
+        latency::run(&mut lat_session)?
+    } else {
+        empty_latency_report()
+    };
 
-    let mut surf_session = BenchSession::new("pm-mcp-bench surface")?;
-    let control_surface = surface::run(&mut surf_session);
+    let wire_efficiency = if run_core {
+        let mut wire_session = BenchSession::new("pm-mcp-bench wire")?;
+        wire::run(&mut wire_session)
+    } else {
+        empty_wire_report()
+    };
 
-    let streaming_and_guidance_integrity = integrity::run();
+    let control_surface = if run_core {
+        let mut surf_session = BenchSession::new("pm-mcp-bench surface")?;
+        surface::run(&mut surf_session)
+    } else {
+        empty_surface_report()
+    };
+
+    let streaming_and_guidance_integrity = if run_core {
+        integrity::run()
+    } else {
+        empty_integrity_report()
+    };
+
+    let malleability = if run_malleability {
+        malleability::run()
+    } else {
+        MalleabilityReport::default()
+    };
+
+    let editing_integrity = if run_editing {
+        editing::run()
+    } else {
+        EditingIntegrityReport::default()
+    };
 
     Ok(BenchReport {
-        schema_version: 1,
+        schema_version: 2,
         timestamp_unix,
         git_head: git_head(),
         build_profile: build_profile().to_owned(),
@@ -105,6 +254,8 @@ pub fn run_benchmark() -> Result<BenchReport, String> {
         wire_efficiency,
         control_surface,
         streaming_and_guidance_integrity,
+        malleability,
+        editing_integrity,
     })
 }
 
@@ -251,6 +402,30 @@ pub fn compare_reports(before: &BenchReport, after: &BenchReport) -> ComparisonR
                 .stale_guidance_refs as f64,
             "refs",
         ),
+        delta_row(
+            "malleability.passed",
+            before.malleability.passed as f64,
+            after.malleability.passed as f64,
+            "scenarios",
+        ),
+        delta_row(
+            "malleability.pass_rate_pct",
+            before.malleability.pass_rate_pct,
+            after.malleability.pass_rate_pct,
+            "%",
+        ),
+        delta_row(
+            "editing_integrity.passed",
+            before.editing_integrity.passed as f64,
+            after.editing_integrity.passed as f64,
+            "scenarios",
+        ),
+        delta_row(
+            "editing_integrity.pass_rate_pct",
+            before.editing_integrity.pass_rate_pct,
+            after.editing_integrity.pass_rate_pct,
+            "%",
+        ),
     ];
 
     let mut fixed_tasks = Vec::new();
@@ -284,6 +459,40 @@ pub fn compare_reports(before: &BenchReport, after: &BenchReport) -> ComparisonR
         }
     }
 
+    let mut fixed_malleability = Vec::new();
+    let mut regressed_malleability = Vec::new();
+    for after_s in &after.malleability.scenarios {
+        if let Some(before_s) = before
+            .malleability
+            .scenarios
+            .iter()
+            .find(|s| s.id == after_s.id)
+        {
+            if !before_s.passed && after_s.passed {
+                fixed_malleability.push(after_s.id.clone());
+            } else if before_s.passed && !after_s.passed {
+                regressed_malleability.push(after_s.id.clone());
+            }
+        }
+    }
+
+    let mut fixed_editing = Vec::new();
+    let mut regressed_editing = Vec::new();
+    for after_s in &after.editing_integrity.scenarios {
+        if let Some(before_s) = before
+            .editing_integrity
+            .scenarios
+            .iter()
+            .find(|s| s.id == after_s.id)
+        {
+            if !before_s.passed && after_s.passed {
+                fixed_editing.push(after_s.id.clone());
+            } else if before_s.passed && !after_s.passed {
+                regressed_editing.push(after_s.id.clone());
+            }
+        }
+    }
+
     ComparisonReport {
         before_git_head: before.git_head.clone(),
         after_git_head: after.git_head.clone(),
@@ -293,6 +502,10 @@ pub fn compare_reports(before: &BenchReport, after: &BenchReport) -> ComparisonR
         fixed_tasks,
         regressed_tasks,
         newly_mutable_subsystems,
+        fixed_malleability,
+        regressed_malleability,
+        fixed_editing,
+        regressed_editing,
     }
 }
 
@@ -322,8 +535,14 @@ pub fn render_markdown_scorecard(
         ));
     }
     out.push_str(&format!(
-        "\n- **Fixed capability tasks**: {:?}\n- **Regressed capability tasks**: {:?}\n- **Newly mutable subsystems**: {:?}\n",
-        cmp.fixed_tasks, cmp.regressed_tasks, cmp.newly_mutable_subsystems
+        "\n- **Fixed capability tasks**: {:?}\n- **Regressed capability tasks**: {:?}\n- **Newly mutable subsystems**: {:?}\n- **Fixed malleability scenarios**: {:?}\n- **Regressed malleability scenarios**: {:?}\n- **Fixed editing scenarios**: {:?}\n- **Regressed editing scenarios**: {:?}\n",
+        cmp.fixed_tasks,
+        cmp.regressed_tasks,
+        cmp.newly_mutable_subsystems,
+        cmp.fixed_malleability,
+        cmp.regressed_malleability,
+        cmp.fixed_editing,
+        cmp.regressed_editing,
     ));
     out
 }
@@ -390,7 +609,7 @@ mod tests {
         assert!(wire_report.full_discovery_calls >= 3);
 
         let surface_report = surface::run(&mut s1);
-        assert_eq!(surface_report.total_subsystems, 12);
+        assert_eq!(surface_report.total_subsystems, 16);
         assert!(surface_report.mutable_subsystems >= 1);
         assert!(
             surface_report
@@ -415,7 +634,7 @@ mod tests {
     fn compare_reports_computes_exact_deltas_and_markdown() {
         let mut session = BenchSession::new("test-compare").unwrap();
         let mut before = BenchReport {
-            schema_version: 1,
+            schema_version: 2,
             timestamp_unix: 100,
             git_head: "before".into(),
             build_profile: "debug".into(),
@@ -424,6 +643,8 @@ mod tests {
             wire_efficiency: wire::run(&mut session),
             control_surface: surface::run(&mut session),
             streaming_and_guidance_integrity: integrity::run(),
+            malleability: malleability::run(),
+            editing_integrity: editing::run(),
         };
         if before.capability_battery.tasks[0].passed {
             before.capability_battery.tasks[0].passed = false;
@@ -457,5 +678,22 @@ mod tests {
         let md = render_markdown_scorecard(&before, &after, &cmp);
         assert!(md.contains("Powermove MCP Benchmark Scorecard"));
         assert!(md.contains("capability_battery.passed"));
+        assert!(md.contains("malleability.passed"));
+        assert!(md.contains("editing_integrity.passed"));
+    }
+
+    #[test]
+    fn bench_suite_selection_runs_targeted_suites() {
+        assert_eq!(BenchSuite::parse("all").unwrap(), BenchSuite::All);
+        assert_eq!(BenchSuite::parse("malleability").unwrap(), BenchSuite::Malleability);
+        assert_eq!(BenchSuite::parse("editing").unwrap(), BenchSuite::Editing);
+        assert_eq!(BenchSuite::parse("core").unwrap(), BenchSuite::Core);
+        assert!(BenchSuite::parse("invalid").is_err());
+
+        let m_only = run_benchmark_suite(BenchSuite::Malleability).unwrap();
+        assert_eq!(m_only.schema_version, 2);
+        assert_eq!(m_only.malleability.total, 14);
+        assert_eq!(m_only.editing_integrity.total, 0);
+        assert_eq!(m_only.capability_battery.total, 0);
     }
 }

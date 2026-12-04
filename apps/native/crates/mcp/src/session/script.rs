@@ -350,6 +350,7 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(UI.to_owned());
     tools.push(crate::control_plane::CONTROL.to_owned());
     tools.push(SKILLS.to_owned());
+    tools.push(PROGRESS.to_owned());
     tools.push(CARD.to_owned());
     tools
 }
@@ -825,9 +826,10 @@ impl McpSession {
             return self.script_control_call(args).map(Ok);
         }
         if name == SKILLS {
+            let host_profile = self.host.lock().ok().map(|h| h.profile.clone());
             if matches!(args["op"].as_str(), Some("house" | "saveHouse")) {
                 let project = self.active.as_ref().and_then(|a| a.project.clone());
-                return script_house_call(args, project.as_deref()).map(Ok);
+                return script_house_call(args, project.as_deref(), host_profile.as_deref()).map(Ok);
             }
             return script_skills_call(args).map(Ok);
         }
@@ -3995,13 +3997,27 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
 
 /// `pm.presets.saved` / `pm.presets.save`: house styles kept in the
 /// profile, the open project's beside the person's.
-fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
+fn script_house_call(
+    args: &Value,
+    project: Option<&str>,
+    host_profile: Option<&std::path::Path>,
+) -> Result<Value> {
     use pm_agents::skills;
     let kind = args["kind"].as_str().unwrap_or("caption");
     match args["op"].as_str() {
         Some("house") => {
-            let user = skills::house(kind, None).map(|(s, _)| s);
-            let project_style = project.and_then(|p| skills::house(kind, Some(p))).filter(|(_, w)| *w == "project").map(|(s, _)| s);
+            let user = match host_profile {
+                Some(p) => skills::house_in(p, kind, None),
+                None => skills::house(kind, None),
+            }
+            .map(|(s, _)| s);
+            let project_style = project
+                .and_then(|id| match host_profile {
+                    Some(p) => skills::house_in(p, kind, Some(id)),
+                    None => skills::house(kind, Some(id)),
+                })
+                .filter(|(_, w)| *w == "project")
+                .map(|(s, _)| s);
             let uses = if project_style.is_some() { json!("project") } else if user.is_some() { json!("user") } else { Value::Null };
             Ok(json!({"kind": kind, "project": project_style, "user": user, "uses": uses}))
         }
@@ -4013,7 +4029,11 @@ fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
                 other => return Err(Error::invalid(format!("scope is \"project\" or \"user\", not \"{other}\"."))),
             };
             let style = args.get("style").filter(|s| !s.is_null());
-            skills::save_house(kind, project, style).map_err(|e| Error::invalid(e.to_string()))?;
+            match host_profile {
+                Some(p) => skills::save_house_in(p, kind, project, style),
+                None => skills::save_house(kind, project, style),
+            }
+            .map_err(|e| Error::invalid(e.to_string()))?;
             Ok(json!({"kind": kind, "scope": scope, "style": style.cloned().unwrap_or(Value::Null)}))
         }
         _ => Err(Error::invalid("pm.presets: use saved or save.")),

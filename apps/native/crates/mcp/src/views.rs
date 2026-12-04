@@ -676,6 +676,7 @@ pub(crate) fn timeline_from_snapshot(
                 .ok_or_else(|| Error::invalid("Missing document"))?,
         ));
         out["cuts"] = json!(crate::cut_review::list(&p));
+        out["held"] = json!(crate::cut_review::list_held(&p));
     }
     Ok(out)
 }

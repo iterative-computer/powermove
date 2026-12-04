@@ -1,6 +1,7 @@
 //! In-process Aero transport. The runtime worker owns every libfx call.
 use crate::{
     Access, Event, RunResult, approvals,
+    continuation_guard::{self, ToolEffect, TurnGuardInput},
     delivery::Surface,
     launch::Request,
     transport::{self, Action, Handle},
@@ -1204,6 +1205,15 @@ fn drive(
     let mut gate_exhausted = None;
     let mut outputs = BTreeMap::new();
     let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
+    let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut tool_outputs: HashMap<String, Value> = HashMap::new();
+    let mut current_prompt = request.prompt;
+    let mut auto_continuations = 0u8;
+    let mut total_auto_continuations = 0u8;
+    let mut wrote_in_turn = false;
+    let mut wrote_any_turn = false;
+    let mut delegated_in_turn = false;
+    let mut unverified_ui_mod = false;
     let mut fetch_workers = Vec::new();
     let remote = runtime.remote();
     let mut outcome = None;
@@ -1319,6 +1329,10 @@ fn drive(
         for callback in callbacks.try_iter() {
             match callback {
                 Callback::Tool(tool) if stopped.is_none() => {
+                    let id = format!("{}/{}", tool.turn(), tool.model_call_id());
+                    let args =
+                        serde_json::from_str::<Value>(tool.input_json()).unwrap_or(Value::Null);
+                    tool_calls.insert(id, (tool.name().to_owned(), args));
                     tool_tx
                         .send(Work::Tool(tool))
                         .map_err(|_| "Aero's tool worker stopped.")?;
@@ -1419,6 +1433,9 @@ fn drive(
                 .map(|(mime, data)| pm_aero_core::Image { mime, data })
                 .collect();
             let id = format!("{}/{}", call.turn(), call.model_call_id());
+            if let Ok(parsed) = serde_json::from_str::<Value>(&result.text) {
+                tool_outputs.insert(id.clone(), parsed);
+            }
             outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
             if let Some(code) = exit_code {
                 exit_codes.insert(id, code);
@@ -1464,15 +1481,18 @@ fn drive(
                 }
                 Core::ThoughtDelta { text, .. } => trace(json!({"kind":"thought","text":text}))?,
                 Core::ToolStart {
+                    turn: call_turn,
                     name,
                     model_call_id,
-                    ..
                 } => {
                     // Text before a tool call narrates that step (the panel
                     // already shows it); the turn's answer is what the model
                     // says after its last tool call, as with Codex and Claude.
                     text.clear();
-                    let id = format!("{turn}/{model_call_id}");
+                    let id = format!("{call_turn}/{model_call_id}");
+                    tool_calls
+                        .entry(id.clone())
+                        .or_insert_with(|| (name.to_owned(), Value::Null));
                     if opened.insert(id.clone()) {
                         report(json!({"type":"tool-started","callId":id,"name":name}));
                     }
@@ -1481,11 +1501,39 @@ fn drive(
                     )?;
                 }
                 Core::ToolEnd {
+                    turn: call_turn,
+                    name,
                     model_call_id,
                     failed,
-                    ..
                 } => {
-                    let id = format!("{turn}/{model_call_id}");
+                    let id = format!("{call_turn}/{model_call_id}");
+                    let (tool_name, tool_args) = tool_calls
+                        .remove(&id)
+                        .unwrap_or_else(|| (name.to_owned(), Value::Null));
+                    let tool_output = tool_outputs.remove(&id);
+                    match continuation_guard::classify_tool_call(
+                        &tool_name,
+                        &tool_args,
+                        tool_output.as_ref(),
+                        failed,
+                    ) {
+                        ToolEffect::ReadOnly => {}
+                        ToolEffect::Write => {
+                            wrote_in_turn = true;
+                            wrote_any_turn = true;
+                        }
+                        ToolEffect::UiWrite => {
+                            wrote_in_turn = true;
+                            wrote_any_turn = true;
+                            unverified_ui_mod = true;
+                        }
+                        ToolEffect::CapturePanel => {
+                            unverified_ui_mod = false;
+                        }
+                        ToolEffect::Delegation => {
+                            delegated_in_turn = true;
+                        }
+                    }
                     if opened.contains(&id) {
                         report(json!({"type":"tool-finished","callId":id,"ok":!failed}));
                     }
@@ -1502,7 +1550,11 @@ fn drive(
                     }
                 }
                 Core::SteerJoined { message_id, .. } => {
-                    steers.remove(message_id);
+                    if let Some(steered_prompt) = steers.remove(message_id) {
+                        current_prompt = steered_prompt;
+                        auto_continuations = 0;
+                        unverified_ui_mod = false;
+                    }
                 }
                 // A steer the turn never read (FX_STALE, or an error) comes
                 // back here; one that came back already answers FX_OK.
@@ -1569,6 +1621,15 @@ fn drive(
             checkpoint_session(&mut runtime, &writer, deadline);
             text.clear();
             trace(json!({"kind":"answer-end"}))?;
+            if message != own_prompt {
+                current_prompt = next.clone();
+            }
+            auto_continuations = 0;
+            wrote_in_turn = false;
+            delegated_in_turn = false;
+            unverified_ui_mod = false;
+            tool_calls.clear();
+            tool_outputs.clear();
             tool_tx
                 .send(Work::Begin)
                 .map_err(|_| "Aero's tool worker stopped.")?;
@@ -1588,8 +1649,44 @@ fn drive(
                 )
             };
             if let Some(question) = stop_hook.take() {
-                if failures.is_empty() || stopped.is_some() {
+                if stopped.is_some() {
                     answer_hook(question, HookAnswer::Allow)?;
+                } else if failures.is_empty() {
+                    let cont = (!skip_gate && question.continuations() < options.continuations)
+                        .then(|| {
+                            let brief = continuation_guard::user_brief(&current_prompt);
+                            continuation_guard::evaluate(&TurnGuardInput {
+                                enabled: worker_access != Access::Editor,
+                                cancelled: false,
+                                reported: false,
+                                has_open_questions: approval.is_some(),
+                                auto_continuations,
+                                total_auto_continuations,
+                                brief,
+                                reply: &text,
+                                wrote_in_turn,
+                                wrote_any_turn,
+                                delegated_in_turn,
+                                unverified_ui_mod,
+                                use_aero_tools: true,
+                            })
+                        })
+                        .flatten();
+                    if let Some(cont) = cont {
+                        auto_continuations += 1;
+                        total_auto_continuations += 1;
+                        wrote_in_turn = false;
+                        delegated_in_turn = false;
+                        emit(Event::Progress {
+                            run: run.clone(),
+                            text: cont.progress().into(),
+                        })?;
+                        text.clear();
+                        trace(json!({"kind":"answer-end"}))?;
+                        answer_hook(question, HookAnswer::Continue(cont.prompt(true)))?;
+                    } else {
+                        answer_hook(question, HookAnswer::Allow)?;
+                    }
                 } else if question.continuations() < options.continuations {
                     report(json!({"type":"gate-continuation","failures":details}));
                     emit(Event::Progress {

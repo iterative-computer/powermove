@@ -486,6 +486,15 @@ pub fn overview(registry: &Registry) -> String {
     out
 }
 
+fn dts_block(start_marker: &str, end_marker: &str) -> &'static str {
+    let Some(start) = API_DTS.find(start_marker) else {
+        return "";
+    };
+    let rest = &API_DTS[start + start_marker.len()..];
+    let end = rest.find(end_marker).unwrap_or(rest.len());
+    rest[..end].trim_matches('\n')
+}
+
 /// The text of one `types` topic, or why there is none.
 pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     match name {
@@ -495,12 +504,25 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         "roadmap" => return Ok(roadmap()),
         "control" => {
             let secs = sections();
-            let joined: Vec<&str> = [
+            let layout_types = dts_block("// #layout-types", "// #end-layout-types");
+            let control_types = dts_block("// #controls-types", "// #end-controls-types");
+            let joined: Vec<String> = [
                 "tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport",
                 "timelineUi", "fonts", "controls",
             ]
             .iter()
-            .filter_map(|t| secs.iter().find(|(n, _)| n == t).map(|(_, b)| *b))
+            .filter_map(|t| {
+                let body = secs.iter().find(|(n, _)| n == t).map(|(_, b)| *b)?;
+                match *t {
+                    "layout" if !layout_types.is_empty() => {
+                        Some(format!("{layout_types}\n\n{body}"))
+                    }
+                    "controls" if !control_types.is_empty() => {
+                        Some(format!("{control_types}\n\n{body}"))
+                    }
+                    _ => Some(body.to_owned()),
+                }
+            })
             .collect();
             return Ok(joined.join("\n\n"));
         }
@@ -542,6 +564,26 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     let stripped = name.strip_prefix("pm.").unwrap_or(name);
     let root = stripped.split('.').next().unwrap_or(stripped);
     let secs = sections();
+    if stripped == "controls"
+        && let Some((_, body)) = secs.iter().find(|(n, _)| *n == "controls")
+    {
+        let types = dts_block("// #controls-types", "// #end-controls-types");
+        return Ok(if types.is_empty() {
+            (*body).to_owned()
+        } else {
+            format!("{types}\n\n{body}")
+        });
+    }
+    if stripped == "layout"
+        && let Some((_, body)) = secs.iter().find(|(n, _)| *n == "layout")
+    {
+        let types = dts_block("// #layout-types", "// #end-layout-types");
+        return Ok(if types.is_empty() {
+            (*body).to_owned()
+        } else {
+            format!("{types}\n\n{body}")
+        });
+    }
     secs.iter()
         .find(|(n, _)| *n == name || *n == stripped)
         .map(|(_, body)| (*body).to_owned())

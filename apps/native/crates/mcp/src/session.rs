@@ -1292,6 +1292,11 @@ impl McpSession {
                 }
             }
             let live = live?;
+            let live = if matches!(name, "capture_panel" | "computer_use_panel") {
+                self.persist_panel_capture(args["panelId"].as_str(), live)
+            } else {
+                live
+            };
             return Ok(match (name, base) {
                 ("get_workspace_state", Some(mut state)) => {
                     let layout = live_layout(state["layout"].take(), &live["layout"]);
@@ -3356,4 +3361,134 @@ fn archive_workspace(root: &std::path::Path, commit: bool) -> Result<()> {
         std::fs::rename(root, archive.join("workspace"))?;
     }
     Ok(())
+}
+
+impl McpSession {
+    fn run_artifacts_dir(&self) -> Option<PathBuf> {
+        let session = self.active.as_ref()?;
+        if let Some(root) = session.workspace.as_ref() {
+            return Some(root.join("artifacts"));
+        }
+        let host = self.host.lock().ok()?;
+        if let Some(token) = self.agent_token.as_deref()
+            && let Some(dir) = host.agent_workspace.as_ref().and_then(|f| f(token))
+        {
+            return Some(dir.join("artifacts"));
+        }
+        Some(host.profile.join("mcp-runs").join(&session.run).join("artifacts"))
+    }
+
+    fn persist_panel_capture(&self, requested_panel: Option<&str>, mut result: Value) -> Value {
+        let Some(captures_dir) = self.run_artifacts_dir().map(|dir| dir.join("captures")) else {
+            return result;
+        };
+        let Some(items) = result.as_array_mut() else {
+            return result;
+        };
+        let Some((data, ext)) = items.iter().find_map(|item| {
+            if item["type"] != "image" {
+                return None;
+            }
+            let data = item["data"].as_str()?;
+            let ext = if item["mimeType"].as_str().is_some_and(|m| m.contains("jpeg")) {
+                "jpg"
+            } else {
+                "png"
+            };
+            Some((data.to_owned(), ext))
+        }) else {
+            return result;
+        };
+
+        let text_idx = items
+            .iter()
+            .position(|item| item["type"] == "text" && item["text"].is_string());
+        let mut facts = text_idx
+            .and_then(|idx| items[idx]["text"].as_str())
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .filter(Value::is_object);
+
+        let panel_name = facts
+            .as_ref()
+            .and_then(|f| f["panelId"].as_str())
+            .or(requested_panel)
+            .unwrap_or("panel")
+            .to_string();
+        let sanitized: String = panel_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let sanitized = sanitized.trim_matches('_');
+        let sanitized = if sanitized.is_empty() {
+            "panel"
+        } else {
+            sanitized
+        };
+
+        use base64::Engine as _;
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else {
+            return result;
+        };
+        if std::fs::create_dir_all(&captures_dir).is_err() {
+            return result;
+        }
+        let id = pm_kernel::new_id("cap");
+        let file_path = captures_dir.join(format!("capture_{sanitized}_{id}.{ext}"));
+        if std::fs::write(&file_path, bytes).is_err() {
+            return result;
+        }
+        let abs_path = if file_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&file_path))
+                .unwrap_or(file_path)
+        } else {
+            file_path
+        };
+
+        if let (Some(idx), Some(mut obj)) = (text_idx, facts.take()) {
+            obj["path"] = json!(abs_path);
+            items[idx]["text"] = Value::String(obj.to_string());
+        } else {
+            items.insert(0, json!({ "type": "text", "text": json!({ "panelId": panel_name, "path": abs_path }).to_string() }));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod panel_capture_persistence {
+    use super::*;
+
+    #[test]
+    fn saves_capture_png_and_injects_path_into_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let exports = dir.path().join("exports");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&exports).unwrap();
+        let mut host = Automation::new(profile, exports).unwrap();
+        host.surfaces = None;
+        let mut session = McpSession::new(Arc::new(Mutex::new(host)));
+        session.start(&json!({ "prompt": "capture", "context": "app" })).unwrap();
+
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+        let raw = json!([
+            { "type": "text", "text": json!({ "panelId": "window", "image": { "width": 100, "height": 50 } }).to_string() },
+            { "type": "image", "data": b64, "mimeType": "image/png" }
+        ]);
+        let persisted = session.persist_panel_capture(Some("window"), raw);
+        let facts: Value = serde_json::from_str(persisted[0]["text"].as_str().unwrap()).unwrap();
+        let path = PathBuf::from(facts["path"].as_str().expect("path in facts"));
+        assert!(path.is_absolute());
+        assert!(path.exists());
+        assert!(path.to_string_lossy().contains("captures/capture_window_"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
 }
