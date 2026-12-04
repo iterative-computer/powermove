@@ -399,6 +399,78 @@ pub fn retime(source: &[CaptionWord], translated: &str) -> Vec<CaptionWord> {
         .collect()
 }
 
+/// The words of every cue in order: a cue's own words, or (a cue typed
+/// without them) its text spread evenly over its time.
+pub fn words_of(cues: &[CaptionCue]) -> Vec<CaptionWord> {
+    let mut out = vec![];
+    for c in cues {
+        match c.words.as_ref().filter(|w| !w.is_empty()) {
+            Some(words) => out.extend(words.iter().cloned()),
+            None => {
+                let tokens: Vec<&str> = c.text.split_whitespace().collect();
+                let step = (c.end - c.start) / tokens.len().max(1) as f64;
+                out.extend(tokens.iter().enumerate().map(|(i, t)| CaptionWord {
+                    text: (*t).to_owned(),
+                    start: c.start + i as f64 * step,
+                    end: c.start + (i as f64 + 0.9) * step,
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// The spoken sentences the cues hold, to translate one by one: their words
+/// split after a sentence's end (. ? ! … and their full-width forms) or at
+/// a pause of 0.7 s or more.
+pub fn sentences(cues: &[CaptionCue]) -> Vec<Vec<CaptionWord>> {
+    let words = words_of(cues);
+    let mut out: Vec<Vec<CaptionWord>> = vec![];
+    let mut current: Vec<CaptionWord> = vec![];
+    for (i, w) in words.iter().enumerate() {
+        let ends = w.text.trim_end_matches(['"', '\'', ')', '”', '’', '»']).ends_with(['.', '?', '!', '…', '。', '？', '！']);
+        let pause = words.get(i + 1).is_some_and(|n| n.start - w.end >= 0.7);
+        current.push(w.clone());
+        if ends || pause {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Cues of a translation, one per sentence of [`sentences`] (`lines[i]`
+/// translates sentence i), each re-timed to the speech it translates
+/// ([`retime`]); cut to delivery rules with [`deliver`].
+pub fn translated(cues: &[CaptionCue], lines: &[String]) -> Result<Vec<CaptionCue>, String> {
+    let source = sentences(cues);
+    if source.len() != lines.len() {
+        return Err(format!(
+            "The captions hold {} sentences and {} translated lines came: pass one line per sentence, in order.",
+            source.len(),
+            lines.len()
+        ));
+    }
+    Ok(source
+        .iter()
+        .zip(lines)
+        .enumerate()
+        .filter_map(|(i, (words, line))| {
+            let timed = retime(words, line);
+            let (first, last) = (timed.first()?, timed.last()?);
+            Some(CaptionCue {
+                id: format!("t{}", i + 1),
+                start: first.start,
+                end: last.end,
+                text: join(&timed),
+                words: Some(timed.clone()),
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +595,25 @@ mod tests {
         // The pause keeps the sentences apart.
         assert_eq!(out.len(), 2, "{out:#?}");
         assert!(out[1].start >= 3.0 - 1e-9);
+    }
+
+    #[test]
+    fn a_translation_is_cut_from_the_sentences_and_timed_to_their_speech() {
+        let cues = vec![
+            cue(speech("Welcome back to the show. Today we talk", 0., 3.)),
+            cue(speech("about rivers and how they move", 4., 3.)),
+        ];
+        let parts = sentences(&cues);
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(join(&parts[0]), "Welcome back to the show.");
+        let lines: Vec<String> = ["Bienvenidos de nuevo al programa.", "Hoy hablamos", "de los ríos y de cómo se mueven"].map(String::from).to_vec();
+        let out = translated(&cues, &lines).unwrap();
+        assert_eq!(out.len(), 3);
+        // Each translated sentence spans the speech it translates.
+        assert!((out[0].start - parts[0][0].start).abs() < 0.01 && (out[0].end - parts[0].last().unwrap().end).abs() < 0.1, "{:?}", out[0]);
+        assert!((out[2].start - 4.).abs() < 0.01, "{:?}", out[2]);
+        assert!(translated(&cues, &lines[..2]).is_err());
+        let (delivered, report) = deliver(&out, &Rules::default());
+        assert!(report.over_lines == 0 && delivered.iter().all(|c| c.start >= 0.));
     }
 }

@@ -553,6 +553,10 @@ pub struct DeliveryOptions {
     /// frame (`Request::CompatFrame`). Empty: every layer is the engine's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compat: Vec<crate::snapshot::CompatSource>,
+    /// H.264, HEVC and VP9: the picture's data rate in kb/s instead of the
+    /// quality tier's (a size limit or a platform's rate). None: the tier's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
 }
 
 impl ExportFormat {
