@@ -3526,87 +3526,99 @@ impl EngineHook for EngineJobs {
             levels,
         })
     }
-    /// Measures the composition's rendered audio mix through the app's own
-    /// offline mixer and BS.1770 loudness + 4× oversampled true-peak meter.
+    /// Measures the composition's rendered audio mix (`measure_mix`).
     fn mix_loudness(
         &self,
         request: &pm_mcp::media_tools::MixLoudnessRequest,
     ) -> Result<pm_mcp::media_tools::MixLoudness> {
-        const RATE: u32 = 48_000;
         let published = self.published(&request.request.snapshot)?;
-        let comp_id = published.snapshot.render_comp();
-        let media = crate::media::for_session(
-            &published.snapshot,
-            &published.media,
-            published.path.as_deref(),
-            &crate::media::cache_root(&self.profile),
+        measure_mix(&published, &self.profile, request.start, request.end, &request.spans)
+    }
+}
+
+/// Measures the composition's rendered audio mix through the app's own
+/// offline mixer and BS.1770 loudness + 4× oversampled true-peak meter:
+/// `pm.audio.mixLoudness` and the Audio panel's loudness target.
+pub(crate) fn measure_mix(
+    published: &Published,
+    profile: &std::path::Path,
+    start: f64,
+    end: f64,
+    spans: &[(f64, f64, Option<String>)],
+) -> Result<pm_mcp::media_tools::MixLoudness> {
+    const RATE: u32 = 48_000;
+    let comp_id = published.snapshot.render_comp();
+    let media = crate::media::for_session(
+        &published.snapshot,
+        &published.media,
+        published.path.as_deref(),
+        &crate::media::cache_root(profile),
+    )
+    .map_err(failed)?;
+    let originals = media.catalog.originals;
+    let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+    let cache = pm_audio::SourceCache::new(64 << 20, 0);
+    let result = (|| -> Result<pm_mcp::media_tools::MixLoudness> {
+        let graph = pm_audio::MixGraph::build(
+            &published.snapshot.document,
+            &comp_id,
+            &mut pm_eval::Evaluator::new(),
+            &cache,
+            &resolver,
         )
         .map_err(failed)?;
-        let originals = media.catalog.originals;
-        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
-        let cache = pm_audio::SourceCache::new(64 << 20, 0);
-        let result = (|| -> Result<pm_mcp::media_tools::MixLoudness> {
-            let graph = pm_audio::MixGraph::build(
-                &published.snapshot.document,
-                &comp_id,
-                &mut pm_eval::Evaluator::new(),
-                &cache,
-                &resolver,
-            )
-            .map_err(failed)?;
-            let master_gain = graph.master;
-            let first = (request.start * f64::from(RATE)).round().max(0.0) as i64;
-            let end = (request.end * f64::from(RATE))
-                .round()
-                .max(first as f64) as i64;
-            if end <= first || (graph.voices.is_empty() && graph.problems.is_empty()) {
-                return Ok(pm_mcp::media_tools::MixLoudness {
-                    integrated_lufs: None,
-                    loudness_range_lu: None,
-                    true_peak_db: None,
-                    sample_peak_db: None,
-                    clipping: false,
-                    peak_p95_db: None,
-                    master_gain,
-                    errors: vec![],
-                    spans: Value::Null,
-                });
-            }
-            let mut errors: Vec<(String, String)> = graph
-                .problems
-                .iter()
-                .map(|(voice, _, message)| (voice.clone(), message.clone()))
-                .collect();
-            let mut mixer = pm_audio::Mixer::new(
-                pm_audio::MixFormat::stereo(RATE),
-                published.snapshot.document.clone(),
-                Arc::new(graph),
-                pm_eval::Evaluator::new(),
-                cache.clone(),
-            );
-            let measured = pm_audio::loudness::measure_mix(&mut mixer, first, end).map_err(failed)?;
-            errors.extend(measured.errors.iter().cloned());
-            let spans = if request.spans.is_empty() {
-                Value::Null
-            } else {
-                let peaks: Vec<f64> = measured.peaks.iter().map(|p| f64::from(*p)).collect();
-                span_loudness(&measured.blocks, first as f64 / f64::from(RATE), &peaks, 100., "truePeakDb", &request.spans)
-            };
-            Ok(pm_mcp::media_tools::MixLoudness {
-                integrated_lufs: measured.integrated_lufs,
-                loudness_range_lu: measured.loudness_range_lu,
-                true_peak_db: measured.true_peak_db,
-                sample_peak_db: measured.sample_peak_db,
-                clipping: measured.clipping,
-                peak_p95_db: measured.peak_p95_db,
+        let master_gain = graph.master;
+        let first = (start * f64::from(RATE)).round().max(0.0) as i64;
+        let end = (end * f64::from(RATE))
+            .round()
+            .max(first as f64) as i64;
+        if end <= first || (graph.voices.is_empty() && graph.problems.is_empty()) {
+            return Ok(pm_mcp::media_tools::MixLoudness {
+                integrated_lufs: None,
+                loudness_range_lu: None,
+                true_peak_db: None,
+                sample_peak_db: None,
+                clipping: false,
+                peak_p95_db: None,
                 master_gain,
-                errors,
-                spans,
-            })
-        })();
-        cache.shutdown();
-        result
-    }
+                errors: vec![],
+                spans: Value::Null,
+            });
+        }
+        let mut errors: Vec<(String, String)> = graph
+            .problems
+            .iter()
+            .map(|(voice, _, message)| (voice.clone(), message.clone()))
+            .collect();
+        let mut mixer = pm_audio::Mixer::new(
+            pm_audio::MixFormat::stereo(RATE),
+            published.snapshot.document.clone(),
+            Arc::new(graph),
+            pm_eval::Evaluator::new(),
+            cache.clone(),
+        );
+        let measured = pm_audio::loudness::measure_mix(&mut mixer, first, end).map_err(failed)?;
+        errors.extend(measured.errors.iter().cloned());
+        let spans = if spans.is_empty() {
+            Value::Null
+        } else {
+            let peaks: Vec<f64> = measured.peaks.iter().map(|p| f64::from(*p)).collect();
+            span_loudness(&measured.blocks, first as f64 / f64::from(RATE), &peaks, 100., "truePeakDb", &spans)
+        };
+        Ok(pm_mcp::media_tools::MixLoudness {
+            integrated_lufs: measured.integrated_lufs,
+            loudness_range_lu: measured.loudness_range_lu,
+            true_peak_db: measured.true_peak_db,
+            sample_peak_db: measured.sample_peak_db,
+            clipping: measured.clipping,
+            peak_p95_db: measured.peak_p95_db,
+            master_gain,
+            errors,
+            spans,
+        })
+    })();
+    cache.shutdown();
+    result
 }
 
 pub(crate) type Rgba = (Vec<u8>, u32, u32);

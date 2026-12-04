@@ -4,6 +4,12 @@
 //! ballistics; they sample only while the panel is painted. Levels, mute and
 //! the level keyframe write the document as today's mixer does; Solo is the
 //! engine's monitor solo, a listening aid that is never saved.
+//!
+//! Each strip shows its audio effects as insert slots (a click bypasses one;
+//! a dynamics effect's slot shows the gain it takes off) and its pan (the
+//! Channels effect's, added on the first pan). Master reads its integrated
+//! loudness and true peak as it plays. The quick fixes for the selected clip
+//! lead the strips (`crate::audio_fixes`). Properties edits the same chains.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_engine_service::audio::GainPreview;
@@ -96,7 +102,7 @@ pub struct State {
     running: bool,
     /// The open composition's layers and every composition, as JSON, for
     /// the revision they were read at.
-    cache: Option<(u64, u64, Value, BTreeMap<String, Value>)>,
+    pub(crate) cache: Option<(u64, u64, Value, BTreeMap<String, Value>)>,
     meters: HashMap<String, [Meter; 2]>,
     master: [Meter; 2],
     sampled: Option<Instant>,
@@ -107,15 +113,105 @@ pub struct State {
     cancelled_press: bool,
     /// The document and revision last drawn.
     drawn: Option<(u64, u64)>,
+    /// A pan drag in progress.
+    pan: Option<PanDrag>,
+    /// The quick fixes' state (`crate::audio_fixes`).
+    pub(crate) fixes: crate::audio_fixes::State,
+}
+
+/// A pan drag: the strip's layer, its Channels effect (`None`: added on
+/// release), where the press was, the pan it started from and the pan shown.
+struct PanDrag {
+    layer: String,
+    effect: Option<String>,
+    x: Pixels,
+    from: f64,
+    pan: f64,
+}
+
+/// The most insert slots a strip shows; a longer chain's last slot counts
+/// the rest.
+const SLOTS: usize = 6;
+
+/// An audio effect of a strip's chain.
+#[derive(Clone, Debug)]
+pub(crate) struct Insert {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub on: bool,
+}
+
+/// A strip's chain as the cache holds it: its effects, the Channels
+/// effect's id and pan at the playhead, and the layer's sound role.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Chain {
+    pub inserts: Vec<Insert>,
+    pub pan: Option<(String, f64)>,
+    pub role: Option<String>,
+}
+
+/// The label of an audio effect type (its definition's).
+fn effect_label(kind: &str) -> String {
+    static LABELS: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    LABELS
+        .get_or_init(|| {
+            pm_fx_defs::audio::definitions()
+                .into_iter()
+                .map(|d| (d.id, d.label))
+                .collect()
+        })
+        .get(kind)
+        .cloned()
+        .unwrap_or_else(|| kind.to_owned())
+}
+
+/// The effects of an `audioFx` chain.
+pub(crate) fn inserts(chain: &Value) -> Vec<Insert> {
+    chain
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let kind = e["type"].as_str()?.to_owned();
+            Some(Insert {
+                id: e["id"].as_str()?.to_owned(),
+                label: effect_label(&kind),
+                on: e["on"] != false && e["on"]["v"] != false,
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// A pan as a mixer reads it: C, L 30, R 30.
+fn format_pan(pan: f64) -> String {
+    let n = pan.round();
+    if n == 0. {
+        "C".into()
+    } else if n < 0. {
+        format!("L{}", -n)
+    } else {
+        format!("R{n}")
+    }
+}
+
+/// A plain JSON object as a model map.
+pub(crate) fn model_map(v: &Value) -> pm_model::Map {
+    match pm_model::json::parse(&v.to_string()) {
+        Ok(pm_model::Value::Object(map)) => map,
+        _ => pm_model::Map::new(),
+    }
 }
 
 pub fn panel(
     v: &mut Controller,
     id: &str,
     bounds: pm_shell::layout::Rect,
+    window: &mut Window,
     cx: &mut Context<Controller>,
 ) -> Option<AnyElement> {
-    (id == "mixer").then(|| render(v, bounds, cx))
+    (id == "mixer").then(|| render(v, bounds, window, cx))
 }
 
 /// Values of the open composition at `time` through the kernel's evaluator.
@@ -211,8 +307,140 @@ impl Controller {
         Some((strips, master))
     }
 
+    /// Every top-level layer's chain (by id) and the master's (`""`), from
+    /// the cached JSON; pans at the playhead.
+    pub(crate) fn mixer_chains(&mut self) -> HashMap<String, Chain> {
+        let time = self.time();
+        let (Some(published), Some((_, _, comp, _))) =
+            (self.published.clone(), self.mixer.cache.as_ref())
+        else {
+            return HashMap::new();
+        };
+        let layers = comp["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let source = Source {
+            published: &published,
+            layers,
+            fps: comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.),
+            mirror: std::cell::RefCell::new(pm_kernel::QueryMirror::new(&published)),
+        };
+        let mut chains: HashMap<String, Chain> = layers
+            .iter()
+            .filter_map(|layer| {
+                let id = layer["id"].as_str()?.to_owned();
+                let pan = layer["audioFx"].as_array().into_iter().flatten().find_map(|e| {
+                    (e["type"] == pm_fx_defs::audio::CHANNEL).then(|| {
+                        let fid = e["id"].as_str().unwrap_or_default().to_owned();
+                        let raw = &e["p"]["pan"];
+                        let pan = source
+                            .evaluate(layer, raw, time, &format!("{fid}.pan"))
+                            .ok()
+                            .and_then(|v| v.as_f64().or_else(|| v["v"].as_f64()))
+                            .unwrap_or(0.);
+                        (fid, pan)
+                    })
+                });
+                Some((
+                    id,
+                    Chain {
+                        inserts: inserts(&layer["audioFx"]),
+                        pan,
+                        role: layer["audioRole"].as_str().map(str::to_owned),
+                    },
+                ))
+            })
+            .collect();
+        chains.insert(
+            String::new(),
+            Chain {
+                inserts: inserts(&comp["audioFx"]),
+                ..Default::default()
+            },
+        );
+        chains
+    }
+
+    /// Bypass one effect of a strip's chain, or turn it back on (`layer`
+    /// `None`: the master bus).
+    fn mixer_bypass(&mut self, layer: Option<String>, insert: &Insert, cx: &mut Context<Self>) {
+        let on = !insert.on;
+        let label = if on {
+            "Turn On Audio Effect"
+        } else {
+            "Bypass Audio Effect"
+        };
+        let command: Command = match layer {
+            Some(layer) => pm_kernel::PropertyCommand::Set(
+                pm_kernel::commands::properties::SetProperty::new(
+                    layer,
+                    format!("{}.$enabled", insert.id),
+                    pm_model::Value::Bool(on),
+                    self.time(),
+                ),
+            )
+            .into(),
+            None => {
+                let Some(mut chain) = self.mixer.cache.as_ref().map(|c| c.2["audioFx"].clone())
+                else {
+                    return;
+                };
+                for e in chain.as_array_mut().into_iter().flatten() {
+                    if e["id"] == insert.id.as_str() {
+                        e["on"] = json!(on);
+                    }
+                }
+                let Ok(chain) = pm_model::json::parse(&chain.to_string()) else {
+                    return;
+                };
+                pm_kernel::CompCommand::Set {
+                    patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                        audio_fx: Some(chain),
+                        ..Default::default()
+                    }),
+                }
+                .into()
+            }
+        };
+        self.mixer_apply(label, vec![command], cx);
+    }
+
+    /// The pan drag's release: the pan as one Undo step (the Channels effect
+    /// added when the strip had none).
+    fn mixer_pan_release(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.mixer.pan.take() else {
+            return;
+        };
+        let pan = drag.pan.round();
+        if pan == drag.from.round() {
+            cx.notify();
+            return;
+        }
+        let command: Command = match drag.effect {
+            Some(effect) => pm_kernel::PropertyCommand::Set(
+                pm_kernel::commands::properties::SetProperty::new(
+                    drag.layer,
+                    format!("{effect}.pan"),
+                    model_number(pan),
+                    self.time(),
+                ),
+            )
+            .into(),
+            None => {
+                let Some(add) = pm_kernel::commands::effects::add_audio_effect(
+                    &drag.layer,
+                    pm_fx_defs::audio::CHANNEL,
+                    model_map(&json!({ "pan": pan })),
+                    None,
+                ) else {
+                    return;
+                };
+                pm_kernel::commands::effects::EffectCommand::Add(Box::new(add)).into()
+            }
+        };
+        self.mixer_apply("Pan", vec![command], cx);
+    }
+
     /// One edit as one Undo step.
-    fn mixer_apply(&mut self, label: &str, commands: Vec<Command>, cx: &mut Context<Self>) {
+    pub(crate) fn mixer_apply(&mut self, label: &str, commands: Vec<Command>, cx: &mut Context<Self>) {
         self.mixer_write(label, commands, None, cx);
     }
 
@@ -316,6 +544,10 @@ impl Controller {
     }
 
     pub(crate) fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.mixer.pan.take().is_some() {
+            cx.notify();
+            return true;
+        }
         let Some(drag) = self.mixer.drag.take() else {
             return false;
         };
@@ -383,6 +615,11 @@ impl Controller {
     }
 }
 
+/// A number as a model value.
+pub(crate) fn model_number(n: f64) -> pm_model::Value {
+    pm_model::json::parse(&json!(n).to_string()).unwrap_or(pm_model::Value::Null)
+}
+
 /// Ticks while the panel is painted; ends itself (and the monitor solo,
 /// which belongs to an open Mixer) once it isn't.
 fn start(cx: &mut Context<Controller>) {
@@ -432,6 +669,7 @@ fn start(cx: &mut Context<Controller>) {
 fn render(
     v: &mut Controller,
     bounds: pm_shell::layout::Rect,
+    window: &mut Window,
     cx: &mut Context<Controller>,
 ) -> AnyElement {
     let t = v.host.borrow().tokens.clone();
@@ -483,7 +721,11 @@ fn render(
         .overflow_x_scroll();
     // A live drag follows the pointer anywhere in the window and always
     // sees its release, as the gizmos do.
-    if v.mixer.drag.is_some() || v.mixer.cancelled_press {
+    if v.mixer.drag.is_some()
+        || v.mixer.pan.is_some()
+        || v.mixer.fixes.sliding()
+        || v.mixer.cancelled_press
+    {
         let this = this.clone();
         row = row.child(
             canvas(
@@ -513,6 +755,18 @@ fn render(
                                     cx.stop_propagation();
                                     return;
                                 }
+                                if v.mixer.fixes.sliding() {
+                                    v.fixes_slide_to(e.position.x, cx);
+                                    return;
+                                }
+                                if let Some(pan) = v.mixer.pan.as_mut() {
+                                    // A point a unit; Option for a fifth.
+                                    let step = if e.modifiers.alt { 0.2 } else { 1. };
+                                    pan.pan = (pan.from + f64::from(f32::from(e.position.x - pan.x)) * step)
+                                        .clamp(-100., 100.);
+                                    cx.notify();
+                                    return;
+                                }
                                 let key = v.mixer.drag.as_ref().map(|d| {
                                     d.strip
                                         .as_ref()
@@ -534,6 +788,10 @@ fn render(
                             MouseButton::Left => {
                                 if std::mem::take(&mut v.mixer.cancelled_press) {
                                     cx.stop_propagation();
+                                } else if v.mixer.fixes.sliding() {
+                                    v.fixes_release(cx);
+                                } else if v.mixer.pan.is_some() {
+                                    v.mixer_pan_release(cx);
                                 } else {
                                     v.mixer_release(cx);
                                 }
@@ -547,24 +805,55 @@ fn render(
             .size_0(),
         );
     }
+    let mut chains = v.mixer_chains();
+    let slots = chains
+        .values()
+        .map(|c| c.inserts.len())
+        .max()
+        .unwrap_or(0)
+        .min(SLOTS);
+    let fixes = crate::audio_fixes::column(v, &strips, &chains, &t, window, cx);
     for strip in strips {
         let on = selected.contains(&strip.id);
         let gain = strip.gain;
-        row = row.child(strip_view(v, Some(strip), gain, &t, on, this.clone(), cx));
+        let chain = chains.remove(&strip.id).unwrap_or_default();
+        row = row.child(strip_view(
+            v,
+            Some(strip),
+            gain,
+            chain,
+            slots,
+            &t,
+            on,
+            this.clone(),
+            cx,
+        ));
     }
+    let master_chain = chains.remove("").unwrap_or_default();
     let master = div()
         .flex_none()
         .h_full()
         .py(px(m.gap))
         .pl(px(m.inset))
         .pr(px(m.gap))
-        .child(strip_view(v, None, master, &t, false, this.clone(), cx));
+        .child(strip_view(
+            v,
+            None,
+            master,
+            master_chain,
+            slots,
+            &t,
+            false,
+            this.clone(),
+            cx,
+        ));
     div()
         .id("mixer")
         .w_full()
         .h(px(height))
         .flex()
         .flex_row()
+        .child(fixes)
         .child(row)
         .child(master)
         .into_any_element()
@@ -575,6 +864,8 @@ fn strip_view(
     v: &mut Controller,
     strip: Option<Strip>,
     gain: f64,
+    chain: Chain,
+    slots: usize,
     t: &pm_design::Tokens,
     selected: bool,
     this: Entity<Controller>,
@@ -923,6 +1214,164 @@ fn strip_view(
                 })),
         );
     }
+    // Insert slots: each effect in order, unlit slots after it so every
+    // strip's fader lines up; the last slot counts a longer chain's rest.
+    let layer = strip.as_ref().map(|s| s.id.clone());
+    let slot = |id: String| {
+        div()
+            .id(SharedString::from(id))
+            .relative()
+            .w_full()
+            .px(px(2.))
+            .rounded(px(m.inner_radius))
+            .bg(channel)
+            .overflow_hidden()
+            .text_size(px(ty.minimum))
+            .whitespace_nowrap()
+            .text_ellipsis()
+    };
+    let mut fx = div().w_full().flex().flex_col().gap(px(2.));
+    let rest = chain.inserts.len().saturating_sub(slots.saturating_sub(1));
+    for (i, insert) in chain.inserts.iter().enumerate().take(slots) {
+        if i + 1 == slots && rest > 1 {
+            fx = fx.child(
+                slot(format!("{key}-fx-more"))
+                    .text_color(rgb(c.muted))
+                    .child(format!("{rest} more")),
+            );
+            break;
+        }
+        // Dynamics: the gain taken off now, from the trailing edge in.
+        let taken = pm_audio::fx::reduces_gain(&insert.kind)
+            .then(|| {
+                pm_audio::meter::heard_reduction(layer.as_deref().unwrap_or(""), &insert.id)
+            })
+            .flatten()
+            .map(|db| (-db / 24.).clamp(0., 1.))
+            .filter(|t| *t > 0.);
+        let (bypass, layer, insert) = (insert.clone(), layer.clone(), insert.clone());
+        fx = fx.child(
+            slot(format!("{key}-fx-{}", insert.id))
+                .role(Role::Button)
+                .aria_label(if insert.on {
+                    format!("{}, on. Bypass", insert.label)
+                } else {
+                    format!("{}, bypassed. Turn on", insert.label)
+                })
+                .text_color(rgb(if insert.on { ink } else { c.muted }))
+                .tooltip(pm_shell::view::tooltip(
+                    t,
+                    if insert.on {
+                        "Click to Bypass"
+                    } else {
+                        "Bypassed · Click to Turn On"
+                    },
+                ))
+                .child(insert.label.clone())
+                .when_some(taken, |d, taken| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .h(px(m.border * 2.))
+                            .w(relative(taken))
+                            .bg(rgb(c.accent)),
+                    )
+                })
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(move |v, _, _, cx| {
+                        v.mixer_bypass(layer.clone(), &bypass, cx)
+                    }))
+                }),
+        );
+    }
+    for i in chain.inserts.len()..slots {
+        fx = fx.child(slot(format!("{key}-fx-empty-{i}")).child("\u{a0}"));
+    }
+    let tabular_row = |id: String| {
+        div()
+            .id(SharedString::from(id))
+            .w_full()
+            .flex()
+            .justify_center()
+            .text_size(px(ty.minimum))
+            .font_features(tabular())
+    };
+    let pan_row = match (&strip, pm_audio::meter::heard_master_loudness()) {
+        // Pan: drag sideways, double-click to centre.
+        (Some(s), _) => {
+            let shown = match &v.mixer.pan {
+                Some(d) if d.layer == s.id => d.pan,
+                _ => chain.pan.as_ref().map_or(0., |p| p.1),
+            };
+            let (layer, effect, from) = (
+                s.id.clone(),
+                chain.pan.as_ref().map(|p| p.0.clone()),
+                chain.pan.as_ref().map_or(0., |p| p.1),
+            );
+            slot(format!("{key}-pan"))
+                .role(Role::Slider)
+                .aria_label(format!("{name} pan"))
+                .aria_numeric_value(shown)
+                .flex()
+                .justify_center()
+                .font_features(tabular())
+                .text_color(rgb(ink))
+                .tooltip(pm_shell::view::tooltip(t, "Pan · Drag, Double-Click to Centre"))
+                .child(format_pan(shown))
+                .when(!locked, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            v.mixer_cancel(cx);
+                            v.mixer.pan = Some(PanDrag {
+                                layer: layer.clone(),
+                                effect: effect.clone(),
+                                x: e.position.x,
+                                from,
+                                pan: if e.click_count >= 2 { 0. } else { from },
+                            });
+                            if e.click_count >= 2 {
+                                v.mixer_pan_release(cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                })
+                .into_any_element()
+        }
+        // Master: its integrated loudness as it plays.
+        (None, loudness) => tabular_row(format!("{key}-lufs"))
+            .aria_label("Master integrated loudness")
+            .gap(px(2.))
+            .text_color(rgb(c.text))
+            .child(
+                loudness
+                    .and_then(|l| l.0)
+                    .map_or_else(|| "—".to_owned(), format_db),
+            )
+            .child(div().text_color(rgb(c.muted)).child("LUFS"))
+            .into_any_element(),
+    };
+    // Master keeps Mute and Solo's row for its true peak.
+    if strip.is_none() {
+        let peak = pm_audio::meter::heard_master_loudness().map(|l| l.1);
+        buttons = buttons.child(
+            tabular_row(format!("{key}-true-peak"))
+                .aria_label("Master true peak")
+                .h_full()
+                .items_center()
+                .gap(px(2.))
+                .text_color(rgb(if peak.is_some_and(|p| p > -1.) {
+                    c.warning
+                } else {
+                    c.text
+                }))
+                .child(peak.map_or_else(|| "—".to_owned(), format_db))
+                .child(div().text_color(rgb(c.muted)).child("dBTP")),
+        );
+    }
     let select = strip.as_ref().map(|s| s.id.clone());
     let label = div()
         .id(SharedString::from(format!("{key}-name")))
@@ -963,6 +1412,8 @@ fn strip_view(
         .gap(px(m.gap))
         .p(px(m.gap))
         .group(SharedString::from(format!("{key}-strip-group")))
+        .when(slots > 0, |d| d.child(fx))
+        .child(pan_row)
         .child(diamond)
         .child(readout)
         .child(middle)
@@ -1007,6 +1458,22 @@ mod tests {
         assert_eq!(format_db(2.5), "+2.5");
         assert_eq!(format_db(-3.21), "−3.2");
         assert_eq!(format_db(f64::NEG_INFINITY), "−∞");
+    }
+
+    #[test]
+    fn inserts_read_their_chain_and_pans_read_as_a_mixer_does() {
+        let chain = serde_json::json!([
+            {"id": "f1", "type": "audio.voice", "on": true, "p": {}},
+            {"id": "f2", "type": "audio.compressor", "on": false, "p": {}},
+            {"id": "f3", "type": "audio.eq", "on": {"v": false, "kf": []}, "p": {}},
+        ]);
+        let read = super::inserts(&chain);
+        let on: Vec<(&str, bool)> = read.iter().map(|i| (i.id.as_str(), i.on)).collect();
+        assert_eq!(on, [("f1", true), ("f2", false), ("f3", false)]);
+        assert_eq!(read[0].label, "Voice Enhance");
+        assert_eq!(super::format_pan(0.4), "C");
+        assert_eq!(super::format_pan(-30.), "L30");
+        assert_eq!(super::format_pan(100.), "R100");
     }
 
     #[test]

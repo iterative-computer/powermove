@@ -729,7 +729,7 @@ impl pm_shell::integration::Integration for Bridge {
                 .extension_panel(id, bounds, cx)
                 .or_else(|| panels::scopes(v, id, cx))
                 .or_else(|| crate::perf_panel::panel(v, id, cx))
-                .or_else(|| crate::mixer_panel::panel(v, id, bounds, cx))
+                .or_else(|| crate::mixer_panel::panel(v, id, bounds, w, cx))
                 .or_else(|| crate::captions_panel::panel(v, id, bounds, w, cx))
                 .or_else(|| crate::transcript_panel::panel(v, id, bounds, w, cx))
                 .or_else(|| crate::shader_panel::panel(v, id, bounds, w, cx))

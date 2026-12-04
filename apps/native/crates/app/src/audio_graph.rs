@@ -44,7 +44,12 @@ impl AudioGraph {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let line = |x: Pixels, y: Pixels, w: Pixels, h: Pixels, colour: Rgba, window: &mut Window| {
+                let line = |x: Pixels,
+                            y: Pixels,
+                            w: Pixels,
+                            h: Pixels,
+                            colour: Rgba,
+                            window: &mut Window| {
                     window.paint_quad(fill(
                         Bounds::new(bounds.origin + point(x, y), size(w, h)),
                         colour,

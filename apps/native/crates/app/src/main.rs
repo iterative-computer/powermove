@@ -112,6 +112,7 @@ mod media_sequence;
 mod memory_review;
 mod migration_report;
 mod mixer_panel;
+mod audio_fixes;
 mod audio_graph;
 mod notes_panel;
 mod notifications;
