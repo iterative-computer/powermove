@@ -19,7 +19,7 @@ Every surface is an extension. Good: the lightest change that does the job, test
 ## The loop for code
 1. Start the session with extension staging, write only in the staging folder, one folder per extension (folder name = manifest id). Read `api/EXTENSIONS.md` and `api/v4/builtin.ts` first.
 2. Publish: `pm.extensions.publish({ extensions: [{ id, action: "created", summary }] })`. It compiles, scans for secrets and runs the extension once; on failure it says what to fix.
-3. Test it: `pm.ui.read(id)`, `pm.ui.surfaces()`, or `capture_panel` with `"window"` or `"toolbar"` (its `path` is the image). Say what you could not check.
+3. Test it: `pm.ui.read(id)`, `pm.ui.surfaces()`, or the capture_panel tool with `"window"` or `"toolbar"` (its `path` is the image). Say what you could not check.
 4. Roll back when it's wrong: Undo Extension Change in the command palette, or publish the folder as removed. After an app update, `pm.extensions.rebase({ id })` a stale fork.
 
 ## Rules
