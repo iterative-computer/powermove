@@ -5528,6 +5528,9 @@ impl Controller {
                     "Agent resumed"
                 }
                 .into();
+                // A paused run sends nothing new: the toolbar pill reads the
+                // pause now, not at the run's next event.
+                self.drain_builtins(cx);
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
