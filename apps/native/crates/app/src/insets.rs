@@ -153,11 +153,12 @@ pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
             })
             .collect()
     };
-    // Its own video: inside (clear of the border) and a ring just outside
-    // it don't change together. Either one side moves and the other holds
-    // (a call over a still room, a still screen over a walk), or both move
-    // but not in step. Nothing moving on either side is no evidence of
-    // video of its own (a still room's furniture), so it is no inset.
+    // Its own video: on every side that isn't the frame's edge, the edge
+    // holds while the picture beside it moves (an overlay over moving
+    // footage), or what plays inside moves while the picture beside it
+    // holds (a call over a still room). A still object in a still room, or
+    // beside a moving speaker on one side only, is no inset: nothing shows
+    // it plays video of its own.
     let own_video = |r: &[usize; 4]| {
         let [x0, y0, x1, y1] = *r;
         let pad = ((x1 - x0).min(y1 - y0) / 10).max(3);
@@ -166,24 +167,31 @@ pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
         if ix1 <= ix0 || iy1 <= iy0 {
             return false;
         }
-        let (ox0, oy0, ox1, oy1) = (x0.saturating_sub(ring), y0.saturating_sub(ring), (x1 + ring).min(w - 1), (y1 + ring).min(h - 1));
         let inner = change(&|_, _| true, ix0, iy0, ix1, iy1);
-        let outer = change(&|x, y| x < x0 || x > x1 || y < y0 || y > y1, ox0, oy0, ox1, oy1);
+        // The band just outside each side, where the frame has one.
+        let mut sides = vec![];
+        if x0 >= ring {
+            sides.push(change(&|_, _| true, x0 - ring, y0, x0 - 1, y1));
+        }
+        if x1 + ring < w {
+            sides.push(change(&|_, _| true, x1 + 1, y0, x1 + ring, y1));
+        }
+        if y0 >= ring {
+            sides.push(change(&|_, _| true, x0, y0 - ring, x1, y0 - 1));
+        }
+        if y1 + ring < h {
+            sides.push(change(&|_, _| true, x0, y1 + 1, x1, y1 + ring));
+        }
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
-        let (mi, mo) = (mean(&inner), mean(&outer));
-        // Under a luma step of two is the codec's own flicker.
-        if mi.max(mo) < STILL {
-            return false;
-        }
-        if mi.min(mo) < mi.max(mo) / 2. {
-            return true;
-        }
-        // Both move: in step means one picture (a camera move).
-        let n = inner.len() as f64;
-        let (sx, sy) = (inner.iter().map(|v| v - mi), outer.iter().map(|v| v - mo));
-        let cov: f64 = sx.clone().zip(sy.clone()).map(|(a, b)| a * b).sum::<f64>() / n;
-        let (vx, vy) = (sx.map(|a| a * a).sum::<f64>() / n, sy.map(|b| b * b).sum::<f64>() / n);
-        vx <= 1e-9 || vy <= 1e-9 || cov / (vx * vy).sqrt() < 0.5
+        let mi = mean(&inner);
+        // A side shows an overlay's edge when the picture beside it moves
+        // while the edge holds (the edge is steady by now), or when what
+        // plays inside moves and the picture beside it holds still.
+        let apart = |outer: &[f64]| {
+            let mo = mean(outer);
+            mo >= STILL || (mi >= STILL && mi >= 2. * mo)
+        };
+        sides.len() >= 2 && sides.iter().all(|side| apart(side))
     };
     found.retain(|(r, _)| own_video(r));
     let mut kept: Vec<[usize; 4]> = vec![];
@@ -281,14 +289,17 @@ mod tests {
                     let mut p = vec![0u8; w * h * 4];
                     for y in 0..h {
                         for x in 0..w {
-                            // The wall: still texture.
-                            let mut c = ((x / 6 + y / 9) % 3) as u8 * 30 + 60;
-                            // The speaker in the middle moves a little.
-                            if (30..66).contains(&x) && (40..120).contains(&y) {
+                            // The wall: a still, soft gradient.
+                            let mut c = (60 + y / 4 + x / 8) as u8;
+                            // The speaker: a soft shape that sways, so no
+                            // edge of it stays put.
+                            let (cx, cy) = (40. + (f as f64 * 1.3).sin() * 5., 80. + (f as f64 * 0.9).cos() * 4.);
+                            let (dx, dy) = ((x as f64 - cx) / 16., (y as f64 - cy) / 34.);
+                            if dx * dx + dy * dy < 1. {
                                 c = 150 + ((x + y + f * 3) % 7) as u8 * 6;
                             }
                             // The pot, lower right: a hard-edged still block.
-                            if pot && (68..90).contains(&x) && (110..150).contains(&y) {
+                            if pot && (70..90).contains(&x) && (128..160).contains(&y) {
                                 c = 220;
                             }
                             // A call: a block of its own changing picture.

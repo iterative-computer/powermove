@@ -271,3 +271,27 @@ fn a_cut_across_framing_splits_cuts_through_the_splits() {
     let said = text(&out);
     assert!(said.contains("Nothing was cut") && said.contains("held"), "{out}");
 }
+
+/// Five-tips: a cue edit that puts another word in ("1" → "150,000", the
+/// number the transcript misheard) is that cue's alone, never a correction
+/// that rewrites "1 million views" elsewhere; a true respelling of the same
+/// word ("umbility" → "humility") is kept.
+#[test]
+fn a_cue_edit_with_another_word_is_no_correction() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_captions","id":"cap","from":0,"duration":10,"cues":[
+            {"start":0,"end":2,"text":"1 views,"},{"start":2,"end":4,"text":"1 million views,"},{"start":4,"end":6,"text":"his umbility"}],"language":"en"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let out = ok(f.script(
+        "const cues = await pm.captions.cues(pm.ids.layer(\"cap\"));\n\
+         const a = await pm.captions.edit(pm.ids.layer(\"cap\"), { op: \"update\", cues: [{ id: cues[0].id, text: \"150,000 views,\" }] });\n\
+         const b = await pm.captions.edit(pm.ids.layer(\"cap\"), { op: \"update\", cues: [{ id: cues[2].id, text: \"his humility\" }] });\n\
+         return { a: a ?? null, b: b ?? null, corrections: await pm.captions.corrections(), cues: (await pm.captions.cues(pm.ids.layer(\"cap\"))).map((c) => c.text) };",
+    ));
+    let v = &out["value"];
+    assert_eq!(v["a"], Value::Null, "{out}");
+    assert_eq!(v["corrections"], json!({"umbility": "humility"}), "{out}");
+    assert_eq!(v["cues"][1], "1 million views,", "{out}");
+}
