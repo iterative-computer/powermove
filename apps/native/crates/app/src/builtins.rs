@@ -5095,6 +5095,10 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn frame(&self, _: Bounds<Pixels>, cx: &App) -> Option<crate::gizmo::ViewFrame> {
         self.0.upgrade()?.read(cx).composition_frame()
     }
+    fn viewer_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let r = self.0.upgrade()?.read(cx).host.borrow().viewer_rect.get()?;
+        Some(Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h))))
+    }
     fn tool(&self, cx: &App) -> crate::gizmo::Tool {
         use crate::gizmo::Tool;
         let Some(controller) = self.0.upgrade() else {

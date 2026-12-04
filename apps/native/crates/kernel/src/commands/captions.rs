@@ -164,6 +164,7 @@ fn style_fields() -> &'static [String] {
             .unwrap()
             .keys()
             .cloned()
+            .chain(pm_captions::PROTECTION_KEYS.map(String::from))
             .collect()
     })
 }

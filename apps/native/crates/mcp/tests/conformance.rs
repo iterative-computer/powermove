@@ -387,6 +387,8 @@ fn source_bodies_match_state_and_timeline_pages() {
                 .position(|operation| operation == "set_content")
                 .unwrap();
             operations.insert(index + 1, json!("edit_vector"));
+            operations.insert(index + 2, json!("edit_mask"));
+            operations.insert(index + 3, json!("edit_timing"));
             let index = operations
                 .iter()
                 .position(|operation| operation == "set_composition")

@@ -491,6 +491,9 @@ fn caption_style() -> String {
             });
         let _ = writeln!(out, "  /** default {value} */\n  {key}?: {ty};");
     }
+    out.push_str(
+        "  /** Blur of a soft dark shadow under the words, px; default 0 (none). captions.place and generate add one where the picture behind is too light or busy for the text. */\n  shadow?: number;\n  /** Opacity of a dark plate behind the block, percent; default 0 (none). Added where even a shadow would not make the text readable. */\n  backplate?: number;\n",
+    );
     out.push('}');
     out
 }

@@ -36,6 +36,19 @@ pub struct CaptionStyle {
     pub highlight_color: String,
     pub highlight_scale: f64,
     pub word_animation: String,
+    /// A soft dark shadow under the words: its blur in pixels (0 = none).
+    /// Not in the shipped presets, so a style without one stores nothing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shadow: f64,
+    /// A dark plate behind the block: its opacity in percent (0 = none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub backplate: f64,
+}
+/// The keys a caption style takes beyond the shipped default's (which
+/// leaves them out while they are off).
+pub const PROTECTION_KEYS: [&str; 2] = ["shadow", "backplate"];
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptionPreset {
@@ -165,6 +178,12 @@ pub fn normalize_caption_style(raw: &Value) -> CaptionStyle {
         50.0,
         300.0,
     ));
+    for (key, top) in [("shadow", 200.0), ("backplate", 100.0)] {
+        let value = clamp(finite(raw.get(key), 0.0), 0.0, top);
+        if value > 0.0 {
+            v[key] = Value::from(value);
+        }
+    }
     v["italic"] = Value::Bool(raw.get("italic").and_then(Value::as_bool) == Some(true));
     v["box"] = Value::Bool(raw.get("box").and_then(Value::as_bool) == Some(true));
     v["highlight"] = Value::Bool(raw.get("highlight").and_then(Value::as_bool) == Some(true));
@@ -281,7 +300,11 @@ pub fn patch_style(style: &CaptionStyle, patch: &Value, composition_height: f64)
         let normalized = serde_json::to_value(&next).unwrap();
         if patch.as_object().is_some_and(|p| {
             p.keys().any(|k| {
-                k != "preset" && !position.contains(&k.as_str()) && reference[k] != normalized[k]
+                // A shadow or plate keeps the look (contrast protection).
+                k != "preset"
+                    && !position.contains(&k.as_str())
+                    && !PROTECTION_KEYS.contains(&k.as_str())
+                    && reference[k] != normalized[k]
             })
         }) {
             next.preset = "custom".into();

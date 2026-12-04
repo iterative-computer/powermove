@@ -442,6 +442,22 @@ impl TimelineModel {
                 plan
             }
             "split" => {
+                let tracks_mode = self.mode == TimelineMode::Tracks;
+                let margin = 1. / self.index.fps.max(1.);
+                let layers = if tracks_mode && layers.is_empty() {
+                    self.index
+                        .layers
+                        .iter()
+                        .filter(|l| {
+                            !l.effectively_locked
+                                && time - l.from > margin + 1e-9
+                                && l.from + l.duration - time > margin + 1e-9
+                        })
+                        .map(|l| l.id.clone())
+                        .collect()
+                } else {
+                    layers
+                };
                 let first_locked = layers.iter().find_map(|id| {
                     let l = self.index.layer(id)?;
                     (time > l.from && time < l.from + l.duration && l.effectively_locked)
@@ -458,8 +474,25 @@ impl TimelineModel {
                     })
                     .map(|(_, id)| id.clone())
                     .collect();
-                let mut plan = if tails.is_empty() && first_locked.is_some() {
+                let mut plan = if layers.is_empty() || (tails.is_empty() && first_locked.is_some())
+                {
                     Plan::default()
+                } else if tracks_mode {
+                    Plan::edit(
+                        vec![
+                            TimingCommand::PinTracks {
+                                lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
+                            }
+                            .into(),
+                            TimingCommand::Split {
+                                layer_ids: layers,
+                                time,
+                                new_ids,
+                            }
+                            .into(),
+                        ],
+                        self.index.revision,
+                    )
                 } else {
                     edit(
                         TimingCommand::Split {
@@ -741,6 +774,20 @@ impl TimelineModel {
                     TimelineMode::Layers
                 };
                 Plan::default()
+            }
+            "timeline.moveTrackUp" => {
+                if self.mode == TimelineMode::Tracks {
+                    self.move_selected_tracks(1)?
+                } else {
+                    Plan::default()
+                }
+            }
+            "timeline.moveTrackDown" => {
+                if self.mode == TimelineMode::Tracks {
+                    self.move_selected_tracks(-1)?
+                } else {
+                    Plan::default()
+                }
             }
             "graph" => {
                 self.graph_display = if self.graph_display == GraphDisplay::DopeSheet {
@@ -1323,6 +1370,8 @@ pub struct DragSample {
     pub acquire_tolerance: f64,
     pub release_tolerance: f64,
     pub playhead: f64,
+    /// Tracks mode: vertical track-lane offset from drag start.
+    pub lane_delta: crate::tracks::LaneDelta,
 }
 #[derive(Clone, Debug)]
 pub struct Drag {
@@ -1330,6 +1379,10 @@ pub struct Drag {
     /// Tracks mode: the lanes shown when the drag began, written as tracks
     /// ahead of a pro edit so it keeps every clip on its track.
     lanes: Option<Vec<(String, u32)>>,
+    /// Tracks mode: whether this drag began in Tracks mode and its initial
+    /// reveal state for vertical track-lane moves.
+    tracks_mode: bool,
+    start_reveal: crate::RevealState,
     pub kind: DragKind,
     pub start: Arc<TimelineIndex>,
     pub snap: DirectionalSnap,
@@ -1799,6 +1852,8 @@ impl Drag {
         .then(|| crate::tracks::relative_lanes(index, &model.reveal));
         Ok(Self {
             lanes,
+            tracks_mode: model.mode == crate::TimelineMode::Tracks,
+            start_reveal: model.reveal.clone(),
             handle_keys,
             handle_speed,
             skipped_locked,
@@ -1904,7 +1959,7 @@ impl Drag {
             _ => Some(target),
         }
     }
-    pub fn commands(&mut self, sample: DragSample) -> Result<Vec<Command>, ModelError> {
+    fn resolve_time_delta(&mut self, sample: DragSample) -> Result<f64, ModelError> {
         finite(sample.time_delta)?;
         finite(sample.value_delta)?;
         finite(sample.playhead)?;
@@ -1980,11 +2035,62 @@ impl Drag {
                 snapping,
             )
         };
-        let delta = if self.snap.lock.is_some() {
+        Ok(if self.snap.lock.is_some() {
             resolved
         } else {
             frame(resolved, self.start.fps)
-        };
+        })
+    }
+    /// Builds the kernel write body for a gesture step. In Tracks mode, a clip
+    /// drag with a vertical track delta uses `WriteBody::Ops` so timing,
+    /// preferred tracks and stack order update atomically.
+    pub fn step_body(&mut self, sample: DragSample) -> Result<pm_kernel::WriteBody, ModelError> {
+        if self.tracks_mode
+            && !sample.lane_delta.is_zero()
+            && let DragKind::Layers { ids } = self.kind.clone()
+        {
+            let delta = self.resolve_time_delta(sample)?;
+            let earliest = ids
+                .iter()
+                .filter_map(|id| self.start.layer(id))
+                .filter(|l| l.kind != "group")
+                .map(|l| l.from)
+                .reduce(f64::min)
+                .unwrap_or(0.);
+            let clamp = |d: f64| {
+                if self.track_snap.is_some() {
+                    d.max(-earliest)
+                } else {
+                    d
+                }
+            };
+            let effective_delta = if self.snap.lock.is_some() {
+                clamp(delta)
+            } else {
+                let anchor_start = ids
+                    .iter()
+                    .filter_map(|id| self.start.layer(id))
+                    .find(|l| l.kind != "group")
+                    .map(|l| self.start.strip_span(l).0)
+                    .unwrap_or(0.);
+                let rounded = frame(anchor_start + sample.time_delta, self.start.fps);
+                clamp(rounded - anchor_start)
+            };
+            let ops = TimelineModel::track_move_ops(
+                &self.start,
+                &self.start_reveal,
+                &ids,
+                effective_delta,
+                sample.lane_delta,
+                pm_kernel::Origin::Interface,
+                true,
+            )?;
+            return Ok(pm_kernel::WriteBody::Ops(ops));
+        }
+        self.commands(sample).map(pm_kernel::WriteBody::Commands)
+    }
+    pub fn commands(&mut self, sample: DragSample) -> Result<Vec<Command>, ModelError> {
+        let delta = self.resolve_time_delta(sample)?;
         let mut out = Vec::new();
         match &self.kind {
             DragKind::TextStagger { band, end, time } => {
@@ -2109,6 +2215,37 @@ impl Drag {
                     }
                     .into(),
                 );
+                if self.tracks_mode && !sample.lane_delta.is_zero() {
+                    let start_layout = crate::tracks::layout(&self.start, &self.start_reveal);
+                    let mut pin_lanes =
+                        crate::tracks::relative_lanes(&self.start, &self.start_reveal);
+                    for (orig_id, new_id) in ids.iter().zip(new_ids) {
+                        let (area, base_lane) = start_layout
+                            .item(orig_id)
+                            .map(|item| (item.area, item.lane))
+                            .unwrap_or_else(|| {
+                                let l = self.start.layer(orig_id);
+                                (
+                                    l.map_or(crate::tracks::Area::Video, |l| {
+                                        crate::tracks::area(&l.kind)
+                                    }),
+                                    l.map_or(0, |l| l.preferred_track),
+                                )
+                            });
+                        let limit = match area {
+                            crate::tracks::Area::Video => start_layout.video,
+                            crate::tracks::Area::Audio => start_layout.audio,
+                            crate::tracks::Area::Captions => {
+                                start_layout.captions.saturating_sub(1)
+                            }
+                        };
+                        let target = base_lane
+                            .saturating_add_signed(sample.lane_delta.get(area))
+                            .min(limit);
+                        pin_lanes.push((new_id.clone(), u32::try_from(target).unwrap_or(u32::MAX)));
+                    }
+                    out.push(TimingCommand::PinTracks { lanes: pin_lanes }.into());
+                }
             }
             DragKind::TrimIn { ids } | DragKind::TrimOut { ids } => {
                 let is_in = matches!(self.kind, DragKind::TrimIn { .. });

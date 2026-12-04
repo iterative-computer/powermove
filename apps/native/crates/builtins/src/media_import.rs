@@ -429,17 +429,24 @@ pub struct ChosenSequence {
 pub struct TrackRun {
     /// Each clip's area (audio or not), lane, start and end.
     pub occupied: Vec<(bool, u32, f64, f64)>,
+    /// Optional target `(is_audio, lane)` when dropping onto a specific track.
+    pub preferred_lane: Option<(bool, u32)>,
 }
 impl TrackRun {
-    /// The lowest lane of the area with nothing in `from..end`.
+    /// The lowest lane of the area (at or above any matching `preferred_lane`)
+    /// with nothing in `from..end`.
     pub fn lane(&self, audio: bool, from: f64, end: f64) -> u32 {
-        (0..)
+        let start = self
+            .preferred_lane
+            .filter(|&(a, _)| a == audio)
+            .map_or(0, |(_, lane)| lane);
+        (start..)
             .find(|lane| {
                 !self.occupied.iter().any(|&(a, l, f, e)| {
                     a == audio && l == *lane && f < end - 1e-6 && e > from + 1e-6
                 })
             })
-            .unwrap_or(0)
+            .unwrap_or(start)
     }
 }
 /// A file about to be imported: what identifies it.
@@ -1503,6 +1510,20 @@ pub fn place_items_with_svg(
     still: Option<f64>,
     svg: SvgPlacement,
 ) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
+    place_items_in_tracks(published, assets, compositions, at, index, still, None, svg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_items_in_tracks(
+    published: &Published,
+    assets: &[String],
+    compositions: &[String],
+    at: f64,
+    index: Option<usize>,
+    still: Option<f64>,
+    run: Option<&TrackRun>,
+    svg: SvgPlacement,
+) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
     let root = published.snapshot.root().ok_or("Open a project first")?;
     let records = root
         .get("assets")
@@ -1520,7 +1541,7 @@ pub fn place_items_with_svg(
         index,
         None,
         still,
-        None,
+        run,
         svg,
     )
     .ok_or("Open a project first")?;
@@ -1529,6 +1550,7 @@ pub fn place_items_with_svg(
         .get("comps")
         .map(|c| c.to_value())
         .unwrap_or(Value::Null);
+    let mut comp_at = at;
     for (n, id) in compositions.iter().enumerate() {
         if open.as_deref() == Some(id.as_str()) {
             return Err("A composition can't be placed inside itself".into());
@@ -1538,10 +1560,16 @@ pub fn place_items_with_svg(
             .ok_or("That composition is no longer in the project")?;
         let number =
             |key: &str, default: f64| comp.get(key).and_then(Value::as_f64).unwrap_or(default);
+        let dur = number("dur", 1.);
         let mut content = Map::new();
         content.insert("comp", Value::from(id.as_str()));
         content.insert("w", Value::from(number("w", 1920.)));
         content.insert("h", Value::from(number("h", 1080.)));
+        let track = run.map(|r| r.lane(false, comp_at, comp_at + dur));
+        let from = run.map(|_| comp_at);
+        if run.is_some() {
+            comp_at += dur;
+        }
         let layer = pm_kernel::commands::new_id("L");
         layers.push(layer.clone());
         commands.push(
@@ -1550,8 +1578,8 @@ pub fn place_items_with_svg(
                 layer_type: "precomp".into(),
                 comp: None,
                 name: comp.get("name").and_then(Value::as_str).map(str::to_owned),
-                from: None,
-                duration: Some(number("dur", 1.)),
+                from,
+                duration: Some(dur),
                 content,
                 properties: Map::new(),
                 color: None,
@@ -1562,7 +1590,7 @@ pub fn place_items_with_svg(
                 visible: None,
                 shy: None,
                 collapsed: None,
-                track: None,
+                track,
                 time: at,
             }))
             .into(),
@@ -2707,6 +2735,7 @@ mod tests {
         // Lane 0 holds a clip across the run; lane 1 is free.
         let run = TrackRun {
             occupied: vec![(false, 0, 0., 10.), (true, 0, 0., 10.)],
+            ..Default::default()
         };
         let outcome = f
             .runtime
@@ -2755,6 +2784,7 @@ mod tests {
                         .collect(),
                     track_run: Some(TrackRun {
                         occupied: vec![(false, 0, 0., 30.), (false, 1, 0., 30.)],
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -2769,6 +2799,21 @@ mod tests {
             .map(|l| (l.get("from").and_then(Value::as_f64).unwrap(), l.get("track").and_then(Value::as_f64).unwrap_or(-1.)))
             .collect();
         assert!(later.contains(&(20., 2.)) && later.contains(&(22., 2.)), "{later:?}");
+        // Dropping directly onto a specific track (e.g. V2 / A2) honors that lane when free,
+        // and bumps upward only if occupied on the same media kind.
+        let targeted = TrackRun {
+            occupied: vec![(false, 2, 0., 5.)],
+            preferred_lane: Some((false, 1)),
+            ..Default::default()
+        };
+        assert_eq!(targeted.lane(false, 0., 2.), 1);
+        assert_eq!(targeted.lane(true, 0., 2.), 0);
+        let occupied_target = TrackRun {
+            occupied: vec![(false, 1, 0., 5.)],
+            preferred_lane: Some((false, 1)),
+            ..Default::default()
+        };
+        assert_eq!(occupied_target.lane(false, 0., 2.), 2);
     }
     /// Imports `paths` as the Project panel does, with `originals` the
     /// files the project's items play from now.

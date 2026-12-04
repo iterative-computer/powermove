@@ -106,6 +106,59 @@ pub fn switch_extension(
         ops: vec![StateOp::Extension(entry.switched(enabled))],
     })
 }
+/// The window moves from a studio workspace that turns `before` on to one
+/// that turns `after` on: one transaction, against this revision, turns on
+/// each of `after` that is off and turns off each of `before` that `after`
+/// doesn't want and a studio turned on (`studioExtensions`). An extension the
+/// person turned on stays on. `None` when nothing changes.
+pub fn switch_studio(
+    state: &StateSnapshot,
+    before: &[String],
+    after: &[String],
+) -> Option<StateTransaction> {
+    let owned_now: Vec<String> = state
+        .settings
+        .get("studioExtensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    let mut owned = owned_now.clone();
+    let mut ops = vec![];
+    for id in before.iter().filter(|id| !after.contains(id)) {
+        if !owned.contains(id) {
+            continue;
+        }
+        owned.retain(|o| o != id);
+        if let Some(entry) = state.extensions.get(id).filter(|e| e.enabled) {
+            ops.push(StateOp::Extension(entry.switched(false)));
+        }
+    }
+    for id in after {
+        let Some(entry) = state.extensions.get(id).filter(|e| e.installed) else {
+            continue;
+        };
+        if !entry.enabled || entry.stopped_this_run() {
+            ops.push(StateOp::Extension(entry.switched(true)));
+            if !owned.contains(id) {
+                owned.push(id.clone());
+            }
+        }
+    }
+    if ops.is_empty() && owned == owned_now {
+        return None;
+    }
+    ops.push(StateOp::Setting {
+        key: "studioExtensions".into(),
+        value: (!owned.is_empty())
+            .then(|| Value::Array(owned.iter().map(|id| Value::from(id.as_str())).collect())),
+    });
+    Some(StateTransaction {
+        expected_revision: Some(state.revision),
+        ops,
+    })
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateSnapshot {
     pub revision: u64,
@@ -950,5 +1003,57 @@ mod extension_switch_tests {
         };
         assert!(matches!(&ops[..], [StateOp::Extension(e)] if !e.enabled && e.id == "glow"));
         assert!(switch_extension(&state, "unknown", false).is_none());
+    }
+    fn installed(id: &str, enabled: bool) -> ExtensionEntry {
+        ExtensionEntry {
+            id: id.into(),
+            installed: true,
+            enabled,
+            version: "1.0.0".into(),
+            source: parse("{}").unwrap(),
+        }
+    }
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    fn enabled(state: &StateSnapshot) -> Vec<&str> {
+        state.extensions.values().filter(|e| e.enabled).map(|e| e.id.as_str()).collect()
+    }
+    /// A studio turns its extensions on in one write and, when another
+    /// workspace is chosen, turns off only what it turned on: the person's
+    /// own extension stays on, an ordinary workspace changes nothing, and a
+    /// write that lost a race to another window is refused whole.
+    #[test]
+    fn a_studio_turns_on_its_extensions_and_off_only_what_it_turned_on() {
+        let mut extensions = BTreeMap::new();
+        for (id, on) in [("pages", false), ("theme", false), ("mine", true)] {
+            extensions.insert(id.to_owned(), installed(id, on));
+        }
+        let state = StateSnapshot {
+            revision: 7,
+            extensions: Arc::new(extensions),
+            ..StateSnapshot::default()
+        };
+        let studio = ids(&["pages", "theme", "mine", "missing"]);
+        assert!(switch_studio(&state, &[], &[]).is_none(), "ordinary workspaces");
+        let on = switch_studio(&state, &[], &studio).unwrap();
+        assert_eq!(on.expected_revision, Some(7));
+        let (state, _) = state.stage(on).unwrap();
+        assert_eq!(enabled(&state), ["mine", "pages", "theme"]);
+        assert_eq!(
+            state.settings.get("studioExtensions"),
+            parse(r#"["pages","theme"]"#).ok().as_ref()
+        );
+        assert!(switch_studio(&state, &studio, &studio).is_none(), "a layout edit in the studio");
+        // Another studio that shares one extension keeps it on.
+        let next = ids(&["theme"]);
+        let (moved, _) = state.stage(switch_studio(&state, &studio, &next).unwrap()).unwrap();
+        assert_eq!(enabled(&moved), ["mine", "theme"]);
+        let (off, _) = moved.stage(switch_studio(&moved, &next, &[]).unwrap()).unwrap();
+        assert_eq!(enabled(&off), ["mine"], "the person's own extension stays on");
+        assert_eq!(off.settings.get("studioExtensions"), None);
+        // Built from a snapshot another write has since replaced: refused whole.
+        let stale = switch_studio(&state, &studio, &[]).unwrap();
+        assert_eq!(off.stage(stale).unwrap_err(), STATE_CHANGED);
     }
 }

@@ -244,6 +244,25 @@ fn a_trim_to_the_last_frame_of_media_a_sliver_short_keeps_the_frame() {
     assert!(r.to_string().contains("already plays all of it"), "{r}");
 }
 
+/// A composition a sliver short of a whole frame keeps that frame on a trim
+/// to its end (a length read from a 29.97 container).
+#[test]
+fn a_trim_to_a_composition_a_sliver_short_of_a_frame_keeps_it() {
+    let f = Fixture::new();
+    f.commands(vec![MediaCommand::AddAsset{asset_id:"b".into(),asset:pm_model::json::parse(r#"{"id":"b","name":"Picture","kind":"video","dur":20,"w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/picture.mp4"}"#).unwrap()}.into()]);
+    let mut s = f.session();
+    let fps = ok(s.call("get_timeline", json!({"limit":1})))["fps"].as_f64().unwrap();
+    let frames = (9.9998 * fps).round();
+    let length = (frames - 0.01) / fps;
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_composition","patch":{"duration":length}},
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Picture","from":0,"duration":5,
+         "content":{"asset":"b","trim":0,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call("edit_video", json!({"operation":"trim","layerId":"clip","start":0,"end":frames / fps})));
+    let (_, dur, _) = timing(&f.layer("clip"));
+    assert!((dur * fps - frames).abs() < 0.05, "{dur} s is {} frames, not {frames}", dur * fps);
+}
+
 /// A speech service, as the app has (a headless host has none).
 struct Heard;
 impl Speech for Heard {

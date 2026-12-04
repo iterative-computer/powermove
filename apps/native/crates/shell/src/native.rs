@@ -1270,7 +1270,8 @@ define_class!(
         }
         #[unsafe(method(tool:))]
         fn tool(&self, sender: &NSSegmentedControl) {
-            if let Some((command, _, _)) = TOOLS.get(sender.selectedSegment() as usize)
+            let tool = sender.tagForSegment(sender.selectedSegment());
+            if let Some((command, _, _)) = TOOLS.get(tool as usize)
                 && let Some(tx) = &self.ivars().sender {
                 let double_click = NSApplication::sharedApplication(self.mtm())
                     .currentEvent().is_some_and(|event| {
@@ -1714,13 +1715,41 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
     items
 }
-const TOOLS: [(&str, &str, &str); 5] = [
+/// The tools the Tools item can show: stock shows the first
+/// [`STOCK_TOOLS`]; an extension picks others with `toolbar.modify("tools",
+/// { segments })`. A segment's tag is its index here.
+const TOOLS: [(&str, &str, &str); 8] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
     ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolText", "textformat", "Text (⌘T)"),
+    ("toolHand", "hand.raised", "Hand (H)"),
+    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
+    ("toolRotate", "rotate.right", "Rotate (W)"),
 ];
+const STOCK_TOOLS: usize = 5;
+/// The segment showing `TOOLS[tool]`, if the Tools item shows it.
+fn tool_segment(control: &NSSegmentedControl, tool: isize) -> Option<isize> {
+    (0..control.segmentCount()).find(|&i| control.tagForSegment(i) == tool)
+}
+/// Segment `segment` shows `TOOLS[tool]`, a menu's room kept for the tools
+/// with variants.
+fn show_tool_segment(control: &SegmentedControl, segment: isize, tool: isize, tokens: &Tokens) {
+    let (_, symbol, label) = TOOLS[tool as usize];
+    control.setTag_forSegment(tool, segment);
+    control.set_segment_image(segment, &toolbar_symbol(symbol, label, tokens), label);
+    control.setToolTip_forSegment(Some(&NSString::from_str(label)), segment);
+    // Keep the symbol at the same size when a segment has a menu.
+    let width = TOOL_SEGMENT
+        + if VARIANT_SEGMENTS.contains(&tool) {
+            SEGMENT_MENU_INDICATOR
+        } else {
+            0.
+        };
+    control.setWidth_forSegment(width, segment);
+    control.setImageScaling_forSegment(NSImageScaling::ScaleNone, segment);
+}
 const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),
     ("toolPen", "pencil.tip", "Pen (G)"),
@@ -1749,6 +1778,7 @@ pub const SHAPES: [(&str, &str, &str); 5] = [
     ("polygon", "Polygon", "hexagon"),
     ("star", "Star", "star"),
 ];
+/// `TOOLS` indices (and stock segments) of the tools with variant menus.
 const SHAPE_SEGMENT: isize = 2;
 /// The Select segment also holds the timeline's edit tools
 /// (`menu::TIMELINE_TOOLS`); its symbol follows the active one, as the Shape
@@ -1788,12 +1818,28 @@ mod strip_page_tests {
 mod toolbar_tag_tests {
     #[test]
     fn toolbar_tool_group_keeps_only_select_anchor_shape_pen_and_text() {
+        // Stock shows the first five; Hand, Zoom and Rotate are there for
+        // an extension's `segments`.
         assert_eq!(
-            &super::TOOLS.map(|(command, _, _)| command)[..],
+            &super::TOOLS.map(|(command, _, _)| command)[..super::STOCK_TOOLS],
             &["toolSelect", "toolAnchor", "toolShape", "toolPen", "toolText"],
+        );
+        assert_eq!(
+            &super::TOOLS.map(|(command, _, _)| command)[super::STOCK_TOOLS..],
+            &["toolHand", "toolZoom", "toolRotate"],
         );
         assert_eq!(super::TOOLS[super::SHAPE_SEGMENT as usize].0, "toolShape");
         assert!(super::TOOLBAR.contains(&"add"));
+        assert_eq!(super::tool_segments(&[]), [0, 1, 2, 3, 4]);
+        let tools = |segments: &[&str]| {
+            super::tool_segments(&[super::ExtensionToolbarMod {
+                target: "tools".into(),
+                segments: Some(segments.iter().map(|s| s.to_string()).collect()),
+                ..Default::default()
+            }])
+        };
+        assert_eq!(tools(&["toolZoom", "toolSelect", "toolZoom", "toolNope"]), [6, 0]);
+        assert_eq!(tools(&["toolNope"]), [0, 1, 2, 3, 4], "nothing known: stock");
     }
 
     #[test]
@@ -2994,7 +3040,7 @@ const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// kept between the strip and the tools.
 const TAB_LEADING: f64 = 92.;
 const TAB_TOOLS: f64 =
-    TOOL_SEGMENT * TOOLS.len() as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
+    TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
 const TAB_CLEAR: f64 = 16.;
 /// How far the pointer travels on a tab before it is a drag, not a click.
 const TAB_DRAG_SLOP: f64 = 4.;
@@ -3015,6 +3061,8 @@ struct ToolbarState {
     /// segmented control that is a toolbar item's view to the toolbar's glass
     /// pill, and one nested in a stack at its smaller intrinsic height.
     tool_groups: RefCell<Option<(Retained<SegmentedControl>, Retained<NSStackView>)>>,
+    /// The Select and Shape variant menus, kept for a segment rebuild.
+    variant_menus: RefCell<Vec<(isize, Retained<NSMenu>)>>,
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -3256,7 +3304,10 @@ fn show_shape(control: &SegmentedControl, variant: &str) {
     let Some((_, label, _)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
         return;
     };
-    if let Some(menu) = control.menuForSegment(SHAPE_SEGMENT) {
+    let Some(segment) = tool_segment(control, SHAPE_SEGMENT) else {
+        return;
+    };
+    if let Some(menu) = control.menuForSegment(segment) {
         for entry in menu.itemArray().to_vec() {
             let on = entry
                 .representedObject()
@@ -3266,7 +3317,7 @@ fn show_shape(control: &SegmentedControl, variant: &str) {
         }
     }
     let title = format!("Shape: {label} (Q)");
-    control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SHAPE_SEGMENT);
+    control.setToolTip_forSegment(Some(&NSString::from_str(&title)), segment);
 }
 
 /// The Tools item's geometry as AppKit lays it out in a unified toolbar
@@ -3388,6 +3439,7 @@ impl ToolbarDelegate {
                         baselines: RefCell::default(),
                         mods: RefCell::default(),
                         tool_groups: RefCell::default(),
+                        variant_menus: RefCell::default(),
                     }
                 })),
                 init
@@ -3421,24 +3473,13 @@ impl ToolbarDelegate {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
         let name = id.to_string();
         if name == "tools" {
-            let control = SegmentedControl::new(mtm, NSControlSize::Regular, TOOLS.len());
+            let control = SegmentedControl::new(mtm, NSControlSize::Regular, STOCK_TOOLS);
             unsafe {
                 control.setTarget(Some(target));
                 control.setAction(Some(sel!(tool:)));
             }
-            for (i, (_, symbol, label)) in TOOLS.iter().enumerate() {
-                let i = i as isize;
-                control.set_segment_image(i, &toolbar_symbol(symbol, label, t), label);
-                control.setToolTip_forSegment(Some(&NSString::from_str(label)), i);
-                // Keep the symbol at the same size when a segment has a menu.
-                let width = TOOL_SEGMENT
-                    + if VARIANT_SEGMENTS.contains(&i) {
-                        SEGMENT_MENU_INDICATOR
-                    } else {
-                        0.
-                    };
-                control.setWidth_forSegment(width, i);
-                control.setImageScaling_forSegment(NSImageScaling::ScaleNone, i);
+            for i in 0..STOCK_TOOLS as isize {
+                show_tool_segment(&control, i, i, t);
             }
             control.setSelectedSegment(0);
             control.setAccessibilityLabel(Some(&NSString::from_str("Tools")));
@@ -3467,6 +3508,7 @@ impl ToolbarDelegate {
                 menu.addItem(&item);
             }
             control.set_variants(SHAPE_SEGMENT, &menu);
+            self.ivars().variant_menus.borrow_mut().push((SHAPE_SEGMENT, menu));
             // Holding Select lists the timeline's edit tools, with their keys
             // shown (the timeline answers them; the menu never matches them).
             let menu = NSMenu::new(mtm);
@@ -3499,6 +3541,7 @@ impl ToolbarDelegate {
             menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             TOOLBAR_MENU_DELEGATES.with(|v| v.borrow_mut().push(delegate));
             control.set_variants(SELECT_SEGMENT, &menu);
+            self.ivars().variant_menus.borrow_mut().push((SELECT_SEGMENT, menu));
             control.sizeToFit();
             let vector = SegmentedControl::new(mtm, NSControlSize::Regular, VECTOR_TOOLS.len());
             unsafe {
@@ -3823,12 +3866,16 @@ impl Host {
 
     pub fn set_extension_toolbar_mods(&mut self, mods: &[ExtensionToolbarMod]) {
         *self._delegate.ivars().mods.borrow_mut() = toolbar_mods(mods);
+        let segments = tool_segments(&self._delegate.ivars().mods.borrow());
+        self.set_tool_segments(&segments);
         for item in self._toolbar.items().to_vec() {
             self.apply_toolbar_appearance(&item);
         }
         // Panels is out of the bar while hidden: only this brings it back.
         self.sync_panel_library();
         self.order_extension_toolbar();
+        // An extension's Tools strip changes width: the title follows it.
+        self.sync_tabs();
     }
 
     fn apply_toolbar_appearance(&self, item: &NSToolbarItem) {
@@ -3877,15 +3924,17 @@ impl Host {
                 .or(task_image.as_deref())
                 .or(base.image.as_deref()),
         );
-        if let Some((control, _)) = self.tool_groups() {
+        if let Some((control, _)) = self.tool_groups()
+            && let Some(select) = tool_segment(&control, SELECT_SEGMENT)
+        {
             let (glyph, name) = self.timeline_tool.borrow().clone();
             let fallback = toolbar_symbol(glyph, &name, &self.tokens);
-            control.set_segment_image(SELECT_SEGMENT, icon.as_deref().unwrap_or(&fallback), &name);
+            control.set_segment_image(select, icon.as_deref().unwrap_or(&fallback), &name);
             control.setAccessibilityLabel(Some(&item.label()));
             control.setToolTip(tip.as_deref());
             control.setLabel_forSegment(
                 title.as_deref().unwrap_or(objc2_foundation::ns_string!("")),
-                SELECT_SEGMENT,
+                select,
             );
             // Select keeps the room its chevron needs, as Shape does.
             control.setWidth_forSegment(
@@ -3894,7 +3943,7 @@ impl Host {
                 } else {
                     TOOL_SEGMENT + SEGMENT_MENU_INDICATOR
                 },
-                SELECT_SEGMENT,
+                select,
             );
             control.sizeToFit();
         }
@@ -4062,6 +4111,8 @@ pub struct ExtensionToolbarMod {
     pub tooltip: Option<String>,
     pub badge: Option<String>,
     pub order: Option<i32>,
+    /// "tools": the tool commands its segments show, in order.
+    pub segments: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4109,6 +4160,7 @@ fn toolbar_mods(mods: &[ExtensionToolbarMod]) -> Vec<ExtensionToolbarMod> {
             old.tooltip = patch.tooltip.clone().or(old.tooltip.take());
             old.badge = patch.badge.clone().or(old.badge.take());
             old.order = patch.order.or(old.order);
+            old.segments = patch.segments.clone().or(old.segments.take());
         } else {
             merged.push(patch.clone());
         }
@@ -4127,6 +4179,27 @@ fn toolbar_caption(
         Some(badge) => format!("{label} ({badge})"),
         None => label,
     })
+}
+
+/// The `TOOLS` indices the Tools item shows: an extension's `segments`
+/// (unknown and repeated tools dropped), else stock.
+fn tool_segments(mods: &[ExtensionToolbarMod]) -> Vec<isize> {
+    let mut out: Vec<isize> = vec![];
+    let wanted = mods
+        .iter()
+        .find(|patch| patch.target == "tools")
+        .and_then(|patch| patch.segments.as_ref());
+    for command in wanted.into_iter().flatten() {
+        if let Some(i) = TOOLS.iter().position(|(c, ..)| c == command)
+            && !out.contains(&(i as isize))
+        {
+            out.push(i as isize);
+        }
+    }
+    if out.is_empty() {
+        out = (0..STOCK_TOOLS as isize).collect();
+    }
+    out
 }
 
 fn toolbar_hidden(mods: &[ExtensionToolbarMod], target: &str) -> bool {
@@ -8303,6 +8376,34 @@ impl Host {
     fn tool_groups(&self) -> Option<(Retained<SegmentedControl>, Retained<NSStackView>)> {
         self._delegate.ivars().tool_groups.borrow().clone()
     }
+    /// The Tools item shows `TOOLS[tools]` in that order, the active tool
+    /// still lit and Select and Shape keeping their variant menus.
+    fn set_tool_segments(&self, tools: &[isize]) {
+        let Some((control, _)) = self.tool_groups() else {
+            return;
+        };
+        let count = control.segmentCount();
+        if (0..count).map(|i| control.tagForSegment(i)).eq(tools.iter().copied()) {
+            return;
+        }
+        let lit = control.selectedSegment();
+        let lit = (lit >= 0).then(|| control.tagForSegment(lit));
+        control.setSegmentCount(tools.len() as isize);
+        let menus = self._delegate.ivars().variant_menus.borrow();
+        for (segment, &tool) in tools.iter().enumerate() {
+            let segment = segment as isize;
+            show_tool_segment(&control, segment, tool, &self.tokens);
+            match menus.iter().find(|(t, _)| *t == tool) {
+                Some((_, menu)) => control.set_variants(segment, menu),
+                None => {
+                    control.setMenu_forSegment(None, segment);
+                    control.setShowsMenuIndicator_forSegment(false, segment);
+                }
+            }
+        }
+        control.setSelectedSegment(lit.and_then(|t| tool_segment(&control, t)).unwrap_or(-1));
+        control.sizeToFit();
+    }
     /// Checks the timeline's edit tool (`split`) in the Select segment's
     /// menu and shows its symbol there. The trim tools other keymaps reach
     /// (Ripple, Slip, Slide) show the trim glyph with no row checked.
@@ -8327,7 +8428,10 @@ impl Host {
             let Some((control, _)) = self.tool_groups() else {
                 continue;
             };
-            if let Some(menu) = control.menuForSegment(SELECT_SEGMENT) {
+            let Some(select) = tool_segment(&control, SELECT_SEGMENT) else {
+                continue;
+            };
+            if let Some(menu) = control.menuForSegment(select) {
                 for entry in menu.itemArray().to_vec() {
                     let on = entry
                         .representedObject()
@@ -8341,8 +8445,8 @@ impl Host {
                 }
             }
             let image = toolbar_symbol(glyph, &title, &self.tokens);
-            control.set_segment_image(SELECT_SEGMENT, &image, &title);
-            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SELECT_SEGMENT);
+            control.set_segment_image(select, &image, &title);
+            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), select);
         }
         *self.timeline_tool.borrow_mut() = (glyph, title);
     }
@@ -8373,7 +8477,11 @@ impl Host {
             }
             let Some((normal, vector)) = self.tool_groups() else { continue };
             let index = active(&VECTOR_TOOLS);
-            normal.setSelectedSegment(active(&TOOLS).unwrap_or(-1));
+            normal.setSelectedSegment(
+                active(&TOOLS)
+                    .and_then(|tool| tool_segment(&normal, tool))
+                    .unwrap_or(-1),
+            );
             if let Some(control) = vector_segments(&vector) {
                 control.setSelectedSegment(index.unwrap_or(-1));
             }
@@ -13138,7 +13246,10 @@ pub fn install_menus() {
                     let tools = NSMenu::new(mtm);
                     for (i, t) in menu::timeline_tools().iter().enumerate() {
                         let item = row(&t.label, &t.chord, timeline_tools_start + i);
-                        let tip = menu::TIMELINE_TOOLS[i].4;
+                        let tip = menu::TIMELINE_TOOLS
+                            .iter()
+                            .find(|tool| tool.0 == t.command)
+                            .map_or("", |tool| tool.4);
                         if !tip.is_empty() {
                             item.setToolTip(Some(&NSString::from_str(tip)));
                         }

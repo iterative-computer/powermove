@@ -312,7 +312,8 @@ impl TimelineModel {
     }
     /// A track row's switch (Tracks mode, v1's track view): `lock` locks or
     /// unlocks every clip on the lane, `visibility` hides or shows them (an
-    /// audio lane mutes or unmutes them), one undo step named for the track.
+    /// audio lane's `mute` or `visibility` mutes or unmutes them), and `solo`
+    /// solos or unsolos them — one undo step named for the track.
     /// The state flips from what the row shows: locked when every clip is,
     /// on when every clip is.
     pub fn track_switch(
@@ -320,10 +321,21 @@ impl TimelineModel {
         area: crate::tracks::Area,
         lane: usize,
         switch: &str,
-        time: f64,
+        _time: f64,
     ) -> Result<Plan, ModelError> {
         use crate::tracks::Area;
         let layout = self.track_layout();
+        let count = match area {
+            Area::Video => layout.video,
+            Area::Audio => layout.audio,
+            Area::Captions => layout.captions,
+        };
+        if lane >= count {
+            return Err(ModelError::UnknownId(format!(
+                "{area:?} track {}",
+                lane + 1
+            )));
+        }
         let clips: Vec<_> = layout
             .items
             .iter()
@@ -331,10 +343,7 @@ impl TimelineModel {
             .filter_map(|i| self.index.layer(&i.id))
             .collect();
         if clips.is_empty() {
-            return Err(ModelError::UnknownId(format!(
-                "{area:?} track {}",
-                lane + 1
-            )));
+            return Ok(Plan::default());
         }
         let audio = area == Area::Audio;
         let (label, commands): (&str, Vec<Command>) = match switch {
@@ -355,17 +364,44 @@ impl TimelineModel {
                     .collect();
                 (if locked { "Unlock Track" } else { "Lock Track" }, commands)
             }
-            "visibility" if audio => {
-                let on = clips.iter().all(|l| !l.audio_muted);
-                let commands = clips
+            "solo" => {
+                let unlocked: Vec<_> = clips.iter().filter(|l| !l.effectively_locked).collect();
+                if unlocked.is_empty() {
+                    return Err(ModelError::Locked(clips[0].id.clone()));
+                }
+                let solo = unlocked.iter().all(|l| l.solo);
+                let commands = unlocked
                     .iter()
                     .map(|l| {
-                        let mut patch = Map::new();
-                        patch.insert("audioMuted", Value::Bool(on));
-                        ContentCommand::Set {
+                        LayerCommand::Set {
                             layer_id: l.id.clone(),
-                            patch,
-                            time,
+                            patch: LayerPatch {
+                                solo: Some(!solo),
+                                ..Default::default()
+                            },
+                        }
+                        .into()
+                    })
+                    .collect();
+                (if solo { "Unsolo Track" } else { "Solo Track" }, commands)
+            }
+            "mute" | "visibility" if audio => {
+                let unlocked: Vec<_> = clips.iter().filter(|l| !l.effectively_locked).collect();
+                if unlocked.is_empty() {
+                    return Err(ModelError::Locked(clips[0].id.clone()));
+                }
+                // Pure audio layers silence via `on` (`visible`) rather than `d.audioMuted`
+                // (which exists only on video/precomp embedded audio).
+                let on = unlocked.iter().all(|l| l.visible);
+                let commands = unlocked
+                    .iter()
+                    .map(|l| {
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch {
+                                visible: Some(!on),
+                                ..Default::default()
+                            },
                         }
                         .into()
                     })
@@ -373,8 +409,12 @@ impl TimelineModel {
                 (if on { "Mute Track" } else { "Unmute Track" }, commands)
             }
             "visibility" => {
-                let on = clips.iter().all(|l| l.visible);
-                let commands = clips
+                let unlocked: Vec<_> = clips.iter().filter(|l| !l.effectively_locked).collect();
+                if unlocked.is_empty() {
+                    return Err(ModelError::Locked(clips[0].id.clone()));
+                }
+                let on = unlocked.iter().all(|l| l.visible);
+                let commands = unlocked
                     .iter()
                     .map(|l| {
                         LayerCommand::Set {
@@ -396,6 +436,251 @@ impl TimelineModel {
             *slot = Some(label.into());
         }
         Ok(plan)
+    }
+    /// Selects all clips on a track lane (a click on its track header).
+    /// With Shift or Cmd, toggles or adds that track's clips in the selection.
+    pub fn track_select(
+        &mut self,
+        area: crate::tracks::Area,
+        lane: usize,
+        modifiers: crate::Modifiers,
+    ) -> Plan {
+        let layout = self.track_layout();
+        let lane_ids: Vec<String> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == area && i.lane == lane)
+            .map(|i| i.id.clone())
+            .collect();
+        self.key_selection_active = false;
+        let ids = if modifiers.shift || modifiers.command() {
+            let mut next = self.selection.layers().to_vec();
+            let all_selected = !lane_ids.is_empty()
+                && lane_ids.iter().all(|id| next.iter().any(|s| s == id));
+            if all_selected {
+                next.retain(|id| !lane_ids.iter().any(|l| l == id));
+            } else {
+                for id in lane_ids {
+                    if !next.iter().any(|s| s == &id) {
+                        next.push(id);
+                    }
+                }
+            }
+            next
+        } else {
+            lane_ids
+        };
+        Plan {
+            calls: vec![
+                pm_kernel::SelectionCall::Layers { ids, add: false }
+                    .user()
+                    .into(),
+            ],
+            ..Default::default()
+        }
+    }
+    /// Deletes every unlocked clip on a track lane in one undo step.
+    pub fn delete_track_clips(
+        &self,
+        area: crate::tracks::Area,
+        lane: usize,
+        time: f64,
+    ) -> Result<Plan, ModelError> {
+        let layout = self.track_layout();
+        let clips: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == area && i.lane == lane)
+            .filter_map(|i| self.index.layer(&i.id))
+            .collect();
+        if clips.is_empty() {
+            return Ok(Plan::default());
+        }
+        let unlocked: Vec<String> = clips
+            .iter()
+            .filter(|l| !l.effectively_locked)
+            .map(|l| l.id.clone())
+            .collect();
+        if unlocked.is_empty() {
+            return Err(ModelError::Locked(clips[0].id.clone()));
+        }
+        let mut plan = Plan::edit(
+            vec![
+                pm_kernel::TimingCommand::PinTracks {
+                    lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
+                }
+                .into(),
+                LayerCommand::DeleteAt {
+                    layer_ids: unlocked,
+                    time,
+                }
+                .into(),
+            ],
+            self.index.revision,
+        );
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Delete Track Clips".into());
+        }
+        Ok(plan)
+    }
+    /// Finds a closeable gap `(gap_start, gap_end)` on `(area, lane)` containing
+    /// `click_time` — empty space between clips (or before the first clip) with
+    /// at least one unlocked clip after it on that track.
+    pub fn track_gap(
+        &self,
+        area: crate::tracks::Area,
+        lane: usize,
+        click_time: f64,
+    ) -> Option<(f64, f64)> {
+        if !click_time.is_finite() || click_time < 0. {
+            return None;
+        }
+        let layout = self.track_layout();
+        let mut spans: Vec<(f64, f64, bool)> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == area && i.lane == lane && i.parent.is_none())
+            .filter_map(|i| {
+                let l = self.index.layer(&i.id)?;
+                Some((i.from, i.from + i.duration, l.effectively_locked))
+            })
+            .collect();
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Point must not lie inside any clip on this track.
+        if spans
+            .iter()
+            .any(|&(s, e, _)| click_time >= s - 1e-6 && click_time <= e + 1e-6)
+        {
+            return None;
+        }
+        let gap_start = spans
+            .iter()
+            .filter(|&&(.., e, _)| e <= click_time + 1e-6)
+            .map(|&(_, e, _)| e)
+            .fold(0.0_f64, f64::max);
+        let gap_end = spans
+            .iter()
+            .filter(|&&(s, _, _)| s >= click_time - 1e-6)
+            .map(|&(s, _, _)| s)
+            .reduce(f64::min)?;
+        if gap_end - gap_start <= 1e-6 {
+            return None;
+        }
+        // Need at least one unlocked clip starting at or after the gap's end.
+        let has_movable = spans
+            .iter()
+            .any(|&(s, _, locked)| !locked && s >= gap_end - 1e-6);
+        has_movable.then_some((gap_start, gap_end))
+    }
+    /// Closes the gap on `(area, lane)` containing `click_time` (Ripple Delete
+    /// on a gap), keeping every clip on its track.
+    pub fn ripple_delete_gap(
+        &self,
+        area: crate::tracks::Area,
+        lane: usize,
+        click_time: f64,
+    ) -> Result<Plan, ModelError> {
+        let Some((gap_start, gap_end)) = self.track_gap(area, lane, click_time) else {
+            return Ok(Plan::default());
+        };
+        let layout = self.track_layout();
+        let shift = gap_start - gap_end;
+        let moving: Vec<String> = layout
+            .items
+            .iter()
+            .filter(|i| {
+                i.area == area
+                    && i.lane == lane
+                    && i.parent.is_none()
+                    && i.from >= gap_end - 1e-6
+            })
+            .filter(|i| {
+                self.index
+                    .layer(&i.id)
+                    .is_some_and(|l| !l.effectively_locked)
+            })
+            .map(|i| i.id.clone())
+            .collect();
+        if moving.is_empty() {
+            return Ok(Plan::default());
+        }
+        let mut plan = Plan::edit(
+            vec![
+                pm_kernel::TimingCommand::PinTracks {
+                    lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
+                }
+                .into(),
+                pm_kernel::TimingCommand::Move {
+                    layer_ids: moving,
+                    delta: shift,
+                }
+                .into(),
+            ],
+            self.index.revision,
+        );
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Close Gap".into());
+        }
+        Ok(plan)
+    }
+    /// Moves the selected clips visually up (`direction > 0`) or down
+    /// (`direction < 0`) by one track in Tracks mode (Option+Up /
+    /// Option+Down): video and captions move up to higher track
+    /// numbers (`V1 -> V2`), while audio moves up toward `A1` (`A2 -> A1`) and
+    /// down to higher track numbers (`A1 -> A2`).
+    pub fn move_selected_tracks(&self, direction: isize) -> Result<Plan, ModelError> {
+        if direction == 0 {
+            return Ok(Plan::default());
+        }
+        let ids: Vec<String> = self
+            .selection
+            .layers()
+            .iter()
+            .filter(|id| {
+                self.index
+                    .layer(id)
+                    .is_some_and(|l| !l.effectively_locked)
+            })
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return Ok(Plan::default());
+        }
+        let lanes = crate::tracks::LaneDelta {
+            video: direction,
+            audio: -direction,
+            captions: direction,
+        };
+        let ops = Self::track_move_ops(
+            &self.index,
+            &self.reveal,
+            &ids,
+            0.,
+            lanes,
+            pm_kernel::Origin::Interface,
+            true,
+        )?;
+        if ops.is_empty() {
+            return Ok(Plan::default());
+        }
+        let label = if direction > 0 {
+            "Move Clip Up a Track"
+        } else {
+            "Move Clip Down a Track"
+        };
+        Ok(Plan {
+            calls: vec![pm_kernel::Call::Transact {
+                label: Some(label.into()),
+                body: pm_kernel::WriteBody::Ops(ops),
+                expected_revision: Some(self.index.revision),
+            }],
+            expected_document: Some(self.index.doc_id),
+            required_origin: Some(pm_kernel::Origin::Interface),
+            ..Default::default()
+        })
     }
     /// Reorder is addressed by destination ID; resolve index in this revision and
     /// fence the transaction. Group pose/cycle and lock validation stays in kernel.
@@ -912,31 +1197,29 @@ impl TimelineModel {
             ..Default::default()
         })
     }
-    /// Track stack and preferences commit together using the kernel's native
-    /// operation transaction. Target checks, origin and revision are fenced;
-    /// document/history/journal authority stays in pm-kernel.
-    pub fn move_tracks(
-        &self,
+    /// Computes the exact kernel ops for a Tracks move (timing, preferred track,
+    /// and safe stack reorder). When `skip_locked_resting` is true, untouched
+    /// locked layers keep their stored `track` instead of blocking the move.
+    pub(crate) fn track_move_ops(
+        index: &crate::TimelineIndex,
+        reveal: &crate::RevealState,
         ids: &[String],
         delta: f64,
         lanes: crate::tracks::LaneDelta,
         origin: pm_kernel::Origin,
-    ) -> Result<Plan, ModelError> {
-        use pm_kernel::{Call, WriteBody, model};
+        skip_locked_resting: bool,
+    ) -> Result<Vec<pm_model::Op>, ModelError> {
+        use pm_kernel::model;
         use pm_model::{Document, JsString, Op, Patch};
         if ids.is_empty() {
-            return Ok(Plan::default());
+            return Ok(Vec::new());
         }
-        let planned = crate::tracks::plan_move(&self.index, &self.reveal, ids, delta, lanes)?;
-        let source = self
-            .index
-            .source
-            .as_ref()
-            .ok_or(ModelError::InvalidGesture)?;
+        let planned = crate::tracks::plan_move(index, reveal, ids, delta, lanes)?;
+        let source = index.source.as_ref().ok_or(ModelError::InvalidGesture)?;
         let mut scratch = Document::from_root(source.root().cloned(), source.revision);
         let mut ops = Vec::new();
         for l in &planned {
-            let before = self.index.layer(&l.id).unwrap();
+            let before = index.layer(&l.id).unwrap();
             if l.from != before.from {
                 let cmd: Command = LayerCommand::Set {
                     layer_id: l.id.clone(),
@@ -955,8 +1238,10 @@ impl TimelineModel {
                 ops.extend(next);
             }
             if l.track != before.preferred_track {
-                // Resting locked tracks cannot be silently rewritten either.
                 if before.effectively_locked {
+                    if skip_locked_resting {
+                        continue;
+                    }
                     return Err(ModelError::Locked(l.id.clone()));
                 }
                 let loc = model::find_layer(scratch.root().unwrap(), &l.id)
@@ -969,14 +1254,39 @@ impl TimelineModel {
         // Only the moved clips change place in the stack, and only where no
         // untouched relation changes (see `tracks::move_order`).
         let order: Vec<String> = planned.iter().map(|l| l.id.clone()).collect();
-        if let Some(stack) = crate::tracks::move_order(&self.index, ids, &order) {
-            let mut path = model::comp_path(self.index.comp_id.as_deref());
+        if let Some(stack) = crate::tracks::move_order(index, ids, &order) {
+            let mut path = model::comp_path(index.comp_id.as_deref());
             path.push("layers".into());
             ops.push(Op::Order {
                 path,
                 ids: stack.iter().map(|id| JsString::from(id.as_str())).collect(),
             });
         }
+        Ok(ops)
+    }
+    /// Track stack and preferences commit together using the kernel's native
+    /// operation transaction. Target checks, origin and revision are fenced;
+    /// document/history/journal authority stays in pm-kernel.
+    pub fn move_tracks(
+        &self,
+        ids: &[String],
+        delta: f64,
+        lanes: crate::tracks::LaneDelta,
+        origin: pm_kernel::Origin,
+    ) -> Result<Plan, ModelError> {
+        use pm_kernel::{Call, WriteBody};
+        if ids.is_empty() {
+            return Ok(Plan::default());
+        }
+        let ops = Self::track_move_ops(
+            &self.index,
+            &self.reveal,
+            ids,
+            delta,
+            lanes,
+            origin,
+            false,
+        )?;
         Ok(Plan {
             calls: vec![Call::Transact {
                 label: Some("Move Clips".into()),

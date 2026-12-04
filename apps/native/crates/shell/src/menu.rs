@@ -163,11 +163,26 @@ pub const TIMELINE_TOOLS: [(&str, &str, &str, &str, &str); 3] = [
         "Or ⌥-drag a cut with the Select tool",
     ),
 ];
+/// The native timeline's edit tools in Timeline ▸ Tools, displaying shortcuts from the active keymap.
 pub fn timeline_tools() -> Vec<Item> {
-    TIMELINE_TOOLS
-        .iter()
-        .map(|(command, label, key, ..)| Item::command(label, command, key))
-        .collect()
+    let keymap = crate::keymap::current();
+    let item = |label: &str, command: &str, fallback: Option<&str>| {
+        let mut row = Item::registered(&keymap, label, command, json!([]));
+        if row.chord.is_empty()
+            && let Some(alt) = fallback
+        {
+            row.chord = Item::registered(&keymap, label, alt, json!([])).chord;
+        }
+        row
+    };
+    vec![
+        item("Select", "timeline.tool:selection", Some("toolSelect")),
+        item("Blade", "timeline.tool:split", None),
+        item("Ripple Edit", "timeline.tool:ripple", None),
+        item("Roll", "timeline.tool:roll", None),
+        item("Slip", "timeline.tool:slip", None),
+        item("Slide", "timeline.tool:slide", None),
+    ]
 }
 /// Items of View ▸ 3D (3d-studio.md §2): the viewer's 3D group as menu items,
 /// in the bar's order (command `studio.view`, arguments `[group, value]`).
@@ -525,6 +540,8 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             vec![
                 Item::command("Tools", "timelineTools", ""),
                 r("Add Default Transition", "addDefaultTransition"),
+                r("Move Clip Up a Track", "timeline.moveTrackUp"),
+                r("Move Clip Down a Track", "timeline.moveTrackDown"),
                 sep(),
                 r("Play/Pause", "play"),
                 r("Shuttle Reverse", "shuttleBackward"),
