@@ -2868,20 +2868,29 @@ impl GizmoSurface {
         if let Hit::Handle(index) = drag.hit
             && !mods.snap
             && let Some(points) = drag.snaps.clone()
-            && let [pose] = drag.poses.as_slice()
         {
-            let keeps_aspect = mods.shift || pose.keeps_aspect;
-            (at, guides) = snap::resize_target(
-                pose,
-                index,
-                origin,
-                at,
-                mods.alt,
-                keeps_aspect,
-                &points,
-                &self.rulers.guides,
-                snap::DISTANCE / frame.scale.max(0.02),
-            );
+            // One layer's own box, or a selection's group box, which scales
+            // by one factor (its aspect kept) and snaps only in 2D.
+            let resized = match drag.poses.as_slice() {
+                [pose] => Some((std::borrow::Cow::Borrowed(pose), mods.shift || pose.keeps_aspect)),
+                poses if poses.iter().all(|p| p.plane.is_none() && !p.screen_box && !p.own_3d) => {
+                    group_pose(poses).map(|group| (std::borrow::Cow::Owned(group), true))
+                }
+                _ => None,
+            };
+            if let Some((pose, keeps_aspect)) = resized {
+                (at, guides) = snap::resize_target(
+                    &pose,
+                    index,
+                    origin,
+                    at,
+                    mods.alt,
+                    keeps_aspect,
+                    &points,
+                    &self.rulers.guides,
+                    snap::DISTANCE / frame.scale.max(0.02),
+                );
+            }
         }
         if drag.hit == Hit::Body
             && !mods.snap

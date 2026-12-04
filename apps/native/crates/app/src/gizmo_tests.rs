@@ -2181,6 +2181,31 @@ fn the_common_box_scales_a_multiple_selection(cx: &mut TestAppContext) {
     let poses = s.surface.read_with(&s.vcx, |g, _| g.poses());
     assert!(poses.iter().all(|p| p.scale == [100., 100.]));
 }
+/// A selection's common box snaps as one layer's does: its right handle
+/// dragged to just short of the frame's right edge lands on it (both layers
+/// scaled by one factor); Command drags freely.
+#[gpui::test]
+fn the_common_box_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    for command in [false, true] {
+        let mut s = stage_on(cx, &pair());
+        select_ids(&mut s, cx, &["l0", "l1"]);
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.poses().len() == 2));
+        let right = |s: &Stage| {
+            s.surface.read_with(&s.vcx, |g, _| {
+                g.poses().iter().flat_map(|p| p.corners).map(|c| c[0]).fold(f64::MIN, f64::max)
+            })
+        };
+        // The box spans 100…500 × 100…200; its right edge goes to 637.
+        assert_eq!(right(&s), 500.);
+        let at = s.point_of([500., 150.]);
+        let modifiers = if command { Modifiers::command() } else { Modifiers::none() };
+        s.drag(cx, at, point(px(137.), px(0.)), modifiers);
+        // Free, the edge goes where the pointer does (sizes round to 1/1000).
+        let (want, within) = if command { (637., 1e-2) } else { (640., 1e-6) };
+        assert!((right(&s) - want).abs() < within, "command {command}: {}", right(&s));
+    }
+}
 
 fn world(kernel: &pm_kernel::KernelHandle, id: &str) -> [f64; 6] {
     let p = kernel.published(PROJECT).unwrap();
