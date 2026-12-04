@@ -1127,8 +1127,133 @@ export type Block =
   | { kind: "rule" }
   | { kind: "table"; headers: Run[][]; rows: Run[][][] };
 
+function normalizeLinkDest(raw: string): string | null {
+  let dest = raw.trim();
+  if (!dest) return null;
+  const angle = dest.startsWith("<") && dest.endsWith(">");
+  if (angle) {
+    dest = dest.slice(1, -1).trim();
+  } else {
+    dest = dest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+  }
+  if (!dest || dest.includes("\0") || /[\r\n]/.test(dest)) return null;
+  if (/^https?:\/\/.+/i.test(dest)) {
+    if (!angle && /\s/.test(dest)) return null;
+    return dest;
+  }
+  if (/^mailto:\S+/i.test(dest)) {
+    if (!angle && /\s/.test(dest)) return null;
+    return dest;
+  }
+  if (/^file:\/\/(?:localhost)?\/.*/i.test(dest)) return dest;
+  if (/^\/(?:[^/]|$)/.test(dest) || /^~\/.*/.test(dest)) return dest;
+  return null;
+}
+
+function trimBareUrl(raw: string): { url: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (/[.,;:!?'"\]}]/.test(ch)) {
+      end--;
+      continue;
+    }
+    if (ch === ")") {
+      const slice = raw.slice(0, end);
+      let opens = 0;
+      let closes = 0;
+      for (const c of slice) {
+        if (c === "(") opens++;
+        else if (c === ")") closes++;
+      }
+      if (closes > opens) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+/** Scans a Markdown `[label](dest)` starting at `openBracket`, supporting
+ * angle brackets, balanced parentheses, and unescaped macOS paths with spaces. */
+function scanMarkdownLink(
+  text: string,
+  openBracket: number,
+  refs?: ReadonlyMap<string, string>,
+): { end: number; label: string; dest: string } | null {
+  if (text[openBracket] !== "[") return null;
+  let i = openBracket + 1;
+  let bracketDepth = 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n") return null;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") bracketDepth++;
+    else if (ch === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) break;
+    }
+    i++;
+  }
+  if (bracketDepth !== 0 || i >= text.length) return null;
+  const label = text.slice(openBracket + 1, i);
+  if (!label) return null;
+  const after = i + 1;
+  if (text[after] === "(") {
+    let j = after + 1;
+    let depth = 1;
+    let inAngle = text[j] === "<";
+    let closeParen = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "\n") break;
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeParen = j;
+          break;
+        }
+      }
+      j++;
+    }
+    if (closeParen < 0) return null;
+    return {
+      end: closeParen + 1,
+      label,
+      dest: text.slice(after + 1, closeParen),
+    };
+  }
+  if (refs && refs.size > 0) {
+    if (text[after] === "[") {
+      const closeRef = text.indexOf("]", after + 1);
+      if (closeRef > after && !text.slice(after + 1, closeRef).includes("\n")) {
+        const key = (text.slice(after + 1, closeRef) || label).trim().toLowerCase();
+        const dest = refs.get(key);
+        if (dest) return { end: closeRef + 1, label, dest };
+      }
+    } else {
+      const dest = refs.get(label.trim().toLowerCase());
+      if (dest) return { end: after, label, dest };
+    }
+  }
+  return null;
+}
+
 /** Inline emphasis, code and links as styled runs; no markup is executed. */
-export function inline(text: string): Run[] {
+export function inline(
+  text: string,
+  refs?: ReadonlyMap<string, string>,
+  allowLinks = true,
+): Run[] {
   const runs: Run[] = [];
   const push = (run: Run) => {
     if (!run.t) return;
@@ -1145,31 +1270,91 @@ export function inline(text: string): Run[] {
     else runs.push(run);
   };
   const pattern =
-    /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|\[([^\]]+)\]\((?:<([^<>\n]+)>|((?:[^()\s<>]|\([^()\s]*\))+))(?:\s+"[^"]*")?\)|<(https?:\/\/[^>\s]+)>/g;
+    /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|<((?:https?:\/\/|mailto:|file:\/\/)[^>\s]+)>|(?<![\w/])(https?:\/\/[^\s<>]+)|\[/g;
   let at = 0;
-  for (const m of text.matchAll(pattern)) {
-    push({ t: text.slice(at, m.index) });
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(text)) !== null) {
+    const start = m.index;
+    if (start < at) continue;
+    if (m[0] === "[") {
+      if (!allowLinks) continue;
+      const link = scanMarkdownLink(text, start, refs);
+      if (!link) continue;
+      push({ t: text.slice(at, start) });
+      const href = normalizeLinkDest(link.dest);
+      if (href) {
+        for (const r of inline(link.label, refs, false)) {
+          push({ ...r, a: true, href });
+        }
+      } else {
+        push({ t: link.label, c: true });
+      }
+      at = link.end;
+      pattern.lastIndex = at;
+      continue;
+    }
+    push({ t: text.slice(at, start) });
     if (m[2] !== undefined) push({ t: m[2], c: true });
     else if (m[3] !== undefined || m[4] !== undefined)
-      for (const r of inline(m[3] ?? m[4]!)) push({ ...r, b: true });
+      for (const r of inline(m[3] ?? m[4]!, refs, allowLinks)) push({ ...r, b: true });
     else if (m[5] !== undefined || m[6] !== undefined)
-      for (const r of inline(m[5] ?? m[6]!)) push({ ...r, i: true });
+      for (const r of inline(m[5] ?? m[6]!, refs, allowLinks)) push({ ...r, i: true });
     else if (m[7] !== undefined) {
-      const dest = m[8] ?? m[9]!;
-      if (/^https?:\/\//i.test(dest)) push({ t: m[7], a: true, href: dest });
-      else push({ t: m[7], c: true });
-    } else if (m[10] !== undefined) push({ t: m[10], a: true, href: m[10] });
-    at = m.index! + m[0].length;
+      const href = allowLinks ? normalizeLinkDest(m[7]) : null;
+      if (href) {
+        const display = /^mailto:/i.test(m[7]) ? m[7].slice(7) : m[7];
+        push({ t: display, a: true, href });
+      } else push({ t: m[7] });
+    } else if (m[8] !== undefined) {
+      if (allowLinks) {
+        const { url, trailing } = trimBareUrl(m[8]);
+        const href = normalizeLinkDest(url);
+        if (href) {
+          push({ t: url, a: true, href });
+          if (trailing) push({ t: trailing });
+        } else {
+          push({ t: m[8] });
+        }
+      } else {
+        push({ t: m[8] });
+      }
+    }
+    at = start + m[0].length;
   }
   push({ t: text.slice(at) });
   return runs;
 }
 export function markdown(source: string): Block[] {
   const blocks: Block[] = [];
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const rawLines = source.replace(/\r\n?/g, "\n").split("\n");
+  // Collect reference-style link definitions `[id]: url` outside fenced code blocks.
+  const refs = new Map<string, string>();
+  const lines: string[] = [];
+  let refFence: string | null = null;
+  for (const line of rawLines) {
+    const f = line.match(/^\s*(```|~~~)/);
+    if (f) {
+      if (!refFence) refFence = f[1]!;
+      else if (line.trimStart().startsWith(refFence)) refFence = null;
+      lines.push(line);
+      continue;
+    }
+    if (!refFence) {
+      const def = line.match(/^\s{0,3}\[([^\]]+)\]:\s*(.+?)\s*$/);
+      if (def) {
+        const dest = normalizeLinkDest(def[2]!);
+        if (dest) {
+          refs.set(def[1]!.trim().toLowerCase(), dest);
+          continue;
+        }
+      }
+    }
+    lines.push(line);
+  }
+  const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {
-    if (para.length) blocks.push({ kind: "p", runs: inline(para.join(" ")) });
+    if (para.length) blocks.push({ kind: "p", runs: runInline(para.join(" ")) });
     para = [];
   };
   for (let i = 0; i < lines.length; i++) {
@@ -1198,7 +1383,7 @@ export function markdown(source: string): Block[] {
       i + 1 < lines.length &&
       cells(lines[i + 1]!).every((c) => /^:?-{3,}:?$/.test(c))
     ) {
-      const headers = cells(line).map(inline);
+      const headers = cells(line).map(runInline);
       if (cells(lines[i + 1]!).length === headers.length) {
         flush();
         i++;
@@ -1209,7 +1394,7 @@ export function markdown(source: string): Block[] {
           lines[i + 1]!.trim()
         ) {
           const row = cells(lines[++i]!);
-          rows.push(headers.map((_, c) => inline(row[c] || "")));
+          rows.push(headers.map((_, c) => runInline(row[c] || "")));
         }
         blocks.push({ kind: "table", headers, rows });
         continue;
@@ -1221,7 +1406,7 @@ export function markdown(source: string): Block[] {
       blocks.push({
         kind: "h",
         level: heading[1]!.length,
-        runs: inline(heading[2]!),
+        runs: runInline(heading[2]!),
       });
       continue;
     }
@@ -1238,19 +1423,19 @@ export function markdown(source: string): Block[] {
         Math.floor(item[1]!.replace(/\t/g, "  ").length / 2),
       );
       const marker = /\d/.test(item[2]!) ? item[2]!.replace(")", ".") : "•";
-      blocks.push({ kind: "li", marker, depth, runs: inline(item[3]!) });
+      blocks.push({ kind: "li", marker, depth, runs: runInline(item[3]!) });
       continue;
     }
     const quote = line.match(/^\s*>\s?(.*)$/);
     if (quote) {
       flush();
-      blocks.push({ kind: "quote", runs: inline(quote[1]!) });
+      blocks.push({ kind: "quote", runs: runInline(quote[1]!) });
       continue;
     }
     // A list item's wrapped continuation joins it.
     const last = blocks.at(-1);
     if (!para.length && last?.kind === "li" && /^\s{2,}\S/.test(line)) {
-      last.runs.push(...inline(` ${line.trim()}`));
+      last.runs.push(...runInline(` ${line.trim()}`));
       continue;
     }
     para.push(line.trim());

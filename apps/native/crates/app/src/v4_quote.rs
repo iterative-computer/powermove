@@ -57,6 +57,8 @@ pub struct Selection {
     pub anchor: usize,
     pub head: usize,
     pub dragging: bool,
+    pub down_position: Option<Point<Pixels>>,
+    pub down_link: Option<String>,
     pub revealed: Option<Id>,
     pub reveal_seen: Option<(Id, u64)>,
 }
@@ -114,6 +116,7 @@ pub struct Selectable {
     pub id: Id,
     pub selection: Rc<RefCell<Selection>>,
     pub color: Hsla,
+    pub links: Vec<Range<usize>>,
 }
 impl IntoElement for Selectable {
     type Element = Self;
@@ -123,7 +126,7 @@ impl IntoElement for Selectable {
 }
 impl Element for Selectable {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Hitbox;
     fn id(&self) -> Option<ElementId> {
         None
     }
@@ -150,7 +153,7 @@ impl Element for Selectable {
         state: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Hitbox {
         self.text.prepaint(id, inspector, bounds, state, window, cx);
         self.block.layout = self.text.layout().clone();
         let mut selected = self.selection.borrow_mut();
@@ -161,6 +164,7 @@ impl Element for Selectable {
         if new && selected.revealed == Some(self.block.owner) {
             window.refresh();
         }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
     fn paint(
         &mut self,
@@ -168,10 +172,18 @@ impl Element for Selectable {
         inspector: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut (),
-        prepaint: &mut (),
+        prepaint: &mut Hitbox,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !self.links.is_empty() && prepaint.is_hovered(window) {
+            let mouse_position = window.mouse_position();
+            if let Ok(ix) = self.block.layout.index_for_position(mouse_position)
+                && self.links.iter().any(|range| range.contains(&ix))
+            {
+                window.set_cursor_style(CursorStyle::PointingHand, prepaint);
+            }
+        }
         let selected = self.selection.borrow();
         if selected.owner == Some(self.block.owner) {
             let range = selected.range();
@@ -213,8 +225,9 @@ impl Element for Selectable {
             }
         }
         drop(selected);
+        let mut text_prepaint = ();
         self.text
-            .paint(id, inspector, bounds, state, prepaint, window, cx);
+            .paint(id, inspector, bounds, state, &mut text_prepaint, window, cx);
     }
 }
 
@@ -353,6 +366,7 @@ mod shaped_tests {
                             id,
                             selection: self.selection.clone(),
                             color: gpui::rgb_to_hsla(rgb(0x6699ff)),
+                            links: Vec::new(),
                         })
                     }),
                 )
