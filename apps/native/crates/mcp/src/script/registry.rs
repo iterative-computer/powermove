@@ -394,7 +394,6 @@ const NOT_ANIMATABLE: &[&str] = &[
     "c.points",
     "c.shape",
     "c.version",
-    "c.text",
     "c.font",
     "c.embeddedAudio",
 ];

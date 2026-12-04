@@ -556,6 +556,8 @@
 
   // Builds a lexically scoped `pm` handle bound to `compId` (null = open comp).
   // No mutable global scope: safe under concurrent `Promise.all`.
+  // Internal: blurred fills follow their pieces, in a handle's composition.
+  const SYNC_FILLS = Symbol("syncFills");
   const makePm = (compId) => {
     const scoped = (tool, args) =>
       compId !== null
@@ -2557,14 +2559,74 @@
     const reframeClips = async (ids, o = {}) => {
       try { return await reframeClipsNow(ids, o); } finally { flushReframe(); }
     };
+    // Fit and blurred fill (w263, r02: a faceless graphic filled at 316%
+    // cut its burnt-in subtitles in half): the piece whole in the frame
+    // over a blurred copy of itself that fills it. The copy has no sound
+    // and follows its piece; reframing finds it by the reframe state.
+    const fillsOf = (st) => (st.fills ??= []);
+    const isFill = (id) => fillsOf(reframeState()).some((f) => f.fill === id);
+    const coversOf = (st) => (st.covers ??= []);
+    const dropFill = async (st, comp, piece) => {
+      const mine = fillsOf(st).filter((f) => f.comp === comp && f.piece === piece);
+      const live = new Set(strips().map((x) => x.id));
+      const gone = mine.map((f) => f.fill).filter((id) => live.has(id));
+      if (gone.length) await one({ type: "delete_layers", targets: gone });
+      st.fills = fillsOf(st).filter((f) => !(f.comp === comp && f.piece === piece));
+    };
+    const fillBehind = async (st, comp, x, W, H, vw, vh) => {
+      const live = strips();
+      let fill = fillsOf(st).find((f) => f.comp === comp && f.piece === x.id && live.some((y) => y.id === f.fill))?.fill ?? null;
+      if (!fill) {
+        fill = needId((await pm.timeline.duplicate([x.id], { at: x.from }))[0], "reframe: the blurred fill");
+        call("edit_layer_strips", { operation: "reorder", layerIds: [fill], anchorId: x.id, placement: "after" });
+        const copy = strips().find((y) => y.id === fill);
+        if (copy?.embeddedAudio) {
+          const sound = video({ operation: "separate_audio", layerId: fill }).audioId;
+          if (sound) await one({ type: "delete_layers", targets: [sound] });
+        }
+        const [d] = await getLayers([fill]);
+        await edit([
+          ...["position.x", "position.y", "scale.x", "scale.y", "opacity"].map((path) => ({ type: "replace_keyframes", target: fill, path, keyframes: [] })),
+          ...(isObj(d.transitions?.in) ? [{ type: "set_transition", layer: fill, edge: "in", transition: null }] : []),
+          ...(isObj(d.transitions?.out) ? [{ type: "set_transition", layer: fill, edge: "out", transition: null }] : []),
+          { type: "set_layer", target: fill, patch: { name: `${x.name} · blurred fill` } },
+        ], "Reframe: blurred fill");
+        await pm.effects.add(fill, "blur", { amount: Math.round(Math.min(W, H) * 0.045) });
+        st.fills = [...fillsOf(st).filter((f) => !(f.comp === comp && f.piece === x.id)), { comp, piece: x.id, fill }];
+      }
+      const cover = Number((100 * Math.max(W / vw, H / vh) * 1.06).toFixed(3));
+      await edit([
+        { type: "set_property", target: fill, path: "scale.x", value: cover, mode: "static" },
+        { type: "set_property", target: fill, path: "scale.y", value: cover, mode: "static" },
+        { type: "set_property", target: fill, path: "position.x", value: W / 2, mode: "static" },
+        { type: "set_property", target: fill, path: "position.y", value: H / 2, mode: "static" },
+      ], "Reframe: blurred fill");
+      return fill;
+    };
+    // Each fill plays what its piece plays (a piece trimmed, slipped or
+    // moved after framing), and goes with it.
+    const syncFills = async (comp) => {
+      const st = reframeState();
+      const now = strips();
+      for (const f of fillsOf(st).filter((x) => x.comp === comp)) {
+        const piece = now.find((y) => y.id === f.piece), fill = now.find((y) => y.id === f.fill);
+        if (!fill) { st.fills = fillsOf(st).filter((x) => x !== f); continue; }
+        if (!piece) { await one({ type: "delete_layers", targets: [f.fill] }); st.fills = fillsOf(st).filter((x) => x !== f); continue; }
+        if (Math.abs(piece.from - fill.from) > 1e-4 || Math.abs(piece.duration - fill.duration) > 1e-4) await one({ type: "set_layer", target: fill.id, patch: { from: piece.from, duration: piece.duration } });
+        if (typeof piece.sourceIn === "number" && Math.abs((fill.sourceIn ?? 0) - piece.sourceIn) > 1e-4) call("edit_video", { operation: "slip", layerId: fill.id, sourceIn: piece.sourceIn });
+      }
+      keepReframe(st);
+    };
     const reframeClipsNow = async (ids, o = {}) => {
       const comp = openComp() ?? fail("No composition is open.");
       const compKey = currentCompId();
       const [W, H] = [comp.width, comp.height];
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       let all = strips();
-      let pieces = (ids ?? all.filter((x) => x.type === "video" && x.assetId).map((x) => x.id)).map((id) => all.find((x) => x.id === id)).filter((x) => x && x.type === "video" && x.assetId && typeof x.sourceIn === "number");
+      let pieces = (ids ?? all.filter((x) => x.type === "video" && x.assetId).map((x) => x.id)).map((id) => all.find((x) => x.id === id)).filter((x) => x && x.type === "video" && x.assetId && typeof x.sourceIn === "number" && !isFill(x.id));
       if (!pieces.length) return { pieces: [], shots: 0, note: "No video clips with media to frame." };
+      const layout = o.layout ?? "auto";
+      if (!["auto", "fill", "fit"].includes(layout)) fail(`pm.reframe.clips: layout is "auto" (fill the frame; a shot with no face whose drawn-in text or graphics no fill keeps whole or out is shown whole over a blurred fill), "fill" or "fit"; got ${JSON.stringify(layout)}.`);
       const levels = new Map();
       // A piece's punch-in as it is: its zoom over the fill it had.
       if (o.levels) for (const [k, v] of o.levels) levels.set(k, v);
@@ -2698,7 +2760,17 @@
             // keeps whole isn't made (the piece keeps its shot's framing).
             if (punched && punched.cuts.length <= plan.base.cuts.length && (punched.headIn || !plan.base.headIn)) win = punched; else level = 1;
           }
+          // Shown whole over a blurred fill: asked, or a faceless shot whose
+          // text or graphics no fill framing keeps whole or out.
+          const fit = layout === "fit" || (layout === "auto" && !plan.face && win.cuts.length > 0);
+          const st0 = reframeState();
+          if (fit) {
+            level = 1;
+            const sf = Math.min(W / vw, H / vh);
+            win = { zoom: sf / Math.max(W / vw, H / vh), scale: sf, cu: 0.5, cv: 0.5, cw: 1, ch: 1, cuts: [], headIn: true };
+          } else await dropFill(st0, compKey, x.id);
           const tf = windowTransform(win, W, H, vw, vh);
+          const fillLayer = fit ? await fillBehind(st0, compKey, x, W, H, vw, vh) : null;
           const commands = [
             { type: "replace_keyframes", target: x.id, path: "position.x", keyframes: [] },
             { type: "replace_keyframes", target: x.id, path: "position.y", keyframes: [] },
@@ -2710,7 +2782,7 @@
             { type: "set_property", target: x.id, path: "position.y", value: tf.y, mode: "static" },
           ];
           let followed = null;
-          if (plan.follow && level <= 1.001) {
+          if (plan.follow && level <= 1.001 && !fit) {
             const toComp = (t) => x.from + (t - x.sourceIn) / speed;
             const keys = plan.follow.map((f) => ({ time: Number(toComp(f.t).toFixed(3)), value: windowTransform({ ...win, cu: f.cu }, W, H, vw, vh).x }))
               .filter((k) => k.time >= x.from - 0.5 && k.time <= x.from + x.duration + 0.5);
@@ -2722,12 +2794,39 @@
           await edit(commands, "Reframe");
           const st = reframeState();
           st.plans = st.plans.filter((p) => !(p.comp === compKey && p.id === x.id));
-          st.plans.push({ comp: compKey, id: x.id, asset, shot: plan.span, base: Number((100 * plan.base.scale).toFixed(3)), level, places: plan.places.map((p) => p.box), graphics: plan.graphics });
+          st.plans.push({ comp: compKey, id: x.id, asset, shot: plan.span, base: Number((100 * (fit ? win.scale : plan.base.scale)).toFixed(3)), level, ...(fit ? { layout: "fit" } : {}), places: plan.places.map((p) => p.box), graphics: plan.graphics });
           keepReframe(st);
-          const kept = (k) => (win.cuts.includes(k) ? "cut" : area(meet(k, [win.cu - win.cw / 2, win.cv - win.ch / 2, win.cu + win.cw / 2, win.cv + win.ch / 2])) > 1e-9 ? "in" : "out");
+          // What the frame shows of each block: all of it ("in"), none
+          // ("out") or part ("cut": w263, a partial overlap read as whole).
+          const frame = [win.cu - win.cw / 2, win.cv - win.ch / 2, win.cu + win.cw / 2, win.cv + win.ch / 2];
+          const kept = (k) => { const a = area(k), m = area(meet(k, frame)); return m <= 1e-9 ? "out" : m >= a * 0.995 ? "in" : "cut"; };
+          // Burnt-in subtitles covered (coverSubtitles): a blur over each
+          // subtitle line the frame shows, for the piece.
+          let covered = 0;
+          {
+            const st = reframeState();
+            const old = coversOf(st).filter((c) => c.comp === compKey && c.piece === x.id);
+            const live = new Set(strips().map((y) => y.id));
+            const stale = old.map((c) => c.layer).filter((id) => live.has(id));
+            if (stale.length) await one({ type: "delete_layers", targets: stale });
+            st.covers = coversOf(st).filter((c) => !(c.comp === compKey && c.piece === x.id));
+            if (o.coverSubtitles) {
+              const PW = vw * win.scale, PH = vh * win.scale, left = tf.x - PW / 2, top = tf.y - PH / 2;
+              for (const p of plan.places.filter((q) => q.changing && kept(q.box) !== "out")) {
+                const pad = (p.box[3] - p.box[1]) * 0.25;
+                const box = [Math.max(0, (left + p.box[0] * PW) / W), Math.max(0, (top + (p.box[1] - pad) * PH) / H), Math.min(1, (left + p.box[2] * PW) / W), Math.min(1, (top + (p.box[3] + pad) * PH) / H)];
+                if (!(box[2] > box[0] && box[3] > box[1])) continue;
+                const r = await pm.masks.region("blur", { amount: Math.round(Math.min(W, H) * 0.03) }, { shape: "rect", box, feather: Math.round(Math.min(W, H) * 0.01), over: x.id, start: x.from, end: x.end, name: `Burnt-in subtitles covered · ${x.name}` });
+                st.covers.push({ comp: compKey, piece: x.id, layer: r.layer });
+                covered++;
+              }
+            }
+            keepReframe(st);
+          }
           report.push({ id: x.id, at: Number(x.from.toFixed(3)), source: [Number(x.sourceIn.toFixed(3)), Number(out.toFixed(3))], shot: plan.span.map((t) => Number(t.toFixed(3))),
             zoom: Number(win.zoom.toFixed(2)), ...(level > 1.001 ? { punchIn: Math.round(level * 100) } : {}), face: plan.face ? "placed" : "none found",
             text: plan.places.map((p) => kept(p.box)), graphics: plan.graphics.map((g) => kept(g)), ...(followed ? { follow: `${followed} keys follow the face` } : {}),
+            ...(fit ? { layout: "fit", fill: fillLayer } : {}), ...(covered ? { subtitlesCovered: covered } : {}),
             ...(win.cuts.length ? { cut: win.cuts.map((k) => k.kind) } : {}) });
         }
       }
@@ -2736,7 +2835,7 @@
       const details = new Map((await getLayers(strips().filter((x) => x.type === "video").map((x) => x.id))).map((d) => [d.id, d]));
       const tfOf = (d) => ["scale.x", "position.x", "position.y"].map((p) => { const q = d?.properties.find((y) => y.path === p); return q?.keyframes?.length ? `k${q.keyframes.length}:${q.keyframes[0].value}` : q?.value; });
       const cleared = [];
-      const vids = strips().filter((x) => x.type === "video").sort((p, q) => p.from - q.from);
+      const vids = strips().filter((x) => x.type === "video" && !isFill(x.id)).sort((p, q) => p.from - q.from);
       for (let i = 0; i + 1 < vids.length; i++) {
         const [p, q] = [details.get(vids[i].id), details.get(vids[i + 1].id)];
         if (!isObj(p?.transitions?.out)) continue;
@@ -2746,12 +2845,14 @@
         await edit([{ type: "set_transition", layer: p.id, edge: "out", transition: null }, ...(isObj(q?.transitions?.in) ? [{ type: "set_transition", layer: q.id, edge: "in", transition: null }] : [])], "Reframe: a cut where the framing changes");
         cleared.push(Number(vids[i + 1].from.toFixed(3)));
       }
+      await syncFills(compKey);
+      const fits = report.filter((r) => r.layout === "fit").length;
       const used = new Set(report.map((r) => r.shot.join("|"))).size;
       const textOut = report.reduce((n, r) => n + r.text.filter((x) => x === "out").length, 0), textIn = report.reduce((n, r) => n + r.text.filter((x) => x === "in").length, 0);
       const textCut = report.reduce((n, r) => n + r.text.filter((x) => x === "cut").length + r.graphics.filter((x) => x === "cut").length, 0);
       return {
         pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}), ...(strays.length ? { strays } : {}),
-        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}${strays.filter((x) => !x.kept).length ? `; ${strays.filter((x) => !x.kept).length} stray frame${strays.filter((x) => !x.kept).length === 1 ? "" : "s"} of a neighbouring shot trimmed` : ""}${strays.some((x) => x.kept) ? `; ${strays.filter((x) => x.kept).length} stray frame${strays.filter((x) => x.kept).length === 1 ? "" : "s"} left (see strays)` : ""}.`,
+        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out (cut by the frame)` : ""}${fits ? `; ${fits} shown whole over a blurred fill` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}${strays.filter((x) => !x.kept).length ? `; ${strays.filter((x) => !x.kept).length} stray frame${strays.filter((x) => !x.kept).length === 1 ? "" : "s"} of a neighbouring shot trimmed` : ""}${strays.some((x) => x.kept) ? `; ${strays.filter((x) => x.kept).length} stray frame${strays.filter((x) => x.kept).length === 1 ? "" : "s"} left (see strays)` : ""}.`,
       };
     };
     // Drawn-in text and graphics a piece shows, in composition pixels (what
@@ -5860,7 +5961,9 @@
         { time: at + duration - 0.4, value: peak, ease: "easeIn" }, { time: at + duration, value: 0 },
       ]);
       const kind = o.kind ?? "center";
-      const color = o.color ?? "#FFFFFF";
+      const g = graphicsStyle(o);
+      o = { ...o, font: g.font, accent: o.accent ?? g.plate };
+      const color = g.color;
       if (kind === "lowerThird") {
         const margin = Math.round(short * 0.07);
         const size = Math.round(short * 0.048);
@@ -5870,7 +5973,7 @@
         const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, properties: { "c.w": barW, "c.h": barH, "c.color": o.accent ?? "#0B1F3A", "position.x": margin, "position.y": top } });
         const txt = await pm.text.add(content, { name: `Lower third: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 1.15, size, weight: 700, color, align: "left", ...(o.font ? { font: o.font } : {}) });
         const subtitle = o.subtitle
-          ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: "#C9D4E3", align: "left", ...(o.font ? { font: o.font } : {}) })
+          ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: g.muted, align: "left", ...(o.font ? { font: o.font } : {}) })
           : null;
         await fade(bar, 85);
         await fade(txt, 100);
@@ -5890,6 +5993,160 @@
         await fade(subtitle, 100);
       }
       return { text: txt, subtitle, bar: null };
+    };
+
+    // The graphics house style (w263): titles, lower thirds, stat cards and
+    // end cards take the saved one (pm.presets.save("graphics", …)), then
+    // what the call gives.
+    const GRAPHICS_KEYS = ["font", "color", "muted", "accent", "plate", "weight"];
+    const checkGraphicsStyle = (style, where) => {
+      if (!isObj(style)) fail(`${where}: a graphics style is an object of ${GRAPHICS_KEYS.join(", ")}.`);
+      const bad = Object.keys(style).filter((k) => !GRAPHICS_KEYS.includes(k));
+      if (bad.length) fail(`${where}: no graphics style key ${bad.map((k) => `"${k}"`).join(", ")}; the keys are ${GRAPHICS_KEYS.join(", ")}.`);
+      return style;
+    };
+    const graphicsStyle = (o = {}) => {
+      let saved = null;
+      try { const h = skillsCall({ op: "house", kind: "graphics" }); saved = h.project ?? h.user ?? null; } catch { saved = null; }
+      const pick = (x) => Object.fromEntries(Object.entries(isObj(x) ? x : {}).filter(([k, v]) => GRAPHICS_KEYS.includes(k) && v !== undefined && v !== null));
+      return { color: "#FFFFFF", muted: "#C9D4E3", accent: "#5EE6FF", plate: "#0B1F3A", weight: 700, ...pick(saved), ...pick(o) };
+    };
+    // An ease preset as the editor plays it: its cubic-bezier, solved for
+    // the progress at a share of the time.
+    const easeCurve = (ease) => {
+      const preset = Array.isArray(ease) ? ease : (() => {
+        const d = REG.presets.find((p) => p.kind === "ease" && p.id === (ease ?? "easeOut"))?.description ?? "";
+        const m = d.match(/-?[0-9.]+/g);
+        return m && m.length >= 4 ? m.slice(0, 4).map(Number) : [0.25, 0.1, 0.25, 1];
+      })();
+      const [x1, y1, x2, y2] = preset;
+      const at = (a, b, t) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
+      return (x) => {
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        let lo = 0, hi = 1;
+        for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (at(x1, x2, m) < x) lo = m; else hi = m; }
+        return at(y1, y2, (lo + hi) / 2);
+      };
+    };
+    // A number that counts to `to` (w263, r08: text couldn't be keyed): the
+    // layer's text is keyed once per frame where it changes, held.
+    const countUp = async (layer, o = {}) => {
+      const s = strips().find((x) => x.id === layer) ?? fail(`No layer "${layer}".`);
+      if (s.type !== "text") fail(`pm.text.count: ${s.name} is a ${s.type} layer; numbers count on text layers (pm.text.add).`);
+      if (!(typeof o.to === "number" && Number.isFinite(o.to))) fail("pm.text.count(layer, { to, from?, start?, end?, decimals?, prefix?, suffix?, separator?, ease? }): `to` is the number it lands on.");
+      const from = o.from ?? 0;
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const onFrame = (x) => Math.round(x * fps) / fps;
+      const t0 = onFrame(o.start ?? s.from), t1 = onFrame(o.end ?? Math.min(s.end - 1 / fps, t0 + 1.5));
+      if (!(t1 > t0)) fail(`pm.text.count: it counts from ${t0} s to ${t1} s; the end must come after the start, inside the layer (${Number(s.from.toFixed(3))}–${Number(s.end.toFixed(3))} s).`);
+      const places = (v) => (String(v).split(".")[1] ?? "").length;
+      const decimals = o.decimals ?? Math.min(3, Math.max(places(from), places(o.to)));
+      const sep = o.separator ?? ",";
+      const fmt = (v) => {
+        const r = Number(v.toFixed(decimals));
+        const [i, f] = Math.abs(r).toFixed(decimals).split(".");
+        return `${r < 0 ? "-" : ""}${o.prefix ?? ""}${sep ? i.replace(/\B(?=(\d{3})+(?!\d))/g, sep) : i}${f ? `.${f}` : ""}${o.suffix ?? ""}`;
+      };
+      const curve = easeCurve(o.ease ?? "easeOut");
+      const keys = [];
+      const frames = Math.round((t1 - t0) * fps);
+      for (let i = 0; i <= frames; i++) {
+        const text = fmt(from + (o.to - from) * curve(i / frames));
+        if (keys.at(-1)?.value !== text) keys.push({ time: Number((t0 + i / fps).toFixed(6)), value: text, hold: true });
+      }
+      await one({ type: "replace_keyframes", target: layer, path: "c.text", keyframes: local(layer, keys) });
+      return { layer, from: fmt(from), to: fmt(o.to), start: t0, end: t1, keys: keys.length };
+    };
+    // A text's width in pixels, a little wide (the caption fit's per-letter
+    // advances, plus tracking in px).
+    const textWidth = (text, size, weight, tracking = 0) => wordEm(text, { weight }) * size + tracking * Math.max(0, [...String(text)].length - 1);
+    const fadeKeys = (at, end, peak = 100, inS = 0.35, outS = 0.35) => [
+      { time: at, value: 0, ease: "easeOut" }, { time: at + inS, value: peak }, { time: end - outS, value: peak, ease: "easeIn" }, { time: end, value: 0 },
+    ];
+    // A stat card (w263, r08 built three by hand in ~35 commands each): a
+    // plate in a corner of the safe area with an accent bar, a small kicker,
+    // the value (counting up when it is a number and `count` isn't false)
+    // and a label; it slides in and out. Everything rides on the plate.
+    const statCard = async (value, o = {}) => {
+      const c = openComp();
+      const [W, H] = [c.width, c.height], short = Math.min(W, H);
+      const g = graphicsStyle(o);
+      const at = o.at ?? fail("pm.text.stat(value, { at, … }): `at` is when it comes in (composition seconds), on the line that states it."), duration = o.duration ?? 5;
+      const end = at + duration;
+      const vSize = Math.round(short * 0.075), kSize = Math.round(vSize * 0.3), lSize = Math.round(vSize * 0.38);
+      const pad = Math.round(vSize * 0.55);
+      const kTrack = kSize * 0.12;
+      const text = String(value);
+      const plateW = Math.round(Math.min(W * 0.6, Math.max(textWidth(text, vSize, 700), o.kicker ? textWidth(o.kicker.toUpperCase(), kSize, 600, kTrack) : 0, o.label ? textWidth(o.label, lSize, 400) : 0) + pad * 2 + 6));
+      const plateH = Math.round(pad * 1.6 + (o.kicker ? kSize * 1.5 : 0) + vSize * 1.05 + (o.label ? lSize * 1.4 : 0));
+      const margin = Math.round(short * 0.06);
+      const place = o.place ?? "lowerLeft";
+      const left = place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin;
+      const top = place.startsWith("upper") ? margin : place === "center" ? (H - plateH) / 2 : Math.round(H - margin * 1.6 - plateH);
+      const name = `Stat · ${text}`;
+      const plate = await pm.layers.add("solid", { name: `${name} · plate`, start: at, duration, content: { radius: Math.round(vSize * 0.18) }, properties: { "c.w": plateW, "c.h": plateH, "c.color": g.plate, "position.x": left, "position.y": top, opacity: 92 } });
+      const bar = await pm.layers.add("solid", { name: `${name} · bar`, start: at, duration, parent: plate, properties: { "c.w": 6, "c.h": plateH, "c.color": g.accent, "position.x": left, "position.y": top } });
+      let y = top + pad * 0.8;
+      const font = g.font ? { font: g.font } : {};
+      const x = left + pad + 6;
+      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: `${name} · kicker`, start: at, duration, parent: plate, size: kSize, weight: 600, tracking: kTrack, color: g.accent, align: "left", x, y: (y += kSize) , ...font }) : null;
+      if (kicker) y += kSize * 0.5;
+      const val = await pm.text.add(text, { name: `${name} · value`, start: at, duration, parent: plate, size: vSize, weight: g.weight, color: g.color, align: "left", x, y: (y += vSize * 0.85), ...font });
+      const label = o.label ? await pm.text.add(o.label, { name: `${name} · label`, start: at, duration, parent: plate, size: lSize, weight: 400, color: g.muted, align: "left", x, y: (y += lSize * 1.45), ...font }) : null;
+      // In from the nearer side, out the same way.
+      const off = place.endsWith("Right") ? W + 20 : place === "center" ? left : -plateW - 20;
+      await edit([
+        { type: "replace_keyframes", target: plate, path: "position.x", keyframes: local(plate, [{ time: at, value: off, ease: "expoOut" }, { time: at + 0.6, value: left }, { time: end - 0.5, value: left, ease: "expoIn" }, { time: end, value: off }]) },
+        ...(place === "center" ? [{ type: "replace_keyframes", target: plate, path: "opacity", keyframes: local(plate, fadeKeys(at, end, 92)) }] : []),
+        { type: "replace_keyframes", target: val, path: "opacity", keyframes: local(val, [{ time: at + 0.25, value: 0, ease: "easeOut" }, { time: at + 0.6, value: 100 }]) },
+        ...(label ? [{ type: "replace_keyframes", target: label, path: "opacity", keyframes: local(label, [{ time: at + 0.45, value: 0, ease: "easeOut" }, { time: at + 0.85, value: 100 }]) }] : []),
+      ], "Stat card");
+      // A number counts up to itself while it settles.
+      const m = text.match(/^([^0-9-]*)(-?[0-9][0-9,]*(?:\.[0-9]+)?)(.*)$/);
+      const counted = o.count !== false && m ? await countUp(val, { to: Number(m[2].replace(/,/g, "")), from: o.countFrom ?? 0, start: at + 0.25, end: Math.min(end - 0.6, at + 1.6), prefix: m[1], suffix: m[3], decimals: (m[2].split(".")[1] ?? "").length, separator: m[2].includes(",") ? "," : "" }) : null;
+      return { plate, bar, kicker, value: val, label, layers: [plate, bar, kicker, val, label].filter(Boolean), start: at, end, ...(counted ? { counts: { from: counted.from, to: counted.to } } : {}) };
+    };
+    // An end card (w263): a full-frame backdrop, a kicker, the headline and
+    // a call to action in an outlined pill, built in and faded to black at
+    // the end. A card over speech hides the speaker: review flags one.
+    const endCard = async (headline, o = {}) => {
+      const c = openComp();
+      const [W, H] = [c.width, c.height], short = Math.min(W, H);
+      const g = graphicsStyle(o);
+      const tl = call("get_timeline", { limit: 1 });
+      const duration = o.duration ?? 5;
+      const at = o.at ?? Math.max(0, (tl.duration ?? c.duration) - duration);
+      const end = at + duration;
+      if (end > (tl.duration ?? 0) + 1e-6) await roomFor(end);
+      const font = g.font ? { font: g.font } : {};
+      const hSize = Math.round(short * 0.085), kSize = Math.round(hSize * 0.32), cSize = Math.round(hSize * 0.55);
+      const cy = H * 0.46;
+      const backdrop = await pm.layers.add("solid", { name: "End card · backdrop", start: at, duration, properties: { "c.w": W, "c.h": H, "c.color": g.plate, "position.x": 0, "position.y": 0 } });
+      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: "End card · kicker", start: at, duration, size: kSize, weight: 600, tracking: kSize * 0.12, color: g.accent, align: "center", x: W / 2, y: cy - hSize * 1.1, ...font }) : null;
+      const head = await pm.text.add(headline, { name: "End card · headline", start: at, duration, size: hSize, weight: g.weight, color: g.color, align: "center", x: W / 2, y: cy, ...font, boxWidth: Math.round(W * 0.84) });
+      let pill = null, cta = null;
+      if (o.cta) {
+        const pw = Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6), ph = Math.round(cSize * 1.9);
+        const py = cy + hSize * 1.15;
+        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", w: pw, h: ph, radius: ph / 2, color: /^#[0-9a-f]{6}$/i.test(g.accent) ? `${g.accent}22` : g.plate, stroke: 2, strokeColor: g.accent }, properties: { "position.x": W / 2, "position.y": py } });
+        cta = await pm.text.add(o.cta, { name: "End card · call to action", start: at, duration, size: cSize, weight: 600, color: g.color, align: "center", x: W / 2, y: py + cSize * 0.35, ...font });
+      }
+      const black = await pm.layers.add("solid", { name: "End card · fade to black", start: end - 0.6, duration: 0.6, properties: { "c.w": W, "c.h": H, "c.color": "#000000", "position.x": 0, "position.y": 0 } });
+      const rise = (id, t, y0) => [
+        { type: "replace_keyframes", target: id, path: "opacity", keyframes: local(id, [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.5, value: 100 }]) },
+        { type: "replace_keyframes", target: id, path: "position.y", keyframes: local(id, [{ time: t, value: y0 + short * 0.02, ease: "expoOut" }, { time: t + 0.7, value: y0 }]) },
+      ];
+      await edit([
+        { type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) },
+        ...(kicker ? rise(kicker, at + 0.3, cy - hSize * 1.1) : []),
+        ...rise(head, at + 0.45, cy),
+        ...(pill ? [{ type: "replace_keyframes", target: pill, path: "opacity", keyframes: local(pill, [{ time: at + 0.8, value: 0, ease: "easeOut" }, { time: at + 1.2, value: 100 }]) },
+          { type: "replace_keyframes", target: pill, path: "c.w", keyframes: local(pill, [{ time: at + 0.8, value: Math.round(cSize * 1.9), ease: "expoOut" }, { time: at + 1.4, value: Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6) }]) },
+          ...rise(cta, at + 1.0, cy + hSize * 1.15 + cSize * 0.35)] : []),
+        { type: "replace_keyframes", target: black, path: "opacity", keyframes: local(black, [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]) },
+      ], "End card");
+      return { backdrop, kicker, headline: head, button: pill, cta, fade: black, layers: [backdrop, kicker, head, pill, cta, black].filter(Boolean), start: at, end };
     };
 
     const isMusicOnly = (c, detail, beds) => {
@@ -6612,6 +6869,7 @@
       // run of pieces of one media that butt with no shot change between
       // alternates wide and punched in, from the widest framing among them.
       reframe: {
+        [SYNC_FILLS]: async () => syncFills(currentCompId()),
         clips: async (clips, o = {}) => {
           if (o.composition !== undefined && pm.ids.composition(o.composition) !== currentCompId()) return await pm.compositions.with(o.composition, (p) => p.reframe.clips(clips, { ...o, composition: undefined }));
           return await reframeClips(clips === undefined || clips === null ? undefined : [...clips], o);
@@ -7100,7 +7358,7 @@
               progress(`Reel ${i + 1}: cut (${cut?.cuts ?? 0} cuts); captions and levels`);
               let clips = cut?.clips?.length ? cut.clips : [clip];
               if (settledHolds.length) {
-                const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset).sort((x, y) => x.start - y.start).map((x) => x.id);
+                const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset && !isFill(x.id)).sort((x, y) => x.start - y.start).map((x) => x.id);
                 if (left.length) clips = left;
               }
               // Framed per shot (w252): the face placed, text drawn into the
@@ -7120,7 +7378,7 @@
               if (o.fill !== false && o.reframe !== false && crops) {
                 progress(`Reel ${i + 1}: framing each shot`);
                 try { framing = await p.reframe.clips(clips, isObj(o.reframe) ? o.reframe : {}); } catch (e) { framing = { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
-                const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset).sort((x, y) => x.start - y.start).map((x) => x.id);
+                const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset && !isFill(x.id)).sort((x, y) => x.start - y.start).map((x) => x.id);
                 if (left.length) clips = left;
               }
               // The reel ends on its last frame of footage: nothing after it
@@ -7205,7 +7463,7 @@
               if (framing && !framing.error && checked) {
                 try {
                   const st = reframeState(), key = comp;
-                  const loose = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset && !st.plans.some((q) => q.comp === key && q.id === x.id)).map((x) => x.id);
+                  const loose = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset && !isFill(x.id) && !st.plans.some((q) => q.comp === key && q.id === x.id)).map((x) => x.id);
                   if (loose.length) {
                     const again = await p.reframe.clips(loose, isObj(o.reframe) ? o.reframe : {});
                     framing = { ...framing, reframedAfterReview: loose.length, summary: `${framing.summary} ${loose.length} piece${loose.length === 1 ? "" : "s"} the review re-made framed again.` };
@@ -7213,6 +7471,8 @@
                   }
                 } catch { /* framed as the review left them */ }
               }
+              // Blurred fills follow their pieces through the reel's last trims.
+              if (framing && !framing.error) { try { await p.reframe[SYNC_FILLS](); } catch { /* left as framed */ } }
               return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}),
                 ...(r.startWord || r.endWord ? { atWords: { ...(r.startWord ? { start: { word: r.startWord.word, text: r.startWord.text } } : {}), ...(r.endWord ? { end: { word: r.endWord.word, text: r.endWord.text } } : {}) } } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
                 ...(trimmed.length ? { trimmed, note: `The reel's ${[...new Set(trimmed.map((w) => w.edge))].join(" and ")} split ${trimmed.map((w) => `"${w.text}" (${w.played} s of ${(w.source[1] - w.source[0]).toFixed(2)} s plays)`).join(", ")}: move the range to take ${trimmed.length === 1 ? "it" : "them"} whole or leave ${trimmed.length === 1 ? "it" : "them"} out.` } : {}),
@@ -7322,19 +7582,26 @@
         add: async (type, o = {}) => {
           const r = await one({
             type: "add_layer", layerType: type, ...(o.name ? { name: o.name } : {}), ...(o.start !== undefined ? { from: o.start } : {}), ...(o.duration !== undefined ? { duration: o.duration } : {}),
-            ...(o.index !== undefined ? { index: o.index } : {}), ...(o.parent ? { parent: o.parent } : {}), ...(o.blend ? { blend: o.blend } : {}), ...(o.color ? { color: o.color } : {}),
+            ...(o.index !== undefined ? { index: o.index } : {}), ...(o.blend ? { blend: o.blend } : {}), ...(o.color ? { color: o.color } : {}),
             ...(o.content ? { content: o.content } : {}),
           });
           const id = needId(r.id, "pm.layers.add");
           const props = Object.entries(o.properties ?? {});
           if (props.length) await edit(props.map(([path, value]) => ({ type: "set_property", target: id, path, value, mode: "static" })));
+          // Parented the way pm.layers.set parents (w263: add placed in the
+          // parent's space, set kept the pose): where it shows at its start.
+          if (o.parent) await one({ type: "set_layer", target: id, patch: { parent: o.parent }, time: o.start ?? 0 });
           return id;
         },
         set: async (ids, patch, o) => {
           const { start, ...rest } = patch;
           const p = start !== undefined ? { ...rest, from: start } : rest;
           const extra = o?.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {};
-          await edit(list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...extra })));
+          // A new parent keeps each layer where it shows at its start (its
+          // new start when that changes too), whatever the playhead.
+          const from = p.parent !== undefined ? new Map(strips().map((x) => [x.id, x.from])) : null;
+          const at = (target) => (from ? { time: typeof p.from === "number" ? p.from : from.get(target) ?? 0 } : {});
+          await edit(list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...at(target), ...extra })));
         },
         remove: async (ids) => void (await one({ type: "delete_layers", targets: list(ids) })),
         group: async (ids, name) => {
@@ -7535,7 +7802,51 @@
           const now = strips().find((x) => x.id === clip);
           return await withReflow({ start: now?.from ?? e.start ?? s.from, end: now?.end ?? e.end ?? s.end, ...(r.clamped ? { clamped: true, note: r.note } : {}), ...(extended ? { extended } : {}) });
         },
-        slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
+        // Slip to a source In, or `{ by }` seconds later in the media (w263:
+        // returns the source range it plays now).
+        slip: async (clip, to) => {
+          const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+          if (!s.assetId || typeof s.sourceIn !== "number") fail(`pm.timeline.slip: ${s.name} plays no media.`);
+          const sourceIn = isObj(to) && typeof to.by === "number" ? s.sourceIn + to.by : to;
+          if (typeof sourceIn !== "number" || !Number.isFinite(sourceIn)) fail("pm.timeline.slip(clip, sourceIn | { by }): source seconds.");
+          if (sourceIn < -1e-6) fail(`pm.timeline.slip: the media starts at 0 s; ${Number(sourceIn.toFixed(3))} s is before it (${Number(s.sourceIn.toFixed(3))} s plays now).`);
+          call("edit_video", { operation: "slip", layerId: clip, sourceIn: Math.max(0, sourceIn) });
+          const now = strips().find((x) => x.id === clip);
+          return { sourceIn: Number(now.sourceIn.toFixed(4)), sourceOut: Number((now.sourceOut ?? now.sourceIn + now.duration * (now.speed ?? 1)).toFixed(4)) };
+        },
+        // Roll the edit point at `at` to `to` (w263, the editor's Roll): the
+        // clip ending there and the one starting there both move, so the
+        // cut plays earlier or later and nothing else changes.
+        roll: async (at, to, o = {}) => {
+          if (![at, to].every((x) => typeof x === "number" && Number.isFinite(x))) fail("pm.timeline.roll(at, to, { clip? }): composition seconds of the cut and where it goes.");
+          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const onFrame = (x) => Math.round(x * fps) / fps;
+          const all = strips().filter((x) => x.assetId && (x.type === "video" || x.type === "audio"));
+          const outs = (o.clip ? all.filter((x) => x.id === o.clip) : all).filter((x) => Math.abs(x.end - at) < 0.5 / fps);
+          if (!outs.length) fail(`No clip ${o.clip ? `"${o.clip}" ` : ""}ends at ${at} s: roll moves a cut between two clips (pm.cuts.list() or pm.layers.list() give where clips meet).`);
+          // A picture's cut rolls with its sound's when they meet there too.
+          const pairs = outs.filter((x) => all.some((y) => y.id !== x.id && y.type === x.type && Math.abs(y.from - x.end) < 0.5 / fps));
+          if (!pairs.length) fail(`Nothing starts where ${outs[0].name} ends (${Number(at.toFixed(3))} s): roll needs two clips that meet. Use pm.timeline.trim for one edge.`);
+          const want = onFrame(to);
+          const rolled = [];
+          for (const x of pairs) {
+            await one({ type: "edit_timing", target: x.id, action: "roll", edge: "out", time: want });
+            const now = strips().find((y) => y.id === x.id);
+            rolled.push({ clip: x.id, at: Number(now.end.toFixed(4)) });
+          }
+          const landed = rolled[0].at;
+          return await withReflow({ from: Number(onFrame(at).toFixed(4)), at: landed, clips: rolled.map((r) => r.clip), ...(Math.abs(landed - want) > 0.5 / fps ? { clamped: true, note: `The media either side holds the cut between its neighbours' limits: it landed at ${landed} s (asked ${Number(want.toFixed(4))} s).` } : {}) });
+        },
+        // Slide a clip between its neighbours (the editor's Slide): it keeps
+        // its source range and moves; the clip before grows or shrinks, the
+        // one after gives or takes its head.
+        slide: async (clip, delta) => {
+          if (typeof delta !== "number" || !Number.isFinite(delta)) fail("pm.timeline.slide(clip, delta): seconds, + later.");
+          const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+          await one({ type: "edit_timing", target: clip, action: "slide", delta });
+          const now = strips().find((x) => x.id === clip);
+          return await withReflow({ start: Number(now.from.toFixed(4)), end: Number(now.end.toFixed(4)), moved: Number((now.from - s.from).toFixed(4)) });
+        },
         remap: async (clip, keys) => {
           // Time › Remap's model: c.timeRemap on and a keyframed c.sourceTime
           // (source seconds at the clip's own times), on the one clip.
@@ -7576,17 +7887,17 @@
           if (!(typeof speed === "number" && Number.isFinite(speed) && speed > 0)) {
             fail("Speed must be a positive finite number.");
           }
-          if (o.ripple === false) return void call("edit_video", { operation: "speed", layerId: clip, speed });
-          // Validate before any composition/strip mutation so a refused retime
-          // (e.g. a clip with embedded audio) never dirties the timeline first.
           const before = strips();
           const s = before.find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
-          if (s.type !== "video") {
-            fail(`Playback speed is supported for video clips (${s.name} is ${s.type}).`);
+          if (s.type !== "video" && s.type !== "audio") {
+            fail(`Playback speed is for video and audio clips (${s.name} is ${s.type}).`);
           }
-          if (s.embeddedAudio) {
-            fail("Separate embedded audio first: playback speed with sound is not available yet.");
-          }
+          // A clip with its own sound retimes it too, as Speed/Duration does
+          // (w263): Maintain Audio Pitch unless keepPitch: false.
+          const retime = async () => (s.embeddedAudio || s.type === "audio" || o.keepPitch !== undefined
+            ? one({ type: "edit_timing", target: clip, action: "speed", speed, keepPitch: o.keepPitch !== false })
+            : call("edit_video", { operation: "speed", layerId: clip, speed }));
+          if (o.ripple === false) return void (await retime());
           const t = call("get_timeline", { limit: 1 });
           const fps = t.fps ?? 30;
           const contentEnd = Math.max(...before.map((x) => x.end));
@@ -7603,7 +7914,7 @@
             await one({ type: "set_composition", patch: { duration: Math.max(t.duration ?? 0, contentEnd + delta) } });
             if (later.length) call("edit_layer_strips", { operation: "move", layerIds: later, delta });
           }
-          call("edit_video", { operation: "speed", layerId: clip, speed });
+          await retime();
           if (delta < 0 && later.length) call("edit_layer_strips", { operation: "move", layerIds: later, delta });
           // Ripple spanning captions (both cue times and layer duration).
           for (const cap of spanningCaptions) {
@@ -7652,10 +7963,132 @@
           const at = o.at ?? 0;
           const sourceIn = o.sourceIn ?? 0;
           const m = (call("list_media", { assetId: asset }).assets ?? [])[0] ?? fail(`No media asset "${asset}".`);
-          const compEnd = call("get_timeline", { limit: 1 }).duration;
-          const duration = o.duration ?? Math.min((m.duration ?? m.dur ?? 0) - sourceIn, compEnd - at);
-          if (!(duration > 0)) fail(`There is no room for ${m.name ?? asset} at ${at} s: the composition ends at ${compEnd} s.`);
-          return needId(video({ operation: "insert", assetId: asset, from: at, sourceIn, duration }).layerId, "pm.timeline.insert");
+          const tl = call("get_timeline", { limit: 1 });
+          const compEnd = tl.duration, fps = tl.fps ?? 30;
+          if (o.edit !== undefined && o.edit !== "place" && o.edit !== "insert" && o.edit !== "overwrite") fail(`pm.timeline.insert: edit is "place" (default: on top, nothing moves), "insert" (later clips ripple) or "overwrite" (replaces what plays there); got ${JSON.stringify(o.edit)}.`);
+          if (!o.edit || o.edit === "place") {
+            const duration = o.duration ?? Math.min((m.duration ?? m.dur ?? 0) - sourceIn, compEnd - at);
+            if (!(duration > 0)) fail(`There is no room for ${m.name ?? asset} at ${at} s: the composition ends at ${compEnd} s.`);
+            return needId(video({ operation: "insert", assetId: asset, from: at, sourceIn, duration }).layerId, "pm.timeline.insert");
+          }
+          // Insert and overwrite edits (w263), on whole frames: the new
+          // clip goes into the edit at `at` in the stack of the pictures (or
+          // sounds) it joins, above their clip there.
+          const onFrame = (x) => Math.round(x * fps) / fps;
+          const t0 = onFrame(at);
+          const length = onFrame(o.duration ?? ((m.duration ?? m.dur ?? 0) - sourceIn));
+          if (!(length >= 1 / fps - 1e-6)) fail(`pm.timeline.insert: ${m.name ?? asset} has no media from ${sourceIn} s (it is ${m.duration ?? m.dur} s long).`);
+          if (t0 > compEnd + 0.5 / fps) fail(`pm.timeline.insert: ${t0} s is past the composition's end (${compEnd} s).`);
+          const kind = m.kind === "audio" ? "audio" : "video";
+          const t1 = t0 + length;
+          const inside = (x) => x.from < t0 - 0.5 / fps && x.end > t0 + 0.5 / fps;
+          const same = (x) => x.assetId && x.type === kind;
+          const before = strips();
+          const anchorOf = (list) => list.filter(same).sort((a, b) => a.index - b.index)[0] ?? null;
+          let anchor = null;
+          const split = [], removed = [], trimmed = [];
+          if (o.edit === "insert") {
+            // Clips playing across `at` are split there (a picture with its
+            // separated sound alike); everything from `at` on moves later by
+            // the new clip's length.
+            const across = before.filter((x) => x.assetId && (x.type === "video" || x.type === "audio") && inside(x));
+            const tails = [];
+            for (const x of across) { const tail = await pm.timeline.split(x.id, t0); split.push(x.id); tails.push(tail); }
+            const now = strips();
+            const later = now.filter((x) => x.from >= t0 - 0.5 / fps && !x.group).map((x) => x.id);
+            const spanning = now.filter((x) => !x.assetId || (x.type !== "video" && x.type !== "audio")).filter(inside).map((x) => x.id);
+            await roomFor(Math.max(compEnd, ...now.map((x) => x.end)) + length);
+            if (later.length) call("edit_layer_strips", { operation: "move", layerIds: later, delta: length });
+            anchor = anchorOf(now.filter((x) => later.includes(x.id) || split.includes(x.id)));
+            const clip = needId(video({ operation: "insert", assetId: asset, from: t0, sourceIn, duration: length }).layerId, "pm.timeline.insert");
+            if (anchor) call("edit_layer_strips", { operation: "reorder", layerIds: [clip], anchorId: anchor.id, placement: "before" });
+            return await withReflow({ clip, edit: "insert", at: Number(t0.toFixed(4)), length: Number(length.toFixed(4)), moved: later.length, ...(split.length ? { split } : {}), ...(spanning.length ? { spanning, note: "Layers without media that play across the insert point (captions, titles, a music bed) stay where they are: trim or move them if they should follow." } : {}) });
+          }
+          // Overwrite: what the same kind of clip plays over [t0, t1] goes.
+          const over = before.filter((x) => same(x) && x.from < t1 - 0.5 / fps && x.end > t0 + 0.5 / fps);
+          anchor = anchorOf(over);
+          await roomFor(t1);
+          for (const x of over) {
+            const head = x.from < t0 - 0.5 / fps, tail = x.end > t1 + 0.5 / fps;
+            if (head && tail) {
+              const mid = await pm.timeline.split(x.id, t0);
+              const rest = await pm.timeline.split(mid, t1);
+              call("edit_video", { operation: "remove", layerId: mid });
+              split.push(x.id, rest); removed.push(mid);
+            } else if (head) { video({ operation: "trim", layerId: x.id, start: x.from, end: t0 }); trimmed.push(x.id); }
+            else if (tail) { video({ operation: "trim", layerId: x.id, start: t1, end: x.end }); trimmed.push(x.id); }
+            else { call("edit_video", { operation: "remove", layerId: x.id }); removed.push(x.id); }
+          }
+          const clip = needId(video({ operation: "insert", assetId: asset, from: t0, sourceIn, duration: length }).layerId, "pm.timeline.insert");
+          const keep = anchor && strips().some((x) => x.id === anchor.id) ? anchor.id : split.find((id) => strips().some((x) => x.id === id));
+          if (keep) call("edit_layer_strips", { operation: "reorder", layerIds: [clip], anchorId: keep, placement: "before" });
+          return await withReflow({ clip, edit: "overwrite", at: Number(t0.toFixed(4)), length: Number(length.toFixed(4)), ...(removed.length ? { removed } : {}), ...(trimmed.length ? { trimmed } : {}), ...(split.length ? { split } : {}) });
+        },
+        // The composition exactly `seconds` long, on whole frames (w263: an
+        // assembled teaser ran 15.048 s for 15): the last picture (or
+        // `clip`) is trimmed or extended at its end so the edit ends on that
+        // frame, and anything still playing past it ends there too.
+        toLength: async (seconds, o = {}) => {
+          if (!(typeof seconds === "number" && seconds > 0)) fail("pm.timeline.toLength(seconds, { clip? }): the length, in seconds.");
+          const tl = call("get_timeline", { limit: 1 });
+          const fps = tl.fps ?? 30;
+          const frames = Math.round(seconds * fps), target = frames / fps;
+          const all = strips();
+          const pictures = all.filter((x) => x.assetId && x.type === "video");
+          const media = pictures.length ? pictures : all.filter((x) => x.assetId && x.type === "audio");
+          const last = o.clip ? all.find((x) => x.id === o.clip) ?? fail(`No layer "${o.clip}".`) : media.sort((a, b) => b.end - a.end || a.index - b.index)[0];
+          const editEnd = Math.max(0, ...media.map((x) => x.end));
+          const trims = [];
+          if (last && Math.abs(editEnd - target) > 0.5 / fps) {
+            const delta = target - editEnd;
+            if (o.clip && last.end < editEnd - 0.5 / fps) {
+              // A clip inside the edit: rippled, so everything after it moves.
+              await rippleTrim(last, { end: last.end + delta }, { kind: "trim", reason: `to ${Number(target.toFixed(3))} s` });
+            } else {
+              await roomFor(last.end + delta, {});
+              const r = video({ operation: "trim", layerId: last.id, start: last.from, end: last.end + delta });
+              if (r.clamped) fail(`pm.timeline.toLength: ${last.name} holds no more media past ${Number(strips().find((x) => x.id === last.id).end.toFixed(3))} s, so the edit can't run ${Number(target.toFixed(3))} s; give a clip earlier in the edit to stretch (toLength(seconds, { clip })) or add another.`);
+            }
+            trims.push({ clip: last.id, from: Number(last.end.toFixed(4)), to: Number(strips().find((x) => x.id === last.id).end.toFixed(4)) });
+          }
+          // Everything past the end stops there; what ended with the edit
+          // (an end card, a bed, captions) ends with it again.
+          const aligned = [];
+          for (const x of strips()) {
+            if (trims.some((t) => t.clip === x.id)) continue;
+            const withEdit = Math.abs(x.end - editEnd) < 1.5 / fps;
+            if (x.end > target + 0.5 / fps || (withEdit && Math.abs(x.end - target) > 0.5 / fps)) {
+              if (x.from >= target - 0.5 / fps) { call("edit_video", { operation: "remove", layerId: x.id }); aligned.push({ layer: x.id, removed: true }); continue; }
+              await pm.timeline.trim(x.id, { end: target }, { extend: true });
+              aligned.push({ layer: x.id, end: Number(target.toFixed(4)) });
+            }
+          }
+          await one({ type: "set_composition", patch: { duration: Number(target.toFixed(6)) } });
+          return await withReflow({ duration: Number(target.toFixed(6)), frames, fps, ...(trims.length ? { trimmed: trims } : {}), ...(aligned.length ? { aligned } : {}) });
+        },
+        // J and L cuts (w263): the sound's edit at a picture cut moves by
+        // `offset` seconds (+: the outgoing sound runs on under the next
+        // picture, an L cut; −: the incoming sound starts early, a J cut).
+        // Each side's sound goes onto its own audio layer (as Separate
+        // Audio does) and that audio edit is rolled; the pictures stay.
+        ljCut: async (at, offset) => {
+          if (!(typeof at === "number" && Number.isFinite(at)) || !(typeof offset === "number" && Number.isFinite(offset))) fail("pm.timeline.ljCut(at, offset): the picture cut's composition time and seconds to move its sound (+ L cut, − J cut).");
+          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const meets = (x, y) => Math.abs(x.end - y.from) < 0.5 / fps;
+          const pics = strips().filter((x) => x.assetId && x.type === "video");
+          const a = pics.find((x) => Math.abs(x.end - at) < 0.5 / fps && pics.some((y) => meets(x, y)));
+          const b = a && pics.find((y) => y.id !== a.id && meets(a, y));
+          if (!a || !b) fail(`No picture cut at ${at} s: ljCut moves the sound at a cut between two clips (pm.cuts.list() gives the joins).`);
+          const soundOf = (x, edge) => {
+            if (x.embeddedAudio) return needId(video({ operation: "separate_audio", layerId: x.id }).audioId, "pm.timeline.ljCut");
+            const s = strips().find((y) => y.type === "audio" && y.assetId === x.assetId && Math.abs((edge === "out" ? y.end : y.from) - at) < 0.5 / fps);
+            return s?.id ?? fail(`${x.name} has no sound at the cut to move.`);
+          };
+          const outSound = soundOf(a, "out"), inSound = soundOf(b, "in");
+          const want = Math.round((at + offset) * fps) / fps;
+          await one({ type: "edit_timing", target: outSound, action: "roll", edge: "out", time: want });
+          const landed = strips().find((x) => x.id === outSound).end;
+          return await withReflow({ picture: Number(at.toFixed(4)), sound: Number(landed.toFixed(4)), kind: landed > at ? "L" : landed < at ? "J" : "cut", audio: [outSound, inSound], ...(Math.abs(landed - want) > 0.5 / fps ? { clamped: true, note: `The media either side holds the sound's cut at ${Number(landed.toFixed(3))} s (asked ${Number(want.toFixed(3))} s).` } : {}) });
         },
         move: async (clips, to) => {
           const ids = list(clips);
@@ -7741,6 +8174,141 @@
           await one({ type: "set_effect", target: l, effect: id, patch: { index } });
         },
       },
+      // Layer masks (w263): the kernel's masks (Mask rows in the inspector),
+      // placed by a box in fractions of the layer's picture (a video, image
+      // or solid) or of the frame (an adjustment, text or any other layer),
+      // feathered in composition pixels.
+      masks: (() => {
+        const MODES = ["add", "subtract", "intersect", "difference"];
+        const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
+        const checkBox = (b, where) => {
+          if (!Array.isArray(b) || b.length !== 4 || !b.every((v) => typeof v === "number" && Number.isFinite(v))) fail(`${where}: box is [x0, y0, x1, y1], fractions from the top left (got ${JSON.stringify(b)}).`);
+          if (!(b[2] > b[0] && b[3] > b[1])) fail(`${where}: box [x0, y0, x1, y1] needs x1 > x0 and y1 > y0 (got ${JSON.stringify(b)}).`);
+          return b;
+        };
+        // The layer's picture in mask units (layer pixels, the space its
+        // masks are drawn in) and composition pixels per mask unit.
+        const space = (d) => {
+          const c = openComp() ?? { width: 1920, height: 1080 };
+          const W = c.width, H = c.height;
+          const prop = (path, dflt) => { const p = d.properties.find((x) => x.path === path); return typeof p?.value === "number" ? p.value : dflt; };
+          const sx = Math.abs(prop("scale.x", 100)) / 100 || 1, sy = Math.abs(prop("scale.y", prop("scale.x", 100))) / 100 || 1;
+          const k = (sx + sy) / 2;
+          const content = d.content ?? {};
+          if (d.type === "video" || d.type === "image") {
+            const [vw, vh] = pictureSize(content, W, H);
+            return { x0: -vw / 2, y0: -vh / 2, w: vw, h: vh, k, of: "picture" };
+          }
+          if (d.type === "solid") return { x0: 0, y0: 0, w: num(content.w, W), h: num(content.h, H), k, of: "picture" };
+          // The frame through the layer's own position, anchor and scale.
+          const px = prop("position.x", W / 2), py = prop("position.y", H / 2), ax = prop("anchor.x", 0), ay = prop("anchor.y", 0);
+          return { x0: (0 - px) / sx + ax, y0: (0 - py) / sy + ay, w: W / sx, h: H / sy, k, of: "frame" };
+        };
+        const toLocal = (sp, b) => ({ x: sp.x0 + ((b[0] + b[2]) / 2) * sp.w, y: sp.y0 + ((b[1] + b[3]) / 2) * sp.h, w: (b[2] - b[0]) * sp.w, h: (b[3] - b[1]) * sp.h });
+        const r4 = (v) => Number(v.toFixed(4));
+        const toBox = (sp, x, y, w, h) => [r4((x - w / 2 - sp.x0) / sp.w), r4((y - h / 2 - sp.y0) / sp.h), r4((x + w / 2 - sp.x0) / sp.w), r4((y + h / 2 - sp.y0) / sp.h)];
+        const layerOf = async (layer, where) => {
+          if (typeof layer !== "string" || !layer) fail(`${where}: give a layer id (pm.layers.list()).`);
+          const d = await getLayers(layer);
+          if (d.type === "audio") fail(`${where}: ${d.name} is an audio layer; masks are for pictures.`);
+          return d;
+        };
+        const listed = (layer) => (call("get_project_state", { layerId: layer, propertyLimit: 1, keyframeLimit: 0 }).layers?.[0]?.masks ?? []);
+        const known = (layer, mask, where) => listed(layer).find((m) => m.id === mask) ?? fail(`${where}: ${layer} has no mask "${mask}". pm.masks.list(layer) lists them.`);
+        // The property values a patch sets, in mask units.
+        const values = (sp, p, where) => {
+          const out = [];
+          if (p.box !== undefined) { const l = toLocal(sp, checkBox(p.box, where)); out.push(["x", l.x], ["y", l.y], ["w", l.w], ["h", l.h]); }
+          if (p.feather !== undefined) { if (!(typeof p.feather === "number" && p.feather >= 0)) fail(`${where}: feather is composition pixels, 0 or more.`); out.push(["feather", p.feather / sp.k]); }
+          if (p.rotation !== undefined) { if (typeof p.rotation !== "number" || !Number.isFinite(p.rotation)) fail(`${where}: rotation is degrees.`); out.push(["rotation", p.rotation]); }
+          return out.map(([f, v]) => [f, Number(v.toFixed(4))]);
+        };
+        const flags = (layer, mask, p, where) => {
+          if (p.mode !== undefined && !MODES.includes(p.mode)) fail(`${where}: mode is ${MODES.map((m) => JSON.stringify(m)).join(", ")} (got ${JSON.stringify(p.mode)}).`);
+          const patch = {};
+          for (const k of ["mode", "inverted", "name", "on"]) if (p[k] !== undefined) patch[k] = p[k];
+          return Object.keys(patch).length ? [{ type: "edit_mask", target: layer, action: "set", maskId: mask, patch }] : [];
+        };
+        const api = {
+          add: async (layer, o = {}) => {
+            const where = "pm.masks.add";
+            const d = await layerOf(layer, where);
+            if (o.shape !== undefined && o.shape !== "rect" && o.shape !== "ellipse") fail(`${where}: shape is "rect" or "ellipse" (got ${JSON.stringify(o.shape)}).`);
+            const sp = space(d);
+            const mask = `K${Math.random().toString(36).slice(2, 9)}`;
+            const props = values(sp, { box: o.box ?? [0.25, 0.25, 0.75, 0.75], feather: o.feather ?? 0, rotation: o.rotation }, where);
+            await edit([
+              { type: "edit_mask", target: layer, action: "add", maskId: mask, shape: o.shape ?? "rect" },
+              ...props.map(([f, value]) => ({ type: "set_property", target: layer, path: `m.${mask}.${f}`, value, mode: "static" })),
+              ...flags(layer, mask, { mode: o.mode, inverted: o.inverted, name: o.name ?? (o.shape === "ellipse" ? "Ellipse mask" : "Mask") }, where),
+            ], "Add Mask");
+            return mask;
+          },
+          list: async (layer) => {
+            const d = await layerOf(layer, "pm.masks.list");
+            const sp = space(d);
+            return listed(layer).map((m) => {
+              const v = (f) => d.properties.find((p) => p.path === `m.${m.id}.${f}`);
+              const val = (f, dflt) => (typeof v(f)?.value === "number" ? v(f).value : dflt);
+              const animated = ["x", "y", "w", "h", "feather", "rotation"].filter((f) => (v(f)?.keyframes ?? []).length);
+              const anim = [...new Set(animated.map((f) => (["x", "y", "w", "h"].includes(f) ? "box" : f)))];
+              return { id: m.id, name: m.name ?? "", shape: m.shape === "ellipse" ? "ellipse" : "rect", mode: typeof m.mode === "string" ? m.mode : "add", inverted: m.inverted === true, on: m.on !== false,
+                box: toBox(sp, val("x", 0), val("y", 0), Math.abs(val("w", 0)), Math.abs(val("h", 0))), feather: Number((val("feather", 0) * sp.k).toFixed(2)), rotation: val("rotation", 0), of: sp.of,
+                ...(anim.length ? { animated: anim } : {}), ...(m.hasPath ? { path: true } : {}) };
+            });
+          },
+          set: async (layer, mask, p, o = {}) => {
+            const where = "pm.masks.set";
+            if (!isObj(p)) fail(`${where}(layer, mask, { box?, feather?, rotation?, mode?, inverted?, name?, on? }, { time? }).`);
+            const d = await layerOf(layer, where);
+            known(layer, mask, where);
+            const sp = space(d);
+            const keyed = o.time !== undefined;
+            await edit([
+              ...values(sp, p, where).map(([f, value]) => ({ type: "set_property", target: layer, path: `m.${mask}.${f}`, value, ...(keyed ? { time: o.time, mode: "keyframe", ...(o.ease !== undefined ? { ease: o.ease } : {}) } : { mode: "static" }) })),
+              ...flags(layer, mask, p, where),
+            ], "Edit Mask");
+          },
+          animate: async (layer, mask, keys) => {
+            const where = "pm.masks.animate";
+            if (!Array.isArray(keys) || keys.length < 2) fail(`${where}(layer, mask, keys): at least two keys { time, box?, feather?, rotation?, ease? }.`);
+            const d = await layerOf(layer, where);
+            known(layer, mask, where);
+            const sp = space(d);
+            const tracks = new Map();
+            keys.forEach((k, i) => {
+              if (!isObj(k) || typeof k.time !== "number") fail(`${where}: key ${i} needs a time (composition seconds).`);
+              for (const [f, value] of values(sp, k, `${where} key ${i}`)) {
+                if (!tracks.has(f)) tracks.set(f, []);
+                tracks.get(f).push({ time: k.time, value, ...(k.ease !== undefined ? { ease: ease(k.ease) } : {}) });
+              }
+            });
+            if (!tracks.size) fail(`${where}: the keys set nothing (give box, feather or rotation).`);
+            await edit([...tracks].map(([f, ks]) => ({ type: "replace_keyframes", target: layer, path: `m.${mask}.${f}`, keyframes: local(layer, ks) })), "Animate Mask");
+          },
+          remove: async (layer, mask) => {
+            known(layer, mask, "pm.masks.remove");
+            await one({ type: "edit_mask", target: layer, action: "remove", maskId: mask });
+          },
+          region: async (effect, params, o = {}) => {
+            const where = "pm.masks.region";
+            effectInfo(effect) ?? unknownEffect(effect);
+            const all = strips();
+            const over = o.over !== undefined ? all.find((x) => x.id === o.over) ?? fail(`${where}: no layer "${o.over}".`) : null;
+            const c = openComp();
+            const start = o.start ?? over?.from ?? 0, end = o.end ?? over?.end ?? c?.duration ?? 0;
+            if (!(end > start)) fail(`${where}: end (${end}) must come after start (${start}).`);
+            const stack = (await pm.layers.list()).map((l) => l.id);
+            const index = over ? Math.max(0, stack.indexOf(over.id)) : 0;
+            const layer = await pm.layers.add("adjustment", { name: o.name ?? `${effectInfo(effect).label} (masked)`, start, duration: end - start, index });
+            const fx = await pm.effects.add(layer, effect, params);
+            const mask = await api.add(layer, { shape: o.shape ?? "ellipse", box: o.box, feather: o.feather ?? 0, rotation: o.rotation, inverted: o.inverted, mode: o.mode, name: o.maskName });
+            if (o.keys) await api.animate(layer, mask, o.keys);
+            return { layer, mask, effect: fx };
+          },
+        };
+        return api;
+      })(),
       color: {
         grade: async (clips, o = {}) => grade(clips, o),
         list: () => REG.effects.filter((e) => e.category === "Color" || ["applyColorLut", "colorSpaceTransform", "colorProfileConverter", "hdrCompander"].includes(e.id)),
@@ -7762,25 +8330,29 @@
       presets: {
         list: (kind) => (kind ? REG.presets.filter((p) => p.kind === kind) : REG.presets),
         saved: (kind = "caption") => {
+          if (kind !== "caption" && kind !== "graphics") fail(`pm.presets.saved(kind): "caption" or "graphics", not "${kind}".`);
           const h = skillsCall({ op: "house", kind });
           return { project: h.project ?? null, user: h.user ?? null, uses: h.uses ?? null };
         },
         save: (kind, style, o = {}) => {
-          if (kind !== "caption") fail(`pm.presets.save(kind, style): only "caption" house styles are saved, not "${kind}".`);
+          if (kind !== "caption" && kind !== "graphics") fail(`pm.presets.save(kind, style): "caption" or "graphics" house styles are saved, not "${kind}".`);
           const scope = o?.scope ?? "user";
           if (scope !== "user" && scope !== "project") fail(`pm.presets.save: scope is "user" or "project", not ${JSON.stringify(scope)}.`);
-          const r = skillsCall({ op: "saveHouse", kind, scope, style: style === null ? null : checkCaptionStyle(style, "pm.presets.save") });
+          const r = skillsCall({ op: "saveHouse", kind, scope, style: style === null ? null : kind === "graphics" ? checkGraphicsStyle(style, "pm.presets.save") : checkCaptionStyle(style, "pm.presets.save") });
           return { kind, scope: r.scope, style: r.style ?? null };
         },
       },
       text: {
         title: async (content, o = {}) => title(content, o),
+        stat: async (value, o = {}) => statCard(value, o),
+        endCard: async (headline, o = {}) => endCard(headline, o),
+        count: async (layer, o = {}) => countUp(layer, o),
         add: async (content, o = {}) => {
-          const { name, start, duration, x, y, ...style } = o;
+          const { name, start, duration, x, y, parent, ...style } = o;
           const properties = {};
           if (x !== undefined) properties["position.x"] = x;
           if (y !== undefined) properties["position.y"] = y;
-          return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
+          return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), ...(parent ? { parent } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
         },
         set: async (layerId, patch) => void (await one({ type: "set_content", target: layerId, patch: { ...patch } })),
       },
@@ -7974,6 +8546,60 @@
         remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
       },
       audio: {
+        // Constant-power crossfade between two clips that meet (w263): up to
+        // 0.2 s the mixer's join overlap (both sides play on past the cut by
+        // half, equal power); longer, each side's sound on its own audio layer
+        // overlapping by `duration`, with equal-power gain keys.
+        crossfade: async (a, b, duration = 0.2) => {
+          if (!(typeof duration === "number" && duration > 0 && duration <= 10)) fail("pm.audio.crossfade(a, b, duration): seconds, above 0 and at most 10.");
+          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const all = strips();
+          const A = all.find((x) => x.id === a) ?? fail(`No layer "${a}".`), B = all.find((x) => x.id === b) ?? fail(`No layer "${b}".`);
+          const sounds = (x) => x.type === "audio" || (x.type === "video" && x.embeddedAudio);
+          for (const x of [A, B]) if (!x.assetId || !sounds(x)) fail(`pm.audio.crossfade: ${x.name} has no sound of its own (separated sound is its own audio layer: crossfade those).`);
+          if (Math.abs(A.end - B.from) > 0.5 / fps) fail(`pm.audio.crossfade: ${A.name} ends at ${Number(A.end.toFixed(3))} s and ${B.name} starts at ${Number(B.from.toFixed(3))} s; they must meet (a crossfade plays across their cut).`);
+          const at = B.from;
+          if (duration <= 0.2 + 1e-9) {
+            const key = (x, edge) => (x.type === "audio" ? `overlap${edge}` : `audioOverlap${edge}`);
+            await edit([
+              { type: "set_content", target: A.id, patch: { [key(A, "Out")]: duration } },
+              { type: "set_content", target: B.id, patch: { [key(B, "In")]: duration } },
+            ], "Crossfade");
+            return { at: Number(at.toFixed(4)), duration, how: "join overlap", clips: [A.id, B.id] };
+          }
+          // Longer: the sounds overlap on audio layers.
+          const own = (x) => (x.type === "audio" ? x.id : needId(video({ operation: "separate_audio", layerId: x.id }).audioId, "pm.audio.crossfade"));
+          const sa = own(A), sb = own(B);
+          const half = Math.round((duration / 2) * fps) / fps;
+          const t0 = at - half, t1 = at + half;
+          const ra = video({ operation: "trim", layerId: sa, start: strips().find((x) => x.id === sa).from, end: t1 });
+          const rb = video({ operation: "trim", layerId: sb, start: t0, end: strips().find((x) => x.id === sb).end });
+          const [na, nb] = [strips().find((x) => x.id === sa), strips().find((x) => x.id === sb)];
+          if (ra.clamped || rb.clamped || na.end < t1 - 0.5 / fps || nb.from > t0 + 0.5 / fps) fail(`pm.audio.crossfade: the media has no ${Number(half.toFixed(3))} s to play on past the cut on ${ra.clamped || na.end < t1 - 0.5 / fps ? A.name : B.name}'s side (a crossfade needs handles); try a shorter one (0.2 s needs none).`);
+          const gains = await getLayers([sa, sb]);
+          // Equal-power ramps scaled by the level each side already has at
+          // the cut; the clip's other gain keys are kept.
+          const gainOf = (d) => d.properties.find((p) => p.path === "c.gain");
+          const levelAt = (g, t) => {
+            const ks = (g?.keyframes ?? []).slice().sort((x, y) => x.time - y.time);
+            if (!ks.length) return typeof g?.value === "number" ? g.value : 1;
+            if (t <= ks[0].time) return ks[0].value;
+            for (let i = 1; i < ks.length; i++) if (t <= ks[i].time) return ks[i - 1].value + ((t - ks[i - 1].time) / (ks[i].time - ks[i - 1].time)) * (ks[i].value - ks[i - 1].value);
+            return ks.at(-1).value;
+          };
+          const N = 8, curve = (x) => Math.sin((x * Math.PI) / 2);
+          const keys = (d, up) => {
+            const g = gainOf(d), base = levelAt(g, up ? t1 : t0);
+            const ramp = Array.from({ length: N + 1 }, (_, i) => ({ time: t0 + (i / N) * (t1 - t0), value: Number((base * curve(up ? i / N : 1 - i / N)).toFixed(5)) }));
+            const kept = (g?.keyframes ?? []).filter((k) => k.time < t0 - 1e-6 || k.time > t1 + 1e-6);
+            return [...kept, ...ramp].sort((x, y) => x.time - y.time).map((k) => ({ time: Number(k.time.toFixed(6)), value: k.value }));
+          };
+          await edit([
+            { type: "replace_keyframes", target: sa, path: "c.gain", keyframes: local(sa, keys(gains[0], false)) },
+            { type: "replace_keyframes", target: sb, path: "c.gain", keyframes: local(sb, keys(gains[1], true)) },
+          ], "Crossfade");
+          return { at: Number(at.toFixed(4)), duration: Number((t1 - t0).toFixed(4)), how: "overlapping audio layers, equal-power gain keys", clips: [A.id, B.id], audio: [sa, sb] };
+        },
         bed: async (music, o = {}) => bed(music, o),
         duck: async (music, o = {}) => duck(music, o),
         mixLoudness: async (o = {}) => mixLoudness(o),
