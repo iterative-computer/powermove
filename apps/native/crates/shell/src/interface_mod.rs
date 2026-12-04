@@ -251,9 +251,7 @@ pub fn build_interface_mods_fact(
     let has_theme = plane.theme != ThemeOverride::default();
     let has_toolbar = {
         let mut tb = plane.chrome.toolbar.clone();
-        if plane.active_workspace_id == crate::workspace::FALLBACK {
-            tb.hide_extension_items = None;
-        }
+        tb.hide_extension_items = None;
         !tb.is_empty()
     };
     let has_bottom_rail = plane.controls.components.contains_key("chrome.bottomBar");
@@ -355,6 +353,25 @@ pub fn build_interface_mods_fact(
         "Default Powermove appearance".into()
     };
 
+    let active_preset = if !studio_active {
+        "default"
+    } else {
+        let lower = active_name.to_ascii_lowercase();
+        if lower.contains("resolve") {
+            "davinci-resolve"
+        } else if lower.contains("after effects") {
+            "after-effects"
+        } else if lower.contains("premiere") {
+            "premiere-pro"
+        } else if lower.contains("blender") {
+            "blender"
+        } else if lower.contains("capcut") {
+            "capcut"
+        } else {
+            "default"
+        }
+    };
+
     let presets = json!([
         { "id": "default", "label": "Powermove Default" },
         { "id": "davinci-resolve", "label": "DaVinci Resolve" },
@@ -366,6 +383,7 @@ pub fn build_interface_mods_fact(
 
     json!({
         "revision": revision,
+        "activePreset": active_preset,
         "activeName": active_name,
         "activeSubtitle": active_subtitle,
         "hasMods": has_mods,
@@ -735,5 +753,30 @@ mod tests {
         assert!(PersistedInterfaceMod::load(&forbidden_system).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_powermove_hiding_extension_items_reports_clean_default_preset() {
+        let mut plane = EditorControlPlane::default();
+        plane.active_workspace_id = "design".into();
+        plane.chrome.toolbar.hide_extension_items = Some(true);
+        let tokens = pm_design::Tokens::new(Scheme::Dark, pm_design::Accessibility::default());
+        let fact = build_interface_mods_fact(&plane, &tokens, "Design", None, &BTreeMap::new(), 1);
+        assert_eq!(fact["hasMods"], json!(false));
+        assert_eq!(fact["activePreset"], json!("default"));
+        assert_eq!(fact["activeName"], json!("Default Powermove"));
+
+        let mut ae_plane = EditorControlPlane::default();
+        ae_plane.apply_named_preset("after-effects").unwrap();
+        let ae_fact = build_interface_mods_fact(
+            &ae_plane,
+            &tokens,
+            "After Effects",
+            Some("After Effects Studio"),
+            &BTreeMap::new(),
+            2,
+        );
+        assert_eq!(ae_fact["hasMods"], json!(true));
+        assert_eq!(ae_fact["activePreset"], json!("after-effects"));
     }
 }

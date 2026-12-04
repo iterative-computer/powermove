@@ -26,6 +26,7 @@ export interface InterfaceModItem {
 
 export interface InterfaceModsSnapshot {
   revision: number;
+  activePreset?: string;
   activeName: string;
   activeSubtitle: string;
   hasMods: boolean;

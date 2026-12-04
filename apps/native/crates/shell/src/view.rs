@@ -497,6 +497,7 @@ impl Editor {
                     );
                     let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
                     self.chrome = crate::control_plane::EditorChromeState::default();
+                    self.chrome.toolbar.hide_extension_items = Some(true);
                     self.controls = pm_design::ControlStyleRegistry::default();
                     self.studio_name = None;
                     self.prune_mounted_component_state();
@@ -622,12 +623,18 @@ impl Editor {
         self.suspended_mods.clear();
         self.studio_name = None;
         self.chrome = crate::control_plane::EditorChromeState::default();
+        self.chrome.toolbar.hide_extension_items = Some(true);
         self.controls = pm_design::ControlStyleRegistry::default();
+        self.prune_mounted_component_state();
         let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
-        let _ = crate::keymap::set_active_keymap(crate::keymap::Keymap::default());
+        let keymap_table = crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
+        let _ = self.apply_workspace_preset(crate::workspace::FALLBACK);
         self.rebuild_tokens();
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
+            if let Some(table) = keymap_table {
+                h.set_keymap(table);
+            }
             h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
         }
@@ -672,15 +679,13 @@ impl Editor {
     }
 
     fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let mut plane = self.control_plane();
         let target_id = if preset_id == "default" {
             crate::workspace::FALLBACK
         } else {
             preset_id
         };
         if let Some(rec) = crate::workspace::preset(target_id) {
-            self.show_record(rec);
-            plane.active_workspace_id = target_id.to_owned();
+            self.activate_record(rec);
         }
         Ok(())
     }

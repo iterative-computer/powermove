@@ -902,6 +902,7 @@ impl VirtualList {
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
+        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
         let document = Pile::new(mtm, false, 0., 0., 0.);
         set_document(&scroll, &document.stack);

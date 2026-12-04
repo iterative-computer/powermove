@@ -797,6 +797,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
   const state = model.publication.extensionsState;
   const modState = model.publication.interfaceMods ?? {
     revision: 0,
+    activePreset: "default",
     activeName: "Default Powermove",
     activeSubtitle: "Default Powermove appearance",
     hasMods: false,
@@ -871,16 +872,13 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         <UI.PopUpButton
           id="settings.mods.switch"
           binding="settings.mods.switch"
-          label="Switch"
-          value="switch"
-          options={[
-            { v: "switch", label: "Switch" },
-            ...modState.presets.map((p) => ({ v: p.id, label: p.label })),
-          ]}
+          label="Preset"
+          value={modState.activePreset ?? "default"}
+          options={modState.presets.map((p) => ({ v: p.id, label: p.label }))}
           disabled={!model.services}
           onChange={(event) => {
             const preset = String(event.value ?? "");
-            if (preset && preset !== "switch") {
+            if (preset) {
               void model.perform({ type: "mod.switch", preset });
             }
           }}
@@ -1012,11 +1010,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               action={null}
             />
           ) : null}
-          <div metadata={{ settingsLayout: "note" }}>
-            <Copy secondary>
-              {`${modState.mods.filter((m) => m.enabled).length} interface mods · ${counts.all} installed extensions · ${counts.enabled} enabled · ${counts.off} off`}
-            </Copy>
-          </div>
         </>
       )}
       <Group title="Store">
