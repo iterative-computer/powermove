@@ -2607,8 +2607,8 @@ fn an_adjust_reports_frames_takes_source_times_and_keeps_punch_ins() {
 }
 
 /// w231: a word a recorded cut names that still overlaps a piece (the cut's
-/// edge left its middle playing) is marked cut in pm.timeline.transcript()
-/// and left out of its text.
+/// edge left its middle playing) is left out of pm.timeline.transcript(),
+/// its words and its text.
 #[test]
 fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
     let f = Fixture::new();
@@ -2619,9 +2619,8 @@ fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
          return await pm.timeline.transcript();",
     );
     assert!(r["words"].as_array().unwrap().iter().all(|w| w["text"] != "rich"), "{r}");
-    let rich: Vec<&Value> = r["cut"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
-    assert_eq!(rich.len(), 1, "{r}");
-    assert_eq!(rich[0]["cut"], true, "{r}");
+    // w261: a removed word is listed nowhere.
+    assert!(r.get("cut").is_none(), "{r}");
     assert!(!r["text"].as_str().unwrap().contains("rich"), "{r}");
     assert!(r["text"].as_str().unwrap().contains("got asking"), "{r}");
 }
@@ -3604,7 +3603,7 @@ fn the_transcript_keeps_a_same_word_join_and_drops_a_silent_named_word() {
     let text = r["text"].as_str().unwrap();
     assert!(text.contains("believer that you"), "{r}");
     assert!(!text.contains("Um"), "{r}");
-    assert_eq!(r["cut"], json!(["Um"]), "{r}");
+    assert_eq!(r["cut"], json!([]), "{r}");
     // w241: words read as text does (agents join them): no "Um".
     assert_eq!(r["words"], r["text"], "{r}");
 }

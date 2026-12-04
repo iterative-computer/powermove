@@ -481,6 +481,12 @@ pub fn timeline_data(
                 json!(trim + dur * speed)
             };
             v["embeddedAudio"] = json!(l["d"]["embeddedAudio"] == true);
+            // Whether it plays sound in the mix (w261: a muted cutaway's
+            // words were counted as dialogue at joins).
+            let gain = if l["type"] == "audio" { &l["d"]["gain"] } else { &l["d"]["audioGain"] };
+            let silent = gain.as_f64().or_else(|| gain["v"].as_f64().filter(|_| gain["kf"].as_array().is_none_or(Vec::is_empty))).is_some_and(|g| g <= 1e-3);
+            let muted = l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
+            v["audible"] = json!((l["type"] == "audio" || l["d"]["embeddedAudio"] == true) && !muted && !silent);
         }
         strips.push(v);
     }

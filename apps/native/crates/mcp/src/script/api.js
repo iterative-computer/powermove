@@ -3642,6 +3642,11 @@
             const j = js.find((x) => Math.abs(x.at - at) < 0.02) ?? null;
             heard = j?.listen?.verdict ?? null;
             rank = j?.rank ?? null;
+            // One verdict (w261: put back with heard "clean", for a problem
+            // the result never named): a join the review blocks for its
+            // levels is heard as that problem.
+            const blockedBy = heard === "clean" && rank === "blocking" ? (j.ranked ?? []).find((x) => x.rank === "blocking")?.problem : null;
+            if (blockedBy) heard = /stops abruptly/.test(blockedBy) ? "abrupt-stop" : /cuts into/.test(blockedBy) ? "edge-in-word" : `blocking: ${blockedBy}`;
             neighbours = js.filter((x) => x !== j && x.rank === "blocking").map((x) => ({ at: Number(x.at.toFixed(3)), heard: x.listen?.verdict ?? null, rank: x.rank, problems: (x.problems ?? []).slice(0, 2) }));
             // The second ear (the aligner's own model) on the side the kept
             // word plays: after the cut when the filler's end was cut.
@@ -3654,7 +3659,7 @@
           // counts as not whole.
           const earMiss = opt.twoEars === true && heard === "clean" && second !== "clean" ? (second ?? "unheard") : null;
           if (opt.twoEars === true && !heard) heard = "unheard";
-          if ((typeof opt.fade === "number" || opt.listen === true) && heard && (/^(clipped|doubled|garbled|left|unheard)/.test(heard) || earMiss || rank === "blocking")) {
+          if ((typeof opt.fade === "number" || opt.listen === true) && heard && (heard !== "clean" && (/^(clipped|doubled|garbled|left|unheard|missing)/.test(heard) || rank === "blocking") || earMiss)) {
             if (earMiss) heard = `second-ear:${earMiss}`;
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
             for (const n of [...besides].sort((x, y) => y.range[0] - x.range[0])) {
@@ -3694,7 +3699,7 @@
       }
       // Asked to listen (pm.cuts.settle): a word cut heard clipped, doubled,
       // garbled or still playing goes back, and the cut stays held.
-      if (t.cuts > 0 && opt.listen === true && heard && /^(clipped|doubled|garbled|left)/.test(heard)) {
+      if (t.cuts > 0 && opt.listen === true && heard && /^(clipped|doubled|garbled|left|missing)/.test(heard)) {
         for (const id of [...(t.cutIds ?? [])].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
         return { applied: false, take: opt.take ?? null, cutIds: [], heard, removed: 0, putBack: true, why: `The word cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
       }
@@ -4048,7 +4053,8 @@
     // each once when picture and sound play it together).
     const editTranscript = async () => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-      const pieces = strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && x.visible !== false && typeof x.sourceIn === "number")
+      // Only what plays sound: a muted cutaway's words are not the edit's.
+      const pieces = strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && x.visible !== false && x.audible !== false && typeof x.sourceIn === "number")
         .sort((a, b) => a.from - b.from);
       const reads = new Map();
       for (const a of new Set(pieces.map((x) => x.assetId))) reads.set(a, await dialogueWords(a).catch(() => []));
@@ -4153,11 +4159,10 @@
       }
       // `words` is what plays, as `text` reads it (w241: agents joined
       // words into their own text and read the cut "Um" back, four rounds
-      // running); the words a cut names that still overlap a piece are
-      // listed apart (`cut`).
+      // running). A word a cut removes is in neither (w261: listing them
+      // apart read as the edit still holding a removed "know,").
       const shown = out.filter((w) => !w.cut);
-      const gone = out.filter((w) => w.cut);
-      return { words: shown, ...(gone.length ? { cut: gone } : {}), text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
+      return { words: shown, text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
@@ -6067,7 +6072,7 @@
           if (reach !== null && c.from > reach + tol) add("gap", `Nothing plays for ${(c.from - reach).toFixed(2)} s between ${last.name} and ${c.name} (${reach.toFixed(2)}–${c.from.toFixed(2)} s). Close it up.`, Number(reach.toFixed(3)), [last.id, c.id], Number((c.from - reach).toFixed(3)), 0);
           if (reach === null || c.end > reach) { reach = c.end; last = c; }
         }
-        const sounding = (x) => x.type === "audio" || x.embeddedAudio === true;
+        const sounding = (x) => x.audible ?? (x.type === "audio" || x.embeddedAudio === true);
         for (let i = 0; i < prog.length; i++) {
           for (let j = i + 1; j < prog.length; j++) {
             const [a, b] = [prog[i], prog[j]];
@@ -6077,7 +6082,16 @@
             if (!(o > 0.05 + tol)) continue;
             const at = Number(Math.max(a.from, b.from).toFixed(3));
             if (sounding(a) && sounding(b)) add("doubled-audio", `${a.name} and ${b.name} play the same recording at once for ${o.toFixed(2)} s from ${at} s: the speech is heard twice.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
-            else if (a.type === b.type) add("overlap", `${a.name} and ${b.name} show the same footage at once for ${o.toFixed(2)} s from ${at} s.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+            else if (a.type === b.type && a.type === "video") {
+              // Two pictures of one media at once are a fault only when they
+              // show the same moment of it (a ripple left a copy behind); a
+              // cutaway to another moment of the same file, over the
+              // speaker, is an edit (w261: review called b-roll cut from the
+              // interview's own file duplicate footage).
+              const srcAt = (x, t) => (typeof x.sourceIn === "number" ? x.sourceIn + (t - x.from) * (x.speed ?? 1) : null);
+              const [sa, sb] = [srcAt(a, at), srcAt(b, at)];
+              if (sa === null || sb === null || Math.abs(sa - sb) < 0.5) add("overlap", `${a.name} and ${b.name} show the same moment of the same footage at once for ${o.toFixed(2)} s from ${at} s.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+            }
           }
         }
       }
@@ -6437,7 +6451,7 @@
       const clean = heard === "clean";
       const db = (x) => Number((String(x).match(/([\d.]+) dB/) ?? [])[1] ?? 0);
       const rankOf = (x) => {
-        if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
+        if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays|is gone at the cut/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
         // An edge at speech level is cut mid-sound whatever the ear's words
         // say (w258: the transcript heard "million views" fine across a cut

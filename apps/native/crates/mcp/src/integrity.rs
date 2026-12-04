@@ -48,7 +48,7 @@ fn clips(doc: &Value) -> Vec<Clip> {
             let asset = l["d"]["asset"].as_str().filter(|a| !a.is_empty())?;
             let from = l["from"].as_f64()?;
             let end = from + l["dur"].as_f64()?;
-            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false;
+            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false || l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
             let audible = !muted && (kind == "audio" || l["d"]["embeddedAudio"] == true);
             let edge = |transition: &str, keys: [&str; 2]| -> f64 {
                 let t = scalar(&l[transition]["dur"]).unwrap_or(0.);
