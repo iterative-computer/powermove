@@ -270,7 +270,7 @@ mod tests {
         x
     }
     /// A street: low-heavy noise (leaky-integrated white plus a little
-    /// white) at `level` RMS, its loudness wandering ±3 dB.
+    /// white) at `level` RMS, its loudness wandering as traffic does (−10 to +5 dB).
     fn street(seconds: f64, level: f32, rng: &mut Rng) -> Vec<f32> {
         let n = (seconds * RATE) as usize;
         let mut y = 0f32;
@@ -278,7 +278,7 @@ mod tests {
             .map(|i| {
                 let w = rng.next();
                 y = 0.98 * y + w;
-                let wander = 1. + 0.4 * (std::f32::consts::TAU * 0.7 * i as f32 / RATE as f32).sin();
+                let wander = 1. + 0.7 * (std::f32::consts::TAU * 0.7 * i as f32 / RATE as f32).sin();
                 (y * 0.15 + w * 0.1) * wander
             })
             .collect();
@@ -348,6 +348,30 @@ mod tests {
                 assert!(by_level[0].end >= 1.63 || by_level[1].start <= 2.37, "{snr} dB: level alone {:?}", by_level);
             }
         }
+    }
+
+    /// The first word-timing pass (`on_sound`) runs a word's end on through
+    /// unbroken sound to the first quiet within 0.15 s: with the room's quiet
+    /// alone, a street at speaking level that lulls 0.12 s after "yes" takes
+    /// "yes" on to the lull; with the noise counted as quiet it stops at its
+    /// own sound.
+    #[test]
+    fn word_times_stop_at_the_noise_in_the_first_pass() {
+        let (mut pcm, words) = scene(5.);
+        for v in &mut pcm[(1.72 * RATE) as usize..(1.84 * RATE) as usize] {
+            *v *= 0.03;
+        }
+        let words = vec![word("yes", 1.0, 1.6), words[1].clone()];
+        let levels = p::Levels::from_pcm(&pcm, RATE);
+        let level_quiet = p::quiet_steps(&levels, &p::room(&levels));
+        let voice = Voice::read(&pcm, RATE, &words);
+        let quiet = voice.quiet(&levels, &level_quiet);
+        let (by_level, _) = p::on_sound(&words, &levels, &level_quiet);
+        let (by_voice, _) = p::on_sound(&words, &levels, &quiet);
+        assert!(by_level[0].end >= 1.7, "level alone: {:?}", by_level[0]);
+        assert!(by_voice[0].end <= 1.62 + 1e-9, "with the noise as quiet: {:?}", by_voice[0]);
+        // The street between the words is quiet; the vowels are not.
+        assert!((90..115).all(|i| quiet[i]) && !quiet[60] && !quiet[130], "{:?}", &quiet[80..120]);
     }
 
     #[test]

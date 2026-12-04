@@ -25,6 +25,16 @@ fn main() {
     let levels = p::Levels::from_pcm(&pcm, 16000.);
     let room = p::room(&levels);
     println!("read {:.2} s; noise {:.1} dBFS, unvoiced from {:.1} dB; room {:?}", t.elapsed().as_secs_f64(), voice.noise_level_db, voice.unvoiced_db, room);
+    if let Some(span) = args.get(3) {
+        let (a, b) = span.split_once(':').expect("t0:t1");
+        let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
+        for i in voice.index(a)..=voice.index(b) {
+            let t = i as f64 * voice.step;
+            let w = words.iter().find(|w| t + 0.01 > w.start && t + 0.01 < w.end).map_or("", |w| w.text.as_str());
+            println!("{t:7.2} {:6.1} dB  over {:5.1} peak {:5.1} voiced {:.2} {} {w}", levels.db_at_time(t + 0.01), voice.over_db[i], voice.peak_db[i], voice.voiced[i], if voice.at(i) { "VOICE" } else { "" });
+        }
+        return;
+    }
     // Steps in word middles vs steps well inside gaps.
     let (mut inw, mut gap) = (vec![], vec![]);
     for i in 0..voice.len() {

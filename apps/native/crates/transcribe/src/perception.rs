@@ -116,7 +116,7 @@ impl Levels {
         }
         self.db_at(self.index(t))
     }
-    fn db_at(&self, i: usize) -> f64 {
+    pub fn db_at(&self, i: usize) -> f64 {
         db(f64::from(self.rms[i]))
     }
     /// 85th-percentile level of steps `from..to`, in dBFS: where speech sits.
