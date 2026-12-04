@@ -28,6 +28,7 @@ pub mod conform;
 pub mod device;
 pub mod device_policy;
 pub mod error;
+pub mod fx;
 pub mod graph;
 pub mod kernel;
 pub mod layout;
