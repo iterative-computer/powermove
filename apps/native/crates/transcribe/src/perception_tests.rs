@@ -12,7 +12,8 @@ fn w(text: &str, start: f64, end: f64) -> Word {
 }
 /// Room tone, then `parts` laid over it: (start, end, kind) where kind is
 /// "voice" (a vowel-like tone that glides, as a word does), "hum" (a held
-/// level-pitched tone, as "uhh"), or "hiss" (unvoiced noise at speaking level).
+/// level-pitched tone, as "uhh"), "uhh" (the same in the voice's register),
+/// or "hiss" (unvoiced noise at speaking level).
 fn sound(seconds: f64, parts: &[(f64, f64, &str)]) -> Vec<f32> {
     let n = (seconds * RATE) as usize;
     let mut seed = 7u32;
@@ -29,6 +30,8 @@ fn sound(seconds: f64, parts: &[(f64, f64, &str)]) -> Vec<f32> {
             let hz = match kind {
                 // A word's pitch moves through it.
                 "voice" => 140. + 60. * (t * 7.).sin(),
+                // A hesitation held in the voice's own register.
+                "uhh" => 160.,
                 _ => 118.,
             };
             phase += 2. * std::f64::consts::PI * hz / RATE;
@@ -158,18 +161,14 @@ fn fillers_are_found_by_word_and_by_sound() {
         &[
             (0.2, 0.7, "voice"),
             (1.0, 1.4, "voice"),
-            // A held "uhh" the transcript left out.
-            (2.0, 2.5, "hum"),
             (3.2, 3.7, "voice"),
-            // A breath-like hiss: not a filler.
-            (4.3, 4.6, "hiss"),
             (5.3, 5.8, "voice"),
-            // "a" drawn out on one pitch.
+            // "a" drawn out on one pitch, then a pause.
             (6.3, 6.8, "hum"),
             (7.3, 7.8, "voice"),
         ],
     );
-    let (levels, room, _) = read(&pcm);
+    let (levels, _, _) = read(&pcm);
     let words = [
         w("So,", 0.2, 0.7),
         w("um,", 1.0, 1.4),
@@ -178,44 +177,38 @@ fn fillers_are_found_by_word_and_by_sound() {
         w("a", 6.3, 6.8),
         w("go", 7.3, 7.8),
     ];
-    let gaps = gaps(&words, &levels, &room, 0.15);
-    let found = fillers(&words, &gaps, &levels, &pcm, RATE);
-    let at = |t: f64| found.iter().find(|f| f.start <= t && t <= f.end);
-    let um = at(1.2).expect("transcript um");
+    let found = fillers(&words, &levels, &pcm, RATE, None);
+    let at = |found: &[Filler], t: f64| found.iter().find(|f| f.start <= t && t <= f.end).cloned();
+    let um = at(&found, 1.2).expect("transcript um");
     assert_eq!((um.by, um.word), ("transcript", Some(1)));
-    let uh = at(2.25).expect("the hum nobody transcribed");
-    assert_eq!((uh.by, uh.text.as_deref()), ("sound", None));
-    assert!(
-        uh.confidence >= 0.5 && uh.pitch_hz.is_some_and(|hz| (hz - 118.).abs() < 8.),
-        "{uh:?}"
-    );
-    assert!(at(4.45).is_none(), "a hiss is not a filler: {found:?}");
-    let drawn = at(6.5).expect("a drawn-out a");
+    let drawn = at(&found, 6.5).expect("a drawn-out a");
     assert_eq!((drawn.by, drawn.word), ("sound", Some(4)));
     // The same sound read as a number is a word, not a filler.
     let mut counted = words.clone();
     counted[4] = w("21", 6.3, 6.8);
-    let found = fillers(&counted, &gaps, &levels, &pcm, RATE);
-    assert!(
-        !found.iter().any(|f| f.start <= 6.5 && 6.5 <= f.end),
-        "{found:?}"
-    );
+    assert!(at(&fillers(&counted, &levels, &pcm, RATE, None), 6.5).is_none());
     // Words whose pitch moves are not fillers.
-    assert!(at(3.45).is_none() && at(0.45).is_none(), "{found:?}");
+    assert!(at(&found, 3.45).is_none() && at(&found, 0.45).is_none(), "{found:?}");
+    // w250: never from identity alone: where the second ear hears the word
+    // itself ("a"), it is the word, drawn out or not.
+    let ear = [w("a", 6.4, 6.44)];
+    assert!(at(&fillers(&words, &levels, &pcm, RATE, Some(&ear)), 6.5).is_none());
+    let ear = [w("ah", 6.4, 6.6)];
+    assert!(at(&fillers(&words, &levels, &pcm, RATE, Some(&ear)), 6.5).is_some(), "the ear hears a hesitation, not the word");
 }
 
 #[test]
 fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
     // w248: "I was, [uhh] really excited" with no "uh" written: the hum goes
-    // into the words. A held tone in a long stretch with other sound (a music
-    // bed between answers) and one before the first word stay unexplained.
+    // into the words. Held tones in a long stretch (a music bed between
+    // answers) and one before the first word stay unexplained.
     let pcm = sound(
         16.,
         &[
             (0.6, 1.0, "hum"),
             (1.3, 1.7, "voice"),
             (2.0, 2.4, "voice"),
-            (2.8, 3.3, "hum"),
+            (2.8, 3.3, "uhh"),
             (3.6, 4.1, "voice"),
             (4.6, 5.0, "voice"),
             // A long gap holding several held tones: not a hesitation.
@@ -226,8 +219,8 @@ fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
             (11.8, 12.2, "voice"),
         ],
     );
-    let (levels, room, _) = read(&pcm);
-    let words = [
+    let (levels, _, _) = read(&pcm);
+    let words = vec![
         w("I", 1.3, 1.7),
         w("was,", 2.0, 2.4),
         w("really", 3.6, 4.1),
@@ -235,16 +228,50 @@ fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
         w("So", 11.0, 11.4),
         w("yeah.", 11.8, 12.2),
     ];
-    let heard = heard_filler_words(&gaps(&words, &levels, &room, 0.15), &pcm, RATE);
+    use crate::hesitation as h;
+    let track = h::Track::read(&pcm, RATE);
+    let profile = h::Profile::of(&track, &words);
+    let boundaries: Vec<(usize, f64, f64)> = (0..words.len() - 1).map(|i| (i, words[i].end, words[i + 1].start)).collect();
+    // The second ear spells the hum "a", and the bed's held notes too.
+    let ear = [w("i", 1.32, 1.36), w("was", 2.02, 2.2), w("a", 2.98, 3.02), w("really", 3.62, 3.9), w("a", 7.6, 7.64), w("so", 11.02, 11.1)];
+    let heard = h::heard_in_gaps(&words, &boundaries, &track, &profile, Some(&ear));
     assert_eq!(heard.len(), 1, "{heard:?}");
-    assert_eq!(heard[0].text, "uh");
     assert!(heard[0].start >= 2.7 && heard[0].end <= 3.4, "{heard:?}");
     // Put in, the hum is a filler by its word.
-    let mut all = words.to_vec();
-    all.extend(heard);
-    all.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let found = fillers(&all, &gaps(&all, &levels, &room, 0.15), &levels, &pcm, RATE);
+    let mut all = words.clone();
+    h::put_in(&mut all, &heard);
+    let found = fillers(&all, &levels, &pcm, RATE, None);
     assert!(found.iter().any(|f| f.word == Some(2) && f.start <= 3.0 && 3.0 <= f.end), "{found:?}");
+}
+
+/// w250: a restart needs an abandoned first delivery. "It's been a, it's
+/// been a busy week" and "I, I knew" are restarts; "to little girls, to
+/// little kids" (a complete parallel), "very, very" (emphasis), "hi. Hi,"
+/// (a sentence said twice) and a first saying that ran on are not.
+#[test]
+fn a_restart_needs_an_abandoned_delivery() {
+    let said = |text: &str, from: f64| -> Vec<Word> {
+        text.split(' ').enumerate().map(|(k, t)| w(t, from + k as f64 * 0.3, from + k as f64 * 0.3 + 0.22)).collect()
+    };
+    let levels = Levels::from_pcm(&sound(12., &[(0., 12., "voice")]), RATE);
+    let room = room(&levels);
+    let kinds = |words: &[Word]| {
+        let (kept, apart) = abandoned(retakes(words, &levels), words, &levels, &room);
+        (kept.into_iter().map(|g| g.phrase).collect::<Vec<_>>(), apart.into_iter().map(|g| g.phrase).collect::<Vec<_>>())
+    };
+    let (kept, _) = kinds(&said("It's been a, it's been a busy week.", 0.));
+    assert_eq!(kept, ["It's been a,"]);
+    let (kept, _) = kinds(&said("so I, I knew from the start", 0.));
+    assert_eq!(kept, ["I,"]);
+    let (kept, apart) = kinds(&said("I talk to little girls, to little kids about space", 0.));
+    assert!(kept.is_empty() && apart == ["to little"], "{kept:?} {apart:?}");
+    let (kept, apart) = kinds(&said("that is very, very specific", 0.));
+    assert!(kept.is_empty() && apart == ["very,"], "{kept:?} {apart:?}");
+    let (kept, apart) = kinds(&said("hi. Hi, everyone", 0.));
+    assert!(kept.is_empty() && apart.len() == 1, "{kept:?} {apart:?}");
+    // The further words broken off by a filler: abandoned.
+    let (kept, _) = kinds(&said("I would tell uh I would tell myself", 0.));
+    assert_eq!(kept, ["I would tell"]);
 }
 
 #[test]

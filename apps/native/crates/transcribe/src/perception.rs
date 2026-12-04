@@ -1048,6 +1048,83 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
     }
     merged
 }
+/// Laughter written as words ("ha ha ha"): said again, but nothing abandoned.
+const LAUGHS: &[&str] = &["ha", "haha", "hah", "heh", "hehe", "hahaha"];
+/// A word cut off as it was said: much shorter than any plausible saying of
+/// it, or its sound stopping dead (from speaking level to this many dB under
+/// within two steps of its end) before a pause.
+pub const CUT_OFF_DROP_DB: f64 = 15.;
+pub fn cut_off(w: &Word, next: Option<&Word>, levels: &Levels, room: &Room) -> bool {
+    if w.end - w.start < plausible_length(&w.text) * 0.8 {
+        return true;
+    }
+    if levels.rms.is_empty() || next.is_some_and(|n| n.start - w.end < CUT_OFF_PAUSE) {
+        return false;
+    }
+    let last = levels.db_at(levels.index(w.end - 0.03));
+    let after = levels.db_at(levels.index(w.end + 0.03));
+    last >= room.speech_db - 12. && after <= last - CUT_OFF_DROP_DB
+}
+/// A word cut off is followed by a pause at least this long (s): the
+/// speaker stopped.
+pub const CUT_OFF_PAUSE: f64 = 0.15;
+/// Words said twice on purpose, for emphasis ("very, very", "no, no").
+const DOUBLED: &[&str] = &["very", "really", "no", "yes", "yeah", "bye", "wow", "much", "many"];
+/// Which retake groups abandon a delivery (w250: agents stopped trusting
+/// a read that listed deliberate parallels as restarts). Kept: a delivery
+/// that is the repeated phrase and no more ("I, I", "it's been a, it's been
+/// a"), or one whose further words break off (the last cut off, or followed
+/// by a filler or a cue to start over). Set apart: a first saying that ran
+/// on and finished (a low-confidence repeat), a complete parallel phrase
+/// ("to little girls, to little kids", "the energy flow, the energy..."),
+/// laughter, a word doubled for emphasis ("very, very"), and one sentence
+/// said twice ("hi. Hi,"). Returns (restarts,
+/// repeats said on purpose).
+pub fn abandoned(groups: Vec<Retake>, words: &[Word], levels: &Levels, room: &Room) -> (Vec<Retake>, Vec<Retake>) {
+    let (mut kept, mut apart) = (vec![], vec![]);
+    let next_after = |i: usize| -> Option<&Word> {
+        let end = words[i].end;
+        words.iter().filter(|w| spoken(w) && w.start >= end - 1e-6).min_by(|a, b| a.start.total_cmp(&b.start))
+    };
+    for g in groups {
+        let phrase: Vec<String> = g.phrase.split_whitespace().map(token).filter(|t| !t.is_empty()).collect();
+        let on_purpose = !phrase.is_empty() && phrase.iter().all(|t| LAUGHS.contains(&t.as_str()) || (phrase.len() == 1 && DOUBLED.contains(&t.as_str())));
+        let gives_up = g.deliveries[..g.deliveries.len() - 1].iter().any(|d| {
+            let said: Vec<usize> = (d.from_word..=d.to_word.min(words.len().saturating_sub(1)))
+                .filter(|&i| spoken(&words[i]) && !is_filler(&token(&words[i].text)))
+                .collect();
+            let Some(&last) = said.last() else { return true };
+            // One sentence said twice: the first closes before the second.
+            if said.len() == phrase.len() && closes(&words[last].text) && phrase.len() <= 2 {
+                return false;
+            }
+            if said.len() <= phrase.len() {
+                return true;
+            }
+            // Its further words start the phrase's end over ("so what I
+            // what I started"): a restart inside it.
+            let tail: Vec<&String> = phrase.iter().rev().take(2).collect();
+            if said[phrase.len()..].iter().any(|&i| tail.contains(&&token(&words[i].text))) {
+                return true;
+            }
+            // A complete phrase the transcript closed ("to little girls,",
+            // "the energy flow,"): a parallel, not a restart.
+            if words[last].text.trim_end().ends_with([',', '.', '?', '!', ';', ':']) {
+                return false;
+            }
+            let then = next_after(d.to_word.min(words.len() - 1));
+            cut_off(&words[last], then, levels, room)
+                || then.is_some_and(|n| is_filler(&token(&n.text)))
+                || d.to_word != last && (last + 1..=d.to_word).any(|i| is_filler(&token(&words[i].text)))
+        });
+        if g.confidence == "low" || on_purpose || !gives_up {
+            apart.push(g);
+        } else {
+            kept.push(g);
+        }
+    }
+    (kept, apart)
+}
 /// For each retake group, the cuts of one saying up to the next that begin
 /// on the same word, matched on their sound (`read`: source seconds to
 /// sound at `PCM_RATE`).
@@ -1322,8 +1399,8 @@ pub fn pitch(pcm: &[f32], rate: f64, t: f64) -> Pitch {
         hz: (rate / lag as f64) as f32,
     }
 }
-/// A filler: written by the transcript, or heard as one (a held, voiced,
-/// level-pitched sound no word explains, or a short word drawn out that way).
+/// A filler: written by the transcript, or heard as one (a short word drawn
+/// out on one level pitch).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Filler {
@@ -1373,16 +1450,19 @@ fn hum(pcm: &[f32], rate: f64, a: f64, b: f64) -> (f64, Option<f64>, f64) {
 }
 /// Fillers by the transcript's words and by sound. `pcm` is the 16 kHz
 /// mono sound the levels were read from.
+/// A drawn-out word is followed by at least this pause (s) to be heard as a
+/// hesitation.
+pub const HESITATION_PAUSE: f64 = 0.15;
 /// Short words a held hesitation is often written as.
 const HESITANT: &[&str] = &[
     "a", "i", "the", "and", "so", "to", "er", "eh", "ah", "oh", "mm", "an", "but", "or",
 ];
 pub fn fillers(
     words: &[Word],
-    gaps: &[Gap],
     levels: &Levels,
     pcm: &[f32],
     rate: f64,
+    ear: Option<&[Word]>,
 ) -> Vec<Filler> {
     let level = |a: f64, b: f64| {
         let (x, y) = (levels.index(a), levels.index(b));
@@ -1411,8 +1491,20 @@ pub fn fillers(
         // A short word drawn out on one level pitch: an "uh" written as
         // "a" or "I", or a hesitation on "the". Only the words a hesitation
         // is heard as: never a number ("21") or a name drawn out.
+        // Never from its identity alone (w250: a slow read's "and", "the"
+        // and "or" were listed): the second ear must not hear the word
+        // itself there; it hears the hesitation instead, or nothing.
+        // And a hesitation stops the speech: a pause or a filler follows it
+        // (a slow read's "and" runs straight into the next word).
         let d = w.end - w.start;
-        if HESITANT.contains(&k.as_str()) && d >= 0.35 && !pcm.is_empty() {
+        let next = words[i + 1..].iter().find(|n| spoken(n));
+        let stops = next.is_none_or(|n| n.start - w.end >= HESITATION_PAUSE || is_filler(&token(&n.text)));
+        if HESITANT.contains(&k.as_str())
+            && d >= 0.35
+            && stops
+            && !pcm.is_empty()
+            && !ear.is_some_and(|e| crate::hesitation::ear_hears(e, w))
+        {
             let (voiced, hz, wander) = hum(pcm, rate, w.start, w.end);
             if voiced >= 0.7 && wander <= 2. {
                 out.push(Filler {
@@ -1429,72 +1521,11 @@ pub fn fillers(
             }
         }
     }
-    // Sound no word explains, held on one voiced, level pitch.
-    for (_, r, confidence, hz) in gap_hums(gaps, pcm, rate) {
-        out.push(Filler {
-            start: r.start,
-            end: r.end,
-            by: "sound",
-            text: None,
-            word: None,
-            confidence,
-            pitch_hz: hz.map(r2),
-            level_db: level(r.start, r.end),
-            note: None,
-        });
-    }
+    // Hesitations no word explains are put into the words first
+    // ([`crate::hesitation::heard_in_gaps`]), so each has a word here.
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
     out
 }
-/// Each run of sound in a gap held on one voiced, level pitch (a hesitation
-/// no word explains): the gap's index, the run, a confidence and its pitch.
-fn gap_hums(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<(usize, Run, f64, Option<f64>)> {
-    let mut out = vec![];
-    if pcm.is_empty() {
-        return out;
-    }
-    for (k, g) in gaps.iter().enumerate() {
-        for r in &g.sound.runs {
-            let d = r.end - r.start;
-            if !(0.12..=1.6).contains(&d) {
-                continue;
-            }
-            let (voiced, hz, wander) = hum(pcm, rate, r.start, r.end);
-            if voiced >= 0.5 && wander <= 3. {
-                out.push((k, *r, r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)), hz));
-            }
-        }
-    }
-    out
-}
-/// A hum heard in a gap is a filler said there (rather than music or a room
-/// sound) when it sits among the speech: between two words, in a gap no
-/// longer than a hesitation (a music bed's onset after a line, a held note
-/// in a b-roll interlude, sit in longer ones).
-pub const HEARD_FILLER_GAP: f64 = 3.;
-/// Fillers the speech model dropped (w248): a voiced, level hum in a gap
-/// between words, among the speech, as a word ("uh") at its sound, so a cut
-/// can name it by index like a filler the transcript wrote. `gaps` are the
-/// words' gaps (0.15 s or more, `gaps(words, …, 0.15)`); returns the new
-/// words in time order (put them into the words and sort).
-pub fn heard_filler_words(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<Word> {
-    let mut out: Vec<Word> = gap_hums(gaps, pcm, rate)
-        .into_iter()
-        .filter(|(k, _, confidence, _)| {
-            let g = &gaps[*k];
-            *confidence >= 0.5 && g.after_word.is_some() && g.before_word.is_some() && g.end - g.start <= HEARD_FILLER_GAP
-        })
-        .map(|(_, r, confidence, _)| Word {
-            text: "uh".into(),
-            start: r.start,
-            end: r.end,
-            confidence: Some(confidence),
-        })
-        .collect();
-    out.sort_by(|a, b| a.start.total_cmp(&b.start));
-    out
-}
-
 /// Where a cut edge can sit, given in composition seconds on a frame grid.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Placed {

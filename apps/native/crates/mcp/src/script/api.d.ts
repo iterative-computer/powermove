@@ -783,7 +783,7 @@ interface RestartChoice { won: RestartTry["alt"] | null; does: string | null; tr
 interface Dialogue {
   /** How many of `words` were recovered from holes in the transcript (read again on their own). */
   recoveredWords: number;
-  /** How many of `words` are fillers heard in a gap where the transcript wrote none (a level, voiced hum among the speech), put in as "uh". */
+  /** How many of `words` are fillers heard where the transcript wrote none (a held voiced sound the second ear hears as a hesitation, between words or where the transcript timed a word over it), put in as "uh". */
   heardFillers?: number;
   /** Words read again on their own sound (a dropped "n't", a word that looked misheard): what the transcript had, what is now in words, and why. */
   reheard?: { was: string; now: string; start: Seconds; end: Seconds; why: string }[];
@@ -803,16 +803,18 @@ interface Dialogue {
   gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; /** its sound was read again with no words in it: music, a bed, noise, not missed speech (tighten trims it as dead air) */ noSpeech?: boolean; sound: [Seconds, Seconds][] }[];
   /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
   holes: { start: Seconds; end: Seconds; words: Word[] }[];
-  /** Fillers, at the times they sound: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, a short word drawn out, or a short word whose sound is a level hum like this speaker's fillers: `note` says which word the transcript wrote). */
+  /** Fillers, at the times they sound: written by the transcript, or heard (a held voiced sound no word explains, put into `words` as "uh"; a short word drawn out on one pitch that the second ear doesn't hear as that word; or a short word whose sound is a level hum like this speaker's fillers: `note` says which). A real word is never a filler by its identity alone. */
   fillers: { start: Seconds; end: Seconds; by: "transcript" | "sound"; text: string | null; word: number | null; confidence: number; pitchHz: number | null; levelDb: number; note?: string }[];
   /** Fillers the aligner timed where they don't sound, moved onto their sound (a level, voiced hum between their neighbours; a neighbour whose time held it gives that part up): was, now, confidence, why. */
   relocated?: { word: number; text: string; was: [Seconds, Seconds]; now: [Seconds, Seconds]; confidence: number; note: string }[];
-  /** Phrases said again within about 12 s / 12 words (restart), single-word stumbles within 3 s, and the same word twice (repeat). Each delivery runs to where the next begins. Usually keep the last and cut the earlier ones; the choice is yours. */
+  /** Restarts: a phrase said again after an abandoned first delivery (the delivery is the phrase and no more, "I, I", "it's been a, it's been a"; or its further words break off: cut off, or followed by a filler), single-word stumbles within 3 s, and the same word twice. Complete parallels and repeats said on purpose are in `repeats`, not here. Each delivery runs to where the next begins. Usually keep the last and cut the earlier ones; the choice is yours. */
   retakes: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string; levelDb: number | null }[];
     /** Cuts of one delivery up to the next that both begin on `word`: `capable` when they match on their sound (r ≥ 0.6), so the cut gate joins them on that word even with no quiet between (`runsTogether`). */
     sameWord?: { deliveries: [number, number]; word: string; r: number; offset: Seconds; capable: boolean; runsTogether: boolean }[];
     /** The ways to cut the first delivery up to the second, in the order the gate tries them (RestartTry's alt), read from words and quiet alone: what each cuts (source seconds), what reads across the join, whether it keeps every word, and quiet at each edge. */
     candidates?: { alt: RestartTry["alt"]; does: string; cut: [Seconds, Seconds]; text: string; reads: string; keepsEveryWord: boolean; quiet?: [boolean, boolean] }[] }[];
+  /** Phrases said again on purpose, not restarts: a complete parallel ("to little girls, to little kids"), a first saying that ran on and finished, emphasis ("very, very"), laughter, one sentence said twice. Usually keep them all. Full read only. */
+  repeats?: { kind: string; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string }[] }[];
   /** Words a speaker says when abandoning a take ("let me start over", "sorry", "hold on"). */
   cues: { text: string; fromWord: number; toWord: number; start: Seconds; end: Seconds }[];
   /** The same list as `retakes` (the compact read's name), for a script; not returned twice. */
