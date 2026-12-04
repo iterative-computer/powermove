@@ -1843,6 +1843,21 @@ impl TextContext {
         // The style each word's `save()` restores: the box fill once the box
         // is drawn, else the canvas default, black.
         let mut restored = color::BLACK;
+        // Contrast protection: a dark plate behind the whole block.
+        if style.backplate > 0.0 {
+            let (px, py, radius) = pm_eval::captions::backplate_geometry(layout.size);
+            let path = rounded_rect(
+                -px,
+                -py,
+                block.x1 - block.x0 + 2.0 * px,
+                block.y1 - block.y0 + 2.0 * py,
+                radius,
+            );
+            let fill: Rgba = [0.0, 0.0, 0.0, style.backplate / 100.0];
+            if let Some(item) = fill_path(path, m0, fill, 1.0) {
+                scene.items.push(item);
+            }
+        }
         if style.boxed && style.box_opacity > 0.0 {
             // A rejected box color fills with the canvas default, black.
             let fill = hex_to_rgba(
@@ -1909,6 +1924,20 @@ impl TextContext {
                 let runs = fonts.text_runs(&content, &text, tracking);
                 let faces = run_faces(fonts, &runs, m);
                 let refs = run_refs(&runs, &faces);
+                // Contrast protection: a soft dark shadow, dropped a little.
+                if style.shadow > 0.0 {
+                    let (drop, sigma) =
+                        pm_eval::captions::shadow_geometry(style.shadow, layout.size);
+                    painter.fill_text(
+                        &mut scene.items,
+                        &refs,
+                        (x, y + drop),
+                        m,
+                        color::BLACK,
+                        state.alpha * 0.85,
+                        sigma * affine_max_scale(m),
+                    );
+                }
                 if stroke > 0.0 {
                     painter.stroke_text(
                         &mut scene.items,

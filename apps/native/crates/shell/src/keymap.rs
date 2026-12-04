@@ -430,6 +430,26 @@ mod tests {
                 .iter()
                 .any(|b| b.chord == "cmd+k" && b.command == "palette")
         );
+        // The pro presets' track-editing shortcuts.
+        assert_eq!(keys(&premiere, "timeline.toggleSnapping", json!([])), ["s"]);
+        assert_eq!(keys(&premiere, "timeline.moveTrackUp", json!([])), ["alt+up"]);
+        assert_eq!(
+            keys(&premiere, "timeline.moveTrackDown", json!([])),
+            ["alt+down"]
+        );
+        let resolve = effective(&Keymap {
+            preset: "davinci-resolve".into(),
+            bindings: vec![],
+        });
+        assert_eq!(keys(&resolve, "timeline.tool:split", json!([])), ["b"]);
+        assert_eq!(keys(&resolve, "timeline.toggleSnapping", json!([])), ["n"]);
+        assert_eq!(keys(&resolve, "timeline.fit", json!([])), ["shift+z"]);
+        assert_eq!(keys(&resolve, "fitView", json!([])), ["z"]);
+        assert_eq!(keys(&resolve, "timeline.moveTrackUp", json!([])), ["alt+up"]);
+        assert_eq!(
+            keys(&resolve, "timeline.moveTrackDown", json!([])),
+            ["alt+down"]
+        );
     }
 
     #[test]

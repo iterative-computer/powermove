@@ -286,7 +286,11 @@ impl McpSession {
             .to_owned();
         let mut args = args.clone();
         args.as_object_mut()?.remove("_waitMs");
-        Some(format!("{name}\n{fingerprint}\n{args}"))
+        // Who says what as corrected on the media (pm.media.assignSpeaker)
+        // is part of a transcription's answer (w262: a kept read went on
+        // naming the old speakers after every correction).
+        let assigned = if name == "transcribe_media" { document["assets"][asset]["speakers"].to_string() } else { String::new() };
+        Some(format!("{name}\n{fingerprint}\n{assigned}\n{args}"))
     }
 
     /// `pm.show(...)`: images the script hands back with its result, resolved

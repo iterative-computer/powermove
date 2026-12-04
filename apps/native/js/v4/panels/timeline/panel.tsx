@@ -1074,6 +1074,12 @@ const TimelineRow = memo(
               ? "metrics.property_row"
               : "metrics.track_row",
           ),
+          ...(row.kind === "track" && row.sectionStart
+            ? {
+                borderTopWidth: t("metrics.border"),
+                borderColor: t("colors.separator"),
+              }
+            : {}),
           ...(row.selected && focused
             ? {
                 background: t(
@@ -1112,10 +1118,15 @@ const TimelineRow = memo(
                 paddingLeft: t("metrics.gap"),
               }}
             >
-              <Disclosure row={row} send={send} />
+              <Disclosure row={row} send={send} lit={row.selected && focused} />
               <text
                 style={{
                   ...text,
+                  ...(row.selected && focused
+                    ? { color: t("colors.accent_text") }
+                    : row.empty
+                      ? { color: t("colors.muted") }
+                      : {}),
                   fontWeight: t("typography.medium_weight"),
                   fontVariantNumeric: "tabular-nums",
                   flexShrink: 0,
@@ -1127,7 +1138,11 @@ const TimelineRow = memo(
                 <text
                   title={row.summary}
                   style={{
-                    color: t("colors.secondary"),
+                    color: t(
+                      row.selected && focused
+                        ? "colors.accent_text"
+                        : "colors.secondary",
+                    ),
                     fontSize: t("typography.body"),
                     flexGrow: 1,
                     whiteSpace: "nowrap",
@@ -1147,8 +1162,43 @@ const TimelineRow = memo(
               }}
             >
               <Icon
+                id={`timeline:track-solo:${row.id}`}
+                label={row.solo ? "Unsolo Track" : "Solo Track"}
+                title={row.solo ? "Unsolo Track" : "Solo Track"}
+                symbol={row.solo ? "s.circle.fill" : "s.circle"}
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : row.solo
+                      ? "colors.accent"
+                      : undefined
+                }
+                active={row.solo === true}
+                disabled={row.empty === true}
+                tabIndex={-1}
+                send={send}
+                intent={{ type: "switch", id: row.id, name: "solo" }}
+              />
+              <Icon
                 id={`timeline:track-enable:${row.id}`}
-                label={row.accessibilityLabel}
+                label={
+                  row.audio
+                    ? row.enabled
+                      ? "Mute Track"
+                      : "Unmute Track"
+                    : row.enabled
+                      ? "Hide Track"
+                      : "Show Track"
+                }
+                title={
+                  row.audio
+                    ? row.enabled
+                      ? "Mute Track"
+                      : "Unmute Track"
+                    : row.enabled
+                      ? "Hide Track"
+                      : "Show Track"
+                }
                 symbol={
                   row.audio
                     ? row.enabled
@@ -1158,6 +1208,15 @@ const TimelineRow = memo(
                       ? "eye"
                       : "eye.slash"
                 }
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : !row.enabled
+                      ? "colors.muted"
+                      : undefined
+                }
+                active={!row.enabled}
+                disabled={row.empty === true}
                 tabIndex={-1}
                 send={send}
                 intent={{
@@ -1168,8 +1227,18 @@ const TimelineRow = memo(
               />
               <Icon
                 id={`timeline:track-lock:${row.id}`}
-                label="Toggle Lock"
+                label={row.locked ? "Unlock Track" : "Lock Track"}
+                title={row.locked ? "Unlock Track" : "Lock Track"}
                 symbol={row.locked ? "lock" : "lock.open"}
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : row.locked
+                      ? "colors.accent"
+                      : undefined
+                }
+                active={row.locked}
+                disabled={row.empty === true}
                 tabIndex={-1}
                 send={send}
                 intent={{ type: "switch", id: row.id, name: "lock" }}

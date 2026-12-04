@@ -18065,7 +18065,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "listeners": {},
       "parent": 13,
       "props": {
-        "label": "Edited the composition",
+        "label": "1 tool call",
         "role": "group",
         "style": {
           "display": "flex",
@@ -18096,7 +18096,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "props": {
         "aria-expanded": false,
         "id": "tools-live:tool-work",
-        "label": "Edited the composition",
+        "label": "Editing the composition",
         "metadata": {
           "hoverGroup": true,
           "hoverStyle": {
@@ -18213,7 +18213,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "listeners": {},
       "parent": 18,
       "props": {},
-      "text": "Edited the composition",
+      "text": "Editing the composition…",
       "type": "text",
     },
     "2": {

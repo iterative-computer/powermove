@@ -135,6 +135,30 @@ pub fn without_fillers(words: Vec<CaptionWord>) -> (Vec<CaptionWord>, Vec<String
             }
         }
         kept.push(w);
+        // A phrase restart ("it was it was", "I want to I want to"): the
+        // first saying of two or three words said again at once goes.
+        for n in [3, 2] {
+            let k = kept.len();
+            if k < 2 * n {
+                continue;
+            }
+            let (first, second) = (&kept[k - 2 * n..k - n], &kept[k - n..]);
+            let same = first.iter().zip(second).all(|(a, b)| !bare(&a.text).is_empty() && bare(&a.text) == bare(&b.text));
+            let joined = first.iter().chain(second).collect::<Vec<_>>().windows(2).all(|p| p[1].start - p[0].end < 0.6);
+            if same && joined && !first.iter().any(|w| w.text.ends_with(['.', '?', '!'])) {
+                let gone: Vec<CaptionWord> = kept.drain(k - 2 * n..k - n).collect();
+                // The restart's capital stays at a sentence's start.
+                if gone[0].text.chars().next().is_some_and(char::is_uppercase) {
+                    let w = &mut kept[k - 2 * n];
+                    let mut chars = w.text.chars();
+                    if let Some(c) = chars.next() {
+                        w.text = c.to_uppercase().chain(chars).collect();
+                    }
+                }
+                dropped.extend(gone.into_iter().map(|g| g.text));
+                break;
+            }
+        }
     }
     (kept, dropped)
 }
@@ -146,8 +170,19 @@ const PHRASE_OPENERS: &[&str] = &[
     "y", "o", "pero", "que", "porque", "cuando", "donde", "und", "aber", "oder", "weil", "dass", "wenn", "et", "mais",
     "ou", "parce", "quand",
 ];
+/// Words that lean on the word after them: a line or cue never reads well
+/// ending on one ("…at the Johnson Space Center. I / serve as…").
+const LEANERS: &[&str] = &[
+    "a", "an", "the", "i", "we", "you", "he", "she", "they", "it's", "i'm", "we're", "you're", "they're", "my", "your",
+    "our", "his", "her", "their", "its", "this", "these", "those", "to", "of", "in", "on", "at", "for", "with", "from",
+    "by", "into", "and", "but", "or", "nor", "so", "if", "because", "than", "as", "is", "was", "are", "were", "be",
+    "been", "has", "have", "had", "will", "would", "can", "could", "should", "not", "very", "el", "la", "los", "las",
+    "un", "una", "de", "del", "en", "y", "que", "der", "die", "das", "den", "dem", "ein", "eine", "und", "zu", "im",
+    "le", "les", "une", "des", "du", "et",
+];
 /// How well a break after word `i` reads (0 best): after a sentence, after a
-/// clause mark, before a phrase opener, at a pause, else mid-phrase.
+/// clause mark, before a phrase opener, at a pause, else mid-phrase; worst
+/// after a word that leans on the next.
 fn break_cost(words: &[CaptionWord], i: usize) -> f64 {
     let Some(w) = words.get(i) else { return 0. };
     let Some(next) = words.get(i + 1) else { return 0. };
@@ -163,6 +198,9 @@ fn break_cost(words: &[CaptionWord], i: usize) -> f64 {
     };
     if pause >= 0.25 {
         cost = (cost - 1.5).max(0.);
+    }
+    if cost > 1. && LEANERS.contains(&bare(&w.text).as_str()) {
+        cost += 4.;
     }
     cost
 }
@@ -200,7 +238,11 @@ pub fn lay_out(words: &[CaptionWord], max_chars: usize, max_lines: usize) -> Opt
                     let uneven = ((l as f64 - share) / max_chars as f64).powi(2) * 4.;
                     // A longer bottom line reads better than a longer top one.
                     let top_heavy = if end < n && l as f64 > share { 0.3 } else { 0. };
-                    let cost = before + if end < n { break_cost(words, end - 1) } else { 0. } + uneven + top_heavy;
+                    // A line that ends a sentence and starts the next with a
+                    // word or two ("…Space Center. I serve / as…").
+                    let orphan = end < n
+                        && words[start..end - 1].iter().rposition(|w| w.text.ends_with(['.', '?', '!', '…'])).is_some_and(|j| end - start - 1 - j <= 2);
+                    let cost = before + if end < n { break_cost(words, end - 1) } else { 0. } + uneven + top_heavy + if orphan { 3. } else { 0. };
                     if best[end][lines].is_none_or(|(c, _)| cost < c) {
                         best[end][lines] = Some((cost, start));
                     }
@@ -301,6 +343,16 @@ fn segment(words: &[CaptionWord], rules: &Rules) -> Vec<CaptionCue> {
                 break;
             }
             let held: f64 = chunk.windows(2).map(|p| (p[1].start - p[0].end - 0.3).max(0.)).sum();
+            // A sentence's last word or two cut off from it, or the next
+            // sentence's first word or two hung on the end ("…Space Center.
+            // I serve"): a fragment the reader has to carry across cues.
+            let ends = |w: &CaptionWord| w.text.ends_with(['.', '?', '!', '…']);
+            let orphan = chunk[..chunk.len() - 1]
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| ends(w))
+                .map(|(j, _)| (j + 1, chunk.len() - 1 - j))
+                .any(|(head, tail)| (head <= 2 && a > 0 && !ends(&words[a - 1]) && head < chunk.len()) || (tail <= 2 && b < n && !ends(&words[b - 1])));
             let spoken = words[b - 1].end - words[a].start;
             if !single && spoken > rules.max_duration {
                 break;
@@ -312,13 +364,26 @@ fn segment(words: &[CaptionWord], rules: &Rules) -> Vec<CaptionCue> {
                 break;
             };
             let Some((before, _)) = best[a] else { continue };
+            // Its lines as laid out: one that ends a sentence and starts
+            // the next with a word or two reads badly too.
+            let line_orphan = lines.iter().any(|l| {
+                let ws: Vec<&str> = l.split_whitespace().collect();
+                ws[..ws.len().saturating_sub(1)].iter().rposition(|w| w.ends_with(['.', '?', '!', '…'])).is_some_and(|j| ws.len() - 1 - j <= 2)
+            });
+            let orphan = orphan || line_orphan;
             let text = lines.join("\n");
             let chars = reading(&text);
             let shown = (reach(a, b) - words[a].start).max(spoken).max(1e-3);
             let cps = chars / shown;
-            let over = (cps - rules.max_cps).max(0.);
+            // Linear and bounded: speech faster than the rule can't be read
+            // slower by re-cutting it, only by breaking where a cue can
+            // stay up into a pause (squared, it split sentences mid-phrase
+            // to chase an unreachable rate, w262).
+            let over = (cps - rules.max_cps).clamp(0., 6.);
             let empty = 1. - (chars / room).min(1.);
-            let cost = before + break_cost(words, b - 1) * 1.5 + empty * empty * 3. + over * over * 0.5 + held * 6. + 0.8;
+            // Where it breaks counts most: a cue that ends a phrase early
+            // beats one filled to its room mid-phrase (w262).
+            let cost = before + break_cost(words, b - 1) * 2.5 + empty * empty * 1.5 + over * 0.6 + held * 6. + if orphan { 3. } else { 0. } + 0.8;
             if best[b].is_none_or(|(c, _)| cost < c) {
                 best[b] = Some((cost, a));
             }
@@ -345,7 +410,16 @@ fn segment(words: &[CaptionWord], rules: &Rules) -> Vec<CaptionCue> {
         let spoken_end = chunk[chunk.len() - 1].end.max(start + 0.04);
         let room_end = reach(a, b);
         let wanted = (start + rules.min_duration).max(start + reading(&text) / rules.max_cps).min(start + rules.max_duration);
+        // Never past the next cue's start (words a transcript overlaps by a
+        // few ms: w262 had a cue run 0.12 s into the next).
+        let next_start = words.get(b).map(|w| w.start);
         let end = spoken_end.max(wanted.min(room_end));
+        let end = match next_start {
+            // The gap gives way to the cue's own last word; only words that
+            // overlap the next cue's first are cut to its start.
+            Some(next) if end > next - rules.gap => end.min((next - rules.gap).max(spoken_end.min(next))).max(start + 0.04),
+            _ => end,
+        };
         out.push(CaptionCue {
             id: format!("d{}", k + 1),
             // On whole milliseconds, never cutting into a word.
@@ -556,6 +630,35 @@ mod tests {
         let (kept, _) = deliver(&[cue(words)], &Rules::default());
         assert!(kept[0].text.replace('\n', " ").starts_with("Um, so the the"));
         assert!(is_hesitation("Ummm.") && is_hesitation("hmm") && !is_hesitation("umbrella") && !is_hesitation("the"));
+    }
+
+    /// w262: a phrase restart goes with the fillers; no cue or line ends on
+    /// a word that leans on the next ("…Space Center. I / serve"), and a
+    /// cue never runs into the next when the transcript's words overlap.
+    #[test]
+    fn restarts_go_breaks_never_dangle_and_cues_never_overlap() {
+        let words = vec![w("So", 0., 0.2), w("it", 0.3, 0.4), w("was", 0.45, 0.6), w("it", 0.7, 0.8), w("was", 0.85, 1.0), w("pretty", 1.1, 1.4), w("neat.", 1.5, 1.9)];
+        let (out, report) = deliver(&[cue(words)], &Rules { drop_fillers: true, ..Rules::default() });
+        assert_eq!(out[0].text, "So it was pretty neat.");
+        assert_eq!(report.dropped, vec!["it", "was"]);
+        // A fast talker: one long sentence and the next opening on "I".
+        let fast = speech("Currently living here in Houston, I am a research pilot here at the Johnson Space Center. I serve as an instructor for the astronaut corps, so I have been here for about five years.", 0., 3.5);
+        let (out, _) = deliver(&[cue(fast)], &Rules::default());
+        let leans = ["a", "an", "the", "i", "for", "at", "as", "so", "and"];
+        for c in &out {
+            for line in c.text.lines() {
+                let last = line.split_whitespace().last().unwrap().trim_end_matches([',', '.']).to_lowercase();
+                assert!(!leans.contains(&last.as_str()) || line.ends_with(['.', ',']), "{:#?}", out.iter().map(|c| &c.text).collect::<Vec<_>>());
+            }
+        }
+        assert!(out.iter().any(|c| c.text.replace('\n', " ").ends_with("Johnson Space Center.")), "{:#?}", out.iter().map(|c| &c.text).collect::<Vec<_>>());
+        // Overlapping word times: the first cue ends before the second starts.
+        let a = vec![w("Think", 13.28, 13.5), w("of", 13.55, 13.6), w("space", 13.65, 14.0), w("as", 14.05, 14.1), w("empty.", 14.2, 15.0)];
+        let b = vec![w("We", 14.88, 15.1), w("have", 15.15, 15.4), w("winds.", 15.5, 16.0)];
+        let (out, _) = deliver(&[cue(a), cue(b)], &Rules::default());
+        for p in out.windows(2) {
+            assert!(p[0].end <= p[1].start + 1e-9, "{out:#?}");
+        }
     }
 
     #[test]

@@ -875,3 +875,68 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
   expect(actions).toEqual([{ type: "switch", id: "layer:headline", name: "lock" }]);
   await root.dispose();
 });
+
+test("track headers expose solo, mute/visibility, lock, and V/A section divider", async () => {
+  const { root } = recorder();
+  const actions: Intent[] = [];
+  const v1 = {
+    id: '["track","Video",0]',
+    kind: "track" as const,
+    track: "V1",
+    label: "V1",
+    accessibilityLabel: "V1",
+    depth: 0,
+    selected: false,
+    focused: false,
+    hovered: false,
+    locked: false,
+    audio: false,
+    enabled: true,
+    solo: false,
+    empty: false,
+    sectionStart: false,
+    canOpen: false,
+    expanded: false,
+  };
+  const a1 = {
+    ...v1,
+    id: '["track","Audio",0]',
+    track: "A1",
+    label: "A1",
+    accessibilityLabel: "A1",
+    audio: true,
+    enabled: false,
+    solo: true,
+    sectionStart: true,
+  };
+  await root.render(
+    <TimelinePanel
+      frame={frame({
+        mode: "Tracks",
+        window: { total: 2, first: 0, rows: [v1, a1] },
+      })}
+      send={(a) => actions.push(a)}
+    />,
+  );
+  // A1 carries the V/A section divider top border.
+  expect(byId(root, `timeline:row:${a1.id}`).props.style).toMatchObject({
+    borderTopWidth: { token: "metrics.border" },
+    borderColor: { token: "colors.separator" },
+  });
+  // Audio track header exposes Mute/Unmute, Solo/Unsolo, and Lock with exact intents.
+  const mute = byId(root, `timeline:track-enable:${a1.id}`);
+  const solo = byId(root, `timeline:track-solo:${a1.id}`);
+  const lock = byId(root, `timeline:track-lock:${a1.id}`);
+  expect(mute.props.label).toBe("Unmute Track");
+  expect(solo.props.label).toBe("Unsolo Track");
+  expect(lock.props.label).toBe("Lock Track");
+  await drive(root, `timeline:track-enable:${a1.id}`);
+  await drive(root, `timeline:track-solo:${a1.id}`);
+  await drive(root, `timeline:track-lock:${a1.id}`);
+  expect(actions).toEqual([
+    { type: "switch", id: a1.id, name: "mute" },
+    { type: "switch", id: a1.id, name: "solo" },
+    { type: "switch", id: a1.id, name: "lock" },
+  ]);
+  await root.dispose();
+});

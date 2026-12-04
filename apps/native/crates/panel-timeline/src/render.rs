@@ -839,7 +839,8 @@ impl Scene {
                                     hidden: !layer.visible,
                                     media: p.media(layer),
                                     audio: p.waveform(layer),
-                                    muted: layer.audio_muted,
+                                    muted: layer.audio_muted
+                                        || (layer.kind == "audio" && !layer.visible),
                                     level: level_of(layer),
                                     trim: None,
                                     missing_effect: layer.missing_effects.first().cloned(),
@@ -926,7 +927,7 @@ impl Scene {
                     hidden: !layer.visible,
                     media: p.media(layer),
                     audio: p.waveform(layer),
-                    muted: layer.audio_muted,
+                    muted: layer.audio_muted || (layer.kind == "audio" && !layer.visible),
                     level: level_of(layer),
                     trim: None,
                     missing_effect: layer.missing_effects.first().cloned(),
@@ -1383,6 +1384,18 @@ impl Scene {
         self.rows
             .get(self.tops.partition_point(|top| *top <= y).checked_sub(1)?)
             .map(std::sync::Arc::as_ref)
+    }
+    /// Every Tracks-mode lane row with its `(area, lane, top, bottom)` in
+    /// content-space points, in top-to-bottom display order.
+    pub fn track_bands(&self) -> Vec<(crate::tracks::Area, usize, f64, f64)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let (area, lane) = crate::v4::parse_track_row(&row.id)?;
+                Some((area, lane, self.tops[i], self.tops[i + 1]))
+            })
+            .collect()
     }
     /// Where media dropped at a content-space y joins the stack (v1.2.0's
     /// `mediaDropAt`): a new layer is always its own strip, so the pointer
@@ -2101,6 +2114,18 @@ impl Scene {
                 }
             }
             RowContent::Track { clips } => {
+                // One continuous line between the Video and Audio areas.
+                if i > 0 && row.id == "[\"track\",\"Audio\",0]" {
+                    let (edge, alpha) = t.line();
+                    let mut divider = Op::new(
+                        "track-area-divider",
+                        "rect",
+                        Rect::new(0., y, v.width, m.border as f64),
+                        edge,
+                    );
+                    divider.opacity = alpha as f64;
+                    ops.push(divider);
+                }
                 let first = self.track_ends[&row.id].partition_point(|end| *end < v.scroll_time);
                 let last = clips.partition_point(|clip| {
                     clip.from <= v.scroll_time + (v.width - v.layer_column) / v.pps

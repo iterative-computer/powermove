@@ -14,6 +14,7 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
         NATIVE_KEYS,
         [
             "keymap",
+            "studioExtensions",
             "openProjectsIn",
             "shareUsageData",
             "homeAeroliteOfferDismissed",
@@ -28,6 +29,7 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
     assert!(is_setting("shareUsageData"));
     assert!(is_setting("homeAeroliteOfferDismissed"));
     assert!(is_setting("keymap"));
+    assert!(is_setting("studioExtensions"));
     assert_eq!(parse_key("keymap"), Some(StoreKey::Static("keymap".into())));
     let keymap = parse(
         r#"{"preset":"premiere-pro","bindings":[{"command":"extendEdit","args":[],"keys":["e"]}]}"#,
