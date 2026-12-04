@@ -6114,12 +6114,14 @@
       const g = graphicsStyle(o);
       const at = o.at ?? fail("pm.text.stat(value, { at, … }): `at` is when it comes in (composition seconds), on the line that states it."), duration = o.duration ?? 5;
       const end = at + duration;
-      const vSize = Math.round(short * 0.075), kSize = Math.round(vSize * 0.3), lSize = Math.round(vSize * 0.38);
+      const vSize = Math.round(short * 0.075), kSize = Math.round(vSize * 0.3), lSize = Math.round(vSize * 0.4);
+      // Clear of the value's baseline and its figures' overshoot.
+      const labelGap = Math.round(vSize * 0.22);
       const pad = Math.round(vSize * 0.55);
       const kTrack = kSize * 0.12;
       const text = String(value);
       const plateW = Math.round(Math.min(W * 0.6, Math.max(textWidth(text, vSize, 700), o.kicker ? textWidth(o.kicker.toUpperCase(), kSize, 600, kTrack) : 0, o.label ? textWidth(o.label, lSize, 400) : 0) + pad * 2 + 6));
-      const plateH = Math.round(pad * 1.6 + (o.kicker ? kSize * 1.5 : 0) + vSize * 1.05 + (o.label ? lSize * 1.4 : 0));
+      const plateH = Math.round(pad * 1.6 + (o.kicker ? kSize * 1.5 : 0) + vSize * 1.05 + (o.label ? lSize * 1.4 + labelGap : 0));
       const margin = Math.round(short * 0.06);
       const place = o.place ?? "lowerLeft";
       const left = place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin;
@@ -6133,7 +6135,7 @@
       const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: `${name} · kicker`, start: at, duration, parent: plate, size: kSize, weight: 600, tracking: kTrack, color: g.accent, align: "left", x, y: (y += kSize) , ...font }) : null;
       if (kicker) y += kSize * 0.5;
       const val = await pm.text.add(text, { name: `${name} · value`, start: at, duration, parent: plate, size: vSize, weight: g.weight, color: g.color, align: "left", x, y: (y += vSize * 0.85), ...font });
-      const label = o.label ? await pm.text.add(o.label, { name: `${name} · label`, start: at, duration, parent: plate, size: lSize, weight: 400, color: g.muted, align: "left", x, y: (y += lSize * 1.45), ...font }) : null;
+      const label = o.label ? await pm.text.add(o.label, { name: `${name} · label`, start: at, duration, parent: plate, size: lSize, weight: 400, color: g.muted, align: "left", x, y: (y += lSize * 1.45 + labelGap), ...font }) : null;
       // In from the nearer side, out the same way.
       const off = place.endsWith("Right") ? W + 20 : place === "center" ? left : -plateW - 20;
       await edit([
@@ -6640,9 +6642,10 @@
         } catch { /* no transcript to read: the joins above stand */ }
         // A card over the speaker while they speak (w263, r08: an end card
         // hid the speaker's last 4.7 s of speech).
-        if (played?.length) {
+        const heard = (played?.words ?? []).filter((w) => !w.cut && String(w.text).trim());
+        if (heard.length) {
           try {
-            for (const f of await speechUnderCards(played)) add("graphic-over-speech", f.message, f.time, f.layers, f.measured, 0);
+            for (const f of await speechUnderCards(heard)) add("graphic-over-speech", f.message, f.time, f.layers, f.measured, 0);
           } catch { /* the layers could not be read: no finding */ }
         }
 
@@ -8158,7 +8161,10 @@
           const last = o.clip ? all.find((x) => x.id === o.clip) ?? fail(`No layer "${o.clip}".`) : media.sort((a, b) => b.end - a.end || a.index - b.index)[0];
           const editEnd = Math.max(0, ...media.map((x) => x.end));
           const trims = [];
-          if (last && Math.abs(editEnd - target) > 0.5 / fps) {
+          // Longer: the last picture runs on (or `clip` ripples). Shorter
+          // without a clip: the edit ends at the target, everything past it
+          // goes or stops there (below).
+          if (last && Math.abs(editEnd - target) > 0.5 / fps && (o.clip || target > editEnd)) {
             const delta = target - editEnd;
             if (o.clip && last.end < editEnd - 0.5 / fps) {
               // A clip inside the edit: rippled, so everything after it moves.
@@ -8199,6 +8205,7 @@
           const b = a && pics.find((y) => y.id !== a.id && meets(a, y));
           if (!a || !b) fail(`No picture cut at ${at} s: ljCut moves the sound at a cut between two clips (pm.cuts.list() gives the joins).`);
           const soundOf = (x, edge) => {
+            if (x.embeddedAudio && Math.abs((x.speed ?? 1) - 1) > 1e-6) fail(`pm.timeline.ljCut: ${x.name} plays at ${x.speed}× and a retimed clip's sound can't go onto its own layer yet; make the J or L cut first, then change its speed.`);
             if (x.embeddedAudio) return needId(video({ operation: "separate_audio", layerId: x.id }).audioId, "pm.timeline.ljCut");
             const s = strips().find((y) => y.type === "audio" && y.assetId === x.assetId && Math.abs((edge === "out" ? y.end : y.from) - at) < 0.5 / fps);
             return s?.id ?? fail(`${x.name} has no sound at the cut to move.`);
@@ -8226,7 +8233,10 @@
           return Object.keys(r).length ? r : undefined;
         },
         duplicate: async (clips, to) => {
-          const ids = call("edit_layer_strips", { operation: "duplicate", layerIds: [...clips], ...to }).layerIds;
+          // The strips planner's answer rides under `strips` (w263: read at
+          // the top, no duplicate ever returned its ids).
+          const r = call("edit_layer_strips", { operation: "duplicate", layerIds: [...clips], ...to });
+          const ids = r.strips?.layerIds ?? r.layerIds;
           if (!Array.isArray(ids)) fail("pm.timeline.duplicate did not return layer ids.");
           return ids;
         },
@@ -8687,6 +8697,7 @@
             return { at: Number(at.toFixed(4)), duration, how: "join overlap", clips: [A.id, B.id] };
           }
           // Longer: the sounds overlap on audio layers.
+          for (const x of [A, B]) if (x.type === "video" && Math.abs((x.speed ?? 1) - 1) > 1e-6) fail(`pm.audio.crossfade: ${x.name} plays at ${x.speed}×; a crossfade longer than 0.2 s puts each sound on its own layer, which a retimed clip can't do yet (0.2 s or less works).`);
           const own = (x) => (x.type === "audio" ? x.id : needId(video({ operation: "separate_audio", layerId: x.id }).audioId, "pm.audio.crossfade"));
           const sa = own(A), sb = own(B);
           const half = Math.round((duration / 2) * fps) / fps;
