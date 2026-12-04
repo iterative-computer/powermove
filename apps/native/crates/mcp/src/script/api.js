@@ -8363,8 +8363,9 @@
           if (args !== undefined && !Array.isArray(args)) fail(`pm.ui.act(${JSON.stringify(id)}, ${JSON.stringify(command)}, args): app command args are a list.`);
           return call("run_command", { command, ...(args ? { args: [...args] } : {}) });
         };
-        const write = (name, docks) => call("set_panel_layout", {
+        const write = (name, docks, extensions) => call("set_panel_layout", {
           name: String(name).slice(0, 80),
+          ...(Array.isArray(extensions) && extensions.length ? { extensions: [...extensions] } : {}),
           docks: docks.filter((d) => d.id === "center" || (d.panels ?? []).length).map((d) => ({
             id: d.id,
             ...(d.id !== "center" && typeof d.size === "number" ? { size: Math.min(720, Math.max(160, d.size)) } : {}),
@@ -8374,7 +8375,7 @@
         const place = async (id, placement) => {
           if (id === "workspace") {
             if (!isObj(placement) || !Array.isArray(placement.docks)) fail("pm.ui.place(\"workspace\", layout): pass { name?, docks } as pm.ui.read(\"workspace\") returns it.");
-            return write(placement.name ?? `${placement.workspace?.name ?? "Workspace"} (agent)`, placement.docks);
+            return write(placement.name ?? `${placement.workspace?.name ?? "Workspace"} (agent)`, placement.docks, placement.extensions);
           }
           if (placement === "open" || placement === "focus") return call("open_panel", { panelId: id });
           const l = layout();

@@ -2508,7 +2508,7 @@ impl Controller {
         let state = editor.read(cx);
         let (docks, name) =
             crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?;
-        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, cx))?;
+        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, vec![], cx))?;
         Ok(())
     }
 
@@ -2563,7 +2563,8 @@ impl Controller {
                             list.iter()
                                 .filter_map(|t| t.as_str().map(str::to_owned))
                                 .collect()
-                        })
+                        }),
+                    })
                 })
                 .collect::<Vec<_>>();
             self.host.borrow_mut().set_extension_toolbar_mods(&mods);

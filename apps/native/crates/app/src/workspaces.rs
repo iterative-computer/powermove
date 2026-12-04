@@ -77,6 +77,13 @@ impl Controller {
     /// workspace there (the kernel files it in `workspaces` and makes it the
     /// active one); a window without one writes the setting.
     pub fn write_workspace(&self, write: Write) {
+        if let Write::Active { before, after } = &write {
+            switch_studio(
+                &self.kernel,
+                pm_shell::workspace::extensions(before),
+                pm_shell::workspace::extensions(after),
+            );
+        }
         let ops = match write {
             Write::Active { before, after } => {
                 let (Some(expected), Some(next)) = (model(&before), model(&after)) else {
@@ -122,6 +129,30 @@ impl Controller {
             ops,
         }));
     }
+}
+
+/// A studio workspace's extensions follow it (`pm_kernel::state::switch_studio`):
+/// one state write, made again from the newer state when another window's
+/// write landed first. Off the main thread: the kernel answers there.
+fn switch_studio(kernel: &pm_kernel::KernelHandle, before: Vec<String>, after: Vec<String>) {
+    if before == after {
+        return;
+    }
+    let kernel = kernel.clone();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Some(tx) = pm_kernel::state::switch_studio(&kernel.state(), &before, &after)
+            else {
+                return;
+            };
+            match kernel.state_transaction(tx).wait() {
+                Some(Err(pm_kernel::KernelFailure::Storage(e)))
+                    if e == pm_kernel::state::STATE_CHANGED => {}
+                Some(Err(e)) => return eprintln!("studio: {e}"),
+                _ => return,
+            }
+        }
+    });
 }
 
 /// Window ▸ Panels ▸ Workspaces (S099): the workspaces, current one checked.

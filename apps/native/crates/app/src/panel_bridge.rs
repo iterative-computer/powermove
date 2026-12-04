@@ -459,13 +459,18 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
             Ok(json!({"build_id":id,"event":event,"accepted":true}))
         }
         "set_panel_layout" => {
-            target.with(cx, |_, editor, _, cx| {
+            target.with(cx, |c, editor, _, cx| {
                 let (docks, name) = layout_plan(args, |id| registered(editor, id, cx)).map_err(|error| Error::invalid(error.to_string()))?;
+                let studio = studio_extensions(args, &c.read(cx).kernel.state())?;
+                let note = if studio.is_empty() {
+                    "Saved as a new workspace and shown in this window. New projects use this workspace. Previous workspaces remain available in Window ▸ Workspace."
+                } else {
+                    "Saved as a new studio and shown in this window: its extensions are on while it is active. Choosing another workspace in Window ▸ Workspace turns off the ones it turned on."
+                };
                 let (id, name) = editor
-                    .update(cx, |e, cx| e.save_agent_layout(&name, docks, cx))
+                    .update(cx, |e, cx| e.save_agent_layout(&name, docks, studio, cx))
                     .map_err(|e| Error::invalid(e.to_string()))?;
-                Ok(json!({"workspaceId":id,"name":name,"historyId":null,
-                    "note":"Saved as a new workspace and shown in this window. New projects use this workspace. Previous workspaces remain available in Window ▸ Workspace.",
+                Ok(json!({"workspaceId":id,"name":name,"historyId":null,"note":note,
                     "layout":live_layout(editor, cx)}))
             })
         }
@@ -1161,6 +1166,23 @@ fn validate_workspace_docks(docks: &[layout::Dock]) -> anyhow::Result<()> {
         "Keep viewer in the center dock and include timeline."
     );
     Ok(())
+}
+
+/// A studio's `extensions`: installed extensions, each once.
+fn studio_extensions(args: &Value, state: &pm_kernel::state::StateSnapshot) -> Result<Vec<String>> {
+    let mut out: Vec<String> = vec![];
+    for id in args["extensions"].as_array().into_iter().flatten() {
+        let id = id.as_str().unwrap_or_default();
+        if !state.extensions.get(id).is_some_and(|e| e.installed) {
+            return Err(Error::invalid(format!(
+                "No installed extension \"{id}\": a studio turns on installed extensions (pm.ui.read(\"extensions\") lists them)."
+            )));
+        }
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// set_panel_layout's checks (main's `setPanelLayout`): the docks and name

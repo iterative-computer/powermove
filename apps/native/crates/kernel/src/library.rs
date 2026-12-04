@@ -85,8 +85,10 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// GitHub (onboarding or the star notice); `starNudge`: the star notice's
 /// export count and asks. `autoDownloadUpdates`: Settings › General ›
 /// Download Updates Automatically.
-pub const NATIVE_KEYS: [&str; 7] = [
+pub const NATIVE_KEYS: [&str; 8] = [
     "keymap",
+    // The extensions a studio workspace turned on (`state::switch_studio`).
+    "studioExtensions",
     "openProjectsIn",
     "shareUsageData",
     "homeAeroliteOfferDismissed",

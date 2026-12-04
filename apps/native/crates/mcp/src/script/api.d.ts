@@ -1198,8 +1198,8 @@ type PanelKey = "Enter" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "Ar
 type DockId = "left" | "center" | "right" | "bottom";
 /** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
-/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
-interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes; `extensions` (installed ids) makes it a studio that turns them on while it is active, only when the person asks for one. */
+interface WorkspaceLayout { name?: string; extensions?: string[]; workspace?: { id: string; name: string; extensions?: string[] }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
 type Keys = string | readonly string[];
 interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
 /** A panel control by its label or ref, the value to fill or select, the key to press. */
