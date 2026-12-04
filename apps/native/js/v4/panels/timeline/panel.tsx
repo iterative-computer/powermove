@@ -406,8 +406,8 @@ function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
   );
 }
 /** v1's head: the corner over the layer column, beside the ruler. Play and
- * the time lead; the graph switch (its options while shown, and Tracks'
- * snapping) sits at the column's edge. */
+ * the time lead; the graph switch (its options while shown) and the magnet
+ * (snapping, in both modes) sit at the column's edge. */
 function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
   if (f.view !== "DopeSheet") lastGraphView = f.view;
   const graph = f.view !== "DopeSheet";
@@ -492,6 +492,17 @@ function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
           square
           send={send}
           intent={{ type: "view", view: graph ? "DopeSheet" : lastGraphView }}
+        />
+        <Icon
+          id="timeline:snap"
+          label="Snapping"
+          title="Snapping"
+          symbol="magnet"
+          active={f.snapping}
+          primary
+          square
+          send={send}
+          intent={{ type: "snap" }}
         />
         {(f.shyLayers || f.hideShy) && (
           <Icon

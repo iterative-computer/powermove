@@ -98,13 +98,14 @@ test("one track-area focus stop, non-focusable rows, conditional graph menu and 
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
   // The tab row has tabs and their menus, then Layers / Tracks; the head over
-  // the layer column (play, time, graph switch), then the tracks.
+  // the layer column (play, time, graph switch, magnet), then the tracks.
   expect(focusIds(root, replay(commits).at(-1).focusOrder)).toEqual([
     "timeline:tab:launch",
     "P0-0:Layers",
     "timeline:play",
     "timeline:time",
     "timeline:graph",
+    "timeline:snap",
     "timeline:tracks",
   ]);
   await root.render(
@@ -242,20 +243,29 @@ test("header keeps the graph switch and only shows options when the graph is ope
   await root.dispose();
 });
 
-test("Tracks header has no Snapping button or reserved slot", async () => {
+test("the magnet sits beside the graph switch in both modes, lit while snapping", async () => {
   const { root } = recorder();
-  await root.render(
-    <TimelinePanel
-      frame={{ ...frame(), mode: "Tracks", shyLayers: true }}
-      send={() => {}}
-    />,
-  );
-  expect(byId(root, "timeline:snap")?.props.id).toBeUndefined();
-  const controls = byId(root, "timeline:graph").parent!;
-  expect(controls.children.map((node) => node.props.id)).toEqual([
-    "timeline:graph",
-    "timeline:hide-shy",
-  ]);
+  const actions: Intent[] = [];
+  for (const mode of ["Layers", "Tracks"] as const)
+    for (const snapping of [true, false]) {
+      await root.render(
+        <TimelinePanel
+          frame={{ ...frame(), mode, snapping, shyLayers: true }}
+          send={(a) => actions.push(a)}
+        />,
+      );
+      const controls = byId(root, "timeline:graph").parent!;
+      expect(controls.children.map((node) => node.props.id)).toEqual([
+        "timeline:graph",
+        "timeline:snap",
+        "timeline:hide-shy",
+      ]);
+      const magnet = byId(root, "timeline:snap")!;
+      expect(magnet.props["aria-pressed"]).toBe(snapping);
+      expect(magnet.props.metadata.requiredSymbol).toBe("magnet");
+      await drive(root, "timeline:snap");
+    }
+  expect(actions).toEqual(Array(4).fill({ type: "snap" }));
   await root.dispose();
 });
 

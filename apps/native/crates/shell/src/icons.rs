@@ -201,6 +201,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "wand.and.rays" | "wand.and.stars" => g(drawn!("wand")),
         "point.topleft.down.to.point.bottomright.curvepath" => g(drawn!("path")),
         "arrow.right.and.line.vertical.and.arrow.left" => g(drawn!("squeeze")),
+        // The timeline's snapping switch: Pierre has no magnet.
+        "magnet" => g(drawn!("magnet")),
         "captions.bubble" => g(pierre!("CommentFill")),
         // Layer kinds (rows, the Project panel).
         "film" => g(drawn!("film")),
@@ -455,6 +457,7 @@ mod tests {
         "wand.and.stars",
         "point.topleft.down.to.point.bottomright.curvepath",
         "arrow.right.and.line.vertical.and.arrow.left",
+        "magnet",
         "captions.bubble",
         "film",
         "film.stack",

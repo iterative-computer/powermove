@@ -24,7 +24,12 @@ pub mod vector;
 mod v4_actions;
 
 pub use behaviour::*;
-pub use client::{ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient};
+pub use client::{
+    ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient, snapping_setting,
+};
+/// The person's timeline snapping (the magnet), one setting for every
+/// project and both modes: absent or `true` snaps.
+pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
