@@ -1590,10 +1590,11 @@ impl Builtins {
         // Speech model downloads publish Settings › Transcription again, and
         // the Export sheet's encoder checks the sheet.
         crate::wakers::watch(&wake);
-        let (agent, carried) = match carry.map(AgentCarry::adopt) {
+        let (agent, carried): (Arc<agent_host::AgentLink>, _) = match carry.map(AgentCarry::adopt) {
             Some((link, state)) => (link, Some(state)),
             None => Default::default(),
         };
+        agent.set_wake(wake.clone());
         let broker = Arc::new(Broker {
             extensions: Default::default(),
             project: project.into(),
