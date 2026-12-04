@@ -415,7 +415,7 @@ fn every_option_and_field_a_skill_names_is_declared() {
                     let literal = &code[i + 1..end.min(code.len())];
                     // Free text (a reason, a name) is anything.
                     let key = plain.trim_end().strip_suffix(':').map(|h| h.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or(""));
-                    let after_key = key.is_some_and(|k| !["reason", "name", "summary", "subtitle", "ask", "id", "font", "color", "accent", "text"].contains(&k));
+                    let after_key = key.is_some_and(|k| !k.is_empty() && !["reason", "name", "summary", "subtitle", "ask", "id", "font", "color", "accent", "text"].contains(&k));
                     if after_key && ident(literal) {
                         checked += 1;
                         if !surface.contains(&format!("\"{literal}\"")) {

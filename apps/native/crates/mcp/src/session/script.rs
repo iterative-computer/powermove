@@ -2345,6 +2345,48 @@ mod tests {
         assert_eq!(turn("return pm.state.get('lines') ?? null;"), json!(["a", "b"]));
     }
 
+    /// w254: a caption house style saved once is the project's (and wins
+    /// over the person's); a bad style is refused; cinematic fades each cue
+    /// in and out (cues that butt stay up), and another look takes it off.
+    #[test]
+    fn a_house_style_is_saved_and_cinematic_fades_each_cue() {
+        let f = Fixture::new();
+        let profile = f.root.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        pm_agents::skills::install(&profile);
+        let mut session = f.session("project");
+        let script = "const before = pm.presets.saved();\n\
+            const user = pm.presets.save('caption', { preset: 'documentary', size: 36 });\n\
+            const project = pm.presets.save('caption', 'cinematic', { scope: 'project' });\n\
+            let bad = null; try { pm.presets.save('caption', { sizee: 3 }); } catch (e) { bad = String(e?.message ?? e); }\n\
+            const solid = await pm.layers.add('solid', { name: 'Picture', duration: 6 });\n\
+            const cap = await pm.captions.add([{ start: 0, end: 1.5, text: 'One' }, { start: 1.55, end: 3, text: 'two' }, { start: 4, end: 5, text: 'three' }]);\n\
+            await pm.captions.style(cap, 'cinematic');\n\
+            const keys = async () => ((await pm.layers.get(cap)).properties.find((p) => p.path === 'opacity')?.keyframes ?? []).map((k) => [Number(k.time.toFixed(3)), k.value]);\n\
+            const faded = await keys();\n\
+            await pm.captions.style(cap, 'classic');\n\
+            return { before, user, project, after: pm.presets.saved(), bad, faded, cleared: await keys(), presets: pm.presets.list('caption').map((p) => p.id) };";
+        let ran = session.call(script::TOOL, json!({ "script": script }));
+        assert_eq!(ran["isError"], false, "{ran}");
+        let r = result(&ran)["value"].clone();
+        assert_eq!(r["before"], json!({"project": null, "user": null, "uses": null}), "{r}");
+        assert_eq!(r["user"]["scope"], "user", "{r}");
+        assert_eq!(r["project"]["style"], "cinematic", "{r}");
+        assert_eq!(r["after"]["uses"], "project", "{r}");
+        assert_eq!(r["after"]["user"], json!({"preset": "documentary", "size": 36}), "{r}");
+        assert!(r["bad"].as_str().unwrap().contains("sizee is not a caption style key"), "{r}");
+        // In at 0, up across the butt at 1.5, out at 3; in and out again for 4–5.
+        assert_eq!(
+            r["faded"],
+            json!([[0.0, 0], [0.25, 100], [2.75, 100], [3.0, 0], [4.0, 0], [4.25, 100], [4.75, 100], [5.0, 0]]),
+            "{r}"
+        );
+        assert!(r["cleared"].as_array().unwrap().len() <= 1, "{r}");
+        for id in ["cinematic", "documentary"] {
+            assert!(r["presets"].as_array().unwrap().contains(&json!(id)), "{r}");
+        }
+    }
+
     /// Reading every skill at once comes in pages that fit a script's return
     /// (w224: reading the skills overflowed the 16 KB limit).
     #[test]
