@@ -368,7 +368,10 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
             registry.iter().any(|b| b.command == i.command
                 && (b.chord == i.chord && b.args == i.args
                     // A keyless row of a bound command (Layer ▸ Fill Frame beside ⌥⌘F's Fit to Frame).
-                    || i.chord.is_empty() && b.command == "frameLayers")),
+                    || i.chord.is_empty() && b.command == "frameLayers"))
+                // A keyless row of a command the default keys leave unbound
+                // (Move Clip Up a Track: ⌥↑ in the Premiere and Resolve presets).
+                || i.chord.is_empty() && !registry.iter().any(|b| b.command == i.command),
             "{} ({}) is not a W1 binding",
             i.label,
             i.chord
