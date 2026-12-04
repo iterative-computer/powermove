@@ -3033,7 +3033,8 @@ mod step_frame_tests {
         );
         choices.speech.push("cohere-transcribe-03-2026".into());
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        assert_eq!(frame.choices[3].status.as_deref(), Some("Queued"));
+        let cohere = frame.choices.iter().find(|c| c.id == "cohere-transcribe-03-2026").unwrap();
+        assert_eq!(cohere.status.as_deref(), Some("Queued"));
         assert_eq!(
             frame.note.as_deref(),
             Some(

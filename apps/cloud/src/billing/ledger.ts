@@ -85,8 +85,8 @@ export interface BillingState {
       paid plan, and not paused); and `paused` while a payment of it is refunded or disputed and a teammate hasn't
       resolved it. */
   extra: { remaining: number; usable: boolean; paused: boolean };
-  /** This period's plan credits used, by what used them (one pool): transcription, and inference (the rest of
-      `credits.used`, so the two add up to it). */
+  /** This period's plan credits used, by what used them (one pool): inference (its spend in whole credits, rounded
+      up) and transcription (the rest of `credits.used`, so the two add up to it). */
   usage: { inference: number; transcription: number };
 }
 
@@ -125,7 +125,9 @@ export async function billingState(db: Db, userId: string, unit: number | null, 
     shown = upTo;
   }
   const credits = balance && unit !== null ? displayCredits(balance, unit) : { included: 0, used: 0, remaining: 0 };
-  const transcription = unit === null ? 0 : Math.min(credits.used, Math.ceil(transcriptionNano / unit));
+  // Inference keeps its whole credits as before; transcription shows the rest of `used`.
+  const inferenceNano = rows.reduce((sum, row) => sum + Number(row.nano), 0) - transcriptionNano;
+  const transcription = unit === null ? 0 : credits.used - Math.min(credits.used, Math.ceil(inferenceNano / unit));
   return {
     plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents, interval: 'month' },
     status,
