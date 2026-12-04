@@ -109,6 +109,7 @@ fn cases() -> Vec<Case> {
                         feather: num(&p["feather"]),
                         shape: MaskShape::from_name(m["shape"].as_str().unwrap()),
                         mode: MaskMode::from_name(m["mode"].as_str().unwrap()),
+                        inverted: false,
                         path,
                     }
                 })

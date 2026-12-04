@@ -5228,3 +5228,20 @@ fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
     let text = refused.to_string();
     assert!(text.contains("pm.timeline.roughCut takes") && text.contains("tighten"), "{refused}");
 }
+
+/// pm.timeline.duplicate answers with the copy's id (w263: the strips
+/// planner's answer rides under `strips`, and every duplicate, the blurred
+/// fill behind a fitted shot among them, failed for want of it).
+#[test]
+fn a_duplicate_returns_its_copy() {
+    let f = Fixture::new();
+    let out = f.script(
+        &json!([]),
+        "const [copy] = await pm.timeline.duplicate([pm.ids.layer(\"clip\")], { at: 0 });\nconst l = (await pm.layers.list()).find((x) => x.id === copy);\nreturn { copy, start: l?.start ?? null, type: l?.type ?? null };",
+    );
+    let copy = out["copy"].as_str().unwrap_or_default();
+    assert!(copy.starts_with('L') && copy != "clip", "{out}");
+    assert_eq!(out["type"], "video", "{out}");
+    assert_eq!(num(&out["start"]), 0., "{out}");
+    assert_eq!(f.layers().len(), 2);
+}

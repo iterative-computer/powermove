@@ -47,8 +47,8 @@ pub fn apply(
                     let a = pixels[(y + pad) * w + x + pad];
                     let d = &mut alpha[y * width + x];
                     *d = match mask.mode {
-                        MaskMode::Add => a + *d * (1.0 - a),
                         MaskMode::Subtract => *d * (1.0 - a),
+                        _ => a + *d * (1.0 - a),
                     };
                 }
             }
@@ -95,9 +95,12 @@ pub fn apply(
                     } else {
                         if distance <= 0.0 { 1.0 } else { 0.0 }
                     };
+                    let covered = if mask.inverted { 1.0 - covered } else { covered };
                     a = match mask.mode {
                         MaskMode::Add => a.max(covered),
                         MaskMode::Subtract => a.min(1.0 - covered),
+                        MaskMode::Intersect => a.min(covered),
+                        MaskMode::Difference => (a - covered).abs(),
                     };
                 }
                 alpha[y * width + x] = a;

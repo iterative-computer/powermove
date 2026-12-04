@@ -229,6 +229,15 @@ pub fn catalog() -> &'static Value {
         }
         transition_fields(&mut value);
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
+        value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch"]);
+        value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
+        // A reparent keeps the layer's pose at `time` (w263: pm parents
+        // at the layer's start, not wherever the playhead is).
+        if let Some(fields) = value["commandFields"]["set_layer"].as_array_mut()
+            && !fields.iter().any(|f| f == "time")
+        {
+            fields.push(Value::String("time".into()));
+        }
         // Several videos in one project: a new or duplicated composition,
         // which compositionId then targets.
         value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);
