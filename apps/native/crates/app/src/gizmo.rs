@@ -257,6 +257,11 @@ pub trait Host: 'static {
     fn reveal_in_timeline(&self, _layer: &str, _cx: &mut App) {}
     fn playing(&self, cx: &App) -> bool;
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame>;
+    /// The actual native viewer view's rectangle in window points (parent of
+    /// `gizmo_layer`). Falls back to `GizmoSurface::bounds` in headless tests.
+    fn viewer_bounds(&self, _cx: &App) -> Option<Bounds<Pixels>> {
+        None
+    }
     fn tool(&self, cx: &App) -> Tool;
     /// Layer 2: forward pointer/wheel/key events to an active v4 extension tool.
     fn custom_tool_event(&self, _event: serde_json::Value, _cx: &mut App) -> bool {
@@ -1821,16 +1826,20 @@ impl GizmoSurface {
             marks.extend(studio_marks);
         }
         lines.truncate(pm_engine_service::OverlayGeometry::MAX_LINES);
-        // The composition's rectangle in the viewer view (the gizmo covers it).
+        // The composition's rectangle in the viewer view (parent of gizmo_layer).
+        // Use the authoritative native viewer rect when available so mounted
+        // viewer toolbars/slots or split panes never offset the Core Animation
+        // overlay relative to the Metal surface.
+        let view_bounds = self.host.viewer_bounds(cx).unwrap_or(self.bounds);
         let at = crate::gizmo_layer::Placement {
             origin: [
-                f64::from(f32::from(frame.origin.x - self.bounds.origin.x)),
-                f64::from(f32::from(frame.origin.y - self.bounds.origin.y)),
+                f64::from(f32::from(frame.origin.x - view_bounds.origin.x)),
+                f64::from(f32::from(frame.origin.y - view_bounds.origin.y)),
             ],
             size: [frame.size[0] * frame.scale, frame.size[1] * frame.scale],
             view: [
-                f64::from(f32::from(self.bounds.size.width)),
-                f64::from(f32::from(self.bounds.size.height)),
+                f64::from(f32::from(view_bounds.size.width)),
+                f64::from(f32::from(view_bounds.size.height)),
             ],
         };
         let depicts = match (self.drawn_step, self.depicts) {
@@ -4561,7 +4570,12 @@ impl Render for GizmoSurface {
                     {
                         let this = this.clone();
                         move |bounds, _, cx| {
-                            let _ = this.update(cx, |s, _| s.bounds = bounds);
+                            let _ = this.update(cx, |s, cx| {
+                                if s.bounds != bounds {
+                                    s.bounds = bounds;
+                                    s.draw(cx);
+                                }
+                            });
                         }
                     },
                     move |_, _, window, cx| {

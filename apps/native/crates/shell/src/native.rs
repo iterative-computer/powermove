@@ -3829,6 +3829,8 @@ impl Host {
         // Panels is out of the bar while hidden: only this brings it back.
         self.sync_panel_library();
         self.order_extension_toolbar();
+        // A hidden or shown Tools item gives the title its room back.
+        self.sync_tabs();
     }
 
     fn apply_toolbar_appearance(&self, item: &NSToolbarItem) {
@@ -6458,17 +6460,12 @@ impl Host {
             .convertRect_toView(self.tabs.bounds(), None)
             .origin
             .x;
-        let tools = self
-            ._toolbar
-            .items()
-            .to_vec()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools")
-            .and_then(|item| item.view())
-            .map_or(0., |view| view.frame().size.width);
-        let room = (TabLayout::room(self.window.frame().size.width, tools, leading, height)
-            - (home_width - height))
-            .max(0.);
+        let room = match self.centred_tools() {
+            Some(tools) => (TabLayout::room(self.window.frame().size.width, tools, leading, height)
+                - (home_width - height))
+                .max(0.),
+            None => self.title_room_without_tools(),
+        };
         // The strip redraws when a page opens, closes or shows as well.
         let mut marked = tabs.clone();
         marked.extend(page_cells.iter().map(|(number, i, title, selected)| Tab {
@@ -6897,20 +6894,15 @@ impl Host {
             .convertRect_toView(self.tabs.bounds(), None)
             .origin
             .x;
-        let tools = self
-            ._toolbar
-            .items()
-            .to_vec()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools")
-            .and_then(|item| item.view())
-            .map_or(0., |view| view.frame().size.width);
-        let room = (self.window.frame().size.width / 2.
-            - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
-            - leading.max(TAB_LEADING)
-            - height - home_width - 2. * TAB_GAP)
-            .max(TAB_MIN)
-            .floor();
+        let room = match self.centred_tools() {
+            Some(tools) => (self.window.frame().size.width / 2.
+                - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
+                - leading.max(TAB_LEADING)
+                - height - home_width - 2. * TAB_GAP)
+                .max(TAB_MIN)
+                .floor(),
+            None => self.title_room_without_tools(),
+        };
         let pages = self.pages.borrow().clone();
         // One project per window, no tabs (owner decision, 2026-11-14): the
         // bar names what the window shows. The project, with its state
@@ -7121,6 +7113,25 @@ impl Host {
         if self.is_fullscreen() {
             style_fullscreen_toolbar(&self.window, &self.tabs, &self.tokens, true);
         }
+    }
+    /// The width of the centred Tools item; `None` once an extension hides
+    /// it (`toolbar.modify("tools", { hidden: true })`), when the title is
+    /// no longer held left of the middle.
+    fn centred_tools(&self) -> Option<f64> {
+        let item = self
+            ._toolbar
+            .items()
+            .to_vec()
+            .into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools")
+            .filter(|item| !item.isHidden())?;
+        Some(item.view().map_or(0., |view| view.frame().size.width))
+    }
+    /// The title's width with no centred Tools to stop short of.
+    fn title_room_without_tools(&self) -> f64 {
+        (self.window.frame().size.width * 0.28)
+            .clamp(TAB_MIN, TAB_MAX)
+            .floor()
     }
     /// Home or a page shows over the project.
     fn aside(&self) -> bool {
