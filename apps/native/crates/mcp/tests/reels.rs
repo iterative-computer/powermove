@@ -172,6 +172,7 @@ impl pm_mcp::EngineHook for Heard {
             peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
+                spans: serde_json::Value::Null,
         })
     }
     fn waveform(

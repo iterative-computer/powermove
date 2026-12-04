@@ -290,8 +290,8 @@ declare namespace pm {
     function grade(clips: readonly LayerId[], options?: GradeOpts): Promise<Effect<"colorWheels">[]>;
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
-    /** Not yet built: luma percentiles and white balance of a layer at a time. */
-    const measure: NotYetBuilt<"pm.color.measure(layer, time): luma percentiles and white balance (w190)">;
+    /** Measure colour instead of eyeballing it: per frame, luma mean and percentiles (0–100), RGB means, white balance (rOverG, bOverG, `warmth` = ln((R/G)/(B/G)): + warm / − cool, `tint` + green / − magenta, read from near-neutral pixels when there are enough, and the `cast` that names it), black and white levels (0.5th / 99.5th luma percentile) with crushed and clipped shares, saturation, a 10-column waveform [p5, p50, p95] and a vectorscope summary; with several frames, their `mean`. Target "composition" (default) or a clip: the rendered frame, every grade applied (a clip: at its own times unless `at`/`span` say); an asset, a `{ path }` or `source: true`: the source frames before any effect. `region` [x0, y0, x1, y1] as fractions of the frame (e.g. a grey card or a face). Measure, adjust (pm.color.grade, Color Balance…), measure again until the numbers say neutral. */
+    function measure(target?: MediaSource | "composition", options?: ColorMeasureOptions): Promise<ColorMeasurement>;
     /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
     function lut(layer: LayerId, file: string, options?: Omit<EffectParams["applyColorLut"], "lut">): Promise<Effect<"applyColorLut">>;
   }
@@ -344,8 +344,15 @@ declare namespace pm {
     function corrections(): Promise<Replace>;
     /** Whether every cue fits the column, highlight and all, and the size it fits at. */
     function fit(layer: LayerId): Promise<CaptionFit>;
-    /** The captions as SRT or WebVTT text. */
+    /** The captions as SRT or WebVTT text. With options: re-cut by phrase to delivery rules (CaptionRules; e.g. 42 characters, 2 lines, 17–20 cps) and, with `path`, written to the export folder under that name ("Film.srt"); returns the text, the file and a report (longest line, cues over a rule). */
     function exportText(layer: LayerId, format: "srt" | "vtt"): Promise<string>;
+    function exportText(layer: LayerId, format: "srt" | "vtt", options: CaptionRules & { path?: string; replace?: boolean }): Promise<CaptionFile>;
+    /** The spoken sentences the captions hold ({ i, text, start, end }, composition seconds): translate each yourself, then pm.captions.translate. */
+    function sentences(layer: LayerId): Promise<{ i: number; text: string; start: Seconds; end: Seconds }[]>;
+    /** A subtitle layer in another language from your translations (one line per pm.captions.sentences entry, in order): each line re-timed to the speech it translates and cut to the rules; tagged `language` (sidecars name it Film.es.srt). */
+    function translate(layer: LayerId, language: string, lines: readonly string[], options?: CaptionRules & { name?: string; style?: CaptionStyleInput }): Promise<{ layer: LayerId; cues: number; report: CaptionReport }>;
+    /** Re-cut a layer's cues in place to delivery rules (burned-in subtitles to a spec). */
+    function segment(layer: LayerId, rules?: CaptionRules): Promise<{ cues: number; report: CaptionReport }>;
     namespace corrections {
       /** Take corrections out by their heard words: the transcript and later generates spell those words as heard again. */
       function remove(heard: string | readonly string[]): Promise<{ removed: string[]; corrections: Replace }>;
@@ -409,14 +416,16 @@ declare namespace pm {
     function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
     /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result). Rare transients take any limiting; the loudest 5% of the speech (`peakP95Db`, its 10 ms peaks) takes at most 4 dB, so speech reaches −14 and −16 LUFS at −1 dBTP. `reached` says whether the target was met; when not, `peakLimited` and a `note` say why and what to do. */
     function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
-    /** Even the voices of an interview or call: each speaker the dialogue read tells apart (Dialogue.speakers) comes to the mean of their speech levels (or `targetDb`), at most ±12 dB. A piece one person speaks gets one gain; a piece where the speaker changes gets a short ramp in the gap between turns (c.gain / c.audioGain keys). Then set loudness with mixLoudness. */
+    /** Even the voices of an interview or call: every line (one speaker's run) is measured (LUFS) and brought to `targetLufs` (default the speakers' mean), at most ±12 dB, with a short ramp in the gap where the voice changes (c.gain on audio clips, c.audioGain on video clips). Honours pm.media.assignSpeaker. Returns each line's level, gain and the mix re-measured there (`spreadLu` between speakers). Then set overall loudness with mixLoudness. */
     function evenSpeakers(clips: Clips, options?: EvenSpeakers): Promise<VoicesEvened>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
     /** Not yet built: constant-power audio crossfades between adjacent clips. */
     const crossfade: NotYetBuilt<"pm.audio.crossfade(a, b, duration): constant-power audio crossfade (not yet built)">;
-    /** Not yet built: tempo / beat detection (BPM and beat times) for music beds. */
-    const bpm: NotYetBuilt<"pm.audio.bpm(source): tempo and beat grid detection (not yet built)">;
+    /** Listen to music for its pulse (agents can't hear; this can): tempo with confidence and half/double-time alternatives, beat and downbeat (bar) times, meter, and onsets (hits, notes, accents) with their strength 0–1. Times are on the composition timeline for a clip (beats the clip doesn't play are left out), else the source's seconds. Cut on `beats` or `downbeats`; strong `onsets` (strength ≥ 0.5) are the hits. Under 0.5 `tempoConfidence` the sound has no steady pulse (speech, ambience). `tempo` prefers that BPM when the pulse is ambiguous. */
+    function beats(source: MediaSource, options?: { start?: Seconds; end?: Seconds; tempo?: number }): Promise<Beats>;
+    /** Line up two recordings of the same sound (two cameras of one take, a camera's scratch track and a separate recorder): cross-correlates their sound and returns `offset` (a sound at t in a is at t + offset in b, source seconds), `confidence` 0–1, `driftPpm` (one clock running fast) and, for two clips, `shift`: move b by it (b's start += shift) and they play in sync; for a clip and an asset, `bFrom`: where b's start goes on the timeline. Handles partial overlap; `search` limits the offsets tried (seconds); start/end limit a's window. Under 0.5 confidence there is no clear match. */
+    function align(a: MediaSource, b: MediaSource, options?: { search?: Seconds; start?: Seconds; end?: Seconds }): Promise<Alignment>;
   }
 
   // #topic look
@@ -675,7 +684,7 @@ interface Layer {
   hasAudio?: boolean;
 }
 /** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
-type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
 /** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";
@@ -695,12 +704,15 @@ interface LayerDetail extends Layer {
   /** Clips with sound: the clip's gain as set (1 = as recorded; tighten's eased voice steps and evened speakers show here), in dB, and its keys when it changes over the clip (composition seconds). Set it with pm.audio.set. */
   audio?: { gain: number; gainDb: number | null; keys?: { time: Seconds; gain: number; gainDb: number | null }[] };
 }
-interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean }
+/** `params`: each parameter as set now (a keyed one: its value at the playhead's read, named in `animated`). */
+interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean; params: { [param: string]: Json }; animated?: string[] }
 /** An effect on a layer, returned by pm.effects.add. */
 interface Effect<E extends EffectId> {
   readonly id: EffectInstanceId;
   readonly layer: LayerId;
   readonly effect: E;
+  /** Its parameters as set when read (pm.effects.get); a handle from add has none. */
+  readonly params?: { [param: string]: Json };
   /** Change parameters (static, or keyframes at `time`). */
   set(params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
   /** Keyframe one parameter. */
@@ -1010,6 +1022,10 @@ interface CaptionsResult { layer: LayerId; cues: number; /** whose saved house s
 interface ReelWord { word: number }
 interface ReelRange { /** source seconds, or { word } to start just before that word (the snap keeps it) */ start: Seconds | ReelWord; /** source seconds, or { word } to end just after that word (the snap keeps it) */ end: Seconds | ReelWord; name?: string; cuts?: readonly WordCut[]; /** false: exactly as given, not snapped to whole sentences */ snap?: boolean; /** false: this reel cuts no restart its cuts don't name */ restarts?: boolean }
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
+/** Subtitle delivery rules (defaults: 42 characters a line, 2 lines, 0.83–7 s, 20 characters a second). dropFillers takes out um/uh, stutters and cut-off words. */
+interface CaptionRules { maxCharsPerLine?: number; maxLines?: number; minDuration?: Seconds; maxDuration?: Seconds; maxCps?: number; dropFillers?: boolean; gap?: Seconds }
+interface CaptionReport { cues: number; longestLine: number; overLines: number; overCps: number; maxCps: number; short: number; long: number; dropped: number }
+interface CaptionFile { text: string; cues: number; path?: string; report?: CaptionReport; note?: string }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
 /** `fromEdit: true`: caption the edit as it plays (every piece's kept words from the dialogue read, in composition time; clips may be []); run it after the cuts, nothing to remap. `avoidInsets: false` leaves the captions where the style puts them instead of clear of a picture-in-picture inset. */
 /** heard → said */
@@ -1030,10 +1046,10 @@ interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];
 /** `targetDb`: the speech level every voice comes to (default: the mean of theirs). */
-interface EvenSpeakers { targetDb?: number }
-/** What pm.audio.evenSpeakers set: each speaker's measured level and gain, the clips it set and how many got ramps at speaker changes. */
-/** Each speaker's level where these clips play it and the gain that brings it to the speakers' mean; every turn of 0.4 s or more also comes to its speaker's level (by at most 6 dB), so a handoff never jumps. `turns`: speaker turns levelled. */
-interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; turns?: number; note?: string }
+/** targetLufs: the loudness every line comes to (default: the speakers' mean); targetDb is the same, kept for older scripts. */
+interface EvenSpeakers { targetLufs?: number; targetDb?: number }
+/** What pm.audio.evenSpeakers set. Each line (one speaker's run, split at long pauses) was measured (BS.1770 LUFS) and brought to `targetLufs` (a line under 1 s takes its speaker's gain; at most ±12 dB), with short ramps in the gaps between voices. Speakers follow the words' speaker as pm.media.assignSpeaker left it. `mixLufs` / `spreadLu`: the composition's mix read again per line and per speaker after the change. `clips`: pieces set; `keyed`: pieces given ramps. */
+interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelLufs: number | null; gainDb: number; talkSeconds: Seconds; mixLufs?: number | null }[]; lines: { speaker: number; start: Seconds; end: Seconds; text: string; levelLufs: number | null; gainDb: number | null; mixLufs: number | null }[]; targetLufs?: number; spreadLu?: number; clips: number; keyed: number; linesOmitted?: number; note?: string }
 /** pm.reframe.clips options. `shots`: shot changes in source seconds (default: found in the footage; false: one framing per piece); `graphics: false` ignores graphics that hold still over the media. */
 interface ReframeOpts { shots?: readonly Seconds[] | false; graphics?: boolean; /** false: one framing per shot, whatever text comes and goes in it */ text?: boolean }
 /** Each piece framed: its shot (source seconds), zoom past the fill, punch-in kept, whether a face was placed, each text block and graphic of its shot "in" (wholly in frame), "out" or "cut" (no framing kept it whole or out), and `follow` when keys follow a moving face. */
@@ -1063,7 +1079,66 @@ interface Reel { composition: CompositionId; name: string; /** the media range i
   failed?: true; error?: string }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
-type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
+/** An asset, a clip, or a file by absolute path (read without importing it; reads only: probe, waveform, loudness, look, beats, align). */
+type MediaSource = { asset: MediaId } | { clip: LayerId } | { path: string } | MediaId | LayerId | MediaAsset | Layer;
+interface ColorMeasureOptions { at?: Seconds | readonly Seconds[]; span?: [Seconds, Seconds]; count?: number; region?: [number, number, number, number]; source?: boolean }
+interface ColorFrame {
+  time: Seconds;
+  pixels: number;
+  luma: { mean: number; p1: number; p5: number; p25: number; p50: number; p75: number; p95: number; p99: number };
+  rgb: { r: number; g: number; b: number };
+  whiteBalance: { rOverG: number; bOverG: number; cast: string; warmth: number; tint: number; basis: string; neutralShare: number };
+  levels: { black: number; white: number; crushed: number; clipped: number };
+  saturation: { mean: number; p95: number };
+  waveform: [number, number, number][];
+  vectorscope: { meanCb: number; meanCr: number; castHueDeg: number; castChroma: number; chromaP50: number; chromaP95: number; hues: Record<string, number> };
+}
+interface ColorMeasurement {
+  of: "rendered composition" | "source frames";
+  frames: ColorFrame[];
+  /** Several frames: their means. */
+  mean?: { luma: number; lumaP50: number; black: number; white: number; warmth: number; tint: number; rOverG: number; bOverG: number; saturation: number };
+}
+interface Beats {
+  /** Beats per minute (from the beats found). */
+  tempo: number;
+  /** 0–1: how steady and clear the pulse is. */
+  tempoConfidence: number;
+  /** Other readings of the same pulse (half / double time) and their score against the chosen one (1 = as likely). */
+  alternatives: { tempo: number; score: number }[];
+  /** Beats per bar (3 or 4). */
+  meter: number;
+  beats: Seconds[];
+  /** Onset strength on each beat, 0–1. */
+  beatStrength: number[];
+  /** The first beat of each bar. */
+  downbeats: Seconds[];
+  /** 0–1: how clearly the bar's first beat stands out (low: treat downbeats as a guess). */
+  downbeatConfidence: number;
+  onsets: { time: Seconds; strength: number }[];
+  /** "composition" for a clip, else "source". */
+  timeBase: string;
+  window: { start: Seconds; end: Seconds };
+}
+interface Alignment {
+  /** A sound at t in a is at t + offset in b (each source's own seconds). */
+  offset: Seconds;
+  /** 0–1: how alike the two sound at that offset and how clearly it beats every other. */
+  confidence: number;
+  correlation: number;
+  /** The next best offset over a second away. */
+  runnerUp?: { offset: Seconds; correlation: number } | null;
+  /** How the offset changes along the take, parts per million (b's clock fast reads positive); null when too short to tell. */
+  driftPpm: number | null;
+  /** Where the two overlap, in a's source seconds. */
+  overlap: [Seconds, Seconds];
+  /** Each checked stretch: [a's time, its offset, its correlation]. */
+  windows: [Seconds, Seconds, number][];
+  /** Two clips: move b by this (b's start += shift) to play in sync with a. */
+  shift?: Seconds;
+  /** A clip and an asset: where b's start goes on the timeline. */
+  bFrom?: Seconds;
+}
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */

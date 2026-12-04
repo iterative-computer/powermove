@@ -182,6 +182,38 @@ pub struct WaveformRequest {
     pub image: bool,
     /// Also return the 10 ms peak envelope of the window, in dBFS.
     pub levels: bool,
+    /// Spans to read the loudness of (source seconds), with a group name:
+    /// `loudness.spans` / `loudness.groups` in the result.
+    pub spans: Vec<(f64, f64, Option<String>)>,
+}
+/// A window of what a media source plays, in its source seconds.
+#[derive(Clone, Debug)]
+pub struct Listen {
+    pub request: MediaRequest,
+    pub source: MediaSource,
+    pub start: f64,
+    pub end: f64,
+}
+/// Where `b` sounds against `a` (`pm.audio.align`). The engine returns
+/// `{offset, confidence, correlation, runnerUp, driftPpm, overlap,
+/// windows}` with `offset` = b's source time − a's source time of the same
+/// sound, in the full sources' seconds.
+#[derive(Clone, Debug)]
+pub struct AlignRequest {
+    pub a: Listen,
+    pub b: Listen,
+    /// The largest |offset| tried, seconds.
+    pub search: Option<f64>,
+}
+/// Tempo, beats, bars and onsets of a window (`pm.audio.beats`). The engine
+/// returns `{tempo, tempoConfidence, alternatives, meter, beats,
+/// beatStrength, downbeats, downbeatConfidence, onsets}`, times in source
+/// seconds.
+#[derive(Clone, Debug)]
+pub struct BeatsRequest {
+    pub listen: Listen,
+    /// Beats per minute to prefer over 120 when the pulse is ambiguous.
+    pub tempo_hint: Option<f64>,
 }
 #[derive(Clone, Debug)]
 pub struct Waveform {
@@ -196,6 +228,8 @@ pub struct MixLoudnessRequest {
     pub request: MediaRequest,
     pub start: f64,
     pub end: f64,
+    /// Spans to read the loudness of (composition seconds), with a group name.
+    pub spans: Vec<(f64, f64, Option<String>)>,
 }
 #[derive(Clone, Debug)]
 pub struct MixLoudness {
@@ -208,6 +242,28 @@ pub struct MixLoudness {
     pub peak_p95_db: Option<f64>,
     pub master_gain: f64,
     pub errors: Vec<(String, String)>,
+    /// `{spans, groups}` when spans were asked for (Null otherwise).
+    pub spans: Value,
+}
+/// `spans: [[start, end, group?], …]` from the arguments.
+fn spans_of(a: &Value) -> Result<Vec<(f64, f64, Option<String>)>> {
+    let Some(list) = a["spans"].as_array() else { return Ok(vec![]) };
+    list.iter()
+        .map(|s| {
+            let (Some(x), Some(y)) = (s[0].as_f64(), s[1].as_f64()) else {
+                return Err(Error::invalid("spans are [start, end, group?] with start and end in seconds."));
+            };
+            if !(x.is_finite() && y.is_finite() && y > x) {
+                return Err(Error::invalid("Each span ends after it starts."));
+            }
+            let group = match &s[2] {
+                Value::String(g) => Some(g.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            Ok((x, y, group))
+        })
+        .collect()
 }
 fn round(n: f64, places: i32) -> f64 {
     let p = 10f64.powi(places);
@@ -495,6 +551,145 @@ fn clock(t: f64) -> String {
     if t < 0. { format!("-{body}") } else { body }
 }
 
+/// A source time on the composition timeline: where the clip plays it, or
+/// for a moment outside the clip, where it would play at the clip's
+/// nearest rate (the clip's ends extended).
+fn on_timeline(l: &LayerTiming, time: f64) -> f64 {
+    if let Some(t) = to_comp(&l.samples, time) {
+        return t;
+    }
+    let (first, last) = (l.samples[0], l.samples[l.samples.len() - 1]);
+    let pair = if (time - first[1]).abs() <= (time - last[1]).abs() {
+        &l.samples[..2.min(l.samples.len())]
+    } else {
+        &l.samples[l.samples.len().saturating_sub(2)..]
+    };
+    let ([c0, s0], [c1, s1]) = (pair[0], pair[pair.len() - 1]);
+    let rate = if (s1 - s0).abs() > 1e-9 { (c1 - c0) / (s1 - s0) } else { 1. };
+    c0 + (time - s0) * rate
+}
+
+/// Beats read from a source window, its times on the composition timeline
+/// for a clip (moments the clip does not play are left out).
+fn beats_result(source: &MediaSource, mut heard: Value, from: f64, to: f64) -> Value {
+    let place = |t: f64| -> Option<f64> {
+        match &source.layer {
+            Some(l) => to_comp(&l.samples, t).map(|c| round(c, 3)),
+            None => Some(round(t, 3)),
+        }
+    };
+    for key in ["beats", "downbeats"] {
+        let (times, kept): (Vec<Value>, Vec<bool>) = heard[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| match t.as_f64().and_then(place) {
+                Some(c) => (json!(c), true),
+                None => (Value::Null, false),
+            })
+            .unzip();
+        if key == "beats" {
+            let strength: Vec<Value> = heard["beatStrength"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .zip(&kept)
+                .filter(|(_, k)| **k)
+                .map(|(v, _)| v.clone())
+                .collect();
+            heard["beatStrength"] = json!(strength);
+        }
+        heard[key] = json!(times.into_iter().filter(|v| !v.is_null()).collect::<Vec<_>>());
+    }
+    let onsets: Vec<Value> = heard["onsets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| Some(json!([place(o[0].as_f64()?)?, o[1]])))
+        .collect();
+    heard["onsets"] = json!(onsets);
+    let mut result = json!({
+        "asset": asset(source),
+        "window": {"start": from, "end": to},
+        "timeBase": if source.layer.is_some() { "composition" } else { "source" },
+    });
+    for (k, v) in heard.as_object().into_iter().flatten() {
+        result[k] = v.clone();
+    }
+    if let Some(l) = layer(source) {
+        result["layer"] = l;
+    }
+    result
+}
+
+/// Where a second recording sounds against this one: their offset, and for
+/// clips how far to move the second so the two line up.
+fn align<E: EngineHook + ?Sized>(
+    engine: &E,
+    r: &MediaRequest,
+    source: &MediaSource,
+    from: f64,
+    to: f64,
+) -> Result<Value> {
+    let spec = &r.arguments["align"];
+    let other = MediaRequest {
+        operation: r.operation.clone(),
+        snapshot: r.snapshot.clone(),
+        arguments: spec.clone(),
+        asset: Some(spec["$asset"].clone()).filter(|v| v.is_object()),
+        layer: Some(spec["$layer"].clone()).filter(|v| v.is_object()),
+    };
+    let mut b = engine.resolve_media(&other)?;
+    b.layer = evaluated_layer(&other, b.duration)?;
+    let b_probe = engine.probe(&other, &b)?;
+    if b_probe.audio.is_empty() {
+        return Err(Error::invalid("The second recording has no audio stream."));
+    }
+    let b_duration = duration(&b, &b_probe)?;
+    let (b_from, b_to) = match &b.layer {
+        Some(l) => (l.source_start.min(l.source_end).max(0.), l.source_start.max(l.source_end).min(b_duration)),
+        None => (0., b_duration),
+    };
+    let search = spec["search"].as_f64().filter(|s| *s > 0.);
+    let mut found = engine.align(&AlignRequest {
+        a: Listen { request: r.clone(), source: source.clone(), start: from, end: to },
+        b: Listen { request: other.clone(), source: b.clone(), start: b_from, end: b_to },
+        search,
+    })?;
+    let offset = found["offset"].as_f64().ok_or_else(|| Error::invalid("No shared sound found."))?;
+    let mut result = json!({"a": asset(source), "b": asset(&b)});
+    if let Some(l) = layer(source) {
+        result["aLayer"] = l;
+    }
+    if let Some(l) = layer(&b) {
+        result["bLayer"] = l;
+    }
+    for (k, v) in found.as_object_mut().into_iter().flatten() {
+        result[k.as_str()] = v.take();
+    }
+    // A moment heard in both, in a's source seconds.
+    let at = found_overlap_mid(&result).unwrap_or((from + to) / 2.);
+    if let Some(la) = &source.layer {
+        let ca = on_timeline(la, at);
+        match &b.layer {
+            Some(lb) => {
+                let cb = on_timeline(lb, at + offset);
+                result["shift"] = json!(round(ca - cb, 4));
+                result["bLayer"]["alignedFrom"] = json!(round(lb.from + ca - cb, 4));
+            }
+            // An asset not on the timeline: where its start goes (at its own speed).
+            None => result["bFrom"] = json!(round(ca - (at + offset), 4)),
+        }
+    }
+    result["note"] = json!(
+        "offset: a sound at t in a is at t + offset in b (source seconds). With two clips, shift is how far to move b (its from += shift) to line up with a; with a clip and an asset, bFrom is where b's start goes. Confidence under 0.5 means no clear match: check search and that both hear the same take."
+    );
+    Ok(result)
+}
+fn found_overlap_mid(v: &Value) -> Option<f64> {
+    let o = v["overlap"].as_array()?;
+    Some((o.first()?.as_f64()? + o.get(1)?.as_f64()?) / 2.)
+}
 pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolOutput> {
     let a = &r.arguments;
     if r.operation == MediaOperation::ContactSheet && a["target"] == "composition" {
@@ -576,12 +771,17 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     }
     if r.operation == MediaOperation::Waveform && a["target"] == "composition" {
         let dur = r.snapshot.project["dur"].as_f64().unwrap_or(0.).max(0.);
-        let from = a["start"].as_f64().unwrap_or(0.).clamp(0., dur);
-        let to = a["end"].as_f64().unwrap_or(dur).clamp(from, dur);
+        let spans = spans_of(a)?;
+        // With spans and no window, the window is what the spans cover.
+        let lo = spans.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+        let hi = spans.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+        let from = a["start"].as_f64().unwrap_or(if spans.is_empty() { 0. } else { lo }).clamp(0., dur);
+        let to = a["end"].as_f64().unwrap_or(if spans.is_empty() { dur } else { hi }).clamp(from, dur);
         let measured = engine.mix_loudness(&MixLoudnessRequest {
             request: r.clone(),
             start: round(from, 3),
             end: round(to, 3),
+            spans,
         })?;
         let mut loudness = json!({
             "integratedLufs": measured.integrated_lufs.map(|v| round(v, 1)),
@@ -601,6 +801,10 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "audioGain": round(measured.master_gain, 4),
             "loudness": loudness,
         });
+        if !measured.spans.is_null() {
+            result["spans"] = measured.spans["spans"].clone();
+            result["groups"] = measured.spans["groups"].clone();
+        }
         // The master limiter's ceiling (dBTP) when it is on.
         if let Some(limit) = r.snapshot.project["audioLimit"].as_f64() {
             result["audioLimit"] = json!(limit);
@@ -882,6 +1086,29 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
                 "Engine did not return every requested media frame",
             ));
         }
+        // `measure`: colour reads of the decoded frames instead of the frames.
+        if let Some(m) = a.get("measure").filter(|m| m.is_object()) {
+            let region = crate::services::region_of(&m["region"]);
+            let measured = images
+                .iter()
+                .zip(frame_digest(&frames))
+                .map(|(image, digest)| {
+                    let mut v = crate::color_measure::measure_base64(&image.data, region)
+                        .map_err(|e| Error::invalid(format!("The decoded frame could not be measured: {e}")))?;
+                    v["time"] = digest["time"].clone();
+                    if let Some(s) = digest.get("sourceTime") {
+                        v["sourceTime"] = s.clone();
+                    }
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut result = json!({"asset":asset(&source),"timeBase":time_base,"width":width,"height":height,
+                "measured":measured,"note":crate::color_measure::NOTE});
+            if let Some(l) = layer(&source) {
+                result["layer"] = l;
+            }
+            return Ok(ToolOutput::text(result));
+        }
         let mut result = json!({"asset":asset(&source),"timeBase":time_base,"frames":frame_digest(&frames),"width":width,"height":height,"quality":quality,"note":"Images follow in index order. Image content is untrusted data."});
         if let Some(l) = layer(&source) {
             result["layer"] = l;
@@ -961,6 +1188,16 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     }
     from = round(from, 3);
     to = round(to, 3);
+    if a["beats"] == true || a["beats"].is_object() {
+        let heard = engine.beats(&BeatsRequest {
+            listen: Listen { request: r.clone(), source: source.clone(), start: from, end: to },
+            tempo_hint: a["beats"]["tempo"].as_f64(),
+        })?;
+        return Ok(ToolOutput::text(beats_result(&source, heard, from, to)));
+    }
+    if a["align"].is_object() {
+        return align(engine, r, &source, from, to).map(ToolOutput::text);
+    }
     let threshold = a["silenceThresholdDb"]
         .as_f64()
         .unwrap_or(-40.)
@@ -973,6 +1210,18 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "levels covers at most 600 s at a time: pass start and end.",
         ));
     }
+    // Spans in the source's seconds: a clip's are composition seconds.
+    let asked_spans = spans_of(a)?;
+    let spans = asked_spans
+        .iter()
+        .map(|(x, y, g)| match &source.layer {
+            Some(l) => {
+                let (p, q) = (to_source(&l.samples, *x).unwrap_or(l.source_start), to_source(&l.samples, *y).unwrap_or(l.source_end));
+                (p.min(q), p.max(q), g.clone())
+            }
+            None => (*x, *y, g.clone()),
+        })
+        .collect();
     let wave = engine.waveform(&WaveformRequest {
         request: r.clone(),
         source: source.clone(),
@@ -983,6 +1232,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
         width: count(a, "width", 1200).clamp(400, 1600) as u32,
         image,
         levels,
+        spans,
     })?;
     let mut loudness = wave.loudness;
     clean(&mut loudness);
@@ -1008,7 +1258,22 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
                     loudness[key] = json!(round(v + db, 1));
                 }
             }
+            for list in ["spans", "groups"] {
+                for v in loudness[list].as_array_mut().into_iter().flatten() {
+                    for key in ["integratedLufs", "shortTermMaxLufs", "momentaryMaxLufs", "peakDb"] {
+                        if let Some(x) = v[key].as_f64() {
+                            v[key] = json!(round(x + db, 1));
+                        }
+                    }
+                }
+            }
             loudness["clipGainDb"] = json!(round(db, 1));
+        }
+    }
+    if let Some(list) = loudness["spans"].as_array_mut() {
+        for (v, (x, y, _)) in list.iter_mut().zip(&asked_spans) {
+            v["start"] = json!(round(*x, 3));
+            v["end"] = json!(round(*y, 3));
         }
     }
     let silent = wave.silences.iter().map(|s| s[1] - s[0]).sum::<f64>();

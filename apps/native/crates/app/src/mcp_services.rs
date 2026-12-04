@@ -1006,7 +1006,9 @@ fn sheet_options(
 ) -> Result<pm_promedia::export_panel::Options> {
     let mut asked = serde_json::Map::new();
     for (key, value) in [
-        ("format", json!(agent.format)),
+        // A still of either kind is the sheet's Still Frame (a jpeg is
+        // converted once written).
+        ("format", json!(if matches!(agent.format.as_str(), "png" | "jpeg") { "still" } else { agent.format.as_str() })),
         ("width", project["w"].clone()),
         ("height", project["h"].clone()),
         ("fps", project["fps"].clone()),
@@ -1044,29 +1046,147 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
         ))),
     }
 }
-/// The published name made safe for a file: with a unique suffix, or as
-/// given to replace the last export of it (`replace`).
-/// The export's file name: the name asked for as is when that file isn't
-/// there yet or `replace` (w242: agents' names came back with a suffix
-/// though nothing was in the way), else the name with a fresh suffix, so
-/// nothing already there is replaced.
-fn file_name(directory: &std::path::Path, name: &str, extension: &str, replace: bool) -> String {
-    let stem = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == ' ' {
-                c
+impl EngineJobs {
+    /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC through the
+    /// system's encoder), and with `stems` each track alone (its clips as
+    /// they play, gain, fades and keys applied; master and limiter off).
+    fn audio_export(
+        &self,
+        request: &VideoExportRequest,
+        published: &Arc<Published>,
+    ) -> Result<pm_mcp::services::VideoDelivered> {
+        const RATE: u32 = 48_000;
+        let project = &request.snapshot.project;
+        let options = &request.options;
+        let m4a = options.format == "m4a";
+        let work = project["work"]
+            .as_array()
+            .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
+            .filter(|(a, b)| b > a);
+        let (start, end) = match (options.range.as_str(), work) {
+            ("work", Some(span)) => span,
+            _ => (0., project["dur"].as_f64().unwrap_or(0.)),
+        };
+        if end <= start {
+            return Err(Error::invalid("The composition is empty: nothing to export."));
+        }
+        let comp_id = published.snapshot.render_comp();
+        let media = crate::media::for_session(
+            &published.snapshot,
+            &published.media,
+            published.path.as_deref(),
+            &crate::media::cache_root(&self.profile),
+        )
+        .map_err(failed)?;
+        let originals = media.catalog.originals;
+        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+        std::fs::create_dir_all(&request.directory)?;
+        let name = options
+            .name
+            .clone()
+            .or_else(|| project["name"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "Untitled".into());
+        let ext = if m4a { "m4a" } else { "wav" };
+        let kbps = options.bitrate_kbps.unwrap_or(256).clamp(64, 320);
+        let (first, last) = (
+            (start * f64::from(RATE)).round() as i64,
+            (end * f64::from(RATE)).round() as i64,
+        );
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let document = published.snapshot.document.clone();
+        // One file from one graph: a wav, or a wav made into AAC.
+        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
+            let wav = if m4a {
+                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
             } else {
-                '_'
+                out.to_path_buf()
+            };
+            let mut mixer = pm_audio::Mixer::new(
+                pm_audio::MixFormat::stereo(RATE),
+                document.clone(),
+                Arc::new(graph),
+                pm_eval::Evaluator::new(),
+                cache.clone(),
+            );
+            let mut writer = pm_audio::offline::WavWriter::new(
+                std::io::BufWriter::new(std::fs::File::create(&wav)?),
+                pm_audio::offline::PcmFormat::S24,
+                2,
+                RATE,
+            )
+            .map_err(failed)?;
+            pm_audio::offline::render(&mut mixer, first, last, 4096, |at, samples| writer.write(at, samples))
+                .map_err(failed)?;
+            let (_, _, clipped) = writer.finish().map_err(failed)?;
+            if m4a {
+                let made = std::process::Command::new("/usr/bin/afconvert")
+                    .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
+                    .arg(&wav)
+                    .arg(out)
+                    .output();
+                let _ = std::fs::remove_file(&wav);
+                match made {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => return Err(failed(format!("AAC encoding failed: {}", String::from_utf8_lossy(&o.stderr).trim()))),
+                    Err(e) => return Err(failed(format!("AAC encoding failed: {e}"))),
+                }
             }
-        })
-        .take(100)
-        .collect::<String>();
-    let exact = format!("{stem}.{extension}");
-    if replace || !directory.join(&exact).exists() {
-        return exact;
+            Ok(clipped)
+        };
+        let result = (|| -> Result<pm_mcp::services::VideoDelivered> {
+            let graph = pm_audio::MixGraph::build(&document, &comp_id, &mut pm_eval::Evaluator::new(), &cache, &resolver)
+                .map_err(failed)?;
+            let mut notes: Vec<String> = graph
+                .problems
+                .iter()
+                .map(|(layer, _, why)| format!("{layer} is silent in the file: {why}"))
+                .collect();
+            let mix = request.directory.join(pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace));
+            let clipped = write(graph.clone(), &mix)?;
+            if clipped > 0 {
+                notes.push(format!("{clipped} samples clipped: lower the mix or turn on the limiter (pm.audio.mixLoudness)."));
+            }
+            if options.stems {
+                let mut stems = vec![];
+                for strip in &graph.strips {
+                    let voices: Vec<_> = graph.voices.iter().filter(|v| &v.strip == strip).cloned().collect();
+                    if voices.is_empty() {
+                        continue;
+                    }
+                    let track = project["layers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|l| l["id"] == strip.as_str())
+                        .and_then(|l| l["name"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| voices[0].name.clone());
+                    let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
+                    let path = request.directory.join(pm_mcp::services::export_file_name(
+                        &request.directory,
+                        &format!("{name} - {track}"),
+                        ext,
+                        options.replace,
+                    ));
+                    write(alone, &path)?;
+                    stems.push(path.display().to_string());
+                }
+                notes.push(format!("Stems: {}", stems.join(" | ")));
+            }
+            Ok(pm_mcp::services::VideoDelivered {
+                path: mix,
+                size: None,
+                fps: None,
+                notes,
+                codec: Some(if m4a { format!("AAC {kbps} kb/s, 48 kHz stereo") } else { "WAV PCM 24-bit, 48 kHz stereo".into() }),
+                seconds: Some(end - start),
+                captions: None,
+                verified: None,
+            })
+        })();
+        cache.shutdown();
+        result
     }
-    format!("{stem}-{}.{extension}", pm_kernel::new_id("export"))
 }
 impl ExportChild for EngineJobs {
     fn video(&self, request: &VideoExportRequest) -> Result<pm_mcp::services::VideoDelivered> {
@@ -1084,14 +1204,34 @@ impl ExportChild for EngineJobs {
             None => self.published(frozen)?,
         };
         let project = &frozen.project;
+        if pm_mcp::services::AUDIO_FORMATS.contains(&request.options.format.as_str()) {
+            return self.audio_export(request, &published);
+        }
         let options = sheet_options(project, &request.options)?;
-        let time = project["time"].as_f64().unwrap_or(0.);
+        let time = request.options.at.unwrap_or_else(|| project["time"].as_f64().unwrap_or(0.));
         let plan = pm_builtins::delivery::plan(&published.snapshot, &options, time)
             .map_err(Error::invalid)?;
-        let settings = plan
+        let mut settings = plan
             .settings
             .clone()
             .ok_or_else(|| Error::invalid("Missing render settings"))?;
+        // A data rate asked for, or one that keeps the file under a size.
+        let compressed = matches!(
+            settings.format,
+            pm_protocol::priority::ExportFormat::H264 | pm_protocol::priority::ExportFormat::Hevc { .. } | pm_protocol::priority::ExportFormat::Webm { .. }
+        );
+        if compressed {
+            let seconds = plan.frames as f64 * f64::from(settings.frame_rate.den) / f64::from(settings.frame_rate.num).max(1.);
+            let sound_kbps = if settings.audio { 192. } else { 0. };
+            let sized = request.options.target_megabytes.map(|mb| {
+                // 4% for the container and the encoder's overshoot.
+                ((mb * 8000. / seconds.max(0.1)) * 0.96 - sound_kbps).max(150.) as u32
+            });
+            settings.delivery.bitrate_kbps = match (request.options.bitrate_kbps, sized) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
         // What the file is: the agent may have chosen its size and rate.
         let (settings_size, settings_rate) = (settings.size, settings.frame_rate);
         let codec_name = match &settings.format {
@@ -1151,10 +1291,19 @@ impl ExportChild for EngineJobs {
             .or_else(|| project["name"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "Untitled".into());
         let replace = request.options.replace;
-        let destination =
-            request
-                .directory
-                .join(file_name(&request.directory, &name, options.format.extension(), replace));
+        // A jpeg still is written as png beside it, then converted.
+        let jpeg = request.options.format == "jpeg";
+        let shown = pm_mcp::services::export_file_name(
+            &request.directory,
+            &name,
+            if jpeg { "jpg" } else { options.format.extension() },
+            replace,
+        );
+        let destination = request.directory.join(if jpeg {
+            format!(".{}.png", shown.trim_end_matches(".jpg"))
+        } else {
+            shown.clone()
+        });
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
@@ -1252,7 +1401,19 @@ impl ExportChild for EngineJobs {
         let size = (settings_size.width, settings_size.height);
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
-        let result = finished(handle).and_then(|(path, mut notes)| {
+        let result = finished(handle).and_then(|(path, notes)| {
+            if !jpeg {
+                return Ok((path, notes));
+            }
+            let picture = image::open(&path).map_err(failed)?.to_rgb8();
+            let out = request.directory.join(&shown);
+            let file = std::fs::File::create(&out)?;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92)
+                .encode_image(&picture)
+                .map_err(failed)?;
+            let _ = std::fs::remove_file(&path);
+            Ok((out, notes))
+        }).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
             // The file read back: its words heard against the edit's, every
             // cue against when its words are said and what the frames show
@@ -2363,6 +2524,83 @@ fn measured_audio(
     Ok(measured)
 }
 
+/// The loudness of each span of a measured programme (its 100 ms blocks
+/// from `origin` seconds, its peaks at `rate` per second, linear) and of each
+/// group of spans read together, as `{spans, groups}`.
+fn span_loudness(
+    blocks: &pm_audio::loudness::Blocks,
+    origin: f64,
+    peaks: &[f64],
+    rate: f64,
+    peak_key: &str,
+    spans: &[(f64, f64, Option<String>)],
+) -> Value {
+    let block = |t: f64, up: bool| -> usize {
+        let x = ((t - origin) * 10.).max(0.);
+        (if up { x.ceil() } else { x.floor() }) as usize
+    };
+    let peak = |a: f64, b: f64| -> f64 {
+        let lo = (((a - origin) * rate).floor().max(0.) as usize).min(peaks.len());
+        let hi = (((b - origin) * rate).ceil().max(0.) as usize).clamp(lo, peaks.len());
+        peaks[lo..hi].iter().copied().fold(0., f64::max)
+    };
+    let db = |v: Option<f64>| v.map(|x| (x * 10.).round() / 10.);
+    let peak_db = |p: f64| (p > 1e-9).then(|| (20. * p.log10() * 10.).round() / 10.);
+    let mut out = vec![];
+    let mut groups: Vec<(String, Vec<(usize, usize)>, f64, f64, usize)> = vec![];
+    for (a, b, g) in spans {
+        let range = (block(*a, false), block(*b, true));
+        let r = blocks.spans(&[range]);
+        let p = peak(*a, *b);
+        let mut v = json!({"start": a, "end": b, "integratedLufs": db(r.integrated), "shortTermMaxLufs": db(r.short_term_max),
+            "momentaryMaxLufs": db(r.momentary_max)});
+        v[peak_key] = json!(peak_db(p));
+        if let Some(g) = g {
+            v["group"] = json!(g);
+            match groups.iter_mut().find(|x| &x.0 == g) {
+                Some(x) => {
+                    x.1.push(range);
+                    x.2 += b - a;
+                    x.3 = x.3.max(p);
+                    x.4 += 1;
+                }
+                None => groups.push((g.clone(), vec![range], b - a, p, 1)),
+            }
+        }
+        out.push(v);
+    }
+    let groups: Vec<Value> = groups
+        .iter()
+        .map(|(g, ranges, seconds, p, n)| {
+            let r = blocks.spans(ranges);
+            let mut v = json!({"group": g, "spans": n, "seconds": (seconds * 100.).round() / 100., "integratedLufs": db(r.integrated),
+                "shortTermMaxLufs": db(r.short_term_max), "momentaryMaxLufs": db(r.momentary_max)});
+            v[peak_key] = json!(peak_db(*p));
+            v
+        })
+        .collect();
+    json!({"spans": out, "groups": groups})
+}
+/// The file a media request plays and the streams and timing its clip
+/// hears.
+fn heard(
+    jobs: &EngineJobs,
+    request: &MediaRequest,
+) -> Result<(PathBuf, Vec<Option<usize>>, pm_media::clip::ClipTiming)> {
+    let path = jobs.original(request)?;
+    let published = jobs.published(&request.snapshot)?;
+    let record = request
+        .asset
+        .as_ref()
+        .and_then(|asset| asset["id"].as_str())
+        .and_then(|id| published.snapshot.root()?.get("assets")?.get(id));
+    let streams = pm_audio::graph::selected_streams(record);
+    if streams.is_empty() {
+        return Err(Error::invalid("This media's audio streams are all off."));
+    }
+    Ok((path, streams, pm_audio::graph::clip_timing(record)))
+}
+
 impl EngineHook for EngineJobs {
     fn prepare_definitions(&self, project: &str, document: u64, revision: u64) -> Result<()> {
         let published = self
@@ -3093,6 +3331,67 @@ impl EngineHook for EngineJobs {
             completed: cells.len(),
         })
     }
+    /// Where b sounds against a: cross-correlation of their loudness
+    /// contours (`pm_audio::align`), at 1 ms.
+    fn align(&self, request: &pm_mcp::media_tools::AlignRequest) -> Result<Value> {
+        let contour = |l: &pm_mcp::media_tools::Listen| -> Result<(Vec<f32>, f64)> {
+            let (path, streams, timing) = heard(self, &l.request)?;
+            let levels = pm_audio::waveform::clip_levels(&path, &streams, timing, 1000.)
+                .map_err(|_| Error::invalid("This media has no audio."))?;
+            let at = |t: f64| ((t.max(0.) * levels.rate) as usize).min(levels.rms.len());
+            let rms = levels.rms[at(l.start)..at(l.end)].iter().map(|[x, y]| (x + y) / 2.).collect();
+            Ok((rms, levels.rate))
+        };
+        let ((a, rate), (b, b_rate)) = (contour(&request.a)?, contour(&request.b)?);
+        // Both at a's rate (rates differ by a hair across sample rates).
+        let b: Vec<f32> = if (b_rate - rate).abs() > 1e-6 {
+            (0..((b.len() as f64) * rate / b_rate) as usize)
+                .map(|i| b[((i as f64 * b_rate / rate) as usize).min(b.len() - 1)])
+                .collect()
+        } else {
+            b
+        };
+        let Some(found) = pm_audio::align::align(&a, &b, rate, request.search) else {
+            return Err(Error::invalid("The two recordings share too little sound to line up (each needs a few seconds of it)."));
+        };
+        let r = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+        // Offsets between the windows, back to the full sources' seconds.
+        let shift = request.b.start - request.a.start;
+        Ok(json!({
+            "offset": r(found.offset + shift, 4),
+            "confidence": r(found.confidence, 2),
+            "correlation": r(found.correlation, 3),
+            "runnerUp": found.runner_up.map(|(o, c)| json!({"offset": r(o + shift, 2), "correlation": r(c, 3)})),
+            "driftPpm": found.drift_ppm.map(|d| r(d, 1)),
+            "overlap": [r(found.overlap.0 + request.a.start, 3), r(found.overlap.1 + request.a.start, 3)],
+            "windows": found.windows.iter().map(|(t, o, c)| json!([r(t + request.a.start, 2), r(o + shift, 4), r(*c, 3)])).collect::<Vec<_>>(),
+        }))
+    }
+    /// Tempo, beats, bars and onsets of what the source plays
+    /// (`pm_audio::beats`), from its sound at about 11 kHz.
+    fn beats(&self, request: &pm_mcp::media_tools::BeatsRequest) -> Result<Value> {
+        let l = &request.listen;
+        if l.end - l.start > 1200. {
+            return Err(Error::invalid("Beats read at most 20 minutes at a time: pass start and end."));
+        }
+        let (path, streams, timing) = heard(self, &l.request)?;
+        let (samples, rate) = pm_audio::waveform::clip_mono(&path, &streams, timing, l.start, l.end, 11025.)
+            .map_err(|_| Error::invalid("This media has no audio."))?;
+        let b = pm_audio::beats::beats(&samples, rate, request.tempo_hint);
+        let r = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+        let at = |t: f64| r(t + l.start, 3);
+        Ok(json!({
+            "tempo": r(b.tempo, 2),
+            "tempoConfidence": r(b.tempo_confidence, 2),
+            "alternatives": b.alternatives.iter().map(|(bpm, s)| json!({"tempo": bpm, "score": s})).collect::<Vec<_>>(),
+            "meter": b.meter,
+            "beats": b.beats.iter().map(|t| at(*t)).collect::<Vec<_>>(),
+            "beatStrength": b.beat_strength,
+            "downbeats": b.downbeats.iter().map(|t| at(*t)).collect::<Vec<_>>(),
+            "downbeatConfidence": r(b.downbeat_confidence, 2),
+            "onsets": b.onsets.iter().map(|(t, s)| json!([at(*t), r(*s, 2)])).collect::<Vec<_>>(),
+        }))
+    }
     /// Loudness and silences of what the mix plays from the asset: its heard
     /// streams on its clip's timeline (`pm_audio::waveform::clip_envelope`).
     fn waveform(&self, request: &WaveformRequest) -> Result<Waveform> {
@@ -3160,6 +3459,11 @@ impl EngineHook for EngineJobs {
         if measured.integrated.is_none() {
             loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
         }
+        if !request.spans.is_empty() {
+            let read = span_loudness(blocks, 0., envelope, rate, "peakDb", &request.spans);
+            loudness["spans"] = read["spans"].clone();
+            loudness["groups"] = read["groups"].clone();
+        }
         // The peak envelope itself, dBFS per 10 ms (the loudest bucket in
         // each), for edge placement.
         let levels = request.levels.then(|| {
@@ -3226,6 +3530,7 @@ impl EngineHook for EngineJobs {
                     peak_p95_db: None,
                     master_gain,
                     errors: vec![],
+                    spans: Value::Null,
                 });
             }
             let mut errors: Vec<(String, String)> = graph
@@ -3241,7 +3546,13 @@ impl EngineHook for EngineJobs {
                 cache.clone(),
             );
             let measured = pm_audio::loudness::measure_mix(&mut mixer, first, end).map_err(failed)?;
-            errors.extend(measured.errors);
+            errors.extend(measured.errors.iter().cloned());
+            let spans = if request.spans.is_empty() {
+                Value::Null
+            } else {
+                let peaks: Vec<f64> = measured.peaks.iter().map(|p| f64::from(*p)).collect();
+                span_loudness(&measured.blocks, first as f64 / f64::from(RATE), &peaks, 100., "truePeakDb", &request.spans)
+            };
             Ok(pm_mcp::media_tools::MixLoudness {
                 integrated_lufs: measured.integrated_lufs,
                 loudness_range_lu: measured.loudness_range_lu,
@@ -3251,6 +3562,7 @@ impl EngineHook for EngineJobs {
                 peak_p95_db: measured.peak_p95_db,
                 master_gain,
                 errors,
+                spans,
             })
         })();
         cache.shutdown();
@@ -3527,6 +3839,12 @@ impl EngineJobs {
             .as_ref()
             .and_then(|asset| asset["id"].as_str())
             .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?;
+        // A file read by path (pm.look/measure/probe { path }): not in the project.
+        if asset.starts_with("file:")
+            && let Some(path) = request.asset.as_ref().and_then(|a| a["path"].as_str())
+        {
+            return Ok(PathBuf::from(path));
+        }
         let published = self.published(&request.snapshot)?;
         crate::media::for_session(
             &published.snapshot,
@@ -3747,14 +4065,13 @@ mod tests {
     #[test]
     fn an_agent_replaces_only_when_it_asks_to() {
         let dir = tempfile::tempdir().unwrap();
+        let file_name = pm_mcp::services::export_file_name;
         assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film.mp4");
         std::fs::write(dir.path().join("Film.mp4"), b"x").unwrap();
         assert_eq!(file_name(dir.path(), "Film", "mp4", true), "Film.mp4");
-        let fresh = file_name(dir.path(), "Film", "mp4", false);
-        assert!(
-            fresh.starts_with("Film-") && fresh.ends_with(".mp4"),
-            "{fresh}"
-        );
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film 2.mp4");
+        // Names are kept as asked (w262: "Ep. 3 — final" came back as Ep__3___final).
+        assert_eq!(file_name(dir.path(), "Ep. 3 — final", "mp4", false), "Ep. 3 — final.mp4");
         let parse = |args| {
             pm_mcp::services::VideoOptions::parse(&args)
                 .unwrap()
