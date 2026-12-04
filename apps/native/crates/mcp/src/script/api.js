@@ -2413,7 +2413,11 @@
         // Captions sit by the frame's top or bottom; text in the picture
         // (a badge, a shirt) that jitters isn't taken for them.
         const cy = (p.box[1] + p.box[3]) / 2;
-        const changing = ws.length >= 2 && (cy > 0.65 || cy < 0.25) && (Math.max(...ws) - Math.min(...ws) > 0.02 || Math.max(...xs) - Math.min(...xs) > 0.008);
+        // Centred subtitles anywhere in the frame (w263: a podcast card's
+        // cues sat mid-frame): each cue its own width on one centre.
+        const cs = exts.map((e) => (e[0] + e[1]) / 2);
+        const centred = ws.length >= 3 && Math.max(...ws) - Math.min(...ws) > 0.05 && Math.max(...cs) - Math.min(...cs) < 0.012;
+        const changing = ws.length >= 2 && (((cy > 0.65 || cy < 0.25) && (Math.max(...ws) - Math.min(...ws) > 0.02 || Math.max(...xs) - Math.min(...xs) > 0.008)) || centred);
         const box = changing ? [0, p.box[1], 1, p.box[3]] : p.box;
         return { box: [Math.max(0, box[0] - pad), Math.max(0, box[1] - pad), Math.min(1, box[2] + pad), Math.min(1, box[3] + pad)], share: p.seen.size / Math.max(1, frames.length), ...(changing ? { changing: true } : {}) };
       });
