@@ -606,6 +606,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -1441,6 +1478,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -2381,6 +2455,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -3296,6 +3407,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -4217,6 +4365,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -5129,6 +5314,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -6292,6 +6514,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -7281,6 +7540,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -8202,6 +8498,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -9532,6 +9865,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -10466,6 +10836,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -22340,6 +22747,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -23307,6 +23751,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -24254,6 +24735,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -25039,6 +25557,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
@@ -26144,6 +26699,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           },
                           "type": "button",
                         },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
+                          },
+                          "type": "button",
+                        },
                       ],
                       "props": {
                         "style": {
@@ -27086,6 +27678,43 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               },
                             },
                             "title": "Show Graph Editor (⇧F3)",
+                          },
+                          "type": "button",
+                        },
+                        {
+                          "props": {
+                            "aria-pressed": true,
+                            "data-pm-component": "toolbar-item",
+                            "id": "timeline:snap",
+                            "label": "Snapping",
+                            "metadata": {
+                              "designTodo": "T1",
+                              "requiredSymbol": "magnet",
+                            },
+                            "style": {
+                              "background": {
+                                "token": "colors.selected_fill",
+                              },
+                              "color": {
+                                "token": "colors.text",
+                              },
+                              "height": {
+                                "token": "metrics.hit",
+                              },
+                              "minHeight": {
+                                "token": "metrics.hit",
+                              },
+                              "minWidth": {
+                                "token": "metrics.hit",
+                              },
+                              "symbolSize": {
+                                "token": "metrics.symbol_panel",
+                              },
+                              "width": {
+                                "token": "metrics.hit",
+                              },
+                            },
+                            "title": "Snapping",
                           },
                           "type": "button",
                         },
