@@ -6009,7 +6009,7 @@ impl SurfaceView {
                 .map(str::to_owned);
         }
         Some(match &node.unit {
-            Some(unit) if !text.is_empty() => format!("{text} {unit}"),
+            Some(unit) if !text.is_empty() => pm_shell::text::with_unit(&text, unit),
             _ => text,
         })
     }
@@ -7092,7 +7092,7 @@ impl SurfaceView {
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
-                        .ml(px(t.space.hair))
+                        .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
                         .text_color(rgb(t.colors.muted))
                         .child(unit.clone()),
                 );
