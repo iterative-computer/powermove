@@ -657,7 +657,9 @@ fn align<E: EngineHook + ?Sized>(
         search,
     })?;
     let offset = found["offset"].as_f64().ok_or_else(|| Error::invalid("No shared sound found."))?;
-    let mut result = json!({"a": asset(source), "b": asset(&b)});
+    // Which two recordings, by name: their whole records are in list_media.
+    let brief = |s: &MediaSource| json!({"id": s.asset["id"], "name": s.asset["name"], "kind": s.asset["kind"]});
+    let mut result = json!({"a": brief(source), "b": brief(&b)});
     if let Some(l) = layer(source) {
         result["aLayer"] = l;
     }

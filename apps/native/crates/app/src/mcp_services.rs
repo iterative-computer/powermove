@@ -1161,6 +1161,14 @@ impl EngineJobs {
                         .and_then(|l| l["name"].as_str())
                         .map(str::to_owned)
                         .unwrap_or_else(|| voices[0].name.clone());
+                    // A clip named after its file ("recorder.wav") names
+                    // the stem without the extension.
+                    let track = match std::path::Path::new(&track).extension().and_then(|e| e.to_str()) {
+                        Some(e) if ["wav", "aif", "aiff", "mp3", "m4a", "aac", "flac", "caf", "mp4", "mov", "m4v", "mkv", "webm", "mxf"].contains(&e.to_ascii_lowercase().as_str()) => {
+                            track[..track.len() - e.len() - 1].to_owned()
+                        }
+                        _ => track,
+                    };
                     let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
                     let path = request.directory.join(pm_mcp::services::export_file_name(
                         &request.directory,
@@ -1222,10 +1230,16 @@ impl ExportChild for EngineJobs {
         );
         if compressed {
             let seconds = plan.frames as f64 * f64::from(settings.frame_rate.den) / f64::from(settings.frame_rate.num).max(1.);
-            let sound_kbps = if settings.audio { 192. } else { 0. };
+            // The sound's own rate: AAC at 128 kb/s a channel (stereo), a
+            // webm's 160 (w262: 192 assumed, a 20 MB copy came out 21.3).
+            let sound_kbps = match settings.format {
+                _ if !settings.audio => 0.,
+                pm_protocol::priority::ExportFormat::Webm { .. } => 160.,
+                _ => 256.,
+            };
             let sized = request.options.target_megabytes.map(|mb| {
-                // 4% for the container and the encoder's overshoot.
-                ((mb * 8000. / seconds.max(0.1)) * 0.96 - sound_kbps).max(150.) as u32
+                // 6% for the container and the encoder's overshoot.
+                ((mb * 8000. / seconds.max(0.1)) * 0.94 - sound_kbps).max(150.) as u32
             });
             settings.delivery.bitrate_kbps = match (request.options.bitrate_kbps, sized) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -1238,6 +1252,8 @@ impl ExportChild for EngineJobs {
             pm_protocol::priority::ExportFormat::ProRes { profile } => format!("ProRes {profile:?}"),
             pm_protocol::priority::ExportFormat::H264 => "H.264".to_owned(),
             pm_protocol::priority::ExportFormat::Hevc { ten_bit, .. } => format!("HEVC {}-bit", if *ten_bit { 10 } else { 8 }),
+            _ if request.options.format == "jpeg" => "JPEG".to_owned(),
+            _ if request.options.format == "png" => "PNG".to_owned(),
             other => format!("{other:?}"),
         };
         // The captions the file should show, read back once it is written
@@ -2598,7 +2614,14 @@ fn heard(
     if streams.is_empty() {
         return Err(Error::invalid("This media's audio streams are all off."));
     }
-    Ok((path, streams, pm_audio::graph::clip_timing(record)))
+    // A file read by path is heard as it would play once imported (w262:
+    // a camera whose picture starts a frame after its sound aligned a frame
+    // apart by path and by asset).
+    let timing = match record {
+        Some(_) => pm_audio::graph::clip_timing(record),
+        None => pm_media::clip::ClipTiming::of_asset(Some(pm_media::clip::ClipTiming::imported() as f64)),
+    };
+    Ok((path, streams, timing))
 }
 
 impl EngineHook for EngineJobs {
