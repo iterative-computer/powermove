@@ -430,7 +430,7 @@ mod tests {
                 .iter()
                 .any(|b| b.chord == "cmd+k" && b.command == "palette")
         );
-        // Premiere Pro and DaVinci Resolve track-editing shortcuts.
+        // The pro presets' track-editing shortcuts.
         assert_eq!(keys(&premiere, "timeline.toggleSnapping", json!([])), ["s"]);
         assert_eq!(keys(&premiere, "timeline.moveTrackUp", json!([])), ["alt+up"]);
         assert_eq!(

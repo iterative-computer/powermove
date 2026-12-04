@@ -2114,7 +2114,7 @@ impl Scene {
                 }
             }
             RowContent::Track { clips } => {
-                // Continuous Video / Audio horizon divider (Premiere / Resolve).
+                // One continuous line between the Video and Audio areas.
                 if i > 0 && row.id == "[\"track\",\"Audio\",0]" {
                     let (edge, alpha) = t.line();
                     let mut divider = Op::new(
