@@ -456,6 +456,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "Move to Group",
             "Link Layers",
+            "Transform",
             "Timing",
             "-",
             "Hide",
@@ -477,17 +478,17 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Split at Playhead",
             "Trim In to Playhead",
             "Trim Out to Playhead",
-            "Fit to Composition"
+            "Fit Duration to Composition"
         ]
     );
-    // Outside the layer's time only Fit to Composition has something to do.
+    // Outside the layer's time only Fit Duration to Composition has something to do.
     assert_eq!(
         child_labels(&menu(&desk, "a", 6.), "Timing"),
         [
             "(Split at Playhead)",
             "(Trim In to Playhead)",
             "(Trim Out to Playhead)",
-            "Fit to Composition"
+            "Fit Duration to Composition"
         ]
     );
     // A parent can be any layer that would not make a cycle; never itself.
@@ -559,6 +560,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "(Move to Group)",
             "(Link Layers)",
+            "(Transform)",
             "(Timing)",
             "-",
             "(Hide)",
@@ -757,8 +759,8 @@ fn layer_menu_rows_change_the_project_as_the_shipped_app_did_with_one_undo_each(
     desk.select(&["a"]);
     step(
         "a",
-        &["Timing", "Fit to Composition"],
-        "Fit to Composition",
+        &["Timing", "Fit Duration to Composition"],
+        "Fit Duration to Composition",
         &|| {
             assert_eq!(
                 (number("a", "from"), number("a", "dur")),
@@ -766,6 +768,7 @@ fn layer_menu_rows_change_the_project_as_the_shipped_app_did_with_one_undo_each(
             );
         },
     );
+    step("a", &["Transform", "Fill Frame"], "Fill Frame", &|| {});
     step("a", &["Link Layers", "b"], "Parent Layers", &|| {
         assert_eq!(text("a", "parent").as_deref(), Some("b"));
     });

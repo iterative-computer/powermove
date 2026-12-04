@@ -183,7 +183,7 @@ declare namespace pm {
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
     /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. A solid's or shape's c.w, c.h and c.radius animate like any property (pm.keyframes.set), so a bar can grow without stretching its corners. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
-    /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    /** Name, timing, visibility, lock, blend mode, parent, 3D, fit in the frame… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
     function set(ids: LayerId | readonly LayerId[], patch: LayerPatch, options?: { preserveHandEdits?: boolean }): Promise<void>;
     /** Delete layers (no ripple; use pm.timeline.closeGap or cut for that). */
     function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
@@ -846,8 +846,14 @@ type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precom
 /** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */
 interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number;
   /** Moves with this layer from now on; it shows where its own position puts it (composition pixels) at its start, as pm.layers.set({ parent }) keeps it. Parent before animating the parent. */
-  parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
+  parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean };
+  /** Placed in the frame once made, as pm.layers.set({ fit }) places it. */
+  fit?: FrameFit }
+/** Layer ▸ Transform: "frame" scales the picture (what shows of it, uniformly, flips kept) so all of it is in the frame, "fill" so it covers the frame, "centre" keeps its size; each centres it. Scale and position change, keyed at the playhead when animated; rotation and anchor stay. "none" does nothing. */
+type FrameFit = "frame" | "fill" | "centre" | "none";
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+  /** Place the picture in the composition frame: a 720×1280 clip in a 1920×1080 frame is 607.5×1080 with "frame", 1920×3413 with "fill", centred either way. */
+  fit?: FrameFit;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
   parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null;
   /** What a clip's sound carries (null clears): the Audio panel's quick fixes follow it. */

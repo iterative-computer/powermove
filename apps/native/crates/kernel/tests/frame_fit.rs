@@ -46,10 +46,14 @@ fn store() -> DocumentStore {
         ),
         media("child", "image", 1000., 500., &transform(0., 0., 100., 100., 0.), r#""half""#),
         media("turned", "image", 1000., 500., &transform(200., 200., 100., 100., 30.), "null"),
+        // An agent's insert: the box is the frame, the picture contained.
+        media("boxed", "video", 1920., 1080., &transform(960., 540., 100., 100., 0.), "null")
+            .replace(r#""fit":"cover""#, r#""fit":"contain""#),
     ];
     let assets = ["phone", "uhd", "flipped", "child", "turned"]
         .map(|id| format!(r#""a-{id}":{{"id":"a-{id}","kind":"video","name":"{id}.mov","dur":10}}"#))
-        .join(",");
+        .join(",")
+        + r#","a-boxed":{"id":"a-boxed","kind":"video","name":"boxed.mov","dur":10,"w":720,"h":1280}"#;
     let project = format!(
         r##"{{"id":"P","name":"Fit","compId":"C1","compName":"Main","w":1920,"h":1080,"fps":30,"dur":10,
         "bg":"#000000","assets":{{{assets}}},"layers":[{}]}}"##,
@@ -171,4 +175,20 @@ fn a_selection_fits_in_one_step_through_parents_and_flips() {
     let b = drawn(&s, "turned");
     assert!(((b[0] + b[2]) / 2. - 960.).abs() < 1e-6);
     assert!(((b[1] + b[3]) / 2. - 540.).abs() < 1e-6);
+}
+
+#[test]
+fn a_contained_picture_fills_by_what_shows_not_its_box() {
+    let mut s = store();
+    frame(&mut s, &["boxed"], FrameFit::Fill);
+    let root = s.root().unwrap();
+    let loc = pm_kernel::model::find_layer(root, "boxed").unwrap();
+    let l = pm_kernel::model::layer_at(root, &loc).unwrap().to_value();
+    let v = |k: &str| l.get("p").and_then(|p| p.get(k)).and_then(|c| c.get("v")).and_then(pm_model::Value::as_f64).unwrap();
+    // The 607.5-wide picture grows to the frame's 1920.
+    assert!((v("scale.x") - 100. * 1920. / 607.5).abs() < 1e-3, "{}", v("scale.x"));
+    assert_eq!((v("position.x"), v("position.y")), (960., 540.));
+    let mut s = store();
+    frame(&mut s, &["boxed"], FrameFit::Fit);
+    assert_eq!(s.history().len(), 0, "already fitted: nothing to do");
 }

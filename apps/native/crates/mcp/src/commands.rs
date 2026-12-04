@@ -21,6 +21,7 @@ use pm_kernel::{
     Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
     KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, Origin, PropertyCommand,
 };
+use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -769,6 +770,30 @@ fn plan_on(
                     _ => return Err(Error::invalid("Invalid simplification scope")),
                 };
                 KeyframeCommand::Simplify { scope }.into()
+            }
+            // `{fit}` places the layer in the frame (Layer ▸ Transform's
+            // command); it goes on its own, apart from the layer's fields.
+            "set_layer" if c["patch"].get("fit").is_some() => {
+                let id = target()?;
+                let word = c["patch"]["fit"].as_str().unwrap_or_default();
+                if c["patch"].as_object().is_some_and(|o| o.len() > 1) {
+                    return Err(Error::invalid(
+                        "set_layer: send fit in a patch of its own (\"fit\": \"frame\" | \"fill\" | \"centre\")",
+                    ));
+                }
+                let fit = FrameFit::from_word(word).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "set_layer: fit is \"frame\", \"fill\" or \"centre\"; got {}",
+                        c["patch"]["fit"]
+                    ))
+                })?;
+                data = json!({"id":id,"keys":["fit"]});
+                pm_kernel::TransformCommand::Frame {
+                    layer_ids: vec![id],
+                    fit,
+                    time: number(&c, "time", time)?,
+                }
+                .into()
             }
             "set_layer" => {
                 let id = target()?;

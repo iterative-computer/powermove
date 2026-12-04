@@ -43,6 +43,15 @@
    "keys": [
     "cmd+alt+'"
    ]
+  },
+  {
+   "command": "frameLayers",
+   "args": [
+    "fit"
+   ],
+   "keys": [
+    "cmd+alt+f"
+   ]
   }
  ]
 }

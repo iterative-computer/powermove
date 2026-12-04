@@ -2781,7 +2781,7 @@ impl Controller {
         let Some(published) = &self.published else {
             return;
         };
-        let still = self.pro_media.preferences().still();
+        let still = self.pro_media.preferences().placing();
         match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {

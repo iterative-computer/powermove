@@ -120,7 +120,10 @@ export type SectionAction =
   | "time-remap"
   | "freeze-frame"
   | "reverse"
-  | "remove-transition";
+  | "remove-transition"
+  | "fit-frame"
+  | "fill-frame"
+  | "centre-frame";
 export interface AnimatorPreset {
   id: string | null;
   label: string;

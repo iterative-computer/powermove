@@ -11,7 +11,7 @@ use pm_kernel::commands::precompose::{can_leave_attributes, next_name};
 use pm_kernel::commands::properties::SetProperty;
 use pm_kernel::commands::text::{SplitMode, TextCommand};
 use pm_kernel::commands::timing::{RetimeMode, TimeEdge, TimingCommand};
-use pm_kernel::commands::transform::{AlignMode, Spread, TransformCommand};
+use pm_kernel::commands::transform::{AlignMode, FrameFit, Spread, TransformCommand};
 use pm_kernel::model::{LayerInfo, list_layers};
 use pm_kernel::{Command, CompCommand, LayerCommand, PropertyCommand, Published, new_id};
 use pm_model::{Map, Value};
@@ -1096,6 +1096,18 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         );
         rows.push(submenu("Link Layers", items));
     }
+    // Placing the picture in the frame (Layer ▸ Transform in the pro tools).
+    if every(&|l| !matches!(l.kind.as_str(), "audio" | "camera" | "light" | "adjustment")) {
+        let frame = |label: &str, word: &str| row(label, "frameLayers", json!([word]), editable);
+        rows.push(submenu(
+            "Transform",
+            vec![
+                frame("Fit to Frame", "fit"),
+                frame("Fill Frame", "fill"),
+                frame("Centre in Frame", "centre"),
+            ],
+        ));
+    }
     if every(&|l| l.kind != "group") {
         let inside = every(&|l| time > l.in_time && time < l.out_time);
         rows.push(submenu(
@@ -1114,7 +1126,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
                     json!([]),
                     editable && inside,
                 ),
-                plain("Fit to Composition", "fitToComposition"),
+                plain("Fit Duration to Composition", "fitToComposition"),
             ],
         ));
     }
@@ -1195,7 +1207,7 @@ pub fn layer_menu_choice(
     ))
 }
 /// Commands [`command_plan`] answers.
-pub const PLANNED: [&str; 59] = [
+pub const PLANNED: [&str; 60] = [
     "addEdgeFade",
     "editTransition",
     "addTransition",
@@ -1214,6 +1226,7 @@ pub const PLANNED: [&str; 59] = [
     "freezeFrame",
     "reverseLayers",
     "alignLayers",
+    "frameLayers",
     "distributeLayers",
     "newSolid",
     "new3d",
@@ -1917,6 +1930,24 @@ pub fn command_plan(
                 )
             })
         }
+        // The selection placed in the frame: `fit` (whole picture), `fill`
+        // (frame covered) or `centre` (size kept).
+        "frameLayers" => {
+            let fit = FrameFit::from_word(args.first().and_then(serde_json::Value::as_str)?)?;
+            any.then(|| {
+                plain(
+                    fit.label(),
+                    vec![
+                        TransformCommand::Frame {
+                            layer_ids: selected,
+                            fit,
+                            time,
+                        }
+                        .into(),
+                    ],
+                )
+            })
+        }
         // Evenly spaced anchors; the outermost stay.
         "distributeLayers" => {
             let spread = match args.first().and_then(serde_json::Value::as_str)? {
@@ -2264,7 +2295,7 @@ fn layer_menu_plan(
                 return None;
             }
             Some(plain(
-                "Fit to Composition",
+                "Fit Duration to Composition",
                 each(&|_| LayerPatch {
                     from: Some(0.),
                     duration: Some(duration),
@@ -2562,6 +2593,13 @@ pub(crate) fn disabled_indexed(
         set(name, !layers.is_empty());
     }
     set("alignLayers", editable);
+    set(
+        "frameLayers",
+        selected.iter().any(|l| {
+            !l.effectively_locked
+                && !matches!(l.kind.as_str(), "audio" | "camera" | "light" | "adjustment")
+        }),
+    );
     set("distributeLayers", editable && selected.len() >= 3);
     set(
         "nudgeLayerTime",
@@ -2619,6 +2657,7 @@ const SELECTION: &[&str] = &[
     "timeline.moveTrackDown",
     "toggleShy",
     "alignLayers",
+    "frameLayers",
     "distributeLayers",
     "split",
     "trimIn",

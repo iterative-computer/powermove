@@ -223,6 +223,7 @@ fn frame(
         if matches!(kind, Some("audio" | "camera" | "light" | "adjustment")) {
             continue;
         }
+        let source = contained_source(cx, node);
         let mut measure = cx.measure(kind == Some("text"))?;
         let index = loc.index;
         let placed = cx.kernel(loc.comp_id.as_deref(), |edit| {
@@ -241,14 +242,25 @@ fn frame(
                 let sy = s.channel(l, "scale.y", time)?.to_number();
                 let ax = s.channel(l, "anchor.x", time)?.to_number();
                 let ay = s.channel(l, "anchor.y", time)?.to_number();
-                Ok(Some((b, parent, local, sx, sy, ax, ay, s.comp_size())))
+                let px = s.channel(l, "position.x", time)?.to_number();
+                let py = s.channel(l, "position.y", time)?.to_number();
+                Ok(Some((b, parent, local, [sx, sy, px, py], ax, ay, s.comp_size())))
             })
         })?;
         cx.check_fonts()?;
-        let Some((b, parent, local, sx, sy, ax, ay, size)) = placed else {
+        let Some((b, parent, local, now, ax, ay, size)) = placed else {
             continue;
         };
-        let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
+        let [sx, sy, ..] = now;
+        let (mut b, mut w, mut h) = ([b.x0, b.y0, b.x1, b.y1], b.x1 - b.x0, b.y1 - b.y0);
+        // A picture contained in a box of another shape: what shows is the
+        // picture, so that is what goes in the frame.
+        if let Some((sw, sh)) = source.filter(|(sw, sh)| *sw > 0.0 && *sh > 0.0) {
+            let k = (w / sw).min(h / sh);
+            let (cx_, cy_) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            (w, h) = (sw * k, sh * k);
+            b = [cx_ - w / 2.0, cy_ - h / 2.0, cx_ + w / 2.0, cy_ + h / 2.0];
+        }
         let det = parent[0] * parent[3] - parent[1] * parent[2];
         if !(w > 0.0 && h > 0.0 && sx != 0.0 && sy != 0.0 && det.abs() > 1e-12) {
             continue;
@@ -275,7 +287,7 @@ fn frame(
         };
         let (kx, ky) = (nx / sx, ny / sy);
         // The box centre, from the anchor, through the new local linear part.
-        let offset = (((b.x0 + b.x1) / 2.0 - ax) * kx, ((b.y0 + b.y1) / 2.0 - ay) * ky);
+        let offset = (((b[0] + b[2]) / 2.0 - ax) * kx, ((b[1] + b[3]) / 2.0 - ay) * ky);
         let (ox, oy) = linear(&local, offset);
         let inv = {
             let [a, bb, c, d, e, f] = parent;
@@ -288,8 +300,9 @@ fn frame(
             ("position.x", cx_ - ox),
             ("position.y", cy_ - oy),
         ];
-        for (channel, value) in writes {
-            if !value.is_finite() {
+        for ((channel, value), old) in writes.into_iter().zip(now) {
+            // Already there: no write, so a placed layer takes no undo step.
+            if !value.is_finite() || (round(value) - old).abs() < 1e-6 {
                 continue;
             }
             let mut c = SetProperty::new(id.clone(), channel, round(value), time);
@@ -299,6 +312,21 @@ fn frame(
         }
     }
     Ok(())
+}
+
+/// An image or video layer's source size when its picture is contained
+/// (`fit: contain`) in its box, from its media record.
+fn contained_source(cx: &Cx<'_>, layer: &pm_model::Node) -> Option<(f64, f64)> {
+    use crate::model::{number_of, str_of};
+    let kind = layer.get("type").and_then(str_of)?;
+    let d = layer.get("d")?;
+    let fit = d.get("fit").map(|f| f.get("v").unwrap_or(f)).and_then(str_of);
+    if !matches!(kind, "image" | "video") || fit != Some("contain") {
+        return None;
+    }
+    let asset = d.get("asset").and_then(str_of)?;
+    let record = cx.lookup(&["assets".into(), asset.into()])?;
+    Some((record.get("w").and_then(number_of)?, record.get("h").and_then(number_of)?))
 }
 
 /// Six decimals: exact enough to land on the frame, short enough to read.

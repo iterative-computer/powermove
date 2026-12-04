@@ -760,7 +760,7 @@ impl Controller {
             return;
         };
         let check = runtime.clone();
-        let still = self.pro_media.preferences().still();
+        let still = self.pro_media.preferences().placing();
         let track_run = if index.is_none() || target_track.is_some() {
             self.track_run(target_track, cx)
         } else {
@@ -1232,7 +1232,8 @@ impl Controller {
         };
         // What plays now: an imported file that is a missing item relinks it.
         request.originals = self.media_base.originals.clone();
-        request.still = self.pro_media.preferences().still();
+        let placing = self.pro_media.preferences().placing();
+        (request.still, request.fit) = (placing.still, placing.fit);
         if request.track_run.is_none()
             && request.place_at.is_some()
             && request.place_index.is_none()

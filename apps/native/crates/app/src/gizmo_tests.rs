@@ -320,6 +320,48 @@ fn a_corner_resizes_a_shape_instead_of_scaling_it(cx: &mut TestAppContext) {
     s.undo(cx);
     assert_eq!(s.pose().corners, before.corners);
 }
+/// The owner's case: a picture whose top sits on the frame's top edge; its
+/// bottom handles are dragged to just short of the frame's bottom edge.
+#[gpui::test]
+fn a_bottom_handle_lands_the_bottom_edge_on_the_frame(cx: &mut TestAppContext) {
+    // The 100 × 100 picture at the top of the 640 × 360 frame.
+    let top = project().replace(r#""position.y":{"v":150"#, r#""position.y":{"v":50"#);
+    for (handle, by) in [(5, [0., 257.]), (4, [257., 257.]), (6, [-257., 257.])] {
+        let mut s = stage_on(cx, &top);
+        let before = s.pose();
+        assert_eq!(before.corners[0][1], 0.);
+        let from = s.point_of(before.handle(handle));
+        s.drag(cx, from, point(px(by[0]), px(by[1])), Modifiers::none());
+        let after = s.pose();
+        // The top stays and the bottom sticks to the frame's bottom edge;
+        // the picture keeps its aspect.
+        assert!(after.corners[0][1].abs() < 1e-6, "{handle}: {:?}", after.corners);
+        assert!((after.corners[2][1] - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        let width = after.corners[1][0] - after.corners[0][0];
+        assert!((width - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        s.undo(cx);
+        assert_eq!(s.pose().corners, before.corners);
+    }
+}
+/// A side handle snaps its edge to the frame's centre line or edge; Command
+/// drags freely.
+#[gpui::test]
+fn a_side_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    let solid = project_of("solid");
+    let mut s = stage_on(cx, &solid);
+    let before = s.pose();
+    // The right edge (250) to just short of the frame's centre (320).
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(66.), px(0.)), Modifiers::none());
+    let after = s.pose();
+    assert!((after.corners[1][0] - 320.).abs() < 1e-6, "{:?}", after.corners);
+    assert_eq!(after.corners[0][0], before.corners[0][0]);
+    assert_eq!(after.corners[2][1], before.corners[2][1], "no aspect kept");
+    s.undo(cx);
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(66.), px(0.)), Modifiers::command());
+    assert!((s.pose().corners[1][0] - 316.).abs() < 1e-6);
+}
 /// Two side-by-side squares for picking.
 fn pair() -> String {
     project().replace(

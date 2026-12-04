@@ -1,5 +1,6 @@
 //! Properties presentation using model-issued, selection-fenced leases.
 use pm_kernel::commands::timing::{RetimeMode, TimingCommand};
+use pm_kernel::commands::transform::FrameFit;
 use pm_kernel::{Caller, Request};
 use pm_model::{Node, NodeKind};
 use pm_panel_inspector::{
@@ -423,7 +424,7 @@ impl Properties {
                         "stroke" => ("content.stroke", "Stroke", "px"),
                         "strokeColor" => ("content.strokeColor", "Stroke Color", ""),
                         "points" => ("content.points", "Points", ""),
-                        "fit" => ("content.fit", "Fit", ""),
+                        "fit" => ("content.fit", "Fit in Box", ""),
                         "trim" => ("content.trim", "Trim Start", "s"),
                         "speed" => ("content.speed", "Speed", ""),
                         "timeRemap" => ("content.timeRemap", "Time Remap", ""),
@@ -609,7 +610,13 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                sections.push(json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content}));
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
+                // The picture placed in the frame, beside the box it fills
+                // (Layer ▸ Transform's three).
+                if matches!(kind, "image" | "video" | "precomp") {
+                    section["actions"] = json!(["fit-frame", "fill-frame", "centre-frame"]);
+                }
+                sections.push(section);
             }
             if !trim_rows.is_empty() && !vector_shape {
                 sections.push(json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false),"rows":trim_rows}));
@@ -4208,6 +4215,29 @@ impl Properties {
                     expected_revision: Some(model.revision()),
                     body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::Comp(
                         pm_kernel::commands::comps::CompCommand::ReleasePrecomp { layer_id },
+                    )]),
+                },
+            )));
+        }
+        if intent["type"] == "section-action"
+            && let Some(fit) = match intent["action"].as_str() {
+                Some("fit-frame") => Some(FrameFit::Fit),
+                Some("fill-frame") => Some(FrameFit::Fill),
+                Some("centre-frame") => Some(FrameFit::Centre),
+                _ => None,
+            }
+        {
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(fit.label().into()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::Transform(
+                        pm_kernel::TransformCommand::Frame {
+                            layer_ids: model.selected_layers().to_vec(),
+                            fit,
+                            time,
+                        },
                     )]),
                 },
             )));

@@ -902,7 +902,7 @@ impl Pose {
             inverse_point(&self.world, p)
         }
     }
-    fn handle(&self, index: usize) -> [f64; 2] {
+    pub(crate) fn handle(&self, index: usize) -> [f64; 2] {
         let (u, v) = HANDLES[index];
         if !self.screen_box
             && let Some(plane) = &self.plane
@@ -2810,7 +2810,7 @@ impl GizmoSurface {
                 return;
             }
             drag.active = true;
-            if drag.hit == Hit::Body {
+            if matches!(drag.hit, Hit::Body | Hit::Handle(_)) {
                 let ids: Vec<String> = drag.poses.iter().map(|p| p.id.clone()).collect();
                 let (kernel, project, time) =
                     (self.kernel.clone(), self.project.clone(), drag.time);
@@ -2860,9 +2860,29 @@ impl GizmoSurface {
             snap: snapping_suspended(self.snapping_enabled, event.modifiers.platform || event.modifiers.control),
         };
         // Moves align with the composition and other layers; Command
-        // bypasses, and a Shift-locked axis stays put.
+        // bypasses, and a Shift-locked axis stays put. A resize lands the
+        // edges its handle moves on the same targets.
         let mut offset = [0., 0.];
         let mut guides = vec![];
+        let mut at = at;
+        if let Hit::Handle(index) = drag.hit
+            && !mods.snap
+            && let Some(points) = drag.snaps.clone()
+            && let [pose] = drag.poses.as_slice()
+        {
+            let keeps_aspect = mods.shift || pose.keeps_aspect;
+            (at, guides) = snap::resize_target(
+                pose,
+                index,
+                origin,
+                at,
+                mods.alt,
+                keeps_aspect,
+                &points,
+                &self.rulers.guides,
+                snap::DISTANCE / frame.scale.max(0.02),
+            );
+        }
         if drag.hit == Hit::Body
             && !mods.snap
             && let Some(points) = drag.snaps.clone()

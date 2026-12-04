@@ -8427,17 +8427,23 @@
           // Parented the way pm.layers.set parents (w263: add placed in the
           // parent's space, set kept the pose): where it shows at its start.
           if (o.parent) await one({ type: "set_layer", target: id, patch: { parent: o.parent }, time: o.start ?? 0 });
+          if (o.fit !== undefined && o.fit !== "none") await one({ type: "set_layer", target: id, patch: { fit: o.fit }, time: o.start ?? 0 });
           return id;
         },
         set: async (ids, patch, o) => {
-          const { start, ...rest } = patch;
+          // fit: Layer ▸ Transform's Fit to Frame / Fill Frame / Centre in
+          // Frame, one undo step with the rest of the patch.
+          const { start, fit, ...rest } = patch;
+          if (fit !== undefined && !["frame", "fit", "fill", "centre", "center", "none"].includes(fit)) fail(`pm.layers.set: fit is "frame", "fill", "centre" or "none"; got ${JSON.stringify(fit)}.`);
+          const framed = fit !== undefined && fit !== "none" ? list(ids).map((target) => ({ type: "set_layer", target, patch: { fit } })) : [];
+          if (framed.length && !Object.keys(rest).length && start === undefined) return void (await edit(framed));
           const p = start !== undefined ? { ...rest, from: start } : rest;
           const extra = o?.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {};
           // A new parent keeps each layer where it shows at its start (its
           // new start when that changes too), whatever the playhead.
           const from = p.parent !== undefined ? new Map(strips().map((x) => [x.id, x.from])) : null;
           const at = (target) => (from ? { time: typeof p.from === "number" ? p.from : from.get(target) ?? 0 } : {});
-          await edit(list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...at(target), ...extra })));
+          await edit([...list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...at(target), ...extra })), ...framed]);
         },
         remove: async (ids) => void (await one({ type: "delete_layers", targets: list(ids) })),
         group: async (ids, name) => {

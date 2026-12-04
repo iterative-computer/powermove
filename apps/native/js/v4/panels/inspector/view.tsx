@@ -92,6 +92,9 @@ const sectionActions: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "Freeze Frame",
   reverse: "Reverse",
   "remove-transition": "Remove Transition",
+  "fit-frame": "Fit to Frame",
+  "fill-frame": "Fill Frame",
+  "centre-frame": "Centre in Frame",
 };
 const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "refresh-fonts": "arrow.clockwise",
@@ -101,6 +104,9 @@ const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "",
   reverse: "",
   "remove-transition": "",
+  "fit-frame": "",
+  "fill-frame": "",
+  "centre-frame": "",
 };
 /** What a heading action shows when its full name would not fit. */
 const sectionShort: Partial<Record<SectionAction, string>> = {
@@ -108,6 +114,9 @@ const sectionShort: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "Freeze",
   reverse: "Reverse",
   "remove-transition": "Remove",
+  "fit-frame": "Fit",
+  "fill-frame": "Fill",
+  "centre-frame": "Centre",
 };
 export const alignmentButtons: {
   id: Alignment;
