@@ -9979,18 +9979,6 @@ fn review_slow() -> f64 {
             .unwrap_or(1.)
     })
 }
-/// Fades `view` to `alpha` over `seconds`.
-fn fade(view: &NSView, alpha: f64, seconds: f64) {
-    unsafe {
-        let context = objc2::class!(NSAnimationContext);
-        let _: () = msg_send![context, beginGrouping];
-        let current: *mut AnyObject = msg_send![context, currentContext];
-        let _: () = msg_send![current, setDuration: seconds];
-        let proxy: *mut AnyObject = msg_send![view, animator];
-        let _: () = msg_send![proxy, setAlphaValue: alpha];
-        let _: () = msg_send![context, endGrouping];
-    }
-}
 /// The command palette and the menus a button of ours opens: a search field
 /// over quiet rows in sections, on glass. Nothing is lit when it opens; one
 /// highlight follows the pointer and the keyboard directly, and leaves with

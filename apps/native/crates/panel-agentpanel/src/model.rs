@@ -253,9 +253,11 @@ impl Session {
     }
     /// What the run is doing, whole, for the toolbar and the launcher: the
     /// call in flight ("Running bun test titles"), else the host's own
-    /// progress line, else the newest finished thought sentence; empty
-    /// when there is nothing whole to say yet.
+    /// progress line, else the newest thought's heading or its newest finished
+    /// sentence; empty when there is nothing whole to say yet. A line with no
+    /// word in it ("…", "**") never stands as the step.
     pub fn live_step(&self) -> String {
+        let words = |s: &str| s.chars().any(char::is_alphanumeric);
         let rows: Vec<&Value> = self.trace.rows.values().collect();
         if let Some(tool) = rows
             .iter()
@@ -280,14 +282,17 @@ impl Session {
                 .filter(|d| Some(*d) != tool["toolName"].as_str())
                 .unwrap_or_default();
             let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-            return [verb, detail.as_str()]
+            let step = [verb, detail.as_str()]
                 .iter()
                 .filter(|s| !s.is_empty())
                 .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
+            if words(&step) {
+                return step;
+            }
         }
-        if !self.activity.is_empty() {
+        if words(&self.activity) {
             return self.activity.clone();
         }
         let thought = rows
@@ -297,16 +302,30 @@ impl Session {
             .and_then(|r| r["label"].as_str())
             .unwrap_or_default();
         let flat = thought.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Only a sentence that has ended: never words still arriving.
-        flat.char_indices()
-            .filter(|(i, c)| {
-                matches!(c, '.' | '!' | '?')
-                    && flat[i + 1..].chars().next().is_none_or(char::is_whitespace)
-            })
-            .map(|(i, _)| i)
-            .next()
-            .map(|end| flat[..=end].to_owned())
-            .unwrap_or_default()
+        // A thought that opens with a bold heading ("**Planning the cuts**")
+        // names its step.
+        if let Some(rest) = flat.strip_prefix("**")
+            && let Some((heading, _)) = rest.split_once("**")
+            && words(heading)
+        {
+            return heading.trim().to_owned();
+        }
+        let flat = flat.replace("**", "");
+        // The newest sentence that has ended: never words still arriving.
+        let mut start = 0;
+        let mut newest = "";
+        for (i, c) in flat.char_indices() {
+            if matches!(c, '.' | '!' | '?')
+                && flat[i + 1..].chars().next().is_none_or(char::is_whitespace)
+            {
+                let sentence = flat[start..=i].trim();
+                if words(sentence) {
+                    newest = sentence;
+                }
+                start = i + 1;
+            }
+        }
+        newest.to_owned()
     }
     /// The queue as the panel lists it above the composer, in sending order.
     pub fn queued(&self) -> Vec<Value> {
