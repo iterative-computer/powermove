@@ -35,7 +35,7 @@ const UNDO_HEIGHT: f64 = 22.;
 /// Pause and Stop: toolbar buttons (bezel under the pointer only), their
 /// glyphs smaller than the toolbar's so they stay quiet beside the line.
 const ACTION: f64 = 28.;
-const ACTION_GLYPH: f64 = 11.;
+const ACTION_GLYPH: f64 = 12.;
 const ACTIONS_GAP: f64 = 4.;
 const ACTIONS_INSET: f64 = 4.;
 const ACTIONS_WIDTH: f64 = 2. * ACTION;

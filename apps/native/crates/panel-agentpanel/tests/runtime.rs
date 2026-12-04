@@ -1603,12 +1603,15 @@ fn the_live_step_is_never_a_line_without_words() {
     assert_eq!(step(&panel), "");
     send(&mut panel, Trace(json!({"kind":"thought","text":"Cutting the four pauses. Then"})));
     assert_eq!(step(&panel), "Cutting the four pauses.");
+    // The thought moves on: its newest whole sentence is the step.
+    send(&mut panel, Trace(json!({"kind":"thought","text":" checking the gaps... Then"})));
+    assert_eq!(step(&panel), "Then checking the gaps...");
     // A progress line with no word in it never stands as the step.
     send(&mut panel, Progress("…".into()));
-    assert_eq!(step(&panel), "Cutting the four pauses.");
+    assert_eq!(step(&panel), "Then checking the gaps...");
     // A tool whose label and detail say nothing falls through too.
     send(&mut panel, Trace(json!({"kind":"tool-start","itemId":"x","toolName":"t","label":"…"})));
-    assert_eq!(step(&panel), "Cutting the four pauses.");
+    assert_eq!(step(&panel), "Then checking the gaps...");
     send(&mut panel, Trace(json!({"kind":"tool-end","itemId":"x","isError":false})));
     // A thought that opens with a bold heading names its step.
     send(&mut panel, Trace(json!({"kind":"tool-start","itemId":"y","toolName":"bash","label":"Run","detail":"ls"})));

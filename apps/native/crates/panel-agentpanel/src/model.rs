@@ -253,7 +253,7 @@ impl Session {
     }
     /// What the run is doing, whole, for the toolbar and the launcher: the
     /// call in flight ("Running bun test titles"), else the host's own
-    /// progress line, else the newest thought's heading or its first finished
+    /// progress line, else the newest thought's heading or its newest finished
     /// sentence; empty when there is nothing whole to say yet. A line with no
     /// word in it ("…", "**") never stands as the step.
     pub fn live_step(&self) -> String {
@@ -311,20 +311,21 @@ impl Session {
             return heading.trim().to_owned();
         }
         let flat = flat.replace("**", "");
-        // Only a sentence that has ended: never words still arriving.
+        // The newest sentence that has ended: never words still arriving.
         let mut start = 0;
+        let mut newest = "";
         for (i, c) in flat.char_indices() {
             if matches!(c, '.' | '!' | '?')
                 && flat[i + 1..].chars().next().is_none_or(char::is_whitespace)
             {
                 let sentence = flat[start..=i].trim();
                 if words(sentence) {
-                    return sentence.to_owned();
+                    newest = sentence;
                 }
                 start = i + 1;
             }
         }
-        String::new()
+        newest.to_owned()
     }
     /// The queue as the panel lists it above the composer, in sending order.
     pub fn queued(&self) -> Vec<Value> {
