@@ -304,17 +304,41 @@ pub fn assemble(times: &[f64], looks: &[Look], kept: &[Boundary], start: f64, en
 }
 
 /// A hard cut known between two sampled frames, narrowed to `precision`
-/// seconds: `look_at(t)` reads the frame at t, and each read halves the
-/// span, keeping the side whose look the middle frame matches.
+/// seconds: `look_at(t)` reads the frame at t. Each side is found on its
+/// own: the last frame still the old picture and the first already the
+/// new one (each within a tenth of the change). A step change leaves
+/// them a frame apart (a cut); a fast wipe or slide that fitted in one
+/// sampled step leaves frames between, and comes back as a wipe over them,
+/// so a cut beside it keeps the whole transition.
 pub fn refine_cut(b: &Boundary, precision: f64, mut look_at: impl FnMut(f64) -> Option<Look>) -> Boundary {
     let (Some(a), Some(z)) = (look_at(b.start), look_at(b.end)) else { return b.clone() };
-    let (mut lo, mut hi) = (b.start, b.end);
-    while hi - lo > precision * 1.01 {
-        let mid = (lo + hi) / 2.;
-        let Some(m) = look_at(mid) else { break };
-        if distance(&m, &a) <= distance(&m, &z) { lo = mid } else { hi = mid }
+    let change = distance(&a, &z);
+    let mut cache: Vec<(f64, Look)> = vec![(b.start, a.clone()), (b.end, z.clone())];
+    let mut read = |t: f64| -> Option<Look> {
+        if let Some((_, l)) = cache.iter().find(|(u, _)| (u - t).abs() < 1e-9) {
+            return Some(l.clone());
+        }
+        let l = look_at(t)?;
+        cache.push((t, l.clone()));
+        Some(l)
+    };
+    // The boundary of a predicate true at the start and false at the end.
+    let mut edge = |is: &dyn Fn(&Look) -> bool| -> (f64, f64) {
+        let (mut lo, mut hi) = (b.start, b.end);
+        while hi - lo > precision * 1.01 {
+            let mid = (lo + hi) / 2.;
+            let Some(m) = read(mid) else { break };
+            if is(&m) { lo = mid } else { hi = mid }
+        }
+        (lo, hi)
+    };
+    let (last_old, _) = edge(&|m: &Look| distance(m, &a) < 0.1 * change);
+    let (_, first_new) = edge(&|m: &Look| distance(m, &z) >= 0.1 * change);
+    if first_new - last_old > 2.5 * precision {
+        Boundary { kind: Transition::Wipe, start: last_old, end: first_new }
+    } else {
+        Boundary { kind: b.kind, start: last_old, end: first_new.max(last_old + precision * 0.5) }
     }
-    Boundary { kind: b.kind, start: lo, end: hi }
 }
 
 #[cfg(test)]
@@ -406,6 +430,18 @@ mod tests {
         let at = 5.123;
         let r = refine_cut(&Boundary { kind: Transition::Cut, start: 5.0, end: 5.25 }, 1. / 30., |t| Some(if t < at { a.clone() } else { b.clone() }));
         assert!(r.start < at && r.end >= at && r.end - r.start <= 1. / 30. + 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn a_fast_wipe_inside_one_step_is_found_as_a_wipe() {
+        let (a, b) = (flat(0.3, 0), flat(0.6, 1));
+        // 5.05 → 5.20: a slide over about five frames.
+        let r = refine_cut(&Boundary { kind: Transition::Cut, start: 5.0, end: 5.25 }, 1. / 30., |t| Some(if t < 5.05 { a.clone() } else if t >= 5.2 { b.clone() } else { mix_for_tests(&a, &b, (t - 5.05) / 0.15) }));
+        assert_eq!(r.kind, Transition::Wipe, "{r:?}");
+        assert!(r.start <= 5.07 && r.end >= 5.18, "{r:?}");
+    }
+    fn mix_for_tests(a: &Look, b: &Look, t: f64) -> Look {
+        mix(a, b, t)
     }
 
     #[test]
