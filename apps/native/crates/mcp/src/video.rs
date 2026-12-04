@@ -484,7 +484,7 @@ pub fn plan(
                 // "cut again at this join"): the head keeps the join before
                 // it, the tail the join after it; held cuts stay on the head.
                 let keep = |l: &mut Value, edge_in: bool| {
-                    if let Some(list) = l["cuts"].as_array_mut() {
+                    if let Some(list) = l.get_mut("cuts").and_then(Value::as_array_mut) {
                         list.retain(|r| (r["edge"] == "in") == edge_in);
                         if list.is_empty()
                             && let Some(o) = l.as_object_mut()
