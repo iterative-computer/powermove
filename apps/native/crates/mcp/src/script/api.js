@@ -2696,9 +2696,19 @@
       const [ta, tb] = [tf(pieces[k - 1].id), tf(pieces[k].id)];
       const same = ta.every((v, j) => typeof v === "number" && typeof tb[j] === "number" && Math.abs(v - tb[j]) < 1e-3);
       if (!same || isObj(ds.get(pieces[k - 1].id)?.transitions?.out)) return null;
+      // The way this media's joins are hidden now is the agent's choice
+      // (w251: applying held cuts re-added punch-ins after the agent chose
+      // dissolves): joins softened with dissolves and no piece punched in
+      // stay that way.
+      const all = new Map((await getLayers(pieces.map((x) => x.id))).map((d) => [d.id, d]));
+      const scaleOf = (id) => all.get(id)?.properties.find((x) => x.path === "scale.x")?.value;
+      const scales = pieces.map((x) => scaleOf(x.id)).filter((v) => typeof v === "number");
+      const punched = scales.length > 1 && Math.max(...scales) - Math.min(...scales) > 0.5;
+      const dissolved = pieces.some((x) => isObj(all.get(x.id)?.transitions?.out));
+      const choice = !punched && dissolved ? { punchIn: false } : {};
       try {
-        const h = await hideJoins(pieces[0], pieces, { shots: [], fps });
-        return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0 };
+        const h = await hideJoins(pieces[0], pieces, { shots: [], fps, ...choice });
+        return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0, ...(choice.punchIn === false ? { kept: "dissolves, as the other joins (no punch-ins)" } : {}) };
       } catch (e) { return { relaid: false, why: String(e?.message ?? e) }; }
     };
     // A held filler said in one breath with the word it keeps, over a
@@ -2836,11 +2846,20 @@
         // its holds, w245), is heard before it stays: a word that comes out
         // clipped, doubled or garbled, or the cut word still playing, puts it
         // back, and the held cut stays for the person.
-        let heard = null, second = null;
+        // Heard as pm.review hears it (w251: a local listen cleared "do" and
+        // "being" that the full review then flagged clipped): the same
+        // listener, each join ranked by the review's own judge (rankJoin),
+        // and the joins beside it whose windows this cut reaches heard too,
+        // so a neighbour it changes is said here, not first in the review.
+        let heard = null, second = null, rank = null, neighbours = [];
         if (applied && at !== null) {
           try {
-            const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
+            const reach = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => c.time).filter((t) => typeof t === "number" && Math.abs(t - at) > 0.02 && Math.abs(t - at) < NEIGHBOUR_REACH).map((t) => Number(t.toFixed(3)));
+            const js = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at, ...reach] })).joins ?? []).map(rankJoin);
+            const j = js.find((x) => Math.abs(x.at - at) < 0.02) ?? null;
             heard = j?.listen?.verdict ?? null;
+            rank = j?.rank ?? null;
+            neighbours = js.filter((x) => x !== j && x.rank === "blocking").map((x) => ({ at: Number(x.at.toFixed(3)), heard: x.listen?.verdict ?? null, rank: x.rank, problems: (x.problems ?? []).slice(0, 2) }));
             // The second ear (the aligner's own model) on the side the kept
             // word plays: after the cut when the filler's end was cut.
             const kept = j?.listen?.secondEar?.[opt.fadeEdge === "start" ? "out" : "in"];
@@ -2852,7 +2871,7 @@
           // counts as not whole.
           const earMiss = opt.twoEars === true && heard === "clean" && second !== "clean" ? (second ?? "unheard") : null;
           if (opt.twoEars === true && !heard) heard = "unheard";
-          if ((typeof opt.fade === "number" || opt.listen === true) && heard && (/^(clipped|doubled|garbled|left|unheard)/.test(heard) || earMiss)) {
+          if ((typeof opt.fade === "number" || opt.listen === true) && heard && (/^(clipped|doubled|garbled|left|unheard)/.test(heard) || earMiss || rank === "blocking")) {
             if (earMiss) heard = `second-ear:${earMiss}`;
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
             for (const n of [...besides].sort((x, y) => y.range[0] - x.range[0])) {
@@ -2870,7 +2889,7 @@
         // left a jump cut that review raised and only realternate fixed).
         const relaid = applied && opt.relay !== false ? await relayJoins(asset, at) : null;
         const trimmed = Math.abs(parts[0].a - a) > 2e-3 || Math.abs(parts[parts.length - 1].b - b) > 2e-3 || parts.length > 1;
-        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], heard, ...heardNote, ...(relaid ? { joins: relaid } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
+        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], heard, ...(rank ? { rank } : {}), ...(neighbours.length ? { neighbours, neighboursNote: `${neighbours.length} join${neighbours.length === 1 ? "" : "s"} beside this one ${neighbours.length === 1 ? "is" : "are"} blocking as pm.review ranks ${neighbours.length === 1 ? "it" : "them"} now: listen there (the cut may have changed ${neighbours.length === 1 ? "its" : "their"} window).` } : {}), ...heardNote, ...(relaid ? { joins: relaid } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
@@ -2911,6 +2930,9 @@
     const WORD_KINDS = ["filler", "retake", "aside", "other"];
     // The narrowest word cut (s): a tiny word's timing is not its sound.
     const MIN_WORD_CUT = 0.08;
+    // Joins this near a new one (s) share its listening window (a second
+    // either side, stretched to a word up to 0.6 s): heard again with it.
+    const NEIGHBOUR_REACH = 3.3;
     // Words that can go with a filler said in one breath with them.
     // Speaking-level sound in a gap under this (seconds, all told) is a blip,
     // not words the transcript missed.
@@ -4077,15 +4099,27 @@
             return { kind: c.kind, reason: c.reason ?? `${c.kind} removed`, words: textOf(mine), wordRange: [mine[0].i, mine[mine.length - 1].i], ...(c.check ? { check: c.check } : {}) };
           });
           const mixed = new Set(parts.map((x) => x.kind)).size > 1;
+          // The pause asked for keeps its air on its own side of the cut
+          // (w251: a pause marked exact lost 0.64 s to the filler cut beside
+          // it, its air halved either side of the cut): the air the agent
+          // named stays where the pause was, the rest of the leave on the
+          // other side, and its exact holds.
+          const g0 = gone[0].start, g1 = gone[gone.length - 1].end;
+          let airSplit = null;
+          if (askedHere && L && R && specs[0].leave === undefined) {
+            if (askedHere.after === L.i) { const x = Math.min(leave, Math.max(0, g0 - la)); airSplit = [x, Math.max(0, leave - x)]; }
+            else { const y = Math.min(leave, Math.max(0, hi - g1)); airSplit = [Math.max(0, leave - y), y]; }
+          }
+          const exactHere = !!(o.exact || specs.some((x) => x.exact) || askedHere?.exact);
           plan.push({
             kind: specs[0].kind, reason: mixed ? parts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
-            parts: parts.length > 1 ? parts : null, exact: !!(o.exact || specs.some((x) => x.exact)),
+            parts: parts.length > 1 ? parts : null, exact: exactHere, ...(airSplit ? { airSplit, asked: true } : {}),
             words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check, ...(restartGone && specs[0] === rs ? { restartGone } : {}),
             ...(paced.why && leave === fallback ? { paced: paced.why } : {}),
             // A word cut is at least MIN_WORD_CUT wide around its words (a
             // 20 ms "uh" timed at its onset), within the words either side.
-            a: L ? Math.max(lo, Math.min(la + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
-            b: R ? Math.min(hi, Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end, (gone[0].start + gone[gone.length - 1].end) / 2 + MIN_WORD_CUT / 2)) : sourceOut,
+            a: L ? Math.max(lo, Math.min(la + (airSplit ? airSplit[0] : R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
+            b: R ? Math.min(hi, Math.max(hi - (airSplit ? airSplit[1] : L ? leave / 2 : leave), gone[gone.length - 1].end, (gone[0].start + gone[gone.length - 1].end) / 2 + MIN_WORD_CUT / 2)) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
           return;
@@ -4372,7 +4406,7 @@
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) {
         holdReview(s, review, words);
-        return { ...base, folded, summary: `There was little dead space: nothing was cut.${keptNote}${joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : ""}${reviewNote()}${audioNote}` };
+        return { ...base, folded, ...(keptWhole.size ? { protected: [...keptWhole.values()] } : {}), summary: `There was little dead space: nothing was cut.${keptNote}${joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : ""}${reviewNote()}${audioNote}` };
       }
       // Every word, the cut ones too: the gate sees where a filler runs
       // into the next word (the cut's own words don't hold its edges off:
@@ -4391,7 +4425,7 @@
         keep: [p.L ? comp(p.L.end) : null, p.R ? comp(p.R.start) : null],
         // …and leaves at least the air asked beside them (w227: pauses
         // trimmed to 0.06 / 0.10 s came out "left 0.00").
-        air: [p.L ? (p.R ? p.leave / 2 : p.leave) / sp : null, p.R ? (p.L ? p.leave / 2 : p.leave) / sp : null],
+        air: [p.L ? (p.airSplit ? p.airSplit[0] : p.R ? p.leave / 2 : p.leave) / sp : null, p.R ? (p.airSplit ? p.airSplit[1] : p.L ? p.leave / 2 : p.leave) / sp : null],
         // A pause trimmed to the air asked for keeps that air: no breath
         // move takes it (w227: leave 0.35 came out 0.16).
         ...(breaths && !p.asked ? { breaths } : {}),
@@ -4891,7 +4925,9 @@
         // (compStart/compEnd) and where its join sits now (at).
         ranges: ranges.map((x) => ({ ...x, compStart: x.start, compEnd: x.end, at: atNow(x) })), review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken, ...(joinedKept.length ? { joinedKept } : {}),
         joins: hidden.joins, dissolved: hidden.dissolved, ...(hidden.insetKept ? { insetKept: hidden.insetKept } : {}), ...(sound ? { sound: sound.joins } : {}), rhythm: natural ? "natural" : "even",
+        ...(keptWhole.size ? { protected: [...keptWhole.values()] } : {}),
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
+          (keptWhole.size ? ` ${keptWhole.size} programme section${keptWhole.size === 1 ? "" : "s"} (${[...keptWhole.values()].map((x) => `${x.kind} ${x.seconds} s`).join(", ")}) kept whole, only the dead air beside ${keptWhole.size === 1 ? "it" : "them"} trimmed (protected; protect: false cuts through).` : "") +
           (folded.filter((f) => !f.cut && !f.trimmedLess).length ? ` ${folded.filter((f) => !f.cut && !f.trimmedLess).length} pause${folded.filter((f) => !f.cut && !f.trimmedLess).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
           (folded.filter((f) => f.trimmedLess).length ? ` ${folded.filter((f) => f.trimmedLess).length} pause${folded.filter((f) => f.trimmedLess).length === 1 ? " keeps" : "s keep"} a little more air so no piece under ${minPiece} s plays alone (folded, trimmedLess).` : "") +
           (folded.filter((f) => f.cut).length ? ` ${folded.filter((f) => f.cut).map((f) => (f.text ? `"${f.text}"` : "a piece with no words")).join(", ")} (under ${minPiece} s, nothing worth keeping) went with the cut${folded.filter((f) => f.cut).length === 1 ? "" : "s"} beside ${folded.filter((f) => f.cut).length === 1 ? "it" : "them"} (folded).` : "") +
@@ -5463,18 +5499,25 @@
       // One with frames (a join card) stays, to show.
       const atListedJoin = (f) => compact && (f.kind === "heard-join" || f.kind === "cut-in-word") && !(f.frames?.length) && typeof f.time === "number" && shown.some((j) => Math.abs(j.at - f.time) < 1e-3);
       const byRank = (r) => joins.filter((j) => j.rank === r).length;
-      const blocking = byRank("blocking") + findings.filter((f) => f.rank === "blocking" && !joinOf(f)).length;
+      // A review of some joins (joins: [...]) counts only those joins (w251:
+      // a scoped review's totals counted blockers elsewhere in the edit):
+      // what it found elsewhere is listed apart (outside), never totalled.
+      const scopedOut = hearAt ? findings.filter((f) => !joinOf(f)) : [];
+      const counted = hearAt ? findings.filter((f) => joinOf(f)) : findings;
+      const blocking = byRank("blocking") + counted.filter((f) => f.rank === "blocking" && !joinOf(f)).length;
       return {
         ...(cached.length ? { cached } : {}),
         ok: blocking === 0,
-        verdict: blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : findings.length || byRank("listen") ? `nothing blocking; ${findings.length + byRank("listen")} worth a listen` : "nothing to fix",
+        verdict: (blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : counted.length || byRank("listen") ? `nothing blocking; ${counted.length + byRank("listen")} worth a listen` : "nothing to fix") + (hearAt ? ` in the ${hearAt.length} join${hearAt.length === 1 ? "" : "s"} asked` : ""),
         blocking,
+        ...(hearAt ? { scope: { joins: hearAt.length, heard: joins.length, outside: scopedOut.length, ...(scopedOut.length ? { outsideBlocking: scopedOut.filter((f) => f.rank === "blocking").length, note: "Findings away from the joins asked (outside) are not counted in this review's totals: review without joins for the whole edit." } : {}) } } : {}),
         ...(joins.length ? { joinRanks: { blocking: byRank("blocking"), listen: byRank("listen"), info: byRank("info"), clean: byRank("clean") } } : {}),
         composition: currentCompId(),
         duration: compDur,
         // Compact: a finding at a listed join says what and where; how to
         // fix it is said once in the note.
-        findings: compact ? findings.filter((f) => !atListedJoin(f)) : findings,
+        findings: (compact ? counted.filter((f) => !atListedJoin(f)) : counted),
+        ...(scopedOut.length ? { outside: scopedOut.slice(0, 12).map((f) => ({ kind: f.kind, rank: f.rank, time: f.time ?? null, message: String(f.message).slice(0, 200) })) } : {}),
         joins: shown,
         ...(compact && findings.some(atListedJoin) ? { findingsInJoins: findings.filter(atListedJoin).length } : {}),
         ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
@@ -6497,7 +6540,24 @@
             }
             return { start: a, end: b };
           }
-          const r = video({ operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
+          // Past the composition's end, a composition that ended on its
+          // content grows with the clip (w251: an extension at the tail was
+          // refused and the script rolled back), and ends on it again.
+          const tlT = call("get_timeline", { limit: 1 });
+          const fpsT = tlT.fps ?? 30, compEnd = tlT.duration ?? 0;
+          const wantEnd = e.end ?? s.end;
+          const contentEnd = strips().reduce((m, x) => Math.max(m, x.end ?? 0), 0);
+          const grow = wantEnd > compEnd + 1e-6 && Math.abs(compEnd - contentEnd) < 1.5 / fpsT;
+          if (grow) await one({ type: "set_composition", patch: { duration: Number((Math.ceil(wantEnd * fpsT - 1e-6) / fpsT).toFixed(6)) } });
+          let r;
+          try { r = video({ operation: "trim", layerId: clip, start: e.start ?? s.from, end: wantEnd }); } catch (err) {
+            if (grow) await one({ type: "set_composition", patch: { duration: compEnd } });
+            throw err;
+          }
+          if (grow) {
+            const endNow = strips().reduce((m, x) => Math.max(m, x.end ?? 0), 0);
+            await one({ type: "set_composition", patch: { duration: Number((Math.round(endNow * fpsT) / fpsT).toFixed(6)) } });
+          }
           const now = strips().find((x) => x.id === clip);
           return { start: now?.from ?? e.start ?? s.from, end: now?.end ?? e.end ?? s.end, ...(r.clamped ? { clamped: true, note: r.note } : {}) };
         },

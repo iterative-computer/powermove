@@ -584,8 +584,11 @@ interface Review {
   ok: boolean;
   /** One line: what blocks, or what is worth a listen. */
   verdict: string;
-  /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. */
+  /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. A review of some joins (`joins`) counts only those. */
   blocking: number;
+  /** With `joins`: how many joins were reviewed, and findings away from them (not counted in the totals; listed in `outside`). */
+  scope?: { joins: number; heard: number; outside: number; outsideBlocking?: number; note?: string };
+  outside?: { kind: string; rank: string; time: Seconds | null; message: string }[];
   /** Joins by their worst problem's rank (with `transcript`), a blocking finding at a join included. */
   joinRanks?: { blocking: number; listen: number; info: number; clean: number };
   composition: CompositionId;

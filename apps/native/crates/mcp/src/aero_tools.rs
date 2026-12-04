@@ -631,6 +631,7 @@ impl Tools {
         let before_state = script.before_state.clone();
         let script_doc = script.document;
         self.session.script_shown.clear();
+        self.session.script_not_shown = 0;
         self.script_baselines.clear();
         self.script_written = None;
         self.script_interleaved = false;
@@ -664,6 +665,7 @@ impl Tools {
         // unless keepPartial: true).
         if result["ok"] == false {
             self.session.script_shown.clear();
+            self.session.script_not_shown = 0;
             return Err(Error::invalid(result.to_string()));
         }
         // Another writer between the script's writes and now: the findings
@@ -748,6 +750,7 @@ impl Tools {
                     self.own_revision = rev;
                 }
                 self.session.script_shown.clear();
+                self.session.script_not_shown = 0;
                 return Err(Error::invalid(format!(
                     "Project check failed. Fix these issues before retrying: {}",
                     json!(commit_errors)

@@ -2636,10 +2636,10 @@ fn a_pause_beside_a_filler_cut_sets_its_air() {
         "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"I\" }], pauses: [{ after: 5, leave: 0.4 }] });",
     );
     assert!(r["review"].as_array().unwrap().iter().all(|x| !x["why"].as_str().unwrap_or("").contains("No pause after word")), "{r}");
-    // Half the 0.4 s before the cut (0.2 s; the default would leave 0.075),
-    // and what the next word leaves after it.
+    // The 0.4 s asked, kept where the pause was (w251: halved either side
+    // of the cut, an asked pause lost its air to the filler cut beside it).
     let x = &r["ranges"][0];
-    assert!(num(&x["left"]) > 0.2 && num(&x["left"]) < 0.3, "{r}");
+    assert!((num(&x["left"]) - 0.4).abs() < 0.03, "{r}");
 }
 
 /// Two voices: a dialogue read whose words carry speakers.
@@ -4501,4 +4501,157 @@ fn a_lower_band_clear_for_most_beats_a_clear_band_over_the_head() {
     assert!(r["lowerBand"]["clearFor"].as_f64().unwrap_or(0.) >= 0.6, "{r}");
     // Clear of the early face (to 0.25 of the 16:9 picture: 690 px) and the inset (from 1176).
     assert!(y0 >= 690. && y1 <= 1176., "{r}");
+}
+
+// ---- Programme sections and cut mechanics (w251) ----
+
+/// The source spans the clip's pieces play, in order.
+fn played(f: &Fixture) -> Vec<(f64, f64)> {
+    let v = |x: &Value| x["v"].as_f64().or(x.as_f64()).unwrap_or(0.);
+    let mut out: Vec<(f64, f64)> = f
+        .layers()
+        .iter()
+        .filter(|l| l["type"] == "video")
+        .map(|l| {
+            let a = v(&l["d"]["trim"]);
+            let sp = l["d"]["speed"]["v"].as_f64().or(l["d"]["speed"].as_f64()).unwrap_or(1.);
+            (a, a + num(&l["dur"]) * sp)
+        })
+        .collect();
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out
+}
+fn plays(f: &Fixture, a: f64, b: f64) -> bool {
+    played(f).iter().any(|(x, y)| *x <= a + 1e-3 && *y >= b - 1e-3)
+}
+/// A line, a 5.7 s stretch with a title card in it (source 3.0–7.0), the
+/// next line; the voice where the words are.
+fn carded() -> (Value, Heard) {
+    let w = [("So", 1.00, 1.20), ("today", 1.25, 1.60), ("we", 1.65, 1.80), ("talk.", 1.85, 2.30), ("Next", 8.00, 8.30), ("one.", 8.35, 8.80), ("Done.", 9.20, 9.70)];
+    let voice = w.iter().map(|(_, a, b)| (*a, *b, -20.)).collect();
+    (json!(w.iter().map(|(t, s, e)| json!({"text":t,"start":s,"end":e})).collect::<Vec<_>>()), Heard { voice })
+}
+
+/// protect: [[s, e]] keeps a section whole through a cleanup's deadAir 0.3:
+/// only the dead air either side of it goes, to its edges; without it the
+/// card comes down like any pause.
+#[test]
+fn a_protected_section_is_kept_whole_and_only_the_air_beside_it_goes() {
+    let (words, heard) = carded();
+    let f = measured(heard);
+    let r = tighten(&f, &words, ", deadAir: 0.3, protect: [[3.0, 7.0]]");
+    assert!(plays(&f, 3.0, 7.0), "{:?} {r}", played(&f));
+    let kept = &r["protected"];
+    assert_eq!(kept.as_array().map(Vec::len), Some(1), "{r}");
+    // The air before the card (2.3 → 3.0) and after it (7.0 → 8.0) is trimmed.
+    let cut: Vec<(f64, f64)> = ranges(&r).iter().map(|x| (num(&x["source"][0]), num(&x["source"][1]))).collect();
+    assert!(cut.iter().any(|(a, b)| (*b - 3.0).abs() < 0.02 && *a < 2.6), "{cut:?}");
+    assert!(cut.iter().any(|(a, b)| (*a - 7.0).abs() < 0.02 && *b > 7.7), "{cut:?}");
+    // Without protection the card's stretch is dead air.
+    let (words, heard) = carded();
+    let f = measured(heard);
+    tighten(&f, &words, ", deadAir: 0.3, protect: false");
+    assert!(!plays(&f, 3.0, 7.0), "{:?}", played(&f));
+}
+
+/// A word cut beside a protected section stops at its edge.
+#[test]
+fn a_word_cut_beside_a_protected_section_stops_at_its_edge() {
+    let (words, heard) = carded();
+    let f = measured(heard);
+    // "Next" (4) cut as a filler: its range would run back over the card.
+    tighten(&f, &words, ", deadAir: false, protect: [[3.0, 7.0]], cuts: [{ from: 4, to: 4, kind: \"filler\", reason: \"test\" }]");
+    assert!(plays(&f, 3.0, 7.0), "{:?}", played(&f));
+    assert!(!played(&f).iter().any(|(a, b)| *a < 8.15 && *b > 8.15), "{:?}", played(&f));
+}
+
+/// pauses.leave over 2 s is refused where no programme section is, and a
+/// pause marked exact keeps its air beside the filler cut next to it.
+#[test]
+fn a_long_leave_needs_a_section_and_an_exact_pause_keeps_its_air() {
+    let (words, heard) = carded();
+    let f = measured(heard);
+    let r = f.script(
+        &words,
+        "try { await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, structure: false, pauses: [{ after: 5, leave: 3 }] }); return \"cut\"; } catch (e) { return String(e); }",
+    );
+    assert!(r.as_str().unwrap().contains("programme section"), "{r}");
+    // "is" … 1.0 s … "um" "really": a 0.8 s exact pause after "is" and the filler cut.
+    let w = [("It", 1.00, 1.20), ("is", 1.25, 1.50), ("um", 2.50, 2.80), ("really", 2.90, 3.30), ("simple.", 3.35, 3.90)];
+    let words = json!(w.iter().map(|(t, s, e)| json!({"text":t,"start":s,"end":e})).collect::<Vec<_>>());
+    let f = measured(Heard { voice: w.iter().map(|(_, a, b)| (*a, *b, -20.)).collect() });
+    let r = tighten(&f, &words, ", deadAir: false, pauses: [{ after: 1, leave: 0.8, exact: true }], cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"um\" }]");
+    let cut = ranges(&r);
+    assert_eq!(cut.len(), 1, "{r}");
+    assert!((num(&cut[0]["left"]) - 0.8).abs() < 0.05, "{r}");
+    assert!((num(&cut[0]["source"][0]) - 2.3).abs() < 0.04, "{r}");
+}
+
+/// Edits at the composition's tail: a tail cut's out edge moves later, and
+/// a trim that extends the last clip past the end grows the composition
+/// that ended on it (never refused and rolled back).
+#[test]
+fn edits_at_the_tail_adjust_and_extend() {
+    let (words, heard) = carded();
+    let f = measured(heard);
+    // The clip runs to source 12.0: 2.3 s of tail air after "Done." goes.
+    let r = tighten(&f, &words, ", deadAir: 0.3, protect: [[3.0, 7.0]]");
+    let tail = ranges(&r).into_iter().find(|x| num(&x["source"][1]) > 11.9).expect("a tail cut");
+    let id = tail["id"].as_str().map(str::to_owned).or_else(|| r["cutIds"].as_array().and_then(|c| c.last()).and_then(|v| v.as_str().map(str::to_owned))).unwrap();
+    let a = f.script(
+        &json!([]),
+        &format!("const c = (await pm.cuts.list()).find((x) => x.source[1] > 11.9)!; return await pm.cuts.adjust(c.id, {{ outAt: 10.5, exact: true }});"),
+    );
+    assert_eq!(a["adjusted"], true, "{a} {id}");
+    assert!(plays(&f, 9.7, 10.49), "{:?}", played(&f));
+    let t = f.script(
+        &json!([]),
+        "const ls = await pm.layers.list({ type: \"video\" }); const last = ls.reduce((x, y) => (x.end > y.end ? x : y));\n\
+         const r = await pm.timeline.trim(last.id, { end: last.end + 1 });\n\
+         return { r, duration: (await pm.compositions.list())[0].duration, end: last.end + 1 };",
+    );
+    assert!((num(&t["r"]["end"]) - num(&t["end"])).abs() < 0.04, "{t}");
+    assert!(num(&t["duration"]) >= num(&t["end"]) - 0.04, "{t}");
+}
+
+/// w251: frames pm.show leaves out (past the 16 a script hands back) are
+/// said in the script's result, not only in pm.show's own return.
+#[test]
+fn frames_past_what_a_script_shows_are_said_in_its_result() {
+    let (_, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(HeardJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    let out = s.call("run_script", json!({"script": "const card = await pm.look.join(1.1, { listen: false });\npm.show(...Array.from({ length: 18 }, () => card));\nreturn \"done\";"}));
+    let images = out["content"].as_array().unwrap().iter().filter(|c| c["type"] == "image").count();
+    assert_eq!(images, 16, "{out}");
+    let text: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text["notShown"]["frames"], 2, "{text}");
+}
+
+/// w251: a review of some joins counts only those joins; what it finds
+/// elsewhere is listed apart (outside), never in its totals.
+#[test]
+fn a_scoped_review_counts_only_the_joins_asked() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 2.0, end: 2.5, kind: \"pause\", reason: \"a\", exact: true }, { start: 6.0, end: 6.4, kind: \"pause\", reason: \"b\", exact: true }]);\n\
+         const [first] = await pm.cuts.list();\n\
+         const rev = await pm.review({ joins: [first.id], frames: false });\n\
+         return { scope: rev.scope, blocking: rev.blocking, ranks: rev.joinRanks ?? null, verdict: rev.verdict, at: first.at, findings: rev.findings.map((x) => x.time ?? null) } as unknown as Json;",
+    );
+    assert_eq!(r["scope"]["joins"], 1, "{r}");
+    assert!(r["verdict"].as_str().unwrap().contains("in the 1 join asked"), "{r}");
+    let at = num(&r["at"]);
+    for t in r["findings"].as_array().unwrap() {
+        assert!((num(t) - at).abs() < 1e-3, "{r}");
+    }
+    // Here no join is heard (no listener): the blocking findings elsewhere
+    // are listed apart and the total is the asked joins' alone.
+    let at_joins = r["ranks"]["blocking"].as_u64().unwrap_or(0);
+    assert_eq!(r["blocking"].as_u64().unwrap(), at_joins, "{r}");
+    assert!(r["scope"]["outsideBlocking"].as_u64().unwrap_or(0) >= 1, "{r}");
 }
