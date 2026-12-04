@@ -236,8 +236,9 @@ fn the_overview_is_short_and_names_the_catalog() {
     // pm.progress, pm.layers.isClip and the clip list (w238), and under
     // 17.7k before pm.isClip, pm.result.get and the fail-soft state/show
     // returns (w242), and under 18.3k before the editing calls' option
-    // fields (w246).
-    assert!(text.len() < 20_000, "{}", text.len());
+    // fields (w246), and under 20k before contrast protection, title
+    // retiming and effect parameters (w260).
+    assert!(text.len() < 20_500, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }

@@ -4537,6 +4537,7 @@ impl pm_mcp::EngineHook for Burnt {
             frames: r.frames.iter().map(|f| pm_mcp::media_tools::FrameLayout {
                 faces: vec![Self::face(f.source)],
                 text: vec![[0.2, 0.82, 0.8, 0.875], [0.27, 0.885, 0.73, 0.935]],
+                ..Default::default()
             }).collect(),
             graphics: vec![[0.88, 0.04, 0.97, 0.10]],
         })
@@ -5073,4 +5074,335 @@ fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
     );
     let text = refused.to_string();
     assert!(text.contains("pm.timeline.roughCut takes") && text.contains("tighten"), "{refused}");
+}
+
+/// A selfie with the face box the app's face finder reads on a real roof
+/// deck clip (x 0.357–0.768, y 0.363–0.586 of the
+/// vertical frame): under it, less room than two lines of large captions
+/// need; above it, a clear stretch on the hat and forehead.
+struct DeckSelfie;
+impl pm_mcp::EngineHook for DeckSelfie {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(
+        &self,
+        r: &pm_mcp::services::MediaRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        PieceFaces.resolve_media(r)
+    }
+    fn probe(
+        &self,
+        r: &pm_mcp::services::MediaRequest,
+        m: &pm_mcp::media_tools::MediaSource,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        PieceFaces.probe(r, m)
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn faces(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        // The landscape test clip sits letterboxed in the vertical
+        // composition: this box lands on 697–1125 px, where the deck's face
+        // sits on the 1920 px frame.
+        Ok(vec![[0.357, 0.256, 0.768, 0.653]])
+    }
+}
+
+/// w260: `captions.place(layer, { band: "lower", lock: true })`
+/// put the captions at 14–30% of the height, on the forehead, because two
+/// lines didn't fit under the face and the planner took the clear stretch
+/// above it. An asked lower band stays under the face: the captions are made
+/// to fit the room there (one line, or a smaller size), and say so.
+#[test]
+fn an_asked_lower_band_stays_under_the_face_when_two_lines_do_not_fit() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(DeckSelfie));
+    let r = f.script(
+        &talk(),
+        "const cap = await pm.captions.add([{ start: 0.6, end: 1.6, text: \"Learn editing\" }, { start: 1.8, end: 3.0, text: \"five tips.\" }], { style: { preset: \"pop\", size: 120 } });\n\
+         const placed = await pm.captions.place(cap, { band: \"lower\", lock: true });\n\
+         const plain = await pm.captions.place(cap);\n\
+         return { placed, plain } as unknown as Json;",
+    );
+    // Locked: under the face (to 1125 px) and inside the safe zone (to 75%:
+    // 1440 px), the captions fitted to the room.
+    let band = |k: &str| (num(&r[k]["band"][0]), num(&r[k]["band"][1]));
+    let (y0, y1) = band("placed");
+    assert!(y0 >= 1125. && y1 <= 1440. + 1., "{r}");
+    assert_eq!(r["placed"]["locked"], true, "{r}");
+    // Unlocked: never over the head; a cue meeting the face glides instead.
+    let (y0, y1) = band("plain");
+    assert!((y0 + y1) / 2. >= (0.12 + 0.75) / 2. * 1920., "{r}");
+    assert!(
+        r["placed"]["fitted"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("didn't fit")),
+        "{r}"
+    );
+}
+
+/// The picture under the captions, as the app reads it on real frames
+/// (app `backdrop` tests, the cinematic band): `[lo, hi, mean, spread]`.
+struct Under([f64; 4]);
+impl pm_mcp::EngineHook for Under {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(
+        &self,
+        r: &pm_mcp::services::MediaRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        PieceFaces.resolve_media(r)
+    }
+    fn probe(
+        &self,
+        r: &pm_mcp::services::MediaRequest,
+        m: &pm_mcp::media_tools::MediaSource,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        PieceFaces.probe(r, m)
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn luma(
+        &self,
+        r: &pm_mcp::media_tools::FrameRequest,
+        regions: &[[f64; 4]],
+    ) -> pm_mcp::Result<Vec<Vec<[f64; 4]>>> {
+        Ok(r.frames
+            .iter()
+            .map(|_| regions.iter().map(|_| self.0).collect())
+            .collect())
+    }
+}
+
+/// w260: cinematic captions were faint over a grey jacket. Every
+/// preset over a dark room, a grey jacket, a white spacesuit and a busy
+/// sunlit tarmac (real frames): a shadow or a plate only where the words
+/// would not read, none over the dark room or on a boxed style, and a
+/// shadow the agent set is kept. The landscape test clip is scaled to fill
+/// the vertical frame, so the picture is under every preset's band.
+#[test]
+fn captions_get_a_shadow_or_a_plate_only_where_the_picture_needs_one() {
+    let backgrounds = [
+        ("dark room", [0.023, 0.105, 0.065, 0.031]),
+        ("grey jacket", [0.005, 0.228, 0.102, 0.087]),
+        ("white spacesuit", [0.008, 0.41, 0.146, 0.158]),
+        ("busy tarmac", [0.021, 0.431, 0.184, 0.176]),
+    ];
+    let presets = [
+        "classic",
+        "boxed",
+        "whisper",
+        "spotlight",
+        "pop",
+        "cinematic",
+        "documentary",
+        "paper",
+    ];
+    let mut got = std::collections::BTreeMap::new();
+    for (name, stats) in backgrounds {
+        let f = Fixture::new();
+        f.host.lock().unwrap().engine = Some(Arc::new(Under(stats)));
+        let r = f.script(
+            &talk(),
+            &format!(
+                "for (const k of [\"scale.x\", \"scale.y\"] as const) await pm.properties.set(pm.ids.layer(\"clip\"), k, 177.78);\n\
+                 const cap = await pm.captions.add([{{ start: 0.6, end: 2.6, text: \"Learn editing\" }}], {{ style: {{ preset: \"classic\" }} }});\n\
+                 const out: Record<string, unknown> = {{}};\n\
+                 for (const p of {presets:?} as const) {{\n\
+                   const r = await pm.captions.style(cap, p);\n\
+                   const st = ((await pm.layers.get(cap)).content.style ?? {{}}) as Record<string, Json>;\n\
+                   const v = (k: string) => (typeof st[k] === \"number\" ? st[k] : 0);\n\
+                   out[p] = {{ shadow: v(\"shadow\"), backplate: v(\"backplate\"), protection: r?.protection ?? null }};\n\
+                 }}\n\
+                 await pm.captions.style(cap, {{ preset: \"cinematic\", shadow: 3 }});\n\
+                 out.own = await pm.captions.protect(cap);\n\
+                 return out as unknown as Json;"
+            ),
+        );
+        got.insert(name, r);
+    }
+    let kind = |bg: &str, p: &str| {
+        let r = &got[bg][p];
+        match (num(&r["shadow"]), num(&r["backplate"])) {
+            (s, b) if b > 0. => format!("plate {b}{}", if s > 0. { " + shadow" } else { "" }),
+            (s, _) if s > 0. => "shadow".to_owned(),
+            _ => "none".to_owned(),
+        }
+    };
+    for p in presets {
+        // A dark picture needs nothing; a boxed style is its own background.
+        assert_eq!(kind("dark room", p), "none", "{p}: {}", got["dark room"]);
+        if p == "boxed" || p == "paper" {
+            for bg in ["grey jacket", "white spacesuit", "busy tarmac"] {
+                assert_eq!(kind(bg, p), "none", "{p} over {bg}");
+            }
+        }
+    }
+    // Bold words with a solid outline read over all of them.
+    for p in ["classic", "spotlight", "pop"] {
+        for bg in ["grey jacket", "white spacesuit", "busy tarmac"] {
+            assert_eq!(kind(bg, p), "none", "{p} over {bg}: {}", got[bg]);
+        }
+    }
+    // Thin cinematic words: a shadow over the jacket, a plate over white.
+    assert_eq!(
+        kind("grey jacket", "cinematic"),
+        "shadow",
+        "{}",
+        got["grey jacket"]
+    );
+    for bg in ["white spacesuit", "busy tarmac"] {
+        assert!(
+            kind(bg, "cinematic").starts_with("plate"),
+            "{bg}: {}",
+            got[bg]
+        );
+        // Small words with a faint outline: a shadow over a light picture.
+        for p in ["whisper", "documentary"] {
+            assert_eq!(kind(bg, p), "shadow", "{p} over {bg}: {}", got[bg]);
+        }
+    }
+    let note = got["grey jacket"]["cinematic"]["protection"]["note"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(note.contains("shadow") && note.contains(":1"), "{note}");
+    // A shadow the agent set stays as set.
+    for (bg, r) in &got {
+        assert!(
+            r["own"]["kept"]
+                .as_str()
+                .is_some_and(|k| k.contains("shadow")),
+            "{bg}: {r}"
+        );
+    }
+}
+
+/// w260: the interview footage of `Burnt` (16:9, 25 fps) with a big picture
+/// change at source `at`. `banner: false`: a camera change there (the face
+/// at x 0.42–0.52 before, 0.62–0.70 after). `banner: true`: the same camera
+/// throughout, and a name banner (x 0.1–0.5, y 0.62–0.8) that wipes in over
+/// the 0.3 s before `at`: the text reader finds it only from `at`, and the
+/// picture under it darkens from 0.5 to 0.1 across the wipe.
+struct Cameras {
+    at: f64,
+    banner: bool,
+}
+const BANNER: [f64; 4] = [0.1, 0.62, 0.5, 0.8];
+impl Cameras {
+    fn face(&self, t: f64) -> [f64; 4] {
+        if self.banner || t < self.at { [0.42, 0.15, 0.52, 0.40] } else { [0.62, 0.20, 0.70, 0.42] }
+    }
+    fn under(&self, t: f64) -> f64 {
+        let w = self.at - 0.3;
+        if !self.banner || t < w { 0.5 } else if t < self.at { 0.5 - 0.4 * (t - w) / 0.3 } else { 0.1 }
+    }
+}
+impl pm_mcp::EngineHook for Cameras {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Burnt.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Burnt.probe(r, m)
+    }
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<f64>> {
+        Ok(r.pairs.iter().map(|&(a, b)| if a < self.at - 1e-6 && b >= self.at - 1e-6 { 0.6 } else { 0.01 }).collect())
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![self.face(r.frames.first().map_or(0., |f| f.source))])
+    }
+    fn layout(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<pm_mcp::media_tools::Layout> {
+        Ok(pm_mcp::media_tools::Layout {
+            frames: r.frames.iter().map(|f| pm_mcp::media_tools::FrameLayout {
+                faces: vec![self.face(f.source)],
+                text: if self.banner && f.source >= self.at { vec![BANNER] } else { vec![] },
+                ..Default::default()
+            }).collect(),
+            graphics: vec![],
+        })
+    }
+    fn luma(&self, r: &pm_mcp::media_tools::FrameRequest, regions: &[[f64; 4]]) -> pm_mcp::Result<Vec<Vec<[f64; 4]>>> {
+        Ok(r.frames.iter().map(|f| {
+            let v = self.under(f.source);
+            regions.iter().map(|_| [v - 0.05, v + 0.05, v, 0.05]).collect()
+        }).collect())
+    }
+}
+fn cameras(at: f64, banner: bool) -> Fixture {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Cameras { at, banner }));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_property","target":"clip","path":"c.fit","value":"contain","mode":"static"}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f
+}
+fn video_layers(f: &Fixture) -> Vec<Value> {
+    let mut pieces: Vec<Value> = f.layers().into_iter().filter(|l| l["type"] == "video").collect();
+    pieces.sort_by(|a, b| a["from"].as_f64().unwrap().total_cmp(&b["from"].as_f64().unwrap()));
+    pieces
+}
+
+/// w260: a cut across a camera change put
+/// back joined the pieces either side into one clip at the later shot's
+/// framing, and the speaker's whole shot played half out of frame. The
+/// restored clip is split at the camera change and each shot keeps its own
+/// framing, the face in the middle.
+#[test]
+fn a_restored_cut_across_a_camera_change_keeps_each_shots_framing() {
+    // The camera changes at source 6.6 s: composition 6.1 s, in the pause
+    // between "people." and "It".
+    let f = cameras(6.6, false);
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [[5.95, 6.35]]);\n\
+         const framed = await pm.reframe.clips();\n\
+         const [cut] = await pm.cuts.list();\n\
+         const restored = await pm.cuts.restore(cut.id);\n\
+         return { framed, restored } as unknown as Json;",
+    );
+    assert_eq!(r["framed"]["split"].as_array().map_or(0, Vec::len), 0, "nothing crossed the camera change before the restore: {r}");
+    assert!(r["restored"]["joined"] == true, "{r}");
+    let split = r["restored"]["reframed"]["split"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(split.len(), 1, "{r}");
+    assert!((num(&split[0]) - 6.6).abs() < 0.09, "split at the camera change: {r}");
+    let pieces = video_layers(&f);
+    assert_eq!(pieces.len(), 2, "{r}");
+    let cam = Cameras { at: 6.6, banner: false };
+    for (k, l) in pieces.iter().enumerate() {
+        let w = window(l);
+        let face = cam.face(if k == 0 { 1. } else { 8. });
+        let (fx, cu) = ((face[0] + face[2]) / 2., (w[0] + w[2]) / 2.);
+        assert!((fx - cu).abs() < 0.12 * (w[2] - w[0]), "piece {k}: the face in the middle: face {fx}, window {w:?}: {r}");
+    }
+}
+
+/// w260: a name banner wiping in over the
+/// same camera read as a shot change where it finished, so its 0.3 s wipe
+/// played at the framing before and showed half the banner cut at the
+/// frame's edge. The change moves to where the banner starts coming on: no
+/// frame shows it cut.
+#[test]
+fn a_banner_wiping_in_is_framed_out_from_its_first_frame() {
+    let f = cameras(8., true);
+    let r = f.script(&talk(), "return await pm.reframe.clips();");
+    let split = r["split"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(split.len(), 1, "{r}");
+    // The wipe starts at 7.7 s: on the frame (25 fps) it starts in.
+    let at = num(&split[0]["source"]);
+    assert!(at <= 7.7 + 1e-3 && at >= 7.7 - 0.041, "the framing changes where the banner starts coming on: {r}");
+    let pieces = video_layers(&f);
+    assert_eq!(pieces.len(), 2, "{r}");
+    // From the change on, the banner is wholly in frame or wholly out.
+    let w = window(&pieces[1]);
+    assert!(whole_or_out(BANNER, w), "the banner cut by {w:?}: {r}");
 }
