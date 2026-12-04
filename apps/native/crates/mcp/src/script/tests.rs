@@ -261,9 +261,14 @@ fn the_overview_is_short_and_names_the_catalog() {
     assert!(!text.contains("Not yet built"), "{text}");
     assert!(!text.contains("NotYetBuilt"), "{text}");
     let roadmap_text = topic(&builtin(), "roadmap").unwrap();
-    for planned in ["pm.color.measure", "pm.timeline.ljCut", "pm.audio.crossfade", "pm.audio.bpm"] {
+    for planned in ["pm.color.measure", "pm.audio.bpm"] {
         assert!(roadmap_text.contains(planned), "{planned}\n{roadmap_text}");
     }
+    // Built since (w263): listed with the calls, gone from the roadmap.
+    for built in ["ljCut(at: Seconds, offset: Seconds)", "crossfade(a: LayerId, b: LayerId"] {
+        assert!(text.contains(built), "{built}\n{text}");
+    }
+    assert!(!roadmap_text.contains("pm.timeline.ljCut"), "{roadmap_text}");
     // The tool listing carries a short pointer, not the full effect catalog.
     let listed = spec()["description"].as_str().unwrap().to_owned();
     assert!(listed.len() < 1500, "description too long: {}", listed.len());

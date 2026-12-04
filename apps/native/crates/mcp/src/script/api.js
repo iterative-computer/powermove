@@ -6287,6 +6287,57 @@
         message: `The edit opens on "${m[0].trim()}", which points back to something said before it that it doesn't play: start after it, cut it (a word cut), or open elsewhere.` });
       return out;
     };
+    // Cards over a speaker on camera while their words play: a solid, image
+    // or shape covering most of the frame (85%), near opaque (80%), above
+    // the picture the words come from, for a second or more of speech. A
+    // voice that runs on under a card from another recording is not one.
+    const speechUnderCards = async (played) => {
+      const c = openComp();
+      const [W, H] = [c.width, c.height];
+      const all = strips();
+      const cards = all.filter((x) => ["solid", "image", "shape"].includes(x.type) && x.visible !== false && !x.parent);
+      const speakers = new Map(all.filter((x) => x.type === "video" && x.assetId && !isFill(x.id)).map((x) => [x.id, x]));
+      const words = played.filter((w) => speakers.has(w.clip));
+      if (!cards.length || !words.length) return [];
+      const details = await getLayers(cards.map((x) => x.id));
+      const at = (d, path, t, dflt) => {
+        const p = d.properties.find((q) => q.path === path);
+        const ks = (p?.keyframes ?? []).slice().sort((a, b) => a.time - b.time);
+        if (!ks.length) return typeof p?.value === "number" ? p.value : dflt;
+        if (t <= ks[0].time) return ks[0].value;
+        for (let i = 1; i < ks.length; i++) if (t <= ks[i].time) return ks[i - 1].value + ((t - ks[i - 1].time) / Math.max(1e-9, ks[i].time - ks[i - 1].time)) * (ks[i].value - ks[i - 1].value);
+        return ks.at(-1).value;
+      };
+      const out = [];
+      cards.forEach((x, k) => {
+        const d = details[k];
+        const share = (t) => {
+          if (at(d, "opacity", t, 100) < 80) return 0;
+          const sx = at(d, "scale.x", t, 100) / 100, sy = at(d, "scale.y", t, 100) / 100;
+          const [w0, h0] = x.type === "image" ? pictureSize(d.content ?? {}, W, H) : [at(d, "c.w", t, W), at(d, "c.h", t, H)];
+          const w = w0 * Math.abs(sx), h = h0 * Math.abs(sy);
+          const px = at(d, "position.x", t, x.type === "solid" ? 0 : W / 2), py = at(d, "position.y", t, x.type === "solid" ? 0 : H / 2);
+          const [x0, y0] = x.type === "solid" ? [px, py] : [px - w / 2, py - h / 2];
+          const iw = Math.max(0, Math.min(W, x0 + w) - Math.max(0, x0)), ih = Math.max(0, Math.min(H, y0 + h) - Math.max(0, y0));
+          return (iw * ih) / (W * H);
+        };
+        const hidden = words.filter((w) => {
+          const s = speakers.get(w.clip);
+          const mid = (w.start + w.end) / 2;
+          return s.index > x.index && mid > x.from && mid < x.end && share(mid) >= 0.85;
+        });
+        const spoken = hidden.reduce((n, w) => n + (w.end - w.start), 0);
+        if (hidden.length < 3 || spoken < 1) return;
+        const [a, b] = [hidden[0].start, hidden.at(-1).end];
+        const said = hidden.map((w) => w.text).join(" ");
+        const lastWord = words.filter((w) => w.start < x.end).at(-1);
+        out.push({
+          time: Number(a.toFixed(3)), layers: [x.id, hidden[0].clip], measured: Number(spoken.toFixed(2)),
+          message: `${x.name} covers the speaker on camera for ${Number((b - a).toFixed(2))} s of their speech (${a.toFixed(2)}–${b.toFixed(2)} s): "${said.length > 120 ? `${said.slice(0, 117)}…` : said}". Start it after the words it hides${lastWord && lastWord.end > x.from ? ` (the last ends at ${lastWord.end.toFixed(2)} s)` : ""}, or leave the speaker in view; a voice meant to run under the card is kept by saying so.`,
+        });
+      });
+      return out;
+    };
     const review = async (o) => {
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.review({ ...o, composition: undefined }));
@@ -6361,7 +6412,7 @@
       // one recording playing at once past a blended join, are blocking.
       {
         const tol = 0.5 / fps + 1e-4;
-        const prog = t.strips.filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && !x.group && x.visible !== false).sort((a, b) => a.from - b.from);
+        const prog = t.strips.filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && !x.group && x.visible !== false && !isFill(x.id)).sort((a, b) => a.from - b.from);
         let reach = null, last = null;
         for (const c of prog.filter((x) => x.type === "video")) {
           if (reach !== null && c.from > reach + tol) add("gap", `Nothing plays for ${(c.from - reach).toFixed(2)} s between ${last.name} and ${c.name} (${reach.toFixed(2)}–${c.from.toFixed(2)} s). Close it up.`, Number(reach.toFixed(3)), [last.id, c.id], Number((c.from - reach).toFixed(3)), 0);
@@ -6395,7 +6446,7 @@
       // is one continuous shot.
       const seams = [];
       if (rubric.jumpCuts !== false) {
-        const vids = clips.filter((x) => x.type === "video" && x.assetId && typeof x.sourceIn === "number" && typeof x.sourceOut === "number");
+        const vids = clips.filter((x) => x.type === "video" && x.assetId && typeof x.sourceIn === "number" && typeof x.sourceOut === "number" && !isFill(x.id));
         for (const a of vids) {
           const b = vids.find((x) => x !== a && x.assetId === a.assetId && Math.abs(x.from - a.end) < 1.5 / fps);
           if (b && Math.abs(b.sourceIn - a.sourceOut) >= 1 / fps) seams.push([a, b]);
@@ -6582,9 +6633,18 @@
         // cut the rest of it, by an agent's own cut): a sentence's first
         // word or two playing alone before a cut or the end, and an
         // opening that points back to something the edit leaves out.
+        let played = null;
         try {
-          for (const f of wordingFindings(await editTranscript(), wordsByAsset)) add(f.kind, f.message, f.time, f.layer);
+          played = await editTranscript();
+          for (const f of wordingFindings(played, wordsByAsset)) add(f.kind, f.message, f.time, f.layer);
         } catch { /* no transcript to read: the joins above stand */ }
+        // A card over the speaker while they speak (w263, r08: an end card
+        // hid the speaker's last 4.7 s of speech).
+        if (played?.length) {
+          try {
+            for (const f of await speechUnderCards(played)) add("graphic-over-speech", f.message, f.time, f.layers, f.measured, 0);
+          } catch { /* the layers could not be read: no finding */ }
+        }
 
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
