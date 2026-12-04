@@ -23,9 +23,8 @@ realfft = "3.5"
 cpal = "0.18.2"
 libc = "0.2"
 libm.workspace = true
-# Voice Enhance: RNNoise (BSD-3-Clause code and weights) and the de-reverb's STFT.
+# Voice Enhance: RNNoise (BSD-3-Clause code and weights).
 nnnoiseless = { version = "0.5.2", default-features = false }
-realfft = "3.5"
 tempfile = "3.27"
 # Today's MP3 decoder (Chromium 152 pins 0.6.0): see src/mp3.rs.
 symphonia = { version = "=0.6.0", default-features = false, features = ["mp3"] }
