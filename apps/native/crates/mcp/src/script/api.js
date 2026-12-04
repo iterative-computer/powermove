@@ -7107,7 +7107,7 @@
     // the voice, gentle presence, ~3:1 levelling, de-ess, -1 dB ceiling);
     // nothing is fitted to a particular recording.
     const AUDIO_PRESETS = [
-      { id: "voice-cleanup", label: "Voice Clean-up", description: "Noise and room taken down, rumble cut, sibilance tamed, peaks held.",
+      { id: "voice-cleanup", label: "Voice Clean-up", description: "Noise taken down, rumble cut, sibilance tamed, peaks held.",
         chain: [["audio.voice", { amount: 70 }], ["audio.eq", { hpOn: true, hpFreq: 80, hpSlope: 1 }], ["audio.expander", {}], ["audio.deesser", {}], ["audio.limiter", { ceiling: -1 }]] },
       { id: "podcast-voice", label: "Podcast Voice", description: "Close, even, present: clean-up, mud cut, presence lift, 3:1 levelling, de-ess, limiter.",
         chain: [["audio.voice", { amount: 60 }], ["audio.eq", { hpOn: true, hpFreq: 80, hpSlope: 1, b1On: true, b1Freq: 300, b1Gain: -2.5, b1Q: 1, b3On: true, b3Freq: 3500, b3Gain: 2, b3Q: 0.8, hsOn: true, hsFreq: 10000, hsGain: 1.5 }],

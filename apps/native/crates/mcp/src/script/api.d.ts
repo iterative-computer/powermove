@@ -512,7 +512,7 @@ declare namespace pm {
       function move(effect: AudioEffect, index: number): Promise<void>;
       function remove(effect: AudioEffect): Promise<void>;
     }
-    /** Voice enhance: each clip's speech isolated from noise by the on-device denoiser and its room trimmed (`dereverb` 0–100, default 50), live in the clip's chain (playback and export alike), blended in by `amount` (0–100 %, default 70; 0 is the original). Adds Voice Enhance first in the clip's chain, or updates it. Compare before/after with pm.audio.effects.enable(fx, false). */
+    /** Voice enhance: each clip's speech isolated from noise by the on-device denoiser with an optional room trim (`dereverb` 0–100, default 0; for echoey rooms only, it costs words on dry ones), live in the clip's chain (playback and export alike), blended in by `amount` (0–100 %, default 70; 0 is the original). Adds Voice Enhance first in the clip's chain, or updates it. Compare before/after with pm.audio.effects.enable(fx, false). */
     function enhance(clips: LayerId | readonly LayerId[], options?: { amount?: number; dereverb?: number }): Promise<AudioEffect[]>;
     /** Audio presets: built-in chains (voice-cleanup, podcast-voice, interview, room-match, music-bed) and the person's saved ones. */
     namespace presets {

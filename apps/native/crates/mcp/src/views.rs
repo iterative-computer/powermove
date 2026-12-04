@@ -379,16 +379,16 @@ fn project_state_with_document(
                     .map(|fx| json!({"id":fx["id"],"type":fx["type"],"enabled":fx["on"]}))
                     .collect::<Vec<_>>()
             );
-            // The audio chain; its parameter values are in `properties`
-            // (`<effect id>.<key>`).
-            item["audioEffects"] = json!(
-                l["audioFx"]
-                    .as_array()
-                    .unwrap_or(&vec![])
-                    .iter()
-                    .map(|fx| json!({"id":fx["id"],"type":fx["type"],"enabled":fx["on"],"inputs":fx.get("inputs").cloned().unwrap_or(json!({}))}))
-                    .collect::<Vec<_>>()
-            );
+            // The audio chain, when there is one; its parameter values are
+            // in `properties` (`<effect id>.<key>`).
+            if let Some(chain) = l["audioFx"].as_array().filter(|c| !c.is_empty()) {
+                item["audioEffects"] = json!(
+                    chain
+                        .iter()
+                        .map(|fx| json!({"id":fx["id"],"type":fx["type"],"enabled":fx["on"],"inputs":fx.get("inputs").cloned().unwrap_or(json!({}))}))
+                        .collect::<Vec<_>>()
+                );
+            }
             item["textLayout"] = Value::Null; // fonts/layout host is a pending engine integration.
         }
         page.push(item);
@@ -399,9 +399,13 @@ fn project_state_with_document(
     } else {
         assets.iter().filter(|a|a["kind"]=="video"||a["kind"]=="audio").map(|a|{let mut v=json!({"id":a["id"],"name":a["name"],"kind":a["kind"],"duration":a["dur"],"available":false,"hasAudio":false});for k in ["w","h"]{if let Some(n)=a.get(k){v[if k=="w"{"width"}else{"height"}]=n.clone();}}v}).collect()
     };
-    Ok(
-        json!({"projectId":p["id"],"projectName":p["name"],"composition":{"id":p.get("compId").filter(|v| v.is_string()).unwrap_or(&p["id"]),"name":p.get("compName").filter(|v| v.is_string()).unwrap_or(&p["name"]),"width":p["w"],"height":p["h"],"fps":p["fps"],"duration":p["dur"],"workArea":p["work"],"background":p.get("backgroundFill").unwrap_or(&p["bg"]),"audioEffects":p.get("audioFx").cloned().unwrap_or(json!([])),"playhead":round(time),"revision":revision},"layerCount":layers.len(),"mediaAssets":media,"videoEditingTool":"edit_video","threeDEditingTool":"edit_3d","modelAssets":if index_only{vec![]}else{assets.iter().filter(|a|a["kind"]=="model"||a["kind"]=="image").map(|a|{let mut o=json!({"id":a["id"],"name":a["name"],"kind":a["kind"]});if let Some(f)=a.get("format"){o["format"]=f.clone();}o}).collect::<Vec<_>>()},"selection":selection,"memory":if crate::memory::enabled(&p){crate::memory::index(&p["memory"])}else{json!({"enabled":false})},"layers":page,"parameters":if index_only{json!({})}else{p.get("params").cloned().unwrap_or(json!({}))},"markers":if index_only{json!([])}else{p.get("markers").cloned().unwrap_or(json!([]))},"availableOperations":crate::commands::OPERATIONS,"availableCapabilities":null,"pagination":{"layerOffset":offset,"layerLimit":limit,"matchingLayerCount":matching.len(),"nextLayerOffset":if offset.saturating_add(page.len())<matching.len(){Some(offset+page.len())}else{None},"indexOnly":index_only,"keyframeOffset":key_offset,"propertyOffset":prop_offset,"propertyLimit":prop_limit,"note":"This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."}}),
-    )
+    let mut state =
+        json!({"projectId":p["id"],"projectName":p["name"],"composition":{"id":p.get("compId").filter(|v| v.is_string()).unwrap_or(&p["id"]),"name":p.get("compName").filter(|v| v.is_string()).unwrap_or(&p["name"]),"width":p["w"],"height":p["h"],"fps":p["fps"],"duration":p["dur"],"workArea":p["work"],"background":p.get("backgroundFill").unwrap_or(&p["bg"]),"playhead":round(time),"revision":revision},"layerCount":layers.len(),"mediaAssets":media,"videoEditingTool":"edit_video","threeDEditingTool":"edit_3d","modelAssets":if index_only{vec![]}else{assets.iter().filter(|a|a["kind"]=="model"||a["kind"]=="image").map(|a|{let mut o=json!({"id":a["id"],"name":a["name"],"kind":a["kind"]});if let Some(f)=a.get("format"){o["format"]=f.clone();}o}).collect::<Vec<_>>()},"selection":selection,"memory":if crate::memory::enabled(&p){crate::memory::index(&p["memory"])}else{json!({"enabled":false})},"layers":page,"parameters":if index_only{json!({})}else{p.get("params").cloned().unwrap_or(json!({}))},"markers":if index_only{json!([])}else{p.get("markers").cloned().unwrap_or(json!([]))},"availableOperations":crate::commands::OPERATIONS,"availableCapabilities":null,"pagination":{"layerOffset":offset,"layerLimit":limit,"matchingLayerCount":matching.len(),"nextLayerOffset":if offset.saturating_add(page.len())<matching.len(){Some(offset+page.len())}else{None},"indexOnly":index_only,"keyframeOffset":key_offset,"propertyOffset":prop_offset,"propertyLimit":prop_limit,"note":"This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."}});
+    // The master bus chain, when there is one.
+    if let Some(chain) = p.get("audioFx").filter(|c| c.as_array().is_some_and(|c| !c.is_empty())) {
+        state["composition"]["audioEffects"] = chain.clone();
+    }
+    Ok(state)
 }
 fn caption_digest(l: &Value, a: &Value) -> Value {
     let cues = l["d"]["cues"].as_array().cloned().unwrap_or_default();

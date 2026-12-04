@@ -363,15 +363,18 @@ pub fn overview(registry: &Registry) -> String {
             );
         }
     }
-    out.push_str("Audio effects (pm.audio.effects; on a clip, a track or \"master\"; types [\"effect:<id>\"] for parameters):\n");
-    for e in registry.data["audioEffects"].as_array().into_iter().flatten() {
-        let _ = writeln!(
-            out,
-            "    {} — {}",
-            e["id"].as_str().unwrap_or(""),
-            e["description"].as_str().unwrap_or("")
-        );
-    }
+    // Audio effects by id only; types ["effect:<id>"] describes one.
+    let audio: Vec<&str> = registry.data["audioEffects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    let _ = writeln!(
+        out,
+        "Audio effects (pm.audio.effects on a clip or \"master\"; types [\"effect:<id>\"]): {}",
+        audio.join(", ")
+    );
     out.push_str("Transitions:\n");
     for t in registry.data["transitions"]
         .as_array()

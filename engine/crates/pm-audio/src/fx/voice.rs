@@ -170,7 +170,7 @@ impl Voice {
             fft,
             rate,
             late_hops,
-            dereverb: 0.5,
+            dereverb: 0.0,
             scratch: vec![0.0; N],
             denoised_frame: vec![0.0; FRAME],
         }

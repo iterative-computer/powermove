@@ -255,8 +255,9 @@ pub fn channel() -> Definition {
     )
 }
 
-/// Voice enhancement: the clip's speech isolated from noise and room by the
-/// offline repair render (cached per clip), blended back by `amount`.
+/// Voice enhancement: the clip's speech isolated from noise by the on-device
+/// denoiser, its late room reverb trimmed by `dereverb` (off by default: on
+/// dry rooms it costs words), blended with the original by `amount`.
 pub fn voice() -> Definition {
     definition(
         VOICE,
@@ -264,7 +265,7 @@ pub fn voice() -> Definition {
         "Repair",
         vec![
             number("amount", "Amount", 70., [0., 100.], 1., "%"),
-            number("dereverb", "De-reverb", 50., [0., 100.], 1., "%"),
+            number("dereverb", "De-reverb", 0., [0., 100.], 1., "%"),
         ],
         None,
     )
