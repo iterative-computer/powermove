@@ -15,5 +15,7 @@ pub mod pipeline;
 pub mod runtime;
 pub mod store;
 pub mod speakers;
+pub mod spoken;
 pub mod vad;
+pub mod verify;
 pub mod voice;

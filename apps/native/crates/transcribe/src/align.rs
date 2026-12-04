@@ -565,9 +565,13 @@ pub fn frames_for(samples: usize) -> usize {
     }
     len
 }
-/// A word's letters as model classes (A–Z and the apostrophe).
+/// A word's letters as model classes (A–Z and the apostrophe), as the word
+/// is spoken: a written token ("150,000", "6", "50%") is read out first
+/// ([`crate::spoken`]), so it has letters to fit like any other word.
 pub fn spell(word: &str) -> Vec<usize> {
-    word.to_uppercase()
+    crate::spoken::spoken(word)
+        .concat()
+        .to_uppercase()
         .chars()
         .filter_map(|c| LETTERS.find(c).map(|i| 5 + i))
         .collect()
@@ -887,7 +891,7 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
             words[i].end = round(e);
         }
     }
-    // Unspellable words sit between their timed neighbours.
+    // Words with nothing to say (a dash) sit between their timed neighbours.
     for i in 0..words.len() {
         if timed[i].is_none() {
             let before = (0..i)
@@ -968,7 +972,9 @@ mod tests {
     #[test]
     fn spelling_keeps_letters_and_apostrophes() {
         assert_eq!(spell("It's"), vec![5 + 5, 5 + 1, 5 + 22, 5 + 7]);
-        assert!(spell("150").is_empty());
+        assert_eq!(spell("150"), spell("onehundredfifty"));
+        assert_eq!(spell("6,"), spell("six"));
+        assert!(spell("—").is_empty());
     }
     #[test]
     fn frames_follow_the_feature_encoder() {
@@ -1037,7 +1043,7 @@ mod tests {
         let a = spell("A")[0];
         let e = sure(&[0, a, 0, 0, 0, a, 0]);
         let samples = vec![0f32; 7 * HOP];
-        let mut words = vec![word("a", 0., 0.1), word("150", 0.1, 0.2), word("a", 0.2, 0.3)];
+        let mut words = vec![word("a", 0., 0.1), word("—", 0.1, 0.2), word("a", 0.2, 0.3)];
         fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[1].start, words[1].end), (0.04, 0.1));
         let mut long = vec![word("abcdefgh", 0., 0.1)];
