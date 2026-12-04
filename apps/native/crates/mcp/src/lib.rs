@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod commands;
 mod vector_commands;
 pub mod coedit;
+pub mod color_measure;
 pub mod completion;
 pub mod creative;
 pub mod cut_review;

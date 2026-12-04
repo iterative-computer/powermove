@@ -122,7 +122,9 @@
   const instanceOf = (e) => ("effect" in e && "layer" in e ? { layer: e.layer, id: e.id } : fail("Pass an effect from pm.effects.add or pm.effects.on."));
   const ease = (e) => e;
   // A checked MediaSource (see `checkArgs`) as tool arguments.
-  const source = (s) => ("asset" in s ? { assetId: s.asset } : { layerId: s.clip });
+  const source = (s) => ("asset" in s ? { assetId: s.asset } : "path" in s ? { path: s.path } : { layerId: s.clip });
+  // A read's { start, end } window as tool arguments.
+  const windowArgs = (o) => ({ ...(o.start !== undefined ? { start: o.start } : {}), ...(o.end !== undefined ? { end: o.end } : {}) });
   // Times to the millisecond: a read stays small enough to return or keep.
   const ms = (t) => (typeof t === "number" ? Math.round(t * 1000) / 1000 : t);
   const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: ms(w[1]), end: ms(w[2]) } : { ...w, start: ms(w.start), end: ms(w.end) })));
@@ -523,7 +525,7 @@
     layer: "LayerId (a string from pm.layers.list())",
     media: "MediaId (a string from pm.media.list())",
     composition: "CompositionId (a string from pm.compositions.list())",
-    source: "{ asset: MediaId } or { clip: LayerId }",
+    source: "{ asset: MediaId }, { clip: LayerId } or { path: \"/absolute/file\" }",
   };
   const badArg = (where, kind, v) => fail(`${where}: expected ${EXPECT[kind]}, got ${shape(v)}.`);
   const asLayer = (where, v) => (isId(v) ? v : isLayerObj(v) ? v.id : badArg(where, "layer", v));
@@ -535,6 +537,8 @@
     if (isObj(v)) {
       const a = "asset" in v, c = "clip" in v;
       if (a && !c && isId(v.asset)) return { asset: v.asset };
+      // A file by absolute path, read without importing it.
+      if (!a && !c && typeof v.path === "string" && v.path.startsWith("/")) return { path: v.path };
       if (c && !a && isId(v.clip)) return { clip: v.clip };
       if (!a && !c && isMediaObj(v)) return { asset: v.id };
       if (!a && !c && isLayerObj(v)) return { clip: v.id };
@@ -1266,6 +1270,37 @@
       if (clearOfInsets.p.offsetY !== st0.offsetY) await one({ type: "edit_captions", target: layer, op: "style", style: clearOfInsets.p });
       return { insets, faces: allFaces, moved: clearOfInsets.p, band: [Math.round(clearOfInsets.r.y0), Math.round(clearOfInsets.r.y1)], ...(facesHit.length ? { note } : {}) };
     };
+    // Colour measurements (luma, white balance, levels, saturation, scopes)
+    // at `at` (a time or times) or `count` times across `span`: of the
+    // rendered composition (what plays, every grade applied; a clip's own
+    // times by default), or with `source: true` / an asset or file, of the
+    // source frames before any effect.
+    const colorMeasure = async (target, o) => {
+      const usage = "pm.color.measure(target, { at | span, count?, region?, source? }): target is \"composition\", a clip, an asset or { path }; at a time or times, or span [start, end] with count (default 5).";
+      if (o.span !== undefined && !(Array.isArray(o.span) && o.span.length === 2 && o.span.every((t) => typeof t === "number") && o.span[1] > o.span[0])) fail(`${usage} Got span ${JSON.stringify(o.span)}.`);
+      const region = o.region === undefined ? {} : { region: o.region };
+      const clip = target !== "composition" && "clip" in target ? strips().find((x) => x.id === target.clip) : null;
+      const across = (a, b) => {
+        const n = Math.max(1, Math.min(48, o.count ?? 5));
+        return Array.from({ length: n }, (_, i) => ms(n === 1 ? (a + b) / 2 : a + ((b - a) * (i + 0.5)) / n));
+      };
+      const span = o.span ?? (clip ? [clip.from, clip.from + clip.duration] : null);
+      const times = o.at !== undefined ? (Array.isArray(o.at) ? o.at : [o.at]) : span ? across(span[0], span[1]) : null;
+      if (times && !times.every((t) => typeof t === "number" && Number.isFinite(t))) fail(`${usage} Got at ${JSON.stringify(o.at)}.`);
+      let frames;
+      if (target === "composition" || (clip && !o.source)) {
+        if (!times) fail(usage);
+        frames = [];
+        for (let i = 0; i < times.length; i += 5) frames.push(...(call("render_frames", { times: times.slice(i, i + 5), measure: region }).measured ?? []));
+      } else {
+        const r = await parallel("sample_media_frames", { ...source(target), ...(times ? { times } : { count: Math.max(1, Math.min(48, o.count ?? 5)) }), measure: region });
+        frames = r.measured ?? [];
+      }
+      const values = (f) => frames.map(f).filter((v) => typeof v === "number");
+      const mean = (f) => { const v = values(f); return v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 1000) / 1000 : null; };
+      const summary = frames.length > 1 ? { mean: { luma: mean((f) => f.luma?.mean), lumaP50: mean((f) => f.luma?.p50), black: mean((f) => f.levels?.black), white: mean((f) => f.levels?.white), warmth: mean((f) => f.whiteBalance?.warmth), tint: mean((f) => f.whiteBalance?.tint), rOverG: mean((f) => f.whiteBalance?.rOverG), bOverG: mean((f) => f.whiteBalance?.bOverG), saturation: mean((f) => f.saturation?.mean) } } : {};
+      return { of: target === "composition" || (clip && !o.source) ? "rendered composition" : "source frames", frames, ...summary };
+    };
     // Frames of the open composition at these times (render_frames takes
     // five a call: more go in batches).
     const renderLook = async (times, o = {}) => {
@@ -1374,7 +1409,13 @@
       return {
         ...layer(s),
         properties: props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null })),
-        effects: (item.effects ?? []).map((e) => ({ id: e.id, layer: s.id, effect: e.type, label: effectInfo(e.type)?.label ?? e.type, enabled: e.enabled !== false })),
+        // Each effect's parameters as set now (w259: an agent could change
+        // a look but not read what it was): keyed ones say so in `animated`.
+        effects: (item.effects ?? []).map((e) => {
+          const own = props.filter((p) => p.path.startsWith(`${e.id}.`));
+          const animated = own.filter((p) => (p.keyframes ?? []).length || p.expression).map((p) => p.path.slice(e.id.length + 1));
+          return { id: e.id, layer: s.id, effect: e.type, label: effectInfo(e.type)?.label ?? e.type, enabled: e.enabled !== false, params: Object.fromEntries(own.map((p) => [p.path.slice(e.id.length + 1), p.value])), ...(animated.length ? { animated } : {}) };
+        }),
         content: item.content ?? {},
         ...(isObj(item.transitions) ? { transitions: item.transitions } : {}),
         ...((f) => (f ? { framing: f } : {}))(framingOf(s, item.content ?? {}, props, comp)),
@@ -1419,11 +1460,12 @@
         return detailOf(allStrips.get(id), item, compOnce);
       });
     };
-    const handle = (layerId, instance, effect) => {
+    const handle = (layerId, instance, effect, params) => {
       const h = {
         id: instance,
         layer: layerId,
         effect,
+        ...(params ? { params } : {}),
         set: (params, options) => pm.effects.set(h, params, options),
         animate: async (param, keys) => {
           const info = effectInfo(effect);
@@ -1486,7 +1528,7 @@
         const wv = heard ? wave(heard) : null;
         return {
           asset: m.id, name: m.name, kind: m.kind, duration: pr?.duration ?? m.duration ?? 0,
-          video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
+          video: v ? { width: w, height: h, fps: v.fps ?? 0, ...(typeof v.frames === "number" && v.frames > 0 ? { frames: v.frames, picture: [v.pictureStart ?? 0, v.pictureEnd ?? 0] } : {}), orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           // Compact unless asked in full (w234: a 75 s clip passed the 16 KB
           // a script returns): each segment's words are the transcript's
@@ -2110,27 +2152,29 @@
       const pieces = list(clips).map((id) => all.find((x) => x.id === id) ?? fail(`No layer "${id}".`));
       const sounding = pieces.filter((x) => x.assetId && (x.type === "audio" || x.embeddedAudio));
       if (!sounding.length) fail("pm.audio.evenSpeakers: give clips with sound (a video's own sound, or audio clips).");
-      const out = { speakers: [], clips: 0, keyed: 0 };
+      const target = typeof o.targetLufs === "number" ? o.targetLufs : typeof o.targetDb === "number" ? o.targetDb : null;
+      const out = { speakers: [], lines: [], clips: 0, keyed: 0 };
+      const linear = (db) => Number(Math.pow(10, db / 20).toFixed(4));
+      const clamp = (v, m) => Math.max(-m, Math.min(m, v));
+      const r1 = (v) => (typeof v === "number" ? Number(v.toFixed(1)) : null);
+      const measuredLines = [];
       for (const asset of [...new Set(sounding.map((x) => x.assetId))]) {
         const read = await dialogueRead(asset);
-        const sp = read.speakers;
-        if (!read.read || !sp || sp.count < 2) {
+        // Speakers as the words say now: pm.media.assignSpeaker's
+        // corrections count (w259: only the read's count was looked at).
+        const words = (read.words ?? []).filter((w) => typeof w.speaker === "number");
+        const voices = new Set(words.map((w) => w.speaker));
+        if (!read.read || voices.size < 2) {
           out.note = `${read.read ? "One voice" : "No dialogue read (no word-timing model)"} in ${media().find((m) => m.id === asset)?.name ?? asset}: nothing to even.`;
           continue;
         }
-        const target = typeof o.targetDb === "number" ? o.targetDb : sp.levelsDb.reduce((a, b) => a + b, 0) / sp.count;
-        const gainDb = sp.levelsDb.map((l) => Math.max(-SPEAKER_GAIN_MAX_DB, Math.min(SPEAKER_GAIN_MAX_DB, target - l)));
-        const linear = (db) => Number(Math.pow(10, db / 20).toFixed(4));
-        sp.levelsDb.forEach((l, i) => out.speakers.push({ asset, speaker: i, levelDb: l, gainDb: Number(gainDb[i].toFixed(1)), talkSeconds: sp.talkSeconds[i] }));
-        const words = read.words.filter((w) => typeof w.speaker === "number");
         // The words as they play, piece by piece in timeline order (only the
-        // words each piece plays, w231: a turn keyed off a word past the cut
-        // ramped the gain over "living.").
-        const pieces = sounding.filter((x) => x.assetId === asset).sort((x, y) => x.from - y.from);
+        // words each piece plays, w231).
+        const mine = sounding.filter((x) => x.assetId === asset).sort((x, y) => x.from - y.from);
         const srcOut = (c) => (typeof c.sourceOut === "number" ? c.sourceOut : (c.sourceIn ?? 0) + c.duration * (c.speed ?? 1));
-        const played = pieces.flatMap((c) => words.filter((w) => (w.start + w.end) / 2 > (c.sourceIn ?? 0) && (w.start + w.end) / 2 < srcOut(c)).map((w) => ({ ...w, clip: c })));
-        // A speaker "turn" of a word or two under 0.5 s at a run's edge is a
-        // slip of the speaker read, not a turn: it keeps the voice around it.
+        const played = mine.flatMap((c) => words.filter((w) => (w.start + w.end) / 2 > (c.sourceIn ?? 0) && (w.start + w.end) / 2 < srcOut(c)).map((w) => ({ ...w, clip: c })));
+        // A "turn" of a word or two under 0.5 s at a run's edge is a slip of
+        // the speaker read, not a turn: it keeps the voice around it.
         for (let changed = true; changed; ) {
           changed = false;
           const runs = [];
@@ -2144,70 +2188,92 @@
             break;
           }
         }
-        const runs = [];
-        for (const w of played) (runs.length && runs[runs.length - 1].speaker === w.speaker ? runs[runs.length - 1].words.push(w) : runs.push({ speaker: w.speaker, words: [w] }));
-        // Each turn's gain from how loud it is where it plays (w238: a 10 dB
-        // drop at a handoff, Sol reel 2: one speaker-wide gain per voice put
-        // a quiet or mis-read turn far from the voice before it): the
-        // speakers' levels in these pieces are brought to their mean, and a
-        // turn of 0.4 s or more comes to its speaker's level (by at most
-        // 6 dB). Without a measurement, the dialogue read's speaker levels.
-        const lo = Math.min(...played.map((w) => w.start), Infinity), hi = Math.max(...played.map((w) => w.end), -Infinity);
-        const q = played.length ? await measureQuiet(asset, lo - 0.1, hi + 0.1).catch(() => null) : null;
-        const levelOf = (list) => {
-          if (!q || typeof q !== "object") return null;
-          let sum = 0, n = 0;
-          for (const w of list) for (let t = w.start; t < w.end; t += q.step) { const v = q.at(t); if (v !== null && v > q.thr) { sum += Math.pow(10, v / 10); n++; } }
-          return n >= 8 ? 10 * Math.log10(sum / n) : null;
-        };
-        const talkOf = (list) => list.reduce((n, w) => n + (w.end - w.start), 0);
-        const spkLevel = new Map();
-        for (const k of new Set(runs.map((r) => r.speaker))) spkLevel.set(k, levelOf(played.filter((w) => w.speaker === k)));
-        // A target asked for is in the dialogue read's levels: its gains.
-        const measured = typeof o.targetDb !== "number" && [...spkLevel.values()].every((v) => v !== null) && spkLevel.size > 0;
-        const mean = measured ? [...spkLevel.values()].reduce((a, b) => a + b, 0) / spkLevel.size : null;
-        const clamp = (v, m) => Math.max(-m, Math.min(m, v));
-        for (const r of runs) {
-          if (!measured) { r.gainDb = gainDb[r.speaker]; continue; }
-          const spk = clamp(mean - spkLevel.get(r.speaker), SPEAKER_GAIN_MAX_DB);
-          const own = talkOf(r.words) >= 0.4 ? levelOf(r.words) : null;
-          r.gainDb = clamp(spk + (own === null ? 0 : clamp(spkLevel.get(r.speaker) - own, 6)), SPEAKER_GAIN_MAX_DB);
+        // Lines: one speaker's run within one piece, a long run split at its
+        // pauses of 0.7 s or more into lines of at most ~12 s.
+        const lines = [];
+        for (const w of played) {
+          const last = lines[lines.length - 1];
+          const prev = last?.words[last.words.length - 1];
+          const split = !last || last.speaker !== w.speaker || prev.clip !== w.clip || (w.start - prev.end >= 0.7 && w.end - last.words[0].start > 12);
+          split ? lines.push({ speaker: w.speaker, words: [w] }) : last.words.push(w);
         }
-        if (measured) {
-          out.speakers = out.speakers.filter((x) => x.asset !== asset);
-          for (const [k, lv] of spkLevel) out.speakers.push({ asset, speaker: k, levelDb: Number(lv.toFixed(1)), gainDb: Number(clamp(mean - lv, SPEAKER_GAIN_MAX_DB).toFixed(1)), talkSeconds: Number(talkOf(played.filter((w) => w.speaker === k)).toFixed(2)) });
-          out.turns = (out.turns ?? 0) + runs.length;
-        }
-        for (const w of played) w.gainDb = runs.find((r) => r.words.includes(w)).gainDb;
-        for (const c of pieces) {
-          const path = c.type === "audio" ? "c.gain" : "c.audioGain";
-          const speed = c.speed ?? 1;
-          const at = (src) => c.from + (src - (c.sourceIn ?? 0)) / speed;
-          const mine = played.filter((w) => w.clip === c);
-          if (!mine.length) continue;
-          // Turns: where the gain changes, the middle of the gap.
-          const turns = [];
-          for (let i = 1; i < mine.length; i++) {
-            if (Math.abs(mine[i].gainDb - mine[i - 1].gainDb) > 0.05) turns.push({ at: at((mine[i - 1].end + mine[i].start) / 2), half: Math.min(0.04, Math.max(0.005, (mine[i].start - mine[i - 1].end) / 2 / speed)), to: mine[i].gainDb });
-          }
-          out.clips++;
-          if (!turns.length) {
-            await pm.keyframes.set(c.id, path, []);
-            await pm.properties.set(c.id, path, linear(mine[0].gainDb), { mode: "static" });
-            continue;
-          }
-          let keys = [{ time: c.from, value: linear(mine[0].gainDb) }];
-          let was = mine[0].gainDb;
-          for (const t of turns) {
-            keys.push({ time: t.at - t.half, value: linear(was) }, { time: t.at + t.half, value: linear(t.to) });
-            was = t.to;
-          }
-          keys.push({ time: c.end, value: linear(was) });
-          keys = keys.filter((k) => k.time >= c.from - 1e-6 && k.time <= c.end + 1e-6).map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value }));
-          await pm.keyframes.set(c.id, path, keys);
-          out.keyed++;
-        }
+        if (!lines.length) continue;
+        // Each line's loudness (BS.1770, gated) and each speaker's, read from
+        // the media (w259: peak envelopes under-corrected by half).
+        const wave = await parallel("media_waveform", { assetId: asset, image: false, spans: lines.map((l) => [ms(l.words[0].start), ms(l.words[l.words.length - 1].end), `s${l.speaker}`]) });
+        const spans = wave.loudness?.spans ?? [];
+        const groups = wave.loudness?.groups ?? [];
+        const level = new Map(groups.map((g) => [g.group, g.integratedLufs]));
+        lines.forEach((l, i) => {
+          l.lufs = spans[i]?.integratedLufs ?? null;
+          l.speakerLufs = level.get(`s${l.speaker}`) ?? null;
+          l.talk = l.words.reduce((n, w) => n + (w.end - w.start), 0);
+        });
+        measuredLines.push(...lines.map((l) => ({ ...l, asset, pieces: mine })));
       }
+      if (!measuredLines.length) return out;
+      // The target: asked for, else the speakers' mean loudness (each
+      // speaker's integrated level, by their talk time).
+      const bySpeaker = new Map();
+      for (const l of measuredLines) {
+        const key = `${l.asset}:${l.speaker}`;
+        const e = bySpeaker.get(key) ?? { asset: l.asset, speaker: l.speaker, lufs: l.speakerLufs, talk: 0 };
+        e.talk += l.talk;
+        bySpeaker.set(key, e);
+      }
+      const known = [...bySpeaker.values()].filter((e) => typeof e.lufs === "number");
+      if (!known.length) { out.note = "No speech loud enough to measure (every line under the −70 LUFS gate)."; return out; }
+      const goal = target ?? 10 * Math.log10(known.reduce((n, e) => n + e.talk * Math.pow(10, e.lufs / 10), 0) / known.reduce((n, e) => n + e.talk, 0));
+      // A line of a second or more comes to the target from its own
+      // loudness; a shorter one (too short to read alone) takes its
+      // speaker's gain. At most ±12 dB.
+      for (const l of measuredLines) {
+        const own = l.talk >= 1 && typeof l.lufs === "number" ? l.lufs : l.speakerLufs;
+        l.gainDb = typeof own === "number" ? clamp(goal - own, SPEAKER_GAIN_MAX_DB) : 0;
+        for (const w of l.words) w.gainDb = l.gainDb;
+      }
+      for (const e of bySpeaker.values()) out.speakers.push({ asset: e.asset, speaker: e.speaker, levelLufs: r1(e.lufs), gainDb: r1(typeof e.lufs === "number" ? clamp(goal - e.lufs, SPEAKER_GAIN_MAX_DB) : 0), talkSeconds: Number(e.talk.toFixed(2)) });
+      const words = measuredLines.flatMap((l) => l.words);
+      const at = (c, src) => c.from + (src - (c.sourceIn ?? 0)) / (c.speed ?? 1);
+      for (const c of [...new Set(measuredLines.flatMap((l) => l.pieces))]) {
+        const path = c.type === "audio" ? "c.gain" : "c.audioGain";
+        const speed = c.speed ?? 1;
+        const heard = words.filter((w) => w.clip === c);
+        if (!heard.length) continue;
+        // Where the gain changes: a short ramp in the middle of the gap.
+        const turns = [];
+        for (let i = 1; i < heard.length; i++) {
+          if (Math.abs(heard[i].gainDb - heard[i - 1].gainDb) > 0.05) turns.push({ at: at(c, (heard[i - 1].end + heard[i].start) / 2), half: Math.min(0.04, Math.max(0.005, (heard[i].start - heard[i - 1].end) / 2 / speed)), to: heard[i].gainDb });
+        }
+        out.clips++;
+        if (!turns.length) {
+          await pm.keyframes.set(c.id, path, []);
+          await pm.properties.set(c.id, path, linear(heard[0].gainDb), { mode: "static" });
+          continue;
+        }
+        let keys = [{ time: c.from, value: linear(heard[0].gainDb) }];
+        let was = heard[0].gainDb;
+        for (const t of turns) {
+          keys.push({ time: t.at - t.half, value: linear(was) }, { time: t.at + t.half, value: linear(t.to) });
+          was = t.to;
+        }
+        keys.push({ time: c.end, value: linear(was) });
+        keys = keys.filter((k) => k.time >= c.from - 1e-6 && k.time <= c.end + 1e-6).map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value }));
+        await pm.keyframes.set(c.id, path, keys);
+        out.keyed++;
+      }
+      // Each line where it plays, and the mix read again there: what the
+      // listener hears per line and per speaker now.
+      const placed = measuredLines.map((l) => { const c = l.words[0].clip; return [ms(at(c, l.words[0].start)), ms(at(c, l.words[l.words.length - 1].end)), `${l.asset}:${l.speaker}`]; });
+      const after = await parallel("media_waveform", { target: "composition", image: false, spans: placed }).catch(() => null);
+      const heardSpans = after?.spans ?? [];
+      out.lines = measuredLines.map((l, i) => ({ speaker: l.speaker, start: placed[i][0], end: placed[i][1], text: l.words.map((w) => w.text).join(" ").slice(0, 60), levelLufs: r1(l.lufs), gainDb: r1(l.gainDb), mixLufs: r1(heardSpans[i]?.integratedLufs) }));
+      const afterGroups = new Map((after?.groups ?? []).map((g) => [g.group, g.integratedLufs]));
+      for (const sp of out.speakers) sp.mixLufs = r1(afterGroups.get(`${sp.asset}:${sp.speaker}`));
+      const levels = out.speakers.map((sp) => sp.mixLufs).filter((v) => typeof v === "number");
+      out.targetLufs = r1(goal);
+      if (levels.length > 1) out.spreadLu = r1(Math.max(...levels) - Math.min(...levels));
+      if (out.lines.length > 80) { out.linesOmitted = out.lines.length - 80; out.lines = out.lines.slice(0, 80); }
       return out;
     };
 
@@ -8286,7 +8352,7 @@
         on: async (layerId) => (await pm.layers.get(layerId)).effects,
         get: async (layerId, effect) => {
           effectInfo(effect) ?? unknownEffect(effect);
-          return (await pm.layers.get(layerId)).effects.filter((e) => e.effect === effect).map((e) => handle(layerId, e.id, effect));
+          return (await pm.layers.get(layerId)).effects.filter((e) => e.effect === effect).map((e) => handle(layerId, e.id, effect, e.params));
         },
         set: async (fx, params, o) => {
           const info = effectInfo(fx.effect) ?? unknownEffect(fx.effect);
@@ -8450,6 +8516,7 @@
           const asset = needId(imported.assetId ?? imported.asset?.id ?? imported.id, `Importing ${file}`);
           return pm.effects.add(layerId, "applyColorLut", { ...(o ?? {}), lut: asset });
         },
+        measure: async (target, o = {}) => colorMeasure(target ?? "composition", o),
       },
       transitions: {
         list: () => REG.transitions,
@@ -8553,9 +8620,31 @@
           const f = captionFit(st, await pm.captions.cues(layerId), comp.width);
           return { fits: f.fits, size: st.size, fitsAt: f.size, column: f.column, longest: cased(f.longest, st), ...(f.worst ? { word: cased(f.worst, st) } : {}) };
         },
-        exportText: async (layerId, format) => {
-          const r = call("export_captions", { layerId, format });
-          return typeof r === "string" ? r : r.text ?? r.content ?? "";
+        exportText: async (layerId, format, o) => {
+          if (o === undefined) {
+            const r = call("export_captions", { layerId, format });
+            return typeof r === "string" ? r : r.text ?? r.content ?? "";
+          }
+          // Delivery rules and/or a file the person can open (the export folder).
+          const { path, replace, ...rules } = o;
+          const r = call("export_captions", { layerId, format, ...(Object.keys(rules).length ? { rules } : {}), ...(path ? { path } : {}), ...(replace ? { replace: true } : {}) });
+          return { text: r.text ?? "", cues: r.cues, ...(r.path ? { path: r.path } : {}), ...(r.report ? { report: r.report } : {}), ...(r.note ? { note: r.note } : {}) };
+        },
+        sentences: async (layerId) => call("export_captions", { layerId, sentences: true }).sentences ?? [],
+        translate: async (layerId, language, lines, o = {}) => {
+          if (typeof language !== "string" || !language) fail("pm.captions.translate(layer, language, lines): language is a tag such as \"es\" or \"de\".");
+          if (!Array.isArray(lines) || !lines.every((l) => typeof l === "string")) fail("pm.captions.translate(layer, language, lines): lines are your translations of pm.captions.sentences(layer), one string per sentence, in order.");
+          const { name, style, ...rules } = o;
+          const r = call("export_captions", { layerId, translate: lines, ...(Object.keys(rules).length ? { rules } : {}) });
+          const [d] = await getLayers([layerId]);
+          const id = await pm.captions.add(r.cues, { language, name: name ?? `${d?.name ?? "Captions"} (${language})`, ...(style ? { style } : {}) });
+          return { layer: id, cues: r.cues.length, report: r.report };
+        },
+        segment: async (layerId, rules = {}) => {
+          const r = call("export_captions", { layerId, format: "srt", rules, returnCues: true });
+          // Cues are kept in the layer's own seconds, as they are read.
+          await pm.captions.edit(layerId, { op: "replace", cues: (r.delivered ?? []).map((c) => ({ start: ms(c.start), end: ms(c.end), text: c.text })) });
+          return { cues: r.cues, report: r.report };
         },
       },
       media: {
@@ -8742,6 +8831,15 @@
           for (const layerId of list(clips)) call("edit_video", { operation: "audio", layerId, ...o });
         },
         loudness: (s) => pm.media.waveform(s),
+        align: async (a, b, o = {}) => {
+          if (o.search !== undefined && !(typeof o.search === "number" && o.search > 0)) fail(`pm.audio.align: search is the largest offset to try, in seconds (a positive number); got ${JSON.stringify(o.search)}.`);
+          return parallel("media_waveform", { ...source(a), image: false, ...windowArgs(o), align: { ...source(b), ...(o.search ? { search: o.search } : {}) } });
+        },
+        beats: async (s, o = {}) => {
+          if (o.tempo !== undefined && !(typeof o.tempo === "number" && o.tempo >= 30 && o.tempo <= 300)) fail(`pm.audio.beats: tempo is the beats per minute to prefer (30–300); got ${JSON.stringify(o.tempo)}.`);
+          const r = await parallel("media_waveform", { ...source(s), image: false, ...windowArgs(o), beats: o.tempo ? { tempo: o.tempo } : true });
+          return { ...r, onsets: (r.onsets ?? []).map(([time, strength]) => ({ time, strength })) };
+        },
       },
       look: {
         frames: async (times, o = {}) => {
@@ -8802,13 +8900,17 @@
           // `path`: the file's name (and format, from .mp4/.mov/.webm); files
           // land in the project's export folder, which `path` in the result
           // gives in full.
-          const { composition, path, ...rest } = o;
+          const { composition, path, readback, captionRules, ...rest } = o;
           if (path !== undefined) {
             if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
-            const m = /^(.*?)(?:\.(mp4|mov|webm))?$/i.exec(path.trim().split("/").pop());
+            const m = /^(.*?)(?:\.(mp4|mov|webm|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
-            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm" }[m[2].toLowerCase()];
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
           }
+          // Caption files re-cut to delivery rules: written beside the file
+          // by export_captions once it exists.
+          const sidecar = captionRules && rest.captionsSidecar && rest.captionsSidecar !== "none" ? rest.captionsSidecar : null;
+          if (sidecar) delete rest.captionsSidecar;
           // wait: false starts it and returns its jobId at once (w242: exports
           // took 100–150 s with nothing to show); pm.exports.status(jobId)
           // reads how far it got and, once done, its file.
@@ -8825,7 +8927,19 @@
           }
           const out = r.path ?? r.file ?? null;
           const asked = typeof path === "string" && path.includes("/") ? path.trim() : null;
-          return { ...r, status: r.status ?? "done", path: out, ...(asked && out && asked !== out ? { note: `Exports are written to the project's export folder: the file is ${out} (asked ${asked}).` } : {}) };
+          // The words heard back from the file are kept out unless asked
+          // (readback: true): ok, blocking and findings say what matters.
+          if (!readback && r.verified?.words?.text !== undefined) r = { ...r, verified: { ...r.verified, words: (({ text, ...w }) => w)(r.verified.words) } };
+          let captionFiles;
+          if (sidecar && out) {
+            const stem = out.split("/").pop().replace(/\.[^.]+$/, "");
+            const layers = strips(composition).filter((x) => x.type === "captions");
+            captionFiles = layers.map((x, i) => {
+              const c = call("export_captions", { layerId: x.id, format: sidecar, rules: captionRules, path: `${stem}${layers.length > 1 ? `.${i + 1}` : ""}.${sidecar}`, replace: o.replace === true });
+              return { layer: x.id, path: c.path, report: c.report ?? null };
+            });
+          }
+          return { ...r, status: r.status ?? "done", path: out, ...(captionFiles ? { captionFiles } : {}), ...(asked && out && asked !== out ? { note: `Exports are written to the project's export folder: the file is ${out} (asked ${asked}).` } : {}) };
         },
         status: async (jobId) => {
           if (typeof jobId !== "string" || !jobId) fail("pm.exports.status(jobId): the jobId pm.exports.video({ wait: false }) returned.");
@@ -9037,7 +9151,7 @@
     "properties.set": ["layer:layer"], "properties.expression": ["layer:layer"],
     "keyframes.set": ["layer:layer"], "keyframes.simplify": ["layers:layerList?"],
     "effects.add": ["layer:layer"], "effects.on": ["layer:layer"], "effects.get": ["layer:layer"],
-    "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"],
+    "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"], "color.measure": ["target:sourceOrComposition?"],
     "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],
     "text.set": ["layer:layer"],
     "captions.generate": ["clips:layerList"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
@@ -9045,10 +9159,10 @@
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.structure": ["asset:media"], "reframe.read": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
     "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.words": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
-    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"],
+    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"], "audio.align": ["a:source", "b:source"], "audio.beats": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "cuts.record": [{ cut: { clip: "layer" } }],
-    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
+    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"], "captions.sentences": ["layer:layer"], "captions.translate": ["layer:layer"], "captions.segment": ["layer:layer"],
     "extensions.updateSvg": ["layer:layer"],
     "reels.make": ["asset:media"],
     "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.remove": ["id:composition"],

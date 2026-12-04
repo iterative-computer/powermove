@@ -3160,7 +3160,7 @@ mod tests {
         let out = result(&ran);
         assert!(
             out["error"].as_str().unwrap().contains(
-                "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { asset: undefined }."
+                "pm.look.source(of): expected { asset: MediaId }, { clip: LayerId } or { path: \"/absolute/file\" }, got { asset: undefined }."
             ),
             "{out}"
         );
@@ -3504,6 +3504,7 @@ mod tests {
                 peak_p95_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
+                spans: serde_json::Value::Null,
             })
         }
     }

@@ -178,6 +178,7 @@ impl pm_mcp::EngineHook for Heard {
             peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
+                spans: serde_json::Value::Null,
         })
     }
     fn waveform(
@@ -201,8 +202,35 @@ impl pm_mcp::EngineHook for Heard {
                 _ => {}
             }
         }
+        // Loudness per asked span: the energy mean of the voiced levels
+        // (a stand-in for the engine's gated LUFS).
+        let mean = |ranges: &[(f64, f64)]| -> Option<f64> {
+            let e: Vec<f64> = ranges
+                .iter()
+                .flat_map(|(a, b)| (0..((b - a) * 100.).round() as usize).map(move |i| a + i as f64 / 100.))
+                .map(|t| f64::from(self.level(t)))
+                .filter(|l| *l > -70.)
+                .map(|l| 10f64.powf(l / 10.))
+                .collect();
+            (!e.is_empty()).then(|| 10. * (e.iter().sum::<f64>() / e.len() as f64).log10())
+        };
+        let loudness = if r.spans.is_empty() {
+            json!({})
+        } else {
+            let mut groups: Vec<(String, Vec<(f64, f64)>)> = vec![];
+            for (a, b, g) in &r.spans {
+                if let Some(g) = g {
+                    match groups.iter_mut().find(|x| &x.0 == g) {
+                        Some(x) => x.1.push((*a, *b)),
+                        None => groups.push((g.clone(), vec![(*a, *b)])),
+                    }
+                }
+            }
+            json!({"spans": r.spans.iter().map(|(a, b, g)| json!({"start": a, "end": b, "group": g, "integratedLufs": mean(&[(*a, *b)])})).collect::<Vec<_>>(),
+                "groups": groups.iter().map(|(g, x)| json!({"group": g, "integratedLufs": mean(x)})).collect::<Vec<_>>()})
+        };
         Ok(pm_mcp::media_tools::Waveform {
-            loudness: json!({}),
+            loudness,
             silences,
             image: None,
             levels: r
@@ -2675,7 +2703,8 @@ impl pm_mcp::services::Speech for Voices {
 /// the clip's edge keys nothing (the ramp over "living." at a cut).
 #[test]
 fn even_speakers_turns_only_between_played_words() {
-    let f = Fixture::new();
+    // Speaker 0 heard at -20 dB, speaker 1 at -30 dB (source seconds).
+    let f = measured(Heard { voice: vec![(1.0, 3.0, -20.), (4.0, 6.0, -30.)] });
     f.host.lock().unwrap().speech = Some(Arc::new(Voices));
     let mut s = f.session();
     ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
@@ -2692,6 +2721,11 @@ fn even_speakers_turns_only_between_played_words() {
     assert_eq!(keys.len(), 4, "{r}");
     assert!(keys.iter().all(|t| !(1.4..2.6).contains(t)), "{r}");
     assert!((keys[1] - 2.96).abs() < 0.02 && (keys[2] - 3.04).abs() < 0.02, "{r}");
+    // w262: each line is levelled from its own measured loudness: the
+    // quieter speaker's line comes up 10 dB more than the louder one's.
+    let lines = r["e"]["lines"].as_array().expect("lines");
+    let gain = |speaker: i64| lines.iter().find(|l| l["speaker"] == speaker).map(|l| num(&l["gainDb"])).unwrap();
+    assert!((gain(1) - gain(0) - 10.).abs() < 0.6, "{r}");
 }
 
 /// w232: source-second words with a long opening sentence (a question after
