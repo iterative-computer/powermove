@@ -2902,11 +2902,14 @@ impl EngineHook for EngineJobs {
             *b = pm_mcp::structure::refine_cut(b, 1. / fps, |t| {
                 self.source_frames(&r.request, &[t], (64, 36)).ok()?.first().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h))
             });
-            // On the frame grid: the old shot's last frame starts at
-            // `start`, the new shot's first at `end`.
+            // On the frame grid, at the new shot's first frame: the old shot
+            // ends where the new one starts (w263: the old shot's end was its
+            // last frame's start, a frame before the next shot, so a split
+            // between the two, or at their midpoint, landed a frame early).
             let frame = |t: f64| (t * fps + 1e-6).floor() / fps;
             let (a, z) = (frame(b.start), frame(b.end));
-            *b = pm_mcp::structure::Boundary { kind: b.kind, start: a, end: if z > a { z } else { a + 1. / fps } };
+            let at = if z > a { z } else { a + 1. / fps };
+            *b = pm_mcp::structure::Boundary { kind: b.kind, start: at, end: at };
         }
         let shots = pm_mcp::structure::assemble(&times, &looks, &boundaries, r.start, r.end);
         // Faces and text on each shot, from frames at a third and two thirds
