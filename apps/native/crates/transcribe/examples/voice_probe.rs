@@ -25,6 +25,22 @@ fn main() {
     let levels = p::Levels::from_pcm(&pcm, 16000.);
     let room = p::room(&levels);
     println!("read {:.2} s; noise {:.1} dBFS, unvoiced from {:.1} dB; room {:?}", t.elapsed().as_secs_f64(), voice.noise_level_db, voice.unvoiced_db, room);
+    if args.get(3).is_some_and(|a| a == "noisy-gaps") {
+        // Reference gaps of 0.4 s or more holding noise only: no voice step,
+        // and a level over the room's quiet most of the way.
+        for w in words.windows(2) {
+            let (a, b) = (w[0].end + 0.04, w[1].start - 0.04);
+            if b - a < 0.32 {
+                continue;
+            }
+            let steps: Vec<usize> = (voice.index(a)..voice.index(b)).collect();
+            let loud = steps.iter().filter(|&&i| levels.db_at(i) > room.room_db + 6.).count();
+            if steps.iter().all(|&i| !voice.at(i)) && loud * 2 >= steps.len() {
+                println!("{:.2} {:.2} {:?} {:?} loud {}/{}", w[0].end, w[1].start, w[0].text, w[1].text, loud, steps.len());
+            }
+        }
+        return;
+    }
     if let Some(span) = args.get(3) {
         let (a, b) = span.split_once(':').expect("t0:t1");
         let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
