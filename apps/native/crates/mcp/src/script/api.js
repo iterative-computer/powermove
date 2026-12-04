@@ -1379,11 +1379,24 @@
       return Object.freeze(h);
     };
 
-    const shotsOf = (m) => {
-      const r = call("sample_media_frames", { assetId: m.id, auto: true, count: 8, quality: "small" });
-      const picks = r.frames ?? [];
-      const frames = framesOf(r, (i) => ({ label: `${m.name}: shot from ${picks[i]?.since ?? picks[i]?.time ?? 0} s`, time: picks[i]?.time ?? null }));
-      return picks.map((p, i) => ({ start: i === 0 ? 0 : p.since ?? p.time, end: picks[i + 1]?.since ?? picks[i + 1]?.time ?? m.duration ?? p.time, time: p.time ?? 0, frame: frames[i], flags: null, faces: null }));
+    // A video's shots, from the programme read (w251: 8 coarse scene picks
+    // with faces null): every shot with what opened and closed it (a cut, a
+    // dissolve, a fade), the faces and text on it, and a frame for the eight
+    // longest (the rest have frame: null).
+    const shotsOf = async (m) => {
+      const r = await parallel("sample_media_frames", { assetId: m.id, structure: true });
+      const all = r.shots ?? [];
+      const longest = new Set([...all.keys()].sort((a, b) => (all[b].end - all[b].start) - (all[a].end - all[a].start)).slice(0, 8));
+      const picks = [...longest].sort((a, b) => a - b);
+      const mid = (x) => Number(((x.start + x.end) / 2).toFixed(3));
+      let frames = [];
+      if (picks.length) {
+        try {
+          const f = call("sample_media_frames", { assetId: m.id, times: picks.map((i) => mid(all[i])), quality: "small" });
+          frames = framesOf(f, (k) => ({ label: `${m.name}: shot ${picks[k] + 1} at ${mid(all[picks[k]])} s`, time: mid(all[picks[k]]) }));
+        } catch { frames = []; }
+      }
+      return all.map((x, i) => ({ start: x.start, end: x.end, time: mid(x), frame: frames[picks.indexOf(i)] ?? null, opened: x.opened?.kind ?? null, closed: x.closed?.kind ?? null, motion: x.motion, black: x.black, faces: x.faces, text: x.text, flags: null }));
     };
 
     const understand = async (ids, o) => {
@@ -1408,7 +1421,7 @@
         // Shots (frames sampled across the file, seconds of decoding) only
         // when asked for: pm.media.shots, or { shots: true }.
         if (visual && o.shots === true) {
-          try { shots = shotsOf(m); } catch { shots = []; }
+          try { shots = await shotsOf(m); } catch { shots = []; }
         }
         const width = v?.width ?? 0, height = v?.height ?? 0, rotation = v?.rotation ?? 0;
         const [w, h] = Math.abs(rotation) % 180 === 90 ? [height, width] : [width, height];
@@ -1423,7 +1436,7 @@
           transcript: said ? { ...said, segments: said.segments.map(({ words: sw, ...g }) => ({ ...g, ...(o.full ? { words: sw } : {}), speaker: null })) } : null,
           dialogue: perceived ? (({ lengthened, voice: _voice, ...d }) => ({ ...d, ...(o.full ? { lengthened } : {}), words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) }))(perceived) : null,
           shots,
-          thumbnails: shots.map((x) => x.frame),
+          thumbnails: shots.map((x) => x.frame).filter(Boolean),
         };
       };
       // Bound in-flight assets so large libraries don't flood the worker queue.
@@ -2943,11 +2956,144 @@
     const dialogueRead = async (asset) => {
       try {
         const d = await dialogueRaw(asset);
-        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [], voice: Array.isArray(d.voice) ? d.voice : null };
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [], voice: Array.isArray(d.voice) ? d.voice : null, music: Array.isArray(d.music) ? d.music : [] };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
     const dialogueWords = async (asset) => (await dialogueRead(asset)).words;
+    // What tighten keeps whole on a clip (source seconds): the protected
+    // sections pm.media.structure finds on its media (unless protect: false
+    // or structure: false) and the agent's own protect: [[s, e]]; with the
+    // sections found either way (pauses.leave may exceed 2 s in one) and
+    // where the picture changes.
+    const programmeOf = async (assetId, o) => {
+      const asked = [];
+      if (o.protect !== undefined && o.protect !== false) {
+        if (!Array.isArray(o.protect) || !o.protect.every((x) => Array.isArray(x) && x.length === 2 && x.every((v) => typeof v === "number" && Number.isFinite(v)) && x[1] > x[0]))
+          fail(`protect is a list of source spans to keep whole, [[start, end], …] in seconds (end after start), or false; got ${JSON.stringify(o.protect)}.`);
+        for (const [a, b] of o.protect) asked.push({ start: a, end: b, kind: "asked", why: "protected as asked" });
+      }
+      let st = null;
+      if (o.structure !== false) { try { st = await structureOf(assetId); } catch { /* no structure read: only what was asked */ } }
+      const detected = (st?.sections ?? []).filter((x) => x.protect).map((x) => ({ start: x.start, end: x.end, kind: x.kind, why: x.why }));
+      const spans = [...asked, ...(o.protect === false ? [] : detected)].sort((a, b) => a.start - b.start);
+      return { spans, detected, shotChanges: st?.shotChanges ?? [] };
+    };
+    // A programme's structure (w251): real footage is not only talking. Its
+    // non-speech sections — music (a bed, a sting), graphics and title cards,
+    // cutaways and b-roll, a fade to black — are read where nobody speaks,
+    // from the sound (music over the recording's own noise, tonal, not
+    // speech-like) and the picture (a shot mostly unspoken: text on it is a
+    // card, a different picture a cutaway, black a fade). Each section's span
+    // takes in its own transitions (the dissolve or fade into and out of a
+    // card), so a cut that meets it keeps them. Protected sections are what
+    // tighten, reels.make and cleanup never shorten.
+    const STRUCTURE_GAP = 1, MUSIC_MIN = 2, SHOT_UNSPOKEN = 0.25;
+    const structureKept = new Map();
+    const structureOf = async (asset, o = {}) => {
+      const m = media().find((x) => x.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`);
+      if (!o.fresh && structureKept.has(asset)) return structureKept.get(asset);
+      const duration = m.duration ?? 0;
+      const [read, pic] = await Promise.all([
+        m.kind === "video" || m.kind === "audio" ? dialogueRead(asset).catch(() => ({ read: false, words: [], music: [] })) : { read: false, words: [], music: [] },
+        m.kind === "video" ? parallel("sample_media_frames", { assetId: asset, structure: true }).catch((e) => ({ error: String(e?.message ?? e) })) : null,
+      ]);
+      const words = (read.words ?? []).filter((w) => String(w.text ?? "").trim() && w.end > w.start).map((w) => [w.start, w.end]).sort((a, b) => a[0] - b[0]);
+      const end = Math.max(duration, words.length ? words[words.length - 1][1] : 0, pic?.window?.[1] ?? 0);
+      // Where nobody speaks: gaps of STRUCTURE_GAP s or more, the head and tail too.
+      const quiet = [];
+      let at = 0;
+      for (const [a, b] of words) { if (a - at >= STRUCTURE_GAP) quiet.push([at, a]); at = Math.max(at, b); }
+      if (end - at >= STRUCTURE_GAP) quiet.push([at, end]);
+      if (!words.length && end > 0) quiet.splice(0, quiet.length, [0, end]);
+      const spoken = (a, b) => words.reduce((n, [x, y]) => n + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
+      const r3 = (x) => Number(x.toFixed(3));
+      const found = [];
+      for (const run of read.music ?? []) {
+        const long = run.end - run.start >= MUSIC_MIN;
+        found.push({ kind: long ? "music" : "sound", start: run.start, end: run.end, confidence: long ? run.confidence : Number((run.confidence * 0.6).toFixed(2)),
+          why: long ? `tonal sound ${run.overNoiseDb} dB over the recording's noise where nobody speaks (a music bed or sting)` : `a short burst of tonal sound ${run.overNoiseDb} dB over the noise (a laugh, a reaction or a sting): not protected unless you protect it`, music: long });
+      }
+      const shots = Array.isArray(pic?.shots) ? pic.shots : [];
+      for (const sh of shots) {
+        const len = sh.end - sh.start;
+        if (len < 0.4) continue;
+        const share = spoken(sh.start, sh.end) / len;
+        if (share >= SHOT_UNSPOKEN) continue;
+        const textArea = (sh.text ?? []).reduce((n, r) => n + (r[2] - r[0]) * (r[3] - r[1]), 0);
+        const faces = sh.faces ?? null;
+        const [kind, why, confidence] = sh.black
+          ? ["fade", "the picture goes to black where nobody speaks (a designed pause)", 0.75]
+          : textArea >= 0.01
+            ? ["card", `a shot with text on it (${Math.round(textArea * 100)}% of the frame) where ${share ? `almost ` : ""}nobody speaks: a title or question card`, 0.85]
+            : ["cutaway", `a shot ${faces && faces.length ? "with a face but no one speaking in it" : "with no face"} where ${share ? "almost " : ""}nobody speaks: a cutaway or b-roll`, faces && !faces.length ? 0.7 : 0.6];
+        // The shot's own transitions are part of it (a gradual one known to
+        // a frame step, so a step more); a hard cut's side ends on the next
+        // shot's first frame, narrowed to the frame.
+        const pad = pic?.step ?? 0.25;
+        const a = sh.opened && sh.opened.kind !== "cut" ? Math.max(0, sh.opened.start - pad) : sh.start;
+        const b = sh.closed ? (sh.closed.kind !== "cut" ? sh.closed.end + pad : sh.closed.end) : sh.end;
+        found.push({ kind, start: a, end: b, confidence, why, shot: [sh.start, sh.end], transitions: { in: sh.opened?.kind ?? null, out: sh.closed?.kind ?? null }, ...(faces ? { faces: faces.length } : {}), ...(sh.text ? { text: sh.text.length } : {}) });
+      }
+      // A fade out and back in around a stretch nobody speaks in.
+      for (const bd of pic?.boundaries ?? []) {
+        if (bd.kind !== "fadeOut") continue;
+        const back = (pic.boundaries ?? []).find((x) => x.kind === "fadeIn" && x.start >= bd.end - 1e-3 && x.start - bd.end < 10);
+        const [a, b] = [bd.start, back ? back.end : bd.end];
+        if (spoken(a, b) / Math.max(1e-3, b - a) < SHOT_UNSPOKEN) found.push({ kind: "fade", start: Math.max(0, a - (pic?.step ?? 0.25)), end: b + (pic?.step ?? 0.25), confidence: 0.75, why: `a fade ${back ? "to black and back" : "out"} where nobody speaks`, transitions: { in: "fadeOut", out: back ? "fadeIn" : null } });
+      }
+      // Each found section is kept where nobody speaks (its transitions
+      // with it), then the ones that meet merge into one, the strongest
+      // naming it.
+      const rank = { card: 4, fade: 3, cutaway: 2, music: 1, sound: 0 };
+      const pieces = [];
+      for (const f of found) {
+        for (const [qa, qb] of quiet) {
+          const [a, b] = [Math.max(f.start, qa - 0.05), Math.min(f.end, qb + 0.05)];
+          if (b - a >= Math.min(0.5, (f.end - f.start) * 0.5)) pieces.push({ ...f, start: a, end: b });
+        }
+      }
+      pieces.sort((x, y) => x.start - y.start);
+      const sections = [];
+      for (const p of pieces) {
+        const last = sections[sections.length - 1];
+        if (last && p.start <= last.end + 0.05 && (p.kind === "sound") === (last.kind === "sound")) {
+          const lead = rank[p.kind] > rank[last.kind] ? p : last;
+          last.evidence.push(p.kind);
+          Object.assign(last, { kind: lead.kind, why: lead === p ? `${p.why}; ${last.why}` : `${last.why}; ${p.why}`, end: Math.max(last.end, p.end), confidence: Math.min(0.97, Math.max(last.confidence, p.confidence) + 0.1),
+            music: last.music || p.music || undefined, transitions: lead.transitions ?? last.transitions, shot: lead.shot ?? last.shot, faces: lead.faces ?? last.faces, text: lead.text ?? last.text });
+        } else sections.push({ ...p, evidence: [p.kind] });
+      }
+      const out = {
+        asset, duration: r3(end),
+        sections: sections.map((x) => ({ kind: x.kind, start: r3(x.start), end: r3(x.end), seconds: r3(x.end - x.start), confidence: x.confidence, protect: x.kind !== "sound", why: x.why,
+          ...(x.music && x.kind !== "music" ? { music: true } : {}), ...(x.transitions ? { transitions: x.transitions } : {}), ...(x.shot ? { shot: x.shot.map(r3) } : {}), ...(x.faces !== undefined ? { faces: x.faces } : {}), evidence: [...new Set(x.evidence)] })),
+        shots: shots.length,
+        // Where the picture changes (source seconds): a join there is a real
+        // shot change, never a jump to hide.
+        shotChanges: (pic?.boundaries ?? []).map((x) => r3((x.start + x.end) / 2)),
+        ...(pic?.error ? { note: `The picture could not be read (${pic.error}): sections come from the sound alone.` } : !read.read ? { note: "No dialogue read: sections come from the picture alone and every shot counts as unspoken where no transcript says otherwise." } : {}),
+      };
+      structureKept.set(asset, out);
+      return out;
+    };
+    // The spans tighten keeps whole on a clip (source seconds): the
+    // protected sections detected on its media (unless protect: false or
+    // structure: false) and the agent's own protect: [[s, e]].
+    const protectedSpans = async (assetId, o) => {
+      const spans = [];
+      if (o.protect !== undefined && o.protect !== false) {
+        if (!Array.isArray(o.protect) || !o.protect.every((x) => Array.isArray(x) && x.length === 2 && x.every((v) => typeof v === "number" && Number.isFinite(v)) && x[1] > x[0]))
+          fail(`protect is a list of source spans to keep whole, [[start, end], …] in seconds (end after start), or false; got ${JSON.stringify(o.protect)}.`);
+        for (const [a, b] of o.protect) spans.push({ start: a, end: b, kind: "asked", why: "protected as asked" });
+      }
+      if (o.protect !== false && o.structure !== false) {
+        try {
+          for (const x of (await structureOf(assetId)).sections) if (x.protect) spans.push({ start: x.start, end: x.end, kind: x.kind, why: x.why });
+        } catch { /* no structure read: only what was asked */ }
+      }
+      return spans.sort((a, b) => a.start - b.start);
+    };
     // The dialogue read as the host gives it, its words spelled as
     // corrected (w234: timeline.transcript showed "INEV" while the captions
     // said "I interview"): every read, the edit's transcript and the
@@ -3627,19 +3773,33 @@
       if (o.breaths !== undefined && o.breaths !== false && o.breaths !== "take" && o.breaths !== "keep") fail(`breaths is "take" (default), "keep" or false; got ${JSON.stringify(o.breaths)}.`);
       const breaths = o.breaths === false ? null : o.breaths ?? "take";
       const within = o.leave?.withinSentence ?? 0.1, between = o.leave?.betweenSentences ?? 0.15;
-      for (const v of [within, between, ...(o.pauses ?? []).map((x) => x.leave), ...(o.cuts ?? []).map((x) => x.leave ?? 0)]) {
+      for (const v of [within, between, ...(o.cuts ?? []).map((x) => x.leave ?? 0)]) {
         if (!(v >= 0 && v <= 2)) fail(`A leave is the air kept at a join, 0–2 s (0.1–0.18 s is usual); got ${v}.`);
       }
+      // A pause's leave over 2 s only where its gap holds a programme section (checked once the words are read).
+      for (const x of o.pauses ?? []) if (!(x.leave >= 0 && x.leave <= 120)) fail(`A leave is the air kept at a join, 0–2 s (0.1–0.18 s is usual; more only where the gap holds a card, music or a fade); got ${x.leave}.`);
       const fmt = (x) => Number(x.toFixed(3));
       const sec = (x) => Number(x.toFixed(1));
       // With the dialogue read, the app's cut gate measures every edge on
       // the same words and sound: an edge the levels here can't place goes
       // to it (it cuts words said in one breath at their dip, crossfaded, or
       // holds the cut with the quiet either side).
-      const [read, measured] = await Promise.all([
+      const [read, measured, prog] = await Promise.all([
         dialogueRead(s.assetId).catch(() => ({ read: false, words: null })),
         o.audio === false ? null : measureQuiet(s.assetId, sourceIn - 1, sourceOut + 1),
+        programmeOf(s.assetId, o),
       ]);
+      // The protected spans that play in this clip, merged (source seconds).
+      const guard = [];
+      for (const x of prog.spans) {
+        const [a, b] = [Math.max(x.start, sourceIn), Math.min(x.end, sourceOut)];
+        if (b - a < 0.05) continue;
+        const last = guard[guard.length - 1];
+        if (last && a <= last.end + 0.02) Object.assign(last, { end: Math.max(last.end, b), kind: last.kind === x.kind ? last.kind : `${last.kind}+${x.kind}` });
+        else guard.push({ start: a, end: b, kind: x.kind, why: x.why });
+      }
+      const protIn = (lo, hi) => guard.filter((x) => x.start < hi - 1e-3 && x.end > lo + 1e-3);
+      const keptWhole = new Map();
       const heard = o.transcript?.words ?? read.words ?? fail(`${s.name}'s media has no transcript yet.`);
       const gated = read.read;
       // The dialogue read's gaps (by the word they follow), when the indices
@@ -3663,6 +3823,12 @@
       const words = (q && !(gated && !o.transcript?.words) ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
       const ends = new Set(sentencesOf(words).map((x) => x.end));
       const textOf = (list) => list.map((w) => w.text).join(" ");
+      for (const x of o.pauses ?? []) {
+        if (x.leave <= 2) continue;
+        const k = words.findIndex((w) => w.i === x.after);
+        const [lo, hi] = [k >= 0 ? words[k].end : NaN, k >= 0 && k + 1 < words.length ? words[k + 1].start : sourceOut];
+        if (!(k >= 0 && prog.detected.some((y) => y.start < hi && y.end > lo))) fail(`A leave over 2 s keeps a programme section's air (a card, music, a fade: pm.media.structure); the gap after word ${x.after} holds none. A leave is 0–2 s (0.1–0.18 s is usual); got ${x.leave}.`);
+      }
       // The air each join leaves (w236: fixed 0.10 / 0.15 s made every beat
       // the same length). Natural by default: more after a line that lands
       // (a question, the end of a point), less mid-thought, a breath before a
@@ -3929,6 +4095,28 @@
         if (asked) used.add(asked);
         const edge = !L || !R;
         const leave = asked ? asked.leave : edge ? between : fallback;
+        // A gap holding a protected section (a card, music, a fade, a span
+        // asked for) keeps it whole, its own transitions with it: only the
+        // dead air either side of it goes, to the section's edge (pinned
+        // there, so no edge moves into it), with air beside the words.
+        const P = protIn(lo, hi);
+        if (P.length) {
+          const [first, last] = [P[0], P[P.length - 1]];
+          const side = asked ? Math.min(asked.leave / 2, 2) : between;
+          for (const x of P) keptWhole.set(fmt(x.start), { kind: x.kind, source: [fmt(x.start), fmt(x.end)], seconds: fmt(x.end - x.start), why: x.why, ...(L ? { after: L.text } : {}), ...(R ? { before: R.text } : {}) });
+          const need = asked ? 0.02 : deadAir;
+          const before = [L ? Math.max(lo, la + side) : sourceIn, first.start];
+          if (first.start - lo >= need && before[1] - before[0] >= 0.1) {
+            plan.push({ asked: !!asked, kind: "pause", reason: `${sec(first.start - lo)} s of dead air before the ${first.kind} (kept whole)`, words: null, text: "", L, R: null, leave: side, parts: null, exact: false,
+              a: before[0], b: before[1], pinB: true, spanA: [lo, first.start], spanB: [first.start, first.start], protects: first.kind });
+          }
+          const after = [last.end, R ? Math.min(hi, hi - side) : sourceOut];
+          if (hi - last.end >= need && after[1] - after[0] >= 0.1) {
+            plan.push({ asked: !!asked, kind: "pause", reason: `${sec(hi - last.end)} s of dead air after the ${last.kind} (kept whole)`, words: null, text: "", L: null, R, leave: side, parts: null, exact: false,
+              a: after[0], b: after[1], pinA: true, spanA: [last.end, last.end], spanB: [last.end, hi], protects: last.kind });
+          }
+          return;
+        }
         const pacedWhy = !asked && !edge ? paced.why : null;
         const voiced = L && !asked ? (gapAfter.get(L.i)?.sound ?? []).reduce((n, [x, y]) => n + y - x, 0) : 0;
         // A gap the dialogue read hears speaking-level sound in (words the
@@ -4008,6 +4196,23 @@
       }
       for (const x of o.pauses ?? []) {
         if (!used.has(x)) review.push({ kind: "pause", reason: x.reason ?? "", words: [x.after, x.after], text: "", why: `No pause after word ${x.after} to trim here: it is next to a cut (whose leave sets that join), has no word after it, or is outside this clip.` });
+      }
+      // A word cut never reaches into a protected section: its edge stops at
+      // the section (pinned there); one naming words inside a span asked for
+      // goes to review.
+      for (let k = plan.length - 1; k >= 0; k--) {
+        const p = plan[k];
+        if (!p.gone?.length) continue;
+        const [g0, g1] = [p.gone[0].start, p.gone[p.gone.length - 1].end];
+        for (const x of protIn(p.a, p.b)) {
+          if (x.start >= g1 - 1e-3) { p.b = Math.min(p.b, x.start); p.pinB = true; }
+          else if (x.end <= g0 + 1e-3) { p.a = Math.max(p.a, x.end); p.pinA = true; }
+          else {
+            review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: `These words play inside a protected ${x.kind} (${fmt(x.start)}–${fmt(x.end)} s source): left whole. Pass protect: false (or a protect list without it) to cut them.`, edges: [] });
+            plan.splice(k, 1);
+            break;
+          }
+        }
       }
       // Edges onto measured quiet; what can't be placed safely is handed back.
       const placed = [];
@@ -4139,6 +4344,8 @@
           const inPiece = words.filter((w) => !cutAt.has(w.i) && w.end > x.b + 1e-3 && w.start < y.a - 1e-3);
           const whole = inPiece.filter((w) => w.start >= x.b - 1e-3 && w.end <= y.a + 1e-3);
           if (whole.some((w) => !DISPOSABLE.has(w.text.toLowerCase().replace(/[^a-z']/g, ""))) || inPiece.some((w) => locked.has(w.i))) continue;
+          // A protected section between them stays: never folded away.
+          if (protIn(x.b, y.a).length) continue;
           const partsOf = (p) => p.parts ?? [{ kind: p.kind, reason: p.reason, words: p.text, ...(p.words ? { wordRange: p.words } : {}), ...(p.check ? { check: p.check } : {}) }];
           const word = [x, y].find((p) => p.kind !== "pause") ?? y;
           const fillerish = inPiece.length && inPiece.every((w) => /^(um|uh|er|erm|ah|like|well)$/.test(w.text.toLowerCase().replace(/[^a-z']/g, "")));
@@ -4619,6 +4826,7 @@
         if (heldPlans.includes(beside) && !air.some((g) => Math.abs(g.lo - drop.L.end) < 1e-3)) air.push({ L: drop.L, R: drop.R, lo: drop.L.end, hi: drop.R.start, leave: drop.leave, why: `put back: the cut beside it ("${beside.text || beside.kind}") was held` });
       }
       for (const g of air) {
+        if (protIn(g.lo, g.hi).length) continue;
         const [a, b] = [g.lo + g.leave / 2, g.hi - g.leave / 2];
         if (b - a < Math.max(0.1, 2 / fps)) continue;
         const host = strips().find((y) => y.assetId === s.assetId && y.type === s.type && typeof y.sourceIn === "number" && y.sourceIn <= a + 1e-6 && (y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) >= b - 1e-6);
@@ -4644,7 +4852,7 @@
       // `punchIn: false`: no punch-ins (dissolves only); `jumpCuts: false`:
       // cuts only.
       const hidden = s.type === "video" && o.jumpCuts !== false
-        ? await hideJoins(s, pieces, { shots: o.shots ?? [], punchIn: o.punchIn, fps, speed, words, q })
+        ? await hideJoins(s, pieces, { shots: o.shots ?? prog.shotChanges, punchIn: o.punchIn, fps, speed, words, q })
         : { joins: [], jumps: [], punchedIn: [], dissolved: [], skipped: 0, scale: null };
       const { jumps, punchedIn, skipped } = hidden;
       // The sound at each join (w236): a level step between pieces is
@@ -6582,6 +6790,10 @@
           return settled("transcribe_media", { assetId: asset, perceive: "locate", word });
         },
         shots: async (asset) => shotsOf(media().find((m) => m.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`)),
+        structure: async (asset, o = {}) => {
+          if (typeof asset !== "string" || !asset) fail("pm.media.structure(asset): a media asset id (pm.media.list()).");
+          return structureOf(asset, o);
+        },
         query: async (s, pattern, o = {}) => {
           const { segments } = await pm.media.transcribe(s);
           const re = typeof pattern === "string" ? new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : pattern;
@@ -6976,7 +7188,7 @@
     "text.set": ["layer:layer"],
     "captions.generate": ["clips:layerList"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
     "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
-    "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
+    "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.structure": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
     "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.words": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"],

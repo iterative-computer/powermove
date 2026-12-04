@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 19;
+const VERSION: u32 = 20;
 const RATE: f64 = 16000.;
 /// A gap's sound read again with no words is no speech only when it runs on
 /// at least this long without a break (s): longer than a missed word.
@@ -427,7 +427,15 @@ pub fn reading(
                 "sound": g.sound.runs.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>()})
         })
         .collect();
+    // Music and other designed sound where nobody speaks (w251): a card's
+    // bed, an intro sting. Programme structure protects it from dead-air cuts.
+    let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+    let music: Vec<Value> = pm_transcribe::music::runs(&pcm, RATE, &spans)
+        .iter()
+        .map(|r| json!({"start": (r.start * 1000.).round() / 1000., "end": (r.end * 1000.).round() / 1000., "confidence": r.confidence, "overNoiseDb": r.over_noise_db}))
+        .collect();
     let value = json!({
+        "music": music,
         "room": room,
         // The noise the voice was read against (its level, dBFS).
         "noiseDb": voiced.noise_level_db,
