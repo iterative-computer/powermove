@@ -3561,7 +3561,7 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Request, String> {
-        use pm_kernel::commands::effects::{AddEffect, EffectCommand, EffectDefinition, ParamDefinition};
+        use pm_kernel::commands::effects::EffectCommand;
         let layer = model.primary().ok_or("No selected layer")?.to_owned();
         if model.selected_layers().len() != 1 || !model.editable(&layer) {
             return Err("Select one unlocked clip".into());
@@ -3584,38 +3584,8 @@ impl Properties {
         let (label, commands): (&str, Vec<pm_kernel::Command>) = match intent["action"].as_str() {
             Some("add") => {
                 let ty = intent["effect"].as_str().ok_or("Audio effect")?;
-                let def = pm_fx_defs::audio::definition_of(ty).ok_or("Unknown audio effect")?;
-                let params = def
-                    .params
-                    .iter()
-                    .filter(|p| !p.is_reference())
-                    .map(|p| ParamDefinition {
-                        key: p.k.clone(),
-                        kind: p.kind.clone().unwrap_or_else(|| "number".into()),
-                        default: pm_model::json::parse(&p.def.to_string()).unwrap_or(pm_model::Value::Null),
-                        min: p.min.as_ref().and_then(serde_json::Number::as_f64),
-                        max: p.max.as_ref().and_then(serde_json::Number::as_f64),
-                        reference: false,
-                    })
-                    .collect();
-                let add = AddEffect {
-                    layer_id: layer.clone(),
-                    effect_id: pm_kernel::new_id("f"),
-                    definition: EffectDefinition {
-                        effect_type: def.id.clone(),
-                        version: 1,
-                        label: def.label.clone(),
-                        params,
-                        source_processing: false,
-                        backdrop: false,
-                    },
-                    parameters: pm_model::Map::new(),
-                    inputs: None,
-                    open: true,
-                    enabled: true,
-                    enabled_animation: None,
-                    index: None,
-                };
+                let add = pm_kernel::commands::effects::add_audio_effect(&layer, ty, pm_model::Map::new(), None)
+                    .ok_or("Unknown audio effect")?;
                 ("Add Audio Effect", vec![EffectCommand::Add(Box::new(add)).into()])
             }
             Some("remove") => {

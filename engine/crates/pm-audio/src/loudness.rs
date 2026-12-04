@@ -616,3 +616,34 @@ mod tests {
         assert!(true_db.abs() < 0.05, "expected ~0 dBTP, got {true_db}");
     }
 }
+
+#[cfg(test)]
+mod running_tests {
+    use super::Running;
+
+    fn tone(amplitude: f32, start: usize, frames: usize) -> Vec<Vec<f32>> {
+        let wave: Vec<f32> = (start..start + frames)
+            .map(|i| amplitude * (std::f32::consts::TAU * 1000. * i as f32 / 48_000.).sin())
+            .collect();
+        vec![wave.clone(), wave]
+    }
+
+    #[test]
+    fn the_running_reading_integrates_what_played_and_starts_over_on_a_jump() {
+        let mut running = Running::new(48_000, 2);
+        assert_eq!(running.reading(), None);
+        let block = 4_800;
+        for n in 0..30 {
+            running.push((n * block) as i64, &tone(0.1, n * block, block), block);
+        }
+        // A 1 kHz tone at −20 dBFS on both channels: −20 LUFS (the K filter
+        // lifts 1 kHz by the 0.691 the formula takes off), −20 dBTP.
+        let (lufs, peak) = running.reading().unwrap();
+        assert!((lufs.unwrap() + 20.).abs() < 0.2, "{lufs:?}");
+        assert!((peak + 20.).abs() < 0.2, "{peak}");
+        // A seek: the next render does not follow, so it measures anew.
+        running.push(10 * 48_000, &tone(0.5, 0, block), block);
+        let (_, peak) = running.reading().unwrap();
+        assert!((peak + 6.).abs() < 0.2, "{peak}");
+    }
+}

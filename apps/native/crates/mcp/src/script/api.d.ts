@@ -849,7 +849,9 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
   parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
-  parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
+  parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null;
+  /** What a clip's sound carries (null clears): the Audio panel's quick fixes follow it. */
+  audioRole?: "dialogue" | "music" | "effects" | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** One editing skill (pm.skills.list). */
 interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added"; /** Its text's size. */ bytes: number }
@@ -1355,7 +1357,7 @@ type Command = HandEditOption & (
   | { type: "set_easing"; keyframes: readonly KeyframeId[]; curve: Ease }
   | { type: "set_expression"; target: LayerId; path: PropertyPath | EffectParamPath; expression: string | null }
   | { type: "set_content"; target: LayerId; patch: { [key: string]: Json } }
-  | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null } }
+  | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
   | { type: "set_composition"; patch: CompositionPatch }
   | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
   | { type: "delete_layers"; targets: readonly LayerId[] }

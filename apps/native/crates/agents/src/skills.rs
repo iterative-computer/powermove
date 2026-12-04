@@ -55,6 +55,10 @@ const STOCK: &[(&str, &str)] = &[
         "customize-editor",
         include_str!("../skills/customize-editor/SKILL.md"),
     ),
+    (
+        "sound-cleanup",
+        include_str!("../skills/sound-cleanup/SKILL.md"),
+    ),
 ];
 /// Where a profile keeps the person's own and edited guides.
 pub const FOLDER: &str = "Skills";

@@ -381,7 +381,10 @@ fn project_state_with_document(
             );
             // The audio chain, when there is one; its parameter values are
             // in `properties` (`<effect id>.<key>`).
-            if let Some(chain) = l["audioFx"].as_array().filter(|c| !c.is_empty()) {
+            if let Some(role) = l["audioRole"].as_str() {
+            item["audioRole"] = json!(role);
+        }
+        if let Some(chain) = l["audioFx"].as_array().filter(|c| !c.is_empty()) {
                 item["audioEffects"] = json!(
                     chain
                         .iter()

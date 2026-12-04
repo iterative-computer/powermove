@@ -299,6 +299,25 @@ fn set_layer_refusals_have_the_old_messages() {
 }
 
 #[test]
+fn a_sounding_layer_carries_an_audio_role_and_others_refuse_it() {
+    let mut s = store();
+    let role = |r: Option<&str>| LayerPatch {
+        audio_role: Some(r.map(str::to_owned)),
+        ..Default::default()
+    };
+    run(&mut s, patch("sound", role(Some("music"))));
+    assert_eq!(get(&layer(&s, "sound"), &["audioRole"]).as_str(), Some("music"));
+    run(&mut s, patch("clip", role(Some("dialogue"))));
+    assert_eq!(get(&layer(&s, "clip"), &["audioRole"]).as_str(), Some("dialogue"));
+    run(&mut s, patch("sound", role(None)));
+    assert!(get(&layer(&s, "sound"), &["audioRole"]).is_null());
+    let e = refused(&mut s, patch("sound", role(Some("voice"))), Origin::Interface);
+    assert!(e.to_string().contains("Unknown audio role"), "{e}");
+    let e = refused(&mut s, patch("box", role(Some("music"))), Origin::Interface);
+    assert!(e.to_string().contains("no sound"), "{e}");
+}
+
+#[test]
 fn reparenting_keeps_the_world_position() {
     let mut s = store();
     // top sits at x 10; box at x 50. Parented to top, box's local x is 40.

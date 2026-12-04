@@ -9,7 +9,7 @@ Good: the voice is clear and close, nothing distracts in the pauses, and every w
 
 ## Listen first
 - `pm.review()` names what the mix has: noise in the pauses, sibilance, clipping. Fix what it names, not everything.
-- Know which clips are voices. Music and effects keep their own sound; never run Voice Enhance on them.
+- Know which clips are voices. Music and effects keep their own sound; never run Voice Enhance on them. Mark each clip's role with `pm.layers.set(id, { audioRole: "dialogue" })` (or `"music"`, `"effects"`): the Audio panel's quick fixes follow it.
 
 ## Voices
 - Noise, hiss or a busy room: `pm.audio.enhance(clips)` adds Voice Enhance to each clip (amount 70 by default). Raise `amount` only when the noise still distracts; at 100 the pauses go silent and word onsets can thin.

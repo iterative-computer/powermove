@@ -236,6 +236,49 @@ pub fn chain_for_type(effect_type: &str) -> &'static str {
     }
 }
 
+/// `add_effect` of an audio effect (`pm_fx_defs::audio`): its definition,
+/// `parameters` over the defaults, and `inputs` (a compressor's
+/// `sidechain`). Properties' Add Audio Effect and the Audio panel's quick
+/// fixes add effects this way, as `pm.audio.effects.add` does.
+pub fn add_audio_effect(
+    layer_id: &str,
+    effect_type: &str,
+    parameters: Map,
+    inputs: Option<Value>,
+) -> Option<AddEffect> {
+    let def = pm_fx_defs::audio::definition_of(effect_type)?;
+    let params = def
+        .params
+        .iter()
+        .map(|p| ParamDefinition {
+            key: p.k.clone(),
+            kind: p.kind.clone().unwrap_or_else(|| "number".into()),
+            default: pm_model::json::parse(&p.def.to_string()).unwrap_or(Value::Null),
+            min: p.min.as_ref().and_then(serde_json::Number::as_f64),
+            max: p.max.as_ref().and_then(serde_json::Number::as_f64),
+            reference: p.is_reference(),
+        })
+        .collect();
+    Some(AddEffect {
+        layer_id: layer_id.into(),
+        effect_id: super::new_id("f"),
+        definition: EffectDefinition {
+            effect_type: def.id.clone(),
+            version: 1,
+            label: def.label.clone(),
+            params,
+            source_processing: false,
+            backdrop: false,
+        },
+        parameters,
+        inputs,
+        open: true,
+        enabled: true,
+        enabled_animation: None,
+        index: None,
+    })
+}
+
 /// Layers that sound: audio, a video's soundtrack, a precomposition's mix.
 fn has_audio_effects(layer_type: &str) -> bool {
     matches!(layer_type, "audio" | "video" | "precomp")
