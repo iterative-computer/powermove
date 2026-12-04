@@ -1884,7 +1884,7 @@ impl McpSession {
                     let before = crate::automation::document_json(&view.snapshot)?;
                     let after = host.read_document(&id)?;
                     let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);
-                    let placed = crate::integrity::placed(name, args, &before);
+                    let placed = crate::integrity::placed(name, args, &before, &after);
                     let broken = crate::integrity::broken(&before, &after, &placed, fps);
                     if !broken.is_empty() {
                         let restored = host.restore(

@@ -142,9 +142,24 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
     // Overlaps: two clips of one recording playing at once that did not
     // before, beyond any transition or blended join their edges declare.
     let overlap = |x: &Clip, y: &Clip| (x.end.min(y.end) - x.from.max(y.from)).max(0.);
+    // How far a clip ran into the clip after it (or the one before ran into
+    // it) before the edit: an overlap a ripple carries over to the clip that
+    // closes up is the composition's own, not the edit's.
+    let ran_on = |id: &str, out: bool| -> f64 {
+        let Some(c) = find(&was, id).map(|i| &was[i]) else { return 0. };
+        was.iter()
+            .filter(|o| o.id != c.id && o.kind == c.kind && if out { o.from > c.from } else { o.from < c.from })
+            .map(|o| overlap(c, o))
+            .fold(0., f64::max)
+    };
     let allowed = |x: &Clip, y: &Clip| {
         let (first, second) = if x.from <= y.from { (x, y) } else { (y, x) };
-        first.overlap_out.max(second.overlap_in) + tol
+        first
+            .overlap_out
+            .max(second.overlap_in)
+            .max(ran_on(&first.id, true))
+            .max(ran_on(&second.id, false))
+            + tol
     };
     for (i, x) in now.iter().enumerate() {
         for y in &now[i + 1..] {
@@ -191,9 +206,10 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
 }
 
 /// The layers an agent edit places on purpose: every layer raw commands or
-/// a strip edit name, and the clip of a move, trim, retime, remove or audio
-/// split. A cut, restore, split or slip places nothing: it must close up.
-pub fn placed(tool: &str, args: &Value, before: &Value) -> HashSet<String> {
+/// a strip edit name or add, and the clip of a move, trim, retime, remove,
+/// insert or audio split (with any layer it adds). A cut, restore, split or
+/// slip places nothing: it must close up, pieces it makes included.
+pub fn placed(tool: &str, args: &Value, before: &Value, after: &Value) -> HashSet<String> {
     let ids: HashSet<String> = before["layers"]
         .as_array()
         .into_iter()
@@ -201,7 +217,7 @@ pub fn placed(tool: &str, args: &Value, before: &Value) -> HashSet<String> {
         .filter_map(|l| l["id"].as_str().map(str::to_owned))
         .collect();
     let mut out = HashSet::new();
-    let mut named = |v: &Value, out: &mut HashSet<String>| {
+    let named = |v: &Value, out: &mut HashSet<String>| {
         fn walk(v: &Value, ids: &HashSet<String>, out: &mut HashSet<String>) {
             match v {
                 Value::String(s) if ids.contains(s) => {
@@ -214,15 +230,31 @@ pub fn placed(tool: &str, args: &Value, before: &Value) -> HashSet<String> {
         }
         walk(v, &ids, out);
     };
-    match tool {
-        "apply_commands" | "edit_layer_strips" => named(args, &mut out),
+    let places = match tool {
+        "apply_commands" | "edit_layer_strips" => {
+            named(args, &mut out);
+            true
+        }
         "edit_video" => {
             let op = args["operation"].as_str().unwrap_or("");
-            if matches!(op, "move" | "trim" | "speed" | "remove" | "separate_audio") {
+            let places = matches!(op, "move" | "trim" | "speed" | "remove" | "separate_audio" | "insert");
+            if places {
                 named(&args["layerId"], &mut out);
             }
+            places
         }
-        _ => {}
+        _ => false,
+    };
+    if places {
+        out.extend(
+            after["layers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["id"].as_str())
+                .filter(|id| !ids.contains(*id))
+                .map(str::to_owned),
+        );
     }
     out
 }
