@@ -14,9 +14,10 @@ use objc2_foundation::{NSArray, NSDictionary, NSRect};
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
-/// Faces in one RGBA8 frame: `[x0, y0, x1, y1]` as fractions of the frame
-/// from the top left. Empty when the detector isn't there or fails.
-pub(crate) fn in_frame(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+/// What a Vision rectangle request (faces, text) finds in one RGBA8 frame:
+/// `[x0, y0, x1, y1]` as fractions of the frame from the top left. Empty
+/// when the detector isn't there or fails.
+fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
         return vec![];
@@ -44,7 +45,7 @@ pub(crate) fn in_frame(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     };
     let (Some(handler_class), Some(request_class)) = (
         AnyClass::get(c"VNImageRequestHandler"),
-        AnyClass::get(c"VNDetectFaceRectanglesRequest"),
+        AnyClass::get(request),
     ) else {
         return vec![];
     };
@@ -86,15 +87,31 @@ pub(crate) fn in_frame(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
 
 /// Faces across `frames` (RGBA8): one rectangle per face, the union of
 /// where it sat in the frames it was found in, largest first.
+/// Faces in one RGBA8 frame, as found (no merging across frames).
+pub(crate) fn in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, w, h, c"VNDetectFaceRectanglesRequest"))).unwrap_or_default()
+}
 pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
     let found: Vec<[f64; 4]> = frames
         .iter()
         .flat_map(|(pixels, w, h)| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h, c"VNDetectFaceRectanglesRequest")))
                 .unwrap_or_default()
         })
         .collect();
     merge(found)
+}
+
+/// Text in each frame (Vision's text rectangles): the lines of text found,
+/// `[x0, y0, x1, y1]` fractions of the frame, per frame.
+pub fn text(frames: &[(Vec<u8>, u32, u32)]) -> Vec<Vec<[f64; 4]>> {
+    frames
+        .iter()
+        .map(|(pixels, w, h)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h, c"VNDetectTextRectanglesRequest")))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Overlapping rectangles become one (their union).

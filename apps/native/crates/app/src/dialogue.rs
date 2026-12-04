@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 19;
+const VERSION: u32 = 22;
 const RATE: f64 = 16000.;
 /// A gap's sound read again with no words is no speech only when it runs on
 /// at least this long without a break (s): longer than a missed word.
@@ -216,6 +216,15 @@ pub fn reading(
     // The voice against this recording's own noise (w249): its quiet is the
     // room's and the noise's, so word times never run on into a street at
     // speaking level.
+    // The second ear (w250): the aligner's own decode of the whole file, with
+    // no words given. It hears hesitations the speech model leaves out (as
+    // "a", "uh", "um"), says when a short word is the word itself and not a
+    // drawn-out hesitation, and hears nothing where a re-read hole's words
+    // were made up of music or noise.
+    let ear: Option<Vec<Word>> = (transcript.timing == "word")
+        .then(transcription::word_aligner)
+        .flatten()
+        .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)));
     let voiced = pm_transcribe::voice::Voice::read(&pcm, RATE, &heard);
     let quiet = voiced.quiet(levels, &sound.quiet);
     // Word times brought in to the sound, so the waits they covered show.
@@ -240,7 +249,11 @@ pub fn reading(
             let heard: Vec<Word> = transcription::transcribe(request, cancel.clone(), |_| {})
                 .map(|t| t.segments.into_iter().flat_map(|s| s.words).collect())
                 .unwrap_or_default();
-            let back = p::recovered(&words, *hole, heard);
+            let mut back = p::recovered(&words, *hole, heard);
+            if let Some(ear) = &ear {
+                let said: Vec<Word> = words.iter().filter(|w| w.end <= hole.start + 1e-3).cloned().collect();
+                back.retain(|w| !pm_transcribe::ear::made_up(ear, w, &said));
+            }
             reread.push(json!({"start": hole.start, "end": hole.end,
                 "words": back.iter().map(|w| json!([w.text.trim(), w.start, w.end])).collect::<Vec<_>>()}));
             recovered.extend(back);
@@ -349,9 +362,19 @@ pub fn reading(
     // a word timed short left its own voiced tail in the gap, heard as a
     // hum, and the filler cut took the end of "Earth."): only a hum apart
     // from its neighbours' sound is a filler.
-    let heard_words = p::heard_filler_words(&p::gaps(&words, levels, room, 0.15), &pcm, RATE);
+    // Hesitations the transcript left out, as the second ear spells them in
+    // the gaps between words (w250: most of an unseen speaker's "uh"s were
+    // never listed).
+    let gaps_between: Vec<(usize, f64, f64)> = (0..words.len().saturating_sub(1))
+        .filter(|&i| p::spoken(&words[i]) && p::spoken(&words[i + 1]))
+        .map(|i| (i, words[i].end, words[i + 1].start))
+        .collect();
+    let hesitations = ear.as_deref().map(|e| pm_transcribe::ear::heard_in_gaps(&words, &gaps_between, e)).unwrap_or_default();
+    let before_put = words.clone();
+    let heard_words = pm_transcribe::ear::put_in(&mut words, &hesitations);
     if !heard_words.is_empty() {
-        let shift = |i: usize| i + heard_words.iter().filter(|h| h.start < words[i].start).count();
+        // Indices read above move past the words put in.
+        let shift = |i: usize| i + heard_words.iter().filter(|h| h.start < before_put[i].start).count();
         for v in lengthened.iter_mut().chain(relocated.iter_mut()).chain(resettled.iter_mut()) {
             if let Some(i) = v["word"].as_u64() {
                 v["word"] = json!(shift(i as usize));
@@ -360,26 +383,27 @@ pub fn reading(
         for f in &mut heard_as {
             f.word = f.word.map(shift);
         }
-        words.extend(heard_words.iter().cloned());
-        words.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
-    let fine = p::gaps(&words, levels, room, 0.15);
-    let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
+    let mut fillers = p::fillers(&words, levels, &pcm, RATE, ear.as_deref());
     fillers.retain(|f| !heard_as.iter().any(|h| h.word == f.word));
     fillers.extend(heard_as);
     for f in &mut fillers {
         if let Some(i) = f.word
-            && heard_words.iter().any(|h| h.start == words[i].start && h.end == words[i].end)
+            && let Some(h) = hesitations.iter().find(|h| (h.start - words[i].start).abs() < 2e-3 && (h.end - words[i].end).abs() < 2e-3)
         {
             f.by = "sound";
+            f.confidence = 0.9;
             f.note = Some(format!(
-                "heard, not written: a level hum the transcript has no word for, put in as word {i} (\"uh\"); cutting word {i} cuts it"
+                "heard, not written: the second ear (the aligner's own decode) hears \"{}\" here and the transcript has no word, put in as word {i} (\"uh\"); cutting word {i} cuts it",
+                h.spelled
             ));
         }
     }
     fillers.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut retakes = p::retakes(&words, levels);
+    // Only deliveries that were abandoned (w250): deliberate parallels and
+    // repeats said on purpose are listed apart.
+    let (mut retakes, repeats) = p::abandoned(p::retakes(&words, levels), &words, levels, room);
     let read = |a: f64, b: f64| -> Option<Vec<f32>> {
         let (x, y) = ((a.max(0.) * RATE).round() as usize, (b * RATE).round() as usize);
         (x < y && x < pcm.len()).then(|| pcm[x..y.min(pcm.len())].to_vec())
@@ -427,7 +451,15 @@ pub fn reading(
                 "sound": g.sound.runs.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>()})
         })
         .collect();
+    // Music and other designed sound where nobody speaks (w251): a card's
+    // bed, an intro sting. Programme structure protects it from dead-air cuts.
+    let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+    let music: Vec<Value> = pm_transcribe::music::runs(&pcm, RATE, &spans)
+        .iter()
+        .map(|r| json!({"start": (r.start * 1000.).round() / 1000., "end": (r.end * 1000.).round() / 1000., "confidence": r.confidence, "overNoiseDb": r.over_noise_db}))
+        .collect();
     let value = json!({
+        "music": music,
         "room": room,
         // The noise the voice was read against (its level, dBFS).
         "noiseDb": voiced.noise_level_db,
@@ -454,6 +486,10 @@ pub fn reading(
         "holes": reread,
         "fillers": fillers,
         "retakes": retakes,
+        // Phrases said again on purpose (a parallel, emphasis, a sentence
+        // said twice): not restarts; listed so nothing heard is hidden.
+        "repeats": repeats.iter().map(|r| json!({"kind": r.kind, "phrase": r.phrase,
+            "deliveries": r.deliveries.iter().map(|d| json!({"fromWord": d.from_word, "toWord": d.to_word, "start": d.start, "end": d.end, "text": d.text})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "cues": cues,
         "computeMs": started.elapsed().as_millis() as u64,
     });
@@ -653,7 +689,7 @@ pub fn in_composition(value: &Value, clip: Linear) -> Value {
     let mut out = value.clone();
     // Items wholly outside the clip go; words keep their indices, so they
     // are left in place.
-    for key in ["gaps", "holes", "fillers", "retakes", "cues"] {
+    for key in ["gaps", "holes", "fillers", "retakes", "repeats", "cues"] {
         if let Some(a) = out[key].as_array_mut() {
             a.retain(
                 |item| match item.get("deliveries").and_then(Value::as_array) {

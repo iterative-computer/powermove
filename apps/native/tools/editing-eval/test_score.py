@@ -129,6 +129,75 @@ class DeadAir(unittest.TestCase):
         self.assertEqual(run(doc(CLEAN))["deadAirOver1s"], 0)
 
 
+class ProgrammeSound(unittest.TestCase):
+    """Wordless stretches read from the clip's samples (w251): steady noise, a steady hum and silence are dead air; a
+    music bed (chords changing every 0.5 s over the noise) is programme sound the edit keeps, not dead air."""
+
+    DUR = 14.0
+    WORDS = [("one", 0.5, 1.5), ("two", 3.5, 4.5), ("three", 6.5, 7.5), ("four", 9.5, 10.5), ("five", 12.5, 13.3)]
+    NOISE, MUSIC, SILENCE, HUM = (1.5, 3.5), (4.5, 6.5), (7.5, 9.5), (10.5, 12.5)
+    CHORDS = [(262, 330, 392), (349, 440, 523), (392, 494, 587), (440, 523, 659)]
+    _cache = {}
+
+    @classmethod
+    def clip(cls):
+        if "audio" not in cls._cache:
+            import math, random
+            rate, rnd = 16000, random.Random(11)
+            x = []
+            for k in range(int(rate * cls.DUR)):
+                t = k / rate
+                inside = lambda span: span[0] <= t < span[1]
+                if inside(cls.SILENCE):
+                    x.append(0)
+                    continue
+                v = 400 * (rnd.random() * 2 - 1)  # room noise
+                if any(a <= t < b for _, a, b in cls.WORDS):  # a voice: 140 Hz and its harmonics
+                    v += sum(2500 / h * math.sin(2 * math.pi * 140 * h * t) for h in range(1, 6))
+                elif inside(cls.MUSIC):
+                    chord = cls.CHORDS[int((t - cls.MUSIC[0]) / 0.5) % len(cls.CHORDS)]
+                    v += sum(1200 * math.sin(2 * math.pi * f * t) for f in chord)
+                elif inside(cls.HUM):  # a steady hum: fixed harmonics of 240 Hz
+                    v += sum(800 * math.sin(2 * math.pi * 240 * h * t) for h in (1, 2, 3))
+                x.append(int(v))
+            cls._cache["audio"] = score.Audio.from_samples(x, rate)
+        return cls._cache["audio"]
+
+    def score_it(self, audio):
+        ref = score.Reference.build({"media": {"name": "clip.mov", "duration": self.DUR},
+                                     "words": [{"text": w, "start": a, "end": b} for w, a, b in self.WORDS],
+                                     "sentenceEnds": [len(self.WORDS) - 1], "marks": []})
+        d = doc([(0.0, self.DUR)])
+        d["assets"]["A"]["dur"] = self.DUR
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.json"
+            p.write_text(json.dumps(d))
+            return score.score(p, ref, audio)["comps"][0]
+
+    def gaps(self, rows):
+        """Which wordless stretch of the clip each row is (by its middle)."""
+        names = {"noise": self.NOISE, "music": self.MUSIC, "silence": self.SILENCE, "hum": self.HUM}
+        mid = lambda r: r["timeline"] + r["seconds"] / 2
+        return sorted(n for r in rows for n, (a, b) in names.items() if a <= mid(r) < b)
+
+    def test_music_is_kept_programme_and_noise_hum_silence_are_dead_air(self):
+        c = self.score_it(self.clip())
+        self.assertEqual(self.gaps(c["detail"]["deadAirRaw"]), ["hum", "music", "noise", "silence"])
+        self.assertEqual(self.gaps(c["detail"]["programmeKept"]), ["music"])
+        self.assertEqual(self.gaps(c["detail"]["deadAir"]), ["hum", "noise", "silence"])
+        self.assertEqual(c["deadAirOver1s"], 3)
+        kept = c["detail"]["programmeKept"][0]
+        self.assertGreaterEqual(kept["share"], 0.8)
+        self.assertIn("music", kept["why"])
+        for d in c["detail"]["deadAir"]:
+            self.assertLess(d["programmeShare"], 0.2)
+
+    def test_levels_alone_keep_the_old_rule(self):
+        c = self.score_it(score.Audio(self.clip().levels))
+        self.assertEqual(c["deadAirOver1s"], 4)
+        self.assertEqual(c["detail"]["programmeKept"], [])
+
+
 class BrokenSentences(unittest.TestCase):
     def test_piece_without_its_end(self):
         c = run(doc([(0.95, 1.9), (4.9, 6.6)]))  # "hello there" without "friends"

@@ -120,6 +120,10 @@ pub fn catalog() -> &'static Value {
                     "type":"boolean",
                     "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
                 });
+                tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
+                });
             }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);

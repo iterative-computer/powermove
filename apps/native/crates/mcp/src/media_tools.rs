@@ -115,6 +115,30 @@ pub struct ScanRequest {
     pub keyframes_only: bool,
     pub maximum: usize,
 }
+/// The picture structure of a window of source footage
+/// (`sample_media_frames` with `structure: true`): shots and transitions.
+#[derive(Clone, Debug)]
+pub struct StructureRequest {
+    pub request: MediaRequest,
+    pub source: MediaSource,
+    pub start: f64,
+    pub end: f64,
+}
+/// One shot with what the host read on it: faces and text (`[x0, y0, x1,
+/// y1]` fractions of the frame; `None` when not read, e.g. past the cap).
+#[derive(Clone, Debug)]
+pub struct StructureShot {
+    pub shot: crate::structure::Shot,
+    pub faces: Option<Vec<[f64; 4]>>,
+    pub text: Option<Vec<[f64; 4]>>,
+}
+#[derive(Clone, Debug)]
+pub struct Structure {
+    /// Seconds between the frames compared.
+    pub step: f64,
+    pub boundaries: Vec<crate::structure::Boundary>,
+    pub shots: Vec<StructureShot>,
+}
 #[derive(Clone, Debug)]
 pub struct Scan {
     pub picks: Vec<ScanPick>,
@@ -656,6 +680,31 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     } else {
         "source"
     };
+    // `structure: true`: the source's shots and transitions (cuts,
+    // dissolves, fades), each shot with its faces and text, in source time.
+    if r.operation == MediaOperation::SampleFrames && a["structure"] == true {
+        let from = a["start"].as_f64().unwrap_or(0.).clamp(0., duration);
+        let to = a["end"].as_f64().unwrap_or(duration).clamp(from, duration);
+        if to - from < 0.5 {
+            return Err(Error::invalid("The window is too short to read its structure (under 0.5 s)."));
+        }
+        let st = engine.structure(&StructureRequest { request: r.clone(), source: source.clone(), start: from, end: to })?;
+        let rect = |r: &[f64; 4]| json!([round(r[0], 3), round(r[1], 3), round(r[2], 3), round(r[3], 3)]);
+        let bound = |b: &crate::structure::Boundary| json!({"kind": b.kind.name(), "start": round(b.start, 3), "end": round(b.end, 3)});
+        let shots: Vec<Value> = st
+            .shots
+            .iter()
+            .map(|x| {
+                json!({"start": round(x.shot.start, 3), "end": round(x.shot.end, 3),
+                    "opened": x.shot.opened.as_ref().map(bound), "closed": x.shot.closed.as_ref().map(bound),
+                    "motion": round(x.shot.motion, 4), "luma": round(x.shot.luma, 3), "black": x.shot.black,
+                    "faces": x.faces.as_ref().map(|f| f.iter().map(rect).collect::<Vec<_>>()),
+                    "text": x.text.as_ref().map(|f| f.iter().map(rect).collect::<Vec<_>>())})
+            })
+            .collect();
+        return Ok(ToolOutput::text(json!({"asset": asset(&source), "timeBase": "source", "window": [round(from, 3), round(to, 3)],
+            "step": round(st.step, 3), "boundaries": st.boundaries.iter().map(bound).collect::<Vec<_>>(), "shots": shots})));
+    }
     if r.operation == MediaOperation::SampleFrames
         && let Some(asked) = a["compare"].as_array()
     {
