@@ -2548,9 +2548,10 @@
       let textSplits = 0;
       const plans = new Map();
       const targets = new Set(pieces.map((x) => x.id));
+      const strays = [];
       for (const asset of [...new Set(pieces.map((x) => x.assetId))]) {
-        const mine = pieces.filter((x) => x.assetId === asset);
-        const a = Math.min(...mine.map((x) => x.sourceIn)), b = Math.max(...mine.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
+        const mineAll = pieces.filter((x) => x.assetId === asset);
+        const a = Math.min(...mineAll.map((x) => x.sourceIn)), b = Math.max(...mineAll.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
         const shotCuts = o.shots === false ? [] : Array.isArray(o.shots) ? o.shots : await shotsIn(asset, Math.max(0, a - 0.3), b + 0.3, fps);
         // Each shot also changes framing where text that comes and goes
         // (a name banner) comes on or goes off.
@@ -2558,12 +2559,12 @@
         if (o.text !== false) {
           const edges = [Math.max(0, a - 0.3), ...shotCuts, b + 0.3];
           for (let i = 0; i + 1 < edges.length; i++) {
-            if (!mine.some((x) => x.sourceIn < edges[i + 1] && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) > edges[i])) continue;
+            if (!mineAll.some((x) => x.sourceIn < edges[i + 1] && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) > edges[i])) continue;
             textCuts.push(...(await textBoundaries(asset, edges[i], edges[i + 1])));
           }
         }
         const over = o.graphics === false ? [] : await mediaGraphics(asset);
-        const [d0] = await getLayers([mine[0].id]);
+        const [d0] = await getLayers([mineAll[0].id]);
         const [vw, vh] = pictureSize(d0.content ?? {}, W, H);
         const [lo0, hi0] = [Math.max(0, a - 0.3), b + 0.3];
         const planOf = async (sa, sb) => {
@@ -2590,6 +2591,43 @@
         }
         const cuts = [...shotCuts, ...keptText].sort((x, y) => x - y);
         textSplits += keptText.length;
+        // A piece that starts or ends one or two frames across a camera
+        // change shows a stray frame of the neighbouring shot (w258: the
+        // interviewer graphic, an empty curtain): those frames go, by a
+        // ripple trim onto the shot change. Not where the piece beside it
+        // plays on from the same frames (nothing strays there). A piece is
+        // never left as a one- or two-frame fragment of a shot.
+        let mine = mineAll;
+        for (const id of mine.map((x) => x.id)) {
+          const now = strips();
+          const x = now.find((y) => y.id === id);
+          if (!x || typeof x.sourceIn !== "number") continue;
+          const speed = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * speed, win = 3 * speed / fps;
+          const flows = (y, head) => y.id !== x.id && y.assetId === asset && typeof y.sourceIn === "number" && (head
+            ? Math.abs(y.end - x.from) < 0.5 / fps && Math.abs((y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) - x.sourceIn) < 0.5 * speed / fps
+            : Math.abs(y.from - x.end) < 0.5 / fps && Math.abs(y.sourceIn - out) < 0.5 * speed / fps);
+          const head = shotCuts.filter((t) => t > x.sourceIn + 1e-4 && t < x.sourceIn + win - 1e-4).pop();
+          const tail = shotCuts.find((t) => t < out - 1e-4 && t > out - win + 1e-4);
+          const at = (t) => x.from + (t - x.sourceIn) / speed;
+          const edge = {};
+          if (head !== undefined && !now.some((y) => flows(y, true))) edge.start = Math.ceil(at(head) * fps - 1e-6) / fps;
+          if (tail !== undefined && !now.some((y) => flows(y, false))) edge.end = Math.floor(at(tail) * fps + 1e-6) / fps;
+          if (!("start" in edge) && !("end" in edge)) continue;
+          if ((edge.end ?? x.end) - (edge.start ?? x.from) < 3 / fps - 1e-6) {
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), kept: true, note: `${x.name} is all but ${Math.round(x.duration * fps)} frames of another shot; left as it is.` });
+            continue;
+          }
+          try {
+            await pm.timeline.trim(id, edge, { ripple: true, kind: "other", reason: "a stray frame of the neighbouring shot" });
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), ...("start" in edge ? { start: Number(((edge.start - x.from) * fps).toFixed(0)) } : {}), ...("end" in edge ? { end: Number(((x.end - edge.end) * fps).toFixed(0)) } : {}) });
+          } catch (e) {
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), kept: true, note: `A stray frame of the neighbouring shot could not be trimmed: ${String(e?.message ?? e).replace(/^.*?Error: /, "")}` });
+          }
+        }
+        if (strays.length) {
+          all = strips();
+          mine = mine.map((x) => all.find((y) => y.id === x.id)).filter(Boolean);
+        }
         // Pieces that cross a shot change are split there (a camera change
         // is a cut in the footage; each side gets its own framing).
         for (const x of mine) {
@@ -2676,8 +2714,8 @@
       const textOut = report.reduce((n, r) => n + r.text.filter((x) => x === "out").length, 0), textIn = report.reduce((n, r) => n + r.text.filter((x) => x === "in").length, 0);
       const textCut = report.reduce((n, r) => n + r.text.filter((x) => x === "cut").length + r.graphics.filter((x) => x === "cut").length, 0);
       return {
-        pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}),
-        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}.`,
+        pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}), ...(strays.length ? { strays } : {}),
+        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}${strays.filter((x) => !x.kept).length ? `; ${strays.filter((x) => !x.kept).length} stray frame${strays.filter((x) => !x.kept).length === 1 ? "" : "s"} of a neighbouring shot trimmed` : ""}${strays.some((x) => x.kept) ? `; ${strays.filter((x) => x.kept).length} stray frame${strays.filter((x) => x.kept).length === 1 ? "" : "s"} left (see strays)` : ""}.`,
       };
     };
     // Drawn-in text and graphics a piece shows, in composition pixels (what
@@ -2732,7 +2770,9 @@
       const grows = Math.max(0, s.from - a) + Math.max(0, b - s.end) > 1e-6;
       // Asked for a change that rounds to none: refused with why (w258: a
       // ripple trim changed nothing and said nothing).
-      if (!ranges.length && !grows) fail(`pm.timeline.trim: nothing to trim. On the composition's frames (${fps} fps) ${s.name} already plays ${Number(s.from.toFixed(3))}–${Number(s.end.toFixed(3))} s (asked ${e.start ?? s.from}–${e.end ?? s.end} s); edges move by whole frames.`);
+      // Asked within half a frame of where it is: it is there already, and
+      // the answer says so (never a silent success that changed nothing).
+      if (!ranges.length && !grows) return { start: s.from, end: s.end, ripple: true, unchanged: true, note: `${s.name} already plays ${Number(s.from.toFixed(3))}–${Number(s.end.toFixed(3))} s on the composition's frames (${fps} fps); asked ${e.start ?? s.from}–${e.end ?? s.end} s is within half a frame of it.` };
       if (ranges.length) cut = await cutEdit(ranges);
       // Lengthening: the media before (head) or after (tail) the clip comes
       // back, later layers move on by as much, the start stays.

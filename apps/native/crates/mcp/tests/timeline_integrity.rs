@@ -183,7 +183,8 @@ fn review_blocks_gaps_and_doubled_audio() {
 fn edits_do_what_they_were_asked_or_say_why_not() {
     let f = Fixture::new();
     let frame = 1. / f.fps();
-    f.clips(&[("a", 0., 4., 1.), ("b", 4., 4., 5.)]);
+    // "c" plays to the media's very end.
+    f.clips(&[("a", 0., 4., 1.), ("b", 4., 4., 5.), ("c", 8., 4., 56.)]);
     // trim({ start: one frame }, { ripple: true })
     let out = f.script(&format!("return await pm.timeline.trim(pm.ids.layer(\"a\"), {{ start: {frame} }}, {{ ripple: true }});"));
     assert_eq!(ok(out.clone())["ok"], true, "{out}");
@@ -195,10 +196,18 @@ fn edits_do_what_they_were_asked_or_say_why_not() {
     let v = ok(out.clone());
     assert!((v["value"]["removed"].as_f64().unwrap() - frame).abs() < 1e-6, "{out}");
     butted(&f, "exact one-frame cut");
-    // A trim to where it already is.
+    // A trim to within half a frame of where it is: there already, and said.
     let t = f.timeline();
     let out = f.script(&format!("return await pm.timeline.trim(pm.ids.layer(\"a\"), {{ end: {} }}, {{ ripple: true }});", t[0].1 + 0.004));
-    assert!(text(&out).contains("nothing to trim"), "{out}");
+    let v = ok(out.clone());
+    assert_eq!(v["value"]["unchanged"], true, "{out}");
+    assert!(v["value"]["note"].as_str().unwrap().contains("already plays"), "{out}");
+    // A plain trim the media can't honour (past its end) changes nothing:
+    // refused, saying so.
+    let mut s = f.session();
+    let r = s.call("edit_video", json!({"operation":"trim","layerId":"c","start":t[2].0,"end":t[2].1 + 1.}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("Nothing changed"), "{r}");
     // A one-frame cut inside a clip would flash: refused, saying so.
     let out = f.script(&format!("return await pm.timeline.cut([{{ start: 2, end: {}, kind: \"other\", reason: \"x\", exact: true }}]);", 2. + frame));
     let said = text(&out);

@@ -1686,19 +1686,6 @@ impl McpSession {
                             cut.as_ref().unwrap_or(args),
                             host.media_registry.as_deref(),
                         )?;
-                        // An edit either does what it was asked or says why
-                        // not: a trim that rounds to where the clip already
-                        // is changes nothing and is refused (w258).
-                        if args["operation"] == "trim" && plan.body.is_empty() {
-                            let l = p["layers"].as_array().and_then(|ls| ls.iter().find(|l| l["id"] == args["layerId"]));
-                            let from = l.and_then(|l| l["from"].as_f64()).unwrap_or(0.);
-                            let end = from + l.and_then(|l| l["dur"].as_f64()).unwrap_or(0.);
-                            let r = |t: f64| (t * 1000.).round() / 1000.;
-                            return Err(Error::invalid(format!(
-                                "Nothing changed: on the composition's frames ({} fps) the clip already plays {}–{} s (asked {}–{} s). Edges move by whole frames.",
-                                p["fps"].as_f64().unwrap_or(30.), r(from), r(end), args["start"], args["end"]
-                            )));
-                        }
                         if let Some(gate) = gate {
                             for key in ["snapped", "held", "edges", "sameWord", "alternatives"] {
                                 if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
