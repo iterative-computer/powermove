@@ -993,13 +993,7 @@ interface TextPatch { text?: string; font?: string; weight?: number; size?: numb
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
-type CaptionEdit =
-  | { op: "replace" | "insert"; cues: readonly CueInput[] }
-  | { op: "update"; cues: readonly { id: CueId; start?: Seconds; end?: Seconds; text?: string }[] }
-  | { op: "delete" | "merge"; ids: readonly CueId[] }
-  | { op: "split"; id: CueId; at: Seconds }
-  | { op: "move"; by: Seconds; ids?: readonly CueId[] }
-  | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
+type CaptionEdit = | { op: "replace" | "insert"; cues: readonly CueInput[] } | { op: "update"; cues: readonly { id: CueId; start?: Seconds; end?: Seconds; text?: string }[] } | { op: "delete" | "merge"; ids: readonly CueId[] } | { op: "split"; id: CueId; at: Seconds } | { op: "move"; by: Seconds; ids?: readonly CueId[] } | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number; /** whose saved house style was used (no style was asked for) */ house?: "project" | "user"; /** each cue's fade in and out, in seconds */ fade?: Seconds; /** Insets found in the footage (composition pixels). */ insets?: { x0: number; y0: number; x1: number; y1: number }[]; /** Faces found in the footage (composition pixels): captions keep clear of them too. */ faces?: { x0: number; y0: number; x1: number; y1: number }[]; /** Where the captions moved to keep clear of them (offsetY; maxLines, offsetX and maxWidth for one line or a column beside an inset; size when that needed it). */ moved?: { offsetY: number; maxLines?: number; offsetX?: number; maxWidth?: number; size?: number }; /** where the band went (below the face, …) and its top and bottom in pixels */ placed?: string; band?: [number, number]; /** the replace map applied (corrections from this run under those asked) */ replace?: { [heard: string]: string }; /** names made consistent */ names?: { from: string; to: string }[]; /** the size every cue fits at; shrunk when the longest word didn't fit */ fit?: { size: number; was?: number; column: number; shrunk: boolean; word?: string; note?: string };
   /** pm.reels.make: the one size every reel of the set shows its captions at (the smallest any fits at), and whether they share one band (`from` the reel whose band it is); `note` when no one band clears every reel's faces and insets. */
   shared?: { size: number; sameBand: boolean; from: string | null; /** seconds of the set's cues with a face or inset in the shared band (each moved), of all cue seconds */ covered?: number | null; of?: number; note?: string };

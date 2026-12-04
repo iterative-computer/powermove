@@ -7664,6 +7664,10 @@
           const fixes = e?.op === "update" && Array.isArray(e.cues) ? e.cues.filter((c) => typeof c?.text === "string" && c.id) : [];
           const before = fixes.length ? new Map((await pm.captions.cues(layerId)).map((c) => [c.id, c])) : new Map();
           await one({ type: "edit_captions", target: layerId, ...e });
+          // Faded cues (cinematic) fade on their new times after a merge,
+          // split, move or insert (w254 run: the fades stayed on the old ones).
+          const fade = safeStateGet(fadeKey(layerId));
+          if (fade > 0 && e?.op !== "update") await cueFades(layerId, fade).catch(() => null);
           const learned = {};
           for (const c of fixes) {
             const was = before.get(c.id);

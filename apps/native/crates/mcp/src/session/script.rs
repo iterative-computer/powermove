@@ -2364,8 +2364,11 @@ mod tests {
             await pm.captions.style(cap, 'cinematic');\n\
             const keys = async () => ((await pm.layers.get(cap)).properties.find((p) => p.path === 'opacity')?.keyframes ?? []).map((k) => [Number(k.time.toFixed(3)), k.value]);\n\
             const faded = await keys();\n\
+            const last = (await pm.captions.cues(cap))[2].id;\n\
+            await pm.captions.edit(cap, { op: 'delete', ids: [last] });\n\
+            const split = await keys();\n\
             await pm.captions.style(cap, 'classic');\n\
-            return { before, user, project, after: pm.presets.saved(), bad, faded, cleared: await keys(), presets: pm.presets.list('caption').map((p) => p.id) };";
+            return { before, user, project, after: pm.presets.saved(), bad, faded, split, cleared: await keys(), presets: pm.presets.list('caption').map((p) => p.id) };";
         let ran = session.call(script::TOOL, json!({ "script": script }));
         assert_eq!(ran["isError"], false, "{ran}");
         let r = result(&ran)["value"].clone();
@@ -2383,6 +2386,8 @@ mod tests {
         for (k, (t, v)) in got.iter().zip(want) {
             assert!((k[0].as_f64().unwrap() - t).abs() < 0.035 && k[1] == v, "{r}");
         }
+        // Edited cues fade on their new times: the 4–5 cue's keys go with it.
+        assert_eq!(r["split"].as_array().unwrap().len(), 4, "{r}");
         assert!(r["cleared"].as_array().unwrap().len() <= 1, "{r}");
         for id in ["cinematic", "documentary"] {
             assert!(r["presets"].as_array().unwrap().contains(&json!(id)), "{r}");
