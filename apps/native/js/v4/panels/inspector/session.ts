@@ -317,6 +317,12 @@ export class InspectorSession {
             const items = this.model.inspect().vectorPicker;
             if (items) this.nativeRequest({ ...request, items });
           }
+        } else if (request.type === "audio-menu") {
+          await this.dispatch({
+            type: "audio-action",
+            action: "add",
+            effect: choice,
+          });
         } else if (request.type === "animator-add-menu") {
           await this.dispatch({
             type: "add-animator-property",

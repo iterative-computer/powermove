@@ -1404,6 +1404,16 @@ impl Properties {
                 }
                 sections.push(json!({"id":"masks","title":"Masks","collapsed":self.collapsed.get("masks").copied().unwrap_or(false),"rows":[],"action":"mask","masks":masks}));
             }
+            // A layer that sounds: its audio chain, as the Mixer's inserts.
+            if model.selected_layers().len() == 1
+                && matches!(kind.as_str(), "audio" | "video" | "precomp")
+                && studio.is_none()
+            {
+                let effects = self.audio_effects(model, &layer, time)?;
+                let bypassed = !effects.is_empty() && effects.iter().all(|e| e["on"] == false);
+                sections.push(json!({"id":"audio","title":"Audio Effects","collapsed":self.collapsed.get("audio").copied().unwrap_or(false),"rows":[],
+                    "audioEffects":effects,"audioMenu":audio_menu(),"audioBypassed":bypassed}));
+            }
             if !layer_rows.is_empty() {
                 let mut section = json!({"id":"layer","title":"Layer","collapsed":self.collapsed.get("layer").copied().unwrap_or(false),"rows":layer_rows});
                 if target["first"]["type"] == "precomp" {
@@ -2867,6 +2877,132 @@ impl Properties {
         }
         Ok(out)
     }
+    /// A layer's audio chain: each effect's Enabled and parameters (a band's
+    /// or stage's controls only while it is on), the EQ's response, and a
+    /// gain-reduction meter on the dynamics effects.
+    fn audio_effects(
+        &mut self,
+        model: &mut Inspector,
+        layer: &str,
+        time: f64,
+    ) -> Result<Vec<Value>, String> {
+        let source = model.layer_node(layer).map_err(|e| e.to_string())?;
+        let chain = match source.get("audioFx").map(Node::kind) {
+            Some(NodeKind::Array(chain)) => chain
+                .iter()
+                .filter_map(|fx| {
+                    Some((
+                        fx.get("id").and_then(node_string)?.to_owned(),
+                        fx.get("type").and_then(node_string)?.to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let locked = !model.editable(layer);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, ty) in &chain {
+            *counts.entry(ty.clone()).or_default() += 1;
+        }
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out = vec![];
+        for (fid, ty) in chain {
+            let Some(def) = pm_fx_defs::audio::definition_of(&ty) else {
+                continue;
+            };
+            let name = if counts[&ty] > 1 {
+                let n = seen.entry(ty.clone()).or_default();
+                *n += 1;
+                format!("{} {n}", def.label)
+            } else {
+                def.label.clone()
+            };
+            let mut rows = vec![];
+            let mut values = pm_audio::fx::Values::defaults(&def);
+            let mut on = true;
+            let mut off: Vec<String> = vec![];
+            let params = std::iter::once(None).chain(def.params.iter().map(Some));
+            for param in params {
+                let key = param.map_or("$enabled", |p| p.k.as_str());
+                // A band's or stage's controls hide while its switch is off.
+                if param.is_some() && off.iter().any(|prefix| key.starts_with(prefix.as_str())) {
+                    continue;
+                }
+                let path = format!("{fid}.{key}");
+                let binding = Binding::Property(PropertyId::new(layer, &path));
+                let state = match model.binding_state(&binding, time) {
+                    Ok(state) => state,
+                    Err(pm_panel_inspector::InspectorError::MissingProperty(_)) => continue,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let value = super::data::wire(&state.value);
+                let toggle = param.is_none_or(|p| p.kind.as_deref() == Some("toggle"));
+                if toggle {
+                    let lit = value.as_bool().unwrap_or(true);
+                    match param {
+                        None => on = lit,
+                        Some(p) => {
+                            values.set(key, if lit { 1. } else { 0. });
+                            if !lit && let Some(prefix) = key.strip_suffix("On") {
+                                off.push(prefix.to_owned());
+                            }
+                            let _ = p;
+                        }
+                    }
+                } else if let Some(v) = value.as_f64() {
+                    values.set(key, v);
+                }
+                let lease = self.lease(model, &path, binding)?;
+                let control = match param {
+                    _ if toggle => {
+                        json!({"kind":"toggle","binding":lease,"value":value,"mixed":state.mixed})
+                    }
+                    Some(p) if p.presentation.contains_key("options") => {
+                        json!({"kind":"choice","binding":lease,"value":value,"options":p.presentation["options"],"mixed":state.mixed})
+                    }
+                    Some(p) => {
+                        let step = p.presentation.get("step").and_then(Value::as_f64).unwrap_or(1.);
+                        let precision = if step >= 1. { 0 } else if step >= 0.1 { 1 } else { 2 };
+                        let unit = p.presentation.get("unit").and_then(Value::as_str).unwrap_or("");
+                        let mut axis = json!({"binding":lease,"value":value,"unit":unit,"step":step,"precision":precision,"mixed":state.mixed});
+                        if let Some(min) = p.min.as_ref().and_then(serde_json::Number::as_f64) {
+                            axis["min"] = json!(min);
+                        }
+                        if let Some(max) = p.max.as_ref().and_then(serde_json::Number::as_f64) {
+                            axis["max"] = json!(max);
+                        }
+                        json!({"kind":"number","axes":[axis]})
+                    }
+                    None => continue,
+                };
+                let animation = if state.key_at_playhead {
+                    "key-at-playhead"
+                } else if state.animated {
+                    "animated"
+                } else {
+                    "static"
+                };
+                let label = param.map_or("Enabled", |p| p.label.as_str());
+                rows.push(json!({"id":path,"label":label,"locked":locked,"animation":animation,"control":control}));
+            }
+            let mut card = json!({"id":fid,"name":name,"on":on,"rows":rows});
+            if ty == pm_fx_defs::audio::EQ {
+                // The response across 20 Hz–20 kHz, log spaced, in dB.
+                let freqs: Vec<f64> = (0..AUDIO_CURVE_POINTS)
+                    .map(|i| 20. * 1000f64.powf(i as f64 / (AUDIO_CURVE_POINTS - 1) as f64))
+                    .collect();
+                let curve: Vec<f64> = pm_audio::fx::eq::response_db(&values, 48_000., &freqs)
+                    .into_iter()
+                    .map(|db| (db.clamp(-AUDIO_CURVE_DB, AUDIO_CURVE_DB) * 10.).round() / 10.)
+                    .collect();
+                card["graph"] = json!({"curve":curve,"range":AUDIO_CURVE_DB});
+            } else if pm_audio::fx::reduces_gain(&ty) {
+                card["graph"] = json!({"reduction":{"strip":layer,"effect":fid}});
+            }
+            out.push(card);
+        }
+        Ok(out)
+    }
     /// The layers a row's handle edits.
     pub fn layers_of(&self, handle: &str) -> Option<std::sync::Arc<[String]>> {
         self.adapter.selection(handle)
@@ -3406,6 +3542,113 @@ impl Properties {
         }
         Ok(Some(section))
     }
+    /// The Audio Effects section's edits: add an effect from the menu, remove
+    /// one, or bypass the whole chain (and back) as one step.
+    fn audio_intent(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        intent: &Value,
+        time: f64,
+    ) -> Result<Request, String> {
+        use pm_kernel::commands::effects::{AddEffect, EffectCommand, EffectDefinition, ParamDefinition};
+        let layer = model.primary().ok_or("No selected layer")?.to_owned();
+        if model.selected_layers().len() != 1 || !model.editable(&layer) {
+            return Err("Select one unlocked clip".into());
+        }
+        let chain: Vec<(String, bool)> = match model
+            .layer_node(&layer)
+            .map_err(|e| e.to_string())?
+            .get("audioFx")
+            .map(Node::kind)
+        {
+            Some(NodeKind::Array(chain)) => chain
+                .iter()
+                .filter_map(|fx| {
+                    let on = !matches!(fx.get("on").map(Node::kind), Some(NodeKind::Bool(false)));
+                    Some((fx.get("id").and_then(node_string)?.to_owned(), on))
+                })
+                .collect(),
+            _ => vec![],
+        };
+        let (label, commands): (&str, Vec<pm_kernel::Command>) = match intent["action"].as_str() {
+            Some("add") => {
+                let ty = intent["effect"].as_str().ok_or("Audio effect")?;
+                let def = pm_fx_defs::audio::definition_of(ty).ok_or("Unknown audio effect")?;
+                let params = def
+                    .params
+                    .iter()
+                    .filter(|p| !p.is_reference())
+                    .map(|p| ParamDefinition {
+                        key: p.k.clone(),
+                        kind: p.kind.clone().unwrap_or_else(|| "number".into()),
+                        default: pm_model::json::parse(&p.def.to_string()).unwrap_or(pm_model::Value::Null),
+                        min: p.min.as_ref().and_then(serde_json::Number::as_f64),
+                        max: p.max.as_ref().and_then(serde_json::Number::as_f64),
+                        reference: false,
+                    })
+                    .collect();
+                let add = AddEffect {
+                    layer_id: layer.clone(),
+                    effect_id: pm_kernel::new_id("f"),
+                    definition: EffectDefinition {
+                        effect_type: def.id.clone(),
+                        version: 1,
+                        label: def.label.clone(),
+                        params,
+                        source_processing: false,
+                        backdrop: false,
+                    },
+                    parameters: pm_model::Map::new(),
+                    inputs: None,
+                    open: true,
+                    enabled: true,
+                    enabled_animation: None,
+                    index: None,
+                };
+                ("Add Audio Effect", vec![EffectCommand::Add(Box::new(add)).into()])
+            }
+            Some("remove") => {
+                let effect = intent["effect"].as_str().ok_or("Audio effect")?;
+                if !chain.iter().any(|(id, _)| id == effect) {
+                    return Err("Audio effect removed".into());
+                }
+                (
+                    "Remove Audio Effect",
+                    vec![EffectCommand::Remove { layer_id: layer.clone(), effect: effect.into() }.into()],
+                )
+            }
+            // Before and after: every effect off, or every effect back on.
+            Some("bypass") => {
+                if chain.is_empty() {
+                    return Err("No audio effects".into());
+                }
+                let on = chain.iter().all(|(_, on)| !on);
+                let commands = chain
+                    .iter()
+                    .map(|(id, _)| {
+                        pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new(
+                            layer.clone(),
+                            format!("{id}.$enabled"),
+                            pm_model::Value::Bool(on),
+                            time,
+                        ))
+                        .into()
+                    })
+                    .collect();
+                (if on { "Enable Audio Effects" } else { "Bypass Audio Effects" }, commands)
+            }
+            _ => return Err("Unknown audio action".into()),
+        };
+        Ok(Request::new(
+            caller,
+            pm_kernel::Call::Transact {
+                label: Some(label.into()),
+                expected_revision: Some(model.revision()),
+                body: pm_kernel::WriteBody::Commands(commands),
+            },
+        ))
+    }
     pub(crate) fn is_gain_handle(&self, handle: &str) -> bool {
         ["content.gain", "content.audioGain"]
             .into_iter()
@@ -3850,6 +4093,9 @@ impl Properties {
                 .remove_text_animator_property(caller, &layer, animator_id, key)
                 .map(Some)
                 .map_err(|e| e.to_string());
+        }
+        if intent["type"] == "audio-action" {
+            return self.audio_intent(model, caller, intent, time).map(Some);
         }
         if (intent["type"] == "section-action" && intent["action"] == "mask")
             || intent["type"] == "remove-mask"
@@ -4435,6 +4681,29 @@ impl Properties {
 /// download. v1 lists them among the Mac's own fonts (`legacy/core/fonts.ts`
 /// NATIVE) and never calls them missing; its canvas draws such text in its
 /// fallback, as the engine does, so Properties does not either.
+/// Points on the EQ's response curve, and the dB its graph spans each way.
+const AUDIO_CURVE_POINTS: usize = 96;
+const AUDIO_CURVE_DB: f64 = 18.;
+
+/// Add Audio Effect: every audio effect under its group's heading.
+fn audio_menu() -> Value {
+    let defs = pm_fx_defs::audio::definitions();
+    let mut menu = vec![];
+    let mut group = "";
+    for def in &defs {
+        let g = def.metadata.get("audioGroup").and_then(Value::as_str).unwrap_or("");
+        if g != group {
+            if !menu.is_empty() {
+                menu.push(json!({"separator":true}));
+            }
+            menu.push(json!({"header":true,"label":g}));
+            group = g;
+        }
+        menu.push(json!({"id":def.id,"label":def.label}));
+    }
+    json!(menu)
+}
+
 fn apple_system_family(family: &str) -> bool {
     matches!(
         family.trim().to_ascii_lowercase().as_str(),

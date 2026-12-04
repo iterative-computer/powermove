@@ -98,6 +98,11 @@ impl TruePeak {
         }
     }
 
+    /// The true peak so far (linear).
+    pub fn peak(&self) -> f64 {
+        self.true_peak.max(self.sample_peak)
+    }
+
     /// Flush the tail of the FIR delay line with zeros so peaks near the end
     /// of the stream are measured.
     pub fn finish(mut self) -> (f64, f64) {
@@ -357,6 +362,57 @@ impl Meter {
             self.blocks.energy.push(self.sum / self.filled as f64);
         }
         self.blocks
+    }
+}
+
+/// The loudness of a bus as it plays: integrated (gated BS.1770) and true
+/// peak over the samples since the last jump (a render that does not follow
+/// the previous one starts a new measurement: a seek, a loop, a restart).
+pub struct Running {
+    rate: u32,
+    channels: usize,
+    meter: Meter,
+    peak: TruePeak,
+    next: Option<i64>,
+    /// Sub-blocks counted at the last integration, and its result.
+    counted: usize,
+    integrated: Option<f64>,
+}
+impl Running {
+    pub fn new(rate: u32, channels: usize) -> Running {
+        Running {
+            rate,
+            channels,
+            meter: Meter::new(rate, channels),
+            peak: TruePeak::new(channels),
+            next: None,
+            counted: 0,
+            integrated: None,
+        }
+    }
+    /// Project samples `[start, start + frames)` of the bus, as heard.
+    pub fn push(&mut self, start: i64, planar: &[Vec<f32>], frames: usize) {
+        if self.next != Some(start) {
+            *self = Running::new(self.rate, self.channels);
+        }
+        let channels: Vec<&[f32]> = planar.iter().map(|c| &c[..frames.min(c.len())]).collect();
+        let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+        self.meter.push(&channels, frames);
+        self.peak.push(&channels, frames);
+        self.next = Some(start + frames as i64);
+        // Integrate again only when a 100 ms sub-block was added.
+        let n = self.meter.blocks.energy.len();
+        if n != self.counted {
+            self.counted = n;
+            self.integrated = self.meter.blocks.loudness(0, n).integrated;
+        }
+    }
+    /// Integrated LUFS (`None` under the gate) and true peak dBTP, once
+    /// anything has played.
+    pub fn reading(&self) -> Option<(Option<f64>, f64)> {
+        let peak = self.peak.peak();
+        self.next
+            .map(|_| (self.integrated.map(|l| (l * 10.).round() / 10.), (20. * peak.max(1e-10).log10() * 10.).round() / 10.))
     }
 }
 

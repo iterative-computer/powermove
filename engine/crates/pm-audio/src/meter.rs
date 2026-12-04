@@ -85,6 +85,53 @@ pub struct Meters {
     pub position: i64,
     pub strips: Vec<(String, Vec<Level>)>,
     pub master: Vec<Level>,
+    /// Gain reduction of each dynamics effect in the render (dB, at most
+    /// 0), per strip (its layer id) and the master bus (`""`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reductions: Vec<(String, Vec<(String, f32)>)>,
+    /// The master's integrated loudness (LUFS, `None` under the gate) and
+    /// true peak (dBTP) over what has played since the last jump.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master_loudness: Option<(Option<f64>, f64)>,
+}
+
+#[derive(Default)]
+struct Heard {
+    reductions: Vec<(String, Vec<(String, f32)>)>,
+    master_loudness: Option<(Option<f64>, f64)>,
+}
+
+/// What playback last published with its meters. The panels of this
+/// process (Properties' gain-reduction meters, the Audio panel's master)
+/// read it as they draw, so a reading needs no publication.
+static HEARD: std::sync::Mutex<Heard> = std::sync::Mutex::new(Heard {
+    reductions: Vec::new(),
+    master_loudness: None,
+});
+
+/// Playback published `meters`: they are what is heard now.
+pub fn hear(meters: &Meters) {
+    let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
+    heard.reductions = meters.reductions.clone();
+    heard.master_loudness = meters.master_loudness;
+}
+
+/// The gain reduction (dB, at most 0) `effect` takes off now on `strip`
+/// (a top-level layer id, `""` for the master bus), while playback runs.
+pub fn heard_reduction(strip: &str, effect: &str) -> Option<f32> {
+    HEARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reductions
+        .iter()
+        .find(|(s, _)| s == strip)
+        .and_then(|(_, r)| r.iter().find(|(id, _)| id == effect).map(|(_, db)| *db))
+}
+
+/// The master's integrated loudness (LUFS) and true peak (dBTP) over what
+/// has played since the last jump; kept after playback stops.
+pub fn heard_master_loudness() -> Option<(Option<f64>, f64)> {
+    HEARD.lock().unwrap_or_else(|e| e.into_inner()).master_loudness
 }
 
 impl Meters {
@@ -123,6 +170,8 @@ impl Meters {
                 .map(|(id, l)| (id.clone(), zero(l)))
                 .collect(),
             master: zero(&self.master),
+            reductions: Vec::new(),
+            master_loudness: self.master_loudness,
         }
     }
 }
