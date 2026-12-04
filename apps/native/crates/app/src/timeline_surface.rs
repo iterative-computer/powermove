@@ -796,7 +796,7 @@ const SIDEWAYS: f64 = 2.;
 /// The fewest letters of a clip's name worth showing before its ellipsis.
 const NAME_LEAST: usize = 3;
 /// The points a label too long for its room fades out over.
-const NAME_FADE: f32 = 20.;
+pub(crate) const NAME_FADE: f32 = 20.;
 const PPS: (f64, f64) = (4., 4000.);
 /// How far past the timeline's end the view may run, in points.
 const END_ROOM: f64 = 48.;

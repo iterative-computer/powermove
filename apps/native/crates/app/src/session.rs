@@ -2295,6 +2295,14 @@ impl Controller {
                 self.transport(TransportCommand::Play { rate });
             }
         }
+        // Its size and background follow every edit (an agent's write,
+        // Composition Settings, Undo): the viewer's frame box, Fit, the
+        // gizmos, overlays, rulers and the status bar all read them. Kept
+        // only from the last bind, a 1920×1080 composition made 1080×1920
+        // showed its portrait picture stretched into a 16:9 box.
+        if document_changed && let Some(frame) = published_frame(&p) {
+            self.follow_frame(frame, cx);
+        }
         if let Some(runtime) = self.builtins.runtime.clone() {
             if self.linked_sync.update(&p, runtime) {
                 self.media_refresh.reset();
@@ -4260,6 +4268,18 @@ impl Controller {
             self.viewer_shown = Some(now);
         }
     }
+    /// Takes the open composition's size and background from a publication.
+    fn follow_frame(&mut self, (dimensions, background): ([f64; 2], Option<u32>), cx: &mut Context<Self>) {
+        if self.dimensions == dimensions && self.background == background {
+            return;
+        }
+        self.dimensions = dimensions;
+        self.background = background;
+        if let Some(gizmos) = &self.builtins.gizmos {
+            gizmos.update(cx, |g, cx| g.redraw(cx));
+        }
+        cx.notify();
+    }
     fn bind_composition(&mut self) {
         // The viewer before this one changes places with the next in one
         // step (`replace_viewer`): retired first, its document would be
@@ -4281,20 +4301,10 @@ impl Controller {
             return retire(old);
         };
         let composition = pm_kernel::model::comp_node(root, Some(&comp)).unwrap_or(root);
-        let number = |key: &str, default| {
-            composition
-                .get(key)
-                .and_then(crate::node_number)
-                .unwrap_or(default)
-        };
-        self.dimensions = composition_size(number("w", 1920.), number("h", 1080.));
+        (self.dimensions, self.background) = composition_frame(composition);
         self.rate = composition_rate(composition);
         pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
         let media = self.media.clone();
-        self.background = composition
-            .get("bg")
-            .and_then(crate::node_string)
-            .and_then(panels::parse_background);
         let config = ViewerConfig {
             snapshot: p.snapshot.clone(),
             composition: comp,
@@ -6255,6 +6265,29 @@ pub const SAVING: &str = "Saving…";
 /// now (Project Settings, the Properties field and agents change it under a
 /// bound viewer), at least a millisecond.
 /// The frame rate of the composition shown, as it is now.
+/// The size the open composition lays out at and its opaque background.
+fn composition_frame(composition: &pm_model::Node) -> ([f64; 2], Option<u32>) {
+    let number = |key: &str, default| {
+        composition
+            .get(key)
+            .and_then(crate::node_number)
+            .unwrap_or(default)
+    };
+    (
+        composition_size(number("w", 1920.), number("h", 1080.)),
+        composition
+            .get("bg")
+            .and_then(crate::node_string)
+            .and_then(panels::parse_background),
+    )
+}
+/// [`composition_frame`] of the composition `p` renders.
+fn published_frame(p: &Published) -> Option<([f64; 2], Option<u32>)> {
+    let root = p.snapshot.document.root()?;
+    Some(composition_frame(
+        pm_kernel::model::comp_node(root, Some(&p.snapshot.render_comp())).unwrap_or(root),
+    ))
+}
 pub fn published_rate(p: &Published) -> pm_time::Rate {
     p.snapshot.root().map_or(pm_time::Rate::FPS_30, |root| {
         composition_rate(
@@ -6459,6 +6492,64 @@ mod save_note_tests {
         let plain = pm_model::json::parse("{}").unwrap();
         assert_eq!(copy_subtitle(Some(&plain), "Edited"), "Edited");
         assert_eq!(copy_subtitle(None, ""), "");
+    }
+    /// The owner's case (2026-12-04): an agent made a 1920×1080 composition
+    /// 1080×1920. The frame the viewer lays out, its Fit and the status bar
+    /// read the size each publication carries, through Undo and Redo too.
+    #[::core::prelude::v1::test]
+    fn the_frame_follows_a_resized_composition_through_undo_and_redo() {
+        use pm_kernel::{Call, Caller, HistoryCall, KernelActor, KernelConfig, OpenSource, Request};
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let project = pm_model::json::parse(&crate::v4_view_tests::project_json(1)).unwrap();
+        kernel
+            .open("p", OpenSource::Untitled(project))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let frame = |kernel: &pm_kernel::KernelHandle| {
+            published_frame(&kernel.published("p").unwrap()).unwrap().0
+        };
+        let resize = |kernel: &pm_kernel::KernelHandle, w: f64, h: f64| {
+            let revision = kernel.published("p").unwrap().revision();
+            let request = Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: Some("Composition Settings".into()),
+                    expected_revision: Some(revision),
+                    body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::Comp(
+                        pm_kernel::CompCommand::Set {
+                            patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                                width: Some(w),
+                                height: Some(h),
+                                ..Default::default()
+                            }),
+                        },
+                    )]),
+                },
+            );
+            kernel.call("p", request).wait().unwrap().unwrap();
+        };
+        resize(&kernel, 1920., 1080.);
+        assert_eq!(frame(&kernel), [1920., 1080.]);
+        resize(&kernel, 1080., 1920.);
+        assert_eq!(frame(&kernel), [1080., 1920.]);
+        assert_eq!(
+            panels::format_facts(frame(&kernel), 30.),
+            "1080×1920 · 30 fps"
+        );
+        kernel
+            .call("p", Request::new(Caller::native(), HistoryCall::Undo))
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame(&kernel), [1920., 1080.]);
+        kernel
+            .call("p", Request::new(Caller::native(), HistoryCall::Redo))
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame(&kernel), [1080., 1920.]);
     }
     #[::core::prelude::v1::test]
     fn a_file_with_stranded_copies_offers_the_copy_and_keeps_the_file() {
