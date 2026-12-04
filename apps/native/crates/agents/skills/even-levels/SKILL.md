@@ -15,7 +15,7 @@ Good: nobody reaches for the volume.
 
 ## Then the mix
 - Music and effects sit under the voice (the music-under-speech skill).
-- Targets unless the person names another: online video about −14 LUFS, podcasts about −16 LUFS, broadcast −23 or −24 LUFS. True peak −1 dBTP or lower.
+- Targets unless the person names another: vertical and social online video about −14 LUFS, landscape video and podcasts about −16 LUFS (what pm.review checks by default), broadcast −23 or −24 LUFS. True peak −1 dBTP or lower.
 - `pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 })` measures the mix, adjusts and measures again. `reached: false` with a `note` says when the target needs more than the speech can take.
 
 ## Check

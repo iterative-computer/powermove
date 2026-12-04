@@ -892,11 +892,19 @@ impl McpSession {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
-            let mut out = vec![];
+            // Every topic found is answered; one not found says so beside
+            // the others (w261: one unknown name failed the whole read).
+            let (mut out, mut missing) = (vec![], vec![]);
             for name in types.iter().filter_map(Value::as_str) {
-                out.push(script::topic(&registry, name).map_err(Error::invalid)?);
+                match script::topic(&registry, name) {
+                    Ok(text) => out.push(text),
+                    Err(why) => missing.push(why),
+                }
             }
-            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n")})));
+            if out.is_empty() {
+                return Err(Error::invalid(missing.join("\n")));
+            }
+            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n"), "missing": missing})));
         }
         let source = args["script"]
             .as_str()

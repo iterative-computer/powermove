@@ -289,10 +289,11 @@
             "type": "string",
             "enum": [
               "draft",
+              "social",
               "high",
               "max"
             ],
-            "description": "MP4 and WebM data rate: draft 4, high 16, max 40 Mbps. Default high."
+            "description": "MP4 and WebM data rate: draft 4, social 8 (a 1080p post for social video), high 16, max 40 Mbps. Default high."
           },
           "scale": {
             "oneOf": [

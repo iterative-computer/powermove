@@ -522,6 +522,15 @@ fn a_hidden_draft_choice_never_reaches_the_engine() {
         .unwrap();
     assert!(!mapped.draft_from_proxies, "originals unless chosen");
 }
+/// w261: a social tier between draft and high, kept as saved and encoded at
+/// 8 Mbps.
+#[test]
+fn the_social_quality_is_kept_and_encodes_at_eight_mbps() {
+    use pm_promedia::export_panel::normalize_defaults as n;
+    assert_eq!(n(&json!({"quality":"social"}), 30.)["quality"], "social");
+    assert_eq!(pm_protocol::priority::QualityTier::Social.bitrate_mbps(), 8);
+}
+
 #[test]
 fn export_defaults_normalize_exactly_as_main() {
     use pm_promedia::export_panel::normalize_defaults as n;
