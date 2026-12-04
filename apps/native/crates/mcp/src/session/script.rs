@@ -2358,7 +2358,7 @@ mod tests {
         let script = "const before = pm.presets.saved();\n\
             const user = pm.presets.save('caption', { preset: 'documentary', size: 36 });\n\
             const project = pm.presets.save('caption', 'cinematic', { scope: 'project' });\n\
-            let bad = null; try { pm.presets.save('caption', { sizee: 3 }); } catch (e) { bad = String(e?.message ?? e); }\n\
+            let bad: string | null = null; try { pm.presets.save('caption', { sizee: 3 } as unknown as CaptionStyle); } catch (e) { bad = String((e as Error)?.message ?? e); }\n\
             const solid = await pm.layers.add('solid', { name: 'Picture', duration: 6 });\n\
             const cap = await pm.captions.add([{ start: 0, end: 1.5, text: 'One' }, { start: 1.55, end: 3, text: 'two' }, { start: 4, end: 5, text: 'three' }]);\n\
             await pm.captions.style(cap, 'cinematic');\n\
@@ -2375,12 +2375,14 @@ mod tests {
         assert_eq!(r["after"]["uses"], "project", "{r}");
         assert_eq!(r["after"]["user"], json!({"preset": "documentary", "size": 36}), "{r}");
         assert!(r["bad"].as_str().unwrap().contains("sizee is not a caption style key"), "{r}");
-        // In at 0, up across the butt at 1.5, out at 3; in and out again for 4–5.
-        assert_eq!(
-            r["faded"],
-            json!([[0.0, 0], [0.25, 100], [2.75, 100], [3.0, 0], [4.0, 0], [4.25, 100], [4.75, 100], [5.0, 0]]),
-            "{r}"
-        );
+        // In at 0, up across the butt at 1.5, out at 3; in and out again for
+        // 4–5 (keys land on whole frames).
+        let want = [(0.0, 0), (0.25, 100), (2.75, 100), (3.0, 0), (4.0, 0), (4.25, 100), (4.75, 100), (5.0, 0)];
+        let got = r["faded"].as_array().unwrap();
+        assert_eq!(got.len(), want.len(), "{r}");
+        for (k, (t, v)) in got.iter().zip(want) {
+            assert!((k[0].as_f64().unwrap() - t).abs() < 0.035 && k[1] == v, "{r}");
+        }
         assert!(r["cleared"].as_array().unwrap().len() <= 1, "{r}");
         for id in ["cinematic", "documentary"] {
             assert!(r["presets"].as_array().unwrap().contains(&json!(id)), "{r}");
