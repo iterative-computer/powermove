@@ -2984,8 +2984,14 @@ impl EngineHook for EngineJobs {
             .map(|video| {
                 // How the picture is encoded (log curves included) and turned.
                 let colour = &video.color.interpreted;
+                // The picture's own frames and span (w262: agents worked the
+                // frame count out from the container's length and came out a
+                // frame or two short at 29.97).
+                let [num, den] = video.timebase;
+                let at = |pts: i64| (den != 0).then(|| (pts as f64 * num as f64 / den as f64 * 1e6).round() / 1e6);
                 json!({"index":probe.video_stream,"codec":video.codec.codec,"width":video.width,
-                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some(),
+                    "height":video.height,"fps":fps,"frames":video.frames,
+                    "pictureStart":at(video.start_pts),"pictureEnd":at(video.end_pts),"alpha":video.alpha.is_some(),
                     "rotation":video.rotation.unwrap_or(0.),"variableRate":video.variable_rate,
                     "color":{"primaries":colour.primaries,"transfer":colour.transfer,
                         "matrix":colour.matrix,"range":colour.range,"bitDepth":colour.bit_depth,

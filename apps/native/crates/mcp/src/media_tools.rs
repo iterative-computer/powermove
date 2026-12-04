@@ -1259,7 +1259,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
                 }
             }
             for list in ["spans", "groups"] {
-                for v in loudness[list].as_array_mut().into_iter().flatten() {
+                for v in loudness.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
                     for key in ["integratedLufs", "shortTermMaxLufs", "momentaryMaxLufs", "peakDb"] {
                         if let Some(x) = v[key].as_f64() {
                             v[key] = json!(round(x + db, 1));
@@ -1270,7 +1270,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             loudness["clipGainDb"] = json!(round(db, 1));
         }
     }
-    if let Some(list) = loudness["spans"].as_array_mut() {
+    if let Some(list) = loudness.get_mut("spans").and_then(Value::as_array_mut) {
         for (v, (x, y, _)) in list.iter_mut().zip(&asked_spans) {
             v["start"] = json!(round(*x, 3));
             v["end"] = json!(round(*y, 3));

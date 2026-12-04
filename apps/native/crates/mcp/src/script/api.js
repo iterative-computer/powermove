@@ -1526,7 +1526,7 @@
         const wv = heard ? wave(heard) : null;
         return {
           asset: m.id, name: m.name, kind: m.kind, duration: pr?.duration ?? m.duration ?? 0,
-          video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
+          video: v ? { width: w, height: h, fps: v.fps ?? 0, ...(typeof v.frames === "number" && v.frames > 0 ? { frames: v.frames, picture: [v.pictureStart ?? 0, v.pictureEnd ?? 0] } : {}), orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           // Compact unless asked in full (w234: a 75 s clip passed the 16 KB
           // a script returns): each segment's words are the transcript's

@@ -578,7 +578,7 @@ interface Understanding {
   name: string;
   kind: string;
   duration: Seconds;
-  video: { width: number; height: number; fps: number; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
+  video: { width: number; height: number; fps: number; /** the picture's frame count and [first frame starts, last frame ends] in source seconds: trim to frames / fps, not duration × fps (the container can run a frame longer) */ frames?: number; picture?: [Seconds, Seconds]; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
   audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
   /** The words are in `words`; a segment holds its own words again only with `full: true`. */
   transcript: (Omit<Transcript, "segments"> & { segments: { start: Seconds; end: Seconds; text: string; words?: Word[]; speaker: string | null }[] }) | null;
