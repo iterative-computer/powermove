@@ -150,6 +150,22 @@ pub struct TimelineClient {
     switch_gesture: Option<u64>,
     preview: Option<LayerPreview>,
     adopted: Option<pm_model::Value>,
+    /// The snapping setting as this client last applied or wrote it
+    /// (`SNAP_UNSEEN` before the first sync). A model that differs from it
+    /// was toggled here; a setting that differs was changed elsewhere.
+    snap_seen: std::sync::atomic::AtomicU8,
+}
+const SNAP_UNSEEN: u8 = 0;
+fn snap_code(on: bool) -> u8 {
+    if on { 2 } else { 1 }
+}
+/// Timeline snapping, the person's setting (absent: on).
+pub fn snapping_setting(state: &pm_kernel::state::StateSnapshot) -> bool {
+    state
+        .settings
+        .get(crate::SNAPPING_SETTING)
+        .and_then(pm_model::Value::as_bool)
+        != Some(false)
 }
 impl TimelineClient {
     pub fn new(
@@ -167,6 +183,7 @@ impl TimelineClient {
             switch_gesture: None,
             preview: None,
             adopted: None,
+            snap_seen: SNAP_UNSEEN.into(),
         };
         this.sync()?;
         Ok(this)
@@ -177,6 +194,7 @@ impl TimelineClient {
             .published(&self.project)
             .ok_or(ClientError::Closed)?;
         self.model.sync(&p);
+        self.follow_snapping();
         if self.preview.as_ref().is_some_and(|preview| {
             preview.drag.start.doc_id != p.snapshot.doc_id
                 || preview.drag.start.comp_id != p.snapshot.open_comp()
@@ -772,7 +790,18 @@ impl TimelineClient {
         }
         self.adopted = Some(view);
         self.model.sync(&p);
+        self.follow_snapping();
         Ok(true)
+    }
+    /// The model takes the snapping setting when it changed since this
+    /// client last saw it (another window, Settings, an agent), so a toggle
+    /// made here and not yet written is never undone.
+    fn follow_snapping(&mut self) {
+        use std::sync::atomic::Ordering;
+        let on = snapping_setting(&self.kernel.state());
+        if self.snap_seen.swap(snap_code(on), Ordering::Relaxed) != snap_code(on) {
+            self.model.track_snap_disabled = !on;
+        }
     }
     /// [`publish_view`](Self::publish_view) when the view differs from the
     /// one published: every view the panel draws from (the mode, the graph,
@@ -798,22 +827,41 @@ impl TimelineClient {
         for attempt in 1..=TRIES {
             let old = state.ui.get(&self.project).cloned().unwrap_or_default();
             let next = self.model.patch_ui(&old);
-            if next == old && self.kernel.state().revision == state.revision {
+            // A toggle made here becomes the person's setting, for every
+            // project and the next launch.
+            let snapping = !self.model.track_snap_disabled;
+            let toggled = self.snap_seen.load(std::sync::atomic::Ordering::Relaxed)
+                != snap_code(snapping)
+                && snapping_setting(&state) != snapping;
+            if next == old && !toggled && self.kernel.state().revision == state.revision {
                 return Ok(());
+            }
+            let mut ops = vec![StateOp::Ui {
+                project: self.project.clone(),
+                next,
+            }];
+            if toggled {
+                ops.push(StateOp::Setting {
+                    key: crate::SNAPPING_SETTING.into(),
+                    value: Some(pm_model::Value::Bool(snapping)),
+                });
             }
             let written = self
                 .kernel
                 .state_transaction(StateTransaction {
                     expected_revision: Some(state.revision),
-                    ops: vec![StateOp::Ui {
-                        project: self.project.clone(),
-                        next,
-                    }],
+                    ops,
                 })
                 .await
                 .ok_or(ClientError::Closed)?;
             match written {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    if toggled {
+                        self.snap_seen
+                            .store(snap_code(snapping), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
                 Err(pm_kernel::KernelFailure::Storage(m))
                     if m == STATE_CHANGED && attempt < TRIES =>
                 {

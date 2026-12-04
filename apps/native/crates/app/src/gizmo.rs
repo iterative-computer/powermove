@@ -26,7 +26,7 @@ mod effect_handles;
 pub mod pen;
 pub(crate) use pen::PointKey;
 #[path = "snap.rs"]
-mod snap;
+pub(crate) mod snap;
 #[path = "fly.rs"]
 pub mod fly;
 #[path = "gizmo3d.rs"]

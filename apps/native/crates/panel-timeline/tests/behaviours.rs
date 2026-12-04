@@ -732,6 +732,8 @@ fn marker_menu_resolves_id_after_reordering() {
 #[test]
 fn marker_drag_moves_clamps_snaps_and_supports_undo_and_cancel() {
     let (_a, mut c) = client();
+    // Snapping off: Shift turns it on for the moment.
+    c.model.track_snap_disabled = true;
     let marker_time = |c: &TimelineClient| {
         c.model
             .index
@@ -3550,6 +3552,7 @@ fn group_strip_uses_its_trimmed_edge_for_hit_testing_in_both_modes() {
 #[test]
 fn empty_group_trim_snaps_and_updates_the_strip() {
     let (_a, mut c) = client_with(group_trim_fixture());
+    c.model.track_snap_disabled = true;
     block_on(c.begin_drag(DragKind::TrimOut {
         ids: strings(&["empty"]),
     }))
@@ -3736,7 +3739,9 @@ fn electron_snap_gesture_target_matrix_at_multiple_zooms() {
     // A short moving clip avoids equal-distance ties between its two ends
     // and separate landmarks. Outside samples clear both anchors and the
     // exclusive out-edge target one frame beyond the playhead.
-    let m = model(parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"work":[6,18],"markers":[{"id":"m","t":12}],"layers":[{"id":"a","type":"shape","from":2,"dur":0.25,"p":{"opacity":{"v":0,"kf":[{"i":"k","t":0,"v":0}]}}},{"id":"b","type":"shape","from":8,"dur":2,"on":false,"collapsed":true,"p":{"opacity":{"v":0,"kf":[{"i":"other","t":1,"v":0}]}}}]}"#).unwrap());
+    let mut m = model(parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"work":[6,18],"markers":[{"id":"m","t":12}],"layers":[{"id":"a","type":"shape","from":2,"dur":0.25,"p":{"opacity":{"v":0,"kf":[{"i":"k","t":0,"v":0}]}}},{"id":"b","type":"shape","from":8,"dur":2,"on":false,"collapsed":true,"p":{"opacity":{"v":0,"kf":[{"i":"other","t":1,"v":0}]}}}]}"#).unwrap());
+    // Snapping off: Shift turns it on for clips as it does for keys.
+    m.track_snap_disabled = true;
     for pps in [40., 100., 400.] {
         for kind in [
             DragKind::Layers {
@@ -3942,6 +3947,7 @@ fn electron_scrub_has_no_attraction_before_crossing_or_beyond_pixel_radius() {
 #[test]
 fn electron_trim_guide_clears_when_legal_bounds_prevent_alignment() {
     let (_actor, mut client) = client();
+    client.model.track_snap_disabled = true;
     block_on(client.begin_drag(DragKind::TrimIn {
         ids: strings(&["a"]),
     }))
@@ -6014,4 +6020,89 @@ fn tracks_close_gap_split_without_selection_and_option_arrow_track_nudges() {
         .unwrap();
     run(&mut c, up_audio);
     assert_eq!(c.model.index.layer("aud").unwrap().preferred_track, 0, "Audio A2 -> A1 on Option+Up");
+}
+
+/// w266: a clip dragged towards 0:00 in Layers mode lands on 0:00 exactly
+/// without a modifier; Shift lets it go past (After Effects lets a layer
+/// start before the composition), and so does snapping turned off.
+#[test]
+fn layers_mode_clip_drag_snaps_to_the_start_by_default() {
+    const START: &str = r#"{"id":"P","compId":"C","w":200,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"markers":[],"layers":[
+{"id":"x","type":"shape","from":0.5,"dur":2,"on":true,"p":{}},
+{"id":"y","type":"shape","from":6,"dur":2,"on":true,"p":{}}]}"#;
+    let gesture = |shift: bool, snapping_off: bool| {
+        let (_a, mut c) = client_with(parse(START).unwrap());
+        assert_eq!(c.model.mode, TimelineMode::Layers);
+        if snapping_off {
+            command(&mut c, "timeline.toggleSnapping", 0.);
+        }
+        block_on(c.begin_drag(DragKind::Layers {
+            ids: strings(&["x"]),
+        }))
+        .unwrap();
+        for delta in [-0.2, -0.45, -0.52] {
+            block_on(c.drag(DragSample {
+                modifiers: Modifiers {
+                    shift,
+                    ..mods()
+                },
+                acquire_tolerance: 0.1,
+                release_tolerance: 0.1,
+                ..sample(delta)
+            }))
+            .unwrap();
+        }
+        let caught = c.active_drag().unwrap().snap_target();
+        block_on(c.finish_drag(true)).unwrap();
+        (caught, c.model.index.layer("x").unwrap().from)
+    };
+    assert_eq!(gesture(false, false), (Some(0.), 0.));
+    assert_eq!(gesture(true, false), (None, -1. / 30.));
+    assert_eq!(gesture(false, true), (None, -1. / 30.));
+    // Off, Shift snaps for the moment.
+    assert_eq!(gesture(true, true), (Some(0.), 0.));
+}
+
+/// w266: snapping is the person's setting, not the project's: on by default,
+/// a toggle in one project's timeline writes it, another project follows,
+/// and a project's own `trackSnap` never overrides it.
+#[test]
+fn snapping_is_one_setting_for_every_project() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let k = actor.handle();
+    for project in ["P", "Q"] {
+        block_on(k.open(project, OpenSource::Untitled(fixture())))
+            .unwrap()
+            .unwrap();
+    }
+    let mut p = TimelineClient::new(k.clone(), "P", Caller::native()).unwrap();
+    let mut q = TimelineClient::new(k.clone(), "Q", Caller::native()).unwrap();
+    assert!(snapping_setting(&k.state()));
+    assert!(!p.model.track_snap_disabled && !q.model.track_snap_disabled);
+    command(&mut p, "timeline.toggleSnapping", 0.);
+    block_on(p.publish_view()).unwrap();
+    assert!(!snapping_setting(&k.state()));
+    assert_eq!(
+        k.state().settings.get(SNAPPING_SETTING),
+        Some(&Value::Bool(false))
+    );
+    // Q has not looked yet; a view it publishes meanwhile keeps P's choice.
+    block_on(q.publish_view()).unwrap();
+    assert!(!snapping_setting(&k.state()));
+    q.sync().unwrap();
+    assert!(q.model.track_snap_disabled);
+    // Back on from Q; P follows on its next sync.
+    command(&mut q, "timeline.toggleSnapping", 0.);
+    block_on(q.publish_view()).unwrap();
+    assert!(snapping_setting(&k.state()));
+    p.sync().unwrap();
+    assert!(!p.model.track_snap_disabled);
+    // A project UI entry saying `trackSnap: false` (saved before snapping
+    // was the person's) does not turn it off.
+    let ui = pm_kernel::state::UiState {
+        timeline: parse(r#"{"trackSnap":false}"#).unwrap(),
+        ..Default::default()
+    };
+    p.model.restore_ui(&ui);
+    assert!(!p.model.track_snap_disabled);
 }

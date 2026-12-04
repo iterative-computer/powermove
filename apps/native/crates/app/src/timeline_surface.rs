@@ -645,6 +645,8 @@ pub struct TimelineSurface {
     last_pointer_activity: std::time::Instant,
     pointer_timeout: Option<Task<()>>,
     snap_guide: Option<f64>,
+    /// Alignment ticks given: one each time a drag catches a target.
+    snap_ticks: u32,
     /// The graph on screen; its value range may be held (`steady_graph`).
     graph: Option<Arc<Graph>>,
     /// The latest graph over its own fitted range, for Fit Selected Curves.
@@ -796,7 +798,7 @@ const SIDEWAYS: f64 = 2.;
 /// The fewest letters of a clip's name worth showing before its ellipsis.
 const NAME_LEAST: usize = 3;
 /// The points a label too long for its room fades out over.
-const NAME_FADE: f32 = 20.;
+pub(crate) const NAME_FADE: f32 = 20.;
 const PPS: (f64, f64) = (4., 4000.);
 /// How far past the timeline's end the view may run, in points.
 const END_ROOM: f64 = 48.;
@@ -857,6 +859,7 @@ impl TimelineSurface {
             seen_reveal_serial: 0,
             outline_runtime: std::sync::Weak::new(),
             snap_guide: None,
+            snap_ticks: 0,
             graph: None,
             graph_fitted: None,
             graph_view: None,
@@ -1262,7 +1265,21 @@ impl TimelineSurface {
         });
         self.pump(cx);
     }
-    /// Menu checkmarks: the timeline shows tracks, and clips snap in them.
+    /// A drag's snap guide moved to `guide`: the system's alignment tick
+    /// when it catches a target, once, never again while it stays caught.
+    fn catch_snap(&mut self, guide: Option<f64>) {
+        if guide.is_some() && guide != self.snap_guide {
+            self.snap_ticks += 1;
+            #[cfg(not(test))]
+            crate::gizmo::snap::haptic();
+        }
+        self.snap_guide = guide;
+    }
+    #[cfg(test)]
+    pub(crate) fn snap_ticks(&self) -> (u32, Option<f64>) {
+        (self.snap_ticks, self.snap_guide)
+    }
+    /// Menu checkmarks: the timeline shows tracks, and clips snap (the magnet).
     pub fn toggles(&self) -> (bool, bool) {
         (
             self.model.mode == TimelineMode::Tracks,
@@ -2103,9 +2120,10 @@ impl TimelineSurface {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let shown_index = built.as_ref().map_or(&client.model.index, |b| &b.model.index);
-                s.snap_guide = client
+                let guide = client
                     .active_drag()
                     .and_then(|d| d.snap_target_in(shown_index));
+                s.catch_snap(guide);
                 // A canceled in-flight sample must not put the preview back.
                 let canceled = s.queue.iter().any(|job| matches!(job, Job::Finish(false)));
                 let keys = keys.filter(|_| !canceled && s.current_composition(&client.model));
