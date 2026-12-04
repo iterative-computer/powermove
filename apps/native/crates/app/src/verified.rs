@@ -615,24 +615,53 @@ fn letters_heard(plan: &Plan, pcm: &[f32], f: &mut Value) {
 /// finding first. `burned`: whether captions should be in the picture.
 pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool) -> Value {
     let started = std::time::Instant::now();
+    // Where the time goes (ms per step), said with the result (w261: the
+    // export took 50–120 s after its last frame and nothing said why).
+    let mut took = serde_json::Map::new();
+    let lap = |took: &mut serde_json::Map<String, Value>, name: &str, since: std::time::Instant| {
+        took.insert(name.into(), json!(since.elapsed().as_millis() as u64));
+    };
     let mut ear: Vec<Word> = vec![];
     let mut second: Vec<Word> = vec![];
     let mut heard_error: Option<String> = None;
-    let pcm = crate::dialogue::pcm(path, 0., plan.duration + 0.5);
-    match &pcm {
-        Some(pcm) if !pcm.is_empty() => {
-            match crate::transcription::hear(pcm.clone(), Arc::new(AtomicBool::new(false))) {
-                Ok(w) => ear = w.into_iter().filter(|w| !w.text.trim().is_empty()).collect(),
-                Err(e) => heard_error = Some(format!("{e:?}")),
+    // The caption frames are read while the sound is heard: neither waits
+    // on the other.
+    let frames = if burned && !plan.cues.is_empty() { frame_plan(&plan.cues, fps) } else { vec![] };
+    let (pcm, read) = std::thread::scope(|scope| {
+        let reading = (!frames.is_empty()).then(|| {
+            let times: Vec<f64> = frames.iter().map(|f| f.0).collect();
+            scope.spawn(move || {
+                let at = std::time::Instant::now();
+                (crate::captions_seen::read_frames(path, &times, size), at.elapsed().as_millis() as u64)
+            })
+        });
+        let at = std::time::Instant::now();
+        let pcm = crate::dialogue::pcm(path, 0., plan.duration + 0.5);
+        lap(&mut took, "decode", at);
+        match &pcm {
+            Some(pcm) if !pcm.is_empty() => {
+                let at = std::time::Instant::now();
+                match crate::transcription::hear(pcm.clone(), Arc::new(AtomicBool::new(false))) {
+                    Ok(w) => ear = w.into_iter().filter(|w| !w.text.trim().is_empty()).collect(),
+                    Err(e) => heard_error = Some(format!("{e:?}")),
+                }
+                lap(&mut took, "hear", at);
+                let at = std::time::Instant::now();
+                if let Some(aligner) = crate::transcription::word_aligner() {
+                    let em = aligner.emissions(pcm);
+                    // The speech model's words timed on the file itself.
+                    align::refine(&em, &mut ear);
+                    second = align::greedy(&em);
+                }
+                lap(&mut took, "align", at);
             }
-            if let Some(aligner) = crate::transcription::word_aligner() {
-                let em = aligner.emissions(pcm);
-                // The speech model's words timed on the file itself.
-                align::refine(&em, &mut ear);
-                second = align::greedy(&em);
-            }
+            _ => heard_error = Some("the file has no sound to hear".into()),
         }
-        _ => heard_error = Some("the file has no sound to hear".into()),
+        let read = reading.and_then(|r| r.join().ok());
+        (pcm, read)
+    });
+    if let Some((_, ms)) = &read {
+        took.insert("frames".into(), json!(ms));
     }
     let mut words = match &heard_error {
         Some(e) => json!({"checked": false, "why": format!("the file's sound couldn't be heard: {e}")}),
@@ -664,10 +693,7 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
     let mut caption_findings: Vec<Value> = if heard_error.is_none() { judge_cue_timing(&plan.cues, &timed, fps) } else { vec![] };
     let mut frames_read = 0;
     let mut seen = 0;
-    if burned && !plan.cues.is_empty() {
-        let frames = frame_plan(&plan.cues, fps);
-        let times: Vec<f64> = frames.iter().map(|f| f.0).collect();
-        let read = crate::captions_seen::read_frames(path, &times, size);
+    if let Some((read, _)) = read {
         frames_read = read.len();
         // A cue is missing when most of its frames read don't show it: text
         // recognition misses a styled word on one frame now and then.
@@ -707,7 +733,7 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
     findings.sort_by_key(|f| if f["rank"] == "blocking" { 0 } else { 1 });
     let blocking = findings.iter().filter(|f| f["rank"] == "blocking").count();
     json!({"ok": blocking == 0, "blocking": blocking, "words": words, "captions": captions, "findings": findings,
-        "ms": started.elapsed().as_millis() as u64})
+        "ms": started.elapsed().as_millis() as u64, "took": took})
 }
 
 /// The note the agent and the person are told with the file when it fails.
