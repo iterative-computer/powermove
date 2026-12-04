@@ -382,6 +382,9 @@
     if (n.words !== undefined) note.words = String(n.words);
     if (check) note.check = check === true ? "unsure" : check;
     if (n.exact ?? o?.exact) note.exact = true;
+    // An edge pinned where asked: not a join of its own (where a cut runs on
+    // into the next clip) or one pm.cuts.adjust keeps still.
+    if (Array.isArray(n.pin) && (n.pin[0] === true || n.pin[1] === true)) note.pin = [n.pin[0] === true, n.pin[1] === true];
     // A short crossfade where a held filler runs into a word kept (w241).
     if (typeof n.fade === "number" && n.fade > 0 && n.fade <= 0.05) Object.assign(note, { fade: n.fade, fadeEdge: n.fadeEdge === "start" ? "start" : "end" });
     return { s, e, note };
@@ -913,7 +916,8 @@
         // (never over the head unless the whole lower half is taken).
         const keep = piece ? (set.lowerOnly ? piece.faces : [...piece.insets, ...piece.faces]) : [];
         // Only a face or inset the band runs into, not one it sits just under.
-        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
+        // A band the agent asked for moves a cue only off a true overlap.
+        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, set.asked ? 0 : 0.01)) continue;
         // Never onto a face (w245: a cue moved onto the speaker's mouth): the
         // faces of every piece playing within half a second of it count too.
         const faces = pf.filter((p) => p.from < c.end + 0.5 && p.end > c.start - 0.5).flatMap((p) => p.faces);
@@ -921,7 +925,7 @@
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
+            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H, set.asked ? 0 : 0.03)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
         const low = (dy) => { const r = bandRect(st, W, H, dy); return (r.y0 + r.y1) / 2 >= (lo + hi) / 2; };
@@ -1125,16 +1129,27 @@
       // The lower band first (w247): a clear one, else the one clear for
       // most of the captions; an upper clear band only when neither is.
       const lowerMost = band === "lower" ? mostlyClearLower(facts, W, H, lo, hi) : null;
-      const pl = band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
-      const best = pl.mode === "clear" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
+      // A band asked for ({ y }) is the agent's choice: it stays where asked
+      // unless it really overlaps a face or inset (w258: one asked 3 px
+      // under the face box was moved above the head for the clearance
+      // margin). Only a true overlap moves it, and the answer says so.
+      const asked = askedTop === null ? null : (() => {
+        const dy = Math.round(askedTop - bandRect(st, W, H).y0);
+        const r = bandRect(st, W, H, dy);
+        const over = facts[0].pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => bandHits(r, [q], H, 0));
+        return { dy, over };
+      })();
+      const pl = asked && !asked.over.length ? { mode: "asked", dy: asked.dy }
+        : band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
+      const best = pl.mode === "clear" || pl.mode === "asked" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
+      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       return { layer, band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
@@ -1976,7 +1991,31 @@
         const [x, y] = h[0].length <= s[0].length ? [h[0], s[0]] : [s[0], h[0]];
         if (y.startsWith(x) && INFLECTIONS.includes(y.slice(x.length))) return false;
       }
-      return true;
+      // The same word, spelled another way (w258: "1 → 150,000" was saved
+      // and rewrote "1 million views" as "150,000 million views"): a number
+      // only as the same number written otherwise; a word only when it
+      // sounds the same written out: most of its letters, in order, are the
+      // heard one's ("umbility" → "humility", "Sky net" → "Skynet"), or the
+      // heard letters run in order through it ("INEV" → "I interview"). A
+      // different word is that cue's edit alone.
+      const letters = (ws) => ws.join("").normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+      const [a, b] = [letters(h), letters(s)];
+      if (/\p{N}/u.test(a) || /\p{N}/u.test(b)) return a === b;
+      const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+      let at = 0;
+      for (const c of long) if (c === short[at]) at++;
+      if (short.length >= 3 && at === short.length) return true;
+      const d = Array.from({ length: a.length + 1 }, (_, i) => i);
+      for (let j = 1; j <= b.length; j++) {
+        let prev = d[0];
+        d[0] = j;
+        for (let i = 1; i <= a.length; i++) {
+          const here = d[i];
+          d[i] = Math.min(d[i] + 1, d[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+          prev = here;
+        }
+      }
+      return d[a.length] <= Math.floor(Math.max(a.length, b.length) / 2);
     };
     // The changed runs between two cue texts: [heard words, said words].
     const wordDiff = (before, after) => {
@@ -2545,9 +2584,10 @@
       let textSplits = 0;
       const plans = new Map();
       const targets = new Set(pieces.map((x) => x.id));
+      const strays = [];
       for (const asset of [...new Set(pieces.map((x) => x.assetId))]) {
-        const mine = pieces.filter((x) => x.assetId === asset);
-        const a = Math.min(...mine.map((x) => x.sourceIn)), b = Math.max(...mine.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
+        const mineAll = pieces.filter((x) => x.assetId === asset);
+        const a = Math.min(...mineAll.map((x) => x.sourceIn)), b = Math.max(...mineAll.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
         const shotCuts = o.shots === false ? [] : Array.isArray(o.shots) ? o.shots : await shotsIn(asset, Math.max(0, a - 0.3), b + 0.3, fps);
         // Each shot also changes framing where text that comes and goes
         // (a name banner) comes on or goes off.
@@ -2555,12 +2595,12 @@
         if (o.text !== false) {
           const edges = [Math.max(0, a - 0.3), ...shotCuts, b + 0.3];
           for (let i = 0; i + 1 < edges.length; i++) {
-            if (!mine.some((x) => x.sourceIn < edges[i + 1] && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) > edges[i])) continue;
+            if (!mineAll.some((x) => x.sourceIn < edges[i + 1] && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) > edges[i])) continue;
             textCuts.push(...(await textBoundaries(asset, edges[i], edges[i + 1])));
           }
         }
         const over = o.graphics === false ? [] : await mediaGraphics(asset);
-        const [d0] = await getLayers([mine[0].id]);
+        const [d0] = await getLayers([mineAll[0].id]);
         const [vw, vh] = pictureSize(d0.content ?? {}, W, H);
         const [lo0, hi0] = [Math.max(0, a - 0.3), b + 0.3];
         const planOf = async (sa, sb) => {
@@ -2587,6 +2627,43 @@
         }
         const cuts = [...shotCuts, ...keptText].sort((x, y) => x - y);
         textSplits += keptText.length;
+        // A piece that starts or ends one or two frames across a camera
+        // change shows a stray frame of the neighbouring shot (w258: the
+        // interviewer graphic, an empty curtain): those frames go, by a
+        // ripple trim onto the shot change. Not where the piece beside it
+        // plays on from the same frames (nothing strays there). A piece is
+        // never left as a one- or two-frame fragment of a shot.
+        let mine = mineAll;
+        for (const id of mine.map((x) => x.id)) {
+          const now = strips();
+          const x = now.find((y) => y.id === id);
+          if (!x || typeof x.sourceIn !== "number") continue;
+          const speed = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * speed, win = 3 * speed / fps;
+          const flows = (y, head) => y.id !== x.id && y.assetId === asset && typeof y.sourceIn === "number" && (head
+            ? Math.abs(y.end - x.from) < 0.5 / fps && Math.abs((y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) - x.sourceIn) < 0.5 * speed / fps
+            : Math.abs(y.from - x.end) < 0.5 / fps && Math.abs(y.sourceIn - out) < 0.5 * speed / fps);
+          const head = shotCuts.filter((t) => t > x.sourceIn + 1e-4 && t < x.sourceIn + win - 1e-4).pop();
+          const tail = shotCuts.find((t) => t < out - 1e-4 && t > out - win + 1e-4);
+          const at = (t) => x.from + (t - x.sourceIn) / speed;
+          const edge = {};
+          if (head !== undefined && !now.some((y) => flows(y, true))) edge.start = Math.ceil(at(head) * fps - 1e-6) / fps;
+          if (tail !== undefined && !now.some((y) => flows(y, false))) edge.end = Math.floor(at(tail) * fps + 1e-6) / fps;
+          if (!("start" in edge) && !("end" in edge)) continue;
+          if ((edge.end ?? x.end) - (edge.start ?? x.from) < 3 / fps - 1e-6) {
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), kept: true, note: `${x.name} is all but ${Math.round(x.duration * fps)} frames of another shot; left as it is.` });
+            continue;
+          }
+          try {
+            await pm.timeline.trim(id, edge, { ripple: true, kind: "other", reason: "a stray frame of the neighbouring shot" });
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), ...("start" in edge ? { start: Number(((edge.start - x.from) * fps).toFixed(0)) } : {}), ...("end" in edge ? { end: Number(((x.end - edge.end) * fps).toFixed(0)) } : {}) });
+          } catch (e) {
+            strays.push({ piece: id, at: Number(x.from.toFixed(3)), kept: true, note: `A stray frame of the neighbouring shot could not be trimmed: ${String(e?.message ?? e).replace(/^.*?Error: /, "")}` });
+          }
+        }
+        if (strays.length) {
+          all = strips();
+          mine = mine.map((x) => all.find((y) => y.id === x.id)).filter(Boolean);
+        }
         // Pieces that cross a shot change are split there (a camera change
         // is a cut in the footage; each side gets its own framing).
         for (const x of mine) {
@@ -2673,8 +2750,8 @@
       const textOut = report.reduce((n, r) => n + r.text.filter((x) => x === "out").length, 0), textIn = report.reduce((n, r) => n + r.text.filter((x) => x === "in").length, 0);
       const textCut = report.reduce((n, r) => n + r.text.filter((x) => x === "cut").length + r.graphics.filter((x) => x === "cut").length, 0);
       return {
-        pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}),
-        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}.`,
+        pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}), ...(strays.length ? { strays } : {}),
+        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}${strays.filter((x) => !x.kept).length ? `; ${strays.filter((x) => !x.kept).length} stray frame${strays.filter((x) => !x.kept).length === 1 ? "" : "s"} of a neighbouring shot trimmed` : ""}${strays.some((x) => x.kept) ? `; ${strays.filter((x) => x.kept).length} stray frame${strays.filter((x) => x.kept).length === 1 ? "" : "s"} left (see strays)` : ""}.`,
       };
     };
     // Drawn-in text and graphics a piece shows, in composition pixels (what
@@ -2726,6 +2803,12 @@
       if (a > s.from + 1e-6) ranges.push({ start: s.from, end: a, ...say, exact: true });
       if (b < s.end - 1e-6) ranges.push({ start: b, end: s.end, ...say, exact: true });
       let cut = null;
+      const grows = Math.max(0, s.from - a) + Math.max(0, b - s.end) > 1e-6;
+      // Asked for a change that rounds to none: refused with why (w258: a
+      // ripple trim changed nothing and said nothing).
+      // Asked within half a frame of where it is: it is there already, and
+      // the answer says so (never a silent success that changed nothing).
+      if (!ranges.length && !grows) return { start: s.from, end: s.end, ripple: true, unchanged: true, note: `${s.name} already plays ${Number(s.from.toFixed(3))}–${Number(s.end.toFixed(3))} s on the composition's frames (${fps} fps); asked ${e.start ?? s.from}–${e.end ?? s.end} s is within half a frame of it.` };
       if (ranges.length) cut = await cutEdit(ranges);
       // Lengthening: the media before (head) or after (tail) the clip comes
       // back, later layers move on by as much, the start stays.
@@ -2779,7 +2862,14 @@
           const segEnd = Math.min(e, chosen.end);
           if (segEnd - pos >= 1 / fps) {
             const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
-            entry.ranges.push({ start: pos, end: segEnd, ...note });
+            // Where the range runs on across a clip's edge (framing splits of
+            // one take, or the next clip), that edge is no join: everything
+            // either side of it goes, so it is cut where it is and only the
+            // range's own two edges meet the sound (w258: every split edge
+            // was held and a cut across splits removed nothing).
+            const runsIn = pos > s + 1e-6, runsOn = segEnd < e - 1e-6;
+            const pin = runsIn || runsOn ? { pin: [runsIn || note.pin?.[0] === true, runsOn || note.pin?.[1] === true] } : {};
+            entry.ranges.push({ start: pos, end: segEnd, ...note, ...pin });
             byClip.set(chosen.id, entry);
           }
           pos = segEnd;
@@ -2813,7 +2903,13 @@
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(sameWord.length ? { sameWord } : {}), ...(skipped.length ? { skipped } : {}) });
+      // A cut either cuts or says why not: nothing removed is a failure
+      // with every range's reason, never a success reading removed: 0 (w258).
+      if (!(removed > 0) && !cuts) {
+        const why = [...held.map((h) => `[${h.range[0]}, ${h.range[1]}] held${h.note ? `: ${h.note}` : ""}`), ...skipped.map((k) => `[${Number(k.range[0].toFixed(3))}, ${Number(k.range[1].toFixed(3))}] ${k.why}`)];
+        fail(`Nothing was cut. ${why.length ? why.slice(0, 4).join("; ") + (why.length > 4 ? `; and ${why.length - 4} more` : "") : "No clip plays in those ranges."}`);
+      }
+      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(sameWord.length ? { sameWord } : {}), ...(skipped.length ? { skipped, notCut: `${skipped.length} range${skipped.length === 1 ? "" : "s"} not cut: ${skipped.slice(0, 3).map((k) => `[${Number(k.range[0].toFixed(3))}, ${Number(k.range[1].toFixed(3))}] ${k.why}`).join("; ")}` } : {}) });
     };
     // Held ranges are never silent: a count, the seconds kept and a one-line
     // warning sit at the top of the result (w221: a head cut of 36 s was held
@@ -4907,7 +5003,14 @@
             parts: null, exact: !!o.exact || noSpeech, a: ba, b: bb, spanA: [lo, hi], spanB: [lo, hi], ...(kept ? { soundKept: kept.sound } : {}),
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
-          review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
+          // The energy guard holds here too (w258: a held "pause" was a word
+          // timed short, and cutting it as a pause took the word): the held
+          // item says the sound is speech-level and where, and its only
+          // option cuts the quiet beside it, never the sound.
+          const [ba, bb] = [la + leave / 2, hi - leave / 2];
+          const kept = keepSound(ba, bb, leave);
+          const options = kept?.cut ? [{ take: `the ${sec(kept.cut[1] - kept.cut[0])} s of quiet beside the sound (the sound stays)`, source: [fmt(kept.cut[0]), fmt(kept.cut[1])], exact: true, asset: s.assetId, kind: "pause", reason: `dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` }] : [];
+          review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", speech: true, ...(kept ? { sounding: kept.sound } : {}), why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains${kept ? ` (${kept.sound[0]}–${kept.sound[1]} s, source)` : ""}: words the transcript missed or timed short, or a laugh, not a pause. Listen before cutting any of it${options.length ? "; the option cuts only the quiet beside it" : ""}.`, edges: [], ...(options.length ? { options } : {}) });
         } else if (!asked && voiceOf.size && L && R && gap < deadAir && vStart(R) - vEnd(L) >= deadAir && (() => {
           // Only a bed under speaking level all through (no word missed in it).
           for (let t = vEnd(L) + 0.02; t <= vStart(R) - 0.02 + 1e-9; t += q.step) if ((q.at(t) ?? 0) >= q.sound) return false;
@@ -5952,6 +6055,32 @@
       for (const c of clips) {
         if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
       }
+      // The programme whole (w258: a ripple left a 1.32 s gap and 1.36 s of
+      // the speech twice, and review saw a 0.04 s blank): every hole in the
+      // picture between the first clip and the last, and any two clips of
+      // one recording playing at once past a blended join, are blocking.
+      {
+        const tol = 0.5 / fps + 1e-4;
+        const prog = t.strips.filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && !x.group && x.visible !== false).sort((a, b) => a.from - b.from);
+        let reach = null, last = null;
+        for (const c of prog.filter((x) => x.type === "video")) {
+          if (reach !== null && c.from > reach + tol) add("gap", `Nothing plays for ${(c.from - reach).toFixed(2)} s between ${last.name} and ${c.name} (${reach.toFixed(2)}–${c.from.toFixed(2)} s). Close it up.`, Number(reach.toFixed(3)), [last.id, c.id], Number((c.from - reach).toFixed(3)), 0);
+          if (reach === null || c.end > reach) { reach = c.end; last = c; }
+        }
+        const sounding = (x) => x.type === "audio" || x.embeddedAudio === true;
+        for (let i = 0; i < prog.length; i++) {
+          for (let j = i + 1; j < prog.length; j++) {
+            const [a, b] = [prog[i], prog[j]];
+            if (a.assetId !== b.assetId) continue;
+            const o = Math.min(a.end, b.end) - Math.max(a.from, b.from);
+            // A blended join overlaps its sides by up to 50 ms on purpose.
+            if (!(o > 0.05 + tol)) continue;
+            const at = Number(Math.max(a.from, b.from).toFixed(3));
+            if (sounding(a) && sounding(b)) add("doubled-audio", `${a.name} and ${b.name} play the same recording at once for ${o.toFixed(2)} s from ${at} s: the speech is heard twice.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+            else if (a.type === b.type) add("overlap", `${a.name} and ${b.name} show the same footage at once for ${o.toFixed(2)} s from ${at} s.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+          }
+        }
+      }
       // Jump cuts: back-to-back pieces of the same footage that skip source
       // time at the same framing. The frames on both sides show whether it
       // is one continuous shot.
@@ -6298,8 +6427,8 @@
         says: `The breath runs ${s0}–${s1} s (composition), ${before ? "before the cut, cut off at its end" : "after the cut, starting at it"}: move the ${before ? "out edge" : "in edge"} ${by} s ${before ? "earlier" : "later"} (pm.cuts.adjust(cutId, { ${before ? "outEdge" : "inEdge"}: ${before ? -by : by} })) so the cut takes the whole breath${before ? "" : ""}.${noisy ? ` The room is noisy (${`speech stands only ${r2(room.speechDb - room.db)} dB over it`}): this may be the room, not a breath; worth a listen, not a fix.` : ""}` };
     };
     // One join's problems ranked (w241): "blocking" (a word cut while it
-    // sounds, words doubled or heard wrong), "listen" (a breath split, a
-    // click, an abrupt stop, a level or room step of ROOM_LISTEN_DB or more,
+    // sounds, an edge at speech level, words doubled or heard wrong),
+    // "listen" (a breath split, a click, a level or room step of ROOM_LISTEN_DB or more,
     // a breath cut or click by ear) or "info" (the rest). The ear settles
     // the static ones: a join heard clean has no blocking static problem.
     const ROOM_LISTEN_DB = 6;
@@ -6310,7 +6439,11 @@
       const rankOf = (x) => {
         if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
-        if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
+        // An edge at speech level is cut mid-sound whatever the ear's words
+        // say (w258: the transcript heard "million views" fine across a cut
+        // that stopped the voice dead): blocking, as the cut gate holds it.
+        if (/stops abruptly/.test(x)) return "blocking";
+        if (/splits a breath|a click/.test(x)) return clean ? "info" : "listen";
         if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
         return "info";
       };

@@ -241,14 +241,18 @@ test("adjacent Markdown links retain distinct destinations", () => {
     { t: "One", a: true, href: "https://example.com/one" },
     { t: "Two", a: true, href: "https://example.com/two" },
   ]);
-  // CommonMark angle-bracketed paths with spaces render cleanly instead of raw markup.
+  // CommonMark angle-bracketed paths with spaces become clickable local links.
   expect(
     inline(
       "Exported [Do anything.mp3](</Users/chike/Library/Application Support/workspace/Do anything.mp3>) and verified it.",
     ),
   ).toEqual([
     { t: "Exported " },
-    { t: "Do anything.mp3", c: true },
+    {
+      t: "Do anything.mp3",
+      a: true,
+      href: "/Users/chike/Library/Application Support/workspace/Do anything.mp3",
+    },
     { t: " and verified it." },
   ]);
   expect(
@@ -256,6 +260,72 @@ test("adjacent Markdown links retain distinct destinations", () => {
   ).toEqual([
     { t: "See " },
     { t: "the guide", a: true, href: "https://example.com/my docs" },
+  ]);
+});
+
+test("inline and markdown resolve bare URLs, mailto, local paths, formatted labels, and reference links", () => {
+  expect(inline("Visit https://example.com/guide.")).toEqual([
+    { t: "Visit " },
+    { t: "https://example.com/guide", a: true, href: "https://example.com/guide" },
+    { t: "." },
+  ]);
+  expect(
+    inline("(see https://en.wikipedia.org/wiki/Rust_(programming_language))"),
+  ).toEqual([
+    { t: "(see " },
+    {
+      t: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+      a: true,
+      href: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    },
+    { t: ")" },
+  ]);
+  expect(
+    inline("Email [Support](mailto:help@example.com) or <mailto:hi@example.com>"),
+  ).toEqual([
+    { t: "Email " },
+    { t: "Support", a: true, href: "mailto:help@example.com" },
+    { t: " or " },
+    { t: "hi@example.com", a: true, href: "mailto:hi@example.com" },
+  ]);
+  expect(
+    inline(
+      "Saved [clip.mp4](/Users/chike/Library/Application Support/clip.mp4) and [notes](~/Powermove/notes.md:12)",
+    ),
+  ).toEqual([
+    { t: "Saved " },
+    {
+      t: "clip.mp4",
+      a: true,
+      href: "/Users/chike/Library/Application Support/clip.mp4",
+    },
+    { t: " and " },
+    { t: "notes", a: true, href: "~/Powermove/notes.md:12" },
+  ]);
+  expect(inline("[`main.rs`](file:///Users/chike/main.rs#L10)")).toEqual([
+    { t: "main.rs", c: true, a: true, href: "file:///Users/chike/main.rs#L10" },
+  ]);
+  expect(inline("[**Docs**](https://example.com)")).toEqual([
+    { t: "Docs", b: true, a: true, href: "https://example.com" },
+  ]);
+  // Unsafe schemes and relative paths stay inert.
+  expect(inline("[x](javascript:alert(1)) [y](powermove://run)")).toEqual([
+    { t: "x", c: true },
+    { t: " " },
+    { t: "y", c: true },
+  ]);
+  // Reference-style links.
+  expect(
+    markdown("Read the [guide][g] now.\n\n[g]: https://example.com/guide"),
+  ).toEqual([
+    {
+      kind: "p",
+      runs: [
+        { t: "Read the " },
+        { t: "guide", a: true, href: "https://example.com/guide" },
+        { t: " now." },
+      ],
+    },
   ]);
 });
 

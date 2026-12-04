@@ -4524,6 +4524,12 @@ impl SurfaceView {
             }
             offset += content.len() + 1;
         }
+        let links = self
+            .prepared
+            .node(id)
+            .and_then(|n| n.rich.as_ref())
+            .map(|r| r.links.iter().map(|(range, _)| range.clone()).collect())
+            .unwrap_or_default();
         crate::v4_quote::Selectable {
             block: crate::v4_quote::Block {
                 owner,
@@ -4536,6 +4542,7 @@ impl SurfaceView {
             id,
             selection: self.quote_selection.clone(),
             color: gpui::rgb_to_hsla(rgb(self.table.tokens.colors.selected_fill)),
+            links,
         }
         .into_any_element()
     }
@@ -5551,6 +5558,7 @@ impl SurfaceView {
                             v.keyboard_focused_user_message = None;
                             cx.notify();
                         }
+                        let down_link = v.quote_link(id, event.position);
                         let at = v.quote_selection.borrow().hit(id, event.position);
                         if let Some(at) = at {
                             if let Some(focus) = v.focus.get(&id) {
@@ -5562,12 +5570,16 @@ impl SurfaceView {
                             selected.anchor = at;
                             selected.head = at;
                             selected.dragging = true;
+                            selected.down_position = Some(event.position);
+                            selected.down_link = down_link;
                             if event.click_count == 2 {
                                 let text = selected.text(id);
                                 let word = crate::v4_quote::word_range(&text, at);
                                 selected.anchor = word.start;
                                 selected.head = word.end;
                                 selected.dragging = false;
+                                selected.down_position = None;
+                                selected.down_link = None;
                             }
                             drop(selected);
                             v.publish_quote(id, cx);
@@ -5590,17 +5602,32 @@ impl SurfaceView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |v, event: &MouseUpEvent, _, cx| {
-                        let click = {
+                        let (click, down_link, small_slop) = {
                             let mut selection = v.quote_selection.borrow_mut();
+                            let down_pos = selection.down_position.take();
+                            let down_link = selection.down_link.take();
+                            let small_slop = down_pos.is_some_and(|p| {
+                                (event.position.x - p.x).abs() <= px(4.)
+                                    && (event.position.y - p.y).abs() <= px(4.)
+                            });
                             let click = selection.dragging
                                 && selection.owner == Some(id)
-                                && selection.range().is_empty()
-                                && selection.hit(id, event.position) == Some(selection.anchor);
+                                && ((selection.range().is_empty()
+                                    && selection.hit(id, event.position) == Some(selection.anchor))
+                                    || (down_link.is_some() && small_slop));
+                            if click {
+                                selection.head = selection.anchor;
+                            }
                             selection.dragging = false;
-                            click
+                            (click, down_link, small_slop)
                         };
-                        if click && let Some(href) = v.quote_link(id, event.position) {
-                            crate::platform::open_url(&href);
+                        if click {
+                            let up_link = v.quote_link(id, event.position);
+                            let href = up_link.or_else(|| small_slop.then_some(down_link).flatten());
+                            if let Some(href) = href {
+                                v.publish_quote(id, cx);
+                                open_prose_link(&href, cx);
+                            }
                         }
                         cx.notify();
                     }),
@@ -5611,6 +5638,8 @@ impl SurfaceView {
                             let mut selected = v.quote_selection.borrow_mut();
                             selected.head = selected.anchor;
                             selected.dragging = false;
+                            selected.down_position = None;
+                            selected.down_link = None;
                         }
                         v.publish_quote(id, cx);
                         cx.notify();
@@ -5619,7 +5648,10 @@ impl SurfaceView {
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
-                        v.quote_selection.borrow_mut().dragging = false;
+                        let mut selected = v.quote_selection.borrow_mut();
+                        selected.dragging = false;
+                        selected.down_position = None;
+                        selected.down_link = None;
                         cx.notify();
                     }),
                 );
@@ -7042,9 +7074,9 @@ impl SurfaceView {
                 element = element.child(
                     InteractiveText::new(("prose-link", node.id), text).on_click(
                         links.iter().map(|(range, _)| range.clone()).collect(),
-                        move |index, _, _| {
+                        move |index, _, cx| {
                             if let Some((_, href)) = links.get(index) {
-                                crate::platform::open_url(href);
+                                open_prose_link(href, cx);
                             }
                         },
                     ),
@@ -7527,6 +7559,26 @@ pub(crate) fn status_announcements(
     *seen = Some(current);
     messages
 }
+/// Opens a validated prose link: web/mailto links go to the browser/mail app,
+/// while local paths and `file://` URLs are resolved off the main thread and
+/// opened safely as documents/folders (or revealed in Finder for executables).
+fn open_prose_link(href: &str, cx: &App) {
+    match crate::v4_compile::classify_prose_link(href) {
+        Some(crate::v4_compile::ProseLink::Web(url)) => {
+            crate::platform::open_url(&url);
+        }
+        Some(crate::v4_compile::ProseLink::LocalFile(raw)) => {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = crate::platform::open_local_link(&raw) {
+                        eprintln!("Powermove: could not open link `{raw}`: {err}");
+                    }
+                })
+                .detach();
+        }
+        None => {}
+    }
+}
 /// A paragraph of styled runs: bold and italic as the system font draws
 /// them, code on a quiet fill, links in the accent's text ink.
 fn rich_text(
@@ -7552,7 +7604,13 @@ fn rich_text(
                 style.color = Some(ink(t.colors.text));
             }
             if bits & Rich::LINK != 0 {
-                style.color = Some(ink(t.colors.accent_text));
+                let link_ink = ink(t.colors.accent_text);
+                style.color = Some(link_ink);
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_ink),
+                    wavy: false,
+                });
             }
             let mut boundaries = vec![range.start, range.end];
             if let Some(selected) = &selected {

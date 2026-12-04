@@ -1,0 +1,300 @@
+//! The timeline's integrity, checked around every agent edit (w258).
+//!
+//! An edit may only break a join or overlap two clips of one media when it
+//! places those clips on purpose (a move, a trim that is not a ripple, a
+//! sequence, a delete, raw commands naming them). A cut, a ripple trim, a
+//! restore, a split or any other edit that closes up behind itself must
+//! leave every join it found meeting exactly, and must never start two
+//! copies of one recording playing at once. A ripple that left one clip
+//! behind (a 1.32 s gap, and 1.36 s of the speech doubled) committed as a
+//! success once; this check refuses that edit with what broke, before it is
+//! kept.
+//!
+//! Only what the edit changed is judged: a gap or overlap the composition
+//! already had is the person's, and stays.
+use serde_json::Value;
+use std::collections::HashSet;
+
+/// A clip on the programme: a video or audio layer with media, outside any
+/// group, in composition seconds.
+#[derive(Debug, Clone)]
+struct Clip {
+    id: String,
+    kind: String,
+    asset: String,
+    from: f64,
+    end: f64,
+    audible: bool,
+    /// The seconds an edge may overlap its neighbour on purpose: a
+    /// transition or a blended join.
+    overlap_in: f64,
+    overlap_out: f64,
+}
+
+fn scalar(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v["v"].as_f64())
+}
+
+fn clips(doc: &Value) -> Vec<Clip> {
+    doc["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let kind = l["type"].as_str()?;
+            if !matches!(kind, "video" | "audio") || l["group"].is_string() {
+                return None;
+            }
+            let asset = l["d"]["asset"].as_str().filter(|a| !a.is_empty())?;
+            let from = l["from"].as_f64()?;
+            let end = from + l["dur"].as_f64()?;
+            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false;
+            let audible = !muted && (kind == "audio" || l["d"]["embeddedAudio"] == true);
+            let edge = |transition: &str, keys: [&str; 2]| -> f64 {
+                let t = scalar(&l[transition]["dur"]).unwrap_or(0.);
+                keys.iter().filter_map(|k| scalar(&l["d"][*k])).fold(t, f64::max)
+            };
+            Some(Clip {
+                id: l["id"].as_str()?.to_owned(),
+                kind: kind.to_owned(),
+                asset: asset.to_owned(),
+                from,
+                end,
+                audible,
+                overlap_in: edge("transitionIn", ["overlapIn", "audioOverlapIn"]),
+                overlap_out: edge("transitionOut", ["overlapOut", "audioOverlapOut"]),
+            })
+        })
+        .collect()
+}
+
+/// What an edit broke, one line each; empty when it kept the timeline
+/// whole. `placed` are the layers the edit set out to place (their joins
+/// and overlaps are the edit's purpose); `fps` sets the tolerance (under
+/// half a frame is the same time).
+pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64) -> Vec<String> {
+    let tol = 0.5 / fps.max(1.) + 1e-4;
+    let was = clips(before);
+    let now = clips(after);
+    let find = |list: &[Clip], id: &str| list.iter().position(|c| c.id == id);
+    let r = |t: f64| (t * 1000.).round() / 1000.;
+    let mut out = vec![];
+    // A clip's start is met when another clip of its kind ends there (or
+    // plays across it), or nothing of its kind comes before it.
+    let start_met = |list: &[Clip], c: &Clip| {
+        list.iter().any(|o| {
+            o.id != c.id
+                && o.kind == c.kind
+                && ((o.end - c.from).abs() <= tol || (o.from < c.from - tol && o.end > c.from + tol))
+        }) || !list.iter().any(|o| o.id != c.id && o.kind == c.kind && o.from < c.from - tol)
+    };
+    let end_met = |list: &[Clip], c: &Clip| {
+        list.iter().any(|o| {
+            o.id != c.id
+                && o.kind == c.kind
+                && ((o.from - c.end).abs() <= tol || (o.from < c.end - tol && o.end > c.end + tol))
+        }) || !list.iter().any(|o| o.id != c.id && o.kind == c.kind && o.end > c.end + tol)
+    };
+    // Joins: two clips of one kind where one runs on into the next before
+    // the edit, meeting or overlapping it (a frame's overlap left by an
+    // earlier edit is still a join).
+    let mut reported = HashSet::new();
+    for a in &was {
+        for b in &was {
+            let joined = a.from < b.from - tol && a.end >= b.from - tol && a.end < b.end - tol;
+            if a.id == b.id || a.kind != b.kind || !joined {
+                continue;
+            }
+            if placed.contains(&a.id) || placed.contains(&b.id) {
+                continue;
+            }
+            // The join's sides now: a side the edit took away whole leaves
+            // its neighbour to meet whatever closes up onto it.
+            let (na, nb) = (find(&now, &a.id), find(&now, &b.id));
+            if na.is_none() && nb.is_none() {
+                continue;
+            }
+            let gap_after_a = na.is_some_and(|i| !end_met(&now, &now[i]));
+            let gap_before_b = nb.is_some_and(|i| !start_met(&now, &now[i]));
+            if (gap_after_a || gap_before_b) && reported.insert((a.id.clone(), b.id.clone())) {
+                let at = na.map(|i| now[i].end).or(nb.map(|i| now[i].from)).unwrap_or(a.end);
+                let next = nb.map(|i| now[i].from);
+                out.push(match (na, next) {
+                    (Some(_), Some(n)) if n > at + tol => format!(
+                        "a {} s gap opened between {} and {} at {} s (they met at {} s before the edit)",
+                        r(n - at),
+                        a.id,
+                        b.id,
+                        r(at),
+                        r(a.end)
+                    ),
+                    _ => format!(
+                        "the join of {} and {} at {} s no longer meets (now at {} s)",
+                        a.id,
+                        b.id,
+                        r(a.end),
+                        r(at)
+                    ),
+                });
+            }
+        }
+    }
+    // Overlaps: two clips of one recording playing at once that did not
+    // before, beyond any transition or blended join their edges declare.
+    let overlap = |x: &Clip, y: &Clip| (x.end.min(y.end) - x.from.max(y.from)).max(0.);
+    // How far a clip ran into the clip after it (or the one before ran into
+    // it) before the edit: an overlap a ripple carries over to the clip that
+    // closes up is the composition's own, not the edit's.
+    let ran_on = |id: &str, out: bool| -> f64 {
+        let Some(c) = find(&was, id).map(|i| &was[i]) else { return 0. };
+        was.iter()
+            .filter(|o| o.id != c.id && o.kind == c.kind && if out { o.from > c.from } else { o.from < c.from })
+            .map(|o| overlap(c, o))
+            .fold(0., f64::max)
+    };
+    let allowed = |x: &Clip, y: &Clip| {
+        let (first, second) = if x.from <= y.from { (x, y) } else { (y, x) };
+        first
+            .overlap_out
+            .max(second.overlap_in)
+            .max(ran_on(&first.id, true))
+            .max(ran_on(&second.id, false))
+            + tol
+    };
+    for (i, x) in now.iter().enumerate() {
+        for y in &now[i + 1..] {
+            if x.asset != y.asset || placed.contains(&x.id) || placed.contains(&y.id) {
+                continue;
+            }
+            let same_kind = x.kind == y.kind;
+            let doubled_sound = x.audible && y.audible;
+            if !same_kind && !doubled_sound {
+                continue;
+            }
+            let o = overlap(x, y);
+            if o <= allowed(x, y) {
+                continue;
+            }
+            let before = match (find(&was, &x.id), find(&was, &y.id)) {
+                (Some(a), Some(b)) => overlap(&was[a], &was[b]),
+                _ => 0.,
+            };
+            if o <= before + tol {
+                continue;
+            }
+            let at = x.from.max(y.from);
+            out.push(if doubled_sound {
+                format!(
+                    "{} and {} now play the same recording at once for {} s from {} s (doubled audio)",
+                    x.id,
+                    y.id,
+                    r(o),
+                    r(at)
+                )
+            } else {
+                format!(
+                    "{} and {} now overlap by {} s from {} s",
+                    x.id,
+                    y.id,
+                    r(o),
+                    r(at)
+                )
+            });
+        }
+    }
+    out
+}
+
+/// The layers an agent edit places on purpose: every layer raw commands or
+/// a strip edit name or add, and the clip of a move, trim, retime, remove,
+/// insert or audio split (with any layer it adds). A cut, restore, split or
+/// slip places nothing: it must close up, pieces it makes included.
+pub fn placed(tool: &str, args: &Value, before: &Value, after: &Value) -> HashSet<String> {
+    let ids: HashSet<String> = before["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut out = HashSet::new();
+    let named = |v: &Value, out: &mut HashSet<String>| {
+        fn walk(v: &Value, ids: &HashSet<String>, out: &mut HashSet<String>) {
+            match v {
+                Value::String(s) if ids.contains(s) => {
+                    out.insert(s.clone());
+                }
+                Value::Array(a) => a.iter().for_each(|x| walk(x, ids, out)),
+                Value::Object(o) => o.values().for_each(|x| walk(x, ids, out)),
+                _ => {}
+            }
+        }
+        walk(v, &ids, out);
+    };
+    let places = match tool {
+        "apply_commands" | "edit_layer_strips" => {
+            named(args, &mut out);
+            true
+        }
+        "edit_video" => {
+            let op = args["operation"].as_str().unwrap_or("");
+            let places = matches!(op, "move" | "trim" | "speed" | "remove" | "separate_audio" | "insert");
+            if places {
+                named(&args["layerId"], &mut out);
+            }
+            places
+        }
+        _ => false,
+    };
+    if places {
+        out.extend(
+            after["layers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["id"].as_str())
+                .filter(|id| !ids.contains(*id))
+                .map(str::to_owned),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clip(id: &str, from: f64, dur: f64) -> Value {
+        json!({"id": id, "type": "video", "from": from, "dur": dur, "d": {"asset": "a", "embeddedAudio": true}})
+    }
+
+    #[test]
+    fn a_ripple_that_leaves_a_clip_behind_is_a_gap_and_doubled_sound() {
+        // The iskander cut: Lb should have closed up onto La.
+        // Before Lgb01289's tail cut: it ran a frame into the clip after it.
+        let before = json!({"layers": [clip("La", 7.16, 5.76), clip("Lb", 12.88, 3.84), clip("Lc", 16.72, 5.)]});
+        let ok = json!({"layers": [clip("La", 7.16, 4.4), clip("Lb", 11.52, 3.84), clip("Lc", 15.36, 5.)]});
+        assert!(broken(&before, &ok, &HashSet::new(), 25.).is_empty());
+        let bad = json!({"layers": [clip("La", 7.16, 4.4), clip("Lb", 12.88, 3.84), clip("Lc", 15.36, 5.)]});
+        let found = broken(&before, &bad, &HashSet::new(), 25.);
+        assert!(found.iter().any(|f| f.contains("gap")), "{found:?}");
+        assert!(found.iter().any(|f| f.contains("doubled audio")), "{found:?}");
+    }
+
+    #[test]
+    fn a_placed_clip_may_open_a_gap_and_old_gaps_stay() {
+        let before = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2., 2.), clip("Lc", 5., 2.)]});
+        let moved = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2.5, 2.), clip("Lc", 5., 2.)]});
+        let placed: HashSet<String> = ["Lb".to_owned()].into();
+        assert!(broken(&before, &moved, &placed, 30.).is_empty());
+        assert!(!broken(&before, &moved, &HashSet::new(), 30.).is_empty());
+    }
+
+    #[test]
+    fn a_middle_cut_and_a_whole_clip_cut_keep_every_join() {
+        let before = json!({"layers": [clip("La", 0., 4.), clip("Lb", 4., 2.), clip("Lc", 6., 2.)]});
+        // La cut 1–2 into La and a new piece; Lb taken whole.
+        let after = json!({"layers": [clip("La", 0., 1.), clip("Lp", 1., 2.), clip("Lc", 3., 2.)]});
+        assert!(broken(&before, &after, &HashSet::new(), 30.).is_empty());
+    }
+}

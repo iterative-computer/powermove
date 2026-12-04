@@ -419,6 +419,28 @@ pub fn plan(
                         "Trim must retain at least one frame inside the composition.",
                     ));
                 }
+                // An edit does what it was asked or says why not (w258): a
+                // trim asked more than half a frame from where the clip is
+                // that moves neither edge is refused with the reason.
+                let half = 0.5 / fps;
+                if (start - from).abs() < 1e-6
+                    && (stop - end).abs() < 1e-6
+                    && ((asked_start - from).abs() >= half || (asked_stop - end).abs() >= half)
+                {
+                    let why = if asked_stop > end || asked_start < from {
+                        format!(
+                            "the media holds {:.3}–{:.3} s here and the clip already plays all of it",
+                            first.max(0.),
+                            last.unwrap_or(end)
+                        )
+                    } else {
+                        "on the composition's frames that is where it already is".to_owned()
+                    };
+                    return Err(Error::invalid(format!(
+                        "Nothing changed: the clip plays {:.3}–{:.3} s, and {why} (asked {:.3}–{:.3} s).",
+                        from, end, asked_start, asked_stop
+                    )));
+                }
                 let offset = start - from;
                 let source_in = (trim + offset * rate).max(0.);
                 let held_by_media = (asked_start < from && asked_start < first - 1e-6)
@@ -760,9 +782,12 @@ pub fn cut_spans_rounding(
         }
         asked.push((a.max(from), b.min(end)));
     }
-    // A cut or a kept piece under two frames would flash: ranges under two
-    // frames apart are one cut.
+    // A cut under two frames would stutter: ranges under two frames apart
+    // are one cut. A kept piece of one or two frames is a flash, never a
+    // shot (w258): below, one with nothing said goes with the cut, and one
+    // holding a word keeps three frames.
     let least = 2. * frame;
+    let piece = 3. * frame;
     asked.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut near: Vec<(f64, f64)> = vec![];
     for (a, b) in asked {
@@ -813,12 +838,12 @@ pub fn cut_spans_rounding(
                 frames -= 1.;
             }
         }
-        let sliver = qa > from + EPS && frames < 2.;
+        let sliver = qa > from + EPS && frames < 3.;
         if sliver && !speaks(kept, qa) {
             // Nothing is said in it: the sliver goes with the cut.
             match spans.last_mut() {
                 Some(prev) => prev.1 = b,
-                None if b - from >= least - EPS => spans.push((from, b)),
+                None if b - from >= frame - EPS => spans.push((from, b)),
                 None => continue,
             }
             kept = b;
@@ -827,9 +852,13 @@ pub fn cut_spans_rounding(
         let a = if qa <= from + EPS {
             from
         } else {
-            kept + frames.max(if sliver { 2. } else { 0. }) / fps
+            kept + frames.max(if sliver { 3. } else { 0. }) / fps
         };
-        if b - a < least - EPS {
+        // At the clip's start or end a cut is a trim and flashes nothing:
+        // one frame is enough there (w258: trimming a stray first frame was
+        // dropped and the call said nothing).
+        let edge = a <= from + EPS || b >= end - EPS;
+        if b - a < if edge { frame } else { least } - EPS {
             continue;
         }
         match spans.last_mut() {
@@ -838,11 +867,11 @@ pub fn cut_spans_rounding(
         }
         kept = b;
     }
-    // Under two frames left at the clip's end with nothing said goes with
-    // the last cut (never a cut of its own).
+    // Under three frames left at the clip's end with nothing said goes with
+    // the last cut (never a fragment of its own).
     if let Some(last) = spans.last_mut()
         && last.1 < end - EPS
-        && end - last.1 < least - EPS
+        && end - last.1 < piece - EPS
         && !speaks(last.1, end)
     {
         last.1 = end;
@@ -1027,8 +1056,9 @@ fn pieces(
 /// The kept pieces stay on the clip's place in the stack (the first keeps
 /// its id); a crossfade stays paired with the piece that now has that edge.
 /// Every later layer closes up by the time cut before its start, as
-/// Shift-Delete does (a layer that overlaps a cut stays, so do locked ones,
-/// and a group carries its members). When what moved ended last, the
+/// Shift-Delete does (one that starts inside a cut closes up onto it; a
+/// layer that starts before a cut and runs across it stays, so do locked
+/// ones, and a group carries its members). When what moved ended last, the
 /// composition shortens by the time cut (its tail kept), never past content
 /// that stayed.
 fn cut(
@@ -1095,7 +1125,7 @@ fn cut(
     let (spans, moved) = cut_spans_rounding(&ranges, &words, &taken, &beside, from, end, fps)?;
     if spans.is_empty() {
         return Err(Error::invalid(
-            "Every range is shorter than one frame once kept off the words around it, so nothing was cut.",
+            "Nothing was cut: once kept off the words around it, every range is under two frames inside the clip (a cut there takes at least two, so it never flashes) or under one frame at its start or end.",
         ));
     }
     let removed: f64 = spans.iter().map(|(a, b)| b - a).sum();
@@ -1312,12 +1342,26 @@ fn cut(
                 .and_then(|l| l["group"].as_str());
         }
     }
+    // How far the cut pulls back a layer that starts at `t`: by every span
+    // that starts before it. A layer that starts inside a removed span moves
+    // by all of it, with what follows (its place against the next clip
+    // kept); only a layer that starts before the cut and runs across it (a
+    // bed, a background) stays. A clip that ran a frame into the cut clip
+    // once stayed put as if it spanned the cut, and left a gap behind it and
+    // its own speech doubled over the next clip (w258).
+    let pulled = |t: f64| -> f64 {
+        spans
+            .iter()
+            .filter(|(a, _)| *a < t - 1e-6)
+            .map(|(a, b)| b - a)
+            .sum::<f64>()
+    };
     let moves = |l: &Value| {
         let lid = l["id"].as_str().unwrap_or("");
         !cut_ids.contains(lid)
             && !holding.contains(lid)
             && !protected(l, layers, &mut HashSet::new())
-            && shift(l["from"].as_f64().unwrap_or(0.)) > 0.
+            && pulled(l["from"].as_f64().unwrap_or(0.)) > 1e-9
     };
     let carried = |l: &Value| {
         let mut seen = HashSet::new();
@@ -1341,7 +1385,7 @@ fn cut(
         let delta = if at >= end - 1e-6 {
             tail_delta
         } else {
-            -(shift(at) * fps).round() / fps
+            -(pulled(at) * fps).round() / fps
         };
         let lid = layer["id"].as_str().unwrap().to_owned();
         match by_delta.iter_mut().find(|(d, _)| (*d - delta).abs() < 1e-9) {
@@ -1369,7 +1413,7 @@ fn cut(
         let stop = start + layer["dur"].as_f64().unwrap_or(0.);
         if cut_ids.contains(&lid)
             || !matches!(kind, "captions" | "adjustment")
-            || shift(start) > 0.
+            || pulled(start) > 1e-9
             || stop <= spans[0].0 + 1e-6
             || protected(layer, layers, &mut HashSet::new())
             || layer["lock"] == true
@@ -1610,21 +1654,23 @@ mod cut_tests {
         assert_eq!(spans(&[(5.001, 5.012)], &[]), vec![]);
     }
 
-    /// No flash frames and no slivers: a piece under two frames with nothing
-    /// said goes with the cuts either side; one holding a word keeps two
-    /// frames; no cut is under two frames; a frame's part left at the clip's
-    /// end goes with the last cut.
+    /// No flash frames and no slivers: a piece under three frames with
+    /// nothing said goes with the cuts either side; one holding a word keeps
+    /// three frames (w258: two was a flash); no cut is under two frames; a
+    /// frame's part left at the clip's end goes with the last cut.
     #[test]
     fn no_cut_or_kept_piece_is_under_two_frames() {
         // 1.03 s of quiet between two cuts: under two frames, so one cut.
         assert_eq!(spans(&[(1., 2.), (2.04, 3.)], &[]), vec![(1., 3.)]);
-        // A short word (25 ms) between two cuts keeps a two-frame piece.
+        // A short word (25 ms) between two cuts keeps a three-frame piece.
         let (cut, _) = cut_spans(&[(1., 2.)], &[(1.5, 1.525)], 0., 10., 30.).unwrap();
         let cut: Vec<_> = cut
             .into_iter()
             .map(|(a, b)| (round3(a), round3(b)))
             .collect();
-        assert_eq!(cut, vec![(1., 1.5), (1.567, 2.)]);
+        assert_eq!(cut, vec![(1., 1.5), (1.6, 2.)]);
+        // Two frames of quiet between two cuts go with them: one cut.
+        assert_eq!(spans(&[(1., 2.), (2. + 2. / 30., 3.)], &[]), vec![(1., 3.)]);
         // A cut asked for 1.5 frames is not made.
         assert_eq!(spans(&[(4., 4.05)], &[]), vec![]);
         // 0.02 s left at the end of a 10 s clip goes with the cut.

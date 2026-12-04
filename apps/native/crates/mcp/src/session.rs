@@ -1749,6 +1749,9 @@ impl McpSession {
                         label: label.clone(),
                     });
                 }
+                // The whole project as it was, to put back an edit that
+                // breaks the timeline (w258).
+                let original = host.original_view(&id)?.snapshot;
                 let mut clip = Value::Null;
                 let (ack, descriptions, results, strips_result) = if let Some(plan) = video {
                     clip = plan.clip;
@@ -1860,6 +1863,33 @@ impl McpSession {
                     }
                     (ack, batch.descriptions, batch.results, None)
                 };
+                // Every agent edit keeps the timeline whole: the joins it
+                // found still meet and no recording plays twice at once,
+                // unless it placed those clips on purpose. One that breaks
+                // it is put back and refused with what broke (w258).
+                if ack.revision != revision && name != "edit_3d" {
+                    let before = crate::automation::document_json(&view.snapshot)?;
+                    let after = host.read_document(&id)?;
+                    let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);
+                    let placed = crate::integrity::placed(name, args, &before, &after);
+                    let broken = crate::integrity::broken(&before, &after, &placed, fps);
+                    if !broken.is_empty() {
+                        let restored = host.restore(
+                            &id,
+                            crate::automation::document_json(&original)?,
+                            ack.revision,
+                            self.writer,
+                        );
+                        let tx = session.transaction.as_mut().unwrap();
+                        tx.revision = host.revision(&id)?;
+                        tx.changed = true;
+                        restored?;
+                        return Err(Error::invalid(format!(
+                            "This edit would break the timeline, so it was not kept: {}. Nothing changed.",
+                            broken.join("; ")
+                        )));
+                    }
+                }
                 let tx = session.transaction.as_mut().unwrap();
                 tx.revision = ack.revision;
                 tx.label = label.clone();

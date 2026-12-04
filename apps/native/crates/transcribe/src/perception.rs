@@ -49,6 +49,9 @@ pub const JOIN_FADE: f64 = 0.004;
 pub const PCM_RATE: f64 = 16000.;
 /// Phrases said again within this many seconds and words are restarts.
 pub const RESTART_WITHIN_SECONDS: f64 = 12.;
+/// How much of the kept side an edge's level is read over (s): the join
+/// listener's measure of the voice at a cut.
+pub const EDGE_APPROACH: f64 = 0.04;
 pub const RESTART_WITHIN_WORDS: usize = 12;
 /// A cut-off word finished within this many seconds is a stumble.
 pub const STUMBLE_WITHIN_SECONDS: f64 = 3.;
@@ -656,6 +659,71 @@ pub fn uncontract(k: &str) -> &str {
         _ => k,
     }
 }
+/// A word set off from the next by a mark ("views,", "Okay.", "so—").
+fn marked(text: &str) -> bool {
+    text.trim_end().ends_with([',', '.', '!', '?', ';', ':', '…', '-', '—'])
+}
+/// Whether the word at `k` (timeline order) is said on from the word before
+/// it, as one unit: that word is no filler and no mark sets them apart.
+fn glued(words: &[Word], order: &[usize], key: &[String], k: usize) -> bool {
+    k > 0 && !key[k - 1].is_empty() && !is_filler(&key[k - 1]) && !marked(&words[order[k - 1]].text)
+}
+/// Two sayings of a phrase (`length` words from `at`, again from `next`)
+/// as parallel items of a list: each is said on from its own head word,
+/// and the second's head is all that lies between them ("1 million views,
+/// 6 million views"; "red sports cars, blue sports cars"). A restart begins
+/// again where the first saying began; a list says a new item each time.
+/// (A clause said again with more between, "it sits in the kitchen. Like
+/// it charges in the kitchen", stays a repeat to listen to.)
+fn parallel(words: &[Word], order: &[usize], key: &[String], at: usize, length: usize, next: usize) -> bool {
+    next == at + length + 1
+        && glued(words, order, key, at)
+        && glued(words, order, key, next)
+        && key[at - 1] != key[next - 1]
+}
+/// How many words between two sayings (`length` words from `at`, again
+/// from `next`) are no content of their own: an abandoned start of the
+/// phrase ("150,000…" before "150,000 views"), fillers, and a word or two
+/// said alone as a reset ("Okay.", set off by a mark or a pause either
+/// side).
+fn redone(words: &[Word], order: &[usize], key: &[String], at: usize, length: usize, next: usize) -> usize {
+    let (lo, hi) = (at + length, next);
+    let mut k = lo;
+    let mut skipped = 0;
+    let pause_before = |k: usize| k == 0 || words[order[k]].start - words[order[k - 1]].end >= RESTART_PAUSE || marked(&words[order[k - 1]].text);
+    let pause_after = |k: usize| k + 1 >= order.len() || words[order[k + 1]].start - words[order[k]].end >= RESTART_PAUSE || marked(&words[order[k]].text);
+    while k < hi {
+        // The phrase begun and dropped.
+        let prefix = (0..length).take_while(|m| k + m < hi && key[k + m] == key[at + m]).count();
+        if prefix > 0 && k + prefix < hi && prefix < length {
+            skipped += prefix;
+            k += prefix;
+            continue;
+        }
+        if is_filler(&key[k]) {
+            skipped += 1;
+            k += 1;
+            continue;
+        }
+        // A word or two standing alone.
+        if let Some(len) = (1..=2).find(|len| k + len <= hi && pause_before(k) && pause_after(k + len - 1) && (k + len == hi || pause_before(k + len))) {
+            skipped += len;
+            k += len;
+            continue;
+        }
+        k += 1;
+    }
+    skipped
+}
+/// Whether the phrase (`length` words from `at`) was begun again and
+/// dropped between its two sayings: the speaker abandoned an attempt, so the
+/// last saying is a retake, whatever the first one finished.
+fn begun_and_dropped(key: &[String], at: usize, length: usize, next: usize) -> bool {
+    (at + length..next).any(|k| {
+        let prefix = (0..length).take_while(|m| k + m < next && key[k + m] == key[at + m]).count();
+        prefix > 0 && prefix < length
+    })
+}
 /// The words a clause restarts on.
 const SUBJECTS: [&str; 7] = ["i", "you", "we", "he", "she", "they", "it"];
 /// Phrases said twice within a moment, in order: a restart, a retake left
@@ -704,8 +772,20 @@ pub fn restarts(words: &[Word]) -> (Vec<usize>, Vec<Restart>) {
             {
                 length += 1;
             }
-            let between = j - (i + length);
+            // What lies between the sayings that is no content of its own
+            // doesn't separate them: an abandoned start of the phrase, a
+            // filler, or a word or two said alone as a reset ("Okay.")
+            // (w258: "150,000 views. 150,000… Okay. 150,000 views" was
+            // missed).
+            let between = j - (i + length) - redone(words, &order, &key, i, length, j);
             let d = distinct(i, i + length);
+            // Parallel items, not a restart: each saying is said on from a
+            // head of its own ("1 million views, 6 million views"): the
+            // phrase ends an item each time, nothing was abandoned (w258).
+            if parallel(words, &order, &key, i, length, j) {
+                j += 1;
+                continue;
+            }
             if between <= RESTART_WITHIN_WORDS
                 && starts[j] - ends[i + length - 1] <= RESTART_WITHIN_SECONDS
                 && ((length >= 3 && d >= 2) || (length == 2 && d == 2 && between <= 1))
@@ -887,6 +967,7 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             }),
         }
     };
+    let keys: Vec<String> = order.iter().map(|&i| uncontract(&token(&words[i].text)).to_owned()).collect();
     let mut groups: Vec<(Retake, usize)> = vec![];
     for r in found {
         let again = r.again.unwrap_or(r.length);
@@ -907,8 +988,12 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
         let first = if r.length == 1 && r.next > r.at + 1 { delivery(r.at, r.at + 1) } else { delivery(r.at, r.next) };
         // The first saying ran on and closed a sentence before the phrase
         // came back: maybe a clarification, not a retake.
-        let ran_on = r.next - (r.at + r.length) > 3
-            || order[r.at..r.next].iter().any(|&i| closes(&words[i].text));
+        // Unless the phrase was begun and dropped in between: then the last
+        // saying redoes it (w258: "150,000 views. 150,000… Okay. 150,000
+        // views", the hat-on take).
+        let redo = begun_and_dropped(&keys, r.at, r.length, r.next);
+        let ran_on = !redo
+            && (r.next - (r.at + r.length) > 3 || order[r.at..r.next].iter().any(|&i| closes(&words[i].text)));
         let kind = if ran_on {
             "repeat"
         } else if r.length == 1 {
@@ -1603,6 +1688,22 @@ impl Clip<'_> {
         (self.levels.db_at(self.levels.index(s)) >= self.sound_db)
             .then(|| "sound at speaking level no word explains".to_owned())
     }
+    /// Sound at speaking level running up to an edge on its kept side: the
+    /// 40 ms the kept piece plays into an out edge (`out`, the cut's start)
+    /// or out of an in edge, measured as the join listener measures a cut's
+    /// edge, so the gate and review hold one definition of an edge in
+    /// speech (w258: a pause cut stopped mid-sound and the listener's
+    /// "stops abruptly" ranked it info). None: it approaches on quiet.
+    pub fn approach(&self, s: f64, out: bool) -> Option<String> {
+        if self.levels.rms.is_empty() {
+            return None;
+        }
+        let (a, b) = if out { (s - EDGE_APPROACH, s) } else { (s, s + EDGE_APPROACH) };
+        let (i, j) = (self.levels.index(a.max(0.)), self.levels.index(b.max(0.)));
+        let steps: Vec<f64> = (i..=j.max(i)).map(|k| f64::from(self.levels.rms[k]).powi(2)).collect();
+        let level = db((steps.iter().sum::<f64>() / steps.len() as f64).sqrt());
+        (level >= self.sound_db).then(|| format!("sound at speaking level ({level:.1} dBFS) running {} the edge", if out { "up to" } else { "on from" }))
+    }
     /// The nearest junction of two spoken words that touch or nearly touch
     /// (under 0.1 s apart), within `SNAP_LIMIT` of a source moment: its
     /// middle, and the two words.
@@ -2041,7 +2142,7 @@ pub fn place_edge_within(
             };
         }
     }
-    let Some(word) = clip.sounding(s) else {
+    let Some(word) = clip.sounding(s).or_else(|| clip.approach(s, out)) else {
         return Placed::Kept;
     };
     let frame = 1. / clip.fps;
@@ -2070,7 +2171,8 @@ pub fn place_edge_within(
     };
     frames.retain(|t| allowed(*t) && release_floor.as_ref().is_none_or(|(floor, ..)| *t >= floor - 1e-6));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
-    let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
+    // Quiet there, and the kept side approaches it on quiet too.
+    let quiet = |t: &f64| clip.quiet_at((clip.source)(*t)) && clip.approach((clip.source)(*t), out).is_none();
     if let Some(&to) = frames
         .iter()
         .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
@@ -2621,7 +2723,7 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     };
     // The voice at the cut: the last (or first) 40 ms.
     let edge_state = |s: &Side, ahead: bool| -> (&'static str, Option<f64>) {
-        let Some(d) = s.level(ahead, 0., 0.04) else {
+        let Some(d) = s.level(ahead, 0., EDGE_APPROACH) else {
             return ("no sound", None);
         };
         let state = if d >= s.room.sound_db {
