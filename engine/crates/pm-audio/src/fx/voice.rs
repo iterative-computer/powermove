@@ -30,6 +30,12 @@ const LATE_S: f32 = 0.05;
 /// Most a band is lowered by de-reverb (dB, at full strength).
 const FLOOR_DB: f32 = -12.0;
 const I16: f32 = 32768.0;
+/// While the denoiser hears speech, this much of its change is held back:
+/// speech keeps its detail (a recogniser hears every word) and the pauses
+/// get the whole clean-up.
+const SPEECH_KEEP: f32 = 0.5;
+/// Smoothing of the speech presence (s).
+const PRESENCE_S: f32 = 0.03;
 
 fn model() -> &'static RnnModel {
     static MODEL: OnceLock<RnnModel> = OnceLock::new();
@@ -67,8 +73,12 @@ struct Lane {
     denoise: Option<Box<DenoiseState<'static>>>,
     /// Input waiting for a whole denoiser frame.
     frame_in: Vec<f32>,
-    /// Denoised samples waiting to be read.
-    denoised: VecDeque<f32>,
+    /// Denoised samples waiting to be read, with the speech presence of
+    /// their frame.
+    denoised: VecDeque<(f32, f32)>,
+    /// Smoothed speech presence, and its delay through the STFT.
+    presence: f32,
+    presence_q: VecDeque<f32>,
     /// The last N denoised samples (STFT input), a ring at `pos`.
     hist: Vec<f32>,
     pos: usize,
@@ -90,7 +100,9 @@ impl Lane {
     fn new(latency: usize, late_hops: usize, model: bool) -> Lane {
         let bins = N / 2 + 1;
         let mut denoised = VecDeque::with_capacity(4 * FRAME);
-        denoised.extend(std::iter::repeat_n(0.0, if model { FRAME } else { FRAME + MODEL_DELAY }));
+        denoised.extend(std::iter::repeat_n((0.0, 0.0), if model { FRAME } else { FRAME + MODEL_DELAY }));
+        let mut presence_q = VecDeque::with_capacity(N + 1);
+        presence_q.extend(std::iter::repeat_n(0.0, N));
         let mut out = VecDeque::with_capacity(2 * HOP);
         out.extend(std::iter::repeat_n(0.0, HOP));
         Lane {
@@ -99,6 +111,8 @@ impl Lane {
             // One frame of silence keeps a sample ready while the next
             // frame fills.
             denoised,
+            presence: 0.0,
+            presence_q,
             hist: vec![0.0; N],
             pos: 0,
             since_hop: 0,
@@ -191,6 +205,7 @@ impl Voice {
         let floor = 10f32.powf(FLOOR_DB * self.dereverb / 20.0);
         let smooth = (-1.0 / (0.02 * hops_per_s)).exp();
         let gain_smooth = (-1.0 / (0.03 * hops_per_s)).exp();
+        let presence_k = 1.0 - (-1.0 / (PRESENCE_S * self.rate as f32)).exp();
         for (lane, ch) in self.lanes.iter_mut().zip(buf.iter_mut()) {
             for (j, x) in ch[i0..i1].iter_mut().enumerate() {
                 let input = *x;
@@ -198,17 +213,21 @@ impl Voice {
                 let dry = lane.dry.pop_front().unwrap_or(0.0);
                 lane.frame_in.push(input * I16);
                 if lane.frame_in.len() == FRAME {
-                    match &mut lane.denoise {
-                        Some(d) => {
-                            d.process_frame(&mut self.denoised_frame, &lane.frame_in);
+                    let speech = match &mut lane.denoise {
+                        Some(d) => d.process_frame(&mut self.denoised_frame, &lane.frame_in),
+                        None => {
+                            self.denoised_frame.copy_from_slice(&lane.frame_in);
+                            0.0
                         }
-                        None => self.denoised_frame.copy_from_slice(&lane.frame_in),
-                    }
+                    };
                     lane.frame_in.clear();
                     lane.denoised
-                        .extend(self.denoised_frame.iter().map(|s| s / I16));
+                        .extend(self.denoised_frame.iter().map(|s| (s / I16, speech)));
                 }
-                let d = lane.denoised.pop_front().unwrap_or(0.0);
+                let (d, speech) = lane.denoised.pop_front().unwrap_or((0.0, 0.0));
+                lane.presence += (speech - lane.presence) * presence_k;
+                lane.presence_q.push_back(lane.presence);
+                let presence = lane.presence_q.pop_front().unwrap_or(0.0);
                 lane.hist[lane.pos] = d;
                 lane.pos = (lane.pos + 1) % N;
                 lane.since_hop += 1;
@@ -257,7 +276,7 @@ impl Voice {
                     lane.ola[N - HOP..].fill(0.0);
                 }
                 let y = lane.out.pop_front().unwrap_or(0.0);
-                let w = wet[j];
+                let w = wet[j] * (1.0 - SPEECH_KEEP * presence);
                 *x = dry + (y - dry) * w;
             }
         }
