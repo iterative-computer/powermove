@@ -1205,10 +1205,13 @@ impl TimelineSurface {
                 default_layer_column(&self.tokens.metrics),
                 default_layer_column(&tokens.metrics),
             );
-            let follows = (self.view.layer_column - old).abs() < 0.5 && old != new;
+            let follows = new <= 0.5
+                || (self.view.layer_column <= 0.5 && new > 0.5)
+                || ((self.view.layer_column - old).abs() < 0.5 && old != new);
             self.tokens = tokens;
-            if follows {
+            if follows && (self.view.layer_column - new).abs() >= 0.5 {
                 self.view.layer_column = new;
+                self.outline.column.set(new as f32);
                 self.changed(false, cx);
             }
             self.frame = None;
@@ -2396,6 +2399,9 @@ impl TimelineSurface {
     }
 
     pub(crate) fn can_show_outline(&self, outline: &TimelineOutline) -> bool {
+        if self.view.layer_column <= 0.5 {
+            return false;
+        }
         if !self
             .kernel
             .published(&self.project)
@@ -11321,17 +11327,29 @@ fn playhead_pin(area: Bounds<Pixels>) -> PathBuilder {
     path
 }
 
-/// The layer column a timeline opens with: the theme's, at least the least.
+/// The layer column a timeline opens with: 0 when explicitly hidden, explicit
+/// narrow override when `< 320`, else the theme's at least the default least.
 pub fn default_layer_column(m: &pm_design::Metrics) -> f64 {
+    if m.layer_column <= 0.5 {
+        return 0.0;
+    }
+    if (m.layer_column as f64) < V1_LEAST_LAYER_COLUMN {
+        return m.layer_column as f64;
+    }
     (m.layer_column as f64).max(least_layer_column(m))
 }
 /// v1's least layer column (`GUTTER_MIN`, 320 pt).
 const V1_LEAST_LAYER_COLUMN: f64 = 320.;
-/// The narrowest the layer column goes: a layer row's number, disclosure,
-/// kind badge, three slots of name and its four switches (parent link, 3D,
-/// Lock, Visibility), with its insets and gaps, and never narrower
-/// than v1's. The name truncates first; the switches always fit.
+/// The narrowest the layer column goes: 0 when hidden via `showHeaders: false`
+/// or `gutterWidth: 0`, the explicit narrow width when overridden below 320 pt,
+/// else a layer row's number, disclosure, kind badge, name and switches.
 pub fn least_layer_column(m: &pm_design::Metrics) -> f64 {
+    if m.layer_column <= 0.5 {
+        return 0.0;
+    }
+    if (m.layer_column as f64) < V1_LEAST_LAYER_COLUMN {
+        return m.layer_column as f64;
+    }
     let (gap, hit) = (m.gap as f64, m.hit as f64);
     // Insets and the gaps between number, disclosure, badge and name.
     let room = 2. * gap + 4. * gap;

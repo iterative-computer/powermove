@@ -6698,7 +6698,7 @@ impl Host {
         self.hide_extension_items = override_.hide_extension_items.unwrap_or(false);
         self.control_toolbar_hidden = override_.hidden.clone();
         self.control_toolbar_order = override_.order.clone();
-        self.control_toolbar_mods = override_
+        let mut mods: Vec<ExtensionToolbarMod> = override_
             .hidden
             .iter()
             .filter(|id| !id.eq_ignore_ascii_case("settings"))
@@ -6708,6 +6708,39 @@ impl Host {
                 ..Default::default()
             })
             .collect();
+        for (target, patch) in &override_.item_overrides {
+            if target.eq_ignore_ascii_case("settings") {
+                continue;
+            }
+            if let Some(existing) = mods.iter_mut().find(|m| m.target == *target) {
+                if patch.label.is_some() {
+                    existing.label = patch.label.clone();
+                }
+                if patch.icon.is_some() {
+                    existing.icon = patch.icon.clone();
+                }
+                if patch.tooltip.is_some() {
+                    existing.tooltip = patch.tooltip.clone();
+                }
+                if patch.badge.is_some() {
+                    existing.badge = patch.badge.clone();
+                }
+                if patch.hidden.is_some() {
+                    existing.hidden = patch.hidden;
+                }
+            } else {
+                mods.push(ExtensionToolbarMod {
+                    target: target.clone(),
+                    label: patch.label.clone(),
+                    icon: patch.icon.clone(),
+                    tooltip: patch.tooltip.clone(),
+                    badge: patch.badge.clone(),
+                    hidden: patch.hidden,
+                    ..Default::default()
+                });
+            }
+        }
+        self.control_toolbar_mods = mods;
 
         let (custom_items, custom_spacers) = parse_control_custom_items(&override_.custom_items);
         self.control_toolbar_items = custom_items;

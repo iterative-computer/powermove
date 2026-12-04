@@ -225,6 +225,9 @@ pub fn infer_studio_name(
     if ws_lower.contains("capcut") || accent_hex.eq_ignore_ascii_case("#00C4CC") {
         return "CapCut Minimal".into();
     }
+    if ws_lower.contains("final-cut") || ws_lower.contains("final cut") || accent_hex.eq_ignore_ascii_case("#0A84FF") {
+        return "Final Cut Pro Studio".into();
+    }
     if flat_chrome {
         return if !workspace_name.is_empty() && !ws_lower.eq("default") {
             format!("{workspace_name} Studio")
@@ -367,6 +370,8 @@ pub fn build_interface_mods_fact(
             "blender"
         } else if lower.contains("capcut") {
             "capcut"
+        } else if lower.contains("final cut") || lower.contains("fcp") {
+            "final-cut-pro"
         } else {
             "default"
         }
@@ -377,6 +382,7 @@ pub fn build_interface_mods_fact(
         { "id": "davinci-resolve", "label": "DaVinci Resolve" },
         { "id": "after-effects", "label": "After Effects" },
         { "id": "premiere-pro", "label": "Premiere Pro" },
+        { "id": "final-cut-pro", "label": "Final Cut Pro" },
         { "id": "blender", "label": "Blender" },
         { "id": "capcut", "label": "CapCut Minimal" },
     ]);
@@ -473,8 +479,52 @@ pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfa
                 ],
             );
         }
+        "final-cut-pro" | "fcp" | "fcpx" => {
+            let _ = controls.apply_preset("final-cut-pro");
+            theme = ThemeOverride::final_cut_pro_preset();
+            chrome.toolbar.hidden = vec!["tools".into(), "add".into()];
+            chrome.toolbar.style = Some("unifiedCompact".into());
+            chrome.toolbar.centered = Some(Vec::new());
+            chrome.toolbar.item_overrides.insert(
+                "export".into(),
+                crate::control_plane::ToolbarItemOverride {
+                    label: Some(String::new()),
+                    icon: Some("square.and.arrow.up".into()),
+                    tooltip: Some("Share".into()),
+                    badge: None,
+                    hidden: None,
+                },
+            );
+            chrome.panel_headers.insert(
+                "assets".into(),
+                crate::control_plane::PanelHeaderOverride {
+                    title: Some("Libraries".into()),
+                    ..Default::default()
+                },
+            );
+            chrome.panel_headers.insert(
+                "timeline".into(),
+                crate::control_plane::PanelHeaderOverride {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            );
+            chrome.panel_headers.insert(
+                "viewer".into(),
+                crate::control_plane::PanelHeaderOverride {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            );
+            chrome.timeline.gutter_width = Some(0.0);
+            chrome.timeline.show_headers = Some(false);
+            chrome.timeline.show_mode_switch = Some(false);
+            chrome.timeline.show_timecode = Some(false);
+            chrome.timeline.show_transport = Some(false);
+            chrome.timeline.show_comp_tabs = Some(false);
+            chrome.timeline.magnetic_style = Some(true);
+        }
         _ => {
-            // Final Cut Pro keeps native glass with dark pro ground.
             theme.mode = Some("dark".into());
         }
     }
@@ -553,6 +603,8 @@ pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfa
         "after-effects"
     } else if has("premiere-pro") {
         "premiere-pro"
+    } else if has("final-cut-pro") {
+        "final-cut-pro"
     } else {
         "default"
     };

@@ -136,6 +136,10 @@ pub struct TimelineChromeState {
     pub columns: Option<Vec<String>>,
     #[serde(default)]
     pub show_column_headers: bool,
+    #[serde(default = "default_true_bool")]
+    pub show_headers: bool,
+    #[serde(default)]
+    pub magnetic_style: bool,
 }
 
 fn default_true_bool() -> bool {
@@ -190,6 +194,17 @@ impl TimelineChromeState {
         if let Some(b) = tl.show_column_headers {
             s.show_column_headers = b;
         }
+        if let Some(b) = tl.show_headers {
+            s.show_headers = b;
+            if !b {
+                s.gutter_width = 0.0;
+            }
+        } else if s.gutter_width <= 0.5 {
+            s.show_headers = false;
+        }
+        if let Some(b) = tl.magnetic_style {
+            s.magnetic_style = b;
+        }
         s
     }
 }
@@ -212,6 +227,8 @@ impl Default for TimelineChromeState {
             show_empty_prompt: true,
             columns: None,
             show_column_headers: false,
+            show_headers: true,
+            magnetic_style: false,
         }
     }
 }

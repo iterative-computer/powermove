@@ -810,6 +810,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
       { id: "davinci-resolve", label: "DaVinci Resolve" },
       { id: "after-effects", label: "After Effects" },
       { id: "premiere-pro", label: "Premiere Pro" },
+      { id: "final-cut-pro", label: "Final Cut Pro" },
       { id: "blender", label: "Blender" },
       { id: "capcut", label: "CapCut Minimal" },
     ],

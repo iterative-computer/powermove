@@ -79,6 +79,23 @@ fn normalize_tool_segment(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Per-item appearance override for a built-in native toolbar button
+/// (e.g. turning `"export"` into Final Cut Pro's Share button with icon
+/// `"square.and.arrow.up"` and empty/custom label).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolbarItemOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
 /// Programmatic override for the window toolbar.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolbarOverride {
@@ -104,6 +121,14 @@ pub struct ToolbarOverride {
         alias = "hideExtensionItems"
     )]
     pub hide_extension_items: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        alias = "itemOverrides",
+        alias = "items",
+        alias = "mods"
+    )]
+    pub item_overrides: BTreeMap<String, ToolbarItemOverride>,
 }
 
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
@@ -187,6 +212,13 @@ impl ToolbarOverride {
         }
         for item in &self.custom_items {
             validate_toolbar_custom_item(item)?;
+        }
+        for target in self.item_overrides.keys() {
+            if target.eq_ignore_ascii_case("settings") || is_protected_ui_target(target).is_some() {
+                return Err(format!(
+                    "Toolbar item {target:?} is protected and cannot be modified"
+                ));
+            }
         }
         if let Some(style) = self.style.as_deref()
             && !VALID_TOOLBAR_STYLES.contains(&style)
@@ -308,6 +340,69 @@ impl ToolbarOverride {
                 })?)
             };
         }
+        if let Some(v) = obj
+            .get("itemOverrides")
+            .or_else(|| obj.get("item_overrides"))
+            .or_else(|| obj.get("items"))
+            .or_else(|| obj.get("mods"))
+        {
+            if v.is_null() {
+                next.item_overrides.clear();
+            } else if let Some(map) = v.as_object() {
+                for (target, raw) in map {
+                    if raw.is_null() {
+                        next.item_overrides.remove(target);
+                        continue;
+                    }
+                    let item_obj = raw.as_object().ok_or_else(|| {
+                        format!("Toolbar itemOverrides[{target:?}] must be an object or null")
+                    })?;
+                    let mut entry = next
+                        .item_overrides
+                        .get(target)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(val) = item_obj.get("label") {
+                        entry.label = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("icon") {
+                        entry.icon = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("tooltip") {
+                        entry.tooltip = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("badge") {
+                        entry.badge = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("hidden") {
+                        entry.hidden = if val.is_null() {
+                            None
+                        } else {
+                            val.as_bool()
+                        };
+                    }
+                    next.item_overrides.insert(target.clone(), entry);
+                }
+            } else {
+                return Err("Toolbar itemOverrides must be an object or null".to_owned());
+            }
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -325,6 +420,7 @@ impl ToolbarOverride {
             "displayMode": self.display_mode,
             "visible": self.visible,
             "hideExtensionItems": self.hide_extension_items,
+            "itemOverrides": self.item_overrides,
         })
     }
 }
@@ -444,6 +540,24 @@ pub struct TimelineChromeOverride {
     pub columns: Option<Vec<String>>,
     #[serde(default, alias = "showColumnHeaders", skip_serializing_if = "Option::is_none")]
     pub show_column_headers: Option<bool>,
+    /// Show or hide the left track/layer header column (`false` collapses it to
+    /// 0 px, as in Final Cut Pro's magnetic timeline).
+    #[serde(
+        default,
+        alias = "showHeaders",
+        alias = "showTrackHeaders",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub show_headers: Option<bool>,
+    /// Optional Final Cut Pro magnetic-timeline visual mode (primary storyline
+    /// emphasis with clean connected-clip lanes and zero track headers by default).
+    #[serde(
+        default,
+        alias = "magneticStyle",
+        alias = "magnetic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub magnetic_style: Option<bool>,
 }
 
 pub const TIMELINE_COLUMNS: [&str; 12] = [
@@ -499,8 +613,13 @@ impl TimelineChromeOverride {
         if let Some(n) = num("clipRadius", "clip_radius", 0.0, 24.0) {
             self.clip_radius = Some(n);
         }
-        if let Some(n) = num("gutterWidth", "gutter_width", 100.0, 600.0) {
+        if let Some(n) = num("gutterWidth", "gutter_width", 0.0, 600.0) {
             self.gutter_width = Some(n);
+            if n <= 0.5 {
+                self.show_headers = Some(false);
+            } else if self.show_headers == Some(false) {
+                self.show_headers = Some(true);
+            }
         }
         if let Some(n) = num("rulerHeight", "ruler_height", 16.0, 64.0) {
             self.ruler_height = Some(n);
@@ -550,13 +669,40 @@ impl TimelineChromeOverride {
         if let Some(b) = flag("showColumnHeaders", "show_column_headers") {
             self.show_column_headers = Some(b);
         }
+        if let Some(b) = p
+            .get("showHeaders")
+            .or_else(|| p.get("show_headers"))
+            .or_else(|| p.get("showTrackHeaders"))
+            .or_else(|| p.get("show_track_headers"))
+            .and_then(Value::as_bool)
+        {
+            self.show_headers = Some(b);
+            if !b {
+                self.gutter_width = Some(0.0);
+            } else if self.gutter_width.is_some_and(|w| w <= 0.5) {
+                self.gutter_width = None;
+            }
+        }
+        if let Some(b) = p
+            .get("magneticStyle")
+            .or_else(|| p.get("magnetic_style"))
+            .or_else(|| p.get("magnetic"))
+            .and_then(Value::as_bool)
+        {
+            self.magnetic_style = Some(b);
+        }
     }
 
     pub fn to_camel_json(&self) -> Value {
+        let effective_gutter = if self.show_headers == Some(false) {
+            0.0
+        } else {
+            self.gutter_width.unwrap_or(220.0)
+        };
         json!({
             "rowHeight": self.row_height.unwrap_or(28.0),
             "clipRadius": self.clip_radius.unwrap_or(4.0),
-            "gutterWidth": self.gutter_width.unwrap_or(220.0),
+            "gutterWidth": effective_gutter,
             "rulerHeight": self.ruler_height.unwrap_or(24.0),
             "keyframeSize": self.keyframe_size.unwrap_or(8.0),
             "showTransport": self.show_transport.unwrap_or(true),
@@ -569,6 +715,8 @@ impl TimelineChromeOverride {
             "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
             "columns": self.columns,
             "showColumnHeaders": self.show_column_headers.unwrap_or(false),
+            "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
+            "magneticStyle": self.magnetic_style.unwrap_or(false),
         })
     }
 }
@@ -1062,9 +1210,9 @@ impl EditorControlPlane {
             let reset_result = (|| -> Result<(), String> {
                 if matches!(
                     resolved_id,
-                    "after-effects" | "premiere-pro" | "davinci-resolve"
+                    "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
                 ) {
-                    let (theme_preset, controls, headers, toolbar) =
+                    let (theme_preset, controls, headers, toolbar, timeline) =
                         preset_chrome_and_styles(resolved_id)?;
                     theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
                     self.theme = theme_preset;
@@ -1072,7 +1220,7 @@ impl EditorControlPlane {
                     self.chrome.panel_headers = headers;
                     self.chrome.set_toolbar(toolbar)?;
                     self.chrome.status_bar = StatusBarOverride::default();
-                    self.chrome.timeline = TimelineChromeOverride::default();
+                    self.chrome.timeline = timeline;
                     self.chrome.floating_panels = workspace::floating_panels(&record);
                 } else {
                     theme::set_override(ThemeOverride::default()).map_err(|e| e.0)?;
@@ -1317,17 +1465,22 @@ impl EditorControlPlane {
     /// `full_width_bottom: true` for AE/Resolve), theme tokens, keymap preset,
     /// panel header titles, and toolbar order!
     pub fn apply_named_preset(&mut self, preset_id: &str) -> Result<(), String> {
+        let preset_id = match preset_id {
+            "fcp" | "fcpx" => "final-cut-pro",
+            other => other,
+        };
         let snap = self.capture_ui_snapshot();
         let result = (|| -> Result<(), String> {
             let layout = match preset_id {
                 "after-effects" => Layout::after_effects_preset(),
                 "premiere-pro" => Layout::premiere_pro_preset(),
                 "davinci-resolve" => Layout::davinci_resolve_preset(),
+                "final-cut-pro" => Layout::final_cut_pro_preset(),
                 "powermove" | "default" => Layout::preset(workspace::FALLBACK),
                 other => return Err(format!("Unknown editor preset: {other}")),
             };
             layout.validate().map_err(|e| e.to_string())?;
-            let (theme_preset, next_controls, headers, toolbar) =
+            let (theme_preset, next_controls, headers, toolbar, timeline) =
                 preset_chrome_and_styles(preset_id)?;
             theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
             let km = keymap::apply_preset(preset_id)?;
@@ -1340,7 +1493,7 @@ impl EditorControlPlane {
             self.chrome.panel_headers = headers;
             self.chrome.set_toolbar(toolbar)?;
             self.chrome.status_bar = StatusBarOverride::default();
-            self.chrome.timeline = TimelineChromeOverride::default();
+            self.chrome.timeline = timeline;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
             if let Some(record) = workspace::named_preset_record(preset_id) {
@@ -1686,24 +1839,38 @@ fn preset_chrome_and_styles(
         ControlStyleRegistry,
         BTreeMap<String, PanelHeaderOverride>,
         ToolbarOverride,
+        TimelineChromeOverride,
     ),
     String,
 > {
-    let (headers, toolbar, control_preset) = match preset_id {
+    let preset_id = match preset_id {
+        "fcp" | "fcpx" => "final-cut-pro",
+        other => other,
+    };
+    let (headers, toolbar, timeline, control_preset) = match preset_id {
         "after-effects" => (
             after_effects_headers(),
             after_effects_toolbar(),
+            TimelineChromeOverride::default(),
             "after-effects",
         ),
         "premiere-pro" => (
             premiere_pro_headers(),
             premiere_pro_toolbar(),
+            TimelineChromeOverride::default(),
             "premiere-pro",
         ),
         "davinci-resolve" => (
             davinci_resolve_headers(),
             davinci_resolve_toolbar(),
+            TimelineChromeOverride::default(),
             "davinci-resolve",
+        ),
+        "final-cut-pro" => (
+            final_cut_pro_headers(),
+            final_cut_pro_toolbar(),
+            final_cut_pro_timeline(),
+            "final-cut-pro",
         ),
         "powermove" | "default" => (
             BTreeMap::new(),
@@ -1711,6 +1878,7 @@ fn preset_chrome_and_styles(
                 hide_extension_items: Some(true),
                 ..ToolbarOverride::default()
             },
+            TimelineChromeOverride::default(),
             "default",
         ),
         other => return Err(format!("Unknown editor preset: {other}")),
@@ -1720,7 +1888,7 @@ fn preset_chrome_and_styles(
     let mut next_controls = ControlStyleRegistry::default();
     next_controls.apply_preset(control_preset)?;
     next_controls.clear_components();
-    Ok((theme_preset, next_controls, headers, toolbar))
+    Ok((theme_preset, next_controls, headers, toolbar, timeline))
 }
 
 fn header_title(title: &str) -> PanelHeaderOverride {
@@ -1772,6 +1940,7 @@ fn after_effects_toolbar() -> ToolbarOverride {
         display_mode: None,
         visible: None,
         hide_extension_items: Some(true),
+        ..ToolbarOverride::default()
     }
 }
 
@@ -1828,6 +1997,68 @@ fn davinci_resolve_toolbar() -> ToolbarOverride {
         centered: Some(Vec::new()),
         style: Some("unifiedCompact".into()),
         ..ToolbarOverride::default()
+    }
+}
+
+fn final_cut_pro_headers() -> BTreeMap<String, PanelHeaderOverride> {
+    BTreeMap::from([
+        ("assets".into(), header_title("Libraries")),
+        (
+            "viewer".into(),
+            PanelHeaderOverride {
+                hidden: Some(true),
+                ..PanelHeaderOverride::default()
+            },
+        ),
+        (
+            "timeline".into(),
+            PanelHeaderOverride {
+                hidden: Some(true),
+                ..PanelHeaderOverride::default()
+            },
+        ),
+        ("inspector".into(), header_title("Inspector")),
+    ])
+}
+
+fn final_cut_pro_toolbar() -> ToolbarOverride {
+    ToolbarOverride {
+        order: Some(vec![
+            "title".into(),
+            "flexibleSpace".into(),
+            "agent".into(),
+            "export".into(),
+            "panelLibrary".into(),
+            "settings".into(),
+        ]),
+        hidden: vec!["tools".into(), "add".into()],
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        hide_extension_items: Some(true),
+        item_overrides: BTreeMap::from([(
+            "export".into(),
+            ToolbarItemOverride {
+                label: Some(String::new()),
+                icon: Some("square.and.arrow.up".into()),
+                tooltip: Some("Share".into()),
+                badge: None,
+                hidden: None,
+            },
+        )]),
+        ..ToolbarOverride::default()
+    }
+}
+
+fn final_cut_pro_timeline() -> TimelineChromeOverride {
+    TimelineChromeOverride {
+        gutter_width: Some(0.0),
+        show_headers: Some(false),
+        show_mode_switch: Some(false),
+        show_timecode: Some(false),
+        show_transport: Some(false),
+        show_comp_tabs: Some(false),
+        magnetic_style: Some(true),
+        ..TimelineChromeOverride::default()
     }
 }
 
@@ -2609,5 +2840,55 @@ mod tests {
         tb.apply_patch(&json!({ "hideExtensionItems": true })).unwrap();
         assert_eq!(tb.hide_extension_items, Some(true));
         assert_eq!(tb.to_camel_json()["hideExtensionItems"], json!(true));
+    }
+
+    #[test]
+    fn final_cut_pro_preset_headerless_timeline_and_toolbar_item_overrides() {
+        let mut plane = EditorControlPlane::default();
+        plane.apply_named_preset("fcp").unwrap();
+        assert_eq!(plane.active_workspace_id, "final-cut-pro");
+        assert!(plane.layout.full_width_bottom);
+        assert_eq!(plane.chrome.timeline.show_headers, Some(false));
+        assert_eq!(plane.chrome.timeline.gutter_width, Some(0.0));
+        assert_eq!(plane.chrome.timeline.show_mode_switch, Some(false));
+        assert_eq!(plane.chrome.timeline.show_timecode, Some(false));
+        assert_eq!(plane.chrome.timeline.magnetic_style, Some(true));
+        assert_eq!(plane.chrome.timeline.to_camel_json()["gutterWidth"], json!(0.0));
+        assert_eq!(plane.chrome.timeline.to_camel_json()["showHeaders"], json!(false));
+        assert_eq!(
+            plane.chrome.toolbar.item_overrides["export"].icon.as_deref(),
+            Some("square.and.arrow.up")
+        );
+        assert_eq!(
+            plane.chrome.panel_headers["assets"].title.as_deref(),
+            Some("Libraries")
+        );
+        assert_eq!(plane.chrome.panel_headers["viewer"].hidden, Some(true));
+        assert_eq!(plane.chrome.panel_headers["timeline"].hidden, Some(true));
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_patch(&json!({ "gutterWidth": 0 }));
+        assert_eq!(tl.gutter_width, Some(0.0));
+        assert_eq!(tl.show_headers, Some(false));
+        tl.apply_patch(&json!({ "showHeaders": true, "gutterWidth": 64 }));
+        assert_eq!(tl.gutter_width, Some(64.0));
+        assert_eq!(tl.show_headers, Some(true));
+
+        let mut tb = ToolbarOverride::default();
+        assert!(
+            tb.apply_patch(&json!({
+                "itemOverrides": { "settings": { "label": "Nope" } }
+            }))
+            .is_err()
+        );
+        tb.apply_patch(&json!({
+            "itemOverrides": { "export": { "label": "", "icon": "square.and.arrow.up", "tooltip": "Share" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            tb.item_overrides["export"].tooltip.as_deref(),
+            Some("Share")
+        );
     }
 }

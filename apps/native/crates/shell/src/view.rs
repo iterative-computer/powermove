@@ -1643,10 +1643,15 @@ impl Editor {
                 group.collapsed && !self.group_header_hidden(group)
             })
     }
-    /// Only collapse a dock group's tab/header strip when it is a single-tab
-    /// group so multi-tab groups never trap inactive tabs.
+    /// Collapse a dock group's tab/header strip when its lone panel is marked
+    /// hidden, or when every panel in a multi-tab group is explicitly marked hidden.
     fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
-        group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active())
+        (group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active()))
+            || (!group.tabs.is_empty()
+                && group
+                    .tabs
+                    .iter()
+                    .all(|tab| self.hidden_panel_headers.contains(tab)))
     }
     /// Whether `id`'s header is currently marked hidden in `hidden_panel_headers`.
     pub fn is_panel_header_hidden(&self, id: &str) -> bool {
@@ -5344,8 +5349,14 @@ impl Editor {
                         )),
                 );
             }
+            let explicit_empty_title = !multi
+                && header_mod_for(&id)
+                    .and_then(|patch| patch.title.as_deref())
+                    .is_some_and(|t| t.is_empty());
             // Scopes keeps the shell title: its own header overflowed to "S" (PM-668).
-            let shell_title = !header_replaced && (multi || custom.is_none() || id == "scopes" || custom_title);
+            let shell_title = !header_replaced
+                && !explicit_empty_title
+                && (multi || custom.is_none() || id == "scopes" || custom_title);
             if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }

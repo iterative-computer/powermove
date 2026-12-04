@@ -386,6 +386,13 @@ pub fn named_preset_record(id: &str) -> Option<Value> {
             r["builtin"] = json!(true);
             Some(r)
         }
+        "final-cut-pro" | "fcp" | "fcpx" => {
+            let l = Layout::final_cut_pro_preset();
+            let base = record("final-cut-pro", "Final Cut Pro", "compact", "#0A84FF", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
         _ => preset(id),
     }
 }

@@ -87,6 +87,7 @@ pub const VALID_CONTROL_PRESETS: &[&str] = &[
     "flat-square",
     "liquid-glass",
     "davinci-resolve",
+    "final-cut-pro",
     "premiere-pro",
     "blender",
     "capcut",
@@ -1554,6 +1555,25 @@ impl ControlStyleRegistry {
                     ..ControlStyle::default()
                 };
                 *self = self.with_flat_preset_targets(premiere_style, &[])?;
+                Ok(())
+            }
+            "final-cut-pro" | "fcp" | "fcpx" => {
+                let fcp_style = ControlStyle {
+                    material: Some(ControlMaterial::Flat),
+                    shape: Some(ControlShape::Rounded),
+                    radius: Some(4.0),
+                    fill: Some(0x2A2A2D),
+                    hover_fill: Some(0x38383C),
+                    active_fill: Some(0x0A84FF),
+                    selected_fill: Some(0x0A84FF),
+                    text_color: Some(0xE0E0E5),
+                    active_text_color: Some(0xFFFFFF),
+                    border_color: Some(0x3A3A3D),
+                    border_width: Some(1.0),
+                    shadow: Some(false),
+                    ..ControlStyle::default()
+                };
+                *self = self.with_flat_preset_targets(fcp_style, &[])?;
                 Ok(())
             }
             "blender" => {

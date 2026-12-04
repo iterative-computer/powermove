@@ -2371,6 +2371,26 @@ impl Controller {
             let surface = self.extensions.v1_timeline[scheme].clone();
             t = timeline_chrome(t, &p.workspace, &surface);
         }
+        if id == "timeline" {
+            let tl = &self.builtins.timeline_chrome;
+            if let Some(rh) = tl.row_height {
+                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
+            }
+            if let Some(cr) = tl.clip_radius {
+                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
+            }
+            if tl.show_headers == Some(false) {
+                t.metrics.layer_column = 0.0;
+            } else if let Some(gw) = tl.gutter_width {
+                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
+            }
+            if let Some(ru) = tl.ruler_height {
+                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
+            }
+            if let Some(kf) = tl.keyframe_size {
+                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
+            }
+        }
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
                 &self.builtins.controls,
@@ -5980,6 +6000,19 @@ impl Controller {
         if tl.show_empty_prompt == Some(false) {
             hide(&mut out, "timeline:empty");
         }
+        let hide_header_col = tl.show_headers == Some(false)
+            || tl.gutter_width.is_some_and(|w| w <= 0.5);
+        if hide_header_col
+            || (tl.show_transport == Some(false) && tl.show_timecode == Some(false))
+        {
+            hide(&mut out, "timeline:head");
+            hide(&mut out, "timeline:time");
+            hide(&mut out, "timeline:play");
+        }
+        if hide_header_col {
+            hide(&mut out, "timeline:graph");
+            hide(&mut out, "timeline:graph-options");
+        }
         out
     }
 
@@ -5993,13 +6026,16 @@ impl Controller {
         let tl = &self.builtins.timeline_chrome;
         let show_footer = tl.show_footer.unwrap_or(true);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
+        let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, tl);
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |ts, cx| {
-                ts.set_control_styles(controls.clone(), cx);
+                ts.set_control_styles(timeline_controls.clone(), cx);
                 ts.set_footer_visibility(show_footer, show_zoom, cx);
             });
         }
-        let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, tl);
+        if let Some(wake) = &self.playback_wake {
+            let _ = wake.try_send(());
+        }
         for (id, view) in &self.builtins.views {
             let (view_tokens, view_controls) = if id == "timeline" {
                 (view.read(cx).tokens().clone(), &timeline_controls)
@@ -7552,10 +7588,17 @@ pub fn timeline_chrome(
     for (target, value) in [
         (&mut m.track_row, field("rowHeight", 22., 48., true)),
         // v1 wrote its default (224) into every workspace; only another value
-        // is a person's choice. The default takes the native, wider column.
+        // is a person's choice. `showHeaders: false` or `gutterWidth: 0` hides
+        // the track/layer header column completely (0 px).
         (
             &mut m.layer_column,
-            field("gutterWidth", 160., 640., true).filter(|w| *w != V1_DEFAULT_GUTTER),
+            if chrome["showHeaders"] == Value::Bool(false)
+                || chrome["showTrackHeaders"] == Value::Bool(false)
+            {
+                Some(0.)
+            } else {
+                field("gutterWidth", 0., 640., true).filter(|w| *w != V1_DEFAULT_GUTTER)
+            },
         ),
         (&mut m.ruler, field("rulerHeight", 20., 42., true)),
         (&mut m.keyframe, field("keyframeSize", 4., 12., false)),

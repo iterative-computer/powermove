@@ -2053,7 +2053,18 @@ function ReplyCards({
           </div>
         );
       })}
-      {media.map((item, index) => {
+      {media
+        .filter((item) => {
+          const it = obj(item);
+          const p = str(it.path);
+          const isTempCapture =
+            str(it.kind) === "image" &&
+            (p.startsWith("/tmp/") ||
+              p.startsWith("/private/tmp/") ||
+              p.includes("/captures/capture_"));
+          return !isTempCapture;
+        })
+        .map((item, index) => {
         const it = obj(item);
         const path = str(it.path);
         const remote = it.remote === true;
@@ -2062,16 +2073,22 @@ function ReplyCards({
             key={path || index}
             role="group"
             label={str(it.name)}
-            style={{ ...card, gap: t("metrics.gap") }}
+            style={{
+              ...card,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "between",
+              gap: t("metrics.gap"),
+            }}
           >
-            <div style={{ ...column, ...shrink }}>
+            <div style={{ ...column, ...shrink, flexGrow: 1 }}>
               <text style={{ ...strong, ...shrink }}>{str(it.name)}</text>
               <text style={faint}>
                 {(MEDIA_KIND[str(it.kind)] ?? "File") +
                   (remote ? " on the web" : "")}
               </text>
             </div>
-            <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <div style={{ ...row, gap: t("metrics.text_padding"), flexShrink: 0 }}>
               <UI.PushButton
                 id={`${m.rowId}-media-${index}`}
                 style={cardControl}

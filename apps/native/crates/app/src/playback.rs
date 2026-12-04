@@ -536,10 +536,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             measured=Some((host.tokens.typography.timecode,timecode_slot(&host.tokens)));
                         }
                         let slot=&measured.as_ref().unwrap().1;
-                        let timecode = geometry.and_then(|(r, _)| {
-                            v.builtins.views.get("timeline")?.read(cx)
-                                .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
-                        });
+                        let timecode = if column <= 0.5 {
+                            None
+                        } else {
+                            geometry.and_then(|(r, _)| {
+                                v.builtins.views.get("timeline")?.read(cx)
+                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
+                            })
+                        };
                         let _:()=msg_send![&*layers.timecode,setHidden:timecode.is_none()];
                         if let Some(bounds) = timecode {
                             let left = (f32::from(bounds.center().x) - slot.w / 2.)

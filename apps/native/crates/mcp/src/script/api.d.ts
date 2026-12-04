@@ -643,7 +643,7 @@ declare namespace pm {
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean }): Promise<JsonObject>;
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean }): Promise<JsonObject>;
     }
   }
 
@@ -1247,6 +1247,13 @@ type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "
 type ToolbarDisplayMode = "iconOnly" | "iconAndLabel" | "labelOnly" | "default";
 type ToolbarSpacerItem = "space" | "flexibleSpace" | { type: "space" | "flexibleSpace"; zone?: string; order?: number };
 type ToolbarCustomItem = ToolbarSpacerItem | { id: string; label?: string; command?: string; icon?: string; tooltip?: string; active?: boolean; badge?: string; zone?: string; order?: number; variant?: string; disabled?: boolean; [key: string]: JsonInput };
+interface ToolbarItemOverride {
+  label?: string | null;
+  icon?: string | null;
+  tooltip?: string | null;
+  badge?: string | null;
+  hidden?: boolean | null;
+}
 interface ToolbarPatch {
   order?: readonly string[] | null;
   hidden?: readonly string[] | null;
@@ -1257,6 +1264,7 @@ interface ToolbarPatch {
   displayMode?: ToolbarDisplayMode | null;
   visible?: boolean | null;
   hideExtensionItems?: boolean | null;
+  itemOverrides?: Record<string, ToolbarItemOverride | null> | null;
   reset?: boolean;
 }
 interface ToolbarState {
@@ -1269,6 +1277,7 @@ interface ToolbarState {
   displayMode: ToolbarDisplayMode | null;
   visible: boolean | null;
   hideExtensionItems?: boolean;
+  itemOverrides?: Record<string, ToolbarItemOverride>;
 }
 // #layout-types
 interface LayoutSpec {
@@ -1289,7 +1298,7 @@ type ControlColor = Color | `0x${string}` | (string & {}) | number;
 /** Semantic style variant for controls and sanctioned components. */
 type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
 /** Named control-style presets. */
-type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
+type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "final-cut-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
 /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
 interface ControlStylePatch {
   material?: ControlMaterial | (string & {});

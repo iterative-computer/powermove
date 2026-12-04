@@ -3017,6 +3017,7 @@ impl NativeControl {
             *self.last_control_style.borrow_mut() = None;
             let view = self.control.view();
             clear_flat_layer(view);
+            view.setHidden(false);
             view.setAlphaValue(1.0);
             if let Some(base) = baseline {
                 match &self.control {
@@ -3089,6 +3090,7 @@ impl NativeControl {
         *self.last_control_style.borrow_mut() = Some(resolved.clone());
 
         let view = self.control.view();
+        view.setHidden(resolved.hidden);
         view.setAlphaValue(f64::from(resolved.opacity));
         if resolved.disabled {
             self.control.enabled(false);

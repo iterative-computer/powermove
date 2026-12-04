@@ -378,6 +378,34 @@ impl Layout {
         }
     }
 
+    /// Final Cut Pro preset layout: Browser/Libraries on the left, Viewer in
+    /// the center, full-height Inspector on the right, and a full-width
+    /// magnetic-style Timeline across the bottom.
+    pub fn final_cut_pro_preset() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: "final-cut-pro".into(),
+            full_width_bottom: true,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+            docks: vec![
+                dock(
+                    "left",
+                    Some(310.),
+                    vec![group(&["assets"], None)],
+                ),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock(
+                    "right",
+                    Some(320.),
+                    vec![group(&["inspector"], None)],
+                ),
+                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
+            ],
+        }
+    }
+
     /// Exports the complete layout tree as JSON, preserving all docks,
     /// groups (`tabs`, `active`, `size`, `collapsed`), `flex_bases`,
     /// `full_width_bottom`, and `workspace`.

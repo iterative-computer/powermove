@@ -456,14 +456,44 @@ impl ThemeOverride {
         }
     }
 
+    /// Built-in Final Cut Pro dark pro studio theme preset (deep neutral grey
+    /// panels, crisp dark viewer well, Apple Pro blue accent).
+    pub fn final_cut_pro_preset() -> Self {
+        let mut dark = BTreeMap::new();
+        for (k, v) in [
+            ("colors.window", "#1E1E1E"),
+            ("colors.viewer", "#000000"),
+            ("colors.panel", "#262626"),
+            ("colors.panel_secondary", "#1E1E1E"),
+            ("colors.field", "#1A1A1A"),
+            ("colors.floating", "#323232"),
+            ("colors.separator", "#3A3A3D"),
+            ("colors.accent", "#0A84FF"),
+            ("colors.accent_text", "#409CFF"),
+            ("colors.focus", "#0A84FF"),
+            ("metrics.panel_radius", "4"),
+            ("metrics.control_radius", "4"),
+            ("metrics.gap", "2"),
+        ] {
+            dark.insert(k.to_owned(), v.to_owned());
+        }
+        Self {
+            mode: Some("dark".into()),
+            dark_tokens: dark,
+            light_tokens: BTreeMap::new(),
+            custom_css: None,
+        }
+    }
+
     /// Returns a built-in theme preset by id (`"powermove"`, `"after-effects"`,
-    /// `"premiere-pro"`, `"davinci-resolve"`).
+    /// `"premiere-pro"`, `"davinci-resolve"`, `"final-cut-pro"`).
     pub fn preset(id: &str) -> Option<Self> {
         match id {
             "powermove" | "default" => Some(Self::default()),
             "after-effects" => Some(Self::after_effects_preset()),
             "premiere-pro" => Some(Self::premiere_pro_preset()),
             "davinci-resolve" => Some(Self::davinci_resolve_preset()),
+            "final-cut-pro" | "fcp" | "fcpx" => Some(Self::final_cut_pro_preset()),
             _ => None,
         }
     }

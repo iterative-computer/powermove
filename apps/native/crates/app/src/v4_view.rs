@@ -1442,14 +1442,16 @@ impl SurfaceView {
         self.announce_statuses(window);
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
+        let live_visible = |id: &Id| prepared.node(*id).is_some_and(|n| !n.hidden);
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
         self.colour_bounds.set(None);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
 
-        self.controls.retain(|id, _| live(id));
-        self.control_kinds.retain(|id, _| live(id));
+        self.controls.retain(|id, _| live_visible(id));
+        self.control_kinds.retain(|id, _| live_visible(id));
+        self.anchors.borrow_mut().retain(|id, _| live_visible(id));
         if self.pressed.is_some_and(|id| !live(&id)) {
             self.pressed = None;
         }
@@ -1525,8 +1527,7 @@ impl SurfaceView {
             if view.scroll_y || view.scroll_x {
                 self.scrolls.entry(id).or_default();
             }
-            let kind = self
-                .appkit
+            let kind = (!view.hidden && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
                 .flatten();
             if let Some(kind) = kind {
@@ -3212,7 +3213,23 @@ impl SurfaceView {
         width: Pixels,
     ) -> Option<Bounds<Pixels>> {
         let (id, transport) = self.prepared.timeline_time?;
-        if self.field_open("timeline:time") || self.prepared.node(id).is_none_or(|n| n.hidden) {
+        if self.field_open("timeline:time") {
+            return None;
+        }
+        let is_hidden = |start: Id| {
+            let mut cur = Some(start);
+            while let Some(nid) = cur {
+                let Some(node) = self.prepared.node(nid) else {
+                    return true;
+                };
+                if node.hidden {
+                    return true;
+                }
+                cur = node.parent;
+            }
+            false
+        };
+        if is_hidden(id) || is_hidden(transport) {
             return None;
         }
         let time = self.anchor_bounds(id)?;
