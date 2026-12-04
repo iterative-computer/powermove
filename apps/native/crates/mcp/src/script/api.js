@@ -1671,6 +1671,11 @@
     // most LIMIT_BODY_DB, and nothing by more than LIMIT_MAX_DB.
     const LIMIT_BODY_DB = 4;
     const LIMIT_MAX_DB = 20;
+    // The loudness an output is mixed to, one truth for review, reels and
+    // the skills (w261: review said -16 where the reel skill mixed -14):
+    // online and vertical video -14 LUFS, landscape and podcasts -16.
+    const LOUDNESS = { online: -14, vertical: -14, landscape: -16, podcast: -16 };
+    const loudnessFor = (w, h) => (h > w ? LOUDNESS.vertical : LOUDNESS.landscape);
     const mixLoudness = async (o = {}) => {
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.audio.mixLoudness({ ...o, composition: undefined }));
@@ -6041,11 +6046,14 @@
         o = { frames: false, loudness: false, ...o, listen: true };
       }
       // The loudness target: the one asked for (rubric), else the one this
-      // composition's mix was set to (pm.audio.mixLoudness), else -16 LUFS.
+      // composition's mix was set to (pm.audio.mixLoudness), else the
+      // default for its shape (LOUDNESS: -14 vertical, -16 landscape).
       const mixed = safeStateGet(`__loudness_target:${currentCompId()}`);
+      const shape = (() => { try { const c = call("get_project_state", { indexOnly: true, layerLimit: 1 }).composition ?? {}; return [c.width ?? c.w ?? 1920, c.height ?? c.h ?? 1080]; } catch { return [1920, 1080]; } })();
+      const byShape = loudnessFor(shape[0], shape[1]);
       const targetFrom = typeof o.rubric?.loudnessLufs === "number" ? "asked" : typeof mixed === "number" ? "mix" : "default";
-      const rubric = { loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}), loudnessLufs: o.rubric?.loudnessLufs ?? (typeof mixed === "number" ? mixed : -16) };
-      const targetSays = { asked: "the target asked for", mix: "the target the mix was set to", default: "the usual target for online video (pass rubric.loudnessLufs for another)" }[targetFrom];
+      const rubric = { loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}), loudnessLufs: o.rubric?.loudnessLufs ?? (typeof mixed === "number" ? mixed : byShape) };
+      const targetSays = { asked: "the target asked for", mix: "the target the mix was set to", default: `the usual target for ${byShape === LOUDNESS.vertical ? "vertical online video" : "landscape video and podcasts"} (pass rubric.loudnessLufs for another)` }[targetFrom];
       // Where the time goes (ms per check), so a slow review says why.
       const took = {};
       const started = Date.now();
@@ -7217,7 +7225,7 @@
               // The limiter on first: a reel at -14 LUFS needs it, and the
               // loudness is then measured as it plays (one measure fewer).
               if (o.loudness !== false) await p.compositions.set({ audioLimit: -1 });
-              const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
+              const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? LOUDNESS.vertical, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
               // The pace as it plays, by the dialogue read's word times (w234:
               // every round's reels ran loose, and nothing said so): the

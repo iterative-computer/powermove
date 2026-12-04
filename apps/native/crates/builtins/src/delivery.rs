@@ -181,6 +181,7 @@ fn note(options: &Options, seconds: f64, frames: u64) -> String {
     let transparent = if options.alpha { " · transparent" } else { "" };
     let mbps = match options.quality.as_str() {
         "draft" => 4.,
+        "social" => 8.,
         "max" => 40.,
         _ => 16.,
     };

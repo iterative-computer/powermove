@@ -583,7 +583,7 @@ interface Understanding {
 }
 /** pm.review: listen hears every join again (the speech model on the rendered mix) and adds a verdict to each (`Join.listen`); transcript: false, loudness: false, frames: false skip those checks. */
 interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric; /** true: only joins with a problem in `joins`, the clean ones counted (`joinsClean`); the default when the whole would pass the 64 KB a script returns. false: every join. */ compact?: boolean; /** false: no join cards on heard-join findings */ cards?: boolean; /** hear only these joins again (cut ids, or join times in composition seconds) after a fix: listening is on, and frames and loudness are off unless asked; `joins` lists just these */ joins?: readonly (CutId | Seconds)[] }
-/** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
+/** The targets pm.review checks against (defaults: loudness ±3 LUFS of −14 for a vertical composition, −16 for landscape (the mix's own target once pm.audio.mixLoudness set one), peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 /** sentence-start: a sentence's first word or two play and the edit cuts away or ends; back-reference: the edit opens on "like I said" or the like, pointing at something it doesn't play. */
@@ -622,7 +622,7 @@ interface Review {
   /** What came from the last review because it hadn't changed (the mix while the document's revision stands, jump cuts' picture change by their source times). */
   cached?: string[];
   /** `unmeasured` says why integratedLufs is null: loudness: false skipped it, no clip plays sound, or the rendered mix is silent. */
-  /** target: the loudness checked against, from `targetFrom`: the rubric asked for, the target this composition's mix was set to (mixLoudness), or the default -16 LUFS. */
+  /** target: the loudness checked against, from `targetFrom`: the rubric asked for, the target this composition's mix was set to (mixLoudness), or the default for its shape (−14 LUFS vertical, −16 landscape). */
   loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null; target: number; targetFrom: "asked" | "mix" | "default" };
 }
 interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: string[]; after: string[] }
