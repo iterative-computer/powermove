@@ -101,6 +101,11 @@ pub trait EngineHook: Send + Sync {
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
     }
+    /// Shots and transitions over a window of source footage, with the
+    /// faces and text on each shot.
+    fn structure(&self, _: &crate::media_tools::StructureRequest) -> Result<crate::media_tools::Structure> {
+        Err(Error::unavailable("engine picture structure"))
+    }
     /// Picture-in-picture insets the frames show throughout (a phone call's
     /// face, a screen recording's webcam): `[x0, y0, x1, y1]` as fractions
     /// of the source frame.

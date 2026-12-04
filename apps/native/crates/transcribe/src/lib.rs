@@ -8,6 +8,7 @@ pub mod found;
 pub mod hesitation;
 pub mod listen;
 pub mod locate;
+pub mod music;
 pub mod perception;
 pub mod pipeline;
 pub mod runtime;

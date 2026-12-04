@@ -193,6 +193,9 @@ pub struct McpSession {
     pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
     /// Images the running script showed (`pm.show`), for its result.
     pub(crate) script_shown: Vec<Value>,
+    /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
+    /// said in the script's result, never only in pm.show's return.
+    pub(crate) script_not_shown: usize,
     /// Where the running call's progress lines go (`pm.progress`): the
     /// transport sets it around a call whose client asked for progress.
     pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
@@ -297,6 +300,7 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            script_not_shown: 0,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
@@ -1225,7 +1229,7 @@ impl McpSession {
                 // Where faces and insets sit (insets: true) is a read too.
                 if self.defer_reads
                     && (matches!(name, "probe_media" | "media_waveform")
-                        || (name == "sample_media_frames" && args["insets"] == true))
+                        || (name == "sample_media_frames" && (args["insets"] == true || args["structure"] == true)))
                 {
                     let job = host.media_job(&id, operation, args)?.1;
                     drop(host);

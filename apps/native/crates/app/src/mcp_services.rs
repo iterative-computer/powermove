@@ -2839,6 +2839,98 @@ impl EngineHook for EngineJobs {
             distinct_states: states.len(),
         })
     }
+    /// Shots and transitions over a window of source footage (w251): small
+    /// frames at about four a second (fewer on long windows) read by
+    /// `pm_mcp::structure`, then the faces and text on each shot from two
+    /// larger frames inside it. Kept per file and window: a programme read
+    /// once serves every script after it.
+    fn structure(&self, r: &pm_mcp::media_tools::StructureRequest) -> Result<pm_mcp::media_tools::Structure> {
+        use pm_mcp::media_tools::{Structure, StructureShot};
+        static KEPT: std::sync::Mutex<Vec<((std::path::PathBuf, u64, u64), Structure)>> = std::sync::Mutex::new(vec![]);
+        let path = self.original(&r.request)?;
+        let key = (path.clone(), r.start.to_bits(), r.end.to_bits());
+        if let Some((_, s)) = KEPT.lock().ok().and_then(|k| k.iter().find(|(k, _)| *k == key).cloned()) {
+            return Ok(s);
+        }
+        let span = (r.end - r.start).max(0.);
+        let step = (span / 720.).max(0.25);
+        let times: Vec<f64> = (0..).map(|i| r.start + i as f64 * step).take_while(|t| *t < r.end - 1e-3).collect();
+        if times.len() < 2 {
+            return Err(Error::invalid("The window is too short to read its structure."));
+        }
+        let small = self.source_frames(&r.request, &times, (64, 36))?;
+        if small.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        let looks: Vec<pm_mcp::structure::Look> = small.iter().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h)).collect();
+        let probe = self.probe(&r.request, &r.source).ok();
+        let fps = probe.as_ref().and_then(|p| p.video.first().and_then(|v| v["fps"].as_f64())).filter(|f| *f > 1.).unwrap_or(30.);
+        // Each hard cut narrowed to the frame (a card's first frame is the
+        // card's, never the shot before): a few more small frames per cut.
+        let mut boundaries = pm_mcp::structure::boundaries(&times, &looks);
+        for b in boundaries.iter_mut().filter(|b| b.kind == pm_mcp::structure::Transition::Cut).take(400) {
+            *b = pm_mcp::structure::refine_cut(b, 1. / fps, |t| {
+                self.source_frames(&r.request, &[t], (64, 36)).ok()?.first().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h))
+            });
+            // On the frame grid: the old shot's last frame starts at
+            // `start`, the new shot's first at `end`.
+            let frame = |t: f64| (t * fps + 1e-6).floor() / fps;
+            let (a, z) = (frame(b.start), frame(b.end));
+            *b = pm_mcp::structure::Boundary { kind: b.kind, start: a, end: if z > a { z } else { a + 1. / fps } };
+        }
+        let shots = pm_mcp::structure::assemble(&times, &looks, &boundaries, r.start, r.end);
+        // Faces and text on each shot, from frames at a third and two thirds
+        // of it, at the picture's aspect (the first 120 shots).
+        // At the picture's shape as it plays (a phone clip turned 90° reads
+        // taller than wide; squashed, Vision finds no face in it).
+        let (w, h) = probe.as_ref().and_then(|p| {
+            p.video.first().and_then(|v| {
+                let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
+                Some(if (v["rotation"].as_f64().unwrap_or(0.).abs() % 180. - 90.).abs() < 1. { (h, w) } else { (w, h) })
+            })
+        }).unwrap_or((16., 9.));
+        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
+        let size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
+        const READ: usize = 120;
+        let probes: Vec<f64> = shots
+            .iter()
+            .take(READ)
+            .flat_map(|s| [s.start + (s.end - s.start) / 3., s.start + 2. * (s.end - s.start) / 3.])
+            .collect();
+        let big = if probes.is_empty() { vec![] } else { self.source_frames(&r.request, &probes, size).unwrap_or_default() };
+        let read = big.len() == probes.len();
+        let texts = if read { crate::faces::text(&big) } else { vec![] };
+        let out = Structure {
+            step,
+            boundaries,
+            shots: shots
+                .into_iter()
+                .enumerate()
+                .map(|(i, shot)| {
+                    let here = read && i < READ;
+                    StructureShot {
+                        faces: here.then(|| crate::faces::detect(&big[2 * i..2 * i + 2])),
+                        // The text both frames show (a card holds still; a
+                        // caption over moving footage changes): the frame
+                        // with less of it.
+                        text: here.then(|| {
+                            let (a, b) = (&texts[2 * i], &texts[2 * i + 1]);
+                            let area = |v: &Vec<[f64; 4]>| v.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f64>();
+                            if area(a) <= area(b) { a.clone() } else { b.clone() }
+                        }),
+                        shot,
+                    }
+                })
+                .collect(),
+        };
+        if let Ok(mut k) = KEPT.lock() {
+            if k.len() >= 16 {
+                k.remove(0);
+            }
+            k.push((key, out.clone()));
+        }
+        Ok(out)
+    }
     /// The picture's change between two source moments: small frames, the
     /// mean absolute difference of their 8×8 luma grids (0–1). A still shot
     /// (a ceiling, a slide) reads near 0; a face or subject that moved, more.

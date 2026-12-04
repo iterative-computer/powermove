@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import cmath
 import difflib
 import hashlib
 import json
@@ -72,6 +73,24 @@ ROOM_AUDIBLE = 6.0  # ... and the louder side stands this far over the recording
 LEVEL_STEP_DB = 6.0  # the voice either side of a join (85th percentile within 1.5 s) differs by this
 TONE_STEP_DB = 6.0  # the air's brightness either side differs by this
 SHORT_SHOT = 1.0  # a shot (between visible picture changes) under this plays as a flash
+# Programme sound (w251): a stretch with no word that holds music or other designed sound is not dead air (a title card's
+# music, an intro bed, a sting); room tone, fan noise, hum and silence are. Read from the clip's audio in 64 ms frames
+# (8 kHz, 32 ms hop) over PROG_BAND. A frame holds a tone when a spectral peak stands PROG_TONE_DB over the median of the
+# bins around it and a peak sits at the same place (±2 bins) in the frames either side. Noise can't do that by chance: a
+# noise bin is exponentially distributed, so 9 dB over the local median comes about once in 250 bins, and three frames in a
+# row at one place about once in 10^4 frames. A tone held through PROG_STEADY of the stretch's quarter seconds is steady
+# (hum, a fan's whine): music moves. A frame is programme when it holds PROG_TONES tones or more (a chord, a note with its
+# harmonics; one lone tone is a beep or a carrier), not all of them steady, and its level is not under the clip's noise
+# floor (PROG_LOUDER over the 10th percentile of its 10 ms levels, digital silence left out; the tones already stand
+# PROG_TONE_DB over the sound around them, so this only keeps out near-silence). A stretch whose frames are PROG_SHARE
+# programme or more is kept programme, not dead air. Measured on the held-out clips (w251): music stretches 0.64–0.98,
+# everything else (room tone, fan noise, radio-link tones, silence) 0.24 or less.
+PROG_BAND = (200.0, 4000.0)
+PROG_TONE_DB = 9.0
+PROG_STEADY = 0.8
+PROG_TONES = 2
+PROG_LOUDER = 0.0
+PROG_SHARE = 0.5
 
 
 # ── project documents ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -332,6 +351,121 @@ class Audio:
     def sounding(self, t: float) -> bool:
         """Sound continues across t: the quietest frame on each side (EDGE_SIDE) is still at speech level."""
         return min(self.quietest(t - EDGE_SIDE, t - 0.005), self.quietest(t + 0.005, t + EDGE_SIDE)) >= self.sounding_from
+
+    # Programme sound (see PROG_*): tones per 32 ms step of source time, cached.
+    PROG_N = 512  # 64 ms at 8 kHz
+    PROG_HOP = 0.032
+
+    @property
+    def noise_floor(self) -> float:
+        if not hasattr(self, "_noise_floor"):
+            heard = sorted(v for v in self.levels if v > -90.0) or [-120.0]
+            self._noise_floor = heard[int(0.1 * (len(heard) - 1))]
+        return self._noise_floor
+
+    def _peaks(self, k: int):
+        """Spectral peaks (bin numbers) of the 64 ms frame starting at step k: PROG_TONE_DB over their neighbours' median."""
+        cache = self.__dict__.setdefault("_peak_cache", {})
+        if k in cache:
+            return cache[k]
+        n, dec = self.PROG_N, max(1, self.rate // 8000)
+        i = int(round(k * self.PROG_HOP * self.rate))
+        out = None
+        if self.samples is not None and i >= 0 and i + n * dec <= len(self.samples):
+            x, win = self.samples, _prog_tables()[0]
+            frame = [sum(x[i + j * dec:i + (j + 1) * dec]) / dec * win[j] for j in range(n)]
+            spec = _fft(frame)
+            res = self.rate / dec / n
+            lo, hi = int(PROG_BAND[0] / res), min(n // 2, int(PROG_BAND[1] / res))
+            d = [10 * math.log10(abs(spec[b]) ** 2 + 1e-3) for b in range(lo, hi)]
+            out = set()
+            for b in range(1, len(d) - 1):
+                if d[b] > d[b - 1] and d[b] >= d[b + 1]:
+                    around = sorted(d[max(0, b - 10):b + 11])
+                    if d[b] - around[len(around) // 2] >= PROG_TONE_DB:
+                        out.add(b)
+        cache[k] = out
+        return out
+
+    def tones(self, s: float):
+        """Tones (bins) held at source second s: peaks with a peak at the same place in the frames either side.
+        None where the audio has no samples there."""
+        k = int(round(s / self.PROG_HOP))
+        here, before, after = self._peaks(k), self._peaks(k - 1), self._peaks(k + 1)
+        if here is None:
+            return None
+        near = lambda b, ps: ps is not None and any(j in ps for j in range(b - 2, b + 3))
+        return {b for b in here if near(b, before) and near(b, after)}
+
+    def level_at(self, s: float) -> float:
+        """The level (dB) of the 64 ms from source second s."""
+        a, b = max(0, self.frame(s)), min(len(self.levels), self.frame(s + 0.064))
+        if b <= a:
+            return -120.0
+        return 10 * math.log10(sum(10 ** (v / 10) for v in self.levels[a:b]) / (b - a) + 1e-12)
+
+
+def _prog_tables(n=Audio.PROG_N):
+    global _PROG_TABLES
+    if "_PROG_TABLES" not in globals():
+        bits = n.bit_length() - 1
+        _PROG_TABLES = ([0.5 - 0.5 * math.cos(2 * math.pi * j / n) for j in range(n)],
+                        [cmath.exp(-2j * math.pi * j / n) for j in range(n // 2)],
+                        [int(format(j, f"0{bits}b")[::-1], 2) for j in range(n)])
+    return _PROG_TABLES
+
+
+def _fft(x):
+    """Radix-2 FFT of a real frame of Audio.PROG_N samples."""
+    _, tw, rev = _prog_tables()
+    n = len(x)
+    a = [complex(x[r]) for r in rev]
+    m = 2
+    while m <= n:
+        h, step = m // 2, n // m
+        for s in range(0, n, m):
+            for j in range(h):
+                t = tw[j * step] * a[s + j + h]
+                u = a[s + j]
+                a[s + j], a[s + j + h] = u + t, u - t
+        m *= 2
+    return a
+
+
+def programme_sound(pieces: list, a: float, b: float, audio: Audio):
+    """How much of the timeline stretch a..b plays programme sound (music or other designed sound, see PROG_*), read from
+    the source the pieces play there: {share, steadyTones, levelDb}. None without samples."""
+    if audio.samples is None or b <= a:
+        return None
+    hop = Audio.PROG_HOP
+    frames = []  # (timeline t, tones or None, loud)
+    t = a
+    while t < b - 1e-9:
+        p = next((x for x in pieces if x.tl0 <= t < x.tl1), None)
+        if p is None:
+            frames.append((t, None, False))
+        else:
+            s = p.src0 + (t - p.tl0) * p.speed
+            frames.append((t, audio.tones(s), audio.level_at(s) >= audio.noise_floor + PROG_LOUDER))
+        t += hop
+    # Steady tones: a place (±2 bins) holding a tone in PROG_STEADY of the stretch's quarter seconds.
+    quarters = {}
+    for t, ts, _ in frames:
+        quarters.setdefault(int((t - a) / 0.25), set()).update(ts or ())
+    nq = len(quarters)
+    seen = sorted(set().union(*quarters.values())) if quarters else []
+    steady = set()
+    if nq >= 3:
+        for bn in seen:
+            held = sum(1 for q in quarters.values() if any(j in q for j in range(bn - 2, bn + 3)))
+            if held >= PROG_STEADY * nq:
+                steady.add(bn)
+    moving = lambda ts: any(not any(j in steady for j in range(bn - 2, bn + 3)) for bn in ts)
+    prog = [loud and len(ts or ()) >= PROG_TONES and moving(ts) for _, ts, loud in frames]
+    heard = [audio.level_at(p.src0 + (t - p.tl0) * p.speed) for t, _, _ in frames
+             for p in [next((x for x in pieces if x.tl0 <= t < x.tl1), None)] if p]
+    level = 10 * math.log10(sum(10 ** (v / 10) for v in heard) / len(heard) + 1e-12) if heard else -120.0
+    return {"share": round(sum(prog) / len(prog), 2) if prog else 0.0, "steadyTones": len(steady), "levelDb": round(level, 1)}
 
 
 # ── what an edit plays ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -1086,13 +1220,22 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
             left[m["kind"]].append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on), "note": m.get("note")})
 
     # Dead air: the edit plays no word for over a second, from the first piece's start to the last piece's end.
-    dead = []
+    # With the clip's samples, a stretch that is mostly programme sound (music, a sting: see PROG_*) is kept programme, not
+    # dead air; `deadAirRaw` keeps every wordless stretch for comparison.
+    dead, dead_raw, programme = [], [], []
     if pieces:
         stamps = [(pieces[0].tl0, pieces[0].tl0)] + [(p.t0, p.t1) for p in played] + [(pieces[-1].tl1, pieces[-1].tl1)]
         last_end = stamps[0][1]
         for s, e in stamps[1:]:
             if s - last_end > DEAD_AIR:
-                dead.append({"timeline": round(last_end, 2), "seconds": round(s - last_end, 2)})
+                d = {"timeline": round(last_end, 2), "seconds": round(s - last_end, 2)}
+                dead_raw.append(d)
+                prog = programme_sound(pieces, last_end, s, audio) if audio else None
+                if prog and prog["share"] >= PROG_SHARE:
+                    programme.append({**d, **prog, "why": f"tones that move (music or designed sound) in {prog['share']:.0%} "
+                                      f"of it at {prog['levelDb']:.0f} dB (floor {audio.noise_floor:.0f} dB)"})
+                else:
+                    dead.append({**d, **({"programmeShare": prog["share"]} if prog else {})})
             last_end = max(last_end, e)
 
     # Broken sentences: a sentence whose kept words play without its end (or without its start).
@@ -1159,7 +1302,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "shortestPiece": round(min((p.dur for p in pieces), default=0), 3),
         "natural": natural_of(comp, pieces, played, ref, audio, frames, asset_ids),
         "detail": {"restarts": left["restart"], "offscript": left["offscript"], "edgeInWord": edges, "deadAir": dead,
-                   "broken": broken, "missingStart": no_start, "doubled": doubled},
+                   "deadAirRaw": dead_raw, "programmeKept": programme, "broken": broken, "missingStart": no_start, "doubled": doubled},
     }
 
 

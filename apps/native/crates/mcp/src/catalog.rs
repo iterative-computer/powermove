@@ -116,6 +116,10 @@ pub fn catalog() -> &'static Value {
                     "type":"boolean",
                     "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
                 });
+                tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
+                });
             }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);

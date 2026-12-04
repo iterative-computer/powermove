@@ -315,6 +315,7 @@ impl McpSession {
             }
             self.script_shown.push(image);
         }
+        self.script_not_shown += dropped;
         if dropped > 0 {
             return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
                 "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
@@ -626,6 +627,12 @@ impl McpSession {
         if !listed.is_empty() && result.is_object() {
             result["shown"] = json!(listed);
         }
+        // Frames pm.show left out (w251: past 16 they were dropped with the
+        // warning only in pm.show's own return): said in every result.
+        let not_shown = std::mem::take(&mut self.script_not_shown);
+        if not_shown > 0 && result.is_object() {
+            result["notShown"] = json!({"frames": not_shown, "note": format!("pm.show handed back {} image(s) and left out {not_shown}: a script returns at most {SHOWN_MAX}. Show fewer (pm.look.sheet puts many frames in one image), or show the rest in the next script.", listed.len())});
+        }
         let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
         parts.extend(shown);
@@ -641,6 +648,7 @@ impl McpSession {
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
         self.script_shown.clear();
+        self.script_not_shown = 0;
         self.script_frames.lock().unwrap().clear();
         match self.run_script(args, call) {
             Ok(result) => {

@@ -37,6 +37,7 @@ pub mod services;
 pub mod session;
 pub mod store;
 pub mod strips;
+pub mod structure;
 pub mod transport;
 mod validation;
 pub mod video;
