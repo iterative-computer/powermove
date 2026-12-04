@@ -1,11 +1,14 @@
-//! Hesitations by their sound (w250): a filler ("uh", "um") is a voiced
-//! sound held on one flat or slowly falling pitch, with steady formants near
-//! the speaker's central vowel (or a nasal for "um"), changing little from
-//! one moment to the next, a hesitation's length. Every threshold comes from
-//! the recording's own speech: how steady its vowels are, where its voice
-//! sits, its noise. It is found between words, at a word's edge where the
-//! speech model folded it into the word ("so uh" written "so"), and as a
-//! whole word the model wrote as a short real word ("uh" written "a").
+//! Hesitations by their sound and a second ear (w250). A filler ("uh",
+//! "um") is a voiced sound held on one pitch and one spectral shape, in the
+//! voice's own register and near its level, at a boundary between words
+//! (or reaching into a word the speech model timed over it). The aligner's
+//! own decode, the second ear, decides: it spells a hesitation as a vowel
+//! ("a", "uh", "um") and a real word as that word, so a drawn-out "and" or
+//! "the" is never a filler by its identity, and words a speech model re-read
+//! from music or noise are heard as nothing. Pitch and level are compared
+//! with the words around each boundary; the track's steadiness with the
+//! recording's own vowels. With no ear (the aligner not downloaded), only a
+//! held, falling hum in a gap counts.
 use crate::{perception as p, pipeline::Word};
 use realfft::RealFftPlanner;
 
@@ -268,9 +271,6 @@ pub struct Hum {
     pub slope: f64,
     /// Pitch spread, semitones (10th to 90th percentile).
     pub wander: f64,
-    /// Its mean shape's distance from the voice's vowel centre, over the
-    /// voice's typical spread (under 1: nearer the centre than most vowels).
-    pub central: f64,
 }
 impl Hum {
     pub fn seconds(&self) -> f64 {
@@ -285,7 +285,7 @@ pub fn hums(track: &Track, profile: &Profile, a: f64, b: f64) -> Vec<Hum> {
     let mut miss = 0;
     let close = |seg: &[&Frame], out: &mut Vec<Hum>| {
         if seg.len() >= 6 {
-            out.push(hum_of(seg, profile));
+            out.push(hum_of(seg));
         }
     };
     for f in frames {
@@ -319,7 +319,7 @@ pub fn hums(track: &Track, profile: &Profile, a: f64, b: f64) -> Vec<Hum> {
     close(&seg, &mut out);
     out
 }
-fn hum_of(seg: &[&Frame], profile: &Profile) -> Hum {
+fn hum_of(seg: &[&Frame]) -> Hum {
     let ts: Vec<f64> = seg.iter().map(|f| f.t).collect();
     let st: Vec<f64> = seg.iter().map(|f| 12. * f64::from(f.hz).log2()).collect();
     let n = ts.len() as f64;
@@ -329,12 +329,6 @@ fn hum_of(seg: &[&Frame], profile: &Profile) -> Hum {
     let mut sorted = st.clone();
     sorted.sort_by(f64::total_cmp);
     let q = |x: f64| sorted[((sorted.len() - 1) as f64 * x).round() as usize];
-    let mut mean = [0f32; BANDS];
-    for f in seg {
-        for k in 0..BANDS {
-            mean[k] += f.shape[k] / seg.len() as f32;
-        }
-    }
     let mut hz: Vec<f64> = seg.iter().map(|f| f64::from(f.hz)).collect();
     let mut db: Vec<f64> = seg.iter().map(|f| f64::from(f.db)).collect();
     Hum {
@@ -344,7 +338,6 @@ fn hum_of(seg: &[&Frame], profile: &Profile) -> Hum {
         db: median(&mut db).unwrap_or(-120.),
         slope,
         wander: q(0.9) - q(0.1),
-        central: distance(&mean, &profile.vowel) / profile.spread,
     }
 }
 
@@ -503,12 +496,6 @@ pub fn heard_in_gaps(words: &[Word], gaps: &[(usize, f64, f64)], track: &Track, 
                 }
                 _ => runs.push((h.start, h.end, h.hz, vec![h])),
             }
-        }
-        let debug = std::env::var("PM_HES_DEBUG").ok().and_then(|v| v.parse::<f64>().ok()).filter(|t| (a - 0.5..=b + 0.5).contains(t)).is_some();
-        if debug {
-            eprintln!("boundary {:?} {:.2}-{:.2} | {:?} {:.2}-{:.2} window {lo:.2}-{hi:.2} voice {voice_db:.1} dB {voice_hz:.0} Hz runs {:?}", before.text, before.start, before.end, next.text, next.start, next.end,
-                runs.iter().map(|r| (r.0, r.1, r.3.iter().map(|h| (h.start, h.end, h.hz.round(), h.db.round(), h.central)).collect::<Vec<_>>())).collect::<Vec<_>>());
-            for h in hums(track, profile, lo, hi) { eprintln!("   hum {:.2}-{:.2} {:.0} Hz {:.1} dB slope {:.1} wander {:.1} central {:.2}", h.start, h.end, h.hz, h.db, h.slope, h.wander, h.central); }
         }
         for (mut x, mut y, hz, parts) in runs {
             // It begins in the gap or within reach of it, not deep inside a word.

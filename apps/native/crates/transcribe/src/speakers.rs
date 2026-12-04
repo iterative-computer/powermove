@@ -79,10 +79,6 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
             s.print[d] = (s.print[d] - mean) / sd * weight;
         }
     }
-    if let Ok(path) = std::env::var("PM_SPEAKERS_DUMP") {
-        let rows: Vec<String> = stretches.iter().map(|s| format!("{:.2}\t{:.2}\t{}", s.start, s.end, s.raw.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join("\t"))).collect();
-        let _ = std::fs::write(path, rows.join("\n"));
-    }
     let points: Vec<&[f64]> = stretches.iter().map(|s| s.print.as_slice()).collect();
     let mut best = (vec![0usize; stretches.len()], 1usize, SEPARATE);
     for k in 2..=4.min(stretches.len() / 3) {
