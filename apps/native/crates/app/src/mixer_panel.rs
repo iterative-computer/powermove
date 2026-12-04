@@ -1148,7 +1148,8 @@ fn strip_view(
         None => div().size(px(m.keyframe)).into_any_element(),
     };
 
-    // The level's keyframe diamond leads its readout on one row.
+    // The level's keyframe diamond leads its readout on one row; the same
+    // room after it keeps the readout centred over the strip.
     let readout = div()
         .flex_none()
         .h(px(body))
@@ -1169,7 +1170,8 @@ fn strip_view(
                 .text_color(rgb(ink))
                 .child(format_db(db))
                 .child(div().text_color(rgb(c.muted)).child("dB")),
-        );
+        )
+        .child(div().flex_none().size(px(m.keyframe)));
 
     // Meters: a stereo pair on the fader's own scale.
     let bar = |meter: &Meter| {
