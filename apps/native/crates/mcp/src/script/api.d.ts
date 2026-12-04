@@ -934,7 +934,9 @@ interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: Layer
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */
 interface Cut { id: CutId; /** the ids of cuts that met this one at its join and became this record (one record per join): pm.cuts.adjust, restore, review and look.join take them too */ merged?: CutId[]; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; /** the join's composition time now */ time: Seconds; /** the same as time (the name tighten, joins and review use) */ at: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[];
   /** Joined on the same word said twice with no quiet between (first delivery's onset to the matching onset of the second; r, offset s apart). */
-  sameWord?: { word: string; r: number; offset: Seconds } }
+  sameWord?: { word: string; r: number; offset: Seconds };
+  /** A join in the recording's noise: its two sides' sound overlaps this long (s), one fading in as the other fades out with equal power, so the noise carries across. */
+  blend?: Seconds }
 /** A composition-time range rippleDelete removes, described like any cut. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** One word the edit plays: composition times, the dialogue read's word index, source seconds and the clip playing it. */

@@ -405,6 +405,8 @@ fn a_join_in_noise_overlaps_its_sides_and_restore_heals_it() {
     assert_eq!(after["cuts"][0]["tight"]["blend"], true, "{after}");
     assert_eq!(after["cuts"][0]["tight"]["overlap"], 0.04, "{after}");
     let mut s = f.session();
+    let listed = ok(s.call("run_script", json!({"script": "return (await pm.cuts.list())[0];"})));
+    assert_eq!(listed["value"]["blend"], 0.04, "{listed}");
     let restored = ok(s.call(
         "run_script",
         json!({"script": "const c = (await pm.cuts.list())[0]; return await pm.cuts.restore(c.id);"}),

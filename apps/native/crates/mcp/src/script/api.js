@@ -3016,7 +3016,8 @@
       // both, the other name an alias a script can use but that isn't
       // returned twice.
       const alias = (x, name, of) => Object.defineProperty(x, name, { get() { return this[of]; }, enumerable: false, configurable: true });
-      if (o.compact === false) return alias({ ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) }, "restarts", "retakes");
+      // The voice stretches are the cut's own measure, not for reading.
+      if (o.compact === false) return alias({ ...Object.fromEntries(Object.entries(d).filter(([k]) => k !== "voice")), words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) }, "restarts", "retakes");
       const c2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
       const words = (d.words ?? []).map(([text, start, end, speaker]) => ({ text: String(text).trim(), start, end, speaker: typeof speaker === "number" ? speaker : 0 }));
       const voices = d.speakers?.count ?? 1;
@@ -6148,6 +6149,7 @@
           ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}),
           ...(Array.isArray(c.merged) && c.merged.length ? { merged: c.merged } : {}),
           ...(c.tight?.sameWord ? { sameWord: { word: c.tight.sameWord.word, r: c.tight.sameWord.r, offset: c.tight.sameWord.offset } } : {}),
+          ...(c.tight?.blend ? { blend: c.tight.overlap ?? c.tight.crossfade } : {}),
         })),
         record: async (cut) => {
           if (!isObj(cut) || typeof cut.at !== "number") fail("pm.cuts.record({ at, kind, reason }): at is the join's composition time.");
