@@ -949,6 +949,9 @@ impl Playback {
             master: 1.0,
             limit: None,
             problems: vec![],
+            strip_fx: vec![],
+            strip_layers: vec![],
+            master_fx: None,
         });
         let mut mixer = Mixer::new(
             format.clone(),

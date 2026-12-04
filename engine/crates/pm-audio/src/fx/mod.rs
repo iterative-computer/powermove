@@ -531,7 +531,7 @@ impl Chain {
                 let key = slot
                     .side
                     .and_then(|s| side.get(s))
-                    .filter(|b| !b.is_empty())
+                    .filter(|b| b.first().is_some_and(|c| c.len() >= i1))
                     .map(Vec::as_slice);
                 match &mut slot.proc {
                     Proc::Eq(p) => p.run(buf, i0, i1),
