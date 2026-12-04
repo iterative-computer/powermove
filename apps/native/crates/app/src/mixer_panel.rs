@@ -806,13 +806,20 @@ fn render(
         );
     }
     let mut chains = v.mixer_chains();
+    // Insert slots give way to the fader: the rest of a strip (its level,
+    // pan, buttons and name) and a usable fader take about four strip widths
+    // of height, and each slot a line of small text.
+    let room = ((height - m.channel_strip * 4.) / (t.typography.minimum + 6.)).max(0.) as usize;
     let slots = chains
         .values()
         .map(|c| c.inserts.len())
         .max()
         .unwrap_or(0)
-        .min(SLOTS);
-    let fixes = crate::audio_fixes::column(v, &strips, &chains, &t, window, cx);
+        .min(SLOTS)
+        .min(room);
+    // The quick fixes lead the strips when the panel has room for both.
+    let fixes = (bounds.w >= m.column_least + m.channel_strip * 4.)
+        .then(|| crate::audio_fixes::column(v, &strips, &chains, &t, window, cx));
     for strip in strips {
         let on = selected.contains(&strip.id);
         let gain = strip.gain;
@@ -853,7 +860,7 @@ fn render(
         .h(px(height))
         .flex()
         .flex_row()
-        .child(fixes)
+        .children(fixes)
         .child(row)
         .child(master)
         .into_any_element()

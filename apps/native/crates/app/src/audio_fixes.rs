@@ -530,14 +530,25 @@ pub(crate) fn column(
             .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
             .text_size(px(ty.body))
             .text_color(rgb(c.text))
-            .child(format!("{} LUFS", crate::mixer_panel::format_db(target)))
+            .child(format!("−{} LUFS", -target))
             .on_click(cx.listener(move |v, _, _, cx| v.fixes_loudness(target, cx)))
     };
-    col = col.child(div().flex_1()).child(
-        row("Loudness")
-            .child(button(TARGETS[0]))
-            .child(button(TARGETS[1])),
-    );
+    col = col
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_size(px(ty.body))
+                .text_color(rgb(c.muted))
+                .child("Mix Loudness"),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(m.gap))
+                .child(button(TARGETS[0]))
+                .child(button(TARGETS[1])),
+        );
     if let Some(line) = &v.mixer.fixes.loudness {
         col = col.child(
             div()
