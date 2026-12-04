@@ -2614,7 +2614,14 @@ fn heard(
     if streams.is_empty() {
         return Err(Error::invalid("This media's audio streams are all off."));
     }
-    Ok((path, streams, pm_audio::graph::clip_timing(record)))
+    // A file read by path is heard as it would play once imported (w262:
+    // a camera whose picture starts a frame after its sound aligned a frame
+    // apart by path and by asset).
+    let timing = match record {
+        Some(_) => pm_audio::graph::clip_timing(record),
+        None => pm_media::clip::ClipTiming::of_asset(Some(pm_media::clip::ClipTiming::imported() as f64)),
+    };
+    Ok((path, streams, timing))
 }
 
 impl EngineHook for EngineJobs {

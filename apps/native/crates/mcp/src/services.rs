@@ -720,6 +720,13 @@ impl Automation {
                     .map_err(|e| Error::invalid(format!("Caption rules: {e}")))?;
                 let (out, report, text) = delivered(layer, format, &rules);
                 result["cues"] = json!(out.len());
+                if report.over_cps > 0 {
+                    // w262: an agent read a stricter maxCps as making it worse.
+                    result["note"] = json!(format!(
+                        "{} cue(s) read faster than {} characters a second (fastest {}): the speech there is that fast, and those cues already stay up into the pause after them. Only shorter text (rewording) meets it.",
+                        report.over_cps, rules.clone().sane().max_cps, report.max_cps
+                    ));
+                }
                 result["report"] = json!(report);
                 if args["returnCues"] == true {
                     result["delivered"] = json!(out);
