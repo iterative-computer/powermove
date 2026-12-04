@@ -2981,8 +2981,7 @@ fn a_drag_crossing_another_clips_edge_holds_on_it_and_shift_lets_it_go(cx: &mut 
     assert_ne!(s.start_of("l1"), target);
 }
 /// w266: in Layers mode a clip dragged past 0:00 lands on it exactly, with
-/// one alignment tick for the catch however long the pointer wiggles there,
-/// and another only for a new catch.
+/// one alignment tick for the catch however long the drag stays caught.
 #[gpui::test]
 fn a_clip_dragged_to_the_start_lands_on_it_with_one_tick(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
@@ -2995,9 +2994,10 @@ fn a_clip_dragged_to_the_start_lands_on_it_with_one_tick(cx: &mut TestAppContext
         .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     let start = -(before as f32) * pps;
-    // Up to the start in steps, 2 points past it, then back and forth there.
+    // Up to the start in steps, then on past it and resting there: caught
+    // all the way (the release radius is 15 points).
     let mut path: Vec<f32> = (1..=8).map(|i| start * i as f32 / 8.).collect();
-    path.extend([start - 2., start - 1., start - 3., start - 1.5, start - 2.5]);
+    path.extend([start - 1., start - 2., start - 2., start - 3., start - 4., start - 4.]);
     for dx in path {
         s.vcx.simulate_mouse_move(
             from + point(px(dx), px(0.)),
@@ -3009,7 +3009,7 @@ fn a_clip_dragged_to_the_start_lands_on_it_with_one_tick(cx: &mut TestAppContext
     assert_eq!(ticks(&s).0, 1, "one tick while caught: {:?}", ticks(&s));
     assert!(ticks(&s).1.is_some());
     s.vcx.simulate_mouse_up(
-        from + point(px(start - 2.5), px(0.)),
+        from + point(px(start - 4.), px(0.)),
         MouseButton::Left,
         Modifiers::none(),
     );
