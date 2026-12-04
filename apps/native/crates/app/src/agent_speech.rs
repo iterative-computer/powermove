@@ -723,9 +723,11 @@ impl AgentSpeech {
                 .ok_or_else(|| Error::invalid("No such composition."))?;
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
         let layers = comp["layers"].as_array().cloned().unwrap_or_default();
+        // Only what plays sound: a muted overlay's words are never at a
+        // dialogue join (w261).
         let ids: Vec<String> = layers
             .iter()
-            .filter(|l| l["enabled"] != false && l["hidden"] != true)
+            .filter(|l| crate::intent::audible(l))
             .filter_map(|l| l["id"].as_str().map(str::to_owned))
             .collect();
         let originals = captions_generate::originals(&published, &self.profile);
@@ -791,6 +793,12 @@ impl AgentSpeech {
                 readings.insert(path.clone(), (reading, sound));
             }
         }
+        // What each recorded cut means to remove, and keep (w261): the
+        // joins are judged against it, not against where the edges landed.
+        let intent = {
+            let reads: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings.iter().map(|(path, (r, _))| (path.clone(), r.clone())).collect();
+            crate::intent::of(&comp, &originals, &reads)
+        };
         // Each side hears only what its piece plays (a word cut before or
         // after the piece is not at the join).
         let played = |path: &PathBuf, l: &crate::dialogue::Linear| -> Vec<pm_transcribe::pipeline::Word> {
@@ -806,7 +814,7 @@ impl AgentSpeech {
             for w in reading.words.iter().filter(|w| p::spoken(w)) {
                 let mid = (w.start + w.end) / 2.;
                 let (x, y) = (l.composition(w.start), l.composition(w.end));
-                if mid > lo && mid < hi && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
+                if mid > lo && mid < hi && !intent.removes(path, w) && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
                     heard.push((x, y, w.text.trim().to_owned()));
                 }
             }
@@ -840,12 +848,24 @@ impl AgentSpeech {
                 join["outSource"] = json!(round(a.2.source(at)));
                 join["inSource"] = json!(round(b.2.trim));
                 // The words the cut removes (the same media skipped forward):
-                // listening flags one that still plays (w244).
+                // listening flags one that still plays (w244). A recorded
+                // cut's are the words it names; the words inside its span it
+                // doesn't name are owed: the edit keeps them (w261). A skip
+                // with no record means what it took.
                 if a.3 == b.3 && b.2.trim > a.2.source(at) + 1e-3 {
                     let (x, y) = (a.2.source(at), b.2.trim);
-                    join["gone"] = json!(readings[&a.3].0.words.iter()
-                        .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
-                        .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                    match intent.at(&a.3, at, 1. / fps) {
+                        Some(c) => {
+                            join["gone"] = json!(c.removes.iter().map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                            join["owed"] = json!(c.owed.iter().map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                            join["cutId"] = json!(c.id);
+                        }
+                        None => {
+                            join["gone"] = json!(readings[&a.3].0.words.iter()
+                                .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
+                                .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                        }
+                    }
                 }
                 if !b.1 {
                     join["voiceIn"] = Value::Null;
@@ -885,6 +905,7 @@ impl AgentSpeech {
                 duration,
                 &listened_pieces,
                 &words,
+                &intent,
                 &mut joins,
             )
         });
@@ -1572,6 +1593,13 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
         });
         if run_in {
             join["tight"]["runIn"] = json!(true);
+            // A filler cut where it runs into a kept word ends in sound by
+            // design, faded: no dead stop (w261: settle put back run-in cuts
+            // both ears heard clean, for an abrupt stop the fade is not).
+            // The ears judge it; a cut into the kept word stays clipped.
+            if let Some(problems) = join["problems"].as_array_mut() {
+                problems.retain(|p| p.as_str() != Some("sound stops abruptly at the cut"));
+            }
         }
         return;
     }
