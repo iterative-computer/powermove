@@ -6276,7 +6276,7 @@
 
     // Heard verdicts that block (the words come out wrong); a breath cut or
     // a click is worth a listen.
-    const HEARD_BLOCKS = new Set(["clipped", "doubled", "garbled", "left"]);
+    const HEARD_BLOCKS = new Set(["clipped", "missing", "doubled", "garbled", "left"]);
     // Speech this few dB over the recording's room floor is a noisy room
     // (a street): a breath call there may be the room itself.
     const NOISY_ROOM_DB = 24;

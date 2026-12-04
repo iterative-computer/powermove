@@ -34,7 +34,7 @@ pub struct Expected {
 /// Uppercase letters and digits of each word: how the cue's words and the
 /// recognized text are compared (captions are often set in capitals, with
 /// punctuation a reader drops).
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     text.split_whitespace()
         .map(|w| {
             w.chars()
@@ -125,7 +125,7 @@ pub fn expected(comp: &Value, start: f64, end: f64, fps: f64) -> Vec<Expected> {
 
 /// Two spellings of a word a reader may confuse (one letter off in a word
 /// of four or more).
-fn same_word(a: &str, b: &str) -> bool {
+pub(crate) fn same_word(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -271,6 +271,34 @@ fn judge(cue: &Expected, lines: &[(String, [f64; 4])]) -> Option<Value> {
             "message": format!("The caption “{}” runs off the frame in the file at {time:.2} s.", cue.text),
             "time": time, "expected": cue.text, "read": said})
     })
+}
+
+/// The lines of text in the written file at `path` (`size` its frame) at
+/// each of `times` (seconds into the file); empty where a frame can't be
+/// read.
+pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32)) -> Vec<Vec<(String, [f64; 4])>> {
+    if times.is_empty() || size.0 == 0 || size.1 == 0 {
+        return vec![];
+    }
+    let k = (1280. / f64::from(size.0.max(size.1))).min(1.);
+    let even = |v: u32| (((f64::from(v) * k) / 2.).round().max(8.) as u32) * 2;
+    let (w, h) = (even(size.0), even(size.1));
+    let Ok(mut renderer) = pm_render::Renderer::headless() else {
+        return vec![];
+    };
+    times
+        .iter()
+        .map(|&at| {
+            let time = pm_protocol::common::Ticks::saturating_from_i128(
+                (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
+            );
+            renderer
+                .source_rgba8_export(path, time, pm_protocol::common::Size::new(w, h), pm_protocol::snapshot::SourceFit::Stretch, None, false)
+                .ok()
+                .map(|pixels| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&pixels, w, h))).unwrap_or_default())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Reads the cues back from the written file at `path` (`size` its frame).

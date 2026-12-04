@@ -509,6 +509,47 @@ pub fn second_ear(expected: &[Said], at: f64, heard: &[Word]) -> Value {
     let near_words = quote(heard.iter().filter(|h| h.end >= at - NEAR_CUT && h.start <= at + NEAR_CUT).map(|h| h.text.as_str()));
     json!({"heard": near_words, "out": sides.get("out"), "in": sides.get("in")})
 }
+/// A disagreement this near the cut (seconds from the cut to the words
+/// heard, or to the hole where a word should be) is the cut's.
+pub const TEXT_AT_CUT: f64 = 0.25;
+/// The text judge (w257): each ear's words in the window (the speech model's
+/// fresh decode of the rendered join, and the aligner's own free decode)
+/// set against the words the edit keeps, in order, by their spoken letters
+/// ([`crate::verify::diff`]): never by the read's times, which chose the cut
+/// and so can't check it. `meant` is every word the edit keeps (its `at`, in
+/// window seconds, only breaks ties between repeats). A word missing,
+/// clipped, garbled, doubled or left in at the cut is the verdict when both
+/// ears find it; one ear alone is `unsure`.
+pub fn by_text(meant: &[crate::verify::Meant], ear: &[Word], second: &[Word], at: f64) -> Value {
+    use crate::verify::{Kind, Mismatch, diff_with};
+    let at_cut = |m: &Mismatch| !m.edge && m.start - TEXT_AT_CUT <= at && at <= m.end + TEXT_AT_CUT && !(m.kind == Kind::Extra && m.instead.split_whitespace().all(is_filler));
+    let judge = |words: &[Word], loose: bool| -> Option<Mismatch> { diff_with(meant, words, true, loose).mismatches.into_iter().find(|m| at_cut(m)) };
+    let (first, other) = (judge(ear, false), judge(second, true));
+    let verdict_of = |m: &Mismatch| -> String {
+        let first_word = |text: &str| text.split_whitespace().next().unwrap_or("").to_owned();
+        match m.kind {
+            Kind::Clipped => format!("clipped:{}", first_word(&m.said)),
+            Kind::Missing => format!("missing:{}", first_word(&m.said)),
+            Kind::Garbled => "garbled".to_owned(),
+            Kind::Doubled => format!("doubled:{}", first_word(&m.instead)),
+            Kind::Extra => format!("left:{}", first_word(&m.instead)),
+        }
+    };
+    let show = |m: &Option<Mismatch>| match m {
+        Some(m) => json!({"kind": m.kind, "meant": m.said, "heard": m.instead, "at": [r2(m.start), r2(m.end)]}),
+        None => json!("clean"),
+    };
+    let (verdict, unsure) = match (&first, &other) {
+        (Some(a), Some(_)) => (verdict_of(a), None),
+        (Some(a), None) | (None, Some(a)) => ("clean".to_owned(), Some(verdict_of(a))),
+        (None, None) => ("clean".to_owned(), None),
+    };
+    let mut out = json!({"verdict": verdict, "ear": show(&first), "secondEar": show(&other)});
+    if let Some(u) = unsure {
+        out["unsure"] = json!(u);
+    }
+    out
+}
 /// The level and brightness either side of a cut (`pcm` at 16 kHz, `at`
 /// window seconds): the step in dB across the 10 ms each side, and each
 /// side's brightness (energy of the sample-to-sample difference over the
@@ -621,6 +662,36 @@ mod tests {
             end,
             confidence: None,
         }
+    }
+    fn meant(text: &str, from: f64, step: f64) -> Vec<crate::verify::Meant> {
+        text.split_whitespace().enumerate().map(|(i, t)| crate::verify::Meant { text: t.into(), at: from + step * i as f64 }).collect()
+    }
+    fn heard_words(text: &str, from: f64) -> Vec<Word> {
+        text.split_whitespace().enumerate().map(|(i, t)| word(t, from + 0.3 * i as f64, from + 0.3 * i as f64 + 0.25)).collect()
+    }
+    #[test]
+    fn the_text_judge_finds_a_clipped_number_both_ears_hear_whatever_the_read_said() {
+        // The edit keeps "editing. 150,000 views, 1 million" and the cut sits
+        // before "150,000" (0.6 s into the window). The read put the
+        // number a second off; the ears hear its head gone.
+        let all = meant("I'm the king of editing. 150,000 views, 1 million views,", -1.5, 0.3);
+        let ear = heard_words("editing 80,000 views one million", 0.);
+        let second = heard_words("editing ty thousand views one milion", 0.);
+        let v = by_text(&all, &ear, &second, 0.3);
+        assert_eq!(v["verdict"], "clipped:150,000", "{v}");
+        // One ear alone is unsure, and a clean join is clean.
+        let v = by_text(&all, &ear, &heard_words("editing one hundred fifty thousand views one million", 0.), 0.3);
+        assert_eq!((v["verdict"].as_str(), v["unsure"].as_str()), (Some("clean"), Some("clipped:150,000")), "{v}");
+        let clean = heard_words("editing 150,000 views one million", 0.);
+        assert_eq!(by_text(&all, &clean, &clean, 0.3)["verdict"], "clean");
+        // A disagreement away from the cut is not this join's.
+        let late = heard_words("editing 150,000 views one billion", 0.);
+        assert_eq!(by_text(&all, &late, &late, 0.3)["verdict"], "clean");
+        // Doubled at the cut, and a word the cut removes still playing.
+        let both = heard_words("of editing editing 150,000 views", 0.);
+        assert_eq!(by_text(&all, &both, &both, 0.45)["verdict"], "doubled:editing");
+        let left = heard_words("of editing okay 150,000 views", 0.);
+        assert_eq!(by_text(&all, &left, &left, 0.45)["verdict"], "left:okay");
     }
     fn fit(start: f64, end: f64, head: f32, tail: f32) -> Option<LetterFit> {
         Some(LetterFit {

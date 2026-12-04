@@ -287,6 +287,10 @@ pub struct VideoDelivered {
     /// The burned-in captions read back from the written file (w243): `ok`,
     /// cues checked and seen, and blocking findings for missing ones.
     pub captions: Option<Value>,
+    /// The file read back against the edit (w257): its words heard against
+    /// the words the edit keeps, and every cue against when its words are
+    /// said and what the frames show: `ok`, `words`, `captions`, `findings`.
+    pub verified: Option<Value>,
 }
 impl From<PathBuf> for VideoDelivered {
     fn from(path: PathBuf) -> Self {
@@ -298,6 +302,7 @@ impl From<PathBuf> for VideoDelivered {
             seconds: None,
             notes: vec![],
             captions: None,
+            verified: None,
         }
     }
 }
@@ -779,6 +784,9 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
     }
     if let Some(captions) = &delivered.captions {
         result["captions"] = captions.clone();
+    }
+    if let Some(verified) = &delivered.verified {
+        result["verified"] = verified.clone();
     }
     Ok(result)
 }

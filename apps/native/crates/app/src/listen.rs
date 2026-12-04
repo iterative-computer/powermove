@@ -34,7 +34,7 @@ const CONTEXT: f64 = 0.3;
 /// in it and [`HEARING`]), kept in the profile's media cache so the same
 /// audio gets the same verdict in every review and every session (w233: joins
 /// nobody touched flipped clean and clipped between reviews).
-const HEARING: &str = "listen-5";
+const HEARING: &str = "listen-6";
 /// Words heard this near the composition's start (seconds) have little sound
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
@@ -483,6 +483,14 @@ pub fn joins(
                 }
                 if aligner.is_some() {
                     v["secondEar"] = l::second_ear(&expected, at, &second);
+                    // The text judge (w257): both ears' words set against
+                    // every word the edit keeps, in order, by their letters;
+                    // the read's times only break ties between repeats.
+                    let meant: Vec<pm_transcribe::verify::Meant> = played
+                        .iter()
+                        .map(|w| pm_transcribe::verify::Meant { text: w.said.text.clone(), at: w.said.start - a })
+                        .collect();
+                    v["text"] = l::by_text(&meant, &heard, &second, at);
                 }
                 v["discontinuity"] = l::discontinuity(&sound[k], at);
                 if std::fs::create_dir_all(&store).is_ok() {
@@ -508,6 +516,27 @@ pub fn joins(
         let doubled = join["doubled"].as_str().map(str::to_owned);
         let (one, judges) = l::one_verdict(&ear, &v["words"], &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
         v["ear"] = json!(ear);
+        // Both ears, by text, hear a word lost, doubled or left at the cut
+        // that the judges by time called clean: the words stand (w257: the
+        // read's times put "150,000" a second away, and every judge by time
+        // agreed with them).
+        let (one, judges) = match v["text"]["verdict"].as_str().filter(|t| *t != "clean") {
+            Some(t) if one == "clean" => {
+                let mut j = judges;
+                j["text"] = json!(t);
+                j["agree"] = json!(false);
+                j["why"] = json!(format!("by text: both ears' words, set against the words the edit keeps, find “{}” where the edit means “{}” at the cut", v["text"]["ear"]["heard"].as_str().unwrap_or(""), v["text"]["ear"]["meant"].as_str().unwrap_or("")));
+                (t.to_owned(), j)
+            }
+            _ => {
+                let mut j = judges;
+                j["text"] = v["text"]["verdict"].clone();
+                if let Some(u) = v["text"]["unsure"].as_str() {
+                    j["textUnsure"] = json!(u);
+                }
+                (one, j)
+            }
+        };
         // A word of a quieter voice than the file's main one (w237: an
         // interviewer's line under the guest's mic was heard "clipped"): the
         // speech model hears that voice poorly, so its losing the word is no
@@ -554,6 +583,10 @@ pub fn joins(
                     v["heard"].as_str().unwrap_or("")
                 ),
                 "doubled" => format!("heard: “{word}” plays on both sides of the cut"),
+                "missing" => format!(
+                    "heard: “{word}” is gone at the cut, a word the edit keeps (heard “{}”)",
+                    v["text"]["ear"]["heard"].as_str().unwrap_or("")
+                ),
                 "left" => format!(
                     "heard: “{word}” still plays at the cut, a word the cut removes (heard “{}”): its sound sits outside the range cut (pm.media.locate finds it)",
                     v["heard"].as_str().unwrap_or("")

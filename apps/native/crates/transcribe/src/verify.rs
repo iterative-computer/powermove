@@ -65,6 +65,14 @@ pub struct Diff {
     pub covered: (usize, usize),
 }
 
+/// A word heard as another costs more than one heard missing or extra, so
+/// the words that agree line up first (an unheard head of a number is a
+/// skip beside a match, not a run of substitutions shifted one word over).
+const SUBSTITUTE: f64 = 1.4;
+/// Each word that agrees is worth one: the alignment holding the most
+/// agreeing words wins, so a window can't drop a stretch of meant words and
+/// call the heard ones there extra.
+const MATCH: f64 = -1.;
 /// Words a speaker drops in without meaning them: heard but not written,
 /// they cost little.
 const HESITATIONS: &[&str] = &["uh", "um", "uhm", "umm", "ah", "er", "erm", "eh", "hmm", "mm", "mhm"];
@@ -83,9 +91,10 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     row[b.len()]
 }
 /// Two spoken tokens that are the same word to an ear: equal without
-/// apostrophes, "a" for "one" in a number, or a spelling a letter decoder
-/// gets one letter in four wrong.
-pub fn same(a: &str, b: &str) -> bool {
+/// apostrophes, "a" for "one" in a number, "ok" for "okay"; and, from a
+/// letter decoder (`loose`), a spelling one letter in four off (a speech
+/// model writes real words, where "billion" is not "million").
+pub fn same_as(a: &str, b: &str, loose: bool) -> bool {
     let strip = |s: &str| s.chars().filter(|c| *c != '\'').collect::<Vec<char>>();
     let (x, y) = (strip(a), strip(b));
     if x == y {
@@ -95,7 +104,11 @@ pub fn same(a: &str, b: &str) -> bool {
         return true;
     }
     let short = x.len().min(y.len());
-    short >= 4 && levenshtein(&x, &y) <= short / 4
+    loose && short >= 4 && levenshtein(&x, &y) <= short / 4
+}
+/// [`same_as`], loose.
+pub fn same(a: &str, b: &str) -> bool {
+    same_as(a, b, true)
 }
 
 struct Token {
@@ -142,6 +155,11 @@ enum Op {
 /// the edit, so it may start and end anywhere in the meant words (their
 /// unheard head and tail are free); otherwise it is all of them.
 pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
+    diff_with(meant, heard, window, false)
+}
+/// [`diff`] for a letter decoder's words (`loose`: a spelling one letter in
+/// four off is the same word).
+pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> Diff {
     let e = tokens_of_meant(meant);
     let h = tokens_of_heard(heard);
     let (n, m) = (e.len(), h.len());
@@ -160,10 +178,12 @@ pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
     // Between repeats, the place nearer where the read puts the word: a
     // small cost per second apart, far below one mistake.
     let near = |i: usize, j: usize| -> f64 { (e[i].at - h[j].at).abs().min(60.) * 1e-4 };
+    // A window begins and ends between meant words, never inside one: an
+    // unheard head of a word is the cut's to answer for, not free.
+    let starts_word = |i: usize| i == 0 || i == n || e[i].word != e[i - 1].word;
     cost[0] = 0.;
     for i in 1..=n {
-        // A window may begin anywhere in the meant words.
-        cost[i * w] = if window { 0. } else { i as f64 };
+        cost[i * w] = if window && starts_word(i) { 0. } else { i as f64 };
         back[i * w] = Op::Skip;
     }
     for j in 1..=m {
@@ -172,8 +192,8 @@ pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
     }
     for i in 1..=n {
         for j in 1..=m {
-            let same_word = same(&e[i - 1].text, &h[j - 1].text);
-            let diag = cost[(i - 1) * w + j - 1] + if same_word { 0. } else { 1. } + near(i - 1, j - 1);
+            let same_word = same_as(&e[i - 1].text, &h[j - 1].text, loose);
+            let diag = cost[(i - 1) * w + j - 1] + if same_word { MATCH } else { SUBSTITUTE } + near(i - 1, j - 1);
             let skip = cost[(i - 1) * w + j] + 1.;
             let extra = cost[i * w + j - 1] + extra_cost(j - 1);
             let (best, op) = if diag <= skip && diag <= extra {
@@ -189,7 +209,7 @@ pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
     }
     // A window may end anywhere in the meant words.
     let mut i = if window {
-        (0..=n).min_by(|&a, &b| cost[a * w + m].total_cmp(&cost[b * w + m])).unwrap_or(n)
+        (0..=n).filter(|&i| starts_word(i)).min_by(|&a, &b| cost[a * w + m].total_cmp(&cost[b * w + m])).unwrap_or(n)
     } else {
         n
     };
@@ -291,7 +311,7 @@ pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
                 beside.iter().any(|&mw| {
                     let a = spoken(&meant[mw].text).concat();
                     let b = spoken(&heard[hw].text).concat();
-                    !a.is_empty() && same(&a, &b)
+                    !a.is_empty() && same_as(&a, &b, loose)
                 })
             });
         let kind = if meant_words.is_empty() {
@@ -355,7 +375,7 @@ mod tests {
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
         assert!(d.matched.iter().all(Option::is_some));
         // A letter decoder's near spelling, and "a hundred and fifty".
-        let d = diff(&meant("I'm the king of editing. 150,000", 0.), &heard("im the king of editin a hundred and fifty thousand", 0.), false);
+        let d = diff_with(&meant("I'm the king of editing. 150,000", 0.), &heard("im the king of editin a hundred and fifty thousand", 0.), false, true);
         assert!(d.mismatches.iter().all(|m| m.kind == Kind::Extra && m.instead == "and"), "{:?}", d.mismatches);
     }
     #[test]
