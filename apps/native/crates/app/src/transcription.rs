@@ -367,6 +367,9 @@ struct Decoded {
     rate: f64,
     /// Source seconds read so far, from the file's start.
     at: f64,
+    /// Samples of silence still to give before the first decoded one: the
+    /// stretch of the clip timeline before the sound begins.
+    silence: u64,
     end: Option<f64>,
     duration: Option<f64>,
     gate: Option<(Gate, Arc<AtomicBool>)>,
@@ -385,16 +388,23 @@ impl Decoded {
         })?;
         let info = decoder.info().clone();
         let rate = f64::from(info.sample_rate.max(1));
-        let first = (start * rate).floor() as u64;
-        if first > 0 {
+        // Source seconds are the clip timeline playback and export use
+        // (w257: a file whose sound starts 0.138 s after its picture had
+        // every word, cue and cut edge 0.138 s early): program sample 0
+        // sits `lead` samples into it.
+        let lead = pm_media::audio::clip_lead(&info, pm_media::clip::ClipTiming::Presentation);
+        let first = (start * rate).floor() as i64;
+        let program = first - lead;
+        if program > 0 {
             decoder
-                .seek(first)
+                .seek(program as u64)
                 .map_err(|_| "The audio could not be decoded.".to_owned())?;
         }
         Ok(Self {
             resampler: pipeline::Resampler::new(info.sample_rate),
             rate,
-            at: first as f64 / rate,
+            silence: (-program).max(0) as u64,
+            at: first.max(0) as f64 / rate,
             end: None,
             duration: info.duration(),
             gate: None,
@@ -413,6 +423,17 @@ impl Audio for Decoded {
             block = block.min(((end - self.at) * self.rate).max(0.).ceil() as usize);
         }
         let mut planes = vec![Vec::with_capacity(block); channels];
+        // The clip timeline before the sound begins: silence.
+        if self.silence > 0 && block > 0 {
+            let n = (self.silence as usize).min(block);
+            self.silence -= n as u64;
+            for plane in &mut planes {
+                plane.resize(n, 0.);
+            }
+            self.at += n as f64 / self.rate;
+            self.resampler.push(&planes, out);
+            return Ok(true);
+        }
         let read = if block == 0 {
             0
         } else {
@@ -462,7 +483,8 @@ impl Resolved {
 fn cache_name(model: &str, aligned: bool) -> String {
     match aligned {
         true => format!("{model}+{ALIGNED}"),
-        false => model.to_owned(),
+        // On the clip timeline (w257), apart from the program-sample times before.
+        false => format!("{model}+clip"),
     }
 }
 /// What a request resolved now would be cached under ([`Resolved::cache_id`]),
@@ -497,8 +519,10 @@ pub fn can_transcribe(word_timestamps: bool) -> bool {
         _ => store.model_for(word_timestamps).is_some(),
     }
 }
-/// The tag aligned transcripts carry beside their model id.
-const ALIGNED: &str = "aligned";
+/// The tag aligned transcripts carry beside their model id (w257: "-2"
+/// since written words are read out before they are fitted, and words sit
+/// on the clip timeline, the audio stream's start offset applied).
+const ALIGNED: &str = "aligned-2";
 /// The cloud provider as a model: timed words in every language Scribe hears.
 fn cloud_model() -> pm_transcribe::store::Model {
     pm_transcribe::store::Model {
@@ -967,8 +991,8 @@ mod tests {
     /// the aligner on never answers with words it didn't time.
     #[test]
     fn aligned_transcripts_have_their_own_name() {
-        assert_eq!(cache_name("parakeet-ultra", true), "parakeet-ultra+aligned");
-        assert_eq!(cache_name("parakeet-ultra", false), "parakeet-ultra");
+        assert_eq!(cache_name("parakeet-ultra", true), "parakeet-ultra+aligned-2");
+        assert_eq!(cache_name("parakeet-ultra", false), "parakeet-ultra+clip");
     }
     #[test]
     fn decode_and_label_languages_follow_main() {

@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 22;
+const VERSION: u32 = 23;
 const RATE: f64 = 16000.;
 /// A gap's sound read again with no words is no speech only when it runs on
 /// at least this long without a break (s): longer than a missed word.
