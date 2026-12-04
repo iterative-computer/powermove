@@ -1986,7 +1986,17 @@
     };
     // After an edit that changes what plays: captions of the edit re-flow,
     // said in the result (`captions`).
+    // Not while reframe frames pieces or a sync makes a fill (its own
+    // duplicate would read as a bare piece).
+    let fillsHeld = 0;
+    const followFills = async () => {
+      if (fillsHeld) return;
+      try { const comp = currentCompId(); if (fillsOf(reframeState()).some((f) => f.comp === comp)) await syncFills(comp); } catch { /* left as they were */ }
+    };
     const withReflow = async (result) => {
+      // Fills follow their pieces after every cut, adjust, restore and
+      // ripple (w263: an agent couldn't adjust a framed reel's cuts).
+      await followFills();
       const captions = await reflowCaptions();
       const tail = await tailGuard();
       const out = captions && isObj(result) ? { ...result, captions } : result;
@@ -2442,10 +2452,17 @@
       }
       // Lines stacked one over the other (two subtitle lines, a banner's
       // name and title) are one block.
+      // How a place's width moves across the frames: a subtitle line
+      // changes cue by cue; a logo's or badge's text holds its extent.
+      const swing = (pl) => { const ws = [...pl.ext.values()].map((e) => e[1] - e[0]); return ws.length >= 2 ? Math.max(...ws) - Math.min(...ws) : null; };
+      const unlike = (a, b) => { const [x, y] = [swing(a), swing(b)]; return x !== null && y !== null && ((x > 0.05 && y < 0.01) || (y > 0.05 && x < 0.01)); };
       let merged = true;
       while (merged) {
         merged = false;
         for (let i = 0; i < places.length && !merged; i++) for (let j = i + 1; j < places.length && !merged; j++) {
+          // Subtitles over a logo or badge are not one block (w263: a
+          // podcast card's cues merged with its logo and badge).
+          if (unlike(places[i], places[j])) continue;
           const [p, q] = [places[i].box, places[j].box];
           const lh = Math.max(p[3] - p[1], q[3] - q[1]);
           const gapY = Math.max(q[1] - p[3], p[1] - q[3]);
@@ -2632,7 +2649,8 @@
     // Frame video clips per shot (see pm.reframe.clips). `levels`: a zoom
     // per piece id (a punch-in, 1.12) laid on its shot's framing.
     const reframeClips = async (ids, o = {}) => {
-      try { return await reframeClipsNow(ids, o); } finally { flushReframe(); }
+      fillsHeld++;
+      try { return await reframeClipsNow(ids, o); } finally { fillsHeld--; flushReframe(); }
     };
     // Fit and blurred fill (w263, r02: a faceless graphic filled at 316%
     // cut its burnt-in subtitles in half): the piece whole in the frame
@@ -2665,6 +2683,9 @@
           ...(isObj(d.transitions?.in) ? [{ type: "set_transition", layer: fill, edge: "in", transition: null }] : []),
           ...(isObj(d.transitions?.out) ? [{ type: "set_transition", layer: fill, edge: "out", transition: null }] : []),
           { type: "set_layer", target: fill, patch: { name: `${x.name} · blurred fill` } },
+          // Marked as its piece's backdrop: no programme clip, so an edit
+          // that moves the piece isn't refused for the fill under it.
+          { type: "set_content", target: fill, patch: { backdrop: x.id } },
         ], "Reframe: blurred fill");
         await pm.effects.add(fill, "blur", { amount: Math.round(Math.min(W, H) * 0.045) });
         st.fills = [...fillsOf(st).filter((f) => !(f.comp === comp && f.piece === x.id)), { comp, piece: x.id, fill }];
@@ -2681,6 +2702,10 @@
     // Each fill plays what its piece plays (a piece trimmed, slipped or
     // moved after framing), and goes with it.
     const syncFills = async (comp) => {
+      fillsHeld++;
+      try { await syncFillsNow(comp); } finally { fillsHeld--; }
+    };
+    const syncFillsNow = async (comp) => {
       const st = reframeState();
       const now = strips();
       for (const f of fillsOf(st).filter((x) => x.comp === comp)) {
@@ -2689,6 +2714,28 @@
         if (!piece) { await one({ type: "delete_layers", targets: [f.fill] }); st.fills = fillsOf(st).filter((x) => x !== f); continue; }
         if (Math.abs(piece.from - fill.from) > 1e-4 || Math.abs(piece.duration - fill.duration) > 1e-4) await one({ type: "set_layer", target: fill.id, patch: { from: piece.from, duration: piece.duration } });
         if (typeof piece.sourceIn === "number" && Math.abs((fill.sourceIn ?? 0) - piece.sourceIn) > 1e-4) call("edit_video", { operation: "slip", layerId: fill.id, sourceIn: piece.sourceIn });
+      }
+      // A piece a later cut or split made of a fitted piece (its framing
+      // copied) gets its own fill when its picture leaves the frame bare.
+      const mine = fillsOf(st).filter((x) => x.comp === comp);
+      if (mine.length) {
+        const live = strips();
+        const fills = new Set(fillsOf(st).map((x) => x.fill)), filled = new Set(mine.map((x) => x.piece));
+        const assets = new Set(live.filter((y) => filled.has(y.id)).map((y) => y.assetId));
+        const bare = live.filter((y) => y.type === "video" && assets.has(y.assetId) && !filled.has(y.id) && !fills.has(y.id));
+        if (bare.length) {
+          const c = openComp();
+          const [W, H] = [c.width, c.height];
+          const ds = await getLayers(bare.map((y) => y.id));
+          for (const [k, y] of bare.entries()) {
+            const d = ds[k];
+            const [vw, vh] = pictureSize(d.content ?? {}, W, H);
+            const prop = (path) => { const q = d.properties.find((r) => r.path === path); return q?.keyframes?.length ? null : q?.value ?? 100; };
+            const [sx, sy] = [prop("scale.x"), prop("scale.y")];
+            if (sx === null || sy === null || (vw * Math.abs(sx) / 100 >= W - 1 && vh * Math.abs(sy) / 100 >= H - 1)) continue;
+            await fillBehind(st, comp, y, W, H, vw, vh);
+          }
+        }
       }
       keepReframe(st);
     };
@@ -2821,6 +2868,22 @@
         const bounds = [lo0, ...cuts.filter((t) => t > lo0 && t < hi0), hi0];
         all = strips();
         const now = all.filter((x) => targets.has(x.id) && x.assetId === asset && typeof x.sourceIn === "number");
+        // "auto" decides by camera shot, not by the pieces a text change
+        // split it into (w263: one piece of a podcast card, whose stretch
+        // had no text to cut, was cropped into the mic between two shown
+        // whole): a faceless shot any piece of which needs showing whole is
+        // shown whole throughout.
+        const camera = [lo0, ...shotCuts.filter((t) => t > lo0 && t < hi0), hi0];
+        const shotOf = (t) => Math.max(0, camera.findIndex((u, i) => i + 1 < camera.length && t >= u && t < camera[i + 1]));
+        const wholeShots = new Set();
+        if (layout === "auto") {
+          for (const x of now) {
+            const out = x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1), mid = (x.sourceIn + out) / 2;
+            const k = Math.max(0, bounds.findIndex((t, i) => i + 1 < bounds.length && mid >= t && mid < bounds[i + 1]));
+            const plan = await planOf(bounds[k], bounds[k + 1] ?? out);
+            if (plan.base && !plan.face && plan.base.cuts.length > 0) wholeShots.add(shotOf(mid));
+          }
+        }
         for (const x of now) {
           const speed = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * speed, mid = (x.sourceIn + out) / 2;
           const k = Math.max(0, bounds.findIndex((t, i) => i + 1 < bounds.length && mid >= t && mid < bounds[i + 1]));
@@ -2837,7 +2900,7 @@
           }
           // Shown whole over a blurred fill: asked, or a faceless shot whose
           // text or graphics no fill framing keeps whole or out.
-          const fit = layout === "fit" || (layout === "auto" && !plan.face && win.cuts.length > 0);
+          const fit = layout === "fit" || (layout === "auto" && !plan.face && (win.cuts.length > 0 || wholeShots.has(shotOf(mid))));
           const st0 = reframeState();
           if (fit) {
             level = 1;
@@ -6234,6 +6297,9 @@
       const font = g.font ? { font: g.font } : {};
       const hSize = Math.round(short * 0.085), kSize = Math.round(hSize * 0.32), cSize = Math.round(hSize * 0.55);
       const cy = H * 0.46;
+      // Over picture it fades in; after the picture ends (nothing under its
+      // first moments) it cuts in, or the fade shows black (w263, r08).
+      const under = strips().some((x) => ["video", "image", "solid", "shape", "composition"].includes(x.type) && x.visible !== false && x.from < at + 0.2 && x.end > at + 0.2);
       const backdrop = await pm.layers.add("solid", { name: "End card · backdrop", start: at, duration, properties: { "c.w": W, "c.h": H, "c.color": g.plate, "position.x": 0, "position.y": 0 } });
       const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: "End card · kicker", start: at, duration, size: kSize, weight: 600, tracking: kSize * 0.12, color: g.accent, align: "center", x: W / 2, y: cy - hSize * 1.1, ...font }) : null;
       const head = await pm.text.add(headline, { name: "End card · headline", start: at, duration, size: hSize, weight: g.weight, color: g.color, align: "center", x: W / 2, y: cy, ...font, boxWidth: Math.round(W * 0.84) });
@@ -6250,7 +6316,7 @@
         { type: "replace_keyframes", target: id, path: "position.y", keyframes: local(id, [{ time: t, value: y0 + short * 0.02, ease: "expoOut" }, { time: t + 0.7, value: y0 }]) },
       ];
       await edit([
-        { type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) },
+        ...(under ? [{ type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) }] : []),
         ...(kicker ? rise(kicker, at + 0.3, cy - hSize * 1.1) : []),
         ...rise(head, at + 0.45, cy),
         ...(pill ? [{ type: "replace_keyframes", target: pill, path: "opacity", keyframes: local(pill, [{ time: at + 0.8, value: 0, ease: "easeOut" }, { time: at + 1.2, value: 100 }]) },
@@ -9126,6 +9192,22 @@
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
       },
     };
+    // Blurred fills follow their pieces after any timeline or cut edit,
+    // and before an export renders them (w263: a cut split a fitted piece
+    // and its fill kept the old range; restore and adjust were refused).
+    {
+      const READS = new Set(["transcript", "list", "held"]);
+      const follow = (ns) => {
+        for (const [k, f] of Object.entries(ns)) {
+          if (typeof f !== "function" || f.constructor.name !== "AsyncFunction" || READS.has(k)) continue;
+          ns[k] = async (...a) => { const r = await f(...a); await followFills(); return r; };
+        }
+      };
+      follow(pm.timeline);
+      follow(pm.cuts);
+      const exportVideo = pm.exports.video;
+      pm.exports.video = async (...a) => { await followFills(); return exportVideo(...a); };
+    }
     Object.defineProperty(pm, INTERNAL, { enumerable: false, value: Object.freeze({
       pieceFaces: (o) => pieceFaces(o),
       placeCuesByFace: (layer, set) => placeCuesByFace(layer, set ?? {}),

@@ -1134,7 +1134,7 @@ interface EvenSpeakers { targetLufs?: number; targetDb?: number }
 interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelLufs: number | null; gainDb: number; talkSeconds: Seconds; mixLufs?: number | null }[]; lines: { speaker: number; start: Seconds; end: Seconds; text: string; levelLufs: number | null; gainDb: number | null; mixLufs: number | null }[]; targetLufs?: number; spreadLu?: number; clips: number; keyed: number; linesOmitted?: number; note?: string }
 /** pm.reframe.clips options. `shots`: shot changes in source seconds (default: found in the footage; false: one framing per piece); `graphics: false` ignores graphics that hold still over the media. */
 interface ReframeOpts { shots?: readonly Seconds[] | false; graphics?: boolean; /** false: one framing per shot, whatever text comes and goes in it */ text?: boolean;
-  /** "auto" (default): fill the frame, except a shot with no face whose drawn-in text or graphics no fill keeps whole or out, which is shown whole over a blurred, soundless copy of itself filling the frame; "fill"; "fit" (every piece whole over its blurred fill). */
+  /** "auto" (default): fill the frame, except a shot with no face whose drawn-in text or graphics no fill keeps whole or out, which is shown whole over a blurred, soundless copy of itself filling the frame (decided per camera shot, so a shot's pieces match); "fill"; "fit" (every piece whole over its blurred fill). A fill follows its piece through later cuts, trims, restores and adjusts, and a piece a cut makes of a fitted one gets its own. */
   layout?: "auto" | "fill" | "fit";
   /** Blur the footage's own subtitle lines where the frame shows them (before new captions go on). */
   coverSubtitles?: boolean }
