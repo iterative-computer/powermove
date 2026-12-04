@@ -3135,7 +3135,9 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     // 20,134 bytes measured 2026-12-02 (w216): main was 19,975; the shared
     // instructions' one UI line (pm.ui and the present rule every run must
     // know) and the customize-editor skill in the index add 159.
-    assert!(first < 20_500, "first call {first} bytes");
+    // 20,503 on 12-03 (w255): main after w254's skills was 20,494, and the
+    // owner's rule that exports happen only when asked adds 9.
+    assert!(first < 20_600, "first call {first} bytes");
     assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.

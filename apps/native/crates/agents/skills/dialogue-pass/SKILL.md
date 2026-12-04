@@ -7,6 +7,9 @@ description: First cut of talking footage: take out fillers, false starts, retak
 
 Good looks like this: the speaker's meaning and order are kept, every sentence is whole, no word is clipped, and each join sounds and looks like a person cut it. Music, grading and captions wait for their own request.
 
+## Rough cut
+For a dead-space rough cut ("cut out the dead space", nothing else), make one call: `pm.timeline.roughCut(clip)`. It brings every pause of 0.5 s or more down to the natural air at the words, keeps programme whole, leaves plain cuts and hears only the joins near speech. Check the result's summary and you're done. No review frames, and no export unless the person asks. Fillers and restarts are the full pass below.
+
 ## Read
 - Start with `pm.media.dialogue(asset, { compact: true })`. It gives words as `[i, text, start, end]`, sentences as `lines`, and `gaps`, `fillers` and `restarts` by word index. A long clip comes in pages: pass `cursor: nextCursor`.
 - Read the whole transcript before you cut. A retake can come a minute after the first try.

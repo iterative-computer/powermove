@@ -151,6 +151,10 @@ pub mod grants {
 }
 /// A render or export is one tool call.
 const TOOL_TIMEOUT_SECONDS: u32 = 3600;
+/// The tokens one Powermove tool result may hold for Claude Code and Codex: a
+/// script's 64 KB return with its trace, whole (w255: their defaults, 25k
+/// and about 10k tokens, cut it).
+pub(crate) const MCP_OUTPUT_TOKENS: u32 = 64_000;
 const SHELL_NETWORK: &str = "Shell commands can reach the network.";
 /// Claude Code needs an object schema, so its reply arrives as one field.
 fn reply_schema() -> Value {
@@ -280,6 +284,10 @@ impl Environment {
         let mut vars = self.vars.clone();
         let home = self.home("claude-runtime")?;
         vars.insert("CLAUDE_CONFIG_DIR".into(), home.display().to_string());
+        // A script's result (up to 64 KB of value with its trace) whole:
+        // Claude Code's default cuts MCP results at 25k tokens (w255).
+        vars.entry("MAX_MCP_OUTPUT_TOKENS".into())
+            .or_insert_with(|| MCP_OUTPUT_TOKENS.to_string());
         Ok(vars)
     }
     /// Where Codex keeps its login: Powermove's own Codex home in the
@@ -663,6 +671,7 @@ fn editor_config(command: &str, args: &[String], tools: &[String]) -> Value {
     json!({
         "features":{"shell_tool":false,"view_image":false},
         "web_search":"disabled",
+        "tool_output_token_limit":MCP_OUTPUT_TOKENS,
         "mcp_servers":{"powermove":{
             "command":command,"args":args,"required":true,"startup_timeout_sec":30,
             "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"enabled_tools":tools,
@@ -753,7 +762,7 @@ fn codex_project(
         reasoning_effort: request.effort.clone(),
         schema: Some(reply_schema()),
         image_paths: request.images.clone(),
-        config: json!({"mcp_servers":Value::Object(servers)}),
+        config: json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS}),
         resume_thread: None,
         project: Some(codex::Project {
             access: authority.access,

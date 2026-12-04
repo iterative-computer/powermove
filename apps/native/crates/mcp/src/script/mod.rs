@@ -593,6 +593,7 @@ pub fn spec_for(registry: &Registry) -> Value {
     let transition_count = registry.data["transitions"]
         .as_array()
         .map_or(0, Vec::len);
+    let output_kb = pm_runtime_v8::OUTPUT_BYTES / 1024;
     json!({
         "name": TOOL,
         "description": format!(
@@ -601,7 +602,7 @@ pub fn spec_for(registry: &Registry) -> Value {
              Call with types: [\"overview\"] once to read every pm function and the full installed catalog ({effect_count} effects, {transition_count} transitions, caption/ease presets, layer types); drill in with types: [\"effect:<id>\"], a namespace, or [\"roadmap\"]. \
              Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps notes and whole values (big ones by reference) across this run's scripts and sessions, and never fails the script; `pm.result.get(id)` reads an earlier script's returned value; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
              Everything the script changes is one Undo step; on a runtime error, timeout or refusal its changes roll back atomically by default (pass keepPartial: true to keep earlier changes). \
-             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, 16 KB of output."
+             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, {output_kb} KB of output."
         ),
         "inputSchema": {
             "type": "object",

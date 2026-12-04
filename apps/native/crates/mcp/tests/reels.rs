@@ -2744,7 +2744,7 @@ fn reels_start_and_end_on_whole_sentences_and_warn_on_a_back_reference() {
 #[test]
 fn compact_dialogue_pages_its_words_and_word_tuples_carry_their_index() {
     let f = Fixture::new();
-    let many: Vec<Value> = (0..1500)
+    let many: Vec<Value> = (0..6000)
         .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
         .collect();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!([]) }));
@@ -2766,12 +2766,12 @@ fn compact_dialogue_pages_its_words_and_word_tuples_carry_their_index() {
     assert!(num(&pages[0]["n"]) > 100., "the first page holds words: {r}");
     let mut next = 0.;
     for p in pages {
-        assert!(num(&p["size"]) < 14000., "{r}");
+        assert!(num(&p["size"]) < 56000., "{r}");
         assert_eq!(num(&p["first"]), next, "{r}");
         next += num(&p["n"]);
-        assert_eq!(p["total"], 1500, "{r}");
+        assert_eq!(p["total"], 6000, "{r}");
     }
-    assert_eq!(next, 1500., "{r}");
+    assert_eq!(next, 6000., "{r}");
     // Word 500 sits at 100 s: its tuple starts with its index.
     assert_eq!(r["span"][0][0], 500, "{r}");
     assert_eq!(r["span"][0][1], "word", "{r}");
@@ -3209,10 +3209,10 @@ fn cut_ids_check_help_names_every_namespace_and_an_unmeasured_mix_says_why() {
 #[test]
 fn every_dialogue_page_holds_its_own_lines_and_gaps_and_result_pages_parse() {
     let f = Fixture::new();
-    let many: Vec<Value> = (0..1500)
+    let many: Vec<Value> = (0..6000)
         .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
         .collect();
-    let gaps: Vec<Value> = (0..1500).filter(|i| i % 9 == 8).map(|i| json!({"afterWord": i, "beforeWord": i + 1, "start": 0.2 * i as f64 + 0.15, "end": 0.2 * i as f64 + 0.2, "quiet": true, "says": "quiet", "sound": []})).collect();
+    let gaps: Vec<Value> = (0..6000).filter(|i| i % 9 == 8).map(|i| json!({"afterWord": i, "beforeWord": i + 1, "start": 0.2 * i as f64 + 0.15, "end": 0.2 * i as f64 + 0.2, "quiet": true, "says": "quiet", "sound": []})).collect();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!(gaps) }));
     let r = f.script(
         &json!([]),
@@ -3237,9 +3237,9 @@ fn every_dialogue_page_holds_its_own_lines_and_gaps_and_result_pages_parse() {
         assert!(num(&p["gaps"]) >= 1., "every page has its gaps: {r}");
         assert_eq!(p["linesIn"], true, "{r}");
         assert_eq!(p["gapsIn"], true, "{r}");
-        assert!(num(&p["size"]) < 14000., "{r}");
+        assert!(num(&p["size"]) < 56000., "{r}");
     }
-    assert_eq!(next, 1500., "{r}");
+    assert_eq!(next, 6000., "{r}");
     // The whole read, oversized: each page of it is the read with a run of
     // its words.
     let mut s = f.session();
@@ -4995,4 +4995,82 @@ fn a_card_with_a_misheard_word_in_it_is_still_kept_whole() {
     assert_eq!(card["wordsInside"], 1, "{r}");
     assert!(plays(&f, 2.6, 7.9), "{:?} {r}", played(&f));
     assert!(r["review"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("protected")), "{r}");
+}
+
+/// The rough take's dialogue read, with listening that records each join
+/// it is asked to hear and hears it clean.
+struct RoughHeard {
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for RoughHeard {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": rough().0.as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect::<Vec<_>>(), "gaps": []})),
+            Some("joins") => {
+                let at: Vec<Value> = args["at"].as_array().cloned().unwrap_or_default();
+                if args["listen"] == true {
+                    self.asked.lock().unwrap().extend(at.iter().cloned());
+                }
+                Ok(json!({"joins": at.iter().map(|t| json!({"at": t, "problems": [], "listen": {"verdict": "clean", "heard": "talk"}})).collect::<Vec<_>>()}))
+            }
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w255: "cut out the dead space" is one call. roughCut trims the same
+/// dead air tighten does, leaves the joins as plain cuts (no punch-in or
+/// dissolve is measured or set) and hears only the joins whose edges sit
+/// near the voice; a join with quiet either side is left as the gate
+/// placed it, and the summary says how many.
+#[test]
+fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
+    let run = |call: &str| {
+        let (_, heard) = rough();
+        let f = measured(heard);
+        let speech = Arc::new(RoughHeard { asked: Mutex::new(vec![]) });
+        f.host.lock().unwrap().speech = Some(speech.clone());
+        let r = f.script(&json!([]), &format!("return await pm.timeline.{call};"));
+        let asked = speech.asked.lock().unwrap().len();
+        (r, asked)
+    };
+    let (full, full_heard) = run("tighten(pm.ids.layer(\"clip\"), { deadAir: 0.5, jumpCuts: false })");
+    let (rough_cut, rough_heard) = run("roughCut(pm.ids.layer(\"clip\"))");
+    assert_eq!(rough_cut["roughCut"], true, "{rough_cut}");
+    // The same dead air goes.
+    let spans = |r: &Value| ranges(r).iter().map(|c| (c["source"][0].as_f64().unwrap(), c["source"][1].as_f64().unwrap())).collect::<Vec<_>>();
+    assert!(!spans(&rough_cut).is_empty(), "{rough_cut}");
+    assert!(ranges(&rough_cut).iter().all(|c| c["kind"] == "pause"), "{rough_cut}");
+    assert_eq!(spans(&rough_cut), spans(&full), "{rough_cut}\n{full}");
+    // Every join was heard by tighten; the rough cut heard fewer, and says
+    // how many it left unheard.
+    assert_eq!(full_heard, ranges(&full).len(), "{full}");
+    assert!(rough_heard < full_heard, "{rough_heard} of {full_heard}: {rough_cut}");
+    let quiet = rough_cut["listened"]["quiet"].as_u64().unwrap_or(ranges(&rough_cut).len() as u64) as usize;
+    assert_eq!(quiet + rough_heard, ranges(&rough_cut).len(), "{rough_cut}");
+    let summary = rough_cut["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Rough cut: "), "{summary}");
+    if rough_heard > 0 {
+        assert!(summary.contains("near speech"), "{summary}");
+    }
+    // Plain cuts: nothing measured for punch-ins or dissolves.
+    assert_eq!(rough_cut["joins"], json!([]), "{rough_cut}");
+    assert_eq!(rough_cut["punchedIn"], json!([]), "{rough_cut}");
+    assert_eq!(rough_cut["dissolved"], json!([]), "{rough_cut}");
+    // Word cuts are tighten's: roughCut refuses them by name.
+    let (_, heard) = rough();
+    let f = measured(heard);
+    let mut s = f.session();
+    let refused = s.call(
+        "run_script",
+        json!({"script": "return await pm.timeline.roughCut(pm.ids.layer(\"clip\"), { cuts: [] } as any);"}),
+    );
+    let text = refused.to_string();
+    assert!(text.contains("pm.timeline.roughCut takes") && text.contains("tighten"), "{refused}");
 }

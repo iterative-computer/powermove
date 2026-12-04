@@ -3536,33 +3536,41 @@ impl EngineJobs {
         let interpretation = record.and_then(pm_render::footage::interpretation);
         let sequence = record.is_some_and(pm_render::footage::is_sequence);
         let mut renderer = pm_render::Renderer::headless().map_err(failed)?;
-        times
-            .iter()
-            .map(|seconds| {
-                let time = Ticks::saturating_from_i128(
-                    (seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
-                );
-                let mut pixels = renderer
-                    .source_rgba8_export(
-                        &path,
-                        time,
-                        Size::new(width, height),
-                        pm_protocol::snapshot::SourceFit::Stretch,
-                        interpretation.as_ref(),
-                        sequence,
-                    )
-                    .map_err(failed)?;
-                for px in pixels.chunks_exact_mut(4) {
-                    let a = u32::from(px[3]);
-                    if a > 0 && a < 255 {
-                        for c in &mut px[..3] {
-                            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                        }
+        let size = Size::new(width, height);
+        let ticks = |seconds: f64| {
+            Ticks::saturating_from_i128((seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128)
+        };
+        let unpremultiply = |mut pixels: Vec<u8>| {
+            for px in pixels.chunks_exact_mut(4) {
+                let a = u32::from(px[3]);
+                if a > 0 && a < 255 {
+                    for c in &mut px[..3] {
+                        *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
                     }
                 }
-                Ok((pixels, width, height))
-            })
-            .collect()
+            }
+            (pixels, width, height)
+        };
+        // A batch of frames per readback (w255: the structure read waited on
+        // the GPU once per small frame, hundreds of times a clip); a batch
+        // that fails is read a frame at a time.
+        let fit = pm_protocol::snapshot::SourceFit::Stretch;
+        let mut out = Vec::with_capacity(times.len());
+        for chunk in times.chunks(pm_render::Renderer::source_batch_limit(size).max(1)) {
+            let at: Vec<Ticks> = chunk.iter().map(|t| ticks(*t)).collect();
+            match renderer.source_rgba8_batch(&path, &at, size, fit, interpretation.as_ref(), sequence) {
+                Ok(frames) if frames.len() == chunk.len() => out.extend(frames.into_iter().map(unpremultiply)),
+                _ => {
+                    for &time in &at {
+                        let pixels = renderer
+                            .source_rgba8_export(&path, time, size, fit, interpretation.as_ref(), sequence)
+                            .map_err(failed)?;
+                        out.push(unpremultiply(pixels));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 fn seconds(micros: Option<i64>) -> Option<f64> {
