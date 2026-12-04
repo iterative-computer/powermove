@@ -1828,6 +1828,10 @@
       return { dips: dips.length };
     };
 
+    // pm.review's sound: the room under speech (LU) and the esses' band
+    // against the body of the voice (dB, 10 ms RMS).
+    const NOISE_LU = 25;
+    const SIBILANCE_DB = 0; // esses as loud as the voice itself
     const measureMix = async (o = {}) => {
       const args = { target: "composition", image: false };
       if (o.start !== undefined) args.start = o.start;
@@ -1840,6 +1844,8 @@
         loudnessRangeLu: typeof l.loudnessRangeLu === "number" ? l.loudnessRangeLu : null,
         peakDb: typeof l.peakDb === "number" ? l.peakDb : null,
         peakP95Db: typeof l.peakP95Db === "number" ? l.peakP95Db : null,
+        noiseFloorLufs: typeof l.noiseFloorLufs === "number" ? l.noiseFloorLufs : null,
+        sibilanceDb: typeof l.sibilanceDb === "number" ? l.sibilanceDb : null,
         clipping: !!l.clipping,
         audioGain: typeof r.audioGain === "number" ? r.audioGain : 1,
         limiter: typeof r.audioLimit === "number" ? r.audioLimit : null,
@@ -7177,6 +7183,18 @@
       }
       if (peakDb !== null && peakDb > rubric.peakDb) {
         add("clipping", `True peak reaches ${peakDb} dBTP (limit ${rubric.peakDb} dBTP).`, null, null, peakDb, rubric.peakDb);
+      }
+      // What plays between the words: speech wants the room at least
+      // NOISE_LU under it.
+      if (deliveryLufs !== null && mix.noiseFloorLufs !== null && deliveryLufs - mix.noiseFloorLufs < NOISE_LU) {
+        const under = Math.round((deliveryLufs - mix.noiseFloorLufs) * 10) / 10;
+        add("noise", `Between the words the mix sits only ${under} LU under its loudness (${mix.noiseFloorLufs} LUFS): hiss, room or a bed is heard in the pauses. If it is noise on a voice, pm.audio.enhance(voiceClips) (the sound-cleanup skill).`,
+          null, null, mix.noiseFloorLufs, Math.round((deliveryLufs - NOISE_LU) * 10) / 10, "listen");
+      }
+      // Esses whose band peaks reach the body of the voice (0 dB) are harsh.
+      if (mix.sibilanceDb !== null && mix.sibilanceDb > SIBILANCE_DB) {
+        add("sibilance", `Esses peak ${mix.sibilanceDb > 0 ? "+" : ""}${mix.sibilanceDb} dB against the body of the voice: harsh. Add audio.deesser to the voice clips (the sound-cleanup skill).`,
+          null, null, mix.sibilanceDb, SIBILANCE_DB, "listen");
       }
       if (o.frames !== false) {
         lap = Date.now();

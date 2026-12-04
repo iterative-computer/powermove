@@ -130,6 +130,15 @@ pub struct MixLoudness {
     /// dBFS: how loud the body of the mix peaks, past its rare transients
     /// (`None` when silent).
     pub peak_p95_db: Option<f64>,
+    /// The quietest tenth of the mix's 100 ms sub-blocks (LUFS, digital
+    /// silence left out): the room, hiss or bed heard between the words
+    /// (`None` when silent).
+    pub noise_floor_lufs: Option<f64>,
+    /// How loud the sibilant band (over 5 kHz) peaks against the body of
+    /// the sound (dB, 10 ms RMS): its 99th percentile over the sounding
+    /// blocks, less the broadband 95th percentile. Harsh esses come near 0
+    /// or over (`None` when silent).
+    pub sibilance_db: Option<f64>,
     /// Rendered voice errors, if any.
     pub errors: Vec<(String, String)>,
     /// The mix's 100 ms K-weighted sub-blocks from `first` (spans read from them).
@@ -148,6 +157,62 @@ fn peak_percentile_db(mut peaks: Vec<f32>, q: f64) -> Option<f64> {
     let i = ((peaks.len() - 1) as f64 * q).round() as usize;
     peak_db(f64::from(peaks[i]))
 }
+/// The `q` quantile of `values` (unsorted).
+fn quantile(mut values: Vec<f64>, q: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    Some(values[((values.len() - 1) as f64 * q).round() as usize])
+}
+
+/// A second-order high-pass (RBJ, Butterworth) at `hz`: the sibilant band.
+struct HighPass {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 2],
+}
+impl HighPass {
+    fn new(rate: u32, hz: f64) -> Self {
+        let w = std::f64::consts::TAU * hz / f64::from(rate);
+        let alpha = w.sin() / std::f64::consts::SQRT_2;
+        let cos = w.cos();
+        let a0 = 1. + alpha;
+        HighPass {
+            b: [(1. + cos) / 2. / a0, -(1. + cos) / a0, (1. + cos) / 2. / a0],
+            a: [-2. * cos / a0, (1. - alpha) / a0],
+            z: [0.; 2],
+        }
+    }
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// Where the sibilant band starts (Hz).
+const SIBILANT_HZ: f64 = 5000.;
+/// A 10 ms block sounds when its broadband RMS is within this of the body's
+/// (the 95th percentile): pauses and room don't count.
+const SOUNDING_DB: f64 = 30.;
+
+/// The sibilant band's loudest bursts against the body of the sound (dB):
+/// the band's 99th percentile 10 ms RMS over the blocks that sound (within
+/// SOUNDING_DB of the body), less the body (the broadband 95th percentile).
+fn sibilance(band_db: &[f64], broad_db: &[f64]) -> Option<f64> {
+    let sounding = broad_db.iter().copied().filter(|d| *d > -90.).collect();
+    let body = quantile(sounding, 0.95)?;
+    let band: Vec<f64> = band_db
+        .iter()
+        .zip(broad_db)
+        .filter(|(_, b)| **b > body - SOUNDING_DB)
+        .map(|(s, _)| *s)
+        .collect();
+    quantile(band, 0.99).map(|s| ((s - body) * 10.).round() / 10.)
+}
+
 fn peak_db(linear: f64) -> Option<f64> {
     (linear > 1e-10).then(|| 20.0 * linear.log10())
 }
@@ -168,6 +233,11 @@ pub fn measure_mix(
     let mut blocks_peak: Vec<f32> = vec![];
     let mut true_peaks: Vec<f32> = vec![];
     let (mut run, mut run_peak) = (0usize, 0f32);
+    // The sibilant band of the mono sum and the broadband, 10 ms RMS each.
+    let mut band = HighPass::new(format.sample_rate, SIBILANT_HZ);
+    let (mut run_band, mut run_broad) = (0f64, 0f64);
+    let (mut band_db, mut broad_db): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
+    let rms_db = |sum: f64, n: usize| 10. * (sum / n.max(1) as f64).max(1e-20).log10();
     let summary = crate::offline::render(mixer, first, end, 4096, |_, inter| {
         let frames = inter.len() / channels.max(1);
         for (c, buf) in scratch.iter_mut().enumerate() {
@@ -185,6 +255,12 @@ pub fn measure_mix(
             for frame in &inter[at * channels..(at + take) * channels] {
                 run_peak = run_peak.max(frame.abs());
             }
+            for f in inter[at * channels..(at + take) * channels].chunks(channels.max(1)) {
+                let mono = f.iter().map(|s| f64::from(*s)).sum::<f64>() / channels.max(1) as f64;
+                let high = band.step(mono);
+                run_band += high * high;
+                run_broad += mono * mono;
+            }
             meter.push(&planar, take);
             peak.push(&planar, take);
             run += take;
@@ -192,7 +268,9 @@ pub fn measure_mix(
             if run == block {
                 blocks_peak.push(run_peak);
                 true_peaks.push(peak.take_block() as f32);
-                (run, run_peak) = (0, 0.);
+                band_db.push(rms_db(run_band, block));
+                broad_db.push(rms_db(run_broad, block));
+                (run, run_peak, run_band, run_broad) = (0, 0., 0., 0.);
             }
         }
         Ok(())
@@ -203,7 +281,12 @@ pub fn measure_mix(
     let blocks = meter.finish();
     let measured = blocks.loudness(0, usize::MAX);
     let (true_peak, sample_peak) = peak.finish();
+    let heard = blocks.energy.iter().copied().filter(|z| *z > 1e-10);
+    let noise_floor_lufs = quantile(heard.map(lufs).collect(), 0.1);
+    let sibilance_db = sibilance(&band_db, &broad_db);
     Ok(MixLoudness {
+        noise_floor_lufs: noise_floor_lufs.map(|l| (l * 10.).round() / 10.),
+        sibilance_db,
         peak_p95_db: peak_percentile_db(blocks_peak, 0.95),
         integrated_lufs: measured.integrated,
         loudness_range_lu: measured.range,
@@ -619,7 +702,32 @@ mod tests {
 
 #[cfg(test)]
 mod running_tests {
-    use super::Running;
+    use super::{HighPass, Running, sibilance};
+
+    /// 10 ms RMS (dB) of a tone at `hz` after the sibilant band's filter.
+    fn through(hz: f64) -> f64 {
+        let mut band = HighPass::new(48_000, super::SIBILANT_HZ);
+        let n = 48_000;
+        let sum: f64 = (0..n)
+            .map(|i| band.step((std::f64::consts::TAU * hz * i as f64 / 48_000.).sin()))
+            .skip(n / 2)
+            .map(|y| y * y)
+            .sum();
+        10. * (sum / (n / 2) as f64).log10() + 3.01
+    }
+
+    #[test]
+    fn the_sibilant_band_keeps_esses_and_drops_the_voice() {
+        assert!(through(9_000.).abs() < 1., "{}", through(9_000.));
+        assert!(through(500.) < -35., "{}", through(500.));
+        // Vowels at −20 dB with esses 12 dB under them, then esses as loud.
+        let broad: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -24. } else { -20. }).collect();
+        let soft: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -32. } else { -50. }).collect();
+        let harsh: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -19. } else { -50. }).collect();
+        assert_eq!(sibilance(&soft, &broad), Some(-12.));
+        assert_eq!(sibilance(&harsh, &broad), Some(1.));
+        assert_eq!(sibilance(&[], &[]), None);
+    }
 
     fn tone(amplitude: f32, start: usize, frames: usize) -> Vec<Vec<f32>> {
         let wave: Vec<f32> = (start..start + frames)

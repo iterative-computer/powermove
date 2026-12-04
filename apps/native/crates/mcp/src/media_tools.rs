@@ -243,6 +243,11 @@ pub struct MixLoudness {
     pub clipping: bool,
     /// The 95th percentile of the sounding 10 ms blocks' sample peaks (dBFS).
     pub peak_p95_db: Option<f64>,
+    /// The quietest tenth of the 100 ms blocks (LUFS): what plays between
+    /// the words.
+    pub noise_floor_lufs: Option<f64>,
+    /// The sibilant band's peaks against the body of the sound (dB).
+    pub sibilance_db: Option<f64>,
     pub master_gain: f64,
     pub errors: Vec<(String, String)>,
     /// `{spans, groups}` when spans were asked for (Null otherwise).
@@ -795,6 +800,8 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "peakDb": measured.sample_peak_db.map(|v| round(v, 1)),
             "peakP95Db": measured.peak_p95_db.map(|v| round(v, 1)),
             "clipping": measured.clipping,
+            "noiseFloorLufs": measured.noise_floor_lufs.map(|v| round(v, 1)),
+            "sibilanceDb": measured.sibilance_db.map(|v| round(v, 1)),
         });
         if measured.integrated_lufs.is_none() {
             loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");

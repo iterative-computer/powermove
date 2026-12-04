@@ -3499,6 +3499,8 @@ mod tests {
             let db = 20.0 * gain.log10();
             let peak = -1.0 + db;
             let held = comp["audioLimit"].as_f64().map_or(peak, |c| peak.min(c));
+            let fx = comp["layers"].to_string();
+            let (voiced, deessed) = (fx.contains("audio.voice"), fx.contains("audio.deesser"));
             Ok(crate::media_tools::MixLoudness {
                 integrated_lufs: Some(-19.3 + db - 0.1 * (peak - held)),
                 loudness_range_lu: Some(6.0),
@@ -3506,6 +3508,10 @@ mod tests {
                 sample_peak_db: Some(held),
                 clipping: false,
                 peak_p95_db: Some((-7.0 + db).min(held)),
+                // A hissy room with sharp esses, until Voice Enhance and a
+                // de-esser are on the clip.
+                noise_floor_lufs: Some(db + if voiced { -62.0 } else { -38.0 }),
+                sibilance_db: Some(if deessed { -9.0 } else { 2.5 }),
                 master_gain: gain,
                 errors: vec![],
                 spans: serde_json::Value::Null,
@@ -3594,6 +3600,34 @@ mod tests {
             }),
             "{ran}"
         );
+    }
+
+    /// pm.review hears hiss between the words and sharp esses, and stops
+    /// once Voice Enhance and a de-esser are on the voice.
+    #[test]
+    fn review_hears_noise_and_sibilance_until_the_voice_is_cleaned() {
+        let (f, _) = talking();
+        let mut session = f.session("project");
+        let placed = session.call(
+            "apply_commands",
+            json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+        );
+        assert_eq!(placed["isError"], false, "{placed}");
+        let kinds = "return (await pm.review({ frames: false, transcript: false })).findings.map((x) => x.kind + \": \" + x.message);";
+        let before = session.call(script::TOOL, json!({ "script": kinds }));
+        let before = result(&before)["value"].to_string();
+        assert!(before.contains("noise: Between the words"), "{before}");
+        assert!(before.contains("sibilance: Esses peak +2.5 dB"), "{before}");
+        let cleaned = session.call(
+            script::TOOL,
+            json!({"script":"const [v] = await pm.layers.list(); await pm.audio.enhance(v.id); await pm.audio.effects.add(v.id, \"audio.deesser\"); return true;"}),
+        );
+        assert_eq!(cleaned["isError"], false, "{cleaned}");
+        let after = session.call(script::TOOL, json!({ "script": kinds }));
+        let after = result(&after)["value"].to_string();
+        let heard = after.contains("noise:") || after.contains("sibilance:");
+        assert!(!heard, "{after}");
     }
 
     /// mixLoudness reaches a target the peaks would stop by turning on the

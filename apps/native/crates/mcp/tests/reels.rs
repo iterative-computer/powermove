@@ -176,6 +176,8 @@ impl pm_mcp::EngineHook for Heard {
             sample_peak_db: Some(-3.),
             clipping: false,
             peak_p95_db: Some(-9.),
+            noise_floor_lufs: None,
+            sibilance_db: None,
             master_gain: 1.,
             errors: vec![],
                 spans: serde_json::Value::Null,
