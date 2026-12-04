@@ -916,7 +916,8 @@
         // (never over the head unless the whole lower half is taken).
         const keep = piece ? (set.lowerOnly ? piece.faces : [...piece.insets, ...piece.faces]) : [];
         // Only a face or inset the band runs into, not one it sits just under.
-        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
+        // A band the agent asked for moves a cue only off a true overlap.
+        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, set.asked ? 0 : 0.01)) continue;
         // Never onto a face (w245: a cue moved onto the speaker's mouth): the
         // faces of every piece playing within half a second of it count too.
         const faces = pf.filter((p) => p.from < c.end + 0.5 && p.end > c.start - 0.5).flatMap((p) => p.faces);
@@ -924,7 +925,7 @@
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
+            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H, set.asked ? 0 : 0.03)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
         const low = (dy) => { const r = bandRect(st, W, H, dy); return (r.y0 + r.y1) / 2 >= (lo + hi) / 2; };
@@ -1128,16 +1129,27 @@
       // The lower band first (w247): a clear one, else the one clear for
       // most of the captions; an upper clear band only when neither is.
       const lowerMost = band === "lower" ? mostlyClearLower(facts, W, H, lo, hi) : null;
-      const pl = band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
-      const best = pl.mode === "clear" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
+      // A band asked for ({ y }) is the agent's choice: it stays where asked
+      // unless it really overlaps a face or inset (w258: one asked 3 px
+      // under the face box was moved above the head for the clearance
+      // margin). Only a true overlap moves it, and the answer says so.
+      const asked = askedTop === null ? null : (() => {
+        const dy = Math.round(askedTop - bandRect(st, W, H).y0);
+        const r = bandRect(st, W, H, dy);
+        const over = facts[0].pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => bandHits(r, [q], H, 0));
+        return { dy, over };
+      })();
+      const pl = asked && !asked.over.length ? { mode: "asked", dy: asked.dy }
+        : band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
+      const best = pl.mode === "clear" || pl.mode === "asked" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
+      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       return { layer, band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
@@ -1979,7 +1991,31 @@
         const [x, y] = h[0].length <= s[0].length ? [h[0], s[0]] : [s[0], h[0]];
         if (y.startsWith(x) && INFLECTIONS.includes(y.slice(x.length))) return false;
       }
-      return true;
+      // The same word, spelled another way (w258: "1 → 150,000" was saved
+      // and rewrote "1 million views" as "150,000 million views"): a number
+      // only as the same number written otherwise; a word only when it
+      // sounds the same written out: most of its letters, in order, are the
+      // heard one's ("umbility" → "humility", "Sky net" → "Skynet"), or the
+      // heard letters run in order through it ("INEV" → "I interview"). A
+      // different word is that cue's edit alone.
+      const letters = (ws) => ws.join("").normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+      const [a, b] = [letters(h), letters(s)];
+      if (/\p{N}/u.test(a) || /\p{N}/u.test(b)) return a === b;
+      const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+      let at = 0;
+      for (const c of long) if (c === short[at]) at++;
+      if (short.length >= 3 && at === short.length) return true;
+      const d = Array.from({ length: a.length + 1 }, (_, i) => i);
+      for (let j = 1; j <= b.length; j++) {
+        let prev = d[0];
+        d[0] = j;
+        for (let i = 1; i <= a.length; i++) {
+          const here = d[i];
+          d[i] = Math.min(d[i] + 1, d[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+          prev = here;
+        }
+      }
+      return d[a.length] <= Math.floor(Math.max(a.length, b.length) / 2);
     };
     // The changed runs between two cue texts: [heard words, said words].
     const wordDiff = (before, after) => {
@@ -4967,7 +5003,14 @@
             parts: null, exact: !!o.exact || noSpeech, a: ba, b: bb, spanA: [lo, hi], spanB: [lo, hi], ...(kept ? { soundKept: kept.sound } : {}),
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
-          review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
+          // The energy guard holds here too (w258: a held "pause" was a word
+          // timed short, and cutting it as a pause took the word): the held
+          // item says the sound is speech-level and where, and its only
+          // option cuts the quiet beside it, never the sound.
+          const [ba, bb] = [la + leave / 2, hi - leave / 2];
+          const kept = keepSound(ba, bb, leave);
+          const options = kept?.cut ? [{ take: `the ${sec(kept.cut[1] - kept.cut[0])} s of quiet beside the sound (the sound stays)`, source: [fmt(kept.cut[0]), fmt(kept.cut[1])], exact: true, asset: s.assetId, kind: "pause", reason: `dead air beside ${sec(kept.sound[1] - kept.sound[0])} s of sound at speaking level, which stays` }] : [];
+          review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", speech: true, ...(kept ? { sounding: kept.sound } : {}), why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains${kept ? ` (${kept.sound[0]}–${kept.sound[1]} s, source)` : ""}: words the transcript missed or timed short, or a laugh, not a pause. Listen before cutting any of it${options.length ? "; the option cuts only the quiet beside it" : ""}.`, edges: [], ...(options.length ? { options } : {}) });
         } else if (!asked && voiceOf.size && L && R && gap < deadAir && vStart(R) - vEnd(L) >= deadAir && (() => {
           // Only a bed under speaking level all through (no word missed in it).
           for (let t = vEnd(L) + 0.02; t <= vStart(R) - 0.02 + 1e-9; t += q.step) if ((q.at(t) ?? 0) >= q.sound) return false;
