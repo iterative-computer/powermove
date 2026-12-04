@@ -19,8 +19,11 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 17;
+const VERSION: u32 = 19;
 const RATE: f64 = 16000.;
+/// A gap's sound read again with no words is no speech only when it runs on
+/// at least this long without a break (s): longer than a missed word.
+const NO_SPEECH_RUN: f64 = 1.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
 
@@ -324,16 +327,32 @@ pub fn reading(
             });
         }
     }
+    // Every word's edges out to its own sound, after the passes above
+    // re-timed some (w246: "comments" ended at 69.72 while its "s" sounds to
+    // 69.82, and the cut clipped it). Fillers placed on their hum keep it.
+    let by_sound: std::collections::HashSet<usize> = relocated
+        .iter()
+        .filter_map(|r| r["word"].as_u64().map(|i| i as usize))
+        .chain(heard_as.iter().filter_map(|h| h.word))
+        .collect();
+    // Only while the sound is voice, against this recording's own noise
+    // (w249: in a street at speaking level, level alone ran edges into it).
+    let mut resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, Some(&voiced), &|i| by_sound.contains(&i))
+        .into_iter()
+        .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
+        .collect();
     // A filler the speech model dropped (w248: most models write few "uh"s;
     // only some clips' transcripts carry them): a level, voiced hum in a gap
     // among the speech goes into the words as "uh", so a cut names it by
     // index like any filler. Indices read above move past the words put in.
-    // Before the edges go out to their sound: a neighbour's edge would
-    // otherwise reach over the hum and leave it no gap to be heard in.
+    // After the words' edges went out to their own sound (w248: before it,
+    // a word timed short left its own voiced tail in the gap, heard as a
+    // hum, and the filler cut took the end of "Earth."): only a hum apart
+    // from its neighbours' sound is a filler.
     let heard_words = p::heard_filler_words(&p::gaps(&words, levels, room, 0.15), &pcm, RATE);
     if !heard_words.is_empty() {
         let shift = |i: usize| i + heard_words.iter().filter(|h| h.start < words[i].start).count();
-        for v in lengthened.iter_mut().chain(relocated.iter_mut()) {
+        for v in lengthened.iter_mut().chain(relocated.iter_mut()).chain(resettled.iter_mut()) {
             if let Some(i) = v["word"].as_u64() {
                 v["word"] = json!(shift(i as usize));
             }
@@ -344,21 +363,6 @@ pub fn reading(
         words.extend(heard_words.iter().cloned());
         words.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
-    // Every word's edges out to its own sound, after the passes above
-    // re-timed some (w246: "comments" ended at 69.72 while its "s" sounds to
-    // 69.82, and the cut clipped it). Fillers placed on their hum keep it.
-    let by_sound: std::collections::HashSet<usize> = relocated
-        .iter()
-        .filter_map(|r| r["word"].as_u64().map(|i| i as usize))
-        .chain(heard_as.iter().filter_map(|h| h.word))
-        .chain((0..words.len()).filter(|&i| heard_words.iter().any(|h| h.start == words[i].start && h.end == words[i].end)))
-        .collect();
-    // Only while the sound is voice, against this recording's own noise
-    // (w249: in a street at speaking level, level alone ran edges into it).
-    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, Some(&voiced), &|i| by_sound.contains(&i))
-        .into_iter()
-        .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
-        .collect();
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
@@ -393,7 +397,13 @@ pub fn reading(
         let (Some(a), Some(b)) = (g.sound.runs.first(), g.sound.runs.last()) else {
             return false;
         };
-        transcript.timing == "word" && holes.iter().take(MOST_HOLES).any(|h| h.start <= a.start + 1e-6 && b.end <= h.end + 1e-6)
+        // A word the second reading still missed is under a second of sound;
+        // a bed or a held note under the gap runs on longer (w248: podcast-voa's
+        // "dollars", missed by both readings, was trimmed as no speech).
+        let longest = g.sound.runs.iter().map(|r| r.end - r.start).fold(0., f64::max);
+        transcript.timing == "word"
+            && longest >= NO_SPEECH_RUN
+            && holes.iter().take(MOST_HOLES).any(|h| h.start <= a.start + 1e-6 && b.end <= h.end + 1e-6)
     };
     let gaps: Vec<Value> = gaps
         .iter()

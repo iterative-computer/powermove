@@ -1468,10 +1468,10 @@ fn gap_hums(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<(usize, Run, f64, Optio
     out
 }
 /// A hum heard in a gap is a filler said there (rather than music or a room
-/// sound) when it sits among the speech: the gap is a hesitation's length,
-/// or the hum leans on a word and is the only sound in its gap.
+/// sound) when it sits among the speech: between two words, in a gap no
+/// longer than a hesitation (a music bed's onset after a line, a held note
+/// in a b-roll interlude, sit in longer ones).
 pub const HEARD_FILLER_GAP: f64 = 3.;
-pub const HEARD_FILLER_LEAN: f64 = 0.6;
 /// Fillers the speech model dropped (w248): a voiced, level hum in a gap
 /// between words, among the speech, as a word ("uh") at its sound, so a cut
 /// can name it by index like a filler the transcript wrote. `gaps` are the
@@ -1480,12 +1480,9 @@ pub const HEARD_FILLER_LEAN: f64 = 0.6;
 pub fn heard_filler_words(gaps: &[Gap], pcm: &[f32], rate: f64) -> Vec<Word> {
     let mut out: Vec<Word> = gap_hums(gaps, pcm, rate)
         .into_iter()
-        .filter(|(k, r, confidence, _)| {
+        .filter(|(k, _, confidence, _)| {
             let g = &gaps[*k];
-            let alone = g.sound.runs.len() == 1;
-            let leans = r.start - g.start <= HEARD_FILLER_LEAN || g.end - r.end <= HEARD_FILLER_LEAN;
-            let among = g.after_word.is_some() && g.before_word.is_some();
-            *confidence >= 0.5 && among && (g.end - g.start <= HEARD_FILLER_GAP || (alone && leans))
+            *confidence >= 0.5 && g.after_word.is_some() && g.before_word.is_some() && g.end - g.start <= HEARD_FILLER_GAP
         })
         .map(|(_, r, confidence, _)| Word {
             text: "uh".into(),
