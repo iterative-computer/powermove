@@ -57,9 +57,13 @@ fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     let Some(image) = CGBitmapContextCreateImage(Some(&context)) else {
         return vec![];
     };
-    let (Some(handler_class), Some(request_class)) = (
+    // Both detectors (w252: the rectangle detector alone missed burnt-in
+    // subtitles in most frames; the recognizer finds the lines it can read,
+    // the rectangle detector lines in any script).
+    let (Some(handler_class), Some(request_class), recognize_class) = (
         AnyClass::get(c"VNImageRequestHandler"),
         AnyClass::get(c"VNDetectTextRectanglesRequest"),
+        AnyClass::get(c"VNRecognizeTextRequest"),
     ) else {
         return vec![];
     };
@@ -75,27 +79,40 @@ fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
         let Some(request) = request else {
             return vec![];
         };
-        let requests = NSArray::from_retained_slice(&[request.clone()]);
+        let mut all = vec![request.clone()];
+        if let Some(class) = recognize_class {
+            let read: Option<Retained<AnyObject>> = objc2::msg_send![class, new];
+            if let Some(read) = read {
+                // Fast: where lines are, not every letter right.
+                let _: () = objc2::msg_send![&*read, setRecognitionLevel: 1isize];
+                let _: () = objc2::msg_send![&*read, setUsesLanguageCorrection: Bool::NO];
+                all.push(read);
+            }
+        }
+        let requests = NSArray::from_retained_slice(&all);
         let mut error: *mut AnyObject = std::ptr::null_mut();
         let ok: Bool = objc2::msg_send![&*handler, performRequests: &*requests, error: &mut error];
         if !ok.as_bool() {
             return vec![];
         }
-        let results: Option<Retained<NSArray<AnyObject>>> = objc2::msg_send![&*request, results];
-        let Some(results) = results else {
-            return vec![];
-        };
-        results
-            .iter()
-            .map(|t| {
-                // Normalized, origin at the bottom left.
-                let b: NSRect = objc2::msg_send![&*t, boundingBox];
-                let (x0, x1) = (b.origin.x, b.origin.x + b.size.width);
-                let (y0, y1) = (1. - (b.origin.y + b.size.height), 1. - b.origin.y);
-                [x0.clamp(0., 1.), y0.clamp(0., 1.), x1.clamp(0., 1.), y1.clamp(0., 1.)]
-            })
-            .filter(|r| r[2] > r[0] && r[3] > r[1])
-            .collect()
+        let mut out = vec![];
+        for request in &all {
+            let results: Option<Retained<NSArray<AnyObject>>> = objc2::msg_send![&**request, results];
+            let Some(results) = results else { continue };
+            out.extend(
+                results
+                    .iter()
+                    .map(|t| {
+                        // Normalized, origin at the bottom left.
+                        let b: NSRect = objc2::msg_send![&*t, boundingBox];
+                        let (x0, x1) = (b.origin.x, b.origin.x + b.size.width);
+                        let (y0, y1) = (1. - (b.origin.y + b.size.height), 1. - b.origin.y);
+                        [x0.clamp(0., 1.), y0.clamp(0., 1.), x1.clamp(0., 1.), y1.clamp(0., 1.)]
+                    })
+                    .filter(|r| r[2] > r[0] && r[3] > r[1]),
+            );
+        }
+        out
     }
 }
 

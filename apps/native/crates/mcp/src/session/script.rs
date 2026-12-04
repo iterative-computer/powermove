@@ -3544,6 +3544,68 @@ mod tests {
         assert_eq!(result(&off)["value"], Value::Null, "{off}");
     }
 
+    /// A limiter whose true peak runs `leak` dB over its ceiling (w252: a
+    /// sample-peak limiter let −0.4 dBTP through a −1 ceiling); `stuck`
+    /// keeps the true peak there whatever the gain.
+    struct Leaky {
+        inner: MeasuredEngine,
+        leak: f64,
+        stuck: bool,
+    }
+    impl crate::EngineHook for Leaky {
+        fn capture(&self, r: &crate::CaptureRequest) -> Result<Value> {
+            self.inner.capture(r)
+        }
+        fn resolve_media(&self, r: &crate::services::MediaRequest) -> Result<crate::media_tools::MediaSource> {
+            self.inner.resolve_media(r)
+        }
+        fn probe(&self, r: &crate::services::MediaRequest, m: &crate::media_tools::MediaSource) -> Result<crate::media_tools::Probe> {
+            self.inner.probe(r, m)
+        }
+        fn waveform(&self, r: &crate::media_tools::WaveformRequest) -> Result<crate::media_tools::Waveform> {
+            self.inner.waveform(r)
+        }
+        fn mix_loudness(&self, r: &crate::media_tools::MixLoudnessRequest) -> Result<crate::media_tools::MixLoudness> {
+            let mut m = self.inner.mix_loudness(r)?;
+            let comp = &r.request.snapshot.project;
+            let peak = -1.0 + 20.0 * comp["audioGain"].as_f64().unwrap_or(1.0).log10();
+            if let Some(c) = comp["audioLimit"].as_f64() {
+                m.true_peak_db = Some(if self.stuck { -1.0 + self.leak } else if peak > c { c + self.leak } else { peak });
+            }
+            Ok(m)
+        }
+    }
+
+    /// w252: mixLoudness({ maxTruePeakDb }) holds the ceiling as measured: a
+    /// limiter that lets the true peak past it gets the master gain lowered
+    /// under it, and one that can't be brought under is said, never
+    /// reported as reached.
+    #[test]
+    fn mix_loudness_honours_the_true_peak_ceiling_as_measured() {
+        let run = |stuck: bool| {
+            let (f, _) = talking();
+            f.host.lock().unwrap().engine = Some(Arc::new(Leaky { inner: MeasuredEngine(Mutex::default()), leak: 0.6, stuck }));
+            let mut session = f.session("project");
+            let placed = session.call(
+                "apply_commands",
+                json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                    "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+            );
+            assert_eq!(placed["isError"], false, "{placed}");
+            let ran = session.call(script::TOOL, json!({"script":"return await pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 });"}));
+            assert_eq!(ran["isError"], false, "{ran}");
+            result(&ran)["value"].clone()
+        };
+        let held = run(false);
+        assert!(held["truePeakDb"].as_f64().unwrap() <= -0.95, "{held}");
+        assert_eq!(held["ceiling"], json!({"asked": -1.0, "met": true}), "{held}");
+        assert!(held["limiter"].as_f64().unwrap() < -1.0, "the limiter's own ceiling came down: {held}");
+        let stuck = run(true);
+        assert_eq!(stuck["ceiling"]["met"], false, "{stuck}");
+        assert_eq!(stuck["reached"], false, "{stuck}");
+        assert!(stuck["note"].as_str().unwrap().contains("dBTP"), "{stuck}");
+    }
+
     /// A cut made by hand (split, trim, move) is recorded with its kind and
     /// reason, listed like any other, revised by recording it again, and
     /// restored.

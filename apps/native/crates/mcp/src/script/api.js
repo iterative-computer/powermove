@@ -485,6 +485,9 @@
 
   // Session-local tracking (best-effort through pm.state when room allows)
   // for duck base gains and music beds placed via pm.audio.bed.
+  // The reframe reads of this script, written to pm.state once at the end
+  // of the call that made them (each write is a host call).
+  const REFRAME = { memo: null, dirty: false };
   const safeStateGet = (k) => {
     try { return stateApi.get(k); } catch { return undefined; }
   };
@@ -845,13 +848,15 @@
       const details = new Map((pieces.length ? await getLayers(pieces.map((x) => x.id)) : []).map((d) => [d.id, d]));
       const texts = new Map();
       if (o.text !== false) {
+        const key = currentCompId();
         for (let k = 0; k < pieces.length; k += 6) {
           await Promise.all(pieces.slice(k, k + 6).map(async (x) => {
             const d = details.get(x.id);
             if (!d) return;
-            try { texts.set(x.id, await pieceText(x, d, comp.width, comp.height, o.cachedOnly === true)); } catch { /* no picture read: faces and insets only */ }
+            try { texts.set(x.id, await pieceText(x, d, comp.width, comp.height, o.cachedOnly === true, key)); } catch { /* no picture read: faces and insets only */ }
           }));
         }
+        flushReframe();
       }
       return pieces.map((x) => {
         const hit = pieceOf(cache, x), d = details.get(x.id);
@@ -1705,10 +1710,18 @@
       // −0.4 dBTP for a −1 ask): a true peak still over it comes down by the
       // master gain, and what is left is said, never passed off as met.
       let ceilingMet = tp() === null || tp() <= ceiling + 0.05;
-      for (let k = 0; !ceilingMet && k < 2 && measured.integratedLufs !== null; k++) {
+      for (let k = 0; !ceilingMet && k < 3 && measured.integratedLufs !== null; k++) {
         const over = tp() - ceiling + 0.1;
-        await one({ type: "set_composition", patch: { audioGain: Number((measured.audioGain * Math.pow(10, -over / 20)).toFixed(4)) } });
-        applied -= over;
+        // Into a limiter that is on, its own ceiling comes down by the
+        // overshoot (more gain into it would only be limited again); else
+        // the master gain does.
+        if (typeof limiter === "number" && mayLimit) {
+          limiter = Number(Math.max(-24, limiter - over).toFixed(2));
+          await one({ type: "set_composition", patch: { audioLimit: limiter } });
+        } else {
+          await one({ type: "set_composition", patch: { audioGain: Number((measured.audioGain * Math.pow(10, -over / 20)).toFixed(4)) } });
+          applied -= over;
+        }
         measured = await measureMix(o);
         ceilingMet = tp() === null || tp() <= ceiling + 0.05;
       }
@@ -2098,14 +2111,25 @@
     // footage and every graphic over it either wholly in frame or wholly out
     // (zoomed past the fill when that keeps it out), a pan followed with
     // keyframes; a punch-in is a fixed zoom on top of its shot's framing.
-    const REFRAME_MAX_ZOOM = 1.6, REFRAME_EYES = 0.34, REFRAME_TRACK = 0.18, REFRAME_STATE = "__reframe";
-    // A shot change: the picture's 8×8 grid changes this much between two
-    // frames a step apart (the same measure joins call a new shot).
-    const SHOT_STEP = 0.25, SHOT_CHANGE = 0.15;
-    const reframeState = () => { const v = safeStateGet(REFRAME_STATE); return isObj(v) ? v : { reads: [], shots: [], graphics: [], plans: [] }; };
+    const REFRAME_MAX_ZOOM = 1.75, REFRAME_EYES = 0.34, REFRAME_TRACK = 0.18, REFRAME_STATE = "__reframe";
+    // A shot change: between two frames a step apart the picture's 8×8
+    // grid changes in a spike, well over the steps either side (a camera
+    // change in the same room and light moves it about 0.1 against 0.001
+    // for a talking head; a pan rises over several steps, not one), or by
+    // SHOT_CHANGE whatever the neighbours.
+    const SHOT_STEP = 0.25, SHOT_CHANGE = 0.25, SHOT_SPIKE = 0.035, SHOT_OVER = 4;
+    const reframeState = () => {
+      if (!REFRAME.memo) { const v = safeStateGet(REFRAME_STATE); REFRAME.memo = isObj(v) ? v : { reads: [], shots: [], graphics: [], plans: [] }; }
+      return REFRAME.memo;
+    };
     const keepReframe = (st) => {
       st.reads = st.reads.slice(-160); st.shots = st.shots.slice(-24); st.graphics = st.graphics.slice(-12); st.plans = st.plans.slice(-400);
-      safeStateSet(REFRAME_STATE, st);
+      REFRAME.memo = st;
+      REFRAME.dirty = true;
+    };
+    const flushReframe = () => {
+      if (REFRAME.dirty && REFRAME.memo) safeStateSet(REFRAME_STATE, REFRAME.memo);
+      REFRAME.dirty = false;
     };
     // Shot boundaries (source seconds) inside [a, b]: the programme's own
     // when pm.media.structure gives them, else where the picture changes
@@ -2126,14 +2150,20 @@
         cuts = [];
         const steps = [];
         for (let t = Math.max(0, a); t + SHOT_STEP <= b + 1e-6; t += SHOT_STEP) steps.push([Number(t.toFixed(3)), Number((t + SHOT_STEP).toFixed(3))]);
-        const changed = [];
+        const changes = [];
         for (let k = 0; k < steps.length; k += 64) {
           const part = steps.slice(k, k + 64);
           try {
             const r = await parallel("sample_media_frames", { assetId: asset, compare: part });
-            (r.compare ?? []).forEach((c, i) => { if (c.change >= SHOT_CHANGE) changed.push(part[i]); });
+            (r.compare ?? []).forEach((c) => changes.push(c.change));
           } catch { break; }
         }
+        const changed = steps.filter((_, i) => {
+          const c = changes[i];
+          if (typeof c !== "number") return false;
+          const side = Math.max(changes[i - 1] ?? 0, changes[i + 1] ?? 0, 0.002);
+          return c >= SHOT_CHANGE || (c >= SHOT_SPIKE && c >= SHOT_OVER * side);
+        });
         // Each changed step to its frame: the pair of neighbouring frames
         // that changes most.
         const f = 1 / (fps || 25);
@@ -2174,18 +2204,32 @@
     };
     // Graphics over the whole media (a logo, a tag's icon): read across its
     // length, where the picture changes most.
-    const mediaGraphics = async (asset) => {
+    // Also the bands where its text changes frame to frame across its
+    // length (subtitles): a short shot that sampled one cue still knows a
+    // line there can run wider (`bands`, [y0, y1]).
+    const mediaGraphics = async (asset, o = {}) => {
       const st = reframeState();
-      const hit = st.graphics.find((g) => g.asset === asset);
-      if (hit) return hit.boxes;
-      const dur = media().find((m) => m.id === asset)?.duration ?? null;
-      let boxes = [];
-      if (dur) {
-        try { boxes = (await parallel("sample_media_frames", { assetId: asset, count: 8, start: 0, end: dur, layout: true, quality: "medium" })).graphics ?? []; } catch { boxes = []; }
+      let hit = st.graphics.find((g) => g.asset === asset);
+      if (!hit) {
+        const dur = media().find((m) => m.id === asset)?.duration ?? null;
+        let boxes = [], bands = [];
+        if (dur) {
+          try {
+            // Sixteen frames across its length, in two reads.
+            const step = dur / 16;
+            const reads = await Promise.all([0, 1].map((k) => parallel("sample_media_frames", { assetId: asset, times: Array.from({ length: 8 }, (_, i) => Number(((2 * i + k + 0.5) * step).toFixed(3))), layout: true, quality: "medium" })));
+            boxes = reads[0].graphics ?? [];
+            const frames = reads.flatMap((r) => r.frames ?? []).map((f) => ({ t: f.source, faces: f.faces ?? [], text: f.text ?? [] }));
+            // A band read from one-line cues reaches a line higher for a
+            // two-line one.
+            bands = textPlaces(frames, frames.flatMap((f) => f.faces)).filter((p) => p.changing).map((p) => { const h = p.box[3] - p.box[1]; return [Math.max(0, p.box[1] - (h < 0.08 ? h : 0)), p.box[3]]; });
+          } catch { boxes = []; }
+        }
+        hit = { asset, boxes, bands };
+        st.graphics.push(hit);
+        keepReframe(st);
       }
-      st.graphics.push({ asset, boxes });
-      keepReframe(st);
-      return boxes;
+      return o.bands ? hit.bands ?? [] : hit.boxes;
     };
     const area = (r) => Math.max(0, r[2] - r[0]) * Math.max(0, r[3] - r[1]);
     const meet = (p, q) => [Math.max(p[0], q[0]), Math.max(p[1], q[1]), Math.min(p[2], q[2]), Math.min(p[3], q[3])];
@@ -2203,8 +2247,8 @@
           const ov = Math.min(x.box[3], r[3]) - Math.max(x.box[1], r[1]);
           return ov > 0.5 * Math.min(hgt, x.box[3] - x.box[1]) && r[0] < x.box[2] + 0.05 && x.box[0] < r[2] + 0.05;
         });
-        if (p) { p.box = [Math.min(p.box[0], r[0]), Math.min(p.box[1], r[1]), Math.max(p.box[2], r[2]), Math.max(p.box[3], r[3])]; p.seen.add(f.t); }
-        else places.push({ box: [...r], seen: new Set([f.t]) });
+        if (p) { p.box = [Math.min(p.box[0], r[0]), Math.min(p.box[1], r[1]), Math.max(p.box[2], r[2]), Math.max(p.box[3], r[3])]; p.seen.add(f.t); const e = p.ext.get(f.t); p.ext.set(f.t, e ? [Math.min(e[0], r[0]), Math.max(e[1], r[2])] : [r[0], r[2]]); }
+        else places.push({ box: [...r], seen: new Set([f.t]), ext: new Map([[f.t, [r[0], r[2]]]]) });
       }
       // Lines stacked one over the other (two subtitle lines, a banner's
       // name and title) are one block.
@@ -2216,9 +2260,17 @@
           const lh = Math.max(p[3] - p[1], q[3] - q[1]);
           const gapY = Math.max(q[1] - p[3], p[1] - q[3]);
           const ovX = Math.min(p[2], q[2]) - Math.max(p[0], q[0]);
-          if (gapY < 0.8 * lh && ovX > 0.3 * Math.min(p[2] - p[0], q[2] - q[0])) {
+          const both = [...places[i].seen].filter((t) => places[j].seen.has(t)).length;
+          const either = new Set([...places[i].seen, ...places[j].seen]).size;
+          // Lines of one block: stacked in the same frames, or set on one
+          // alignment (subtitle lines share their centre whatever the cue;
+          // a banner's lines their left edge), not a banner that shows over
+          // the subtitles for a while.
+          const aligned = Math.abs((p[0] + p[2]) / 2 - (q[0] + q[2]) / 2) < 0.06 || Math.abs(p[0] - q[0]) < 0.025 || Math.abs(p[2] - q[2]) < 0.025;
+          if (gapY < 0.8 * lh && ovX > 0.3 * Math.min(p[2] - p[0], q[2] - q[0]) && (both >= 0.8 * either || aligned)) {
             places[i].box = [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[2], q[2]), Math.max(p[3], q[3])];
             for (const t of places[j].seen) places[i].seen.add(t);
+            for (const [t, e] of places[j].ext) { const m = places[i].ext.get(t); places[i].ext.set(t, m ? [Math.min(m[0], e[0]), Math.max(m[1], e[1])] : e); }
             places.splice(j, 1);
             merged = true;
           }
@@ -2227,8 +2279,60 @@
       return places.map((p) => {
         const lh = Math.min(0.08, p.box[3] - p.box[1]);
         const pad = Math.min(0.03, lh * 0.35);
-        return { box: [Math.max(0, p.box[0] - pad), Math.max(0, p.box[1] - pad), Math.min(1, p.box[2] + pad), Math.min(1, p.box[3] + pad)], share: p.seen.size / Math.max(1, frames.length) };
+        // Text whose lines change width frame to frame (subtitles: each cue
+        // its own length) can run wider in a frame never sampled (w252: a
+        // longer cue showed at a reel's edge): it is taken to run the
+        // frame's width, so a framing keeps it out by its height.
+        // The block's extent frame by frame (a banner's lines differ in
+        // width, but the banner is the same every frame).
+        const exts = [...p.ext.values()], ws = exts.map((e) => e[1] - e[0]), xs = exts.map((e) => e[0]);
+        // Captions sit by the frame's top or bottom; text in the picture
+        // (a badge, a shirt) that jitters isn't taken for them.
+        const cy = (p.box[1] + p.box[3]) / 2;
+        const changing = ws.length >= 2 && (cy > 0.65 || cy < 0.25) && (Math.max(...ws) - Math.min(...ws) > 0.02 || Math.max(...xs) - Math.min(...xs) > 0.008);
+        const box = changing ? [0, p.box[1], 1, p.box[3]] : p.box;
+        return { box: [Math.max(0, box[0] - pad), Math.max(0, box[1] - pad), Math.min(1, box[2] + pad), Math.min(1, box[3] + pad)], share: p.seen.size / Math.max(1, frames.length), ...(changing ? { changing: true } : {}) };
       });
+    };
+    // A text box in a subtitle band [y0, y1], or a line's height over it.
+    const nearBand = (box, [y0, y1]) => box[3] > y0 - (box[3] - box[1]) && box[1] < y1;
+    // Whether each frame shows a place's text.
+    const presenceOf = (frames, place) => frames.map((f) => f.text.some((r) => area(meet(r, place.box)) > 0.4 * area(r)));
+    // Where text that comes and goes inside a shot (a name banner over the
+    // subtitles) comes on or goes off, so each stretch is framed for what
+    // it shows: each change between two sampled frames is narrowed twice
+    // by reading frames between them, and kept only when the text stays on
+    // (or off) from there (a subtitle's gap between cues flickers: no
+    // change). Source seconds; none closer than a second to the edges.
+    const textBoundaries = async (asset, a, b) => {
+      if (b - a < 3) return [];
+      const read = await pictureRead(asset, a, b, 8);
+      const frames = [...read.frames].sort((x, y) => x.t - y.t);
+      const bands = await mediaGraphics(asset, { bands: true });
+      // Subtitles come and go cue by cue: they never change the framing.
+      const places = textPlaces(frames, frames.flatMap((f) => f.faces)).filter((p) => p.share >= 0.1 && p.share <= 0.85 && !p.changing && !bands.some((b) => nearBand(p.box, b)));
+      const out = [];
+      for (const place of places) {
+        const pres = presenceOf(frames, place);
+        for (let i = 0; i + 1 < frames.length; i++) {
+          if (pres[i] === pres[i + 1]) continue;
+          let [lo, hi] = [frames[i].t, frames[i + 1].t];
+          const from = pres[i];
+          let ok = true;
+          for (let round = 0; round < 2 && ok; round++) {
+            const r = await pictureRead(asset, lo, hi, 6);
+            const fr = [...r.frames].sort((x, y) => x.t - y.t);
+            const pp = presenceOf(fr, place);
+            const seq = [from, ...pp, !from];
+            if (seq.slice(1).filter((v, k) => v !== seq[k]).length > 1) { ok = false; break; }
+            const k = pp.findIndex((v) => v !== from);
+            if (k < 0) lo = fr[fr.length - 1]?.t ?? lo;
+            else { if (k > 0) lo = fr[k - 1].t; hi = fr[k].t; }
+          }
+          if (ok) out.push(Number(((lo + hi) / 2).toFixed(3)));
+        }
+      }
+      return [...new Set(out)].sort((x, y) => x - y).filter((t, k, all) => t > a + 1 && t < b - 1 && (k === 0 || t - all[k - 1] > 0.5));
     };
     // The face a shot is about: the one that is biggest across its frames
     // (present more often breaks ties), per frame where it is.
@@ -2257,7 +2361,7 @@
         const vs = cvFixed !== undefined ? [Math.min(1 - ch / 2, Math.max(ch / 2, cvFixed))] : ch >= 1 - 1e-9 ? [0.5] : Array.from({ length: 25 }, (_, i) => ch / 2 + ((1 - ch) * i) / 24);
         for (const cu of us) for (const cv of vs) {
           const win = [cu - cw / 2, cv - ch / 2, cu + cw / 2, cv + ch / 2];
-          let cost = 0.9 * (z - 1);
+          let cost = 0.9 * (z - 1), headIn = true;
           const cuts = [];
           for (const k of keep) {
             const inside = area(meet(k.box, win));
@@ -2274,11 +2378,16 @@
             const fx = (face[0] + face[2]) / 2, eyes = face[1] + 0.42 * (face[3] - face[1]);
             const ex = (fx - cu) / cw, ey = (eyes - win[1]) / ch - REFRAME_EYES;
             cost += 4 * ex * ex + 3 * ey * ey;
-            // The whole face in frame.
+            // The whole face in frame, and the head around it (hair, chin:
+            // w252's close-ups cut the top of the head).
             const fin = area(meet(face, win)) / Math.max(1e-9, area(face));
             if (fin < 0.999) cost += 30 * (1 - fin) + 2;
+            const fw = face[2] - face[0], fh = face[3] - face[1];
+            const head = [Math.max(0, face[0] - 0.2 * fw), Math.max(0, face[1] - 0.8 * fh), Math.min(1, face[2] + 0.2 * fw), Math.min(1, face[3] + 0.15 * fh)];
+            headIn = area(meet(head, win)) >= 0.995 * area(head);
+            if (!headIn) cost += 8 * (1 - area(meet(head, win)) / Math.max(1e-9, area(head))) + 1;
           } else cost += 0.5 * ((cu - (prefer?.[0] ?? 0.5)) / cw) ** 2;
-          if (!best || cost < best.cost - 1e-9) best = { cost, zoom: z, scale: s, cu, cv, cw, ch, cuts };
+          if (!best || cost < best.cost - 1e-9) best = { cost, zoom: z, scale: s, cu, cv, cw, ch, cuts, headIn };
         }
       }
       return best;
@@ -2294,7 +2403,14 @@
       const read = await pictureRead(asset, a, b, b - a > 4 ? 8 : b - a > 1.5 ? 6 : 3);
       const track = subjectTrack(read.frames);
       const faces = read.frames.flatMap((f) => f.faces);
-      const places = textPlaces(read.frames, faces);
+      const bands = await mediaGraphics(asset, { bands: true });
+      // The media's subtitles can show in any shot (w252: a shot whose
+      // frames read none of them played one): each band where its text
+      // changes is there in every shot, the frame's width, and a line in it
+      // or just over it runs the frame's width too.
+      const places = textPlaces(read.frames, faces).map((p) => (!p.changing && bands.some((b) => nearBand(p.box, b))
+        ? { ...p, box: [0, p.box[1], 1, p.box[3]], changing: true } : p));
+      for (const [y0, y1] of bands) if (!places.some((p) => p.changing && p.box[1] <= y0 + 1e-3 && p.box[3] >= y1 - 1e-3)) places.push({ box: [0, y0, 1, y1], share: 1, changing: true, band: true });
       const graphics = [];
       for (const g of [...read.graphics, ...extraGraphics]) {
         if (places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
@@ -2322,7 +2438,11 @@
     // Frame video clips per shot (see pm.reframe.clips). `levels`: a zoom
     // per piece id (a punch-in, 1.12) laid on its shot's framing.
     const reframeClips = async (ids, o = {}) => {
+      try { return await reframeClipsNow(ids, o); } finally { flushReframe(); }
+    };
+    const reframeClipsNow = async (ids, o = {}) => {
       const comp = openComp() ?? fail("No composition is open.");
+      const compKey = currentCompId();
       const [W, H] = [comp.width, comp.height];
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       let all = strips();
@@ -2336,19 +2456,59 @@
           const sx = d.properties.find((p) => p.path === "scale.x")?.value;
           const fill = fillScale(d.content ?? {}, W, H);
           const st = reframeState();
-          const plan = st.plans.find((p) => p.comp === currentCompId() && p.id === d.id);
+          const plan = st.plans.find((p) => p.comp === compKey && p.id === d.id);
           const base = plan?.base ?? fill;
-          if (typeof sx === "number" && sx > base * 1.015) levels.set(d.id, Number((sx / base).toFixed(3)));
+          // At most one punch-in's worth (w252: pieces came in punched twice,
+          // 1.12², from tighten and a held cut's settling).
+          if (typeof sx === "number" && sx > base * 1.015) levels.set(d.id, Number(Math.min(1.15, sx / base).toFixed(3)));
         }
       }
       const report = [], split = [];
+      let textSplits = 0;
       const plans = new Map();
       const targets = new Set(pieces.map((x) => x.id));
       for (const asset of [...new Set(pieces.map((x) => x.assetId))]) {
         const mine = pieces.filter((x) => x.assetId === asset);
         const a = Math.min(...mine.map((x) => x.sourceIn)), b = Math.max(...mine.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
-        const cuts = o.shots === false ? [] : Array.isArray(o.shots) ? o.shots : await shotsIn(asset, Math.max(0, a - 0.3), b + 0.3, fps);
+        const shotCuts = o.shots === false ? [] : Array.isArray(o.shots) ? o.shots : await shotsIn(asset, Math.max(0, a - 0.3), b + 0.3, fps);
+        // Each shot also changes framing where text that comes and goes
+        // (a name banner) comes on or goes off.
+        const textCuts = [];
+        if (o.text !== false) {
+          const edges = [Math.max(0, a - 0.3), ...shotCuts, b + 0.3];
+          for (let i = 0; i + 1 < edges.length; i++) {
+            if (!mine.some((x) => x.sourceIn < edges[i + 1] && (x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)) > edges[i])) continue;
+            textCuts.push(...(await textBoundaries(asset, edges[i], edges[i + 1])));
+          }
+        }
         const over = o.graphics === false ? [] : await mediaGraphics(asset);
+        const [d0] = await getLayers([mine[0].id]);
+        const [vw, vh] = pictureSize(d0.content ?? {}, W, H);
+        const [lo0, hi0] = [Math.max(0, a - 0.3), b + 0.3];
+        const planOf = async (sa, sb) => {
+          const [x, y] = [Math.max(sa, lo0), Math.min(sb, hi0)];
+          const key = `${asset}|${x.toFixed(3)}|${y.toFixed(3)}`;
+          if (!plans.has(key)) plans.set(key, await shotPlan(asset, x, y, W, H, vw, vh, over));
+          return plans.get(key);
+        };
+        // A text change splits only where the two sides need framing that
+        // differs (a one-line subtitle cue after a two-line one doesn't).
+        const near = (p, q) => !p?.base || !q?.base || (Math.abs(p.base.zoom - q.base.zoom) <= 0.06 && Math.abs(p.base.cu - q.base.cu) <= 0.03 && Math.abs(p.base.cv - q.base.cv) <= 0.03);
+        const keptText = [];
+        {
+          const edges = [lo0, ...shotCuts.filter((t) => t > lo0 && t < hi0), hi0];
+          for (let i = 0; i + 1 < edges.length; i++) {
+            const es = [edges[i], ...textCuts.filter((t) => t > edges[i] && t < edges[i + 1]), edges[i + 1]];
+            let k = 1;
+            while (k < es.length - 1) {
+              if (near(await planOf(es[k - 1], es[k]), await planOf(es[k], es[k + 1]))) es.splice(k, 1);
+              else k++;
+            }
+            keptText.push(...es.slice(1, -1));
+          }
+        }
+        const cuts = [...shotCuts, ...keptText].sort((x, y) => x - y);
+        textSplits += keptText.length;
         // Pieces that cross a shot change are split there (a camera change
         // is a cut in the footage; each side gets its own framing).
         for (const x of mine) {
@@ -2366,22 +2526,13 @@
             } catch { /* a piece too short to split: framed by its middle */ }
           }
         }
-        const bounds = [Math.max(0, a - 0.3), ...cuts, b + 0.3];
+        const bounds = [lo0, ...cuts.filter((t) => t > lo0 && t < hi0), hi0];
         all = strips();
         const now = all.filter((x) => targets.has(x.id) && x.assetId === asset && typeof x.sourceIn === "number");
-        const vSize = new Map();
         for (const x of now) {
           const speed = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * speed, mid = (x.sourceIn + out) / 2;
-          const k = bounds.findIndex((t, i) => i + 1 < bounds.length && mid >= t && mid < bounds[i + 1]);
-          const [sa, sb] = [bounds[Math.max(0, k)], bounds[Math.max(0, k) + 1] ?? out];
-          const key = `${asset}|${sa.toFixed(3)}`;
-          if (!vSize.has(asset)) {
-            const [d] = await getLayers([x.id]);
-            vSize.set(asset, pictureSize(d.content ?? {}, W, H));
-          }
-          const [vw, vh] = vSize.get(asset);
-          if (!plans.has(key)) plans.set(key, await shotPlan(asset, Math.max(sa, a - 0.3), Math.min(sb, b + 0.3), W, H, vw, vh, over));
-          const plan = plans.get(key);
+          const k = Math.max(0, bounds.findIndex((t, i) => i + 1 < bounds.length && mid >= t && mid < bounds[i + 1]));
+          const plan = await planOf(bounds[k], bounds[k + 1] ?? out);
           if (!plan.base) continue;
           let level = levels.get(x.id) ?? 1;
           let win = plan.base;
@@ -2390,7 +2541,7 @@
             const punched = solveWindow({ W, H, vw, vh, face: plan.face, places: plan.places, graphics: plan.graphics, zoom: z });
             // A punch-in that would cut text or a graphic the shot's framing
             // keeps whole isn't made (the piece keeps its shot's framing).
-            if (punched && punched.cuts.length <= plan.base.cuts.length) win = punched; else level = 1;
+            if (punched && punched.cuts.length <= plan.base.cuts.length && (punched.headIn || !plan.base.headIn)) win = punched; else level = 1;
           }
           const tf = windowTransform(win, W, H, vw, vh);
           const commands = [
@@ -2415,8 +2566,8 @@
           }
           await edit(commands, "Reframe");
           const st = reframeState();
-          st.plans = st.plans.filter((p) => !(p.comp === currentCompId() && p.id === x.id));
-          st.plans.push({ comp: currentCompId(), id: x.id, asset, shot: plan.span, base: Number((100 * plan.base.scale).toFixed(3)), level, places: plan.places.map((p) => p.box), graphics: plan.graphics });
+          st.plans = st.plans.filter((p) => !(p.comp === compKey && p.id === x.id));
+          st.plans.push({ comp: compKey, id: x.id, asset, shot: plan.span, base: Number((100 * plan.base.scale).toFixed(3)), level, places: plan.places.map((p) => p.box), graphics: plan.graphics });
           keepReframe(st);
           const kept = (k) => (win.cuts.includes(k) ? "cut" : area(meet(k, [win.cu - win.cw / 2, win.cv - win.ch / 2, win.cu + win.cw / 2, win.cv + win.ch / 2])) > 1e-9 ? "in" : "out");
           report.push({ id: x.id, at: Number(x.from.toFixed(3)), source: [Number(x.sourceIn.toFixed(3)), Number(out.toFixed(3))], shot: plan.span.map((t) => Number(t.toFixed(3))),
@@ -2440,18 +2591,19 @@
         await edit([{ type: "set_transition", layer: p.id, edge: "out", transition: null }, ...(isObj(q?.transitions?.in) ? [{ type: "set_transition", layer: q.id, edge: "in", transition: null }] : [])], "Reframe: a cut where the framing changes");
         cleared.push(Number(vids[i + 1].from.toFixed(3)));
       }
+      const used = new Set(report.map((r) => r.shot.join("|"))).size;
       const textOut = report.reduce((n, r) => n + r.text.filter((x) => x === "out").length, 0), textIn = report.reduce((n, r) => n + r.text.filter((x) => x === "in").length, 0);
       const textCut = report.reduce((n, r) => n + r.text.filter((x) => x === "cut").length + r.graphics.filter((x) => x === "cut").length, 0);
       return {
-        pieces: report, shots: plans.size, ...(split.length ? { split } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}),
-        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${plans.size} shot${plans.size === 1 ? "" : "s"}${split.length ? ` (${split.length} split at a camera change)` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}.`,
+        pieces: report, shots: used, ...(split.length ? { split } : {}), ...(textSplits ? { textChanges: textSplits } : {}), ...(cleared.length ? { dissolvesToCuts: cleared } : {}),
+        summary: `${report.length} piece${report.length === 1 ? "" : "s"} framed over ${used} shot${used === 1 ? "" : "s"}${textSplits ? ` (${textSplits} where text came on or went off)` : ""}${split.length ? `, ${split.length} split at a camera or text change` : ""}; drawn-in text ${textOut} kept out, ${textIn} kept whole${textCut ? `, ${textCut} could not be kept whole or out` : ""}${report.some((r) => r.follow) ? `; ${report.filter((r) => r.follow).length} follow a moving face` : ""}${cleared.length ? `; ${cleared.length} dissolve${cleared.length === 1 ? "" : "s"} made a cut where the framing changes` : ""}.`,
       };
     };
     // Drawn-in text and graphics a piece shows, in composition pixels (what
     // captions keep clear of): the reframe plan's, else read from its frames.
-    const pieceText = async (x, d, W, H, noRead = false) => {
+    const pieceText = async (x, d, W, H, noRead = false, compKey = currentCompId()) => {
       const st = reframeState();
-      const plan = st.plans.find((p) => p.comp === currentCompId() && p.id === x.id);
+      const plan = st.plans.find((p) => p.comp === compKey && p.id === x.id);
       let boxes = plan ? [...plan.places, ...plan.graphics] : null;
       if (!boxes && noRead) {
         const out = x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1);
@@ -5978,9 +6130,11 @@
             const track = subjectTrack(read.frames);
             const faces = read.frames.flatMap((f) => f.faces);
             const r3 = (x) => Number(x.toFixed(3));
-            shots.push({ start: r3(bounds[i]), end: r3(bounds[i + 1]), faces: read.frames.map((f) => ({ t: r3(f.t), faces: f.faces })), subject: track.map((x) => ({ t: r3(x.t), face: x.r })),
+            const changes = await textBoundaries(asset, bounds[i], bounds[i + 1]);
+            shots.push({ start: r3(bounds[i]), end: r3(bounds[i + 1]), ...(changes.length ? { textChanges: changes } : {}), faces: read.frames.map((f) => ({ t: r3(f.t), faces: f.faces })), subject: track.map((x) => ({ t: r3(x.t), face: x.r })),
               text: textPlaces(read.frames, faces).map((p) => ({ box: p.box.map(r3), share: Number(p.share.toFixed(2)) })), graphics: read.graphics });
           }
+          flushReframe();
           return { asset, range: [a, b], cuts, graphics, shots };
         },
       },
@@ -6004,8 +6158,8 @@
           // Framed per shot (pm.reframe.clips, w252): the punch-ins go on each
           // piece's own shot framing, not one wide framing for the media.
           {
-            const st = reframeState();
-            const planned = vids.filter((x) => st.plans.some((q) => q.comp === currentCompId() && q.id === x.id));
+            const st = reframeState(), here = currentCompId();
+            const planned = vids.filter((x) => st.plans.some((q) => q.comp === here && q.id === x.id));
             if (planned.length && planned.length * 2 >= vids.length) {
               const levels = new Map();
               const punched = [], wide = [];
@@ -6016,7 +6170,7 @@
                   const [a, b] = [mine[i - 1], mine[i]];
                   const butts = a && Math.abs(b.from - a.end) < 1.5 / fps;
                   const shot = a && (shots.some((t) => t > a.sourceOut - 1 / fps && t < b.sourceIn + 1 / fps)
-                    || JSON.stringify(st.plans.find((q) => q.comp === currentCompId() && q.id === a.id)?.shot) !== JSON.stringify(st.plans.find((q) => q.comp === currentCompId() && q.id === b.id)?.shot));
+                    || JSON.stringify(st.plans.find((q) => q.comp === here && q.id === a.id)?.shot) !== JSON.stringify(st.plans.find((q) => q.comp === here && q.id === b.id)?.shot));
                   level = butts && !shot ? 1 - level : 0;
                   levels.set(b.id, level ? k : 1);
                   (level ? punched : wide).push(b.id);
@@ -6673,6 +6827,11 @@
           if (o.follow === "centre") return;
           const l = strips().find((x) => x.id === clip);
           if (l?.type !== "video" || !l.assetId) return;
+          // A picture the frame's own shape fills exactly: centred is all.
+          const c = openComp();
+          const [d] = await getLayers([clip]);
+          const [vw, vh] = pictureSize(d.content ?? {}, c.width, c.height);
+          if (Math.abs(vw / vh - c.width / c.height) <= 0.01 * (c.width / c.height)) return;
           return await reframeClips([clip], o);
         },
         select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
