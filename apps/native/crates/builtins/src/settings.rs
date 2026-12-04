@@ -1745,6 +1745,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
             pm_agents::inference::grouped(billing["usage"]["inference"].as_u64().unwrap_or(0)),
             pm_agents::inference::grouped(transcription)
         ));
+        daily["reading"] = json!(true);
     }
     rows.push(daily);
     if out && let Some(upgrade) = billing["upgrade"].as_object() {

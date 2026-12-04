@@ -1229,7 +1229,9 @@ impl WelcomeView {
             controls = controls.child(self.steps(&kit, sliding.then(|| self.time())));
         }
         if let Some(segments) = &frame.segments {
-            controls = controls.child(self.segments(segments, window, cx));
+            // Centred in the column, as the title and the line over it.
+            let control = self.segments(segments, window, cx);
+            controls = controls.child(div().w_full().flex().justify_center().child(control));
         }
         if !frame.choices.is_empty() {
             controls = controls.child(if frame.tiles {

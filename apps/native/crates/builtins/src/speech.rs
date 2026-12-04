@@ -350,7 +350,10 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
     } else {
         "Download a model below to transcribe clips with speech as you import them."
     }});
-    vec![
+    // Cloud | Local leads: it decides what the rest of the page is for.
+    source_rows(status, plan)
+        .into_iter()
+        .chain([
         on_import,
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
@@ -365,11 +368,9 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             } else {
                 "Transcription runs on this Mac and your audio is never uploaded."
             }}),
-    ]
-    .into_iter()
-    .chain(source_rows(status, plan))
-    .chain(cloud_rows(cloud))
-    .collect()
+        ])
+        .chain(cloud_rows(cloud))
+        .collect()
 }
 /// The source the store has (`status.source`).
 fn source_of(status: &Value) -> pm_transcribe::store::Source {
@@ -390,22 +391,28 @@ pub(crate) fn local_in_use(status: &Value) -> bool {
 /// Buy Aerolite on Free (Checkout, as Settings › Account's).
 fn source_rows(status: &Value, plan: Plan) -> Vec<Value> {
     let segment = source_of(status).segment(plan.aerolite);
-    let detail = match (note_now(), segment) {
-        (Some(note), _) => note,
+    // A fallback's quiet note stays in view; otherwise the line is for
+    // VoiceOver.
+    let note = note_now();
+    let detail = match (&note, segment) {
+        (Some(note), _) => note.clone(),
         (None, "cloud") => CLOUD_LINE.to_owned(),
         (None, _) => "Runs on this Mac. Your audio is never uploaded.".to_owned(),
     };
-    let choice = json!({"id":"speech.source","section":"transcription","group":"Source",
+    let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
         "label":"Transcribe With","control":"choice","value":segment,
         "options":[{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}],"detail":detail});
+    if note.is_some() {
+        choice["reading"] = json!(true);
+    }
     let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
     let offer = if plan.aerolite {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
-            "label":name,"control":"status","value":"Included with Aerolite","detail":CLOUD_LINE})
+            "label":name,"control":"status","value":"Included with Aerolite","detail":CLOUD_LINE,"reading":true})
     } else {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
             "label":name,"control":"action","action":"speech.buy","actionLabel":"Buy Aerolite",
-            "detail":CLOUD_LINE})
+            "detail":CLOUD_LINE,"reading":true})
     };
     vec![choice, offer]
 }
@@ -493,8 +500,11 @@ mod tests {
                 .starts_with("Download a model")
         );
     }
+    /// The page's rows after Cloud | Local and Powermove Cloud's.
     fn rows_of(status: &Value) -> Vec<Value> {
-        rows(status)
+        let rows = rows(status);
+        assert_eq!((rows[0]["id"].as_str(), rows[1]["id"].as_str()), (Some("speech.source"), Some("speech.powermove")));
+        rows[2..].to_vec()
     }
     #[test]
     fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {

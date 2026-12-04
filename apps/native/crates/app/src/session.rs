@@ -5980,6 +5980,11 @@ impl Controller {
                 self.builtins.settings_page = Some("account".into());
                 self.show_builtin("settings", window, cx);
             }
+            // Settings › Transcription (Cloud | Local).
+            "transcriptionSettings" => {
+                self.builtins.settings_page = Some("transcription".into());
+                self.show_builtin("settings", window, cx);
+            }
             // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).
             "keyboardShortcuts" => {
                 self.builtins.settings_page = Some("shortcuts".into());
