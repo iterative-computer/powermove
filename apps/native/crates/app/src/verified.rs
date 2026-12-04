@@ -445,8 +445,12 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
                 "expected": c.text}));
         }
     }
-    // Heard words no cue shows: a run long enough to read.
-    let mut shown = vec![false; heard.len()];
+    // Heard words with no caption up while said: a run long enough to read.
+    // A word said under a cue is captioned, whatever the cue's words (w262:
+    // subtitles in another language match no heard word, and a long run
+    // whose middle fell between two cues was called uncaptioned).
+    let covered = |t: f64| cues.iter().any(|c| c.start <= t && t < c.end);
+    let mut shown: Vec<bool> = heard.iter().map(|w| covered((w.start + w.end) / 2.)).collect();
     for h in matched.iter().flatten() {
         shown[*h] = true;
     }
@@ -460,10 +464,8 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         while e + 1 < heard.len() && !shown[e + 1] {
             e += 1;
         }
-        let covered = |t: f64| cues.iter().any(|c| c.start <= t && t < c.end);
         let words: Vec<&str> = heard[k..=e].iter().map(|w| w.text.trim()).filter(|t| !pm_transcribe::perception::is_filler(t)).collect();
-        let mid = (heard[k].start + heard[e].end) / 2.;
-        if heard[e].end - heard[k].start >= UNCAPTIONED && words.len() >= 2 && !covered(mid) {
+        if heard[e].end - heard[k].start >= UNCAPTIONED && words.len() >= 2 {
             findings.push(json!({"kind": "caption-missing", "rank": "blocking", "time": r2(heard[k].start),
                 "message": format!("“{}” is said at {:.2}–{:.2} s in the file with no caption.", words.join(" "), r2(heard[k].start), r2(heard[e].end)),
                 "expected": words.join(" ")}));
@@ -799,6 +801,18 @@ mod tests {
         // In sync within a fifth of a second: nothing.
         let good = [cue("1 million views,", 2.3, 3.6, &[("1", 2.32), ("million", 2.55), ("views,", 2.85)])];
         assert!(judge_cue_timing(&good, &heard[3..6], 30.).is_empty());
+    }
+    #[test]
+    fn subtitles_in_another_language_caption_the_speech_under_them() {
+        let cue = |text: &str, start: f64, end: f64| Cue { text: text.into(), start, end, words: text.split(' ').enumerate().map(|(i, t)| (t.into(), start + i as f64 * 0.3)).collect(), opaque: (start, end), word_by_word: false };
+        // Spanish cues over English speech, a short gap between them that
+        // the middle of the speech falls in; then speech with no cue.
+        let cues = [cue("el clima espacial", 0., 2.45), cue("es parecido al clima", 2.55, 5.)];
+        let heard = [w("so", 0.1, 0.3), w("space", 0.4, 0.8), w("weather", 0.9, 1.4), w("is", 1.5, 1.7), w("like", 1.8, 2.2), w("the", 2.3, 2.49),
+            w("weather", 2.6, 3.), w("on", 3.1, 3.3), w("earth", 3.4, 3.9), w("and", 5.3, 5.5), w("then", 5.6, 5.9), w("more", 6., 6.4)];
+        let f = judge_cue_timing(&cues, &heard, 30.);
+        let missing: Vec<&str> = f.iter().filter(|x| x["kind"] == "caption-missing").map(|x| x["expected"].as_str().unwrap()).collect();
+        assert_eq!(missing, ["and then more"], "{f:?}");
     }
     #[test]
     fn a_frame_with_another_cues_words_is_a_ghost_or_a_stale_cue() {
