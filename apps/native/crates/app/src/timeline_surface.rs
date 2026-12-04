@@ -10341,17 +10341,21 @@ fn paint_with_controls(
                     top_right: if right { px(0.) } else { radius },
                     bottom_right: if right { px(0.) } else { radius },
                 };
+                let explicit_strip = controls.controls.get("glass.timelineStrip");
+                let explicit_fill = explicit_strip.and_then(|s| s.fill);
+                let explicit_selected_fill = explicit_strip.and_then(|s| s.selected_fill);
+                let explicit_border = explicit_strip.and_then(|s| s.border_color);
                 if strip_style.material.is_flat_or_solid() || strip_style.reduce_transparency {
                     let selected = op.detail["selected"] == true;
                     let fill_rgb = if selected {
-                        strip_style.selected_fill.or(strip_style.fill)
+                        explicit_selected_fill.or(explicit_fill)
                     } else {
-                        strip_style.fill
+                        explicit_fill
                     }
                     .unwrap_or_else(|| hex("top"));
                     let body_alpha = if strip_style.material == pm_design::ControlMaterial::Transparent
                         && !strip_style.reduce_transparency
-                        && strip_style.fill.is_none()
+                        && explicit_fill.is_none()
                     {
                         0.0
                     } else if op.id.starts_with("ghost:") {
@@ -10367,7 +10371,20 @@ fn paint_with_controls(
                                 .corner_smoothing(smoothing),
                         );
                     }
-                    if strip_style.border_width > 0.0 || strip_style.border_color.is_some() {
+                    if selected && explicit_border.is_none() && number("ringAlpha") > 0. {
+                        let bw = px(number("ringWidth")
+                            .max(f64::from(strip_style.border_width))
+                            .max(1.5) as f32);
+                        joined_rim(area, (left, right), window, |wide, window| {
+                            window.paint_quad(
+                                PaintQuad::new(wide)
+                                    .border_widths(bw)
+                                    .border_color(tint(hex("ring"), number("ringAlpha")))
+                                    .corner_radii(Corners::all(radius))
+                                    .corner_smoothing(smoothing),
+                            );
+                        });
+                    } else if strip_style.border_width > 0.0 || strip_style.border_color.is_some() {
                         let border_rgb = strip_style.border_color.unwrap_or_else(|| hex("ring"));
                         let border_alpha = if strip_style.border_color.is_some() {
                             1.0
@@ -10407,9 +10424,9 @@ fn paint_with_controls(
                         Some(t_rgb) => pm_design::mix(base, t_rgb, amount),
                         None => base,
                     };
-                    let top_rgb = tint_color(strip_style.fill.unwrap_or_else(|| hex("top")), 0.45);
+                    let top_rgb = tint_color(explicit_fill.unwrap_or_else(|| hex("top")), 0.45);
                     let bottom_rgb =
-                        tint_color(strip_style.fill.unwrap_or_else(|| hex("bottom")), 0.45);
+                        tint_color(explicit_fill.unwrap_or_else(|| hex("bottom")), 0.45);
                     let body_alpha = if op.id.starts_with("ghost:") {
                         (op.opacity * f64::from(strip_style.opacity)).clamp(0., 1.)
                     } else {
@@ -11020,8 +11037,12 @@ fn paint_with_controls(
                 && (op.id.starts_with("clip-content:") || op.id.starts_with("clip-negative:"))
             {
                 let strip_style = controls.resolve(t, "glass", "timeline", "glass.timelineStrip");
+                let explicit_strip_fill = controls
+                    .controls
+                    .get("glass.timelineStrip")
+                    .and_then(|s| s.fill);
                 if strip_style.has_override
-                    && strip_style.fill.is_some()
+                    && explicit_strip_fill.is_some()
                     && let Some(tc) = strip_style.text_color
                 {
                     rgba((tc << 8) | alpha)

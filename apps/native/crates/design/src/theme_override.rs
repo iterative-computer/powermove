@@ -97,13 +97,14 @@ impl Tokens {
     }
 
     /// Parses a string token value (`"#1D1D1D"`, `"0x2D8CEB"`, `"12"`, `"12px"`)
-    /// for patchable token `name`.
+    /// for patchable token `name` (including friendly clip-colour aliases).
     pub fn parse_token_str(name: &str, raw: &str) -> Result<f64, PatchError> {
-        if !Self::PATCHABLE.contains(&name) {
+        let canonical = Self::canonical_token_name(name);
+        if !Self::PATCHABLE.contains(&canonical) {
             return Err(PatchError(format!("unknown token {name}")));
         }
         let s = raw.trim();
-        if Self::is_color_token(name) {
+        if Self::is_color_token(canonical) {
             if let Some(hex) = s.strip_prefix('#') {
                 let parsed = match hex.len() {
                     6 => u32::from_str_radix(hex, 16)
@@ -144,7 +145,7 @@ impl Tokens {
                 )));
             }
             Ok(num)
-        } else if Self::is_alpha_token(name) {
+        } else if Self::is_alpha_token(canonical) {
             let num: f64 = s
                 .parse()
                 .map_err(|_| PatchError(format!("{name} needs a finite opacity in 0..=1")))?;
@@ -245,8 +246,16 @@ impl ThemeOverride {
             let name = k.into();
             let raw = v.into();
             let num = Tokens::parse_token_str(&name, &raw)?;
-            let canonical = Tokens::format_token_value(&name, num);
-            parsed.push((name, num, canonical));
+            let targets = Tokens::resolve_token_targets(&name);
+            if !targets.is_empty() {
+                for &target in targets {
+                    let canonical = Tokens::format_token_value(target, num);
+                    parsed.push((target.to_owned(), num, canonical));
+                }
+            } else {
+                let canonical = Tokens::format_token_value(&name, num);
+                parsed.push((name, num, canonical));
+            }
         }
 
         let mut next = self.clone();
@@ -283,16 +292,17 @@ impl ThemeOverride {
     ) -> Result<(), PatchError> {
         let mut strings = Vec::new();
         for (name, value) in entries {
-            if !Tokens::PATCHABLE.contains(&name) {
+            let canonical = Tokens::canonical_token_name(name);
+            if !Tokens::PATCHABLE.contains(&canonical) {
                 return Err(PatchError(format!("unknown token {name}")));
             }
-            if Tokens::is_color_token(name) {
+            if Tokens::is_color_token(canonical) {
                 if !((0. ..=16_777_215.).contains(&value) && value.fract() == 0.) {
                     return Err(PatchError(format!(
                         "{name} needs an opaque 0xRRGGBB colour"
                     )));
                 }
-            } else if Tokens::is_alpha_token(name) {
+            } else if Tokens::is_alpha_token(canonical) {
                 if !(value.is_finite() && (0. ..=1.).contains(&value)) {
                     return Err(PatchError(format!(
                         "{name} needs a finite opacity in 0..=1"
@@ -303,7 +313,7 @@ impl ThemeOverride {
                     "{name} needs a finite, non-negative size"
                 )));
             }
-            strings.push((name.to_owned(), Tokens::format_token_value(name, value)));
+            strings.push((name.to_owned(), Tokens::format_token_value(canonical, value)));
         }
         self.patch_tokens(scheme, strings)
     }
@@ -316,6 +326,10 @@ impl ThemeOverride {
                 for key in keys {
                     self.dark_tokens.remove(key);
                     self.light_tokens.remove(key);
+                    for &target in Tokens::resolve_token_targets(key) {
+                        self.dark_tokens.remove(target);
+                        self.light_tokens.remove(target);
+                    }
                 }
             }
             None => *self = Self::default(),
@@ -471,6 +485,12 @@ impl ThemeOverride {
             ("colors.accent", "#0A84FF"),
             ("colors.accent_text", "#409CFF"),
             ("colors.focus", "#0A84FF"),
+            ("colors.labels.blue", "#3A6EC4"),
+            ("colors.labels.violet", "#6E4EA8"),
+            ("colors.labels.green", "#3C8F52"),
+            ("colors.labels.teal", "#2C8FA8"),
+            ("colors.labels.orange", "#C9752B"),
+            ("colors.labels.gray", "#456FA8"),
             ("metrics.panel_radius", "4"),
             ("metrics.control_radius", "4"),
             ("metrics.gap", "2"),
@@ -561,5 +581,55 @@ mod tests {
         assert_eq!(accent.kind, "color");
         assert_eq!(accent.value, 0x2D8CEB as f64);
         assert_eq!(accent.formatted, "#2D8CEB");
+    }
+
+    #[test]
+    fn clip_aliases_labels_radius_space_and_fcp_preset_patch_cleanly() {
+        let mut over = ThemeOverride::default();
+        over.patch_tokens(
+            Some(Scheme::Dark),
+            [
+                ("colors.clip", "#3A6EC4"),
+                ("colors.labels.violet", "#6E4EA8"),
+                ("colors.clip_audio", "#3C8F52"),
+                ("radius.sm", "4"),
+                ("space.md", "10"),
+            ],
+        )
+        .expect("clip aliases, labels, radius, and space patch cleanly");
+        let tokens = over.resolve(Scheme::Dark, Accessibility::default()).unwrap();
+        assert_eq!(tokens.colors.labels.blue, 0x3A6EC4);
+        assert_eq!(tokens.colors.labels.gray, 0x3A6EC4);
+        assert_eq!(tokens.colors.labels.violet, 0x6E4EA8);
+        assert_eq!(tokens.colors.labels.green, 0x3C8F52);
+        assert_eq!(tokens.radius.sm, 4.);
+        assert_eq!(tokens.space.md, 10.);
+        assert_eq!(tokens.field("colors.clip"), Some(0x3A6EC4 as f64));
+        assert_eq!(tokens.field("colors.clip_audio"), Some(0x3C8F52 as f64));
+
+        // Explicit colors.labels.blue overrides blue while preserving gray from colors.clip.
+        over.patch_tokens(
+            Some(Scheme::Dark),
+            [
+                ("colors.labels.blue", "#1E5AA8"),
+                ("colors.clipText", "#7C5BC2"),
+            ],
+        )
+        .unwrap();
+        let updated = over.resolve(Scheme::Dark, Accessibility::default()).unwrap();
+        assert_eq!(updated.colors.labels.blue, 0x1E5AA8);
+        assert_eq!(updated.colors.labels.gray, 0x3A6EC4);
+        assert_eq!(updated.colors.labels.violet, 0x7C5BC2);
+
+        // Final Cut Pro preset carries authentic clip label colours.
+        let fcp = ThemeOverride::final_cut_pro_preset()
+            .resolve(Scheme::Dark, Accessibility::default())
+            .expect("FCP preset resolves");
+        assert_eq!(fcp.colors.labels.blue, 0x3A6EC4);
+        assert_eq!(fcp.colors.labels.violet, 0x6E4EA8);
+        assert_eq!(fcp.colors.labels.green, 0x3C8F52);
+        assert_eq!(fcp.colors.labels.teal, 0x2C8FA8);
+        assert_eq!(fcp.colors.labels.orange, 0xC9752B);
+        assert_eq!(fcp.colors.labels.gray, 0x456FA8);
     }
 }

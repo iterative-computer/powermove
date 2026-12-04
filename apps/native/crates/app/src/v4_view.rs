@@ -612,6 +612,9 @@ pub struct SurfaceView {
     /// Each easing curve's preview run and the curve its drag left, until
     /// the panel publishes it.
     ease: grade::EaseState,
+    /// When `panelHeaders[panel].hidden == true`, AppKit controls inside the
+    /// panel's header subtree are unmounted so they never float over the body.
+    header_hidden: bool,
     pointer_move: Option<Task<()>>,
     /// Last label of each `role="status"` node; `None` until the first frame,
     /// so a panel's opening state is not read out.
@@ -831,6 +834,7 @@ impl SurfaceView {
                 })
             },
             focus_events: Default::default(),
+            header_hidden: false,
             origin: Rc::new(Cell::new(Point::default())),
             demand_changes: 0,
             anchors: Default::default(),
@@ -1139,6 +1143,98 @@ impl SurfaceView {
         let controls = self.table.controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
     }
+    pub fn set_header_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.header_hidden == hidden {
+            return;
+        }
+        self.header_hidden = hidden;
+        let window = self.window;
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.reconcile(window, cx);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// Live UI DevTools tree inspection for agents (`pm.panels.inspectTree`).
+    /// Never exposes the protected Settings surface.
+    pub fn inspect_tree(&self, max_depth: usize) -> Value {
+        if self.publication.panel.eq_ignore_ascii_case("settings")
+            || pm_design::is_protected_ui_target(&self.publication.panel).is_some()
+        {
+            return json!({
+                "panel": self.publication.panel,
+                "protected": true,
+            });
+        }
+        let limit = max_depth.clamp(1, 12);
+        let anchors = self.anchors.borrow();
+        let surface = &self.publication.surface;
+        fn walk(
+            view: &SurfaceView,
+            surface: &pm_surface::Surface,
+            anchors: &HashMap<Id, Bounds<Pixels>>,
+            id: Id,
+            depth: usize,
+            limit: usize,
+        ) -> Value {
+            let Some(nv) = view.prepared.node(id) else {
+                return Value::Null;
+            };
+            let raw = surface.node(id);
+            let prop_id = raw
+                .and_then(|n| n.props.get("id"))
+                .and_then(Value::as_str);
+            let label = raw
+                .and_then(|n| n.props.get("label"))
+                .and_then(Value::as_str)
+                .or_else(|| nv.text.as_deref());
+            let bounds = anchors.get(&id).map(|b| {
+                json!({
+                    "x": f32::from(b.origin.x),
+                    "y": f32::from(b.origin.y),
+                    "w": f32::from(b.size.width),
+                    "h": f32::from(b.size.height),
+                })
+            });
+            let children: Vec<Value> = if depth < limit {
+                nv.children
+                    .iter()
+                    .map(|&cid| walk(view, surface, anchors, cid, depth + 1, limit))
+                    .filter(|v| !v.is_null())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            json!({
+                "nodeId": id.0,
+                "id": prop_id,
+                "type": raw.map(|n| n.r#type.as_str()),
+                "component": nv.component.map(|c| format!("{c:?}")),
+                "label": label,
+                "hidden": nv.hidden,
+                "nativeControl": view.controls.contains_key(&id),
+                "bounds": bounds,
+                "childCount": nv.children.len(),
+                "children": children,
+            })
+        }
+        let root_id = self.prepared.root;
+        json!({
+            "panel": self.publication.panel,
+            "headerHidden": self.header_hidden,
+            "headerNodeId": self.prepared.header.map(|h| h.0),
+            "rootNodeId": root_id.map(|r| r.0),
+            "nodeCount": self.prepared.nodes.len(),
+            "nativeControlCount": self.controls.len(),
+            "tree": root_id.map(|r| walk(self, surface, &anchors, r, 0, limit)),
+        })
+    }
+
     pub fn retheme_with_controls(
         &mut self,
         tokens: pm_design::Tokens,
@@ -1442,7 +1538,23 @@ impl SurfaceView {
         self.announce_statuses(window);
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
-        let live_visible = |id: &Id| prepared.node(*id).is_some_and(|n| !n.hidden);
+        let header_root = self.header_hidden.then_some(prepared.header).flatten();
+        let in_hidden_header = |start: Id| -> bool {
+            let Some(hdr) = header_root else {
+                return false;
+            };
+            let mut cur = Some(start);
+            while let Some(nid) = cur {
+                if nid == hdr {
+                    return true;
+                }
+                cur = prepared.node(nid).and_then(|n| n.parent);
+            }
+            false
+        };
+        let live_visible = |id: &Id| {
+            prepared.node(*id).is_some_and(|n| !n.hidden) && !in_hidden_header(*id)
+        };
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
         self.colour_bounds.set(None);
@@ -1527,7 +1639,7 @@ impl SurfaceView {
             if view.scroll_y || view.scroll_x {
                 self.scrolls.entry(id).or_default();
             }
-            let kind = (!view.hidden && self.appkit)
+            let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
                 .flatten();
             if let Some(kind) = kind {

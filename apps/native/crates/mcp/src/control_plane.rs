@@ -1598,6 +1598,87 @@ fn dispatch_local_control(
                 "previousReplacement": previous,
             }))
         }
+        "panels.inspectTree" => {
+            let panel_id = req_str_any(args, &["panelId", "id"])?;
+            if panel_id.eq_ignore_ascii_case("settings") || is_protected_surface(&panel_id) {
+                return Err(Error::invalid(format!(
+                    "Surface {panel_id} is protected and cannot be inspected"
+                )));
+            }
+            let max_depth = args
+                .get("maxDepth")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 32) as usize)
+                .unwrap_or(6);
+            let docked_at = cp
+                .editor
+                .layout
+                .find(&panel_id)
+                .map(|(di, _, _)| cp.editor.layout.docks[di].id.clone());
+            let floating = cp.editor.chrome.floating_panels.contains_key(&panel_id);
+            let replaced_by = cp.panel_replacements.get(&panel_id).cloned();
+            let header_override = cp.editor.chrome.panel_headers.get(&panel_id);
+            let matching_slots: Vec<Value> = BUILTIN_SLOTS
+                .iter()
+                .filter(|slot| {
+                    let surface = slot.split_once('.').map_or(**slot, |(s, _)| s);
+                    surface.eq_ignore_ascii_case(&panel_id)
+                        || (panel_id == "layer-effects" && surface == "layerEffects")
+                        || (panel_id == "fxbrowser" && surface == "effects")
+                })
+                .map(|&slot| {
+                    json!({
+                        "id": format!("slot:{slot}"),
+                        "kind": "slot",
+                        "slot": slot,
+                        "children": [],
+                    })
+                })
+                .collect();
+            let children = if max_depth > 1 {
+                matching_slots
+            } else {
+                Vec::new()
+            };
+            let node_count = 1 + children.len();
+            Ok(json!({
+                "panelId": panel_id,
+                "maxDepth": max_depth,
+                "headless": true,
+                "dock": docked_at,
+                "floating": floating,
+                "replacedBy": replaced_by,
+                "nodeCount": node_count,
+                "tree": {
+                    "id": format!("panel:{panel_id}"),
+                    "kind": "panel",
+                    "panelId": panel_id,
+                    "title": header_override.and_then(|h| h.title.as_deref()),
+                    "hiddenHeader": header_override.and_then(|h| h.hidden).unwrap_or(false),
+                    "children": children,
+                },
+            }))
+        }
+
+        // --- Agent Tools (extension-registered commands/tools) ---
+        "agentTools.list" => Ok(json!([])),
+        "agentTools.call" => {
+            let name = req_str_any(args, &["name", "command", "id"])?;
+            if is_protected_agent_tool(&name) {
+                return Err(Error::invalid(format!(
+                    "Agent tool or command \"{name}\" is protected and cannot be invoked"
+                )));
+            }
+            let call_args = args.get("args").cloned().unwrap_or_else(|| json!([]));
+            Ok(json!({
+                "ok": false,
+                "ran": false,
+                "headless": true,
+                "name": name,
+                "args": call_args,
+                "reason": format!("No live extension host attached to invoke agent tool \"{name}\""),
+            }))
+        }
 
         // --- Controls & Liquid Glass ---
         "controls.inventory" => Ok(cp.editor.controls_inventory()),
@@ -1985,6 +2066,53 @@ fn node_num(n: Option<&Node>) -> Option<f64> {
     }
 }
 
+fn is_protected_agent_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if is_protected_surface(&lower) {
+        return true;
+    }
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "settings.",
+        "settings:",
+        "system.",
+        "system:",
+        "auth.",
+        "auth:",
+        "security.",
+        "account.",
+        "credentials.",
+        "consent.",
+        "recovery.",
+        "toolbar.settings",
+        "app.quit",
+        "app.close",
+        "window.close",
+        "macos.",
+    ];
+    if PROTECTED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "quit"
+            | "exit"
+            | "closewindow"
+            | "closetab"
+            | "closeproject"
+            | "newwindow"
+            | "newtab"
+            | "movetabtonewwindow"
+            | "checkforupdates"
+            | "opensettings"
+            | "preferences"
+            | "bringsignins"
+            | "bringworkspace"
+            | "contactsupport"
+            | "undo"
+            | "redo"
+    )
+}
+
 fn is_mutating_control_op(op: &str) -> bool {
     !op.ends_with(".get")
         && !op.ends_with(".list")
@@ -1999,6 +2127,8 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "fonts.measure"
                 | "panels.slots"
                 | "panels.listRegistered"
+                | "panels.inspectTree"
+                | "agentTools.list"
                 | "controls.inventory"
                 | "media.wait"
                 | "script.help"

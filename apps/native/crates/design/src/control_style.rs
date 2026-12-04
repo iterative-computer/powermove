@@ -1573,7 +1573,19 @@ impl ControlStyleRegistry {
                     shadow: Some(false),
                     ..ControlStyle::default()
                 };
-                *self = self.with_flat_preset_targets(fcp_style, &[])?;
+                let fcp_timeline_strip = ControlStyle {
+                    material: Some(ControlMaterial::Flat),
+                    radius: Some(4.0),
+                    fill: None,
+                    border_color: Some(0x1C1C1F),
+                    border_width: Some(1.0),
+                    shadow: Some(false),
+                    ..ControlStyle::default()
+                };
+                *self = self.with_flat_preset_targets(
+                    fcp_style,
+                    &[("glass.timelineStrip", fcp_timeline_strip)],
+                )?;
                 Ok(())
             }
             "blender" => {
@@ -1707,6 +1719,12 @@ impl ControlStyleRegistry {
                 && !style.is_empty()
             {
                 merged.merge_from(style);
+                // When glass.timelineStrip has an explicit override that omits `fill`,
+                // clear any flat fill inherited from `glass.*` or `surface:timeline` so
+                // per-clip label colours remain visible.
+                if id == "glass.timelineStrip" && style.fill.is_none() {
+                    merged.fill = None;
+                }
                 has_override = true;
             }
         }
@@ -2433,6 +2451,17 @@ mod tests {
             assert_eq!(btn.active_fill, Some(active), "{preset}");
             assert_eq!(btn.radius, radius, "{preset}");
         }
+
+        // Final Cut Pro preset keeps flat timeline strips without forcing gray fill over clip colours.
+        reg.apply_preset("final-cut-pro").unwrap();
+        let fcp_strip = reg.resolve(&tokens, "glass", "timeline", "glass.timelineStrip");
+        assert!(fcp_strip.has_override);
+        assert_eq!(fcp_strip.material, ControlMaterial::Flat);
+        assert_eq!(fcp_strip.radius, 4.0);
+        assert_eq!(fcp_strip.fill, None);
+        assert_eq!(fcp_strip.border_color, Some(0x1C1C1F));
+        assert_eq!(fcp_strip.border_width, 1.0);
+        assert_eq!(fcp_strip.shadow, Some(false));
 
         // Colon-separated IDs and "underline"/"tab" variants validate directly.
         reg.set(

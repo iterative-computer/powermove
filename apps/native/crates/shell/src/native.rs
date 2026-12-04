@@ -7316,11 +7316,12 @@ fn parse_control_custom_items(
         let Some(id) = v.get("id").and_then(|x| x.as_str()) else {
             continue;
         };
-        let label = v
-            .get("label")
-            .and_then(|x| x.as_str())
-            .unwrap_or(id)
-            .to_owned();
+        let icon = v.get("icon").and_then(|x| x.as_str()).map(str::to_owned);
+        let label = match v.get("label").and_then(|x| x.as_str()) {
+            Some(l) => l.to_owned(),
+            None if icon.is_some() => String::new(),
+            None => id.to_owned(),
+        };
         let command = v
             .get("command")
             .and_then(|x| x.as_str())
@@ -7329,7 +7330,7 @@ fn parse_control_custom_items(
         items.push(ExtensionToolbarItem {
             id: id.to_owned(),
             label,
-            icon: v.get("icon").and_then(|x| x.as_str()).map(str::to_owned),
+            icon,
             tooltip: v
                 .get("tooltip")
                 .and_then(|x| x.as_str())
@@ -17971,9 +17972,18 @@ fn resolve_toolbar_order_supports_spacers_custom_items_and_restores_default() {
         serde_json::json!("space"),
         serde_json::json!({ "type": "flexibleSpace", "zone": "trailing", "order": 1 }),
         serde_json::json!({ "id": "ext-btn", "label": "Run", "zone": "after-add", "order": 2 }),
+        serde_json::json!({ "id": "icon-only-btn", "icon": "scissors", "zone": "after-add", "order": 3 }),
+        serde_json::json!({ "id": "fallback-btn", "zone": "after-add", "order": 4 }),
     ]);
-    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons.len(), 3);
     assert_eq!(buttons[0].id, "ext-btn");
+    assert_eq!(buttons[0].label, "Run");
+    assert_eq!(buttons[1].id, "icon-only-btn");
+    assert_eq!(buttons[1].icon.as_deref(), Some("scissors"));
+    assert_eq!(buttons[1].label, "");
+    assert_eq!(buttons[2].id, "fallback-btn");
+    assert_eq!(buttons[2].icon, None);
+    assert_eq!(buttons[2].label, "fallback-btn");
     assert_eq!(spacers.len(), 2);
     assert_eq!(spacers[0].kind, ToolbarSpacerKind::Space);
     assert_eq!(spacers[0].zone, "after-add");

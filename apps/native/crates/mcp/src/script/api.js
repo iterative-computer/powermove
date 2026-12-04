@@ -8125,6 +8125,7 @@
         listRegistered: async () => control("panels.listRegistered", {}),
         replace: async (builtinId, replacementId) => control("panels.replace", { builtinId, replacementId }),
         restore: async (builtinId) => control("panels.restore", { builtinId }),
+        inspectTree: async (panelId, opts) => control("panels.inspectTree", { panelId, ...(opts ?? {}) }),
       },
       tools: {
         get: async () => control("tools.get", {}),
@@ -8218,6 +8219,10 @@
         mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
         unmount: async (target) => control("controls.unmount", { target }),
         reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
+      },
+      agentTools: {
+        list: async () => control("agentTools.list", {}),
+        call: async (name, args) => control("agentTools.call", { name, args: args ?? [] }),
       },
       ui: (() => {
         const layout = () => call("get_panel_layout", {});

@@ -2451,11 +2451,17 @@ impl Controller {
             .and_then(|(slot, _)| self.panel_builds.get(slot))
             .or_else(|| self.panel_builds.get(id))
             .cloned();
+        let header_hidden = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .is_some_and(|e| e.read(cx).is_panel_header_hidden(id));
         view.update(cx, |v, cx| {
             v.attach(window, cx);
             if *v.tokens() != t || v.controls() != &controls {
                 v.retheme_with_controls(t.clone(), controls.clone(), cx);
             }
+            v.set_header_hidden(header_hidden, cx);
             v.set_panel_build(build, cx);
         });
         if id == "timeline" {
@@ -6012,6 +6018,9 @@ impl Controller {
         if hide_header_col {
             hide(&mut out, "timeline:graph");
             hide(&mut out, "timeline:graph-options");
+            hide(&mut out, "timeline:outline");
+            hide(&mut out, "timeline:tracks");
+            hide(&mut out, "timeline:column-headers");
         }
         out
     }
@@ -6042,10 +6051,16 @@ impl Controller {
             } else {
                 (tokens.clone(), controls)
             };
+            let hidden = self
+                .shell
+                .as_ref()
+                .and_then(|s| s.upgrade())
+                .is_some_and(|e| e.read(cx).is_panel_header_hidden(id));
             view.update(cx, |v, cx| {
                 if *v.tokens() != view_tokens || v.controls() != view_controls {
                     v.retheme_with_controls(view_tokens, view_controls.clone(), cx);
                 }
+                v.set_header_hidden(hidden, cx);
             });
         }
         for view in self.builtins.slots.values() {

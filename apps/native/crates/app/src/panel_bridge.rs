@@ -2785,6 +2785,7 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "fonts.measure"
                 | "panels.slots"
                 | "panels.listRegistered"
+                | "panels.inspectTree"
                 | "controls.inventory"
                 | "controls.get"
         )
@@ -2970,9 +2971,12 @@ fn dispatch_control_sync(
         "timelineUi.get" => Ok(serde_json::to_value(read_timeline_ui(windows, c, cx)).unwrap_or(Value::Null)),
         "fonts.list" => Ok(json!(list_live_fonts())),
         "fonts.measure" => measure_live_font(args),
-        "panels.slots" | "panels.listRegistered" | "panels.replace" | "panels.restore" => {
-            dispatch_panels_control(c, editor, op, args, cx)
-        }
+        "panels.slots"
+        | "panels.listRegistered"
+        | "panels.replace"
+        | "panels.restore"
+        | "panels.inspectTree" => dispatch_panels_control(c, editor, op, args, cx),
+        "agentTools.list" | "agentTools.call" => dispatch_agent_tools_control(c, op, args, cx),
         "controls.inventory"
         | "controls.get"
         | "controls.set"
@@ -5208,6 +5212,107 @@ fn dispatch_panels_control(
             let builtin_id = req_str_any(args, &["builtinId", "builtin", "id"])?;
             c.update(cx, |ctrl, cx| ctrl.restore_builtin_panel(&builtin_id, cx))
                 .map_err(Error::invalid)
+        }
+        "panels.inspectTree" => {
+            let panel_id = ensure_mutable_panel(&req_str_any(args, &["panelId", "panel", "id"])?)?;
+            let max_depth = args
+                .get("maxDepth")
+                .or_else(|| args.get("max_depth"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(6);
+            let e = editor.read(cx);
+            let header_hidden = e.is_panel_header_hidden(&panel_id);
+            let panel_target = format!("panel.{panel_id}");
+            let header_target = format!("panelHeader.{panel_id}");
+            let mounted: Vec<String> = e
+                .controls
+                .components
+                .keys()
+                .filter(|k| *k == &panel_target || *k == &header_target)
+                .cloned()
+                .collect();
+            let view = c.read(cx).builtins.views.get(&panel_id).cloned();
+            let mut out = if let Some(view) = view {
+                view.read(cx).inspect_tree(max_depth)
+            } else {
+                json!({
+                    "panel": panel_id,
+                    "mountedSurface": false,
+                    "tree": null,
+                })
+            };
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("shellHeaderHidden".into(), json!(header_hidden));
+                obj.insert("mountedComponents".into(), json!(mounted));
+            }
+            Ok(out)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_agent_tools_control(
+    c: &Entity<Controller>,
+    op: &str,
+    args: &Value,
+    cx: &mut App,
+) -> Result<Value> {
+    match op {
+        "agentTools.list" => {
+            let ctrl = c.read(cx);
+            let choices = ctrl.host.borrow().contributed_choices.clone();
+            let tools: Vec<Value> = choices
+                .into_iter()
+                .map(|ch| {
+                    let ext_id = ch
+                        .command
+                        .strip_prefix("v4:cmd:")
+                        .and_then(|rest| rest.split_once(':'))
+                        .map(|(ext, _)| ext.to_owned());
+                    json!({
+                        "name": ch.command,
+                        "label": ch.label,
+                        "extensionId": ext_id,
+                        "kind": if ch.command.starts_with("v4:cmd:") { "v4-command" } else { "extension-command" },
+                    })
+                })
+                .collect();
+            Ok(json!(tools))
+        }
+        "agentTools.call" => {
+            let raw_name = req_str_any(args, &["name", "command", "id"])?;
+            if let Some(reason) = pm_design::is_protected_command(&raw_name)
+                .or_else(|| pm_design::is_protected_ui_target(&raw_name))
+            {
+                return Err(Error::invalid(format!(
+                    "Tool/command {raw_name:?} is protected: {reason}"
+                )));
+            }
+            let call_args: Vec<Value> = match args.get("args") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Null) | None => Vec::new(),
+                Some(other) => vec![other.clone()],
+            };
+            let ctrl = c.read(cx);
+            let choices = ctrl.host.borrow().contributed_choices.clone();
+            let resolved = choices
+                .iter()
+                .find(|ch| {
+                    ch.command == raw_name
+                        || ch
+                            .command
+                            .strip_prefix("v4:cmd:")
+                            .is_some_and(|rest| rest == raw_name || rest.ends_with(&format!(":{raw_name}")))
+                })
+                .map(|ch| ch.command.clone())
+                .unwrap_or_else(|| raw_name.clone());
+            ctrl.host.borrow().send_command(&resolved, call_args);
+            Ok(json!({
+                "ok": true,
+                "name": raw_name,
+                "command": resolved,
+            }))
         }
         _ => unreachable!(),
     }

@@ -543,6 +543,8 @@ declare namespace pm {
     function replace(builtinId: string, replacementId: string): Promise<JsonObject>;
     /** Restore a replaced built-in panel. */
     function restore(builtinId: string): Promise<JsonObject>;
+    /** Inspect a live non-protected panel's rendered UI node tree (DevTools discovery; Settings is protected). */
+    function inspectTree(panelId: string, opts?: { maxDepth?: number }): Promise<JsonObject>;
   }
 
   // #topic ui
@@ -691,6 +693,13 @@ declare namespace pm {
     function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
     function unmount(target: string): Promise<ControlStyleState>;
     function reset(target?: string): Promise<ControlStyleState>;
+  }
+
+  // #topic agentTools
+  /** Discover and invoke extension-registered agent tools and commands (protected system/settings commands are rejected). */
+  namespace agentTools {
+    function list(): Promise<JsonObject[]>;
+    function call(name: string, args?: JsonInput): Promise<JsonObject>;
   }
 }
 
