@@ -6947,7 +6947,16 @@
               // a camera change are split there and dissolves between
               // framings that differ become cuts.
               let framing = null;
-              if (o.fill !== false && o.reframe !== false) {
+              // Footage already the reel's shape crops nothing: its framing
+              // (and the joins' punch-ins and dissolves) stays as tighten
+              // laid it (w252: snaptik's dissolves were made cuts for nothing).
+              let crops = true;
+              try {
+                const [d0] = await p.layers.get([clips[0]]);
+                const [vw, vh] = pictureSize(d0?.content ?? {}, width, height);
+                crops = Math.abs(vw / vh - width / height) > 0.01 * (width / height);
+              } catch { crops = true; }
+              if (o.fill !== false && o.reframe !== false && crops) {
                 progress(`Reel ${i + 1}: framing each shot`);
                 try { framing = await p.reframe.clips(clips, isObj(o.reframe) ? o.reframe : {}); } catch (e) { framing = { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
                 const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset).sort((x, y) => x.start - y.start).map((x) => x.id);
@@ -7029,6 +7038,20 @@
               // what is left comes back as findings.
               progress(`Reel ${i + 1}: reviewing it with listening`);
               const checked = cut && !o.quick && o.check !== false ? await checkReel(p, i) : null;
+              // Pieces the review's own fixes made again (an edge moved and
+              // heard again: w252 left one at the plain fill, its subtitles
+              // cut) are framed like the rest (the reads are kept).
+              if (framing && !framing.error && checked) {
+                try {
+                  const st = reframeState(), key = comp;
+                  const loose = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset && !st.plans.some((q) => q.comp === key && q.id === x.id)).map((x) => x.id);
+                  if (loose.length) {
+                    const again = await p.reframe.clips(loose, isObj(o.reframe) ? o.reframe : {});
+                    framing = { ...framing, reframedAfterReview: loose.length, summary: `${framing.summary} ${loose.length} piece${loose.length === 1 ? "" : "s"} the review re-made framed again.` };
+                    void again;
+                  }
+                } catch { /* framed as the review left them */ }
+              }
               return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}),
                 ...(r.startWord || r.endWord ? { atWords: { ...(r.startWord ? { start: { word: r.startWord.word, text: r.startWord.text } } : {}), ...(r.endWord ? { end: { word: r.endWord.word, text: r.endWord.text } } : {}) } } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
                 ...(trimmed.length ? { trimmed, note: `The reel's ${[...new Set(trimmed.map((w) => w.edge))].join(" and ")} split ${trimmed.map((w) => `"${w.text}" (${w.played} s of ${(w.source[1] - w.source[0]).toFixed(2)} s plays)`).join(", ")}: move the range to take ${trimmed.length === 1 ? "it" : "them"} whole or leave ${trimmed.length === 1 ? "it" : "them"} out.` } : {}),
