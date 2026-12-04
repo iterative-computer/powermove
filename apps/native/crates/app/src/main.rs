@@ -20,6 +20,7 @@ mod agent_glow;
 mod agent_clients;
 mod alert;
 mod appearance;
+mod backdrop;
 mod builtins;
 mod tabs;
 #[cfg(test)]

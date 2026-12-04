@@ -149,6 +149,23 @@ pub struct CaptionStyle {
     /// Percent.
     pub highlight_scale: f64,
     pub word_animation: WordAnimation,
+    /// Blur of a soft dark shadow under the words, pixels (0 = none).
+    pub shadow: f64,
+    /// Opacity of a dark plate behind the block, percent (0 = none).
+    pub backplate: f64,
+}
+
+/// How far a backplate reaches past the block (x, y) and its corner
+/// radius, for words at `size`: room for the letters' side bearings and
+/// a line's ascent and descent beyond the measured block.
+pub fn backplate_geometry(size: f64) -> (f64, f64, f64) {
+    (0.34 * size, 0.16 * size, 0.24 * size)
+}
+
+/// A shadow's drop below the words and its blur sigma, for words at `size`
+/// (the shadow value reads as the blur's visible reach, about 3 sigma).
+pub fn shadow_geometry(shadow: f64, size: f64) -> (f64, f64) {
+    (js_max(1.0, 0.035 * size), shadow / 3.0)
 }
 
 /// `CAPTION_PRESETS` ids.
@@ -193,6 +210,8 @@ pub fn default_caption_style() -> CaptionStyle {
         highlight_color: JsString::from("#FFD43B"),
         highlight_scale: 100.0,
         word_animation: WordAnimation::None,
+        shadow: 0.0,
+        backplate: 0.0,
     }
 }
 
@@ -308,6 +327,8 @@ pub fn normalize_caption_style(raw: Option<&Node>) -> CaptionStyle {
             300.0,
         ),
         word_animation: one_of(get("wordAnimation"), &WORD_ANIMATIONS, base.word_animation),
+        shadow: clamp(finite(get("shadow"), 0.0), 0.0, 200.0),
+        backplate: clamp(finite(get("backplate"), 0.0), 0.0, 100.0),
     }
 }
 
@@ -377,6 +398,9 @@ pub fn stored_caption_style(style: &Node) -> CaptionStyle {
             Some((_, w)) => *w,
             None => WordAnimation::Other,
         },
+        // Styles stored before these existed have neither.
+        shadow: clamp(finite(get("shadow"), 0.0), 0.0, 200.0),
+        backplate: clamp(finite(get("backplate"), 0.0), 0.0, 100.0),
     }
 }
 
@@ -1186,7 +1210,21 @@ pub fn caption_frame(
     } else {
         0.0
     };
-    let margin = (style.stroke + layout.size * (growth - 1.0) + pushed + 4.0).ceil();
+    // A shadow or a backplate reaches past the words too.
+    let shadow = if style.shadow > 0.0 {
+        let (drop, sigma) = shadow_geometry(style.shadow, layout.size);
+        drop + 3.0 * sigma
+    } else {
+        0.0
+    };
+    let plate = if style.backplate > 0.0 {
+        let (x, y, _) = backplate_geometry(layout.size);
+        x.max(y)
+    } else {
+        0.0
+    };
+    let margin =
+        (style.stroke + layout.size * (growth - 1.0) + pushed + shadow.max(plate) + 4.0).ceil();
     Ok(Some(CaptionFrame {
         cue: index,
         style,
