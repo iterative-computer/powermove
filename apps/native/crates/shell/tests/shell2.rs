@@ -351,9 +351,9 @@ fn restored_frames_are_sane_and_on_screen() {
 
 #[test]
 fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
-    use pm_shell::{keymap, menu};
-    // The shipped registry under the default preset: what the menus read.
-    let registry = keymap::current();
+    use pm_shell::{keyboard::shipped, keymap, menu};
+    // The shipped registry, and the default preset's keys over it (what the menus read).
+    let registry = [shipped(), keymap::current()].concat();
     let mut items: Vec<menu::Item> = menu::menus()
         .into_iter()
         .filter(|(title, _)| menu::DISPLAY_ONLY.contains(title))
@@ -365,9 +365,10 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
     assert!(items.len() > 40);
     for i in &items {
         assert!(
-            registry
-                .iter()
-                .any(|b| b.command == i.command && b.chord == i.chord && b.args == i.args),
+            registry.iter().any(|b| b.command == i.command
+                && (b.chord == i.chord && b.args == i.args
+                    // A keyless row of a bound command (Layer ▸ Fill Frame beside ⌥⌘F's Fit to Frame).
+                    || i.chord.is_empty() && b.command == "frameLayers")),
             "{} ({}) is not a W1 binding",
             i.label,
             i.chord
