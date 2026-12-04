@@ -2559,7 +2559,11 @@ impl Controller {
                         tooltip: chrome_string(item, "tooltip"),
                         badge: chrome_string(item, "badge"),
                         order: chrome_order(&item["order"]),
-                    })
+                        segments: item["segments"].as_array().map(|list| {
+                            list.iter()
+                                .filter_map(|t| t.as_str().map(str::to_owned))
+                                .collect()
+                        })
                 })
                 .collect::<Vec<_>>();
             self.host.borrow_mut().set_extension_toolbar_mods(&mods);

@@ -90,6 +90,48 @@ fn main() {
         assert_eq!(Retained::as_ptr(&item.image().unwrap()), Retained::as_ptr(&idle_image));
         host.update_tokens(original);
     }
+    /// `toolbar.modify("tools", { segments })` shows any of the eight tools
+    /// in its order, Select and Shape keeping their menus and the active
+    /// tool staying lit; clearing it brings back the stock five.
+    fn tool_segments(host: &mut Host) {
+        let toolbar = host.window.toolbar().unwrap();
+        let control = || {
+            let item = toolbar.items().iter().find(|i| i.itemIdentifier().to_string() == "tools").unwrap();
+            item.view().unwrap().downcast::<objc2_app_kit::NSSegmentedControl>().unwrap()
+        };
+        let tags = |c: &objc2_app_kit::NSSegmentedControl| -> Vec<isize> {
+            (0..c.segmentCount()).map(|i| c.tagForSegment(i)).collect()
+        };
+        let menus = |c: &objc2_app_kit::NSSegmentedControl| -> Vec<bool> {
+            (0..c.segmentCount()).map(|i| c.menuForSegment(i).is_some()).collect()
+        };
+        let stock = control();
+        assert_eq!(tags(&stock), [0, 1, 2, 3, 4]);
+        assert_eq!(menus(&stock), [true, false, true, false, false]);
+        let stock_width = stock.frame().size.width;
+        let order = ["toolHand", "toolSelect", "toolZoom", "toolRotate", "toolShape", "toolPen", "toolText", "toolAnchor"];
+        host.set_extension_toolbar_mods(&[pm_shell::ExtensionToolbarMod {
+            target: "tools".into(),
+            segments: Some(order.iter().map(|t| t.to_string()).collect()),
+            ..Default::default()
+        }]);
+        let custom = control();
+        assert_eq!(tags(&custom), [5, 0, 6, 7, 2, 3, 4, 1]);
+        assert_eq!(menus(&custom), [false, true, false, false, true, false, false, false]);
+        assert_eq!(custom.toolTipForSegment(2).unwrap().to_string(), "Zoom (Z)");
+        assert!(custom.frame().size.width > stock_width);
+        host.select_tool("toolZoom");
+        assert_eq!(custom.selectedSegment(), 2);
+        host.select_tool("toolAnchor");
+        assert_eq!(custom.selectedSegment(), 7);
+        host.set_extension_toolbar_mods(&[]);
+        let back = control();
+        assert_eq!(tags(&back), [0, 1, 2, 3, 4]);
+        assert_eq!(menus(&back), [true, false, true, false, false]);
+        assert_eq!(back.selectedSegment(), 1, "Anchor stays lit");
+        assert_eq!(back.frame().size.width, stock_width);
+        host.select_tool("toolSelect");
+    }
     /// Home takes Panels out of the toolbar (a hidden member still sized the
     /// Liquid Glass group it shares with Settings, so Settings sat off-centre
     /// in a wider pill); the editor puts the same item back before Settings.
@@ -223,6 +265,7 @@ fn main() {
                 wait(800).await;
                 export_toolbar(&mut host.borrow_mut());
                 home_toolbar(&mut host.borrow_mut());
+                tool_segments(&mut host.borrow_mut());
                 // Nothing over the editor: the project's commands are offered
                 // (else the checks below would prove nothing).
                 let open = offered();
