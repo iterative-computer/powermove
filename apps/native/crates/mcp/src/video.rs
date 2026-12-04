@@ -782,16 +782,17 @@ pub fn cut_spans_rounding(
         }
         asked.push((a.max(from), b.min(end)));
     }
-    // A cut under two frames would stutter, and a kept piece of one or two
-    // frames is a flash, never a shot (w258): ranges under three frames
-    // apart are one cut.
+    // A cut under two frames would stutter: ranges under two frames apart
+    // are one cut. A kept piece of one or two frames is a flash, never a
+    // shot (w258): below, one with nothing said goes with the cut, and one
+    // holding a word keeps three frames.
     let least = 2. * frame;
     let piece = 3. * frame;
     asked.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut near: Vec<(f64, f64)> = vec![];
     for (a, b) in asked {
         match near.last_mut() {
-            Some(last) if a < last.1 + piece - EPS => last.1 = last.1.max(b),
+            Some(last) if a < last.1 + least - EPS => last.1 = last.1.max(b),
             _ => near.push((a, b)),
         }
     }
@@ -1653,21 +1654,23 @@ mod cut_tests {
         assert_eq!(spans(&[(5.001, 5.012)], &[]), vec![]);
     }
 
-    /// No flash frames and no slivers: a piece under two frames with nothing
-    /// said goes with the cuts either side; one holding a word keeps two
-    /// frames; no cut is under two frames; a frame's part left at the clip's
-    /// end goes with the last cut.
+    /// No flash frames and no slivers: a piece under three frames with
+    /// nothing said goes with the cuts either side; one holding a word keeps
+    /// three frames (w258: two was a flash); no cut is under two frames; a
+    /// frame's part left at the clip's end goes with the last cut.
     #[test]
     fn no_cut_or_kept_piece_is_under_two_frames() {
         // 1.03 s of quiet between two cuts: under two frames, so one cut.
         assert_eq!(spans(&[(1., 2.), (2.04, 3.)], &[]), vec![(1., 3.)]);
-        // A short word (25 ms) between two cuts keeps a two-frame piece.
+        // A short word (25 ms) between two cuts keeps a three-frame piece.
         let (cut, _) = cut_spans(&[(1., 2.)], &[(1.5, 1.525)], 0., 10., 30.).unwrap();
         let cut: Vec<_> = cut
             .into_iter()
             .map(|(a, b)| (round3(a), round3(b)))
             .collect();
-        assert_eq!(cut, vec![(1., 1.5), (1.567, 2.)]);
+        assert_eq!(cut, vec![(1., 1.5), (1.6, 2.)]);
+        // Two frames of quiet between two cuts go with them: one cut.
+        assert_eq!(spans(&[(1., 2.), (2. + 2. / 30., 3.)], &[]), vec![(1., 3.)]);
         // A cut asked for 1.5 frames is not made.
         assert_eq!(spans(&[(4., 4.05)], &[]), vec![]);
         // 0.02 s left at the end of a 10 s clip goes with the cut.
