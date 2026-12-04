@@ -1,38 +1,53 @@
-//! The Agent presence chip. The native view and windowless captures share this layout.
+//! The Agent presence pill, in the toolbar's own grammar: the system's glass
+//! pill at the tool group's height, the agent's mark, what the run is doing
+//! in one line (whole, never cut to "…": a line longer than its room fades
+//! out at its end), and quiet Pause and Stop buttons with the toolbar's bezel
+//! only under the pointer. Its width hugs the line up to a cap; a new line
+//! cross-fades in. The native view and the layout tests share this layout.
 use super::*;
 use objc2::AnyThread;
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSInsetRect, NSRunLoop, NSRunLoopCommonModes, NSTimer,
 };
+use objc2_quartz_core::{CAMediaTiming, CATransition, kCATransitionFade};
 use pm_design::motion::{Analytic, Preset};
 use std::time::Instant;
 
-// Matches the prominent Export capsule in the desktop toolbar.
+/// The toolbar's glass pill (the tools group, Export), measured on macOS 26.
 pub(super) const HEIGHT: f64 = 36.;
-const MIN_WIDTH: f64 = 120.;
-const MAX_WIDTH: f64 = 300.;
-const LEADING: f64 = 10.;
-const MARK_GAP: f64 = 7.;
-const TRAILING: f64 = 8.;
+const MIN_WIDTH: f64 = 72.;
+const MAX_WIDTH: f64 = 340.;
+/// The mark's lead and size, and the room between it and the line.
+const LEADING: f64 = 12.;
+const MARK: f64 = 16.;
+const MARK_GAP: f64 = 6.;
+/// The line's end to the capsule's (the glass bar's lead).
+const TRAILING: f64 = 14.;
+/// A label in an NSTextField stands 2 pt inside its frame.
+const TEXT_INSET: f64 = 2.;
+const FONT: f64 = 13.;
 const BADGE_GAP: f64 = 6.;
 const BADGE_PAD: f64 = 4.;
 const BADGE_HEIGHT: f64 = 16.;
 const UNDO_GAP: f64 = 10.;
 const UNDO_PAD: f64 = 5.;
 const UNDO_HEIGHT: f64 = 22.;
-const ACTION_WIDTH: f64 = 22.;
-const ACTION_GAP: f64 = 2.;
-const ACTIONS_WIDTH: f64 = 2. * ACTION_WIDTH + ACTION_GAP;
-const HOVER_SECONDS: f64 = 0.120;
+/// Pause and Stop: toolbar buttons (bezel under the pointer only), their
+/// glyphs smaller than the toolbar's so they stay quiet beside the line.
+const ACTION: f64 = 28.;
+const ACTION_GLYPH: f64 = 11.;
+const ACTIONS_GAP: f64 = 4.;
+const ACTIONS_INSET: f64 = 4.;
+const ACTIONS_WIDTH: f64 = 2. * ACTION;
 const SIZE_SECONDS: f64 = 0.180;
-pub(super) const ACTIONS: [&str; 2] = ["Ⅱ", "■"];
+const TEXT_SECONDS: f64 = 0.200;
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
 fn centered(x: f64, w: f64, h: f64) -> NSRect {
-    rect(x, (HEIGHT - h) / 2., w, h)
+    rect(x, ((HEIGHT - h) / 2.).round(), w, h)
 }
 
 fn capsule(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
@@ -56,25 +71,48 @@ pub(super) fn title(text: &str, size: f64, color: &NSColor) -> Retained<NSAttrib
     }
 }
 
-/// The run's state, or its whole current step while it works (never a
-/// fragment of streaming words: `Session::live_step`).
-fn copy(status: &AgentStatus) -> &str {
+fn text_width(text: &str) -> f64 {
+    title(text, FONT, &NSColor::labelColor()).size().width.ceil()
+}
+
+/// A step as the pill says it: whole words on one line, without a trailing
+/// "…" (the pill's own motion says it is ongoing); `None` when nothing in it
+/// is a word.
+pub(super) fn step(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = flat.as_str().trim_end();
+    while let Some(rest) = s.strip_suffix('…').or_else(|| s.strip_suffix("...")) {
+        s = rest.trim_end();
+    }
+    s.chars().any(char::is_alphanumeric).then(|| s.to_owned())
+}
+
+/// The run's state, or its whole current step while it works; "Thinking"
+/// before it has one (`Session::live_step`).
+fn copy(status: &AgentStatus) -> String {
     if !status.working {
-        status.undo_feedback.unwrap_or(if status.failed {
-            "Needs attention"
-        } else if status.stopped {
-            "Stopped"
-        } else {
-            "Done"
-        })
+        status
+            .undo_feedback
+            .unwrap_or(if status.failed {
+                "Needs attention"
+            } else if status.stopped {
+                "Stopped"
+            } else {
+                "Done"
+            })
+            .into()
     } else if status.attention {
-        "Needs your answer"
+        "Needs your answer".into()
     } else if status.paused {
-        "Paused · ⇧⌘. to resume"
+        "Paused · ⇧⌘. to resume".into()
     } else if status.held {
-        "Waiting for you to finish"
+        "Waiting for you to finish".into()
     } else {
-        status.progress.as_deref().unwrap_or("Agent working")
+        status
+            .progress
+            .as_deref()
+            .and_then(step)
+            .unwrap_or_else(|| "Thinking".into())
     }
 }
 
@@ -90,10 +128,7 @@ impl Content {
         let count = status.additional_runs;
         Self {
             working: status.working,
-            text: copy(status)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
+            text: copy(status),
             badge: (status.working && count > 0)
                 .then(|| title(&format!("+{count}"), 10., &NSColor::secondaryLabelColor())),
             undo: (!status.working
@@ -101,17 +136,6 @@ impl Content {
                 && status.undo_feedback != Some(AgentStatus::UNDOING))
                 .then(|| title("Undo", 13., &native_color(t.colors.accent_text))),
         }
-    }
-
-    fn text_x(&self) -> f64 {
-        LEADING + if self.working { 8. } else { 10. } + MARK_GAP
-    }
-
-    fn text_width(&self, text: &str) -> f64 {
-        title(text, 13., &NSColor::controlTextColor())
-            .size()
-            .width
-            .ceil()
     }
 
     fn badge_width(&self) -> f64 {
@@ -126,44 +150,40 @@ impl Content {
             .map_or(0., |undo| undo.size().width.ceil() + 2. * UNDO_PAD)
     }
 
-    fn decorations(&self) -> f64 {
-        self.badge
-            .as_ref()
-            .map_or(0., |_| BADGE_GAP + self.badge_width())
-            + self
-                .undo
-                .as_ref()
-                .map_or(0., |_| UNDO_GAP + self.undo_width())
-    }
-
-    fn preferred_width(&self) -> f64 {
-        let fixed = self.text_x() + self.decorations() + TRAILING;
-        let natural = fixed + self.text_width(&self.text);
-        // Very short multi-run titles still need room for the badge and an
-        // ellipsis when controls appear. Don't reserve that column otherwise.
-        let hover_min = if self.badge.is_some() {
-            fixed + self.text_width("…") + BADGE_GAP + ACTIONS_WIDTH
+    /// Everything but the line: the mark before it, and after it the badge,
+    /// Undo, and Pause and Stop (or the trailing room).
+    fn fixed(&self) -> f64 {
+        let after = if self.working {
+            ACTIONS_GAP + ACTIONS_WIDTH + ACTIONS_INSET
         } else {
-            MIN_WIDTH
+            TRAILING
         };
-        natural.max(hover_min).clamp(MIN_WIDTH, MAX_WIDTH)
+        LEADING
+            + MARK
+            + MARK_GAP
+            + self.badge.as_ref().map_or(0., |_| BADGE_GAP + self.badge_width())
+            + self.undo.as_ref().map_or(0., |_| UNDO_GAP + self.undo_width())
+            + after
     }
 
-    fn layout(&self, width: f64, hover: bool) -> Layout {
-        let actions = (hover && self.working)
-            .then(|| centered(width - TRAILING - ACTIONS_WIDTH, ACTIONS_WIDTH, HEIGHT));
-        let text_right = actions.map_or(width - TRAILING, |r| r.origin.x - BADGE_GAP);
-        let x = self.text_x();
-        let budget = (text_right - x - self.decorations()).max(0.);
-        let fitted = crate::agent_launcher::fit_presence_title(&self.text, budget, |text| {
-            self.text_width(text)
-        });
-        let title = title(&fitted, 13., &NSColor::controlTextColor());
-        let end = x + title.size().width.ceil();
+    /// The width that hugs the whole line, within the pill's bounds.
+    fn preferred_width(&self) -> f64 {
+        (self.fixed() + text_width(&self.text)).clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+
+    fn layout(&self, width: f64) -> Layout {
+        let text_x = LEADING + MARK + MARK_GAP;
+        let natural = text_width(&self.text);
+        let room = (width - self.fixed()).max(0.);
+        let shown = natural.min(room);
+        let end = text_x + shown;
         Layout {
             width,
-            title,
-            text_x: x,
+            text: self.text.clone(),
+            text_x,
+            natural,
+            shown,
+            mark: centered(LEADING, MARK, MARK),
             badge: self.badge.as_ref().map(|badge| {
                 (
                     centered(end + BADGE_GAP, self.badge_width(), BADGE_HEIGHT),
@@ -176,24 +196,48 @@ impl Content {
                     undo.clone(),
                 )
             }),
-            actions,
+            actions: self.working.then(|| {
+                centered(
+                    width - ACTIONS_INSET - ACTIONS_WIDTH,
+                    ACTIONS_WIDTH,
+                    ACTION,
+                )
+            }),
         }
     }
 }
 
+/// Where everything stands in a pill `width` wide.
 pub(super) struct Layout {
     pub(super) width: f64,
-    pub(super) title: Retained<NSAttributedString>,
+    /// The whole line: never shortened, only faded where it is cut.
+    pub(super) text: String,
     pub(super) text_x: f64,
+    /// The line's own width, and how much of it shows.
+    pub(super) natural: f64,
+    pub(super) shown: f64,
+    pub(super) mark: NSRect,
     pub(super) badge: Option<(NSRect, Retained<NSAttributedString>)>,
     pub(super) undo: Option<(NSRect, Retained<NSAttributedString>)>,
     pub(super) actions: Option<NSRect>,
 }
 
+impl Layout {
+    /// The line is longer than its room: its end fades out.
+    pub(super) fn cut(&self) -> bool {
+        self.shown + 0.5 < self.natural
+    }
+}
+
 #[cfg(test)]
-pub(super) fn layout(status: &AgentStatus, t: &Tokens, hovered: bool) -> Layout {
+pub(super) fn layout(status: &AgentStatus, t: &Tokens) -> Layout {
     let content = Content::new(status, t);
-    content.layout(content.preferred_width(), hovered)
+    content.layout(content.preferred_width())
+}
+
+#[cfg(test)]
+pub(super) fn layout_at(status: &AgentStatus, t: &Tokens, width: f64) -> Layout {
+    Content::new(status, t).layout(width)
 }
 
 fn draw_centered(text: &NSAttributedString, r: NSRect) {
@@ -204,121 +248,80 @@ fn draw_centered(text: &NSAttributedString, r: NSRect) {
     ));
 }
 
-impl Layout {
-    fn draw(&self, t: &Tokens, working: bool) {
-        native_color(t.colors.field).setFill();
-        capsule(rect(0., 0., self.width, HEIGHT), HEIGHT / 2.).fill();
-        if working {
-            draw_centered(
-                &self.title,
-                centered(self.text_x, self.title.size().width, HEIGHT),
-            );
-        }
-        if let Some((r, badge)) = &self.badge {
-            // Inset the stroke so the measured capsule includes the full 1 pt.
-            let border = NSInsetRect(*r, 0.5, 0.5);
-            let shape = capsule(border, border.size.height / 2.);
-            NSColor::secondaryLabelColor()
-                .colorWithAlphaComponent(0.55)
-                .setStroke();
-            shape.setLineWidth(1.);
-            shape.stroke();
-            draw_centered(badge, *r);
+/// What the mark shows: the agent's sparkles while a run is on (in the
+/// label's ink and breathing while it works, quieter while it waits, the
+/// warning colour while it needs an answer); a check, or a dot for other
+/// feedback, once it is done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mark {
+    Working,
+    Waiting,
+    Attention,
+    Done,
+    Feedback,
+}
+
+impl Mark {
+    fn of(status: &AgentStatus) -> Self {
+        if status.working {
+            if status.attention {
+                Mark::Attention
+            } else if status.paused || status.held {
+                Mark::Waiting
+            } else {
+                Mark::Working
+            }
+        } else if status.undo_feedback.is_none_or(|f| f == AgentStatus::UNDONE) {
+            Mark::Done
+        } else {
+            Mark::Feedback
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn draw_fixture(&self, status: &AgentStatus, t: &Tokens, undo_hot: bool) {
-        self.draw(t, status.working);
-        if !status.working {
-            draw_centered(
-                &self.title,
-                centered(self.text_x, self.title.size().width, HEIGHT),
-            );
+    fn image(self) -> Option<Retained<NSImage>> {
+        if matches!(self, Mark::Working | Mark::Waiting | Mark::Attention) {
+            let image =
+                glyph_image(crate::icons::glyph("sparkles")?, ACTION_GLYPH + 3., "Agent")?;
+            image.setTemplate(true);
+            return Some(image);
         }
-        let (marker, image) = marker(status, 0., t);
-        image.drawInRect(marker);
-        if let Some((r, undo)) = &self.undo {
-            if undo_hot {
-                native_color(t.colors.accent)
-                    .colorWithAlphaComponent(0.16)
-                    .setFill();
-                capsule(*r, r.size.height / 2.).fill();
+        let feedback = self == Mark::Feedback;
+        let draw = block2::RcBlock::new(move |_: NSRect| -> objc2::runtime::Bool {
+            NSColor::blackColor().set();
+            if feedback {
+                NSBezierPath::bezierPathWithOvalInRect(rect(5., 5., 6., 6.)).fill();
+            } else {
+                let check = NSBezierPath::bezierPath();
+                check.setLineWidth(1.5);
+                check.setLineCapStyle(NSLineCapStyle::Round);
+                check.setLineJoinStyle(NSLineJoinStyle::Round);
+                check.moveToPoint(NSPoint::new(3.75, 7.6));
+                check.lineToPoint(NSPoint::new(6.7, 4.8));
+                check.lineToPoint(NSPoint::new(12.25, 10.9));
+                check.stroke();
             }
-            draw_centered(undo, *r);
-        }
-        if let Some(r) = self.actions {
-            for (index, glyph) in ACTIONS.iter().enumerate() {
-                draw_centered(
-                    &title(glyph, 13., &NSColor::controlTextColor()),
-                    centered(
-                        r.origin.x + index as f64 * (ACTION_WIDTH + ACTION_GAP),
-                        ACTION_WIDTH,
-                        HEIGHT,
-                    ),
-                );
-            }
+            objc2::runtime::Bool::YES
+        });
+        let image =
+            NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(MARK, MARK), false, &draw);
+        image.setTemplate(true);
+        Some(image)
+    }
+
+    fn tint(self, t: &Tokens) -> Retained<NSColor> {
+        match self {
+            Mark::Working => NSColor::labelColor(),
+            Mark::Attention => native_color(t.colors.warning),
+            Mark::Waiting | Mark::Done | Mark::Feedback => NSColor::secondaryLabelColor(),
         }
     }
 }
 
-fn marker(status: &AgentStatus, phase: f64, t: &Tokens) -> (NSRect, Retained<NSImage>) {
-    let working = status.working;
-    let paused = status.paused;
-    let feedback = status.undo_feedback;
-    let glow = working && !paused && !status.held && !status.attention;
-    let alpha = if t.accessibility.reduce_motion {
-        0.35
-    } else {
-        0.35 + 0.15 * (phase * std::f64::consts::PI).sin()
-    };
-    let accent = t.colors.accent;
-    let size = 18.;
-    let center = NSPoint::new(9., 9.);
-    let draw = block2::RcBlock::new(move |_: NSRect| -> objc2::runtime::Bool {
-        if working {
-            let color = if paused {
-                NSColor::secondaryLabelColor()
-            } else {
-                native_color(accent)
-            };
-            if glow
-                && let Some(soft) = NSGradient::initWithStartingColor_endingColor(
-                    NSGradient::alloc(),
-                    &color.colorWithAlphaComponent(alpha),
-                    &color.colorWithAlphaComponent(0.),
-                )
-            {
-                soft.drawFromCenter_radius_toCenter_radius_options(
-                    center,
-                    4.,
-                    center,
-                    9.,
-                    NSGradientDrawingOptions::empty(),
-                );
-            }
-            color.setFill();
-            NSBezierPath::bezierPathWithOvalInRect(rect(5., 5., 8., 8.)).fill();
-        } else if feedback.is_none() || feedback == Some(AgentStatus::UNDONE) {
-            NSColor::secondaryLabelColor().setStroke();
-            let check = NSBezierPath::bezierPath();
-            check.setLineWidth(1.5);
-            check.setLineCapStyle(NSLineCapStyle::Round);
-            check.setLineJoinStyle(NSLineJoinStyle::Round);
-            check.moveToPoint(NSPoint::new(4.75, 8.6));
-            check.lineToPoint(NSPoint::new(7.7, 5.8));
-            check.lineToPoint(NSPoint::new(13.25, 11.9));
-            check.stroke();
-        } else {
-            NSColor::secondaryLabelColor().setFill();
-            NSBezierPath::bezierPathWithOvalInRect(rect(6., 6., 6., 6.)).fill();
-        }
-        objc2::runtime::Bool::YES
-    });
-    (
-        centered(LEADING + if working { 4. } else { 5. } - 9., size, size),
-        NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(size, size), false, &draw),
-    )
+struct UndoState {
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
+    accent: Cell<u32>,
+    reduce_motion: Cell<bool>,
 }
 
 fn tracking(view: &NSView) {
@@ -337,13 +340,6 @@ fn tracking(view: &NSView) {
         )
     };
     view.addTrackingArea(&area);
-}
-
-struct UndoState {
-    hovered: Cell<bool>,
-    pressed: Cell<bool>,
-    accent: Cell<u32>,
-    reduce_motion: Cell<bool>,
 }
 
 define_class!(
@@ -452,12 +448,13 @@ pub(super) struct Views {
     layout: RefCell<Layout>,
     width: Cell<f64>,
     motion: Cell<Option<(Instant, Analytic)>>,
-    hovered: Cell<bool>,
+    mark: Cell<Option<Mark>>,
     marker: Retained<NSImageView>,
+    label: Retained<NSTextField>,
     steer: Retained<NSButton>,
-    done: Retained<NSTextField>,
     undo: Retained<Undo>,
-    actions: Retained<NSView>,
+    pause: Retained<NSButton>,
+    stop: Retained<NSButton>,
 }
 
 define_class!(
@@ -484,19 +481,19 @@ define_class!(
         }
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
-            let v = self.ivars();
-            let working = v.status.borrow().as_ref().is_some_and(|status| status.working);
-            v.layout.borrow().draw(&v.tokens.borrow(), working);
+            // The badge's hairline capsule; the glass is the toolbar's.
+            if let Some((r, badge)) = &self.ivars().layout.borrow().badge {
+                // Inset the stroke so the measured capsule includes the full 1 pt.
+                let border = NSInsetRect(*r, 0.5, 0.5);
+                let shape = capsule(border, border.size.height / 2.);
+                NSColor::secondaryLabelColor()
+                    .colorWithAlphaComponent(0.55)
+                    .setStroke();
+                shape.setLineWidth(1.);
+                shape.stroke();
+                draw_centered(badge, *r);
+            }
         }
-        #[unsafe(method(updateTrackingAreas))]
-        fn tracking(&self) {
-            unsafe { let _: () = msg_send![super(self), updateTrackingAreas]; }
-            tracking(self);
-        }
-        #[unsafe(method(mouseEntered:))]
-        fn entered(&self, _: &NSEvent) { self.set_hovered(true); }
-        #[unsafe(method(mouseExited:))]
-        fn exited(&self, _: &NSEvent) { self.set_hovered(false); }
     }
 );
 
@@ -504,24 +501,23 @@ impl CoeditPresence {
     pub(super) fn new(mtm: MainThreadMarker, target: &Target, t: &Tokens) -> Retained<Self> {
         let configure = |button: &NSButton, tag| {
             button.setTag(tag);
-            button.setBordered(false);
             unsafe {
                 button.setTarget(Some(target));
                 button.setAction(Some(sel!(coedit:)));
             }
         };
-        let button = |tag, text: &str| {
-            let b = unsafe {
-                NSButton::buttonWithTitle_target_action(&NSString::from_str(text), None, None, mtm)
-            };
-            configure(&b, tag);
-            b
+        let steer = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(""), None, None, mtm)
         };
-        let steer = button(0, "");
+        configure(&steer, 0);
+        steer.setBordered(false);
         steer.setTransparent(true);
-        let done = NSTextField::labelWithString(&NSString::from_str("Done"), mtm);
-        done.setFont(Some(&NSFont::systemFontOfSize(13.)));
-        done.setTextColor(Some(&NSColor::controlTextColor()));
+        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(FONT)));
+        label.setTextColor(Some(&NSColor::labelColor()));
+        label.setLineBreakMode(NSLineBreakMode::ByClipping);
+        label.setWantsLayer(true);
+        label.setAccessibilityElement(false);
         let undo: Retained<Undo> = unsafe {
             msg_send![super(Undo::alloc(mtm).set_ivars(UndoState {
                 hovered: Cell::new(false), pressed: Cell::new(false), accent: Cell::new(t.colors.accent),
@@ -529,6 +525,7 @@ impl CoeditPresence {
             })), initWithFrame: NSRect::ZERO]
         };
         configure(&undo, 1);
+        undo.setBordered(false);
         undo.setButtonType(NSButtonType::MomentaryPushIn);
         undo.setAlignment(NSTextAlignment::Center);
         undo.setWantsLayer(true);
@@ -536,29 +533,38 @@ impl CoeditPresence {
             layer.setCornerRadius(UNDO_HEIGHT / 2.);
         }
         undo.setAccessibilityLabel(Some(&NSString::from_str("Undo Agent Turn")));
-        let actions = NSView::new(mtm);
-        for (i, label) in ["Pause or Resume Agent", "Stop Agent"].iter().enumerate() {
-            let b = button(i as isize + 2, ACTIONS[i]);
-            let label = NSString::from_str(label);
-            b.setFrame(centered(
-                i as f64 * (ACTION_WIDTH + ACTION_GAP),
-                ACTION_WIDTH,
-                HEIGHT,
-            ));
-            b.setToolTip(Some(&label));
-            b.setAccessibilityLabel(Some(&label));
-            actions.addSubview(&b);
-        }
+        // The toolbar's own buttons: its bezel only under the pointer, the
+        // glyphs in the secondary ink.
+        let action = |tag, glyph: &str, name: &str| {
+            let image = crate::icons::glyph(glyph)
+                .and_then(|g| glyph_image(g, ACTION_GLYPH, name))
+                .unwrap_or_else(|| symbol(glyph, name));
+            image.setTemplate(true);
+            let b = unsafe {
+                NSButton::buttonWithImage_target_action(&image, None, None, mtm)
+            };
+            configure(&b, tag);
+            b.setBezelStyle(NSBezelStyle::Toolbar);
+            b.setShowsBorderOnlyWhileMouseInside(true);
+            b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            let name = NSString::from_str(name);
+            b.setToolTip(Some(&name));
+            b.setAccessibilityLabel(Some(&name));
+            b
+        };
+        let pause = action(2, "pause.fill", "Pause or Resume Agent");
+        let stop = action(3, "composer.stop", "Stop Agent");
         let marker = NSImageView::new(mtm);
         marker.setAccessibilityElement(false);
+        marker.setImageScaling(NSImageScaling::ScaleNone);
         let content = Content::new(&AgentStatus::default(), t);
         let view: Retained<Self> = unsafe {
             msg_send![super(Self::alloc(mtm).set_ivars(Views {
                 tokens: RefCell::new(t.clone()), status: RefCell::new(None),
-                layout: RefCell::new(content.layout(MIN_WIDTH,false)), content: RefCell::new(content),
-                width: Cell::new(MIN_WIDTH), motion: Cell::new(None), hovered: Cell::new(false),
-                marker, steer, done, undo, actions,
-            })), initWithFrame: rect(0.,0.,MIN_WIDTH,HEIGHT)]
+                layout: RefCell::new(content.layout(MIN_WIDTH)), content: RefCell::new(content),
+                width: Cell::new(MIN_WIDTH), motion: Cell::new(None), mark: Cell::new(None),
+                marker, label, steer, undo, pause, stop,
+            })), initWithFrame: rect(0., 0., MIN_WIDTH, HEIGHT)]
         };
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         view.setContentHuggingPriority_forOrientation(
@@ -568,16 +574,15 @@ impl CoeditPresence {
         let v = view.ivars();
         for child in [
             &*v.marker as &NSView,
+            &*v.label,
             &*v.steer,
-            &*v.done,
             &*v.undo,
-            &*v.actions,
+            &*v.pause,
+            &*v.stop,
         ] {
             view.addSubview(child);
         }
-        v.done.setHidden(true);
         v.undo.setHidden(true);
-        v.actions.setHidden(true);
         view
     }
 
@@ -602,6 +607,7 @@ impl CoeditPresence {
             v.undo.ivars().accent.set(t.colors.accent);
             v.undo.ivars().reduce_motion.set(t.accessibility.reduce_motion);
             v.undo.update_fill();
+            v.mark.set(None);
         }
         let content = Content::new(status, t);
         let preferred = content.preferred_width();
@@ -615,6 +621,27 @@ impl CoeditPresence {
         };
         v.steer
             .setAccessibilityLabel(Some(&NSString::from_str(&label)));
+        // A new line cross-fades in where the old one stood.
+        let changed = v.content.borrow().text != content.text;
+        if changed && !first && !t.accessibility.reduce_motion && !self.isHidden()
+            && let Some(layer) = v.label.layer()
+        {
+            let fade = CATransition::new();
+            unsafe {
+                fade.setType(kCATransitionFade);
+            }
+            fade.setDuration(TEXT_SECONDS);
+            layer.addAnimation_forKey(&fade, Some(&NSString::from_str("text")));
+        }
+        v.label.setStringValue(&NSString::from_str(&content.text));
+        let resume = status.paused;
+        let glyph = if resume { "play.fill" } else { "pause.fill" };
+        if let Some(image) = crate::icons::glyph(glyph)
+            .and_then(|g| glyph_image(g, ACTION_GLYPH, "Pause or Resume Agent"))
+        {
+            image.setTemplate(true);
+            v.pause.setImage(Some(&image));
+        }
         *v.content.borrow_mut() = content;
         if v.content.borrow().undo.is_none() {
             v.undo.ivars().hovered.set(false);
@@ -625,13 +652,26 @@ impl CoeditPresence {
         self.refresh(self.available_width());
     }
 
+    /// The mark for `status`; while the run works it breathes with `phase`
+    /// (seconds), 0 holding it at full ink.
     pub(super) fn paint_marker(&self, status: &AgentStatus, phase: f64, t: &Tokens) {
-        let (frame, image) = marker(status, phase, t);
-        let view = &self.ivars().marker;
-        if view.frame() != frame {
-            view.setFrame(frame);
+        let v = self.ivars();
+        let mark = Mark::of(status);
+        if v.mark.get() != Some(mark) {
+            v.mark.set(Some(mark));
+            v.marker.setImage(mark.image().as_deref());
+            v.marker.setContentTintColor(Some(&mark.tint(t)));
         }
-        view.setImage(Some(&image));
+        let frame = v.layout.borrow().mark;
+        if v.marker.frame() != frame {
+            v.marker.setFrame(frame);
+        }
+        let alpha = if mark == Mark::Working && !t.accessibility.reduce_motion {
+            0.7 + 0.3 * (phase * std::f64::consts::PI).cos()
+        } else {
+            1.
+        };
+        v.marker.setAlphaValue(alpha);
     }
 
     fn available_width(&self) -> f64 {
@@ -646,51 +686,35 @@ impl CoeditPresence {
     fn refresh(&self, width: f64) {
         let v = self.ivars();
         let content = v.content.borrow();
-        let next = content.layout(width, v.hovered.get());
+        let next = content.layout(width);
         let working = content.working;
-        v.steer.setHidden(!working);
+        let size = v.label.fittingSize();
+        v.label.setFrame(centered(
+            next.text_x - TEXT_INSET,
+            next.shown + 2. * TEXT_INSET,
+            size.height,
+        ));
+        crate::glass_bar::fade_end(&v.label, next.cut());
+        v.marker.setFrame(next.mark);
+        // The native button covers the mark and the line (Steer).
         let end = next.actions.map_or(width, |r| r.origin.x);
-        // The native button covers the marker as well as the label (Steer).
+        v.steer.setHidden(!working);
         v.steer.setFrame(centered(0., end, HEIGHT));
-        v.done.setHidden(working);
         v.undo.setHidden(next.undo.is_none());
         v.undo.setEnabled(next.undo.is_some());
-        if !working {
-            v.done.setStringValue(&next.title.string());
-            // The plain NSTextField label has a 2 pt internal text inset.
-            v.done.setFrame(centered(
-                next.text_x - 2.,
-                next.title.size().width + 5.,
-                v.done.fittingSize().height,
-            ));
-        }
         if let Some((r, title)) = &next.undo {
             v.undo.setFrame(*r);
             v.undo.setAttributedTitle(title);
         }
-        let show = next.actions.is_some();
+        v.pause.setHidden(next.actions.is_none());
+        v.stop.setHidden(next.actions.is_none());
         if let Some(r) = next.actions {
-            v.actions.setFrame(r);
+            v.pause.setFrame(rect(r.origin.x, r.origin.y, ACTION, r.size.height));
+            v.stop.setFrame(rect(r.origin.x + ACTION, r.origin.y, ACTION, r.size.height));
         }
-        if show != !v.actions.isHidden() {
-            v.actions.setHidden(!show);
-            if show {
-                if v.tokens.borrow().accessibility.reduce_motion {
-                    v.actions.setAlphaValue(1.);
-                } else {
-                    v.actions.setAlphaValue(0.);
-                    fade(&v.actions, 1., HOVER_SECONDS);
-                }
-            }
-        }
+        drop(content);
         *v.layout.borrow_mut() = next;
         self.setNeedsDisplay(true);
-    }
-
-    fn set_hovered(&self, hovered: bool) {
-        if self.ivars().hovered.replace(hovered) != hovered {
-            self.refresh(self.available_width());
-        }
     }
 
     fn apply_width(&self, width: f64) {

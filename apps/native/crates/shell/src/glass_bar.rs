@@ -325,7 +325,7 @@ impl Render for GlassBar {
 
 /// Fades `line`'s last [`FADE`] points out when it is cut (a mask: the text
 /// never moves), or shows it whole.
-fn fade_end(line: &NSTextField, cut: bool) {
+pub(crate) fn fade_end(line: &NSTextField, cut: bool) {
     line.setWantsLayer(true);
     let Some(layer) = line.layer() else { return };
     if !cut {
