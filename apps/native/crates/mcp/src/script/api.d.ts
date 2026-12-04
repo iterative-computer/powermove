@@ -320,7 +320,7 @@ declare namespace pm {
     function add<E extends EffectId>(layer: LayerId, effect: E, params?: EffectParams[E], options?: { index?: number }): Promise<Effect<E>>;
     /** The effects on a layer, in stack order. */
     function on(layer: LayerId): Promise<AppliedEffect[]>;
-    /** Handles to the effects of one kind already on a layer (added earlier), in stack order, to change or animate. */
+    /** The effects of one kind already on a layer (added earlier), in stack order, with their parameters as set (params), to read, change or animate. */
     function get<E extends EffectId>(layer: LayerId, effect: E): Promise<Effect<E>[]>;
     /** Change parameters of an effect on a layer (static, or keyframes at `time`). */
     function set<E extends EffectId>(effect: Effect<E>, params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
@@ -386,6 +386,8 @@ declare namespace pm {
   namespace text {
     /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. */
     function title(content: string, options?: TitleOptions): Promise<Title>;
+    /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
+    function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
     /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an accent bar, an optional `kicker` above the value and `label` under it; it slides in at `at` (on the line that states it) and out after `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
     function stat(value: string | number, options: StatOptions): Promise<StatCard>;
     /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) in an outlined button, built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
@@ -407,9 +409,11 @@ declare namespace pm {
     /** A captions layer's cues (paged reads are done for you). */
     function cues(layer: LayerId): Promise<Cue[]>;
     /** Restyle captions: a preset and/or overrides. A layer placed by reels.make or pm.captions.place keeps its placement (its cue moves are made again for the new band). */
-    function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
+    function style(layer: LayerId, style: CaptionStyleInput): Promise<{ protection: CaptionProtection } | undefined>;
     /** One steady band for the whole layer: "lower" (default: below the face, clear of insets, inside the safe zone), "upper", or { y } (the band's top: composition pixels, or a fraction of the height). Only a cue that would cover a face or inset glides off it and back (eased, never a jump); `lock: true` keeps every cue in the band. `band` in the result is where the captions draw. */
-    function place(layer: LayerId, options?: { band?: CaptionBand; lock?: boolean }): Promise<CaptionPlaced>;
+    function place(layer: LayerId, options?: { band?: CaptionBand; lock?: boolean; /** false: no automatic shadow or backplate */ protect?: false }): Promise<CaptionPlaced>;
+    /** Read the picture under the captions and add a soft shadow or a dark backplate where the words would not read (generate, place and style do this already); a shadow or backplate you set is kept. */
+    function protect(layer: LayerId): Promise<CaptionProtection | null>;
     /** Edit cues: replace, insert, update, delete, merge, split, move or import. A cue's text changed by hand stays that cue's (captions made fromEdit keep it when they re-flow after cuts.adjust/restore/apply, while its words still play); only a respelling of words the transcript misheard ("umbility" → "humility") is kept as a correction for later generates and the transcript (`corrections` in the result), never a rewording (in → It's, can → can't). */
     function edit(layer: LayerId, edit: CaptionEdit): Promise<CaptionEdited>;
     /** This run's caption corrections, heard → said; pm.captions.corrections.remove(heard) takes one or more out. */
@@ -689,6 +693,8 @@ interface Review {
   joinRanks?: { blocking: number; listen: number; info: number; clean: number };
   composition: CompositionId;
   duration: Seconds;
+  /** Black by design, not counted: a span a layer fades out into or in from (a title card's fades), or a short lead-in at the start. */
+  designedBlack?: { at: Seconds; seconds: Seconds; why: string }[];
   findings: Finding[];
   /** Every join of the composition as heard (with `transcript`): check your own cuts with it. Compact: only those with a problem, without their sound measures (audio is null; listen keeps verdict, confidence, heard and expected), so 20 flagged joins fit a script's return. */
   joins: Join[];
@@ -772,7 +778,7 @@ interface LayerDetail extends Layer {
   effects: AppliedEffect[];
   content: { [key: string]: Json };
   /** Video and image clips: `fill` is the scale.x that fills the frame (reframe's), `punchIn` the scale past it in percent (100 = filled, 110 = punched in 10%). */
-  framing?: { fill: number; punchIn: number };
+  framing?: { fill: number; punchIn: number; /** the source picture's own size (rotation applied) */ source?: { width: number; height: number }; /** the picture's size in the composition now, px */ drawn?: { width: number; height: number }; /** when content.w × h differs from the source's shape: it is the box the source is fitted into */ box?: string };
   /** Clips with sound: the clip's gain as set (1 = as recorded; tighten's eased voice steps and evened speakers show here), in dB, and its keys when it changes over the clip (composition seconds). Set it with pm.audio.set. */
   audio?: { gain: number; gainDb: number | null; keys?: { time: Seconds; gain: number; gainDb: number | null }[] };
 }
@@ -783,8 +789,10 @@ interface Effect<E extends EffectId> {
   readonly id: EffectInstanceId;
   readonly layer: LayerId;
   readonly effect: E;
-  /** Its parameters as set when read (pm.effects.get); a handle from add has none. */
-  readonly params?: { [param: string]: Json };
+  /** pm.effects.get: its parameters as set (an animated one's value at its first key), which are animated, and whether it is on. */
+  readonly params?: EffectParams[E];
+  readonly animated?: readonly string[];
+  readonly enabled?: boolean;
   /** Change parameters (static, or keyframes at `time`). */
   set(params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
   /** Keyframe one parameter. */
@@ -1029,7 +1037,7 @@ interface KeySetOpts { replace?: boolean; preserveHandEdits?: boolean }
 interface SheetOpts { count?: number; columns?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10; start?: Seconds; end?: Seconds }
 interface PunchInOpts { scale?: number; focus?: readonly [number, number]; shots?: readonly Seconds[] }
 interface Realternated { punchedIn: LayerId[]; wide: LayerId[]; skipped?: LayerId[]; note?: string }
-type GradeOpts = { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] };
+type GradeOpts = { /** one look, or several layered (["cinematic", "warm"]: their moves from neutral add up) */ look?: Look | readonly Look[]; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] };
 type TransitionOpts<T extends TransitionId> = { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId };
 interface CutChange { outEdge?: Seconds; inEdge?: Seconds; /** the out (in) edge at this source time (seconds in the media, within 2 s of where it is), placed exactly */ outAt?: Seconds; inAt?: Seconds; /** "dip": an outAt/inAt edge goes to the lowest level within 0.06 s of the time asked (`dips` says where and how loud) */ snap?: "dip"; leave?: Seconds; exact?: boolean }
 interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
@@ -1049,7 +1057,7 @@ interface HeldCut { id: HeldId; /** the composition it is held in */ composition
 interface CutsSettled { settled: { held: HeldId; text: string; kind: string; take: string | null; heard: string; cutIds: CutId[]; at: Seconds | null; removed: Seconds; warning?: string }[]; putBack: { held: HeldId; text: string; take: string | null; heard: string }[]; held: { held: HeldId; text: string; kind: string; why: string; tried: { take: string | null; heard?: string | null; why?: string; error?: string }[]; note?: string }[]; summary: string }
 interface HeldOption { /** the held cut it settles */ held?: HeldId; /** true: apply puts the cut back unless heard clean (always for a crossfade) */ listen?: boolean; /** the composition it is held in: pm.cuts.apply acts there, whichever is open */ composition?: CompositionId; take: string; /** a crossfade (s) where the filler runs into the word it keeps (`keeps`); apply listens and puts it back if a word comes out clipped */ fade?: number; fadeEdge?: "start" | "end"; keeps?: string; /** where the sound changes between the filler and the word it keeps (a dip, the voice turning into a hiss, or, over a noisy room, where the spectrum turns most): the crossfaded option is offered only where there is one */ boundary?: { at: Seconds; by: "dip" | "brightness" | "spectrum" | "gap"; strength: number }; /** true: apply keeps the crossfaded cut only when both ears (the speech model and the aligner's own) hear the words at the join whole; else it is put back (`heard` says which ear missed) */ twoEars?: boolean; /** media seconds it cuts, clipped to what still plays (read fresh from pm.cuts.held()) */ source?: [Seconds, Seconds]; /** the range as first offered, when cuts since took part of it */ was?: [Seconds, Seconds]; /** nothing of it plays now: applying it only settles the held cut */ gone?: true; note?: string; now?: [Seconds | null, Seconds | null]; db?: number; belowDb?: number; exact?: true; cut?: WordCut; quietAt?: Seconds | null; asset?: MediaId; kind?: CutKind; reason?: string; words?: string; span?: [Seconds, Seconds] }
 interface CutApplied { applied: boolean; /** the join it made played one framing into the same one: its media's joins were hidden again (punch-ins, dissolves) */ joins?: { relaid: boolean; punchedIn?: number; dissolved?: number; why?: string }; /** heard clipped, doubled, garbled or still playing the cut word, so it was put back */ putBack?: true; /** seconds of picture-less tail trimmed after the edit */ blankTail?: Seconds; take: string | null; cutIds: CutId[]; removed: Seconds; duration: Seconds; /** the composition it was applied in (the option's own) */ composition?: CompositionId; /** its join as heard (every apply listens; null when it couldn't): clean, clipped:<word>, doubled:<word>, garbled, left:<word> (a word the cut removes still plays), breath-cut or click. A crossfaded option heard clipped, doubled, garbled or left is put back (applied: false); any other verdict but clean comes with `warning`. */ heard?: string | null; warning?: string; source?: [Seconds, Seconds]; /** the parts of source that still played and were cut, when cuts since had taken some */ cutSource?: [Seconds, Seconds][]; /** nothing of it played any more: the held cut is settled with nothing cut */ already?: true; why?: string; note?: string; at?: Seconds | null; edges?: JsonObject[]; held?: JsonObject[]; ranges?: RemovedRange[]; review?: NeedsReview[]; summary?: string }
-interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
+interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds; /** the restored clip crossed a camera change between pieces framed apart: split there (source seconds), each part framed for its shot */ reframed?: { split: Seconds[]; note: string } }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */
 interface Cut { id: CutId; /** the ids of cuts that met this one at its join and became this record (one record per join): pm.cuts.adjust, restore, review and look.join take them too */ merged?: CutId[]; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; /** the join's composition time now */ time: Seconds; /** the same as time (the name tighten, joins and review use) */ at: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[];
@@ -1097,7 +1105,7 @@ interface CaptionsResult { layer: LayerId; cues: number; /** whose saved house s
   shared?: { size: number; sameBand: boolean; from: string | null; /** seconds of the set's cues with a face or inset in the shared band (each moved), of all cue seconds */ covered?: number | null; of?: number; note?: string };
   /** pm.reels.make: cues that moved off the shared band while a face or inset was in it (`by` px, + down), and cues with no clear band (`over`). */
   movedCues?: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[];
-  /** pm.reels.make: the label of the placement frame shown (pm.show) */ frame?: string; note?: string }
+  /** pm.reels.make: the label of the placement frame shown (pm.show) */ frame?: string; /** a shadow or backplate added where the words would not read over the picture */ protection?: CaptionProtection; note?: string }
 /** A reel edge at a word: the index of a word in pm.media.dialogue's words (the indices cuts name). The reel starts just before it (or ends just after it), and the sentence snap keeps that edge. */
 interface ReelWord { word: number }
 interface ReelRange { /** source seconds, or { word } to start just before that word (the snap keeps it) */ start: Seconds | ReelWord; /** source seconds, or { word } to end just after that word (the snap keeps it) */ end: Seconds | ReelWord; name?: string; cuts?: readonly WordCut[]; /** false: exactly as given, not snapped to whole sentences */ snap?: boolean; /** false: this reel cuts no restart its cuts don't name */ restarts?: boolean }
@@ -1116,9 +1124,11 @@ interface CaptionFit { fits: boolean; size: number; fitsAt: number; column: numb
 interface Listen { listen?: boolean }
 /** compact: one return's worth; cursor: the word index a page starts at (the last page's nextCursor). */
 interface DialogueOpts { compact?: true; cursor?: number }
-interface CaptionGen { style?: CaptionPreset; /** the size in px (the most placement and fit may use: they only shrink it) */ size?: number; maxWords?: number; /** heard → said; false skips this run's earlier corrections */ replace?: { [heard: string]: string } | false; fromEdit?: boolean; avoidInsets?: boolean; /** one steady band: "lower" (below the face, clear of insets; reels' default), "upper", or { y } (its top, px or a fraction of the height) */ band?: CaptionBand; /** every cue stays in the band (no cue moves off a face); word highlighting stays */ lock?: boolean; /** a soft fade in and out of each cue, in seconds (cinematic: 0.25 unless given; 0: none) */ fade?: Seconds }
+interface CaptionGen { style?: CaptionPreset; /** the size in px (the most placement and fit may use: they only shrink it) */ size?: number; maxWords?: number; /** heard → said; false skips this run's earlier corrections */ replace?: { [heard: string]: string } | false; fromEdit?: boolean; avoidInsets?: boolean; /** one steady band: "lower" (below the face, clear of insets; reels' default), "upper", or { y } (its top, px or a fraction of the height) */ band?: CaptionBand; /** every cue stays in the band (no cue moves off a face); word highlighting stays */ lock?: boolean; /** a soft fade in and out of each cue, in seconds (cinematic: 0.25 unless given; 0: none) */ fade?: Seconds; /** false: no automatic shadow or backplate (see CaptionProtection) */ protect?: false }
+/** Contrast protection: the picture under the band read per clip; a soft shadow where the words would not read on it, a dark plate where even a shadow would not, nothing where they read (WCAG contrast; thin words need more, a dark outline counts). A shadow or backplate you set is kept. */
+interface CaptionProtection { shadow?: number; backplate?: number; /** the contrast at the lightest picture and what it needs */ readable?: string; /** your own shadow or backplate was kept */ kept?: string; note?: string }
 type CaptionBand = "lower" | "upper" | { y: number };
-interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[] }
+interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a locked lower band too tall for the room under the faces: the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
@@ -1282,8 +1292,8 @@ type PanelKey = "Enter" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "Ar
 type DockId = "left" | "center" | "right" | "bottom";
 /** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
-/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
-interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes; `extensions` (installed ids) makes it a studio that turns them on while it is active, only when the person asks for one. */
+interface WorkspaceLayout { name?: string; extensions?: string[]; workspace?: { id: string; name: string; extensions?: string[] }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
 type Keys = string | readonly string[];
 interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
 /** A panel control by its label or ref, the value to fill or select, the key to press. */

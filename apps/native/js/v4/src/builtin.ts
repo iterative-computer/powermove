@@ -190,6 +190,16 @@ export interface ToolbarItem {
   onClick?: () => unknown;
 }
 
+export type ToolSegment =
+  | "toolSelect"
+  | "toolAnchor"
+  | "toolShape"
+  | "toolPen"
+  | "toolText"
+  | "toolHand"
+  | "toolZoom"
+  | "toolRotate";
+
 export interface ToolbarPatch {
   hidden?: boolean;
   label?: string;
@@ -197,6 +207,8 @@ export interface ToolbarPatch {
   tooltip?: string;
   badge?: string;
   order?: number;
+  /** "tools" only: the tools its segments show, in order (stock: the first five). */
+  segments?: ToolSegment[];
 }
 
 export interface ToolbarAddItem {

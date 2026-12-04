@@ -71,6 +71,7 @@ const FAMILY_RULES: [RegExp, ToolFamily][] = [
   [/^(media_waveform|transcribe_media|generate_captions)$/, "listen"],
   [/^export_captions$/, "panel"],
   [/^check_project$/, "panel"],
+  [/^(run_script|script)$/, "panel"],
   [
     /^(delegate_task|orchestrator_capabilities|task_status|task_cancel|task_send)$/,
     "think",
@@ -157,6 +158,7 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^generate_captions$/, "captioned speech"],
   [/^export_captions$/, "exported captions"],
   [/^apply_commands$/, "edited the composition"],
+  [/^(run_script|script)$/, "edited the composition"],
   [/^edit_video$/, "edited video clips"],
   [/^rollback_changes$/, "undid agent changes"],
   [/^(web|search|browse|fetch)|url/, "searched the web"],
@@ -166,6 +168,96 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^(image|render|draw|screenshot)/, "generated images"],
   [/^computer/, "operated the computer"],
 ];
+const ACTIVE_RULES: [RegExp, string][] = [
+  [/^delegate_task$/, "Asking subagents"],
+  [/^task_status$/, "Checking on subagents"],
+  [/^task_cancel$/, "Stopping a subagent"],
+  [/^task_send$/, "Redirecting a subagent"],
+  [/^thread_launch$/, "Starting a thread"],
+  [/^thread_send$/, "Messaging a thread"],
+  [/^thread_(watch|unwatch)$/, "Following a thread"],
+  [/^thread_(read|list)$/, "Checking threads"],
+  [/^thread_cancel$/, "Stopping a thread"],
+  [/^get_project_state$/, "Inspecting the project"],
+  [/^list_media$/, "Inspecting project media"],
+  [/^replace_media$/, "Replacing media"],
+  [/^import_media(_to_timeline)?$/, "Importing media"],
+  [/^export_video$/, "Exporting a video"],
+  [/^export_status$/, "Checking an export"],
+  [/^manage_media$/, "Managing project media"],
+  [/^get_panel_layout$/, "Checking the panel layout"],
+  [/^open_panel$/, "Opening a panel"],
+  [/^get_panel_state$/, "Checking panel controls"],
+  [/^interact_panel$/, "Using panel controls"],
+  [/^capture_panel$/, "Capturing a panel"],
+  [/^computer_use_panel$/, "Testing panel controls"],
+  [/^get_workspace_state$/, "Inspecting the workspace"],
+  [/^render_frames$/, "Previewing frames"],
+  [/^probe_media$/, "Probing media"],
+  [/^sample_media_frames$/, "Sampling footage"],
+  [/^media_contact_sheet$/, "Building contact sheets"],
+  [/^media_waveform$/, "Mapping silences"],
+  [/^transcribe_media$/, "Transcribing speech"],
+  [/^check_project$/, "Checking the project"],
+  [/^generate_captions$/, "Captioning speech"],
+  [/^export_captions$/, "Exporting captions"],
+  [/^(apply_commands|run_script|script)$/, "Editing the composition"],
+  [/^edit_video$/, "Editing video clips"],
+  [/^rollback_changes$/, "Undoing agent changes"],
+  [/^(web|search|browse|fetch)|url/, "Searching the web"],
+  [/^(bash|command|shell|terminal|exec|run|process)/, "Running a command"],
+  [/^(edit|write|create|patch|file|apply|delete|move)/, "Editing files"],
+  [/^(read|grep|glob|ls|list|find|view)/, "Reading files"],
+  [/^(image|render|draw|screenshot)/, "Generating images"],
+  [/^computer/, "Operating the computer"],
+];
+function activeAction(toolName?: unknown): string {
+  const name = short(toolName);
+  if (!name) return "Working";
+  for (const [pattern, action] of ACTIVE_RULES)
+    if (pattern.test(name)) return action;
+  return `Using ${name.replace(/[_-]+/g, " ")}`;
+}
+const isScriptTool = (toolName: unknown) =>
+  /^(run_script|script)$/.test(short(toolName));
+/** True when a string looks like raw JS/TS source rather than a human label. */
+export function looksLikeScript(text: string): boolean {
+  const s = text.trim();
+  if (!s) return false;
+  return (
+    /^(const|let|var|await|return|async|function|for|if|try)\b/.test(s) ||
+    /\bpm\.[a-z]/i.test(s) ||
+    s.includes("=>") ||
+    s.includes("⏎") ||
+    (s.includes(";") && s.includes("("))
+  );
+}
+function cleanUndoLabel(undo: string): string {
+  return undo
+    .replace(/^One Undo step:\s*/i, "")
+    .replace(/^Agent\s*·\s*/i, "")
+    .replace(/\.$/, "")
+    .trim();
+}
+/** Indices of non-task tool errors that recovered via a later succeeding non-task tool in the same sequence. */
+function recoveredToolIndices(steps: Obj[]): Set<number> {
+  let lastSuccess = -1;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const v = steps[i]!;
+    if (v.kind === "tool" && !v.task && v.status !== "error" && v.status !== "running") {
+      lastSuccess = i;
+      break;
+    }
+  }
+  const recovered = new Set<number>();
+  for (let i = 0; i < steps.length; i++) {
+    const v = steps[i]!;
+    if (v.kind === "tool" && !v.task && v.status === "error" && i < lastSuccess) {
+      recovered.add(i);
+    }
+  }
+  return recovered;
+}
 /** Tools named exactly, as a person says what they did (Aero's ops run as
  * these names, so its rows read the same as MCP's). They outrank the
  * family words ("read 1 file") a prefix like read_ or list_ would give. */
@@ -275,10 +367,12 @@ export function workSummary(steps: Obj[], failures = true): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
   const layers = new Set<string>();
+  const recovered = recoveredToolIndices(steps);
   let failed = 0;
-  for (const v of steps) {
+  for (let i = 0; i < steps.length; i++) {
+    const v = steps[i]!;
     if (v.kind !== "tool") continue;
-    if (v.status === "error") failed++;
+    if (v.status === "error" && !recovered.has(i)) failed++;
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
     const key = composition
@@ -326,7 +420,7 @@ export function workSummary(steps: Obj[], failures = true): string {
         return key;
     }
   });
-  if (failed && failures) parts.push(`${failed} failed`);
+  if (failed && failures) parts.push(`${failed} didn’t finish`);
   return capital(parts.join(" · "));
 }
 
@@ -379,8 +473,12 @@ export interface ToolDetail {
   progress?: string;
   /** A transcription tool found no speech model: offer Settings › Transcription. */
   needsModel?: boolean;
+  /** True when a later call in the same group succeeded after this error. */
+  recovered?: boolean;
   /** A failed script in plain words; its whole reply stays in `output`. */
   failure?: ScriptFailure;
+  /** Inner Powermove operations from a succeeding `run_script`; raw reply stays in `output`. */
+  trace?: ScriptTrace;
 }
 /** What a failed `run_script` came to: the error, and the call that failed
  * (its label, op and argument shape) when a call failed. */
@@ -392,6 +490,17 @@ export interface ScriptFailure {
   op: string;
   args: string;
   calls: number;
+}
+export interface ScriptTraceStep {
+  label: string;
+  op: string;
+  durationMs?: number;
+  ok: boolean;
+}
+export interface ScriptTrace {
+  steps: ScriptTraceStep[];
+  undo: string;
+  changed: boolean;
 }
 /** A tool's reply as an object: the JSON itself, an MCP content list, or
  * JSON after a harness's prefix ("Error: {…}"). */
@@ -438,10 +547,38 @@ export function scriptFailure(output: string): ScriptFailure | undefined {
     calls: reply.trace.length,
   };
 }
+/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`). */
+export function scriptTrace(output: string): ScriptTrace | undefined {
+  const reply = replyObject(output);
+  if (!reply || reply.ok !== true || !Array.isArray(reply.trace)) return undefined;
+  const steps: ScriptTraceStep[] = [];
+  for (const item of reply.trace) {
+    const entry = obj(item);
+    const op = str(entry.op) || str(entry.tool);
+    const label = str(entry.label) || op.replace(/[_-]+/g, " ");
+    if (!label) continue;
+    const durationMs = num(entry.durationMs);
+    steps.push({
+      label,
+      op,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ok: entry.ok !== false,
+    });
+  }
+  const undo = cleanUndoLabel(str(reply.undo));
+  if (!steps.length && !undo) return undefined;
+  return {
+    steps,
+    undo,
+    changed: reply.changed === true,
+  };
+}
 export interface ToolsRow {
   kind: "tools";
   key: string;
   label: string;
+  /** Active present-tense verb while running; editorial outcome when settled. */
+  title: string;
   summary: string;
   status: Status;
   failedCount: number;
@@ -463,7 +600,12 @@ interface Step {
 function groupedToolRow(work: Step[]): ToolsRow {
   const steps = work.filter((s) => s.v.kind === "tool");
   const thoughts = work.filter((s) => s.v.kind === "thought");
-  const failedCount = steps.filter((s) => s.v.status === "error").length;
+  const recoveredIdx = recoveredToolIndices(steps.map((s) => s.v));
+  const recoveredSteps = new Set<Step>();
+  for (const idx of recoveredIdx) recoveredSteps.add(steps[idx]!);
+  const failedCount = steps.filter(
+    (s) => s.v.status === "error" && !recoveredSteps.has(s),
+  ).length;
   const settled = steps.filter((s) => s.v.status !== "running").length;
   const thinking = thoughts.some((s) => s.v.live === true);
   const status: Status =
@@ -504,9 +646,17 @@ function groupedToolRow(work: Step[]): ToolsRow {
   const meta =
     status === "running"
       ? ""
-      : [status === "partial" ? `${failedCount} failed` : "", span]
+      : [
+          status === "error"
+            ? "Didn’t finish"
+            : status === "partial"
+              ? `${failedCount} didn’t finish`
+              : "",
+          span,
+        ]
           .filter(Boolean)
           .join(" · ");
+  const scriptIntents: string[] = [];
   const details: ToolDetail[] = work
     .map((s): ToolDetail => {
       const v = s.v;
@@ -535,60 +685,137 @@ function groupedToolRow(work: Step[]): ToolsRow {
       const name = short(v.toolName);
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
-      const failure = v.status === "error" ? scriptFailure(str(v.output)) : undefined;
+      const rawOutput = task?.status === "cancelled" ? "" : str(v.output);
+      const failure = v.status === "error" ? scriptFailure(rawOutput) : undefined;
+      const trace = v.status !== "error" ? scriptTrace(rawOutput) : undefined;
+      const rawDetail =
+        str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "";
+      const script = isScriptTool(v.toolName);
+      let rowLabel = THREAD_LABELS[name] ?? settledLabel(v);
+      let rowVerb = THREAD_LABELS[name] ?? toolVerb(v);
+      let rowDetail = str(thread.title) || str(v.subjectName) || rawDetail;
+      let rowTarget =
+        str(thread.title) ||
+        str(v.subjectName) ||
+        (rawDetail ? rawDetail.replace(/\s+/g, " ") : "");
+      let rowCall = rawDetail;
+      if (script) {
+        const cleanDetail = looksLikeScript(rawDetail) ? "" : rawDetail;
+        const generic = /^(run script|script|edited the composition)$/i.test(
+          rowVerb.trim(),
+        );
+        const intent =
+          cleanDetail ||
+          (trace?.undo && !/^run script$/i.test(trace.undo) ? trace.undo : "");
+        if (generic && intent) {
+          rowVerb = intent;
+          rowLabel = intent;
+          scriptIntents.push(intent);
+        } else if (generic && trace?.steps.length) {
+          rowVerb = trace.steps[0]!.label;
+          rowLabel = rowVerb;
+        } else if (generic) {
+          rowVerb =
+            v.status === "running"
+              ? "Editing the composition"
+              : "Edited the composition";
+          rowLabel = rowVerb;
+        } else if (!looksLikeScript(rowVerb)) {
+          scriptIntents.push(rowVerb);
+        }
+        // Never leak raw script source into the inline target or call box.
+        if (
+          rowTarget === rowVerb ||
+          looksLikeScript(rowTarget) ||
+          rowTarget === rawDetail.replace(/\s+/g, " ")
+        ) {
+          rowTarget =
+            trace && trace.steps.length > 1
+              ? `${trace.steps.length} steps`
+              : trace &&
+                  trace.steps.length === 1 &&
+                  trace.steps[0]!.label !== rowVerb
+                ? trace.steps[0]!.label
+                : "";
+          rowDetail = rowTarget;
+        }
+        if (looksLikeScript(rowCall) || rowCall === rowVerb) {
+          rowCall = "";
+        }
+      }
       return {
         sourceId: s.row.id,
         rowId: s.row.commandId,
         kind: "tool",
         id: str(v.id),
-        label: THREAD_LABELS[name] ?? settledLabel(v),
+        label: rowLabel,
         status: str(v.status),
-        // What it worked on: the media or layer by its name in the project
-        // (the host names it), else the provider's argument, never only the
-        // tool's own id.
-        detail:
-          str(thread.title) ||
-          str(v.subjectName) ||
-          (str(v.detail) && str(v.detail) !== str(v.toolName)
-            ? str(v.detail)
-            : ""),
+        detail: rowDetail,
         // Opened: what it printed, or its error (the call has its own well).
-        output: task?.status === "cancelled" ? "" : str(v.output),
+        output: rawOutput,
         family: toolFamily(v.toolName),
         span: each,
-        verb: THREAD_LABELS[name] ?? toolVerb(v),
-        target:
-          str(thread.title) ||
-          str(v.subjectName) ||
-          (str(v.detail) && str(v.detail) !== str(v.toolName)
-            ? str(v.detail).replace(/\s+/g, " ")
-            : ""),
-        call:
-          str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "",
+        verb: rowVerb,
+        target: rowTarget,
+        call: rowCall,
         ...(num(v.exitCode) !== undefined ? { exitCode: num(v.exitCode) } : {}),
         ...(task ? { task, progress: str(task.progress) } : {}),
         ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
+        ...(recoveredSteps.has(s) ? { recovered: true } : {}),
         ...(failure ? { failure } : {}),
+        ...(trace ? { trace } : {}),
       };
     })
     .filter((d) => !!d.label);
+  let title = summary;
+  if (status === "running") {
+    const runningStep = [...steps].reverse().find((s) => s.v.status === "running");
+    if (runningStep) {
+      const runningDetail = str(runningStep.v.detail);
+      if (
+        isScriptTool(runningStep.v.toolName) &&
+        runningDetail &&
+        !looksLikeScript(runningDetail)
+      ) {
+        title = runningDetail;
+      } else {
+        title = activeAction(runningStep.v.toolName);
+      }
+    } else if (thinking) {
+      title = "Thinking";
+    }
+  } else if (steps.length > 0 && steps.every((s) => isScriptTool(s.v.toolName))) {
+    const uniqueIntents = [...new Set(scriptIntents.filter(Boolean))];
+    if (uniqueIntents.length === 1) {
+      title = uniqueIntents[0]!;
+    }
+  }
+  const anyFailed = failedCount > 0 || recoveredSteps.size > 0;
+  const toolDetails = details.filter((d) => d.kind === "tool");
   const tooltip =
     status !== "running" && steps.length > 1
       ? [
-          summary,
-          ...steps
-            .filter((s) => settledLabel(s.v))
-            .map((s) =>
-              failedCount > 0
-                ? `${s.v.status === "error" ? "Failed" : s.v.status === "continued" ? "Continued" : "Succeeded"} · ${settledLabel(s.v)}`
-                : settledLabel(s.v),
-            ),
+          title,
+          ...toolDetails.map((d) =>
+            anyFailed
+              ? `${
+                  d.recovered
+                    ? "Retried"
+                    : d.status === "error"
+                      ? "Didn’t finish"
+                      : d.status === "continued"
+                        ? "Continued"
+                        : "Succeeded"
+                } · ${d.verb}`
+              : d.verb,
+          ),
         ].join("\n")
       : undefined;
   return {
     kind: "tools",
     key: `tools-${work[0]?.row.id ?? "activity"}`,
     label,
+    title,
     summary,
     status,
     failedCount,

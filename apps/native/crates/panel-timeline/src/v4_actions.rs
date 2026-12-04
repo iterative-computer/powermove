@@ -259,6 +259,7 @@ pub(super) async fn dispatch(
                 acquire_tolerance: optional_number(v, "acquireTolerance", 0.)?,
                 release_tolerance: optional_number(v, "releaseTolerance", 0.)?,
                 playhead: context.time,
+                lane_delta: Default::default(),
             };
             if sample.acquire_tolerance < 0. || sample.release_tolerance < 0. {
                 return Err(invalid("snap tolerance"));

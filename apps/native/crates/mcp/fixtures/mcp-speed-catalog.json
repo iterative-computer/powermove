@@ -20,6 +20,12 @@
         "verbose": { "type": "boolean", "default": false }
       }
     },
+    "set_panel_layout": {
+      "note": "extensions makes the workspace a studio: those installed extensions turn on while it is active and, if they were off, turn off when another workspace is chosen. Only when the person asks for it.",
+      "properties": {
+        "extensions": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+      }
+    },
     "task_cancel": {
       "note": "You can also pass an export jobId as taskId to request cancellation. Read export_status to confirm a terminal outcome."
     },

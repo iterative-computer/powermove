@@ -91,6 +91,14 @@ fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64
 pub(crate) fn in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, w, h, c"VNDetectFaceRectanglesRequest"))).unwrap_or_default()
 }
+/// People's upper bodies in one RGBA8 frame (head and shoulders): the
+/// subject of a shot where no face is found (w260: a speaker turned side-on).
+pub(crate) fn bodies_in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        in_frame(pixels, w, h, c"VNDetectHumanRectanglesRequest")
+    }))
+    .unwrap_or_default()
+}
 pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
     let found: Vec<[f64; 4]> = frames
         .iter()

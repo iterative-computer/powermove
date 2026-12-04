@@ -103,6 +103,9 @@ pub struct Layout {
 #[derive(Clone, Debug, Default)]
 pub struct FrameLayout {
     pub faces: Vec<[f64; 4]>,
+    /// People's upper bodies (head and shoulders), found whether or not
+    /// their face is (a speaker in profile or turned away).
+    pub bodies: Vec<[f64; 4]>,
     /// Lines of text in the frame (any script), each one box.
     pub text: Vec<[f64; 4]>,
 }
@@ -1055,12 +1058,43 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             let per: Vec<Value> = frames
                 .iter()
                 .zip(read.frames.iter().chain(std::iter::repeat(&none)))
-                .map(|(f, l)| json!({"source": round(f.source, 3), "faces": l.faces.iter().map(rect).collect::<Vec<_>>(),
+                .map(|(f, l)| json!({"source": round(f.source, 3), "faces": l.faces.iter().map(rect).collect::<Vec<_>>(), "bodies": l.bodies.iter().map(rect).collect::<Vec<_>>(),
                     "text": l.text.iter().map(rect).collect::<Vec<_>>()}))
                 .collect();
             let mut result = json!({"asset":asset(&source),"timeBase":"source","frames":per,
                 "graphics": read.graphics.iter().map(rect).collect::<Vec<_>>(),
-                "note":"Per sampled frame (source seconds): faces and lines of text drawn into the picture; graphics: what stays put across the frames while the picture changes. Each [x0, y0, x1, y1] as fractions of the source frame from the top left."});
+                "note":"Per sampled frame (source seconds): faces, people's upper bodies (head and shoulders, found when a face is turned away too) and lines of text drawn into the picture; graphics: what stays put across the frames while the picture changes. Each [x0, y0, x1, y1] as fractions of the source frame from the top left."});
+            if let Some(l) = layer(&source) {
+                result["layer"] = l;
+            }
+            return Ok(ToolOutput::text(result));
+        }
+        // `luma: [[x0, y0, x1, y1], …]`: how light, dark and busy the
+        // picture is in each region (w260: captions get a shadow or a plate
+        // only where they would not read without one).
+        if let Some(list) = a["luma"].as_array() {
+            let regions: Vec<[f64; 4]> = list
+                .iter()
+                .map(|r| {
+                    let v = |i: usize| r.get(i).and_then(Value::as_f64).filter(|v| v.is_finite());
+                    match (v(0), v(1), v(2), v(3)) {
+                        (Some(a), Some(b), Some(c), Some(d)) if c > a && d > b => Ok([a, b, c, d]),
+                        _ => Err(Error::invalid("luma: each region is [x0, y0, x1, y1], fractions of the source frame with x1 > x0 and y1 > y0.")),
+                    }
+                })
+                .collect::<Result<_>>()?;
+            if regions.is_empty() || regions.len() > 16 {
+                return Err(Error::invalid("luma: 1 to 16 regions."));
+            }
+            let read = engine.luma(&request, &regions)?;
+            let stat = |s: &[f64; 4]| json!({"lo": round(s[0], 4), "hi": round(s[1], 4), "mean": round(s[2], 4), "spread": round(s[3], 4)});
+            let per: Vec<Value> = frames
+                .iter()
+                .zip(read.iter())
+                .map(|(f, r)| json!({"source": round(f.source, 3), "regions": r.iter().map(stat).collect::<Vec<_>>()}))
+                .collect();
+            let mut result = json!({"asset":asset(&source),"timeBase":"source","frames":per,
+                "note":"Per sampled frame (source seconds), per region: the relative luminance (0 black – 1 white) under it: lo and hi the 10th and 90th percentiles, spread how busy it is."});
             if let Some(l) = layer(&source) {
                 result["layer"] = l;
             }

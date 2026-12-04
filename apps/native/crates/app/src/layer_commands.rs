@@ -655,6 +655,8 @@ fn timeline_owned(name: &str) -> bool {
             | "timeline.toggleHold"
             | "timeline.toggleSnapping"
             | "timeline.toggleMode"
+            | "timeline.moveTrackUp"
+            | "timeline.moveTrackDown"
             | "timeline.toggleShy"
             | "toggleShy"
             | "timeline.zoomIn"
@@ -1463,7 +1465,12 @@ fn nudge(
 /// the time they took. A layer moves by the removed spans that end at or
 /// before its start; one that overlaps a removed span stays where it is, and
 /// so does a locked one. A group that moves carries its members.
-fn ripple_delete(layers: &[LayerInfo], selected: &[String], time: f64) -> Option<Plan> {
+fn ripple_delete(
+    published: &Published,
+    layers: &[LayerInfo],
+    selected: &[String],
+    time: f64,
+) -> Option<Plan> {
     let chosen: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let info: HashMap<&str, &LayerInfo> = layers.iter().map(|l| (l.id.as_str(), l)).collect();
     let picked: Vec<&LayerInfo> = layers
@@ -1520,13 +1527,25 @@ fn ripple_delete(layers: &[LayerInfo], selected: &[String], time: f64) -> Option
             None => by_delta.push((delta, vec![layer.id.clone()])),
         }
     }
-    let mut commands: Vec<Command> = vec![
+    let mut commands: Vec<Command> = vec![];
+    if shows_tracks(published) {
+        let mut view = pm_panel_timeline::TimelineModel::default();
+        view.restore_ui(&published.ui_state);
+        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        commands.push(
+            TimingCommand::PinTracks {
+                lanes: pm_panel_timeline::tracks::relative_lanes(&index, &view.reveal),
+            }
+            .into(),
+        );
+    }
+    commands.push(
         LayerCommand::DeleteAt {
             layer_ids: picked.iter().map(|l| l.id.clone()).collect(),
             time,
         }
         .into(),
-    ];
+    );
     commands.extend(
         by_delta
             .into_iter()
@@ -1871,7 +1890,7 @@ pub fn command_plan(
         | "toggleThreeD"
         | "unlockSelectedLayers"
         | "unlockGroup" => layer_menu_plan(name, args, published, time),
-        "rippleDelete" => ripple_delete(&layers, &selected, time),
+        "rippleDelete" => ripple_delete(published, &layers, &selected, time),
         // The Properties alignment strip, for the palette and agents: the
         // selection's anchors meet the target edge or centre.
         "alignLayers" => {
@@ -2548,6 +2567,12 @@ pub(crate) fn disabled_indexed(
         "nudgeLayerTime",
         selected.iter().any(|l| !l.effectively_locked),
     );
+    let track_move = shows_tracks(published) && selected.iter().any(|l| !l.effectively_locked);
+    set("timeline.moveTrackUp", track_move);
+    set("timeline.moveTrackDown", track_move);
+    if shows_tracks(published) && !chosen {
+        set("split", layers.iter().any(|l| !l.effectively_locked));
+    }
     set("timeline.toggleHold", keys);
     for name in ["prevSelectedEvent", "nextSelectedEvent"] {
         set(name, chosen);
@@ -2590,6 +2615,8 @@ const SELECTION: &[&str] = &[
     "freezeFrame",
     "reverseLayers",
     "nudgeLayerTime",
+    "timeline.moveTrackUp",
+    "timeline.moveTrackDown",
     "toggleShy",
     "alignLayers",
     "distributeLayers",

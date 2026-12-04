@@ -2610,7 +2610,12 @@ impl Editor {
             })
             .collect();
         let name = workspace::record_name(&self.record);
-        serde_json::json!({"workspace":{"id":self.layout.workspace,"name":name},"docks":docks})
+        let mut workspace = serde_json::json!({"id":self.layout.workspace,"name":name});
+        let studio = workspace::extensions(&self.record);
+        if !studio.is_empty() {
+            workspace["extensions"] = studio.into();
+        }
+        serde_json::json!({"workspace":workspace,"docks":docks})
     }
     pub fn reserve_agent_panel(
         &mut self,
@@ -2640,10 +2645,13 @@ impl Editor {
     /// set_panel_layout: `docks` become a new workspace (a copy of this one,
     /// named `name`, or `name 2`… when taken) that this window shows and new
     /// projects start with. Returns its id and name.
+    /// Saves `docks` as a new workspace named `name` and shows it; with
+    /// `extensions` it is a studio that turns them on while active.
     pub fn save_agent_layout(
         &mut self,
         name: &str,
         docks: Vec<crate::layout::Dock>,
+        extensions: Vec<String>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<(String, String)> {
         let base = layout::layout_name(name)?;
@@ -2672,6 +2680,13 @@ impl Editor {
         record["builtin"] = false.into();
         record["scope"] = "global".into();
         record["projectId"] = serde_json::Value::Null;
+        if extensions.is_empty() {
+            if let Some(r) = record.as_object_mut() {
+                r.remove("extensions");
+            }
+        } else {
+            record["extensions"] = extensions.into();
+        }
         self.activate_record(record);
         let write = workspace::Write::Default(layout.workspace.clone());
         Rc::make_mut(&mut self.workspaces).apply(&write);
@@ -6193,7 +6208,7 @@ mod keyboard_tests {
                     &serde_json::json!({"tab_in":"inspector"}),
                     280.,
                 );
-                v.save_agent_layout("Synthetic slots", v.layout.docks.clone(), cx)
+                v.save_agent_layout("Synthetic slots", v.layout.docks.clone(), vec![], cx)
                     .unwrap();
                 assert!(!v.record.to_string().contains("panel-build-save"));
                 // Every other persistent writer uses this same serialization boundary.

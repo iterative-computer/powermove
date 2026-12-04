@@ -82,25 +82,38 @@ impl Controller {
                 let (Some(expected), Some(next)) = (model(&before), model(&after)) else {
                     return;
                 };
+                let studio = (
+                    pm_shell::workspace::extensions(&before),
+                    pm_shell::workspace::extensions(&after),
+                );
                 if let Some(session) = &self.session {
                     let call = WorkspaceCall::Replace { expected, next };
-                    drop(
-                        self.kernel
-                            .call(&session.project, Request::new(Caller::native(), call)),
-                    );
+                    let landed = self
+                        .kernel
+                        .call(&session.project, Request::new(Caller::native(), call));
+                    drop(switch_studio(&self.kernel, studio, move || {
+                        matches!(landed.wait(), Some(Ok(_)))
+                    }));
                     return;
                 }
                 let id = after["id"].as_str().map(pm_model::Value::from);
-                vec![
-                    StateOp::Workspace {
-                        record: next,
-                        base: Some(expected),
-                    },
-                    StateOp::Setting {
-                        key: "workspace".into(),
-                        value: id,
-                    },
-                ]
+                let landed = self.kernel.state_transaction(StateTransaction {
+                    expected_revision: None,
+                    ops: vec![
+                        StateOp::Workspace {
+                            record: next,
+                            base: Some(expected),
+                        },
+                        StateOp::Setting {
+                            key: "workspace".into(),
+                            value: id,
+                        },
+                    ],
+                });
+                drop(switch_studio(&self.kernel, studio, move || {
+                    matches!(landed.wait(), Some(Ok(_)))
+                }));
+                return;
             }
             Write::Upsert(record) => match model(&record) {
                 Some(record) => vec![StateOp::Workspace { record, base: None }],
@@ -122,6 +135,37 @@ impl Controller {
             ops,
         }));
     }
+}
+
+/// A studio workspace's extensions follow it (`pm_kernel::state::switch_studio`)
+/// once the workspace write `landed`: one state write, made again from the
+/// newer state when another window's write landed first. A workspace write the
+/// kernel refused switches nothing. Off the main thread: the kernel answers there.
+fn switch_studio(
+    kernel: &pm_kernel::KernelHandle,
+    (before, after): (Vec<String>, Vec<String>),
+    landed: impl FnOnce() -> bool + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    if before == after {
+        return None;
+    }
+    let kernel = kernel.clone();
+    Some(std::thread::spawn(move || {
+        if !landed() {
+            return;
+        }
+        for _ in 0..16 {
+            let Some(tx) = pm_kernel::state::switch_studio(&kernel.state(), &before, &after) else {
+                return;
+            };
+            match kernel.state_transaction(tx).wait() {
+                Some(Err(pm_kernel::KernelFailure::Storage(e)))
+                    if e == pm_kernel::state::STATE_CHANGED => {}
+                Some(Err(e)) => return eprintln!("studio: {e}"),
+                _ => return,
+            }
+        }
+    }))
 }
 
 /// Window ▸ Panels ▸ Workspaces (S099): the workspaces, current one checked.
@@ -454,5 +498,107 @@ mod tests {
         assert_eq!(ws["custom"][1]["state"]["midpoint"], 7);
         assert_eq!(ws["custom"][0]["id"], "gradient-controls");
         assert_eq!(ws["custom"].as_array().unwrap().len(), 2);
+    }
+
+    fn extension(kernel: &KernelHandle, id: &str, enabled: bool) {
+        use pm_kernel::state::{ExtensionEntry, StateOp, StateTransaction};
+        let entry = ExtensionEntry {
+            id: id.into(),
+            installed: true,
+            enabled,
+            version: "1.0.0".into(),
+            source: model(&json!({})),
+        };
+        let tx = StateTransaction {
+            expected_revision: None,
+            ops: vec![StateOp::Extension(entry)],
+        };
+        kernel.state_transaction(tx).wait().unwrap().unwrap();
+    }
+    fn on(kernel: &KernelHandle) -> Vec<String> {
+        let state = kernel.state();
+        state
+            .extensions
+            .values()
+            .filter(|e| e.enabled)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+    fn owned(kernel: &KernelHandle) -> Value {
+        kernel
+            .state()
+            .settings
+            .get("studioExtensions")
+            .map(json)
+            .unwrap_or(Value::Null)
+    }
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A workspace write the kernel refused switches no extension; one that
+    /// landed switches them, and leaving the studio turns off only those.
+    #[test]
+    fn a_studio_switches_only_after_its_workspace_landed() {
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        for (id, enabled) in [("pages", false), ("mine", true)] {
+            extension(&kernel, id, enabled);
+        }
+        let studio = ids(&["pages", "mine"]);
+        let refused = super::switch_studio(&kernel, (vec![], studio.clone()), || false);
+        refused.unwrap().join().unwrap();
+        assert_eq!(
+            on(&kernel),
+            ["mine"],
+            "a refused workspace write switched extensions"
+        );
+        assert_eq!(owned(&kernel), Value::Null);
+        let landed = super::switch_studio(&kernel, (vec![], studio.clone()), || true);
+        landed.unwrap().join().unwrap();
+        assert_eq!(on(&kernel), ["mine", "pages"]);
+        assert_eq!(owned(&kernel), json!(["pages"]));
+        assert!(super::switch_studio(&kernel, (studio.clone(), studio.clone()), || true).is_none());
+        let left = super::switch_studio(&kernel, (studio, vec![]), || true);
+        left.unwrap().join().unwrap();
+        assert_eq!(on(&kernel), ["mine"], "the person's own extension stays on");
+        assert_eq!(owned(&kernel), Value::Null);
+    }
+
+    /// Two windows entering different studios at once: the write that loses
+    /// the race is made again from the newer state, so both studios' extensions
+    /// end up on and owned, and leaving both turns all of them off again.
+    #[test]
+    fn two_windows_switching_studios_at_once_keep_both() {
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let names: Vec<String> = (0..4).map(|i| format!("ext{i}")).collect();
+        for id in &names {
+            extension(&kernel, id, false);
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(names.len()));
+        let joins: Vec<_> = names
+            .iter()
+            .map(|id| {
+                let barrier = barrier.clone();
+                super::switch_studio(&kernel, (vec![], vec![id.clone()]), move || {
+                    barrier.wait();
+                    true
+                })
+                .unwrap()
+            })
+            .collect();
+        joins.into_iter().for_each(|j| j.join().unwrap());
+        assert_eq!(on(&kernel), names, "a window's studio was lost in the race");
+        let mut held: Vec<String> = serde_json::from_value(owned(&kernel)).unwrap();
+        held.sort();
+        assert_eq!(held, names);
+        let joins: Vec<_> = names
+            .iter()
+            .map(|id| super::switch_studio(&kernel, (vec![id.clone()], vec![]), || true).unwrap())
+            .collect();
+        joins.into_iter().for_each(|j| j.join().unwrap());
+        assert!(on(&kernel).is_empty());
+        assert_eq!(owned(&kernel), Value::Null);
     }
 }

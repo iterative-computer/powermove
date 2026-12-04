@@ -144,6 +144,9 @@ the extension's contributions when its realm closes.
     Nested menus use the same descriptor. `run` handles selection.
   - `toolbar.modify(target, { hidden?, label?, icon?, tooltip?, badge?, order? })`
     patches `"title"`, `"tools"`, `"add"`, `"tasks"`, `"agent"`, `"export"`, or `"panelLibrary"`.
+    `"tools"` also takes `segments`: one to eight of `"toolSelect"`, `"toolAnchor"`,
+    `"toolShape"`, `"toolPen"`, `"toolText"`, `"toolHand"`, `"toolZoom"`, `"toolRotate"`,
+    in order (stock shows the first five).
   - `toolbar.contributeAddItem({ id, label, icon?, section?, tooltip?, onClick })`
     adds an item to the `+` menu.
 - **Status bar**. `statusBar.contribute({ id, side, text, order?, icon?, tooltip?, tone?, clickable?, onClick? })`

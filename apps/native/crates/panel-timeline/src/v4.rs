@@ -129,9 +129,9 @@ fn modifiers(v: &Value) -> Result<Modifiers, Error> {
     })
 }
 /// `["track", area, lane]` (see `track_window`).
-fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
+pub fn parse_track_row(id: &str) -> Option<(crate::tracks::Area, usize)> {
     use crate::tracks::Area;
-    let parts: Vec<Value> = serde_json::from_str(intent.get("id")?.as_str()?).ok()?;
+    let parts: Vec<Value> = serde_json::from_str(id).ok()?;
     match parts.as_slice() {
         [kind, area, lane] if kind.as_str() == Some("track") => {
             let area = match area.as_str()? {
@@ -144,6 +144,9 @@ fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
         }
         _ => None,
     }
+}
+fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
+    parse_track_row(intent.get("id")?.as_str()?)
 }
 fn layer_row(intent: &Value) -> Result<String, Error> {
     match parse_row(string(intent, "id")?)? {
@@ -238,6 +241,15 @@ pub async fn dispatch(
             client.model.rebuild_rows();
             persist = true;
             Plan::default()
+        }
+        "selectRow" if track_row(intent).is_some() => {
+            let (area, lane) = track_row(intent).expect("checked");
+            let m = modifiers(
+                intent
+                    .get("modifiers")
+                    .ok_or(Error::InvalidIntent("modifiers"))?,
+            )?;
+            client.model.track_select(area, lane, m)
         }
         "selectRow" => {
             let row = parse_row(string(intent, "id")?)?;
@@ -832,9 +844,13 @@ enum TrackRow {
     Lane {
         area: Area,
         lane: usize,
+        clip_ids: Vec<String>,
         summary: String,
         enabled: bool,
+        solo: bool,
         locked: bool,
+        empty: bool,
+        section_start: bool,
         can_open: bool,
         collapsed: bool,
     },
@@ -876,27 +892,27 @@ impl TrackOutline {
                     .push(i);
             }
         }
+        let has_above_audio = layout.video > 0 || layout.captions > 0;
         let mut outline = vec![];
         for (area, lane) in layout.display_order() {
             let clips = clips_by_lane.remove(&(area, lane)).unwrap_or_default();
             let properties = properties_by_lane.remove(&(area, lane)).unwrap_or_default();
             let collapsed = model.track_collapsed(area, lane);
+            let empty = clips.is_empty();
             outline.push(TrackRow::Lane {
                 area,
                 lane,
+                clip_ids: clips.iter().map(|l| l.id.clone()).collect(),
                 summary: match clips.as_slice() {
                     [] => String::new(),
                     [one] => one.name.to_string_lossy(),
                     many => format!("{} clips", many.len()),
                 },
-                enabled: clips.iter().all(|l| {
-                    if area == Area::Audio {
-                        !l.audio_muted
-                    } else {
-                        l.visible
-                    }
-                }),
-                locked: !clips.is_empty() && clips.iter().all(|l| l.effectively_locked),
+                enabled: clips.iter().all(|l| l.visible),
+                solo: !empty && clips.iter().all(|l| l.solo),
+                locked: !empty && clips.iter().all(|l| l.effectively_locked),
+                empty,
+                section_start: area == Area::Audio && lane == 0 && has_above_audio,
                 can_open: !properties.is_empty(),
                 collapsed,
             });
@@ -940,22 +956,43 @@ fn track_window(
             outline
         }
     };
+    let selected: std::collections::HashSet<&str> = model
+        .selection
+        .layers()
+        .iter()
+        .map(String::as_str)
+        .collect();
     let total = outline.outline.len();
     let start = first.min(total).saturating_sub(visible);
     let end = first.saturating_add(visible.saturating_mul(2)).min(total);
     let rows = outline.outline[start..end].iter().map(|track_row| {
         Ok(match track_row {
-            TrackRow::Lane { area, lane, summary, enabled, locked, can_open, collapsed } => {
+            TrackRow::Lane {
+                area,
+                lane,
+                clip_ids,
+                summary,
+                enabled,
+                solo,
+                locked,
+                empty,
+                section_start,
+                can_open,
+                collapsed,
+            } => {
                 let short = match area {
                     Area::Video => "V",
                     Area::Audio => "A",
                     Area::Captions => "C",
                 };
                 let label = format!("{short}{}", lane + 1);
+                let track_selected =
+                    !clip_ids.is_empty() && clip_ids.iter().all(|id| selected.contains(id.as_str()));
                 json!({
                     "id": json!(["track", format!("{area:?}"), lane]).to_string(),
                     "kind": "track", "depth": 0, "track": label, "label": label, "audio": *area == Area::Audio,
-                    "summary": summary, "enabled": enabled, "selected": false,
+                    "summary": summary, "enabled": enabled, "solo": solo, "empty": empty,
+                    "sectionStart": section_start, "selected": track_selected,
                     "canOpen": can_open, "expanded": !collapsed, "locked": locked,
                 })
             }

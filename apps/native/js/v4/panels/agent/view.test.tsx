@@ -855,7 +855,7 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
   expect(has(root, "Working for 5s")).toBe(true);
-  expect(has(root, "Inspected the project")).toBe(true);
+  expect(has(root, "Inspecting the project")).toBe(true);
   // The call in flight keeps its harness's own words, with a spinner.
   expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
   expect(has(root, "Get project state is running")).toBe(true);
@@ -2931,10 +2931,11 @@ test("a failed script opens to its error, the failing call and its argument shap
     };
     const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
     await click((l) => l.startsWith("Worked for"));
-    await click((l) => l === "Ran 1 command, Failed");
+    await click((l) => l === "Edited the composition, Didn’t finish · <1s");
     expect(texts()).not.toContain("Supply assetId or layerId.");
-    await click((l) => l === "Run script");
-    // Plain words: the error, the call (line, label, op) and its arguments.
+    await click((l) => l === "Edited the composition");
+    // Plain words: the error, the call (line, label, op) and its arguments, with no danger colour.
+    expect(JSON.stringify(root.inspect().nodes)).not.toContain("colors.danger");
     expect(texts()).toContain("Supply assetId or layerId.");
     expect(texts()).toContain("Line 3 · Sample source frames · sample_media_frames");
     expect(texts()).toContain(JSON.stringify('{"times":[10,90,180,300],"quality":"small"}').slice(1, -1));
@@ -2943,6 +2944,98 @@ test("a failed script opens to its error, the failing call and its argument shap
     await click((l) => l === "Trace");
     expect(texts()).toContain('\\"trace\\":[');
     expect(has(root, "Hide trace")).toBe(true);
+    assertWire(commits);
+  } finally {
+    root.dispose();
+  }
+});
+
+test("Direction C quiet inline thread: hairline spine, absorbed retries, hidden JS, and structured script traces", async () => {
+  const { root, commits } = mount();
+  const okScript = JSON.stringify({
+    ok: true,
+    changed: true,
+    undo: "One Undo step: Agent · Raise captions.",
+    trace: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+      { label: "Apply commands", op: "apply_commands", durationMs: 14, ok: true },
+    ],
+  });
+  const rows: Row[] = [
+    turn()[0]!,
+    {
+      id: "live:r1",
+      commandId: "r1",
+      chosen: {},
+      open: false,
+      value: {
+        id: "r1",
+        kind: "tool",
+        toolName: "mcp__powermove__run_script",
+        label: "Run script",
+        detail: "Raise captions",
+        output: FAILED_SCRIPT,
+        status: "error",
+        startedAt: 0,
+        endedAt: 1000,
+      },
+    },
+    {
+      id: "live:r2",
+      commandId: "r2",
+      chosen: {},
+      open: false,
+      value: {
+        id: "r2",
+        kind: "tool",
+        toolName: "mcp__powermove__run_script",
+        label: "Run script",
+        detail: "const ls = await pm.compositions.list();",
+        output: okScript,
+        status: "done",
+        startedAt: 1000,
+        endedAt: 2000,
+      },
+    },
+  ];
+  const p = withRows(rows);
+  p.snapshot.runId = "run";
+  try {
+    await root.render(<AgentView publication={p} send={() => {}} />);
+    // Recovered retry stays out of the header failure count; intent promotes to title.
+    expect(has(root, "Raise captions, 2s")).toBe(true);
+    const nodes = root.inspect().nodes;
+    const serialized = JSON.stringify(nodes);
+    expect(serialized).not.toContain("colors.danger");
+    expect(serialized).not.toContain("const ls = await");
+    // Expanded tool list renders on Direction C's 1px hairline spine.
+    const list = nodes.find((n) => n.props.label === "Tool activity details")!;
+    expect((list.props.style as any)?.borderLeftWidth).toEqual({ token: "metrics.border" });
+    expect((list.props.style as any)?.borderColor).toEqual({ token: "colors.hairline" });
+    // Recovered retry uses hollow circle.dashed shape and calm "Retried" copy.
+    expect(nodes.some((n) => (n.props.metadata as any)?.symbol === "circle.dashed")).toBe(true);
+    expect(nodes.some((n) => n.text === "Retried")).toBe(true);
+    // Opening the succeeding script shows structured trace ops and Undo label, raw JSON behind Trace.
+    const okBtn = nodes.find(
+      (n) => n.type === "button" && n.props.label === "Raise captions 2 steps",
+    )!;
+    await root.drive(okBtn.id, "click");
+    const afterOpen = root.inspect().nodes;
+    expect(afterOpen.some((n) => n.text === "Read timeline")).toBe(true);
+    expect(afterOpen.some((n) => n.text === "Undo: Raise captions")).toBe(true);
+    expect(
+      afterOpen.some((n) =>
+        String((n.props.metadata as any)?.quoteText ?? "").includes('"get_timeline"'),
+      ),
+    ).toBe(false);
+    await root.drive(byLabel(root, "Trace").id, "click");
+    expect(
+      root
+        .inspect()
+        .nodes.some((n) =>
+          String((n.props.metadata as any)?.quoteText ?? "").includes('"get_timeline"'),
+        ),
+    ).toBe(true);
     assertWire(commits);
   } finally {
     root.dispose();

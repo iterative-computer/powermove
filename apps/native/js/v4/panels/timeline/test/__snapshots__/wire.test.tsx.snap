@@ -1646,6 +1646,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -1659,7 +1660,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -2582,6 +2583,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -3499,6 +3501,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -3512,7 +3515,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -4416,6 +4419,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -4429,7 +4433,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -5330,6 +5334,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -5343,7 +5348,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -6489,6 +6494,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -6502,7 +6508,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -7477,6 +7483,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -7490,7 +7497,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -8400,6 +8407,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -8778,6 +8786,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:kicker",
@@ -9725,6 +9734,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -9738,7 +9748,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -10661,6 +10671,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29990",
@@ -10674,7 +10685,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -11036,6 +11047,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29991",
@@ -11049,7 +11061,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -11411,6 +11423,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29992",
@@ -11424,7 +11437,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -11786,6 +11799,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29993",
@@ -11799,7 +11813,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -12161,6 +12175,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29994",
@@ -12174,7 +12189,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -12536,6 +12551,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29995",
@@ -12549,7 +12565,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -12911,6 +12927,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29996",
@@ -12924,7 +12941,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -13286,6 +13303,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29997",
@@ -13299,7 +13317,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -13661,6 +13679,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29998",
@@ -13674,7 +13693,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -14036,6 +14055,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-29999",
@@ -14049,7 +14069,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -14411,6 +14431,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30000",
@@ -14424,7 +14445,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -14786,6 +14807,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30001",
@@ -14799,7 +14821,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -15161,6 +15183,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30002",
@@ -15174,7 +15197,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -15536,6 +15559,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30003",
@@ -15549,7 +15573,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -15911,6 +15935,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30004",
@@ -15924,7 +15949,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -16286,6 +16311,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30005",
@@ -16299,7 +16325,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -16661,6 +16687,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30006",
@@ -16674,7 +16701,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -17036,6 +17063,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30007",
@@ -17049,7 +17077,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -17411,6 +17439,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30008",
@@ -17424,7 +17453,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -17786,6 +17815,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30009",
@@ -17799,7 +17829,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -18161,6 +18191,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30010",
@@ -18174,7 +18205,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -18536,6 +18567,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30011",
@@ -18549,7 +18581,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -18911,6 +18943,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30012",
@@ -18924,7 +18957,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -19286,6 +19319,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30013",
@@ -19299,7 +19333,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -19661,6 +19695,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30014",
@@ -19674,7 +19709,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -20036,6 +20071,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30015",
@@ -20049,7 +20085,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -20411,6 +20447,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30016",
@@ -20424,7 +20461,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -20786,6 +20823,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30017",
@@ -20799,7 +20837,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -21161,6 +21199,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30018",
@@ -21174,7 +21213,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -21536,6 +21575,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:row-30019",
@@ -21549,7 +21589,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -22502,6 +22542,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -22515,7 +22556,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -23468,6 +23509,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -23481,7 +23523,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -24317,9 +24359,41 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
+                                    "disabled": false,
+                                    "id": "timeline:track-solo:track:audio:0",
+                                    "label": "Solo Track",
+                                    "metadata": {
+                                      "designTodo": "T1",
+                                      "requiredSymbol": "s.circle",
+                                    },
+                                    "style": {
+                                      "color": {
+                                        "token": "colors.secondary",
+                                      },
+                                      "minHeight": {
+                                        "token": "metrics.hit",
+                                      },
+                                      "minWidth": {
+                                        "token": "metrics.hit",
+                                      },
+                                      "symbolSize": {
+                                        "token": "metrics.symbol_panel",
+                                      },
+                                    },
+                                    "tabIndex": -1,
+                                    "title": "Solo Track",
+                                  },
+                                  "type": "button",
+                                },
+                                {
+                                  "props": {
+                                    "aria-pressed": false,
+                                    "data-pm-component": "toolbar-item",
+                                    "disabled": false,
                                     "id": "timeline:track-enable:track:audio:0",
-                                    "label": "A1",
+                                    "label": "Mute Track",
                                     "metadata": {
                                       "designTodo": "T1",
                                       "requiredSymbol": "speaker.wave.2",
@@ -24339,15 +24413,17 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                       },
                                     },
                                     "tabIndex": -1,
-                                    "title": "A1",
+                                    "title": "Mute Track",
                                   },
                                   "type": "button",
                                 },
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
+                                    "disabled": false,
                                     "id": "timeline:track-lock:track:audio:0",
-                                    "label": "Toggle Lock",
+                                    "label": "Lock Track",
                                     "metadata": {
                                       "designTodo": "T1",
                                       "requiredSymbol": "lock.open",
@@ -24367,7 +24443,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                       },
                                     },
                                     "tabIndex": -1,
-                                    "title": "Toggle Lock",
+                                    "title": "Lock Track",
                                   },
                                   "type": "button",
                                 },
@@ -25168,6 +25244,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -25181,7 +25258,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",
@@ -26276,6 +26353,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                               "children": [
                                 {
                                   "props": {
+                                    "aria-pressed": false,
                                     "data-pm-component": "toolbar-item",
                                     "disabled": false,
                                     "id": "timeline:parent:layer:headline",
@@ -26289,7 +26367,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     },
                                     "style": {
                                       "color": {
-                                        "token": "colors.secondary",
+                                        "token": "colors.muted",
                                       },
                                       "minHeight": {
                                         "token": "metrics.hit",

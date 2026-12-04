@@ -2508,7 +2508,7 @@ impl Controller {
         let state = editor.read(cx);
         let (docks, name) =
             crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?;
-        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, cx))?;
+        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, vec![], cx))?;
         Ok(())
     }
 
@@ -2559,6 +2559,11 @@ impl Controller {
                         tooltip: chrome_string(item, "tooltip"),
                         badge: chrome_string(item, "badge"),
                         order: chrome_order(&item["order"]),
+                        segments: item["segments"].as_array().map(|list| {
+                            list.iter()
+                                .filter_map(|t| t.as_str().map(str::to_owned))
+                                .collect()
+                        }),
                     })
                 })
                 .collect::<Vec<_>>();

@@ -240,8 +240,10 @@ fn the_overview_is_short_and_names_the_catalog() {
     // calls of w262 (pm.color.measure, pm.audio.beats / align,
     // pm.captions.sentences / translate / segment), and under 21k before
     // pm.masks, the timeline's roll, slide, insert/overwrite, toLength,
-    // ljCut, audio.crossfade and the graphics templates (w263).
-    assert!(text.len() < 23_000, "{}", text.len());
+    // ljCut, audio.crossfade and the graphics templates (w263), and under
+    // 23k before contrast protection, title retiming and effect parameters
+    // (w260).
+    assert!(text.len() < 23_500, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }
