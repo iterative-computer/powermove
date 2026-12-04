@@ -252,7 +252,7 @@ pub fn reading(
             let mut back = p::recovered(&words, *hole, heard);
             if let Some(ear) = &ear {
                 let said: Vec<Word> = words.iter().filter(|w| w.end <= hole.start + 1e-3).cloned().collect();
-                back.retain(|w| !pm_transcribe::hesitation::made_up(ear, w, &said));
+                back.retain(|w| !pm_transcribe::ear::made_up(ear, w, &said));
             }
             reread.push(json!({"start": hole.start, "end": hole.end,
                 "words": back.iter().map(|w| json!([w.text.trim(), w.start, w.end])).collect::<Vec<_>>()}));
@@ -362,17 +362,16 @@ pub fn reading(
     // a word timed short left its own voiced tail in the gap, heard as a
     // hum, and the filler cut took the end of "Earth."): only a hum apart
     // from its neighbours' sound is a filler.
-    // Hesitations at the boundaries between words, by their sound and the
-    // second ear (w250: most of an unseen speaker's "uh"s were never listed).
-    let track = pm_transcribe::hesitation::Track::read(&pcm, RATE);
-    let voice_profile = pm_transcribe::hesitation::Profile::of(&track, &words);
-    let boundaries: Vec<(usize, f64, f64)> = (0..words.len().saturating_sub(1))
+    // Hesitations the transcript left out, as the second ear spells them in
+    // the gaps between words (w250: most of an unseen speaker's "uh"s were
+    // never listed).
+    let gaps_between: Vec<(usize, f64, f64)> = (0..words.len().saturating_sub(1))
         .filter(|&i| p::spoken(&words[i]) && p::spoken(&words[i + 1]))
         .map(|i| (i, words[i].end, words[i + 1].start))
         .collect();
-    let hesitations = pm_transcribe::hesitation::heard_in_gaps(&words, &boundaries, &track, &voice_profile, ear.as_deref());
+    let hesitations = ear.as_deref().map(|e| pm_transcribe::ear::heard_in_gaps(&words, &gaps_between, e)).unwrap_or_default();
     let before_put = words.clone();
-    let heard_words = pm_transcribe::hesitation::put_in(&mut words, &hesitations);
+    let heard_words = pm_transcribe::ear::put_in(&mut words, &hesitations);
     if !heard_words.is_empty() {
         // Indices read above move past the words put in.
         let shift = |i: usize| i + heard_words.iter().filter(|h| h.start < before_put[i].start).count();
@@ -394,11 +393,10 @@ pub fn reading(
             && let Some(h) = hesitations.iter().find(|h| (h.start - words[i].start).abs() < 2e-3 && (h.end - words[i].end).abs() < 2e-3)
         {
             f.by = "sound";
-            f.confidence = h.confidence;
-            f.pitch_hz = Some((h.hz * 100.).round() / 100.);
+            f.confidence = 0.9;
             f.note = Some(format!(
-                "heard, not written: {}, put in as word {i} (\"uh\"); cutting word {i} cuts it",
-                if h.by == "ear" { "a held voiced sound the second ear hears as a hesitation and the transcript has no word for" } else { "a held, level voiced hum the transcript has no word for" }
+                "heard, not written: the second ear (the aligner's own decode) hears \"{}\" here and the transcript has no word, put in as word {i} (\"uh\"); cutting word {i} cuts it",
+                h.spelled
             ));
         }
     }

@@ -228,18 +228,15 @@ fn a_filler_the_transcript_dropped_becomes_a_word_only_among_the_speech() {
         w("So", 11.0, 11.4),
         w("yeah.", 11.8, 12.2),
     ];
-    use crate::hesitation as h;
-    let track = h::Track::read(&pcm, RATE);
-    let profile = h::Profile::of(&track, &words);
-    let boundaries: Vec<(usize, f64, f64)> = (0..words.len() - 1).map(|i| (i, words[i].end, words[i + 1].start)).collect();
-    // The second ear spells the hum "a", and the bed's held notes too.
+    // The second ear spells the hum "a", and a held note in the bed too.
     let ear = [w("i", 1.32, 1.36), w("was", 2.02, 2.2), w("a", 2.98, 3.02), w("really", 3.62, 3.9), w("a", 7.6, 7.64), w("so", 11.02, 11.1)];
-    let heard = h::heard_in_gaps(&words, &boundaries, &track, &profile, Some(&ear));
+    let gaps: Vec<(usize, f64, f64)> = (0..words.len() - 1).map(|i| (i, words[i].end, words[i + 1].start)).collect();
+    let heard = crate::ear::heard_in_gaps(&words, &gaps, &ear);
     assert_eq!(heard.len(), 1, "{heard:?}");
     assert!(heard[0].start >= 2.7 && heard[0].end <= 3.4, "{heard:?}");
     // Put in, the hum is a filler by its word.
     let mut all = words.clone();
-    h::put_in(&mut all, &heard);
+    crate::ear::put_in(&mut all, &heard);
     let found = fillers(&all, &levels, &pcm, RATE, None);
     assert!(found.iter().any(|f| f.word == Some(2) && f.start <= 3.0 && 3.0 <= f.end), "{found:?}");
 }

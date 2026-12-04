@@ -5,7 +5,7 @@
 pub mod align;
 pub mod cloud;
 pub mod found;
-pub mod hesitation;
+pub mod ear;
 pub mod listen;
 pub mod locate;
 pub mod music;

@@ -1503,7 +1503,7 @@ pub fn fillers(
             && d >= 0.35
             && stops
             && !pcm.is_empty()
-            && !ear.is_some_and(|e| crate::hesitation::ear_hears(e, w))
+            && !ear.is_some_and(|e| crate::ear::ear_hears(e, w))
         {
             let (voiced, hz, wander) = hum(pcm, rate, w.start, w.end);
             if voiced >= 0.7 && wander <= 2. {
@@ -1521,8 +1521,8 @@ pub fn fillers(
             }
         }
     }
-    // Hesitations no word explains are put into the words first
-    // ([`crate::hesitation::heard_in_gaps`]), so each has a word here.
+    // Hesitations no word explains are put into the words first (the second
+    // ear's, [`crate::ear::heard_in_gaps`]), so each has a word here.
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
     out
 }
