@@ -362,7 +362,7 @@ fn project_state_with_document(
             } else {
                 l.get("d").cloned().unwrap_or(json!({}))
             };
-            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"shape":m["shape"],"mode":m["mode"],"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
+            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"name":m["name"],"shape":m["shape"],"mode":m["mode"],"on":m["on"],"inverted":m["inverted"]==true,"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
             item["propertyCount"] = json!(entries.len());
             item["nextPropertyOffset"] =
                 json!(if prop_offset.saturating_add(prop_limit) < entries.len() {
@@ -491,6 +491,12 @@ pub fn timeline_data(
                 json!(trim + dur * speed)
             };
             v["embeddedAudio"] = json!(l["d"]["embeddedAudio"] == true);
+            // Whether it plays sound in the mix (w261: a muted cutaway's
+            // words were counted as dialogue at joins).
+            let gain = if l["type"] == "audio" { &l["d"]["gain"] } else { &l["d"]["audioGain"] };
+            let silent = gain.as_f64().or_else(|| gain["v"].as_f64().filter(|_| gain["kf"].as_array().is_none_or(Vec::is_empty))).is_some_and(|g| g <= 1e-3);
+            let muted = l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
+            v["audible"] = json!((l["type"] == "audio" || l["d"]["embeddedAudio"] == true) && !muted && !silent);
         }
         strips.push(v);
     }

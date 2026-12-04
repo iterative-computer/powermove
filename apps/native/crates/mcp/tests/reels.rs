@@ -69,6 +69,12 @@ impl Fixture {
         ok(s.call("finish_session", json!({"commit":true})));
         out["value"].clone()
     }
+    /// The clip plays its own sound (a talking clip as imported).
+    fn sounding(&self) {
+        let mut s = self.session();
+        ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+    }
     fn layers(&self) -> Vec<Value> {
         self.host.lock().unwrap().read_document(&self.id).unwrap()["layers"]
             .as_array()
@@ -172,6 +178,7 @@ impl pm_mcp::EngineHook for Heard {
             peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
+                spans: serde_json::Value::Null,
         })
     }
     fn waveform(
@@ -195,8 +202,35 @@ impl pm_mcp::EngineHook for Heard {
                 _ => {}
             }
         }
+        // Loudness per asked span: the energy mean of the voiced levels
+        // (a stand-in for the engine's gated LUFS).
+        let mean = |ranges: &[(f64, f64)]| -> Option<f64> {
+            let e: Vec<f64> = ranges
+                .iter()
+                .flat_map(|(a, b)| (0..((b - a) * 100.).round() as usize).map(move |i| a + i as f64 / 100.))
+                .map(|t| f64::from(self.level(t)))
+                .filter(|l| *l > -70.)
+                .map(|l| 10f64.powf(l / 10.))
+                .collect();
+            (!e.is_empty()).then(|| 10. * (e.iter().sum::<f64>() / e.len() as f64).log10())
+        };
+        let loudness = if r.spans.is_empty() {
+            json!({})
+        } else {
+            let mut groups: Vec<(String, Vec<(f64, f64)>)> = vec![];
+            for (a, b, g) in &r.spans {
+                if let Some(g) = g {
+                    match groups.iter_mut().find(|x| &x.0 == g) {
+                        Some(x) => x.1.push((*a, *b)),
+                        None => groups.push((g.clone(), vec![(*a, *b)])),
+                    }
+                }
+            }
+            json!({"spans": r.spans.iter().map(|(a, b, g)| json!({"start": a, "end": b, "group": g, "integratedLufs": mean(&[(*a, *b)])})).collect::<Vec<_>>(),
+                "groups": groups.iter().map(|(g, x)| json!({"group": g, "integratedLufs": mean(x)})).collect::<Vec<_>>()})
+        };
         Ok(pm_mcp::media_tools::Waveform {
-            loudness: json!({}),
+            loudness,
             silences,
             image: None,
             levels: r
@@ -1752,6 +1786,7 @@ fn the_cut_list_names_the_pieces_each_cut_joins() {
 fn the_edits_own_transcript_reads_what_plays() {
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    f.sounding();
     let r = f.script(
         &json!([]),
         "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
@@ -2607,21 +2642,21 @@ fn an_adjust_reports_frames_takes_source_times_and_keeps_punch_ins() {
 }
 
 /// w231: a word a recorded cut names that still overlaps a piece (the cut's
-/// edge left its middle playing) is marked cut in pm.timeline.transcript()
-/// and left out of its text.
+/// edge left its middle playing) is left out of pm.timeline.transcript(),
+/// its words and its text.
 #[test]
 fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    f.sounding();
     let r = f.script(
         &talk(),
         "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.8, end: 3.97, kind: \"filler\", reason: \"test\", words: \"rich\", exact: true }]);\n\
          return await pm.timeline.transcript();",
     );
     assert!(r["words"].as_array().unwrap().iter().all(|w| w["text"] != "rich"), "{r}");
-    let rich: Vec<&Value> = r["cut"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
-    assert_eq!(rich.len(), 1, "{r}");
-    assert_eq!(rich[0]["cut"], true, "{r}");
+    // w261: a removed word is listed nowhere.
+    assert!(r.get("cut").is_none(), "{r}");
     assert!(!r["text"].as_str().unwrap().contains("rich"), "{r}");
     assert!(r["text"].as_str().unwrap().contains("got asking"), "{r}");
 }
@@ -2668,7 +2703,8 @@ impl pm_mcp::services::Speech for Voices {
 /// the clip's edge keys nothing (the ramp over "living." at a cut).
 #[test]
 fn even_speakers_turns_only_between_played_words() {
-    let f = Fixture::new();
+    // Speaker 0 heard at -20 dB, speaker 1 at -30 dB (source seconds).
+    let f = measured(Heard { voice: vec![(1.0, 3.0, -20.), (4.0, 6.0, -30.)] });
     f.host.lock().unwrap().speech = Some(Arc::new(Voices));
     let mut s = f.session();
     ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
@@ -2685,6 +2721,11 @@ fn even_speakers_turns_only_between_played_words() {
     assert_eq!(keys.len(), 4, "{r}");
     assert!(keys.iter().all(|t| !(1.4..2.6).contains(t)), "{r}");
     assert!((keys[1] - 2.96).abs() < 0.02 && (keys[2] - 3.04).abs() < 0.02, "{r}");
+    // w262: each line is levelled from its own measured loudness: the
+    // quieter speaker's line comes up 10 dB more than the louder one's.
+    let lines = r["e"]["lines"].as_array().expect("lines");
+    let gain = |speaker: i64| lines.iter().find(|l| l["speaker"] == speaker).map(|l| num(&l["gainDb"])).unwrap();
+    assert!((gain(1) - gain(0) - 10.).abs() < 0.6, "{r}");
 }
 
 /// w232: source-second words with a long opening sentence (a question after
@@ -3593,18 +3634,18 @@ fn the_transcript_keeps_a_same_word_join_and_drops_a_silent_named_word() {
     let f = measured(Heard { voice: vec![(1.0, 1.8, -20.), (1.85, 2.15, -20.), (2.2, 2.8, -20.), (3.0, 3.5, -20.), (4.3, 4.8, -20.)] });
     read234(&f, vec![("I'm", 1.0, 1.3), ("a", 1.32, 1.36), ("believer", 1.38, 1.8), ("that", 1.85, 2.0), ("that", 2.0, 2.15), ("you", 2.2, 2.4), ("do.", 2.45, 2.8),
         ("Crazy.", 3.0, 3.5), ("Um", 3.5, 3.56), ("anyways", 4.3, 4.8)], vec!["x"]);
+    f.sounding();
     let r = f.script(
         &json!([]),
         "const clip = pm.ids.layer(\"clip\");\n\
          await pm.timeline.cut(clip, [{ start: 3.06, end: 3.7, kind: \"filler\", reason: \"Um\", words: \"Um\", exact: true }]);\n\
          await pm.timeline.cut(clip, [{ start: 1.35, end: 1.53, kind: \"retake\", reason: \"that that\", words: \"that\", exact: true }]);\n\
          const tr = await pm.timeline.transcript();\n\
-         return { text: tr.text, cut: (tr.cut ?? []).map((w) => w.text), words: tr.words.map((w) => w.text).join(\" \") } as unknown as Json;",
+         return { text: tr.text, words: tr.words.map((w) => w.text).join(\" \") } as unknown as Json;",
     );
     let text = r["text"].as_str().unwrap();
     assert!(text.contains("believer that you"), "{r}");
     assert!(!text.contains("Um"), "{r}");
-    assert_eq!(r["cut"], json!(["Um"]), "{r}");
     // w241: words read as text does (agents join them): no "Um".
     assert_eq!(r["words"], r["text"], "{r}");
 }
@@ -3824,6 +3865,64 @@ fn a_dip_snap_stays_inside_the_air_asked() {
     let inn = dips.iter().find(|d| d["edge"] == "in").unwrap();
     assert!(num(&out["at"]) <= 2.7 + 1e-6 && num(&out["at"]) >= 2.64, "out snaps earlier: {r}");
     assert!(num(&inn["at"]) >= 3.8 - 1e-6 && num(&inn["at"]) <= 3.86, "in snaps later: {r}");
+}
+
+/// w261: `adjust({ inAt, snap: "dip" })` asked the in edge earlier; the only
+/// quiet within reach was back at the old edge, the snap went there, the
+/// out edge moved a frame unasked, and the result said adjusted with no
+/// miss. A snap never undoes the move asked (the edge is placed as asked,
+/// `undone` says where the quiet was), the edge not asked about stays
+/// exactly, and `adjusted` counts only the edges asked about.
+#[test]
+fn a_dip_snap_never_undoes_the_move_and_the_other_edge_stays() {
+    let mut voice: Vec<(f64, f64, f32)> = talk().as_array().unwrap().iter().map(|w| (num(&w["start"]), num(&w["end"]), -20.)).collect();
+    voice.extend([(2.5, 2.7, -75.), (2.7, 3.84, -50.), (3.84, 3.9, -75.), (3.9, 4.0, -50.)]);
+    let f = measured(Heard { voice });
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2.1, end: 3.35, kind: \"pause\", reason: \"pause\", exact: true }]);\n\
+         const c = (await pm.cuts.list()).find((x) => x.source[0] > 2.4 && x.source[1] < 4.2);\n\
+         if (!c) return (await pm.cuts.list()).map((x) => x.source) as unknown as Json;\n\
+         const placed = { source: c.source };\n\
+         const asked = await pm.cuts.adjust(c.id, { inAt: 3.8, snap: \"dip\" });\n\
+         return { placed, asked } as unknown as Json;",
+    );
+    let (placed, asked) = (&r["placed"], &r["asked"]);
+    let was = placed["source"].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(num).collect::<Vec<_>>();
+    let now = asked["source"].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(num).collect::<Vec<_>>();
+    // The in edge moved the way asked (earlier), never back onto the quiet at the old edge.
+    assert!(now[1] < was[1] - 0.03, "the in edge stayed at {}: {r}", now[1]);
+    let dip = asked["dips"].as_array().unwrap().iter().find(|d| d["edge"] == "in").unwrap();
+    assert!(dip["undone"].is_number(), "{r}");
+    // The out edge, not asked about, stayed exactly.
+    assert!((now[0] - was[0]).abs() < 1e-3, "the out edge moved {} -> {}: {r}", was[0], now[0]);
+    assert!(asked.get("unasked").is_none(), "{r}");
+    assert_eq!(asked["adjusted"], true, "{r}");
+}
+
+/// w261: breath advice is a media time placed exactly (`inAt`/`outAt`), so
+/// following it takes the breath and the gate can't pull the edge back.
+#[test]
+fn breath_advice_is_an_exact_media_edge() {
+    let js = include_str!("../src/script/api.js");
+    assert!(js.contains("before ? { outAt: src } : { inAt: src }"), "breath advice names an exact media edge");
+}
+
+/// w261: `types` takes any declared type by name (CaptionStyle and
+/// PropertyPath come from the registry) and more than eight topics; a name
+/// not found is listed in `missing` while the others still come back.
+#[test]
+fn types_take_type_names_and_many_topics() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let topics = ["CaptionStyle", "PropertyPath", "TightenOptions", "cuts", "review", "timeline", "captions", "media", "audio", "NoSuchThing"];
+    let r = ok(s.call("run_script", json!({"types": topics})));
+    let text = r["declarations"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("interface CaptionStyle"), "{r}");
+    assert!(text.contains("type PropertyPath"), "{r}");
+    assert!(text.contains("TightenOptions"), "{r}");
+    assert_eq!(r["missing"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["missing"][0].as_str().unwrap().contains("NoSuchThing"), "{r}");
 }
 
 /// A join audit with three joins the ear hears clean or a breath cut (or,
@@ -5073,4 +5172,21 @@ fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
     );
     let text = refused.to_string();
     assert!(text.contains("pm.timeline.roughCut takes") && text.contains("tighten"), "{refused}");
+}
+
+/// pm.timeline.duplicate answers with the copy's id (w263: the strips
+/// planner's answer rides under `strips`, and every duplicate, the blurred
+/// fill behind a fitted shot among them, failed for want of it).
+#[test]
+fn a_duplicate_returns_its_copy() {
+    let f = Fixture::new();
+    let out = f.script(
+        &json!([]),
+        "const [copy] = await pm.timeline.duplicate([pm.ids.layer(\"clip\")], { at: 0 });\nconst l = (await pm.layers.list()).find((x) => x.id === copy);\nreturn { copy, start: l?.start ?? null, type: l?.type ?? null };",
+    );
+    let copy = out["copy"].as_str().unwrap_or_default();
+    assert!(copy.starts_with('L') && copy != "clip", "{out}");
+    assert_eq!(out["type"], "video", "{out}");
+    assert_eq!(num(&out["start"]), 0., "{out}");
+    assert_eq!(f.layers().len(), 2);
 }

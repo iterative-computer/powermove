@@ -29,7 +29,8 @@ struct Op {
     inv2: vec4<f32>,
     // `u_g[8]`: cx, cy, w, h (layer pixels).
     g: array<vec4<f32>, 8>,
-    // `u_q[8]`: rotation (radians), feather, shape (0 rect, 1 ellipse), mode (0 add, 1 subtract).
+    // `u_q[8]`: rotation (radians), feather, shape (0 rect, 1 ellipse; plus 2 when inverted),
+    // mode (0 add, 1 subtract, 2 intersect, 3 difference).
     q: array<vec4<f32>, 8>,
 };
 
@@ -110,8 +111,10 @@ fn coverage(px: vec2<f32>) -> f32 {
             p = mat2x2<f32>(c, -s, s, c) * p;
         }
         let h = max(g.zw * 0.5, vec2<f32>(0.001));
+        let inverted = q.z >= 1.5;
+        let shape = select(q.z, q.z - 2.0, inverted);
         var d: f32;
-        if (q.z < 0.5) {
+        if (shape < 0.5) {
             d = sd_box(p, h);
         } else {
             d = (length(p / h) - 1.0) * min(h.x, h.y);
@@ -123,10 +126,17 @@ fn coverage(px: vec2<f32>) -> f32 {
         } else {
             a = step(d, 0.0);
         }
+        if (inverted) {
+            a = 1.0 - a;
+        }
         if (q.w < 0.5) {
             cov = max(cov, a);
-        } else {
+        } else if (q.w < 1.5) {
             cov = min(cov, 1.0 - a);
+        } else if (q.w < 2.5) {
+            cov = min(cov, a);
+        } else {
+            cov = abs(cov - a);
         }
     }
     return cov;

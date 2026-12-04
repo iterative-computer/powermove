@@ -236,8 +236,12 @@ fn the_overview_is_short_and_names_the_catalog() {
     // pm.progress, pm.layers.isClip and the clip list (w238), and under
     // 17.7k before pm.isClip, pm.result.get and the fail-soft state/show
     // returns (w242), and under 18.3k before the editing calls' option
-    // fields (w246).
-    assert!(text.len() < 20_000, "{}", text.len());
+    // fields (w246), and under 20k before the measurement and delivery
+    // calls of w262 (pm.color.measure, pm.audio.beats / align,
+    // pm.captions.sentences / translate / segment), and under 21k before
+    // pm.masks, the timeline's roll, slide, insert/overwrite, toLength,
+    // ljCut, audio.crossfade and the graphics templates (w263).
+    assert!(text.len() < 23_000, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }
@@ -259,9 +263,14 @@ fn the_overview_is_short_and_names_the_catalog() {
     assert!(!text.contains("Not yet built"), "{text}");
     assert!(!text.contains("NotYetBuilt"), "{text}");
     let roadmap_text = topic(&builtin(), "roadmap").unwrap();
-    for planned in ["pm.color.measure", "pm.timeline.ljCut", "pm.audio.crossfade", "pm.audio.bpm"] {
+    for planned in ["pm.media.takes", "pm.layers.note"] {
         assert!(roadmap_text.contains(planned), "{planned}\n{roadmap_text}");
     }
+    // Built since (w263): listed with the calls, gone from the roadmap.
+    for built in ["ljCut(at: Seconds, offset: Seconds)", "crossfade(a: LayerId, b: LayerId"] {
+        assert!(text.contains(built), "{built}\n{text}");
+    }
+    assert!(!roadmap_text.contains("pm.timeline.ljCut"), "{roadmap_text}");
     // The tool listing carries a short pointer, not the full effect catalog.
     let listed = spec()["description"].as_str().unwrap().to_owned();
     assert!(listed.len() < 1500, "description too long: {}", listed.len());

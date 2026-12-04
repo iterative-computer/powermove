@@ -28,7 +28,7 @@ export type Options = {
   height: number;
   fps: number;
   range: "work" | "all";
-  quality: "draft" | "high" | "max";
+  quality: "draft" | "social" | "high" | "max";
   mblur: boolean;
   audio: boolean;
   alpha: boolean;

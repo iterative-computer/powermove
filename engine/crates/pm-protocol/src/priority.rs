@@ -451,6 +451,8 @@ pub enum AlphaOutput {
 #[serde(rename_all = "camelCase")]
 pub enum QualityTier {
     Draft,
+    /// A post for social video (w261): 8 Mbps, plenty for 1080p.
+    Social,
     High,
     Max,
 }
@@ -459,6 +461,7 @@ impl QualityTier {
     pub const fn bitrate_mbps(self) -> u32 {
         match self {
             QualityTier::Draft => 4,
+            QualityTier::Social => 8,
             QualityTier::High => 16,
             QualityTier::Max => 40,
         }
@@ -553,6 +556,10 @@ pub struct DeliveryOptions {
     /// frame (`Request::CompatFrame`). Empty: every layer is the engine's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compat: Vec<crate::snapshot::CompatSource>,
+    /// H.264, HEVC and VP9: the picture's data rate in kb/s instead of the
+    /// quality tier's (a size limit or a platform's rate). None: the tier's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
 }
 
 impl ExportFormat {
@@ -1150,6 +1157,7 @@ mod tests {
             "images use image tags"
         );
         assert_eq!(QualityTier::Max.bitrate_mbps(), 40);
+        assert_eq!(QualityTier::Social.bitrate_mbps(), 8);
     }
 
     #[test]

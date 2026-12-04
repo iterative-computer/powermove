@@ -390,7 +390,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     paths.dedup();
     let _ = writeln!(
         d,
-        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on clips, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
+        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on audio clips, c.audioGain on a video clip's sound, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
         union(paths.iter().copied())
     );
     let catalog = crate::catalog::catalog();
@@ -446,7 +446,6 @@ const NOT_ANIMATABLE: &[&str] = &[
     "c.points",
     "c.shape",
     "c.version",
-    "c.text",
     "c.font",
     "c.embeddedAudio",
 ];

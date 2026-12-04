@@ -352,6 +352,12 @@ fn styled_groups_are_compositing_boundaries() {
 }
 
 fn masked_doc(precision: &str, linear: bool) -> Value {
+    masked_doc_with(precision, linear, false)
+}
+
+/// `modes`: inverted, intersect and difference masks in place of the add
+/// and subtract ones (w263).
+fn masked_doc_with(precision: &str, linear: bool, modes: bool) -> Value {
     let mut l = layer(
         "m",
         "solid",
@@ -374,6 +380,16 @@ fn masked_doc(precision: &str, linear: bool) -> Value {
         { "id": "k4", "shape": "rect", "mode": "add", "on": true,
           "p": { "x": ch(json!(5)), "y": ch(json!(40)), "w": ch(json!(10)), "h": ch(json!(10)), "rotation": ch(json!(45)), "feather": ch(json!(0.005)) } }
     ]);
+    if modes {
+        l["masks"][0]["inverted"] = json!(true);
+        l["masks"][1]["mode"] = json!("intersect");
+        l["masks"][1]["p"]["w"] = ch(json!(40));
+        l["masks"][1]["p"]["h"] = ch(json!(36));
+        l["masks"][1]["p"]["feather"] = ch(json!(6));
+        l["masks"][3]["mode"] = json!("difference");
+        l["masks"][3]["p"]["w"] = ch(json!(30));
+        l["masks"][3]["p"]["h"] = ch(json!(30));
+    }
     let back = layer(
         "back",
         "solid",
@@ -395,13 +411,24 @@ fn masked_doc(precision: &str, linear: bool) -> Value {
 /// the layer's inverse world matrix, rounded to the storage precision.
 #[test]
 fn masks_match_the_coverage_reference() {
+    masks_match_reference(false);
+}
+
+/// Inverted, intersect and difference masks the same way (w263: the GPU
+/// path drew intersect and difference as add and ignored `inverted`).
+#[test]
+fn inverted_intersect_and_difference_masks_match_the_coverage_reference() {
+    masks_match_reference(true);
+}
+
+fn masks_match_reference(modes: bool) {
     let mut r = Renderer::headless().unwrap();
     for (precision, name) in [
         (Precision::Float16, "float16"),
         (Precision::Float32, "float32"),
     ] {
         for linear in [false, true] {
-            let doc = masked_doc(name, linear);
+            let doc = masked_doc_with(name, linear, modes);
             let working = if linear {
                 WorkingEncoding::LinearLight
             } else {

@@ -892,11 +892,19 @@ impl McpSession {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
-            let mut out = vec![];
+            // Every topic found is answered; one not found says so beside
+            // the others (w261: one unknown name failed the whole read).
+            let (mut out, mut missing) = (vec![], vec![]);
             for name in types.iter().filter_map(Value::as_str) {
-                out.push(script::topic(&registry, name).map_err(Error::invalid)?);
+                match script::topic(&registry, name) {
+                    Ok(text) => out.push(text),
+                    Err(why) => missing.push(why),
+                }
             }
-            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n")})));
+            if out.is_empty() {
+                return Err(Error::invalid(missing.join("\n")));
+            }
+            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n"), "missing": missing})));
         }
         let source = args["script"]
             .as_str()
@@ -2823,41 +2831,56 @@ mod tests {
         assert_eq!(batches, [5, 2]);
     }
 
-    /// Sol #5: slowing a clip with embedded audio fails BEFORE touching
-    /// composition duration or moving later clips (even with keepPartial:true).
+    /// A clip with its own sound changes speed with its sound (w263; it was
+    /// refused): the kernel's speed retime at the clip's own pitch, after
+    /// the room for it is made and later clips move.
     #[test]
-    fn refused_slowdown_validates_before_mutating_timeline() {
+    fn slowdown_with_sound_retimes_its_sound_at_its_pitch() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let mut mutations = Vec::new();
         let ran = session.call_script_with(
-            &json!({"script":"await pm.timeline.speed('v1' as LayerId, 0.5);","keepPartial":true}),
+            &json!({"script":"await pm.timeline.speed('v1' as LayerId, 0.5);"}),
             |_session, name, args| {
-                if name == "get_timeline" {
-                    return Ok(json!({
-                        "fps": 30,
-                        "duration": 10,
-                        "strips": [
-                            {"id":"v1","index":0,"name":"Talk","type":"video","from":0,"end":5,"duration":5,"assetId":"a1","embeddedAudio":true},
-                            {"id":"v2","index":1,"name":"After","type":"video","from":5,"end":10,"duration":5,"assetId":"a1","embeddedAudio":false}
-                        ]
-                    }));
+                match name {
+                    "get_timeline" => {
+                        return Ok(json!({
+                            "fps": 30,
+                            "duration": 10,
+                            "strips": [
+                                {"id":"v1","index":0,"name":"Talk","type":"video","from":0,"end":5,"duration":5,"assetId":"a1","embeddedAudio":true},
+                                {"id":"v2","index":1,"name":"After","type":"video","from":5,"end":10,"duration":5,"assetId":"a1","embeddedAudio":false}
+                            ]
+                        }));
+                    }
+                    "get_project_state" => {
+                        return Ok(json!({"layers":[{"id":"v1","properties":[{"path":"c.speed","value":1}]}]}));
+                    }
+                    _ => {}
                 }
                 mutations.push((name.to_owned(), args));
                 Ok(json!({}))
             },
         );
-        assert_eq!(ran["isError"], true, "{ran}");
-        assert!(
-            result(&ran)["error"]
-                .as_str()
-                .unwrap()
-                .contains("Separate embedded audio first"),
-            "{ran}"
+        assert_eq!(ran["isError"], false, "{ran}");
+        let retime = mutations
+            .iter()
+            .position(|(name, args)| {
+                name == "apply_commands" && args["commands"][0]["type"] == "edit_timing"
+            })
+            .unwrap_or_else(|| panic!("no retime: {mutations:?}"));
+        assert_eq!(
+            mutations[retime].1["commands"][0],
+            json!({"type":"edit_timing","target":"v1","action":"speed","speed":0.5,"keepPitch":true})
         );
+        let moved = mutations
+            .iter()
+            .position(|(name, args)| name == "edit_layer_strips" && args["operation"] == "move")
+            .unwrap_or_else(|| panic!("later clips not moved: {mutations:?}"));
+        assert!(moved < retime, "{mutations:?}");
         assert!(
-            mutations.is_empty(),
-            "refused slowdown must not mutate before failing: {mutations:?}"
+            !mutations.iter().any(|(name, args)| name == "edit_video" && args["operation"] == "speed"),
+            "{mutations:?}"
         );
     }
 
@@ -3137,7 +3160,7 @@ mod tests {
         let out = result(&ran);
         assert!(
             out["error"].as_str().unwrap().contains(
-                "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { asset: undefined }."
+                "pm.look.source(of): expected { asset: MediaId }, { clip: LayerId } or { path: \"/absolute/file\" }, got { asset: undefined }."
             ),
             "{out}"
         );
@@ -3481,6 +3504,7 @@ mod tests {
                 peak_p95_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
+                spans: serde_json::Value::Null,
             })
         }
     }

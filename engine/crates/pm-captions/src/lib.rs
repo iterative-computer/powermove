@@ -2,6 +2,7 @@
 //! No renderer, clock, ID generator, project writer or UI dependency. Callers
 //! supply new cue IDs, so headless edits are deterministic and retryable (N7).
 
+pub mod deliver;
 pub mod formats;
 pub mod generate;
 pub mod model;

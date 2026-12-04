@@ -100,7 +100,17 @@ pub struct VideoOptions {
     /// succeeded, the old ones kept in the export archive. Off: a fresh name,
     /// and nothing already there is ever replaced.
     pub replace: bool,
+    /// Sound only (wav, m4a): one file per track as well as the mix.
+    pub stems: bool,
+    /// The picture's (or an m4a's) data rate, kb/s.
+    pub bitrate_kbps: Option<u32>,
+    /// A size the file must stay under, megabytes: the data rate follows.
+    pub target_megabytes: Option<f64>,
+    /// A still (png, jpeg): the composition time it shows.
+    pub at: Option<f64>,
 }
+/// Sound-only export formats.
+pub const AUDIO_FORMATS: [&str; 3] = ["wav", "m4a", "mp3"];
 /// The Export sheet's options an agent gives under the sheet's own names.
 pub const SHEET_OPTIONS: [&str; 15] = [
     "profile",
@@ -122,6 +132,17 @@ pub const SHEET_OPTIONS: [&str; 15] = [
 impl VideoOptions {
     pub fn parse(a: &Value) -> Result<Self> {
         let format = a["format"].as_str().unwrap_or("mp4").to_owned();
+        if format == "mp3" {
+            return Err(Error::invalid(
+                "MP3 needs an encoder Powermove doesn't ship. Export m4a (AAC, plays everywhere MP3 does) or wav.",
+            ));
+        }
+        if a["stems"] == true && !AUDIO_FORMATS.contains(&format.as_str()) {
+            return Err(Error::invalid("Stems are sound files: pass format wav or m4a with stems."));
+        }
+        if a["at"].is_number() && !matches!(format.as_str(), "png" | "jpeg") {
+            return Err(Error::invalid("at is the time of a still: pass format png or jpeg."));
+        }
         let alpha = a["alpha"].as_bool().unwrap_or(false);
         if alpha && format != "prores" {
             return Err(Error::invalid("Transparent video requires ProRes."));
@@ -170,6 +191,10 @@ impl VideoOptions {
             studio_render_scale,
             sheet,
             replace: a["replace"].as_bool().unwrap_or(false),
+            stems: a["stems"].as_bool().unwrap_or(false),
+            bitrate_kbps: a["bitrateKbps"].as_f64().filter(|v| *v > 0.).map(|v| v.round() as u32),
+            target_megabytes: a["targetMegabytes"].as_f64().filter(|v| *v > 0.),
+            at: a["at"].as_f64().filter(|v| v.is_finite() && *v >= 0.),
         })
     }
 }
@@ -323,6 +348,65 @@ impl ExportChild for NativeExportChild {
         ))
     }
 }
+/// The media a media tool reads: an asset or a layer of the project, or a
+/// file by absolute path (not imported).
+fn media_target(p: &Value, args: &Value) -> Result<(Option<Value>, Option<Value>)> {
+    // A file by path, read without importing it (an export, any media).
+    let file = args["path"].as_str().filter(|s| !s.trim().is_empty());
+    Ok(if let Some(path) = file {
+        if args["assetId"].is_string() || args["layerId"].is_string() {
+            return Err(Error::invalid("Pass a path, an assetId or a layerId: one of them."));
+        }
+        let path = std::path::Path::new(path.trim());
+        if !path.is_absolute() {
+            return Err(Error::invalid("A file read takes an absolute path."));
+        }
+        if !path.is_file() {
+            return Err(Error::invalid(format!("No file at {}.", path.display())));
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        (Some(json!({"id": format!("file:{}", path.display()), "name": name, "path": path})), None)
+    } else {
+        let layer = args["layerId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                p["layers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|l| {
+                        l["id"] == id
+                            && ["video", "audio"].contains(&l["type"].as_str().unwrap_or(""))
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::invalid("Choose a media layer from get_project_state.")
+                    })
+            })
+            .transpose()?;
+        let asset_id = layer
+            .as_ref()
+            .and_then(|l| l["d"]["asset"].as_str())
+            .or_else(|| args["assetId"].as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?;
+        if let Some(explicit) = args["assetId"].as_str().filter(|s| !s.is_empty())
+            && explicit != asset_id
+        {
+            return Err(Error::invalid(
+                "The selected layer plays a different asset. Pass one or the other.",
+            ));
+        }
+        let asset = p["assets"]
+            .get(asset_id)
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| Error::invalid("Choose an existing assetId from list_media."))?;
+        (Some(asset), layer)
+    })
+}
+
 impl Automation {
     pub fn freeze(&self, id: &str) -> Result<FrozenProject> {
         let view = self.view(id)?;
@@ -427,7 +511,13 @@ impl Automation {
             ];
         }
         let times = safe(times);
-        let width = args["width"].as_u64().unwrap_or(720) as u32;
+        // Measured frames read at up to 960 px wide (or the width asked).
+        let measure = args.get("measure").filter(|m| m.is_object());
+        let width = args["width"].as_u64().unwrap_or(if measure.is_some() {
+            p["w"].as_f64().unwrap_or(960.).clamp(16., 960.) as u64
+        } else {
+            720
+        }) as u32;
         let request = CaptureRequest {
             project_id: id.into(),
             revision: snapshot.revision,
@@ -466,6 +556,25 @@ impl Automation {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut value = json!({"times":times,"width":width,"rendered":images.len()});
+        let images = match measure {
+            Some(m) => {
+                let region = region_of(&m["region"]);
+                let measured = images
+                    .iter()
+                    .zip(&times)
+                    .map(|(image, t)| {
+                        let mut v = crate::color_measure::measure_base64(&image.data, region)
+                            .map_err(|e| Error::invalid(format!("The rendered frame could not be measured: {e}")))?;
+                        v["time"] = json!(t);
+                        Ok(v)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                value["measured"] = json!(measured);
+                value["note"] = json!(crate::color_measure::NOTE);
+                vec![]
+            }
+            None => images,
+        };
         if !past_end.is_empty() {
             value["pastEnd"] = json!({"asked":past_end,"lastFrame":last,"duration":duration});
         }
@@ -535,47 +644,14 @@ impl Automation {
             operation,
             MediaOperation::ContactSheet | MediaOperation::Waveform
         ) && args["target"] == "composition";
-        let (asset, layer) = if composition {
-            (None, None)
-        } else {
-            let layer = args["layerId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|id| {
-                    p["layers"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|l| {
-                            l["id"] == id
-                                && ["video", "audio"].contains(&l["type"].as_str().unwrap_or(""))
-                        })
-                        .cloned()
-                        .ok_or_else(|| {
-                            Error::invalid("Choose a media layer from get_project_state.")
-                        })
-                })
-                .transpose()?;
-            let asset_id = layer
-                .as_ref()
-                .and_then(|l| l["d"]["asset"].as_str())
-                .or_else(|| args["assetId"].as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?;
-            if let Some(explicit) = args["assetId"].as_str().filter(|s| !s.is_empty())
-                && explicit != asset_id
-            {
-                return Err(Error::invalid(
-                    "The selected layer plays a different asset. Pass one or the other.",
-                ));
-            }
-            let asset = p["assets"]
-                .get(asset_id)
-                .filter(|v| v.is_object())
-                .cloned()
-                .ok_or_else(|| Error::invalid("Choose an existing assetId from list_media."))?;
-            (Some(asset), layer)
-        };
+        let (asset, layer) = if composition { (None, None) } else { media_target(p, args)? };
+        // A second recording to line this one up with (pm.audio.align).
+        let mut args = args.clone();
+        if operation == MediaOperation::Waveform && args["align"].is_object() {
+            let (other, other_layer) = media_target(p, &args["align"])?;
+            args["align"]["$asset"] = other.unwrap_or(Value::Null);
+            args["align"]["$layer"] = other_layer.unwrap_or(Value::Null);
+        }
         let engine = self.engine.as_ref().ok_or_else(|| {
             Error::unavailable(format!(
                 "pm-engine-service {} worker, original media resolver and encoded results",
@@ -607,14 +683,138 @@ impl Automation {
             .find(|l| l["id"] == args["layerId"] && l["type"] == "captions")
             .ok_or_else(|| Error::invalid("Read a captions layer ID from get_project_state."))?;
         let format = args["format"].as_str().unwrap_or("srt");
-        let text = self.export_child.captions(layer, format)?;
-        Ok(
-            json!({"layerId":layer["id"],"format":format,"cues":layer["d"]["cues"].as_array().map_or(0,Vec::len),"text":text}),
-        )
+        let from = layer["from"].as_f64().unwrap_or(0.);
+        let source_cues = || {
+            let mut n = 0;
+            pm_captions::normalize_cues(&layer["d"]["cues"], &mut || {
+                n += 1;
+                format!("c{n}")
+            })
+        };
+        // The sentences to translate, in composition seconds.
+        if args["sentences"] == true {
+            let list: Vec<Value> = pm_captions::deliver::sentences(&source_cues())
+                .iter()
+                .enumerate()
+                .map(|(i, w)| json!({"i": i, "text": w.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" "), "start": round(from + w[0].start), "end": round(from + w[w.len() - 1].end)}))
+                .collect();
+            return Ok(json!({"layerId": layer["id"], "sentences": list}));
+        }
+        // A translation, one line per sentence: re-timed to the speech and
+        // cut to the rules (composition seconds).
+        if let Some(lines) = args["translate"].as_array() {
+            let lines: Vec<String> = lines.iter().map(|l| l.as_str().unwrap_or_default().to_owned()).collect();
+            let rules: pm_captions::deliver::Rules = serde_json::from_value(args.get("rules").cloned().filter(|r| r.is_object()).unwrap_or(json!({})))
+                .map_err(|e| Error::invalid(format!("Caption rules: {e}")))?;
+            let timed = pm_captions::deliver::translated(&source_cues(), &lines).map_err(Error::invalid)?;
+            let (out, report) = pm_captions::deliver::deliver(&timed, &rules.sane());
+            let cues: Vec<Value> = out.iter().map(|c| json!({"start": round(from + c.start), "end": round(from + c.end), "text": c.text})).collect();
+            return Ok(json!({"layerId": layer["id"], "cues": cues, "report": report}));
+        }
+        let mut result = json!({"layerId":layer["id"],"format":format,"cues":layer["d"]["cues"].as_array().map_or(0,Vec::len)});
+        // Deliverable rules: the cues re-cut by phrase from their words
+        // (characters per line, lines, durations, reading speed, fillers).
+        let text = match args.get("rules").filter(|r| r.is_object()) {
+            Some(rules) => {
+                let rules: pm_captions::deliver::Rules = serde_json::from_value(rules.clone())
+                    .map_err(|e| Error::invalid(format!("Caption rules: {e}")))?;
+                let (out, report, text) = delivered(layer, format, &rules);
+                result["cues"] = json!(out.len());
+                result["report"] = json!(report);
+                if args["returnCues"] == true {
+                    result["delivered"] = json!(out);
+                }
+                text
+            }
+            None => self.export_child.captions(layer, format)?,
+        };
+        // Written where the person finds their exports, under the name asked.
+        if let Some(asked) = args["path"].as_str().filter(|s| !s.trim().is_empty()) {
+            std::fs::create_dir_all(&self.exports)?;
+            let extension = if format == "vtt" { "vtt" } else { "srt" };
+            let stem = std::path::Path::new(asked.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = stem
+                .strip_suffix(&format!(".{extension}"))
+                .map(str::to_owned)
+                .unwrap_or(stem);
+            let name = export_file_name(&self.exports, &stem, extension, args["replace"] == true);
+            let path = self.exports.join(&name);
+            std::fs::write(&path, text.as_bytes())?;
+            result["path"] = json!(path);
+            if name != format!("{}.{extension}", stem.trim()) {
+                result["note"] = json!(format!("“{}.{extension}” is already in the export folder: written as “{name}” (replace: true writes over it).", stem.trim()));
+            }
+        }
+        result["text"] = json!(text);
+        Ok(result)
+    }
+}
+/// A captions layer's cues re-cut to `rules`, and the file text in
+/// composition seconds (clipped to the layer's span).
+pub fn delivered(
+    layer: &Value,
+    format: &str,
+    rules: &pm_captions::deliver::Rules,
+) -> (Vec<pm_captions::CaptionCue>, pm_captions::deliver::Report, String) {
+    let mut n = 0;
+    let cues = pm_captions::normalize_cues(&layer["d"]["cues"], &mut || {
+        n += 1;
+        format!("c{n}")
+    });
+    let (out, report) = pm_captions::deliver::deliver(&cues, rules);
+    let from = layer["from"].as_f64().unwrap_or(0.);
+    let to = from + layer["dur"].as_f64().unwrap_or(f64::INFINITY);
+    let options = pm_captions::WriteOptions {
+        offset: from,
+        from: Some(from),
+        to: Some(to),
+        rebase: 0.,
+        language: layer["d"]["language"].as_str().map(str::to_owned),
+    };
+    let kind = if format == "vtt" { pm_captions::CaptionFormat::Vtt } else { pm_captions::CaptionFormat::Srt };
+    let text = pm_captions::format_captions(kind, &out, &options);
+    (out, report, text)
+}
+/// An export's file name in `directory`: the name asked for as it was given
+/// (spaces, dots, dashes, brackets and any letters kept; only what a file
+/// name can't hold — a slash, a colon, control characters, a leading dot —
+/// becomes "_"), unless a file of that name is there and `replace` is off:
+/// then the name with a fresh suffix, so nothing already there is replaced.
+pub fn export_file_name(directory: &std::path::Path, name: &str, extension: &str, replace: bool) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| if matches!(c, '/' | ':' | '\\') || c.is_control() { '_' } else { c })
+        .take(120)
+        .collect();
+    let mut stem = cleaned.trim().trim_start_matches('.').to_owned();
+    if stem.is_empty() {
+        stem = "Untitled".into();
+    }
+    let exact = format!("{stem}.{extension}");
+    if replace || !directory.join(&exact).exists() {
+        return exact;
+    }
+    let mut n = 2;
+    loop {
+        let next = format!("{stem} {n}.{extension}");
+        if !directory.join(&next).exists() {
+            return next;
+        }
+        n += 1;
     }
 }
 fn round(n: f64) -> f64 {
     (n * 1000.).round() / 1000.
+}
+/// `[x0, y0, x1, y1]` fractions of the frame, when given.
+pub(crate) fn region_of(v: &Value) -> Option<[f64; 4]> {
+    let a = v.as_array().filter(|a| a.len() == 4)?;
+    let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+    (n.len() == 4 && n.iter().all(|x| x.is_finite())).then(|| [n[0], n[1], n[2], n[3]])
 }
 fn stamp(n: f64, separator: char) -> String {
     let ms = (n * 1000.).round().max(0.) as u64;
@@ -766,6 +966,12 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
         });
     let fps = delivered.fps.map_or(project["fps"].clone(), |f| json!(f));
     let mut result = json!({"path":path,"projectId":request.snapshot.project_id,"width":width,"height":height,"fps":fps});
+    if AUDIO_FORMATS.contains(&request.options.format.as_str()) {
+        // Sound only: no picture to describe.
+        for key in ["width", "height", "fps"] {
+            result.as_object_mut().unwrap().remove(key);
+        }
+    }
     // What the file is: its codec, size and data rate (w244: an agent
     // couldn't say what it delivered).
     let bytes = std::fs::metadata(&canonical)?.len();

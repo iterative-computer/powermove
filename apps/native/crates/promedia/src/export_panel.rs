@@ -257,7 +257,7 @@ impl Options {
             || !self.fps.is_finite()
             || self.fps <= 0.
             || !["work", "all"].contains(&self.range.as_str())
-            || !["draft", "high", "max"].contains(&self.quality.as_str())
+            || !["draft", "social", "high", "max"].contains(&self.quality.as_str())
             || !["none", "srt", "vtt"].contains(&self.captions_sidecar.as_str())
             || ![8, 16].contains(&self.depth)
         {
@@ -374,7 +374,7 @@ pub fn normalize_defaults(stored: &Value, fallback_fps: f64) -> Value {
         "scale": number(if !scale.is_finite() || scale <= 0. { 1. } else { scale.clamp(0.01, 16.) }),
         "fps": number(if fps.is_finite() && fps > 0. { fps.min(240.) } else { base_fps }),
         "range": pick("range", &["work", "all"], "work"),
-        "quality": pick("quality", &["draft", "high", "max"], "high"),
+        "quality": pick("quality", &["draft", "social", "high", "max"], "high"),
         "mblur": flag("mblur", true),
         "audio": flag("audio", true),
         "alpha": flag("alpha", false),
@@ -444,6 +444,7 @@ impl Intent {
         };
         planned.quality = match self.options.quality.as_str() {
             "draft" => QualityTier::Draft,
+            "social" => QualityTier::Social,
             "high" => QualityTier::High,
             "max" => QualityTier::Max,
             _ => return Err("invalid export quality".into()),
