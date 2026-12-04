@@ -6887,7 +6887,16 @@
               // a camera change are split there and dissolves between
               // framings that differ become cuts.
               let framing = null;
-              if (o.fill !== false && o.reframe !== false) {
+              // Footage already the reel's shape crops nothing: its framing
+              // (and the joins' punch-ins and dissolves) stays as tighten
+              // laid it (w252: snaptik's dissolves were made cuts for nothing).
+              let crops = true;
+              try {
+                const [d0] = await p.layers.get([clips[0]]);
+                const [vw, vh] = pictureSize(d0?.content ?? {}, width, height);
+                crops = Math.abs(vw / vh - width / height) > 0.01 * (width / height);
+              } catch { crops = true; }
+              if (o.fill !== false && o.reframe !== false && crops) {
                 progress(`Reel ${i + 1}: framing each shot`);
                 try { framing = await p.reframe.clips(clips, isObj(o.reframe) ? o.reframe : {}); } catch (e) { framing = { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
                 const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset).sort((x, y) => x.start - y.start).map((x) => x.id);
