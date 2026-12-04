@@ -13255,7 +13255,10 @@ pub fn install_menus() {
                     let tools = NSMenu::new(mtm);
                     for (i, t) in menu::timeline_tools().iter().enumerate() {
                         let item = row(&t.label, &t.chord, timeline_tools_start + i);
-                        let tip = menu::TIMELINE_TOOLS[i].4;
+                        let tip = menu::TIMELINE_TOOLS
+                            .iter()
+                            .find(|tool| tool.0 == t.command)
+                            .map_or("", |tool| tool.4);
                         if !tip.is_empty() {
                             item.setToolTip(Some(&NSString::from_str(tip)));
                         }
