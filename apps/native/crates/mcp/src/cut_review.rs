@@ -1204,8 +1204,11 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             let lid = l["id"].as_str().unwrap_or("");
             if keep.contains(lid) && !gone.contains(lid) {
                 let d = l["dur"].as_f64().unwrap_or(0.);
+                // Exactly whole (w261: the record's length is rounded to the
+                // microsecond, and a piece left 0.2 µs short of the clip
+                // after it let a frame fall between them, black).
                 let whole = ((d * fps.max(1.)).round() / fps.max(1.)).max(frame);
-                if (whole - d).abs() > EPS {
+                if whole != d {
                     l["dur"] = json!(whole);
                 }
             }

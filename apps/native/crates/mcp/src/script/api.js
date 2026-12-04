@@ -3117,6 +3117,12 @@
       }
       sa += o.outEdge ?? 0;
       sb += o.inEdge ?? 0;
+      // The edges asked about, and where they were asked to go (before any
+      // snap): what adjusted, missed and unasked are judged against (w261:
+      // inAt + snap "dip" snapped back onto the old in edge, the out edge
+      // moved a frame unasked, and the result said adjusted with no miss).
+      const askedEdge = [o.outAt !== undefined || o.outEdge !== undefined || o.leave !== undefined, o.inAt !== undefined || o.inEdge !== undefined || o.leave !== undefined];
+      const askedAt = [o.outAt ?? sa, o.inAt ?? sb];
       // An edge at a source time: placed exactly there, or on the lowest
       // level within 0.06 s of it (snap: "dip"), with the level said.
       const dips = [];
@@ -3164,7 +3170,13 @@
               dips.push({ edge, asked: Number(t.toFixed(3)), at: Number(best.at.toFixed(3)), db: Number(best.db.toFixed(1)), quiet,
                 ...(past ? { note: `The lowest point within 0.06 s (${past.from} s, ${past.db} dBFS) is in a breath or a word's tail; the edge went on to the quiet at ${best.at.toFixed(3)} s.` } : {}),
                 ...(!quiet ? { note: `No quiet near ${t.toFixed(3)} s: the edge is in sound (${best.db.toFixed(1)} dBFS, the room is under ${Math.min(q.thr, q.floor + 6).toFixed(1)}); listen to the join.` } : {}) });
-              t = best.at;
+              // A snap never undoes the move asked: the edge stays on the
+              // asked side of where it was, else it's placed as asked.
+              const away = Math.sign(t - was);
+              if (away !== 0 && (Math.sign(best.at - was) !== away || Math.abs(best.at - was) < 0.5 / fps)) {
+                dips[dips.length - 1] = { edge, asked: Number(t.toFixed(3)), at: Number(t.toFixed(3)), db: dips[dips.length - 1].db, quiet: false, undone: Number(best.at.toFixed(3)),
+                  note: `The quiet within reach of ${t.toFixed(3)} s is at ${best.at.toFixed(3)} s, back where the ${edge} edge was (${was} s): snapping there would undo the move, so the edge is placed exactly as asked. Listen to the join.` };
+              } else t = best.at;
             }
           } else dips.push({ edge, asked: Number(t.toFixed(3)), at: null, note: `No levels to find a dip in (${q}): placed where asked.` });
         }
@@ -3243,7 +3255,10 @@
       const hearAt = async (ats) => { if (!ats.length) return []; try { return (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: ats })).joins ?? []; } catch { return null; } };
       const verdictOf = (j) => j?.listen?.verdict ?? null;
       const before = o.downstream === false ? null : await hearAt(laterCuts.map((k) => Number(k.time.toFixed(3))));
-      const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : Math.max(host.from, at), comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
+      // The out edge not asked about stays on the media it cut at (w261:
+      // the join's composition time sat a frame off it, and the edge moved).
+      const keepOut = host.sourceIn <= wasA + 1e-6 ? comp(wasA) : Math.max(host.from, at);
+      const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : keepOut, comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
       const toSrc = (t) => Number((host.sourceIn + (t - host.from) * speed).toFixed(3));
       if (!(r.cut ?? []).length) {
         // Held: the cut goes back where it was, exactly, with its id.
@@ -3335,14 +3350,23 @@
       // by the gate or the frames): said, never reported as done.
       const missed = [];
       for (const [k, edge, asked] of [[0, "out", sa], [1, "in", sb]]) {
-        if (moved[k] && Math.abs(landed[k] - asked) > frame + 1e-3 && !pulled.some((p) => p.edge === edge)) missed.push({ edge, asked: Number(asked.toFixed(3)), landed: landed[k] });
+        const was = k ? wasB : wasA;
+        // An asked edge that stayed where it was, though asked elsewhere.
+        const stayed = askedEdge[k] && Math.abs(askedAt[k] - was) > frame / 2 + 1e-3 && Math.abs(landed[k] - was) <= frame / 2 + 1e-3;
+        if (stayed || (moved[k] && Math.abs(landed[k] - asked) > frame + 1e-3 && !pulled.some((p) => p.edge === edge))) missed.push({ edge, asked: Number(askedAt[k].toFixed(3)), landed: landed[k], ...(stayed ? { stayed: true } : {}) });
       }
-      if (missed.length) warnings.unshift(...missed.map((m) => `The ${m.edge} edge was asked at ${m.asked} s but the join now leaves out media from ${m.edge === "out" ? m.landed : landed[0]} to ${m.edge === "in" ? m.landed : landed[1]} s: it landed at ${m.landed} s.`));
-      const really = Math.abs(landed[0] - wasA) > 1e-3 || Math.abs(landed[1] - wasB) > 1e-3;
+      if (missed.length) warnings.unshift(...missed.map((m) => m.stayed
+        ? `The ${m.edge} edge was asked at ${m.asked} s but is still where it was (${m.landed} s): it didn't move.`
+        : `The ${m.edge} edge was asked at ${m.asked} s but the join now leaves out media from ${m.edge === "out" ? m.landed : landed[0]} to ${m.edge === "in" ? m.landed : landed[1]} s: it landed at ${m.landed} s.`));
+      // An edge not asked about that moved anyway: said, never silent.
+      const unasked = [0, 1].filter((k) => !askedEdge[k] && Math.abs(landed[k] - (k ? wasB : wasA)) > 1e-3).map((k) => ({ edge: k ? "in" : "out", was: k ? wasB : wasA, landed: landed[k] }));
+      if (unasked.length) warnings.unshift(...unasked.map((u) => `The ${u.edge} edge, not asked about, moved from ${u.was} s to ${u.landed} s.`));
+      // Adjusted only when an edge asked about moved.
+      const really = [0, 1].some((k) => askedEdge[k] && Math.abs(landed[k] - (k ? wasB : wasA)) > 1e-3);
       return {
         adjusted: really,
-        ...(!really ? { why: "The join leaves out the same media as before: nothing moved." } : {}),
-        ...(missed.length ? { missed } : {}),
+        ...(!really ? { why: missed.length ? "The edge asked about didn't move." : "The join leaves out the same media as before: nothing moved." } : {}),
+        ...(missed.length ? { missed } : {}), ...(unasked.length ? { unasked } : {}),
         ...(warnings.length ? { warning: warnings.join(" ") } : {}),
         ...(pulled.length ? { pulledBack: pulled, stillClipped: true } : {}),
         ...(sounding.length ? { sounding } : {}),
@@ -3690,7 +3714,13 @@
       const first = words[from], last = words[to];
       if (!first || !last) fail(`Words ${from}–${to} aren't in this media's dialogue read.`);
       const host = covering(first.start, last.end) ?? fail(`No one clip plays "${first.text} … ${last.text}" now (cut or split since): nothing to apply.`);
-      const t = await tighten(host.id, { cuts: [{ ...opt.cut, from, to }], deadAir: false, minPiece: false, punchIn: false });
+      // The held cut it settles is the one held (w261: a word cut the gate
+      // held again was held a second time, and settle left duplicates).
+      const t = await tighten(host.id, { cuts: [{ ...opt.cut, from, to }], deadAir: false, minPiece: false, punchIn: false, hold: false });
+      if (!(t.cuts > 0)) {
+        const why = (t.review ?? []).map((x) => x.why).find((w) => typeof w === "string" && w) ?? t.summary ?? "The gate held the word cut.";
+        return { applied: false, take: opt.take ?? null, cutIds: [], heard: null, removed: 0, why, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+      }
       // What its join sounds like (tighten heard it, or listen now).
       let heard = (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string" && v !== "clean") ?? (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string") ?? null;
       const at = (t.ranges ?? []).map((x) => x.at).find((v) => typeof v === "number");
@@ -5242,7 +5272,7 @@
       }
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) {
-        holdReview(s, review, words);
+        if (o.hold !== false) holdReview(s, review, words);
         return { ...base, folded, ...(keptWhole.size ? { protected: [...keptWhole.values()] } : {}), summary: `There was little dead space: nothing was cut.${keptNote}${joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : ""}${reviewNote()}${audioNote}` };
       }
       // Every word, the cut ones too: the gate sees where a filler runs
@@ -5752,7 +5782,7 @@
         const piece = nowPieces.find((y) => Math.abs((y.sourceOut ?? (y.sourceIn ?? 0) + y.duration * speed) - x.source[0]) < 1.5 / fps);
         return piece ? fmt(piece.from + piece.duration) : null;
       };
-      holdReview(s, review, words);
+      if (o.hold !== false) holdReview(s, review, words);
       const total = (list) => list.reduce((m, x) => m + x.seconds, 0);
       const pauses = ranges.filter((x) => x.kind === "pause"), others = ranges.filter((x) => x.kind !== "pause");
       const little = total(pauses) < 0.05 * s.duration;
@@ -5952,7 +5982,7 @@
       // The breaths the join touches, drawn over the levels (w247).
       const breaths = (j.audio?.breaths ?? []).filter((x) => typeof x.start === "number" && typeof x.end === "number").map((x) => ({ start: at + x.start, end: at + x.end }));
       const br = v === "breath-cut" ? (j.breath ?? breathAt(j)) : null;
-      if (br) lines.splice(1, 0, `Breath ${br.span[0]}-${br.span[1]} s ${br.side} the cut: ${br.side === "before" ? "out edge" : "in edge"} ${br.side === "before" ? "-" : "+"}${Math.abs(Object.values(br.edge)[0])} s${br.noisy ? " (noisy room)" : ""}.`);
+      if (br) lines.splice(1, 0, `Breath ${br.span[0]}-${br.span[1]} s ${br.side} the cut: ${br.side === "before" ? "out edge" : "in edge"} ${br.side === "before" ? "-" : "+"}${br.by ?? Math.abs(Object.values(br.edge)[0])} s${br.noisy ? " (noisy room)" : ""}.`);
       const r = JSON.parse(raw("script.card", JSON.stringify({ window: [t0, t1], at, title: `Join at ${at.toFixed(2)} s${v ? `: ${v}` : ""}`, levels: { start: t0, step: 0.01, db }, ...(q ? { quietDb: q.thr, speechDb: q.sound } : {}), words, breaths, lines })));
       return framesOf(r, () => ({ label: `join card at ${at.toFixed(2)} s (levels ±1 s, the cut in red, words on their times${v ? `, heard ${v}` : ""})`, time: at }))[0];
     };
@@ -6436,9 +6466,16 @@
       const by = r2(before ? Math.max(0.02, -b.start + 0.02) : Math.max(0.02, b.end + 0.02));
       const room = j.audio?.room;
       const noisy = room && typeof room.db === "number" && typeof room.speechDb === "number" && room.speechDb - room.db < NOISY_ROOM_DB;
-      const edge = before ? { outEdge: -by } : { inEdge: by };
-      return { span: [s0, s1], side: before ? "before" : "after", edge, ...(noisy ? { noisy: `speech stands only ${r2(room.speechDb - room.db)} dB over the room (${room.db} dBFS)` } : {}),
-        says: `The breath runs ${s0}–${s1} s (composition), ${before ? "before the cut, cut off at its end" : "after the cut, starting at it"}: move the ${before ? "out edge" : "in edge"} ${by} s ${before ? "earlier" : "later"} (pm.cuts.adjust(cutId, { ${before ? "outEdge" : "inEdge"}: ${before ? -by : by} })) so the cut takes the whole breath${before ? "" : ""}.${noisy ? ` The room is noisy (${`speech stands only ${r2(room.speechDb - room.db)} dB over it`}): this may be the room, not a breath; worth a listen, not a fix.` : ""}` };
+      // Where the edge goes, in the media (w261: a move by seconds was
+      // pulled back by the gate onto the word's transcript time, the breath
+      // stayed, and each review asked a new amount): a source time placed
+      // exactly, which is where the measured breath begins (or ends).
+      const r3 = (x) => Number(x.toFixed(3));
+      const src = before ? (typeof j.outSource === "number" ? r3(j.outSource - by) : null) : (typeof j.inSource === "number" ? r3(j.inSource + by) : null);
+      const edge = src === null ? (before ? { outEdge: -by } : { inEdge: by }) : before ? { outAt: src } : { inAt: src };
+      const call_ = `pm.cuts.adjust(${j.cutId ? `"${j.cutId}"` : "cutId"}, ${JSON.stringify(edge).replace(/"(\w+)":/g, "$1: ")})`;
+      return { span: [s0, s1], side: before ? "before" : "after", edge, by, ...(noisy ? { noisy: `speech stands only ${r2(room.speechDb - room.db)} dB over the room (${room.db} dBFS)` } : {}),
+        says: `The breath runs ${s0}–${s1} s (composition), ${before ? "before the cut, cut off at its end" : "after the cut, starting at it"}: put the ${before ? "out edge" : "in edge"} ${by} s ${before ? "earlier" : "later"}, ${src === null ? "" : `at ${src} s in the media, `}placed exactly (${call_}) so the cut takes the whole breath.${noisy ? ` The room is noisy (${`speech stands only ${r2(room.speechDb - room.db)} dB over it`}): this may be the room, not a breath; worth a listen, not a fix.` : ""}` };
     };
     // One join's problems ranked (w241): "blocking" (a word cut while it
     // sounds, an edge at speech level, words doubled or heard wrong),

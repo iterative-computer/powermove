@@ -928,20 +928,24 @@ fn on_frames(
 ) {
     const EPS: f64 = 1e-6;
     let frame = 1. / fps;
-    let on = |t: f64| (t * fps).round() / fps;
     let rate = if clip["type"] == "video" {
         scalar(&clip["d"]["speed"], 1.)
     } else {
         1.
     };
     let media = source_dur(clip["d"]["asset"].as_str().unwrap_or(""));
+    // Counted in whole frames (w261: placed by adding seconds, and rewritten
+    // only when off by over a microsecond, pieces drifted 0.2 µs apart and
+    // a frame fell between them, black): each piece starts at its frame
+    // number over the rate, the same number the next one's start is.
     let mut at: Option<f64> = None;
     let n = kept.len();
     for (i, (piece, _, _)) in kept.iter_mut().enumerate() {
         let from = piece["from"].as_f64().unwrap_or(0.);
         let dur = piece["dur"].as_f64().unwrap_or(0.);
         // End to end from the first piece's frame.
-        let start = at.unwrap_or_else(|| on(from));
+        let start_frame = at.unwrap_or_else(|| (from * fps).round());
+        let start = start_frame / fps;
         let mut frames = ((dur * fps) - EPS).ceil().max(1.);
         if i + 1 == n || (dur * fps - (dur * fps).round()).abs() > 1e-4 {
             frames = (dur * fps).round().max(1.);
@@ -951,17 +955,17 @@ fn on_frames(
             }
         }
         let shifted = start - from;
-        if shifted.abs() > EPS {
+        if shifted != 0. {
             piece["from"] = json!(start);
             if piece["editLink"].is_object() {
                 let phase = piece["editLink"]["phase"].as_f64().unwrap_or(0.);
                 piece["editLink"]["phase"] = json!(phase + shifted);
             }
         }
-        if (frames * frame - dur).abs() > EPS {
+        if frames * frame != dur {
             piece["dur"] = json!(frames * frame);
         }
-        at = Some(start + frames * frame);
+        at = Some(start_frame + frames);
     }
 }
 
@@ -1386,6 +1390,15 @@ fn cut(
             tail_delta
         } else {
             -(pulled(at) * fps).round() / fps
+        };
+        // A layer on a frame lands on one (w261: moved by a sum of seconds,
+        // it drifted under a microsecond off the piece it meets); one placed
+        // between frames on purpose keeps its offset.
+        let frames_at = |t: f64| t * fps;
+        let delta = if (frames_at(at) - frames_at(at).round()).abs() < 1e-3 {
+            frames_at(at + delta).round() / fps - at
+        } else {
+            delta
         };
         let lid = layer["id"].as_str().unwrap().to_owned();
         match by_delta.iter_mut().find(|(d, _)| (*d - delta).abs() < 1e-9) {
