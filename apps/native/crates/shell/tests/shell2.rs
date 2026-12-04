@@ -351,8 +351,9 @@ fn restored_frames_are_sane_and_on_screen() {
 
 #[test]
 fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
-    use pm_shell::{keyboard::shipped, menu};
-    let registry = shipped();
+    use pm_shell::{keymap, menu};
+    // The shipped registry under the default preset: what the menus read.
+    let registry = keymap::current();
     let mut items: Vec<menu::Item> = menu::menus()
         .into_iter()
         .filter(|(title, _)| menu::DISPLAY_ONLY.contains(title))

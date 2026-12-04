@@ -350,17 +350,17 @@ fn a_side_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) 
     let solid = project_of("solid");
     let mut s = stage_on(cx, &solid);
     let before = s.pose();
-    // The right edge (250) to just short of the frame's centre (320).
+    // The right edge (300) to just short of the frame's centre (320).
     let from = s.point_of(before.handle(3));
-    s.drag(cx, from, point(px(66.), px(0.)), Modifiers::none());
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::none());
     let after = s.pose();
     assert!((after.corners[1][0] - 320.).abs() < 1e-6, "{:?}", after.corners);
     assert_eq!(after.corners[0][0], before.corners[0][0]);
     assert_eq!(after.corners[2][1], before.corners[2][1], "no aspect kept");
     s.undo(cx);
     let from = s.point_of(before.handle(3));
-    s.drag(cx, from, point(px(66.), px(0.)), Modifiers::command());
-    assert!((s.pose().corners[1][0] - 316.).abs() < 1e-6);
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::command());
+    assert!((s.pose().corners[1][0] - 317.).abs() < 1e-6);
 }
 /// Two side-by-side squares for picking.
 fn pair() -> String {

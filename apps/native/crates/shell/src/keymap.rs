@@ -366,8 +366,10 @@ mod tests {
         );
         // Edit ▸ Keyboard Shortcuts… on After Effects' own key.
         assert_eq!(keys(&table, "keyboardShortcuts", json!([])), ["cmd+alt+'"]);
+        // Layer ▸ Fit to Frame on After Effects' Fit to Comp key.
+        assert_eq!(keys(&table, "frameLayers", json!(["fit"])), ["cmd+alt+f"]);
         // Everything else is the shipped table.
-        assert_eq!(table.len(), shipped().len() + 6);
+        assert_eq!(table.len(), shipped().len() + 7);
         assert_eq!(keys(&table, "workIn", json!([])), ["b", "shift+b"]);
     }
 
