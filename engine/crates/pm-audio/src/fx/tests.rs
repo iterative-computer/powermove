@@ -322,3 +322,114 @@ fn every_definition_has_a_processor_and_sane_defaults() {
         assert!(defs::is_audio(&d));
     }
 }
+
+/// Deterministic white noise in -amp..amp.
+fn noise(amp: f64, n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.max(1);
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x as f64 / u64::MAX as f64 * 2.0 - 1.0) * amp) as f32
+        })
+        .collect()
+}
+
+/// A voiced sound: a 120 Hz glottal pulse train through two formants,
+/// switched on and off every 200 ms like syllables.
+fn vowels(n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    let mut f1 = biquad::State::default();
+    let mut f2 = biquad::State::default();
+    let r = RATE as f64;
+    let a = biquad::Coefs::peaking(700.0, 4.0, 18.0, r);
+    let b = biquad::Coefs::peaking(1200.0, 4.0, 14.0, r);
+    for (i, y) in out.iter_mut().enumerate() {
+        let on = (i * 5 / RATE as usize) % 2 == 0;
+        let pulse = if on && i % (RATE as usize / 120) == 0 { 0.5 } else { 0.0 };
+        let v = f1.run(&a, pulse);
+        *y = (f2.run(&b, v) * 0.05) as f32;
+    }
+    out
+}
+
+#[test]
+fn voice_enhance_at_zero_is_the_dry_signal_delayed() {
+    let n = RATE as usize;
+    let x = noise(0.2, n, 7);
+    let mut c = chain(defs::VOICE, &[("amount", 0.0)], 1);
+    let lat = c.plan.latency;
+    assert_eq!(lat, voice::Voice::latency_for());
+    let mut buf = vec![x.clone()];
+    run(&mut c, &mut buf, 512);
+    assert_eq!(&buf[0][lat..], &x[..n - lat]);
+}
+
+#[test]
+fn voice_enhance_takes_a_fan_down() {
+    // Fan-like noise (white noise under 1.5 kHz); the denoiser settles on a
+    // noise within about a second.
+    let n = 2 * RATE as usize;
+    let lp = biquad::Coefs::lowpass(1500.0, 0.707, RATE as f64);
+    let mut st = biquad::State::default();
+    let fan: Vec<f32> = noise(0.06, n, 11).iter().map(|v| st.run(&lp, *v as f64) as f32).collect();
+    let mut c = chain(defs::VOICE, &[("amount", 100.0), ("dereverb", 0.0)], 1);
+    let lat = c.plan.latency;
+    let mut buf = vec![fan.clone()];
+    run(&mut c, &mut buf, 256);
+    let rms = |x: &[f32]| (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+    let settled = n / 2;
+    let floor = db(rms(&buf[0][settled + lat..]) / rms(&fan[settled..n - lat]));
+    assert!(floor < -20.0, "noise floor {floor:.1} dB");
+}
+
+#[test]
+fn voice_enhance_is_the_same_whatever_the_render_size() {
+    let n = RATE as usize;
+    let x: Vec<f32> = vowels(n).iter().zip(noise(0.02, n, 3)).map(|(a, b)| a + b).collect();
+    let mut a = vec![x.clone(), x.clone()];
+    let mut b = vec![x.clone(), x];
+    run(&mut chain(defs::VOICE, &[("amount", 70.0)], 2), &mut a, 128);
+    run(&mut chain(defs::VOICE, &[("amount", 70.0)], 2), &mut b, 1000);
+    assert_eq!(a, b);
+}
+
+
+#[test]
+fn voice_enhance_keeps_the_signal_on_its_samples_and_de_reverb_trims_a_tail() {
+    let n = RATE as usize;
+    let mut v = voice::Voice::without_model(1, RATE as f64);
+    let lat = v.latency();
+    v.configure(&values(defs::VOICE, &[("dereverb", 0.0)]));
+    let x: Vec<f32> = vowels(n).iter().zip(noise(0.01, n, 9)).map(|(a, b)| a + b).collect();
+    let mut buf = vec![x.clone()];
+    v.run(&mut buf, 0, n, &vec![1.0; n]);
+    let err = (lat..n).map(|i| (buf[0][i] - x[i - lat]).abs()).fold(0.0f32, f32::max);
+    assert!(err < 1e-4, "the wet path is the input {lat} samples late (error {err})");
+
+    // A burst with a long exponential tail: de-reverb lowers the tail and
+    // keeps the burst.
+    let rt60 = 0.6;
+    let burst = RATE as usize / 10;
+    let mut x = noise(0.3, n, 4);
+    for (i, s) in x.iter_mut().enumerate().skip(burst) {
+        let t = (i - burst) as f64 / RATE as f64;
+        *s *= 10f64.powf(-3.0 * t / rt60) as f32;
+    }
+    let energy = |v: &[f32]| v.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+    let mut dry = vec![x.clone()];
+    let mut wet = vec![x.clone()];
+    let mut a = voice::Voice::without_model(1, RATE as f64);
+    a.configure(&values(defs::VOICE, &[("dereverb", 0.0)]));
+    a.run(&mut dry, 0, n, &vec![1.0; n]);
+    let mut b = voice::Voice::without_model(1, RATE as f64);
+    b.configure(&values(defs::VOICE, &[("dereverb", 100.0)]));
+    b.run(&mut wet, 0, n, &vec![1.0; n]);
+    let tail = lat + burst + RATE as usize / 5..lat + burst + RATE as usize / 2;
+    let body = lat..lat + burst;
+    let tail_db = db((energy(&wet[0][tail.clone()]) / energy(&dry[0][tail])).sqrt());
+    let body_db = db((energy(&wet[0][body.clone()]) / energy(&dry[0][body])).sqrt());
+    assert!(tail_db < -4.0, "tail {tail_db:.1} dB");
+    assert!(body_db > -1.5, "burst {body_db:.1} dB");
+}

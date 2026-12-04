@@ -28,6 +28,7 @@ pub mod dynamics;
 pub mod eq;
 pub mod repair;
 pub mod reverb;
+pub mod voice;
 
 use std::sync::Arc;
 
@@ -132,6 +133,7 @@ impl Kind {
         match self {
             Kind::Limiter => dynamics::Limiter::new(0, rate).latency(),
             Kind::DeClick => repair::DeClick::new(0, rate).latency(),
+            Kind::Voice => voice::Voice::latency_for(),
             _ => 0,
         }
     }
@@ -273,7 +275,7 @@ enum Proc {
     DeClick(repair::DeClick),
     Reverb(Box<reverb::Reverb>),
     Channel(channel::Channel),
-    Pass,
+    Voice(Box<voice::Voice>),
 }
 
 impl Proc {
@@ -289,7 +291,7 @@ impl Proc {
             Kind::DeClick => Proc::DeClick(repair::DeClick::new(channels, rate)),
             Kind::Reverb => Proc::Reverb(Box::new(reverb::Reverb::new(rate))),
             Kind::Channel => Proc::Channel(channel::Channel::default()),
-            Kind::Voice => Proc::Pass,
+            Kind::Voice => Proc::Voice(Box::new(voice::Voice::new(channels, rate))),
         }
     }
 
@@ -304,13 +306,13 @@ impl Proc {
             Proc::DeClick(p) => p.configure(v, rate),
             Proc::Reverb(p) => p.configure(v, rate),
             Proc::Channel(p) => p.configure(v),
-            Proc::Pass => {}
+            Proc::Voice(p) => p.configure(v),
         }
     }
 
     /// Delays its output and handles its own bypass.
     fn delays(&self) -> bool {
-        matches!(self, Proc::Limiter(_) | Proc::DeClick(_))
+        matches!(self, Proc::Limiter(_) | Proc::DeClick(_) | Proc::Voice(_))
     }
 
     fn reduction(&self) -> f32 {
@@ -514,16 +516,15 @@ impl Chain {
                     match &mut slot.proc {
                         Proc::Limiter(p) => p.run(buf, i0, i1, ramp),
                         Proc::DeClick(p) => p.run(buf, i0, i1, ramp),
+                        Proc::Voice(p) => p.run(buf, i0, i1, ramp),
                         _ => unreachable!(),
                     }
                     continue;
                 }
                 if flat && slot.wet == 0.0 {
                     // Bypassed: the effect starts fresh when it comes back.
-                    if !matches!(slot.proc, Proc::Pass) {
-                        slot.proc = Proc::new(slot.kind, self.channels, self.rate);
-                        slot.configured = false;
-                    }
+                    slot.proc = Proc::new(slot.kind, self.channels, self.rate);
+                    slot.configured = false;
                     continue;
                 }
                 let blend = !(flat && slot.wet == 1.0);
@@ -545,7 +546,7 @@ impl Chain {
                     Proc::DeHum(p) => p.run(buf, i0, i1),
                     Proc::Reverb(p) => p.run(buf, i0, i1),
                     Proc::Channel(p) => p.run(buf, i0, i1),
-                    Proc::Pass | Proc::Limiter(_) | Proc::DeClick(_) => {}
+                    Proc::Limiter(_) | Proc::DeClick(_) | Proc::Voice(_) => {}
                 }
                 if blend {
                     let ramp = &self.ramp[..n];
@@ -562,11 +563,12 @@ impl Chain {
     }
 }
 
+/// How much of an effect is heard: its `mix`, Voice Enhance's `amount`.
 fn wet_of(plan: &SlotPlan, values: &Values) -> f32 {
-    if values.index("mix").is_some() {
-        (values.get("mix").clamp(0.0, 100.0) / 100.0) as f32
+    let key = if plan.kind == Kind::Voice { "amount" } else { "mix" };
+    if values.index(key).is_some() {
+        (values.get(key).clamp(0.0, 100.0) / 100.0) as f32
     } else {
-        let _ = plan;
         1.0
     }
 }
