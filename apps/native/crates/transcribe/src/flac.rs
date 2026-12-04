@@ -122,8 +122,10 @@ fn rice(values: &[i32]) -> (u32, u64) {
     let mean = sum / n;
     let guess = if mean == 0 { 0 } else { 63 - mean.leading_zeros() };
     let cost = |k: u32| n * (k as u64 + 1) + values.iter().map(|&r| zigzag(r) >> k).sum::<u64>();
+    // Around the mean's size, within what the format's 4-bit field holds
+    // (loud residuals past it stay at the largest; VERBATIM wins those).
     let mut best = (guess.min(MAX_RICE), u64::MAX);
-    for k in guess.saturating_sub(1)..=(guess + 1).min(MAX_RICE) {
+    for k in guess.saturating_sub(1).min(MAX_RICE)..=(guess + 1).min(MAX_RICE) {
         let c = cost(k);
         if c < best.1 {
             best = (k, c);
@@ -278,6 +280,21 @@ mod tests {
                 voice * env + noise * 0.01
             })
             .collect()
+    }
+    /// Full-scale noise (and clipping) leaves residuals too loud for any Rice
+    /// parameter: the block goes VERBATIM, a little larger than the samples.
+    #[test]
+    fn loud_noise_never_overflows_and_goes_verbatim() {
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..20_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if seed % 7 == 0 { 1.5 } else { (seed >> 8) as f32 / (1u32 << 23) as f32 * 2. - 1. }
+            })
+            .collect();
+        let flac = encode(&noise);
+        assert!(flac.len() > noise.len() * 2, "noise doesn't shrink");
+        assert!(flac.len() < noise.len() * 2 + 4000, "but only a header and frame overhead more");
     }
     #[test]
     fn numbers_are_utf8_coded() {

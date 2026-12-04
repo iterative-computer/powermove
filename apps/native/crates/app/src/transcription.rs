@@ -483,6 +483,20 @@ pub fn cache_id_now(word_timestamps: bool) -> String {
         .unwrap_or_default();
     cache_name(&model, store.aligner_file().is_some())
 }
+/// Whether a request could run now (without reading the Keychain): in the
+/// cloud (Powermove Cloud signed in, or the person's own key saved), or on
+/// this Mac's model (`word_timestamps`: one that times each word).
+pub fn can_transcribe(word_timestamps: bool) -> bool {
+    let Some(store) = store() else {
+        return false;
+    };
+    let plan = pm_builtins::speech::plan();
+    match pm_builtins::speech::effective(store.source(), plan) {
+        Source::Byo if pm_builtins::speech::cloud_key().is_some() => true,
+        Source::Powermove if plan.signed_in => true,
+        _ => store.model_for(word_timestamps).is_some(),
+    }
+}
 /// The tag aligned transcripts carry beside their model id.
 const ALIGNED: &str = "aligned";
 /// The cloud provider as a model: timed words in every language Scribe hears.
@@ -735,6 +749,15 @@ pub fn transcribe(
         }
         None => transcribe_locally(request, resolved, cancel, progress),
     }
+}
+/// Transcribes `request` on this Mac's model whatever the Cloud | Local
+/// choice: a second opinion (dialogue perception's re-read of a hole) that
+/// never spends cloud credits. `ModelMissing` without a local model.
+pub fn transcribe_on_this_mac(request: Request, cancel: Arc<AtomicBool>) -> Result<Transcript, Failure> {
+    let store = store()
+        .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
+    let local = resolve_local(store, request.word_timestamps, request.language.as_deref())?;
+    transcribe_locally(request, local, cancel, |_| {})
 }
 /// Runs `request` on this Mac's model (`resolved`) on the worker.
 fn transcribe_locally(

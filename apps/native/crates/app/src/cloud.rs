@@ -1131,6 +1131,38 @@ impl pm_agents::inference::PowermoveAccount for AeroAccount {
         }
     }
 }
+/// A headless eval host (`--listen`) on a local development stack: the
+/// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
+/// Powermove Cloud transcription, with its plan read once. Nothing without
+/// a local session.
+pub fn headless_account(profile: PathBuf) {
+    let origin = store_install::origin();
+    let Some(sealed) = local_session(origin) else {
+        return;
+    };
+    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+        return;
+    };
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let Ok(pending) = worker.submit(|host| host.billing()) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        match pending.try_take() {
+            Ok(Some(answer)) => break Some(answer),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
+        if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
+    // The worker lives for the process.
+    std::mem::forget(worker);
+}
 /// The account Aero runs on, once the account service has started.
 pub fn aero_account(
     cx: &App,

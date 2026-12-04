@@ -246,7 +246,9 @@ pub fn reading(
                 word_timestamps: true,
                 background: background.clone(),
             };
-            let heard: Vec<Word> = transcription::transcribe(request, cancel.clone(), |_| {})
+            // A second opinion from this Mac's model, never the cloud (no
+            // credits for a re-read); none without a local model.
+            let heard: Vec<Word> = transcription::transcribe_on_this_mac(request, cancel.clone())
                 .map(|t| t.segments.into_iter().flat_map(|s| s.words).collect())
                 .unwrap_or_default();
             let mut back = p::recovered(&words, *hole, heard);
