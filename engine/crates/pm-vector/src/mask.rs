@@ -7,8 +7,10 @@
 //!
 //! - **Parametric** (no enabled mask has a path): the first 8 enabled masks
 //!   are evaluated analytically per pixel in layer space. Feather is a
-//!   `smoothstep` across the signed distance; add masks take the maximum,
-//!   subtract masks multiply by the complement through `min`.
+//!   `smoothstep` across the signed distance; an inverted mask covers its
+//!   complement; add masks take the maximum, subtract masks the minimum with
+//!   the complement, intersect masks the minimum, difference masks the
+//!   absolute difference.
 //! - **Path** (any enabled mask has a path): every enabled mask, parametric or
 //!   not and with no count limit, is filled as a path in sequence onto a
 //!   coverage canvas, each blurred by a Gaussian of standard deviation
@@ -41,19 +43,33 @@ impl MaskShape {
     }
 }
 
-/// `m.mode`: anything other than `subtract` adds.
+/// `m.mode`: `subtract`, `intersect` and `difference`; anything else adds.
+/// The path route draws intersect and difference as add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaskMode {
     Add,
     Subtract,
+    Intersect,
+    Difference,
 }
 
 impl MaskMode {
     pub fn from_name(name: &str) -> Self {
-        if name == "subtract" {
-            Self::Subtract
-        } else {
-            Self::Add
+        match name {
+            "subtract" => Self::Subtract,
+            "intersect" => Self::Intersect,
+            "difference" => Self::Difference,
+            _ => Self::Add,
+        }
+    }
+
+    /// The parametric shader's mode number (`u_q[i].w`).
+    fn shader(self) -> f32 {
+        match self {
+            Self::Add => 0.0,
+            Self::Subtract => 1.0,
+            Self::Intersect => 2.0,
+            Self::Difference => 3.0,
         }
     }
 }
@@ -71,6 +87,9 @@ pub struct MaskValues {
     pub feather: f64,
     pub shape: MaskShape,
     pub mode: MaskMode,
+    /// `m.inverted`: the mask covers what lies outside its shape (the
+    /// parametric route; the path route ignores it).
+    pub inverted: bool,
     /// `m.path` evaluated with `pathValues(.., 'mp.<id>')`.
     pub path: Option<PathValues>,
 }
@@ -86,6 +105,7 @@ impl Default for MaskValues {
             feather: 0.0,
             shape: MaskShape::Rect,
             mode: MaskMode::Add,
+            inverted: false,
             path: None,
         }
     }
@@ -103,6 +123,7 @@ pub struct ParametricMask {
     pub feather: f64,
     pub shape: MaskShape,
     pub mode: MaskMode,
+    pub inverted: bool,
 }
 
 impl ParametricMask {
@@ -114,6 +135,7 @@ impl ParametricMask {
             feather: js::max(0.0, js::or0(m.feather)),
             shape: m.shape,
             mode: m.mode,
+            inverted: m.inverted,
         }
     }
 
@@ -157,13 +179,15 @@ pub fn layer_inverse(world: [f64; 6]) -> Option<Affine> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParametricMasks {
     pub masks: Vec<ParametricMask>,
-    /// Whether any mask adds; coverage starts at 0 if so, else at 1.
+    /// Whether any mask adds (or takes a difference); coverage starts at 0
+    /// if so, else at 1.
     pub has_add: bool,
 }
 
 impl ParametricMasks {
     /// The shader's uniforms: `u_g[8]` (cx, cy, w, h) and `u_q[8]` (rotation
-    /// radians, feather, shape 0 rect / 1 ellipse, mode 0 add / 1 subtract).
+    /// radians, feather, shape 0 rect / 1 ellipse plus 2 when inverted, mode
+    /// 0 add / 1 subtract / 2 intersect / 3 difference).
     pub fn uniforms(&self) -> ([f32; 32], [f32; 32]) {
         let mut g = [0f32; 32];
         let mut q = [0f32; 32];
@@ -182,12 +206,8 @@ impl ParametricMasks {
                     1.0
                 } else {
                     0.0
-                },
-                if m.mode == MaskMode::Subtract {
-                    1.0
-                } else {
-                    0.0
-                },
+                } + if m.inverted { 2.0 } else { 0.0 },
+                m.mode.shader(),
             ]);
         }
         (g, q)
@@ -201,7 +221,9 @@ impl ParametricMasks {
         let mut cov: f32 = if self.has_add { 0.0 } else { 1.0 };
         for i in 0..self.masks.len() {
             let (gx, gy, gw, gh) = (g[i * 4], g[i * 4 + 1], g[i * 4 + 2], g[i * 4 + 3]);
-            let (r, feather, shape, mode) = (q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3]);
+            let (r, feather, kind, mode) = (q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3]);
+            let inverted = kind >= 1.5;
+            let shape = if inverted { kind - 2.0 } else { kind };
             if gw < 0.01 || gh < 0.01 {
                 continue;
             }
@@ -221,17 +243,24 @@ impl ParametricMasks {
                 (libm::sqrtf(ex * ex + ey * ey) - 1.0) * hx.min(hy)
             };
             let f = feather.max(0.0);
-            let a = if f > 0.01 {
+            let mut a = if f > 0.01 {
                 1.0 - smoothstep(-f * 0.5, f * 0.5, d)
             } else if d <= 0.0 {
                 1.0
             } else {
                 0.0
             };
+            if inverted {
+                a = 1.0 - a;
+            }
             cov = if mode < 0.5 {
                 cov.max(a)
-            } else {
+            } else if mode < 1.5 {
                 cov.min(1.0 - a)
+            } else if mode < 2.5 {
+                cov.min(a)
+            } else {
+                (cov - a).abs()
             };
         }
         cov
@@ -325,7 +354,9 @@ impl LayerMasks {
             .take(MAX_PARAMETRIC_MASKS)
             .map(ParametricMask::new)
             .collect();
-        let has_add = masks.iter().any(|m| m.mode == MaskMode::Add);
+        let has_add = masks
+            .iter()
+            .any(|m| matches!(m.mode, MaskMode::Add | MaskMode::Difference));
         Self::Parametric(ParametricMasks { masks, has_add })
     }
 }
@@ -406,6 +437,42 @@ fn path_mask(m: &MaskValues) -> PathMask {
 mod tests {
     use super::*;
     use crate::path::Vertex;
+
+    fn routed(masks: &[MaskValues]) -> ParametricMasks {
+        let LayerMasks::Parametric(p) = LayerMasks::new(masks) else {
+            panic!("parametric masks")
+        };
+        p
+    }
+
+    #[test]
+    fn inverted_intersect_and_difference_cover_what_they_say() {
+        let inside = Point::new(0.0, 0.0);
+        let outside = Point::new(80.0, 0.0);
+        // An inverted mask alone covers what lies outside it.
+        let inv = routed(&[MaskValues { inverted: true, ..rect(0.0, 0.0, 100.0, 100.0) }]);
+        assert!(inv.has_add);
+        assert_eq!((inv.coverage(inside), inv.coverage(outside)), (0.0, 1.0));
+        // Intersect keeps only where both shapes are.
+        let both = routed(&[
+            rect(0.0, 0.0, 100.0, 100.0),
+            MaskValues { mode: MaskMode::Intersect, ..rect(40.0, 0.0, 100.0, 100.0) },
+        ]);
+        assert_eq!(both.coverage(Point::new(20.0, 0.0)), 1.0);
+        assert_eq!(both.coverage(Point::new(-30.0, 0.0)), 0.0);
+        assert_eq!(both.coverage(Point::new(70.0, 0.0)), 0.0);
+        // Difference keeps where exactly one is.
+        let xor = routed(&[
+            rect(0.0, 0.0, 100.0, 100.0),
+            MaskValues { mode: MaskMode::Difference, ..rect(40.0, 0.0, 100.0, 100.0) },
+        ]);
+        assert_eq!(xor.coverage(Point::new(20.0, 0.0)), 0.0);
+        assert_eq!(xor.coverage(Point::new(-30.0, 0.0)), 1.0);
+        assert_eq!(xor.coverage(Point::new(70.0, 0.0)), 1.0);
+        // Intersect alone starts covered: the mask's own shape.
+        let alone = routed(&[MaskValues { mode: MaskMode::Intersect, ..rect(0.0, 0.0, 100.0, 100.0) }]);
+        assert_eq!((alone.coverage(inside), alone.coverage(outside)), (1.0, 0.0));
+    }
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> MaskValues {
         MaskValues {

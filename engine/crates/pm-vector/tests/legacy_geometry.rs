@@ -593,6 +593,7 @@ fn mask_values(m: &Value) -> MaskValues {
         feather: field(m, "feather"),
         shape: MaskShape::from_name(m["shape"].as_str().unwrap()),
         mode: MaskMode::from_name(m["mode"].as_str().unwrap()),
+        inverted: false,
         path: m.get("path").map(path_values),
     }
 }
