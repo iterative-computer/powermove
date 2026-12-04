@@ -459,6 +459,9 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         .find(|(n, _)| *n == name)
         .map(|(_, body)| body.to_owned())
         .or_else(|| member(name.strip_prefix("pm.").unwrap_or(name)))
+        // A type the registry declares (CaptionStyle, PropertyPath, an
+        // effect's params), by its name (w261: "No topic" for those).
+        .or_else(|| member_in(&registry.declarations, name).or_else(|| member_in(&tool_args(), name)))
         .ok_or_else(|| {
             format!(
                 "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>, or any pm namespace, function or type by name (skills, review, cuts, TightenOptions).",
@@ -471,8 +474,12 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
 /// "review", "timeline.tighten", "TightenOptions"): its declaration with the
 /// doc comment above it.
 fn member(name: &str) -> Option<String> {
+    member_in(API_DTS, name)
+}
+/// `member` in any declarations text.
+fn member_in(dts: &str, name: &str) -> Option<String> {
     let last = name.rsplit('.').next().filter(|n| !n.is_empty())?;
-    let lines: Vec<&str> = API_DTS.lines().collect();
+    let lines: Vec<&str> = dts.lines().collect();
     let starts = |t: &str| {
         t.strip_prefix("namespace ")
             .or_else(|| t.strip_prefix("function "))
@@ -609,7 +616,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

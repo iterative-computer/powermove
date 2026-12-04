@@ -3874,6 +3874,23 @@ fn breath_advice_is_an_exact_media_edge() {
     assert!(js.contains("before ? { outAt: src } : { inAt: src }"), "breath advice names an exact media edge");
 }
 
+/// w261: `types` takes any declared type by name (CaptionStyle and
+/// PropertyPath come from the registry) and more than eight topics; a name
+/// not found is listed in `missing` while the others still come back.
+#[test]
+fn types_take_type_names_and_many_topics() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let topics = ["CaptionStyle", "PropertyPath", "TightenOptions", "cuts", "review", "timeline", "captions", "media", "audio", "NoSuchThing"];
+    let r = ok(s.call("run_script", json!({"types": topics})));
+    let text = r["declarations"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("interface CaptionStyle"), "{r}");
+    assert!(text.contains("type PropertyPath"), "{r}");
+    assert!(text.contains("TightenOptions"), "{r}");
+    assert_eq!(r["missing"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["missing"][0].as_str().unwrap().contains("NoSuchThing"), "{r}");
+}
+
 /// A join audit with three joins the ear hears clean or a breath cut (or,
 /// `clipped`, the first heard clipped), each with static problems.
 struct RankedJoins {
