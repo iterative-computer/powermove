@@ -37,7 +37,7 @@ const r = await pm.timeline.tighten(clip, {
   deadAir: 0.3, joined: "take",
 });
 ```
-- Each cut names `from` and `to` (inclusive), a `kind` (filler, retake, restart, aside) and a one-line `reason`.
+- Each cut names `from` and `to` (inclusive), a `kind` (filler, retake, aside) and a one-line `reason`. A retake gets other ways to cut tried for you.
 - Pass `deadAir: 0.3` so every pause between thoughts is paced; on its own, tighten trims only pauses of 1 s or more. The natural `rhythm` follows the speaker's own pauses. Pass `leave` only for a deliberately even read.
 - `pauses: [{ after, leave }]` keeps a beat that earns it. `keep` locks words no cut may take.
 - Tighten hides each jump cut (a punch-in on the face, a short dissolve, or nothing) and evens level steps at the joins. `punchIn: false` means no punch-ins; `jumpCuts: false` means plain cuts. Tell the person what each join got (`joins`).

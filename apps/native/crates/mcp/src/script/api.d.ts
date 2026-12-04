@@ -555,7 +555,7 @@ type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm
 type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
 /** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
 interface ColorEncoding { primaries: ColorPrimaries; transfer: ColorTransfer; matrix: "identity" | "bt709" | "bt601" | "bt2020Ncl" | "bt2020Cl"; range: "limited" | "full"; bitDepth: number; hdr: string | null; log: "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4" | null }
-/** One file, understood. Transcript times are source seconds; speakers aren't separated by on-device transcription (speaker is null). */
+/** One file, understood. Transcript times are source seconds. The transcript's segments carry no speaker (null); who says each word is in the dialogue read: pm.media.dialogue(asset, { compact: true }) words carry a speaker number with two voices or more. */
 /** pm.media.understand without `full`: what fits one script return. */
 interface UnderstandingCompact extends Omit<Understanding, "transcript" | "dialogue"> {
   transcript: { language: string | null; text: string; /** [start, end, text] per line; left out (with `more`) when the whole would not fit */ segments?: [Seconds, Seconds, string][]; more?: string } | null;
