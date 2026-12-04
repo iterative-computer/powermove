@@ -262,7 +262,7 @@ test("the magnet sits beside the graph switch in both modes, lit while snapping"
       ]);
       const magnet = byId(root, "timeline:snap")!;
       expect(magnet.props["aria-pressed"]).toBe(snapping);
-      expect(magnet.props.metadata.requiredSymbol).toBe("magnet");
+      expect(magnet.props.metadata).toMatchObject({ requiredSymbol: "magnet" });
       await drive(root, "timeline:snap");
     }
   expect(actions).toEqual(Array(4).fill({ type: "snap" }));

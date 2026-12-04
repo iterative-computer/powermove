@@ -2964,23 +2964,58 @@ fn dragging_a_clip_moves_it_through_the_kernel_and_undo_restores_it(cx: &mut Tes
     assert_eq!(s.start_of("l1"), before);
 }
 #[gpui::test]
-fn a_shift_drag_crossing_another_clips_edge_holds_on_it(cx: &mut TestAppContext) {
+fn a_drag_crossing_another_clips_edge_holds_on_it_and_shift_lets_it_go(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
     let target = s.out_of("l0");
     let before = s.start_of("l1");
     let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
     let from = s.at(1, before + 1.);
-    // Snapping latches on crossing, then holds through the release radius.
+    // Snapping (on by default) latches on crossing, then holds through the
+    // release radius; Shift turns it off for the moment.
     let travel = ((target - before) * pps) as f32 + 3.;
-    s.drag(
-        cx,
-        from,
-        from + point(px(travel), px(0.)),
-        Modifiers::shift(),
-    );
+    s.drag(cx, from, from + point(px(travel), px(0.)), Modifiers::none());
     assert_eq!(s.start_of("l1"), target);
     s.undo(cx);
     assert_eq!(s.start_of("l1"), before);
+    s.drag(cx, from, from + point(px(travel), px(0.)), Modifiers::shift());
+    assert_ne!(s.start_of("l1"), target);
+}
+/// w266: in Layers mode a clip dragged past 0:00 lands on it exactly, with
+/// one alignment tick for the catch however long the pointer wiggles there,
+/// and another only for a new catch.
+#[gpui::test]
+fn a_clip_dragged_to_the_start_lands_on_it_with_one_tick(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    assert!(!s.surface.read_with(&s.vcx, |t, _| t.toggles().0), "Layers mode");
+    let before = s.start_of("l1");
+    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps()) as f32;
+    let from = s.at(1, before + 1.);
+    let ticks = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.snap_ticks());
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let start = -(before as f32) * pps;
+    // Up to the start in steps, 2 points past it, then back and forth there.
+    let mut path: Vec<f32> = (1..=8).map(|i| start * i as f32 / 8.).collect();
+    path.extend([start - 2., start - 1., start - 3., start - 1.5, start - 2.5]);
+    for dx in path {
+        s.vcx.simulate_mouse_move(
+            from + point(px(dx), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        s.idle(cx);
+    }
+    assert_eq!(ticks(&s).0, 1, "one tick while caught: {:?}", ticks(&s));
+    assert!(ticks(&s).1.is_some());
+    s.vcx.simulate_mouse_up(
+        from + point(px(start - 2.5), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    s.idle(cx);
+    assert_eq!(s.start_of("l1"), 0.);
+    assert_eq!(ticks(&s).0, 1);
 }
 #[gpui::test]
 fn double_clicking_a_name_renames_through_the_kernel_and_escape_cancels(cx: &mut TestAppContext) {

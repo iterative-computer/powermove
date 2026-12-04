@@ -19,7 +19,7 @@ Behaviour source (wins on behaviour and keys):
 | `TimelineView` | `DopeSheet` · `DopeSheetAndGraph` · `Graph` | v1.2.0 three view buttons |
 | `GraphType` | `Value` · `Speed` | graph options menu |
 | `graph_merge` | bool | "Merge Selected Curves" |
-| `snap` | bool | View → Snapping. Shift inverts during a gesture. |
+| `snap` | bool | The magnet: View → Timeline Snapping, its key (`S` Premiere Pro, `N` Final Cut Pro and Resolve) or the head's magnet button. On by default in both modes; one setting for every project (`timelineSnapping`). Shift inverts it during a gesture. |
 | `open_comps` / `active_comp` | ids | composition tabs |
 | `rows` | `Layer{id, depth, open}` · `Property{layer, path, axes}` · `Track{id, kind}` | flattened, virtualised |
 | `selection` | `layers: Set`, `keys: Set<(layer, path, key)>`, `clips: Set` | ids, not row flags |
@@ -72,7 +72,7 @@ the Shape segment's: its symbol is the active tool's (arrow, blade, trim) and th
 also picks the Select tool; V returns the timeline to Select, Escape too. (The Shape segment keeps its generic shapes
 symbol; its menu checks the current shape.) While Blade is active, a 1 pt accent line over the bar under the pointer, with its timecode, shows where a click cuts: snapped as
 the cut is, to the playhead, a marker, a key or a bar's edge within reach, else to the pointer's frame.
-In Tracks mode, use **View → Snapping** to toggle clip snapping. Hold Shift to temporarily invert it.
+In both modes, clips, their edges and markers snap by default to 0:00 and the end, the playhead, other clips' edges, markers and the work area. Toggle it with the magnet in the head, **View → Timeline Snapping** or its key; hold Shift to invert it for the moment. A drag catching a target shows the snap guide and gives one alignment haptic; it never repeats while the drag stays caught. Keys keep After Effects' Shift-to-snap.
 
 ### Layer column (`m.layer_column` default, `c.panel_secondary`)
 
@@ -222,7 +222,7 @@ No index, no badge (language §15: track names stay).
 | Drag empty track area | marquee select keys (and clips in Tracks mode); Shift/⌘ adds | marquee rectangle; autoscroll at edges |
 | Middle-drag / two-finger horizontal scroll | pan time | — |
 | ⌥ scroll / pinch | zoom time around pointer | — |
-| Drag clip body | move in time (live composition update, one undo) | clip moves; Shift toggles snapping; Escape restores (B180) |
+| Drag clip body | move in time (live composition update, one undo) | clip moves, snapping by default (guide and one haptic tick per catch); Shift inverts snapping; Escape restores (B180) |
 | Drag clip vertically (Tracks mode) | move to another track, live stacking preview | ghost per §2 |
 | Drag clip edge | trim in/out (minimum one frame) | edge bar; source continuity preserved |
 | ⌘⌥ drag across selected layers | quick stagger in selection order (B127) | clips offset live |
