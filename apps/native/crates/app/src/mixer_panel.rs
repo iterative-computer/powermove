@@ -133,6 +133,168 @@ struct PanDrag {
 /// the rest.
 const SLOTS: usize = 6;
 
+/// The shortest fader travel a strip gives way to: a short-throw fader
+/// still reads +12, 0, −20 and −60 on its scale and sets a level to a
+/// tenth of a dB near unity. Secondary rows give way before it does.
+pub(crate) const LEAST_TRAVEL: f32 = 64.;
+/// The travel insert slots leave the fader: about a console's short fader,
+/// every mark of the scale apart, before a chain's slots take any height.
+pub(crate) const EASY_TRAVEL: f32 = 160.;
+/// The scale's marks by how long they stay as the fader shortens: unity,
+/// then the ends, then the in-betweens.
+const MARK_ORDER: [f64; 9] = [0., 12., -60., -20., -6., -40., 6., -12., -30.];
+
+/// One line of text at `size`, as the strip sets it.
+fn line(t: &pm_design::Tokens, size: f32) -> f32 {
+    (size * t.typography.dense_leading).round()
+}
+
+/// How a strip spends the panel's height: what every strip keeps (its
+/// level readout, the fader, Mute and Solo, its name), then its pan (or
+/// Master's loudness) while the fader keeps [`LEAST_TRAVEL`], then insert
+/// slots while it keeps [`EASY_TRAVEL`]; the fader takes the rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    pub pan: bool,
+    pub slots: usize,
+    /// The fader's travel: the rail the knob's centre runs, in points.
+    pub travel: f32,
+}
+
+impl Layout {
+    /// For a panel body `height` points tall whose longest chain wants
+    /// `wanted` slots.
+    pub(crate) fn of(height: f32, wanted: usize, t: &pm_design::Tokens) -> Self {
+        let (m, ty) = (&t.metrics, &t.typography);
+        let small = line(t, ty.minimum);
+        // The row's inset above and below, the readout, the scale's end
+        // labels standing half out of the rail at either end, Mute and Solo,
+        // the name, and the gaps between those four rows.
+        let kept = m.gap * 2. + line(t, ty.body) + small + m.hit + small + m.gap * 3.;
+        let mut travel = height - kept;
+        let pan = travel - (small + m.gap) >= LEAST_TRAVEL;
+        let mut slots = 0;
+        if pan {
+            travel -= small + m.gap;
+            while slots < wanted.min(SLOTS) {
+                // The first slot brings the slots' gap to the pan row.
+                let cost = small + if slots == 0 { m.gap } else { 2. };
+                if travel - cost < EASY_TRAVEL {
+                    break;
+                }
+                travel -= cost;
+                slots += 1;
+            }
+        }
+        Self {
+            pan,
+            slots,
+            travel: travel.max(0.),
+        }
+    }
+}
+
+/// The scale marks a fader of `travel` points shows, top down: no label
+/// stands closer to another than a label's `height`, and 0 dB always shows.
+pub(crate) fn marks(travel: f32, height: f32) -> Vec<(f64, f64)> {
+    let mut shown: Vec<(f64, f64)> = vec![];
+    for db in MARK_ORDER {
+        let Some(&(_, at)) = MARKS.iter().find(|(mark, _)| *mark == db) else {
+            continue;
+        };
+        if shown
+            .iter()
+            .all(|(_, p)| (p - at).abs() * f64::from(travel) >= f64::from(height))
+        {
+            shown.push((db, at));
+        }
+    }
+    shown.sort_by(|a, b| b.1.total_cmp(&a.1));
+    shown
+}
+
+/// One line of `text` that fades out over its last points when it runs past
+/// its room, as the timeline's labels do, rather than ending in an ellipsis.
+fn faded_line(text: SharedString, size: f32, color: u32, height: f32) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let run = TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color: rgb_to_hsla(rgb(color)),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+                letter_spacing: None,
+            };
+            let (size, height) = (px(size), px(height));
+            let mut line = window
+                .text_system()
+                .shape_line(text.clone(), size, std::slice::from_ref(&run));
+            let room = f32::from(bounds.size.width);
+            if f32::from(line.width) > room {
+                let x = |i: usize| {
+                    line.platform_layout
+                        .caret_bounds(CaretPosition::attached_to_next_cluster(i), height)
+                        .map_or(0., |b| f32::from(b.origin.x))
+                };
+                let spans: Vec<_> = text
+                    .char_indices()
+                    .map(|(i, c)| (i..i + c.len_utf8(), x(i), x(i + c.len_utf8())))
+                    .collect();
+                let Some(fades) = crate::timeline_surface::tail_fade(
+                    &spans,
+                    room,
+                    crate::timeline_surface::NAME_FADE,
+                    1,
+                ) else {
+                    return;
+                };
+                let runs: Vec<TextRun> = fades
+                    .into_iter()
+                    .map(|(range, alpha)| TextRun {
+                        len: range.len(),
+                        color: run.color.opacity(alpha),
+                        ..run.clone()
+                    })
+                    .collect();
+                line = window.text_system().shape_line(text.clone(), size, &runs);
+            }
+            let origin = point(
+                bounds.origin.x,
+                bounds.origin.y + (bounds.size.height - height) / 2.,
+            );
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds,
+                    ..Default::default()
+                }),
+                |window| {
+                    let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                },
+            );
+        },
+    )
+}
+
+/// Whether `text` at `size` runs past `room` points.
+fn runs_past(text: &str, size: f32, room: f32, window: &Window) -> bool {
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(text.to_owned().into(), px(size), &[run]);
+    f32::from(line.width) > room
+}
+
 /// An audio effect of a strip's chain.
 #[derive(Clone, Debug)]
 pub(crate) struct Insert {
@@ -706,11 +868,13 @@ fn render(
         .unwrap_or_default();
     let m = &t.metrics;
     let this = cx.entity();
-    // The strips fill the panel's height and scroll sideways; Master stands
-    // at the trailing edge, apart by whitespace, and never scrolls (as v1).
+    // The strips fill the panel's height at their own width, from the
+    // leading edge, and scroll sideways once they outrun the panel; Master
+    // follows them, apart by whitespace, and never scrolls, so it stands at
+    // the trailing edge when they overflow (as v1).
     let mut row = div()
         .id("mixer-strips")
-        .flex_1()
+        .flex_initial()
         .min_w_0()
         .h_full()
         .flex()
@@ -806,17 +970,9 @@ fn render(
         );
     }
     let mut chains = v.mixer_chains();
-    // Insert slots give way to the fader: the rest of a strip (its level,
-    // pan, buttons and name) and a usable fader take about four strip widths
-    // of height, and each slot a line of small text.
-    let room = ((height - m.channel_strip * 4.) / (t.typography.minimum + 6.)).max(0.) as usize;
-    let slots = chains
-        .values()
-        .map(|c| c.inserts.len())
-        .max()
-        .unwrap_or(0)
-        .min(SLOTS)
-        .min(room);
+    // Insert slots, then the pan row, give way to the fader.
+    let wanted = chains.values().map(|c| c.inserts.len()).max().unwrap_or(0);
+    let layout = Layout::of(height, wanted, &t);
     // The quick fixes lead the strips when the panel has room for both.
     let fixes = (bounds.w >= m.column_least + m.channel_strip * 4.)
         .then(|| crate::audio_fixes::column(v, &strips, &chains, &t, window, cx));
@@ -829,10 +985,11 @@ fn render(
             Some(strip),
             gain,
             chain,
-            slots,
+            layout,
             &t,
             on,
             this.clone(),
+            window,
             cx,
         ));
     }
@@ -848,10 +1005,11 @@ fn render(
             None,
             master,
             master_chain,
-            slots,
+            layout,
             &t,
             false,
             this.clone(),
+            window,
             cx,
         ));
     div()
@@ -872,13 +1030,16 @@ fn strip_view(
     strip: Option<Strip>,
     gain: f64,
     chain: Chain,
-    slots: usize,
+    layout: Layout,
     t: &pm_design::Tokens,
     selected: bool,
     this: Entity<Controller>,
+    window: &Window,
     cx: &mut Context<Controller>,
 ) -> AnyElement {
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
+    let (small, body) = (line(t, ty.minimum), line(t, ty.body));
+    let slots = layout.slots;
     let key = strip
         .as_ref()
         .map_or_else(|| "master".to_owned(), |s| s.id.clone());
@@ -987,16 +1148,28 @@ fn strip_view(
         None => div().size(px(m.keyframe)).into_any_element(),
     };
 
+    // The level's keyframe diamond leads its readout on one row.
     let readout = div()
-        .id(SharedString::from(format!("{key}-readout")))
-        .aria_label(format!("{name} level in decibels"))
+        .flex_none()
+        .h(px(body))
         .flex()
+        .items_center()
+        .justify_center()
         .gap(px(2.))
-        .text_size(px(ty.body))
-        .font_features(tabular())
-        .text_color(rgb(ink))
-        .child(format_db(db))
-        .child(div().text_color(rgb(c.muted)).child("dB"));
+        .child(diamond)
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}-readout")))
+                .aria_label(format!("{name} level in decibels"))
+                .flex()
+                .gap(px(2.))
+                .text_size(px(ty.body))
+                .line_height(px(body))
+                .font_features(tabular())
+                .text_color(rgb(ink))
+                .child(format_db(db))
+                .child(div().text_color(rgb(c.muted)).child("dB")),
+        );
 
     // Meters: a stereo pair on the fader's own scale.
     let bar = |meter: &Meter| {
@@ -1031,20 +1204,23 @@ fn strip_view(
                     .bg(rgb(c.text)),
             )
     };
-    let scale = MARKS
-        .iter()
+    // As many marks as stand apart at this travel, each label's line
+    // centred on its mark as the knob's line is.
+    let scale = marks(layout.travel, small)
+        .into_iter()
         .fold(div().relative().h_full().w(px(m.hit)), |d, (mark, pos)| {
             d.child(
                 div()
                     .absolute()
-                    .bottom(relative(*pos as f32))
-                    // Centred on its mark, as the knob is.
-                    .mb(px(-ty.minimum * 0.65))
+                    .bottom(relative(pos as f32))
+                    .mb(px(-small / 2.))
                     .right_0()
+                    .h(px(small))
                     .text_size(px(ty.minimum))
+                    .line_height(px(small))
                     .font_features(tabular())
-                    .text_color(rgb(if *mark == 0. { c.text } else { c.muted }))
-                    .child(if *mark > 0. {
+                    .text_color(rgb(if mark == 0. { c.text } else { c.muted }))
+                    .child(if mark > 0. {
                         format!("+{mark}")
                     } else {
                         format!("{}", mark.abs())
@@ -1123,20 +1299,8 @@ fn strip_view(
                 }),
             )
         });
-    let middle = div()
-        .flex_1()
-        .min_h_0()
-        .my(px(ty.minimum * 0.65))
-        .w_full()
-        .flex()
-        .flex_row()
-        .justify_center()
-        .gap(px(2.))
-        .child(bar(&meters[0]))
-        .child(bar(&meters[1]))
-        .child(scale)
-        .child(fader);
-
+    // The clip light caps the meter pair, as a console's over light does:
+    // lit until clicked.
     let clip_key = key.clone();
     let clip = div()
         .id(SharedString::from(format!("{key}-clip")))
@@ -1146,9 +1310,22 @@ fn strip_view(
         } else {
             format!("{name} has not clipped")
         })
-        .size(px(m.status_dot))
-        .rounded_full()
-        .bg(if clipped { rgb(c.danger) } else { channel })
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-small / 2.))
+        .h(px(small / 2.))
+        .pb(px(2.))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .child(
+            div()
+                .w_full()
+                .h(px(m.border * 3.))
+                .rounded(px(m.border))
+                .bg(if clipped { rgb(c.danger) } else { channel }),
+        )
         .tooltip(pm_shell::view::tooltip(
             t,
             if clipped {
@@ -1168,6 +1345,29 @@ fn strip_view(
             }
             cx.notify();
         }));
+    // The fader's travel, with room above and below for the scale's end
+    // labels, the knob's ends and the clip light.
+    let middle = div()
+        .flex_none()
+        .h(px(layout.travel + small))
+        .py(px(small / 2.))
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .gap(px(2.))
+        .child(
+            div()
+                .relative()
+                .h_full()
+                .flex()
+                .gap(px(2.))
+                .child(bar(&meters[0]))
+                .child(bar(&meters[1]))
+                .child(clip),
+        )
+        .child(scale)
+        .child(fader);
 
     let toggle = |id: &str, letter: &'static str, label: String, on: bool, warn: bool| {
         div()
@@ -1228,16 +1428,18 @@ fn strip_view(
         div()
             .id(SharedString::from(id))
             .relative()
+            .flex_none()
             .w_full()
+            .h(px(small))
             .px(px(2.))
             .rounded(px(m.inner_radius))
             .bg(channel)
             .overflow_hidden()
             .text_size(px(ty.minimum))
+            .line_height(px(small))
             .whitespace_nowrap()
-            .text_ellipsis()
     };
-    let mut fx = div().w_full().flex().flex_col().gap(px(2.));
+    let mut fx = div().flex_none().w_full().flex().flex_col().gap(px(2.));
     let rest = chain.inserts.len().saturating_sub(slots.saturating_sub(1));
     for (i, insert) in chain.inserts.iter().enumerate().take(slots) {
         if i + 1 == slots && rest > 1 {
@@ -1274,7 +1476,15 @@ fn strip_view(
                         "Bypassed · Click to Turn On"
                     },
                 ))
-                .child(insert.label.clone())
+                .child(
+                    faded_line(
+                        insert.label.clone().into(),
+                        ty.minimum,
+                        if insert.on { ink } else { c.muted },
+                        small,
+                    )
+                    .size_full(),
+                )
                 .when_some(taken, |d, taken| {
                     d.child(
                         div()
@@ -1299,10 +1509,12 @@ fn strip_view(
     let tabular_row = |id: String| {
         div()
             .id(SharedString::from(id))
+            .flex_none()
             .w_full()
             .flex()
             .justify_center()
             .text_size(px(ty.minimum))
+            .line_height(px(small))
             .font_features(tabular())
     };
     let pan_row = match (&strip, pm_audio::meter::heard_master_loudness()) {
@@ -1350,6 +1562,7 @@ fn strip_view(
         }
         // Master: its integrated loudness as it plays.
         (None, loudness) => tabular_row(format!("{key}-lufs"))
+            .h(px(small))
             .aria_label("Master integrated loudness")
             .gap(px(2.))
             .text_color(rgb(c.text))
@@ -1380,19 +1593,27 @@ fn strip_view(
         );
     }
     let select = strip.as_ref().map(|s| s.id.clone());
+    // The name fades out at its end when it is longer than the strip; the
+    // tooltip then gives it whole.
+    let cut = runs_past(&name, ty.minimum, m.channel_strip - m.gap * 2. - 4., window);
+    let tip = match (quiet, cut) {
+        (Some(why), true) => Some(format!("{name} · {why}")),
+        (Some(why), false) => Some(why.to_owned()),
+        (None, true) => Some(name.clone()),
+        (None, false) => None,
+    };
     let label = div()
         .id(SharedString::from(format!("{key}-name")))
+        .aria_label(name.clone())
+        .flex_none()
         .w_full()
+        .h(px(small))
         .px(px(2.))
         .rounded(px(m.inner_radius))
         .when(selected, |d| d.bg(rgb(c.selected_fill)))
         .text_size(px(ty.minimum))
-        .text_color(rgb(ink))
-        .overflow_hidden()
-        .text_ellipsis()
-        .whitespace_nowrap()
-        .child(name.clone())
-        .when_some(quiet, |d, why| d.tooltip(pm_shell::view::tooltip(t, why)))
+        .child(faded_line(name.clone().into(), ty.minimum, ink, small).size_full())
+        .when_some(tip, |d, tip| d.tooltip(pm_shell::view::tooltip(t, tip)))
         .when_some(select, |d, id| {
             d.on_click(cx.listener(move |v, _, _, cx| {
                 v.call(
@@ -1417,15 +1638,13 @@ fn strip_view(
         .flex_col()
         .items_center()
         .gap(px(m.gap))
-        .p(px(m.gap))
+        .px(px(m.gap))
         .group(SharedString::from(format!("{key}-strip-group")))
         .when(slots > 0, |d| d.child(fx))
-        .child(pan_row)
-        .child(diamond)
+        .when(layout.pan, |d| d.child(pan_row))
         .child(readout)
         .child(middle)
-        .child(clip)
-        .child(buttons)
+        .child(buttons.flex_none())
         .child(label)
         .into_any_element()
 }
@@ -1465,6 +1684,78 @@ mod tests {
         assert_eq!(format_db(2.5), "+2.5");
         assert_eq!(format_db(-3.21), "−3.2");
         assert_eq!(format_db(f64::NEG_INFINITY), "−∞");
+    }
+
+    /// The strip as the panel stacks it, in points: every row and gap, for
+    /// a panel body `height` tall.
+    fn stacked(layout: super::Layout, t: &pm_design::Tokens) -> f32 {
+        let (m, ty) = (&t.metrics, &t.typography);
+        let small = super::line(t, ty.minimum);
+        let mut rows = vec![super::line(t, ty.body), layout.travel + small, m.hit, small];
+        if layout.pan {
+            rows.push(small);
+        }
+        if layout.slots > 0 {
+            rows.push(small * layout.slots as f32 + 2. * (layout.slots - 1) as f32);
+        }
+        m.gap * 2. + rows.iter().sum::<f32>() + m.gap * (rows.len() - 1) as f32
+    }
+
+    #[test]
+    fn the_strip_gives_its_secondary_rows_up_before_the_fader() {
+        use super::{EASY_TRAVEL, LEAST_TRAVEL, Layout, marks};
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let small = super::line(&t, t.typography.minimum);
+        let mut last: Option<Layout> = None;
+        // The panel's whole height, its tab row included.
+        for panel in [200., 220., 250., 330., 400., 500., 640., 800.] {
+            let body = panel - t.metrics.header;
+            for wanted in [0, 2, 9] {
+                let layout = Layout::of(body, wanted, &t);
+                assert!(
+                    layout.travel >= LEAST_TRAVEL,
+                    "{panel} pt: travel {}",
+                    layout.travel
+                );
+                // The rows fill the body exactly: the fader takes the rest.
+                assert!((stacked(layout, &t) - body).abs() < 0.01, "{panel} pt");
+                // Slots only with the pan row, and only past an easy travel.
+                assert!(layout.slots == 0 || (layout.pan && layout.travel >= EASY_TRAVEL));
+                assert!(layout.slots <= wanted.min(super::SLOTS));
+                // Each row shows once it fits: one more would cost the fader
+                // its least (pan) or easy (slots) travel.
+                if !layout.pan {
+                    assert!(layout.travel - small - t.metrics.gap < LEAST_TRAVEL);
+                }
+                if layout.pan && layout.slots < wanted.min(super::SLOTS) {
+                    let cost = small + if layout.slots == 0 { t.metrics.gap } else { 2. };
+                    assert!(layout.travel - cost < EASY_TRAVEL, "{panel} pt");
+                }
+                // No scale label overlaps another, 0 dB always shows, and
+                // the ends show whenever a label fits between them and 0.
+                let shown = marks(layout.travel, small);
+                for pair in shown.windows(2) {
+                    let gap = (pair[0].1 - pair[1].1) * f64::from(layout.travel);
+                    assert!(gap >= f64::from(small), "{panel} pt: {pair:?} {gap}");
+                }
+                assert!(shown.iter().any(|m| m.0 == 0.));
+                assert!(shown.iter().any(|m| m.0 == 12.) && shown.iter().any(|m| m.0 == -60.));
+            }
+            let layout = Layout::of(body, 0, &t);
+            // Taller panels never take rows away or shorten the fader.
+            if let Some(last) = last {
+                assert!(layout.travel >= last.travel && (layout.pan || !last.pan));
+            }
+            last = Some(layout);
+        }
+        // The owner's dock (about 330 pt) keeps the pan row and every mark;
+        // the shortest gives the pan row up and keeps the ends and unity.
+        let dock = Layout::of(330. - t.metrics.header, 0, &t);
+        assert!(dock.pan && marks(dock.travel, small).len() == 9, "{dock:?}");
+        let short = Layout::of(200. - t.metrics.header, 4, &t);
+        assert!(!short.pan && short.slots == 0, "{short:?}");
+        let tall = Layout::of(800. - t.metrics.header, 4, &t);
+        assert!(tall.pan && tall.slots == 4 && tall.travel > 400., "{tall:?}");
     }
 
     #[test]
