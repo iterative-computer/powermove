@@ -3044,6 +3044,10 @@
       const faceRead = shots.filter((x) => Array.isArray(x.faces));
       const talk = faceRead.reduce((n, x) => n + said(x.start, x.end), 0);
       const onCamera = faceRead.length > 1 && talk > 0 && faceRead.filter((x) => x.faces.length).reduce((n, x) => n + said(x.start, x.end), 0) >= ON_CAMERA * talk;
+      const iou = (a, b) => { const w = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])), h = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1])); const i = w * h; return i / Math.max(1e-9, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i); };
+      // The speaker's faces: those in shots that are spoken in (a second
+      // or more of speech, a quarter of the shot or more).
+      const speakerFaces = faceRead.filter((x) => x.faces.length && said(x.start, x.end) > SHOT_SPOKEN_MAX && said(x.start, x.end) >= SHOT_UNSPOKEN * (x.end - x.start)).flatMap((x) => x.faces);
       for (const sh of shots) {
         const len = sh.end - sh.start;
         if (len < 0.4) continue;
@@ -3055,7 +3059,10 @@
         // music (w251: "mean." and "I would tell uh" over two question cards).
         const heard = said(sh.start, sh.end), share = heard / len;
         const strict = share < SHOT_UNSPOKEN && heard <= SHOT_SPOKEN_MAX;
-        const faceless = onCamera && Array.isArray(sh.faces) && !sh.faces.length && share < SHOT_FACELESS;
+        // No face, or none where the speaker's face sits in the shots they
+        // clearly speak in (a photo of someone else on a card).
+        const strangers = Array.isArray(sh.faces) && sh.faces.every((r) => !speakerFaces.some((q) => iou(r, q) >= 0.3));
+        const faceless = onCamera && strangers && share < SHOT_FACELESS;
         const insideWords = words.filter(([x, y]) => (x + y) / 2 > sh.start && (x + y) / 2 < sh.end).length;
         if (!strict && !faceless) continue;
         const textArea = (sh.text ?? []).reduce((n, r) => n + (r[2] - r[0]) * (r[3] - r[1]), 0);
@@ -3064,7 +3071,7 @@
           ? ["fade", "the picture goes to black where nobody speaks (a designed pause)", 0.75]
           : textArea >= 0.01
             ? ["card", `a shot with text on it (${Math.round(textArea * 100)}% of the frame) where ${share ? `almost ` : ""}nobody speaks: a title or question card`, 0.85]
-            : ["cutaway", `a shot ${faces && faces.length ? "with a face but no one speaking in it" : "with no face"} where ${share ? "almost " : ""}nobody speaks: a cutaway or b-roll`, faces && !faces.length ? 0.7 : 0.6];
+            : ["cutaway", `a shot ${faces && faces.length ? "with a face (not the speaker's) and no one speaking in it" : "with no face"} where ${share ? "almost " : ""}nobody speaks: a cutaway or b-roll`, faces && !faces.length ? 0.7 : 0.6];
         // The shot's own transitions are part of it (a gradual one known to
         // a frame step, so a step more); a hard cut's side ends on the next
         // shot's first frame, narrowed to the frame.

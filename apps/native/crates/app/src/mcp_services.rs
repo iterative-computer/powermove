@@ -2881,8 +2881,13 @@ impl EngineHook for EngineJobs {
         let shots = pm_mcp::structure::assemble(&times, &looks, &boundaries, r.start, r.end);
         // Faces and text on each shot, from frames at a third and two thirds
         // of it, at the picture's aspect (the first 120 shots).
+        // At the picture's shape as it plays (a phone clip turned 90° reads
+        // taller than wide; squashed, Vision finds no face in it).
         let (w, h) = probe.as_ref().and_then(|p| {
-            p.video.first().and_then(|v| Some((v["width"].as_f64()?, v["height"].as_f64()?)))
+            p.video.first().and_then(|v| {
+                let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
+                Some(if (v["rotation"].as_f64().unwrap_or(0.).abs() % 180. - 90.).abs() < 1. { (h, w) } else { (w, h) })
+            })
         }).unwrap_or((16., 9.));
         let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
         let size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
