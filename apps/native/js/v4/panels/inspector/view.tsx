@@ -21,6 +21,7 @@ import type { SurfaceProps } from "../../src/jsx-runtime";
 import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Alignment,
+  AudioEffectCard,
   Finish,
   Binding,
   MenuItem,
@@ -1226,6 +1227,27 @@ const caption = {
   fontSize: token("typography.minimum"),
 };
 
+/** An audio effect's graph, drawn by the host from `metadata.audioGraph`:
+ * the EQ's response over the field well, or a gain-reduction meter that
+ * reads what playback hears as it draws. */
+function AudioGraph({ card }: { card: AudioEffectCard }) {
+  const curve = card.graph && "curve" in card.graph;
+  return (
+    <div style={{ ...horizontal, ...vectorInset, paddingBottom: token("metrics.gap") }}>
+      <div
+        role="img"
+        label={curve ? `${card.name} response` : `${card.name} gain reduction`}
+        metadata={{ audioGraph: card.graph }}
+        style={{
+          ...well,
+          flexGrow: 1,
+          height: curve ? token("metrics.curve_editor") : token("metrics.gap"),
+        }}
+      />
+    </div>
+  );
+}
+
 function VectorActions({
   actions,
   session,
@@ -1808,6 +1830,48 @@ export function InspectorPanel({
                     session.send({ type: "vector-action", action: "add-fill" })
                   }
                 />
+              ) : section.audioMenu ? (
+                <div style={{ ...horizontal, gap: token("metrics.border") }}>
+                  {section.audioEffects?.length ? (
+                    <Action
+                      id="audio:bypass"
+                      label={
+                        section.audioBypassed
+                          ? "Turn Audio Effects Back On"
+                          : "Bypass Audio Effects"
+                      }
+                      tooltip="Before and After"
+                      children="Bypass"
+                      active={section.audioBypassed}
+                      disabled={locked}
+                      style={{
+                        paddingLeft: token("metrics.gap"),
+                        paddingRight: token("metrics.gap"),
+                        color: section.audioBypassed
+                          ? token("colors.accent")
+                          : token("colors.muted"),
+                        fontSize: token("typography.label"),
+                      }}
+                      onActivate={() =>
+                        session.send({ type: "audio-action", action: "bypass" })
+                      }
+                    />
+                  ) : null}
+                  <Action
+                    id="audio:add-effect"
+                    label="Add Audio Effect"
+                    symbol="plus"
+                    menu
+                    disabled={locked}
+                    onActivate={(event) =>
+                      session.nativeRequest({
+                        type: "audio-menu",
+                        anchor: event.currentTarget,
+                        items: section.audioMenu!,
+                      })
+                    }
+                  />
+                </div>
               ) : section.id === "effects" && effects ? (
                 <Action
                   id="inspector:add-effect"
@@ -1918,6 +1982,35 @@ export function InspectorPanel({
                 </div>
               </InspectorRow>,
               ...animator.rows.map((row) => (
+                <Property key={row.id} row={row} session={session} />
+              )),
+            ])}
+            {section.audioEffects?.flatMap((fx) => [
+              <InspectorRow
+                key={fx.id}
+                label={fx.name}
+                leading={gutter}
+                labelStyle={fx.on ? undefined : { color: token("colors.muted") }}
+              >
+                <Action
+                  id={`remove-audio:${fx.id}`}
+                  label={`Remove ${fx.name}`}
+                  tooltip="Remove Audio Effect"
+                  symbol="minus"
+                  disabled={locked}
+                  onActivate={() =>
+                    session.send({
+                      type: "audio-action",
+                      action: "remove",
+                      effect: fx.id,
+                    })
+                  }
+                />
+              </InspectorRow>,
+              ...(fx.graph
+                ? [<AudioGraph key={`${fx.id}:graph`} card={fx} />]
+                : []),
+              ...fx.rows.map((row) => (
                 <Property key={row.id} row={row} session={session} />
               )),
             ])}

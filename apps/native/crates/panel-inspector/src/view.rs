@@ -478,6 +478,7 @@ impl Inspector {
         } else if let Some(fx) = id.path.strip_suffix(".$enabled") {
             node_array(layer.get("fx"))
                 .iter()
+                .chain(node_array(layer.get("audioFx")).iter())
                 .find(|f| node_text(f, "id") == fx)
                 .and_then(|f| f.get("on"))
         } else if let Some(m) = id.path.strip_prefix("m.") {

@@ -4050,6 +4050,7 @@ fn inspector_platform<'a>(panel: &str, request: &'a Value) -> Result<(&'a str, V
             Some("animator-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("animator-add-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("vector-menu") => return Ok(("contextMenu", input["items"].clone())),
+            Some("audio-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("row-menu") => {
                 let items = input["items"]
                     .as_array()

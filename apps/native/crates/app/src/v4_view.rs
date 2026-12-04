@@ -4666,6 +4666,9 @@ impl SurfaceView {
         if let Some(thumbnail) = &node.vector_thumbnail {
             children.push(thumbnail.clone().element(&self.table.tokens));
         }
+        if let Some(graph) = &node.audio_graph {
+            children.push(graph.clone().element(&self.table.tokens));
+        }
         self.element_close(id, element, children, window, cx)
     }
     /// A split pill's row (`pm_shell::pill`): the hover wash that stands on

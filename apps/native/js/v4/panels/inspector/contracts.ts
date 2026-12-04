@@ -167,6 +167,13 @@ export interface Section {
   presets?: AnimatorPreset[];
   /** Masks: a heading row with Remove, then that mask's rows. */
   masks?: { id: string; name: string; rows: Row[] }[];
+  /** Audio Effects: each effect's heading with Remove, its graph (the
+   * EQ's response, a dynamics effect's gain reduction), then its rows. */
+  audioEffects?: AudioEffectCard[];
+  /** Add Audio Effect: every audio effect under its group's heading. */
+  audioMenu?: AnimatorAddItem[];
+  /** Every effect of the chain is off (Bypass shows pressed). */
+  audioBypassed?: boolean;
   /** One quiet line under the rows that explains them (a 3D preset's cost). */
   note?: string;
   /** Studio finishes: swatch tiles under the heading; a click applies one. */
@@ -182,6 +189,17 @@ export interface Section {
   vectorPathChoices?: AnimatorAddItem[];
   vectorDisclosure?: Section;
   morph?: { from: MorphShape; to: MorphShape };
+}
+export interface AudioEffectCard {
+  id: string;
+  name: string;
+  on: boolean;
+  rows: Row[];
+  /** Drawn by the host: `curve` (dB, 20 Hz–20 kHz log spaced, ±`range`)
+   * or the live gain `reduction` of `effect` on `strip`. */
+  graph?:
+    | { curve: number[]; range: number }
+    | { reduction: { strip: string; effect: string } };
 }
 export interface MorphShape {
   name: string;
@@ -228,6 +246,11 @@ export type Intent =
   | { type: "remove-animator"; animator: string }
   | { type: "add-animator-property"; animator: string; item: string }
   | { type: "remove-mask"; mask: string }
+  | {
+      type: "audio-action";
+      action: "add" | "remove" | "bypass";
+      effect?: string;
+    }
   | { type: "vector-action"; action: string; value?: Json }
   | { type: "set-value"; row: string; value: Json };
 export type ModelOperation = Extract<
@@ -256,6 +279,7 @@ export type NativeRequest =
   | { type: "row-menu"; anchor: number; row: string; items: MenuItem[] }
   | { type: "animator-menu"; anchor: number; items: AnimatorPreset[] }
   | { type: "vector-menu"; anchor: number; items: AnimatorAddItem[] }
+  | { type: "audio-menu"; anchor: number; items: AnimatorAddItem[] }
   | {
       type: "animator-add-menu";
       anchor: number;

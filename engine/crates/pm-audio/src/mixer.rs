@@ -252,6 +252,8 @@ pub struct Mixer {
     voices: Vec<Voice>,
     taps: Vec<Tap>,
     master_tap: Tap,
+    /// The master's loudness as it plays (the Audio panel's readout).
+    master_loudness: crate::loudness::Running,
     master_gain: f32,
     /// The master limiter's gain between renders (`MixGraph::limit`).
     limiter: crate::limiter::Limiter,
@@ -870,6 +872,7 @@ impl Mixer {
     ) -> Mixer {
         let mut m = Mixer {
             master_tap: Tap::new(format.channels()),
+            master_loudness: crate::loudness::Running::new(format.sample_rate, format.channels()),
             format,
             doc,
             graph: graph.clone(),
@@ -1748,6 +1751,13 @@ impl Mixer {
                 .map(|(id, tap)| (id.clone(), tap.levels()))
                 .collect(),
             master: self.master_tap.levels(),
+            reductions: self
+                .fx_reductions()
+                .into_iter()
+                .filter(|(_, r)| !r.is_empty())
+                .map(|(strip, r)| (strip, r.into_iter().map(|r| (r.id, r.db)).collect()))
+                .collect(),
+            master_loudness: self.master_loudness.reading(),
         }
     }
 
@@ -1794,6 +1804,7 @@ impl Mixer {
                 tap.push(strip, frames);
             }
             self.master_tap.push(out, frames);
+            self.master_loudness.push(start, out, frames);
         }
         Ok(report)
     }

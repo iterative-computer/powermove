@@ -109,6 +109,11 @@ pub enum Kind {
     Voice,
 }
 
+/// Whether an audio effect type reports gain reduction (its meter).
+pub fn reduces_gain(type_id: &str) -> bool {
+    Kind::of(type_id).is_some_and(Kind::reduces_gain)
+}
+
 impl Kind {
     pub fn of(type_id: &str) -> Option<Kind> {
         Some(match type_id {
@@ -126,6 +131,14 @@ impl Kind {
             defs::VOICE => Kind::Voice,
             _ => return None,
         })
+    }
+
+    /// A dynamics effect: it reports the gain it takes off.
+    pub fn reduces_gain(self) -> bool {
+        matches!(
+            self,
+            Kind::Compressor | Kind::Gate | Kind::Expander | Kind::DeEsser | Kind::DePlosive | Kind::Limiter
+        )
     }
 
     /// Samples the effect delays its output by at `rate`.
@@ -438,12 +451,7 @@ impl Chain {
     pub fn reductions(&self) -> Vec<Reduction> {
         self.slots
             .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    Kind::Compressor | Kind::Gate | Kind::Expander | Kind::DeEsser | Kind::DePlosive | Kind::Limiter
-                )
-            })
+            .filter(|s| s.kind.reduces_gain())
             .map(|s| Reduction {
                 id: s.id.clone(),
                 db: s.proc.reduction(),
