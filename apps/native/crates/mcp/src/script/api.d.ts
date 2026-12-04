@@ -825,6 +825,8 @@ interface SkillInfo { name: string; description: string; source: "stock" | "edit
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. A cut that removes nothing throws with each range's reason instead. A range that runs across clips (framing splits, the next clip) is cut there as one: only its own two edges meet the sound. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
+  /** seconds of picture-less tail trimmed after the cut (the composition ends on its last frame of picture) */
+  blankTail?: Seconds;
   /** Held ranges at a glance: how many ranges were not cut and the seconds they keep; `warning` says so in one line whenever any were held. */
   ok: true; heldCount: number; heldSeconds: Seconds; warning?: string;
   /** The recorded cuts (pm.cuts.list() reads them back). */

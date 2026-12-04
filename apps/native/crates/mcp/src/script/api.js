@@ -2170,7 +2170,7 @@
     // cut, adjust, apply, restore and ripple. The trimmed seconds, or null.
     const tailGuard = async () => {
       const st = strips();
-      const pics = st.filter((x) => x.type === "video" && x.assetId);
+      const pics = st.filter((x) => x.type === "video" && x.assetId && !isFill(x.id));
       if (!pics.length) return null;
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const lastPicture = pics.reduce((m, x) => Math.max(m, x.end ?? 0), 0);
@@ -2583,7 +2583,7 @@
             const frames = reads.flatMap((r) => r.frames ?? []).map((f) => ({ t: f.source, faces: f.faces ?? [], text: f.text ?? [] }));
             // A band read from one-line cues reaches a line higher for a
             // two-line one.
-            bands = textPlaces(frames, frames.flatMap((f) => f.faces)).filter((p) => p.changing).map((p) => { const h = p.box[3] - p.box[1]; return [Math.max(0, p.box[1] - (h < 0.08 ? h : 0)), p.box[3]]; });
+            bands = textPlaces(frames, frames.flatMap((f) => f.faces)).filter((p) => p.changing).map((p) => { const h = p.box[3] - p.box[1]; return [Math.max(0, p.box[1] - (h < 0.08 ? h : 0)), p.box[3], p.reach]; });
           } catch { boxes = []; }
         }
         hit = { asset, boxes, bands };
@@ -2663,7 +2663,10 @@
         const centred = ws.length >= 3 && Math.max(...ws) - Math.min(...ws) > 0.05 && Math.max(...cs) - Math.min(...cs) < 0.012;
         const changing = ws.length >= 2 && (((cy > 0.65 || cy < 0.25) && (Math.max(...ws) - Math.min(...ws) > 0.02 || Math.max(...xs) - Math.min(...xs) > 0.008)) || centred);
         const box = changing ? [0, p.box[1], 1, p.box[3]] : p.box;
-        return { box: [Math.max(0, box[0] - pad), Math.max(0, box[1] - pad), Math.min(1, box[2] + pad), Math.min(1, box[3] + pad)], share: p.seen.size / Math.max(1, frames.length), ...(changing ? { changing: true } : {}) };
+        // Where its lines were seen across (a cover blurs that, not the
+        // frame's width: w263, a cue cover blurred the logo beside it).
+        const reach = [Math.min(...exts.map((e) => e[0])), Math.max(...exts.map((e) => e[1]))];
+        return { box: [Math.max(0, box[0] - pad), Math.max(0, box[1] - pad), Math.min(1, box[2] + pad), Math.min(1, box[3] + pad)], share: p.seen.size / Math.max(1, frames.length), ...(changing ? { changing: true, reach } : {}) };
       });
     };
     // A text box in a subtitle band [y0, y1], or a line's height over it.
@@ -2856,9 +2859,13 @@
       // frames read none of them played one): each band where its text
       // changes is there in every shot, the frame's width, and a line in it
       // or just over it runs the frame's width too.
-      const places = textPlaces(read.frames, faces).map((p) => (!p.changing && bands.some((b) => nearBand(p.box, b))
-        ? { ...p, box: [0, p.box[1], 1, p.box[3]], changing: true } : p));
-      for (const [y0, y1] of bands) if (!places.some((p) => p.changing && p.box[1] <= y0 + 1e-3 && p.box[3] >= y1 - 1e-3)) places.push({ box: [0, y0, 1, y1], share: 1, changing: true, band: true });
+      const places = textPlaces(read.frames, faces).map((p) => {
+        const b = p.changing ? null : bands.find((x) => nearBand(p.box, x));
+        // `beside`: by the band but off where its cues run (a logo next to
+        // the subtitles): kept out of framing like a cue, never covered.
+        return b ? { ...p, box: [0, p.box[1], 1, p.box[3]], changing: true, reach: p.reach ?? [p.box[0], p.box[2]], ...(b[2] && (p.box[2] < b[2][0] || p.box[0] > b[2][1]) ? { beside: true } : {}) } : p;
+      });
+      for (const [y0, y1, reach] of bands) if (!places.some((p) => p.changing && p.box[1] <= y0 + 1e-3 && p.box[3] >= y1 - 1e-3)) places.push({ box: [0, y0, 1, y1], share: 1, changing: true, band: true, ...(reach ? { reach } : {}) });
       const graphics = [];
       for (const g of [...read.graphics, ...extraGraphics]) {
         if (places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
@@ -3190,9 +3197,14 @@
             st.covers = coversOf(st).filter((c) => !(c.comp === compKey && c.piece === x.id));
             if (o.coverSubtitles) {
               const PW = vw * win.scale, PH = vh * win.scale, left = tf.x - PW / 2, top = tf.y - PH / 2;
-              for (const p of plan.places.filter((q) => q.changing && kept(q.box) !== "out")) {
+              for (const p of plan.places.filter((q) => q.changing && !q.beside && kept(q.box) !== "out")) {
                 const pad = (p.box[3] - p.box[1]) * 0.25;
-                const box = [Math.max(0, (left + p.box[0] * PW) / W), Math.max(0, (top + (p.box[1] - pad) * PH) / H), Math.min(1, (left + p.box[2] * PW) / W), Math.min(1, (top + (p.box[3] + pad) * PH) / H)];
+                // The widest cue seen and a fifth more, on its centre: a cue
+                // no frame sampled can run a little wider.
+                const [r0, r1] = p.reach ?? [p.box[0], p.box[2]];
+                const half = ((r1 - r0) / 2) * 1.2, mid = (r0 + r1) / 2;
+                const [x0, x1] = [Math.max(p.box[0], mid - half), Math.min(p.box[2], mid + half)];
+                const box = [Math.max(0, (left + x0 * PW) / W), Math.max(0, (top + (p.box[1] - pad) * PH) / H), Math.min(1, (left + x1 * PW) / W), Math.min(1, (top + (p.box[3] + pad) * PH) / H)];
                 if (!(box[2] > box[0] && box[3] > box[1])) continue;
                 const r = await pm.masks.region("blur", { amount: Math.round(Math.min(W, H) * 0.03) }, { shape: "rect", box, feather: Math.round(Math.min(W, H) * 0.01), over: x.id, start: x.from, end: x.end, name: `Burnt-in subtitles covered · ${x.name}` });
                 st.covers.push({ comp: compKey, piece: x.id, layer: r.layer });
@@ -8324,7 +8336,12 @@
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
           const { spans, edges, ...r } = await cutClip(clip, ranges, o);
-          return edges.length ? { ...r, edges } : r;
+          // The composition ends on its last frame of picture, as after any
+          // cut (w263: a cut in the last clip left 0.4 s of black).
+          await followFills();
+          const tail = await tailGuard();
+          const out = tail ? { ...r, blankTail: tail, duration: call("get_timeline", { limit: 1 }).duration ?? r.duration } : r;
+          return edges.length ? { ...out, edges } : out;
         },
         tighten: async (clip, o) => withReflow(await tighten(clip, o ?? {})),
         roughCut: async (clip, o) => withReflow(await roughCut(clip, o ?? {})),
