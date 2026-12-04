@@ -1229,7 +1229,11 @@ impl McpSession {
                 // Where faces and insets sit (insets: true) is a read too.
                 if self.defer_reads
                     && (matches!(name, "probe_media" | "media_waveform")
-                        || (name == "sample_media_frames" && (args["insets"] == true || args["layout"] == true || args["structure"] == true)))
+                        || (name == "sample_media_frames"
+                            && (args["insets"] == true
+                                || args["layout"] == true
+                                || args["structure"] == true
+                                || args["luma"].is_array())))
                 {
                     let job = host.media_job(&id, operation, args)?.1;
                     drop(host);

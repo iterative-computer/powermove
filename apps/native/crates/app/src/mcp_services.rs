@@ -3042,10 +3042,17 @@ impl EngineHook for EngineJobs {
             .iter()
             .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
                 faces: crate::faces::in_one(pixels, *w, *h),
+                bodies: crate::faces::bodies_in_one(pixels, *w, *h),
                 text: crate::overlays::text_lines(pixels, *w, *h),
             })
             .collect();
         Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
+    }
+    fn luma(&self, request: &FrameRequest, regions: &[[f64; 4]]) -> Result<Vec<Vec<[f64; 4]>>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames =
+            self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::backdrop::regions(&frames, regions))
     }
     fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();

@@ -128,6 +128,10 @@ pub fn catalog() -> &'static Value {
                     "type":"boolean",
                     "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
                 });
+                tool["inputSchema"]["properties"]["luma"] = serde_json::json!({
+                    "type":"array","maxItems":16,"items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
+                    "description":"Regions [x0, y0, x1, y1] (fractions of the source frame): return how light, dark and busy the picture is under each, per sampled frame, instead of the frames."
+                });
                 tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
                     "type":"boolean",
                     "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
