@@ -131,6 +131,9 @@ export interface Publication {
   speech: readonly SpeechModel[];
   /** The Models group's quiet line (a profile on the old default model). */
   speechNote?: string | null;
+  /** Local transcription is in use (Cloud | Local is Local): the Models
+   *  list is enabled only then. Absent: enabled. */
+  speechLocal?: boolean;
 }
 export type Action =
   | { type: "row"; id: string; action: string; plan?: string }

@@ -97,6 +97,7 @@ function colourName(hex: string) {
 const HEADER_ROW = "project.name";
 /** Short exclusive choices the design shows as a segmented control. */
 const SEGMENTED = new Set([
+  "speech.source",
   "project.colorDepth",
   "appearance",
   "open-projects-in",
@@ -318,10 +319,13 @@ function RowCopy({
   title,
   detail,
   help,
+  muted,
   children,
 }: {
   title: string;
   detail?: string;
+  /** The row isn't in use (a speech model under Cloud): its title quiet. */
+  muted?: boolean;
   /** The detail explains the row: the window shows it on request (ⓘ)
    *  rather than under the title. */
   help?: boolean;
@@ -329,7 +333,11 @@ function RowCopy({
 }) {
   return (
     <div metadata={{ settingsLayout: "copy" }}>
-      <text>{title}</text>
+      {muted ? (
+        <text metadata={{ settingsLayout: "mutedHeading" }}>{title}</text>
+      ) : (
+        <text>{title}</text>
+      )}
       {detail && (
         <text metadata={{ settingsLayout: help ? "help" : "footer" }}>
           {detail}
@@ -482,7 +490,11 @@ function SpeechRow({
   const act = (action: "download" | "cancel" | "remove" | "retry" | "use") => {
     void model.perform({ type: "speech", id: item.id, action });
   };
-  const disabled = !model.services || model.pending.has(item.id);
+  // The models serve only while Local is chosen: greyed out under Cloud.
+  const disabled =
+    !model.services ||
+    model.pending.has(item.id) ||
+    model.publication.speechLocal === false;
   return (
     <div role="group" label={item.name} metadata={{ settingsLayout: "row" }}>
       <RowCopy
@@ -492,6 +504,7 @@ function SpeechRow({
             : item.name
         }
         detail={item.size}
+        muted={model.publication.speechLocal === false}
       />
       <div metadata={{ settingsLayout: "line" }}>
         {item.state === "available" && (
@@ -1381,7 +1394,11 @@ function SectionContent({
       <More count={listed.length - rows.length} title={copy.title} />
       {section === "project" && <MemoryNotes model={model} />}
       {section === "transcription" && speech.length > 0 && (
-        <Group title="Models" note={model.publication.speechNote ?? undefined}>
+        <Group
+          title="Models"
+          muted={model.publication.speechLocal === false}
+          note={model.publication.speechNote ?? undefined}
+        >
           {speech.map((item) => (
             <SpeechRow key={item.id} item={item} model={model} />
           ))}

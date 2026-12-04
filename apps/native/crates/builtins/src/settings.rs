@@ -1049,6 +1049,27 @@ impl Backend {
                 store.set_cloud(on)?;
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            // Cloud | Local: Powermove Cloud or this Mac's models (the person's
+            // own key stays on until turned off under Advanced).
+            Some("write") if action["id"] == "speech.source" => {
+                use pm_transcribe::store::Source;
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let source = match action["value"].as_str() {
+                    Some("cloud") if store.source() == Source::Byo => Source::Byo,
+                    Some("cloud") => Source::Powermove,
+                    Some("local") => Source::Local,
+                    _ => return Err("Choose Cloud or Local.".into()),
+                };
+                store.set_source(source)?;
+                crate::speech::set_note(None);
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("row") if action["action"] == "speech.buy" => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": "cloudSubscribeOffered" })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             // The secure field and the Keychain are the app's.
             Some("row")
                 if matches!(
@@ -1716,6 +1737,15 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     ));
     daily["days"] = billing["daily"].clone();
     daily["slots"] = billing["periodDays"].clone();
+    // One pool: transcription's share beside inference's, once it used some.
+    let transcription = billing["usage"]["transcription"].as_u64().unwrap_or(0);
+    if transcription > 0 {
+        daily["detail"] = json!(format!(
+            "Inference {} · Transcription {}",
+            pm_agents::inference::grouped(billing["usage"]["inference"].as_u64().unwrap_or(0)),
+            pm_agents::inference::grouped(transcription)
+        ));
+    }
     rows.push(daily);
     if out && let Some(upgrade) = billing["upgrade"].as_object() {
         let label = format!(
@@ -2229,6 +2259,11 @@ mod cloud_tests {
         assert_eq!(lite[1]["meter"], json!({"used":188,"included":1000}));
         assert_eq!(lite[2]["value"], "188 used");
         assert_eq!(lite[2]["slots"], 30);
+        assert!(lite[2]["detail"].is_null(), "no transcription yet: no split");
+        // One pool: transcription beside inference once it used some.
+        let split = billing_rows(&ready(json!({"usage":{"inference":150,"transcription":38}})), false);
+        assert_eq!(split[2]["value"], "188 used");
+        assert_eq!(split[2]["detail"], "Inference 150 · Transcription 38");
         // Cancelling, past due.
         let cancelling = billing_rows(&ready(json!({"cancelAtPeriodEnd":true})), false);
         assert_eq!(cancelling[0]["value"], "Cancels Dec 25");

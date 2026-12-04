@@ -303,6 +303,9 @@ pub(crate) struct Choices {
     /// The speech models to download once the library is open, one after
     /// another in the order asked for; none unless the person asks.
     pub speech: Vec<String>,
+    /// Cloud | Local on the speech step, once the person picks (`cloud` or
+    /// `local`); until then it follows the plan (Cloud on Aerolite).
+    pub speech_source: Option<String>,
     /// Star Powermove on GitHub was clicked: kept as the `communityStarred`
     /// setting, so the app never asks for a star again.
     pub starred: bool,
@@ -359,7 +362,18 @@ impl AeroPlan {
         }
     }
 }
+/// The speech step's Powermove Cloud row.
+pub(crate) const SPEECH_CLOUD_ROW: &str = "powermove-cloud";
 impl Choices {
+    /// Cloud | Local as the speech step shows it: the person's pick; else
+    /// Cloud on Aerolite (inference included) and Local on Free.
+    pub(crate) fn speech_segment(&self) -> &str {
+        match (&self.speech_source, &self.aero) {
+            (Some(source), _) => source,
+            (None, AeroPlan::On(_)) => "cloud",
+            (None, _) => "local",
+        }
+    }
     /// The agent the step shows chosen: the person's pick; else Codex or
     /// Claude Code when a sign-in to it already exists; else Aero.
     pub(crate) fn agent_for(
@@ -386,6 +400,7 @@ impl Default for Choices {
             offer_later: false,
             // Nothing downloads unless the person asks.
             speech: vec![],
+            speech_source: None,
             starred: false,
             found: Default::default(),
         }
@@ -963,8 +978,12 @@ impl Flow {
                     self.choices.agent = choice.into();
                     self.choices.agent_picked = true;
                 }
-                // A queued model's row: a press takes the download back
-                // (its Download pill asks for it).
+                // Powermove Cloud's row picks Cloud; a queued model's row:
+                // a press takes the download back (its Download pill asks
+                // for it).
+                Onboard::Transcription if choice == SPEECH_CLOUD_ROW => {
+                    self.choices.speech_source = Some("cloud".into());
+                }
                 Onboard::Transcription => self.choices.speech.retain(|id| id != choice),
                 _ => {}
             }
@@ -988,6 +1007,13 @@ impl Flow {
                 _ => {}
             }
         }
+        // Cloud | Local on the speech step.
+        if let Some(segment) = id.strip_prefix("segment:") {
+            if onboarding.step == Onboard::Transcription && matches!(segment, "cloud" | "local") {
+                self.choices.speech_source = Some(segment.into());
+            }
+            return vec![];
+        }
         // A row's button: Connect on an agent, Download on the model.
         if let Some(row) = id.strip_prefix("pill:") {
             match onboarding.step {
@@ -1009,6 +1035,18 @@ impl Flow {
                         }
                     };
                     return vec![Effect::Connect(provider)];
+                }
+                // Buy Aerolite beside Powermove Cloud: Checkout for the plan
+                // offered (it comes back here, on that plan, Cloud chosen);
+                // signed out, the account step first.
+                Onboard::Transcription if row == SPEECH_CLOUD_ROW => {
+                    if let AeroPlan::Offer { id, .. } = &self.choices.aero {
+                        self.choices.speech_source = Some("cloud".into());
+                        return vec![Effect::Subscribe(id.clone())];
+                    }
+                    let _ = onboarding.back();
+                    let _ = onboarding.back();
+                    return vec![];
                 }
                 // Queued behind any asked for before it.
                 Onboard::Transcription => {
@@ -1059,6 +1097,10 @@ impl Flow {
                 });
                 if !self.choices.speech.is_empty() {
                     raw["speechModels"] = self.choices.speech.clone().into();
+                }
+                // Only a pick is kept: untouched, it follows the plan.
+                if let Some(source) = &self.choices.speech_source {
+                    raw["speechSource"] = source.clone().into();
                 }
                 if self.choices.starred {
                     raw[COMMUNITY_STARRED] = true.into();
@@ -1482,39 +1524,58 @@ pub(crate) fn step_frame(
             // A model Handy or Hex already has offers that copy instead of
             // its download (cloned and checked when Powermove opens).
             let found = |id: &str| choices.found.get().and_then(|f| f.get(id)).copied();
-            let rows: Vec<Choice> = catalog
-                .into_iter()
-                .map(|model| {
-                    let queued = choices.speech.contains(&model.id);
-                    let mut facts = pm_builtins::speech::facts(&serde_json::json!({
-                        "size": model.size(),
-                        "languages": model.languages,
-                        "languageCodes": model.language_codes,
-                        "wordTimestamps": model.word_timestamps,
-                        "timing": model.timing,
-                    }));
-                    let app = found(&model.id);
-                    if let Some(app) = app {
-                        facts = format!("{facts} · Already in {app}");
-                    }
-                    Choice {
-                        badge: model.recommended.then(|| "Recommended".into()),
-                        pill: (!queued).then(|| match app {
-                            Some(app) => format!("Use {app}’s Copy"),
-                            None => "Download".into(),
-                        }),
-                        // Short, so the model's name keeps its line.
-                        status: queued.then(|| match app {
-                            Some(app) => format!("From {app}"),
-                            None => "Queued".into(),
-                        }),
-                        ..row(&model.id, &model.name, &facts)
-                    }
-                })
-                .collect();
+            let cloud = choices.speech_segment() == "cloud";
+            let models = catalog.into_iter().map(|model| {
+                let queued = choices.speech.contains(&model.id);
+                let mut facts = pm_builtins::speech::facts(&serde_json::json!({
+                    "size": model.size(),
+                    "languages": model.languages,
+                    "languageCodes": model.language_codes,
+                    "wordTimestamps": model.word_timestamps,
+                    "timing": model.timing,
+                }));
+                let app = found(&model.id);
+                if let Some(app) = app {
+                    facts = format!("{facts} · Already in {app}");
+                }
+                Choice {
+                    // Under Cloud the models are Local's: shown, not in use.
+                    badge: (model.recommended && !cloud).then(|| "Recommended".into()),
+                    pill: (!queued).then(|| match app {
+                        Some(app) => format!("Use {app}’s Copy"),
+                        None => "Download".into(),
+                    }),
+                    // Short, so the model's name keeps its line.
+                    status: queued.then(|| match app {
+                        Some(app) => format!("From {app}"),
+                        None => "Queued".into(),
+                    }),
+                    disabled: cloud,
+                    ..row(&model.id, &model.name, &facts)
+                }
+            });
+            // Powermove Cloud first: Recommended, its line, and on Free its
+            // plan to buy beside it (Aerolite: the plan's name).
+            let powermove = Choice {
+                badge: Some("Recommended".into()),
+                pill: match &choices.aero {
+                    AeroPlan::On(_) => None,
+                    _ => Some("Buy Aerolite".into()),
+                },
+                status: match &choices.aero {
+                    AeroPlan::On(plan) => Some(plan.clone()),
+                    _ => None,
+                },
+                ..row(
+                    SPEECH_CLOUD_ROW,
+                    pm_transcribe::cloud::POWERMOVE_NAME,
+                    pm_builtins::speech::CLOUD_LINE,
+                )
+            };
+            let rows: Vec<Choice> = std::iter::once(powermove).chain(models).collect();
             let aligner =
                 pm_transcribe::store::format_bytes(pm_transcribe::store::aligner().size());
-            let note = (!choices.speech.is_empty()).then(|| {
+            let note = (!cloud && !choices.speech.is_empty()).then(|| {
                 if choices.speech.iter().all(|id| found(id).is_some()) {
                     format!("Ready when Powermove opens. The Word Timing Aligner ({aligner}) downloads after it.")
                 } else {
@@ -1526,7 +1587,12 @@ pub(crate) fn step_frame(
                 back: Some("Back to Agent Choice".into()),
                 title: "Speech to text".into(),
                 outline: Some(steps_outline(Some(3))),
-                line: "Transcribe speech for captions, on this Mac.".into(),
+                line: "Transcribe speech for captions and editing.".into(),
+                segments: Some(pm_shell::welcome::Segments {
+                    label: "Transcribe with".into(),
+                    options: vec![("cloud".into(), "Cloud".into()), ("local".into(), "Local".into())],
+                    chosen: choices.speech_segment().into(),
+                }),
                 choices: rows,
                 note,
                 // The model row shows its download, not a selection.
@@ -2473,10 +2539,22 @@ impl Library {
                 .flatten()
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect();
-            if !speech.is_empty() {
+            let source = match choices["speechSource"].as_str() {
+                Some("cloud") => Some(pm_transcribe::store::Source::Powermove),
+                Some("local") => Some(pm_transcribe::store::Source::Local),
+                _ => None,
+            };
+            if !speech.is_empty() || source.is_some() {
                 crate::transcription::install(&self.plan.profile);
                 if let Some(store) = crate::transcription::store() {
-                    store.download_in_turn(speech);
+                    if let Some(source) = source
+                        && let Err(e) = store.set_source(source)
+                    {
+                        eprintln!("[onboarding] the speech choice wasn’t saved: {e}");
+                    }
+                    if !speech.is_empty() {
+                        store.download_in_turn(speech);
+                    }
                 }
             }
         }
@@ -2822,10 +2900,13 @@ mod step_frame_tests {
             None,
             None,
         );
-        let ids: Vec<_> = frame.choices.iter().map(|c| c.id.as_str()).collect();
+        // Powermove Cloud's row leads; the models follow.
+        assert_eq!(frame.choices[0].id, SPEECH_CLOUD_ROW);
+        let models = &frame.choices[1..];
+        let ids: Vec<_> = models.iter().map(|c| c.id.as_str()).collect();
         let want: Vec<_> = catalog.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, want);
-        for (row, model) in frame.choices.iter().zip(&catalog) {
+        for (row, model) in models.iter().zip(&catalog) {
             assert_eq!(row.label, model.name);
             assert_eq!(row.badge.is_some(), model.recommended, "{}", model.id);
             assert_eq!(row.pill.as_deref(), Some("Download"));
@@ -2844,8 +2925,7 @@ mod step_frame_tests {
         // Parakeet Ultra (the default) first, then Parakeet Unified EN, both
         // tagged; Nemotron and Cohere Transcribe (it smooths over fillers) not.
         assert_eq!(ids[..2], ["parakeet-ultra", "parakeet-unified-en-0.6b"]);
-        let tagged: Vec<_> = frame
-            .choices
+        let tagged: Vec<_> = models
             .iter()
             .filter(|c| c.badge.is_some())
             .map(|c| c.label.as_str())
@@ -2856,6 +2936,40 @@ mod step_frame_tests {
         );
         assert_eq!(frame.note, None);
     }
+    /// Cloud | Local: Free starts on Local with the list in use and Cloud
+    /// Recommended with Buy Aerolite beside it; Aerolite starts on Cloud with
+    /// the list greyed out. A pick is kept, and only a pick is saved.
+    #[test]
+    fn the_speech_step_switches_cloud_and_local_by_plan() {
+        let none = Default::default();
+        let offer = AeroPlan::Offer {
+            id: "aerolite".into(),
+            name: "Aerolite".into(),
+            price: "$9.99".into(),
+            credits: "1,000".into(),
+        };
+        let free = Choices { aero: offer.clone(), ..Choices::default() };
+        let frame = step_frame(Onboard::Transcription, &free, &none, Some("jude@example.com"), None);
+        let segments = frame.segments.as_ref().unwrap();
+        assert_eq!(segments.chosen, "local");
+        assert_eq!(segments.options, [("cloud".to_owned(), "Cloud".to_owned()), ("local".to_owned(), "Local".to_owned())]);
+        let cloud = &frame.choices[0];
+        assert_eq!((cloud.label.as_str(), cloud.badge.as_deref()), ("Powermove Cloud", Some("Recommended")));
+        assert_eq!(cloud.detail.as_deref(), Some("Most accurate. Uses your Aerolite credits."));
+        assert_eq!(cloud.pill.as_deref(), Some("Buy Aerolite"));
+        assert!(frame.choices[1..].iter().all(|c| !c.disabled));
+        let aerolite = Choices { aero: AeroPlan::On("Aerolite".into()), ..Choices::default() };
+        let frame = step_frame(Onboard::Transcription, &aerolite, &none, Some("jude@example.com"), None);
+        assert_eq!(frame.segments.as_ref().unwrap().chosen, "cloud");
+        assert_eq!(frame.choices[0].pill, None);
+        assert_eq!(frame.choices[0].status.as_deref(), Some("Aerolite"));
+        assert!(frame.choices[1..].iter().all(|c| c.disabled && c.badge.is_none()));
+        // The person's pick wins over the plan.
+        let picked = Choices { speech_source: Some("local".into()), ..aerolite };
+        let frame = step_frame(Onboard::Transcription, &picked, &none, None, None);
+        assert_eq!(frame.segments.as_ref().unwrap().chosen, "local");
+        assert!(frame.choices[1..].iter().all(|c| !c.disabled));
+    }
     /// Download queues a model behind any asked for before it; its row then
     /// says so, the others keep Download, and a press on a queued row takes
     /// it back.
@@ -2864,7 +2978,7 @@ mod step_frame_tests {
         let mut choices = Choices::default();
         let none = Default::default();
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let (first, second) = (frame.choices[0].id.clone(), frame.choices[6].id.clone());
+        let (first, second) = (frame.choices[1].id.clone(), frame.choices[7].id.clone());
         choices.speech = vec![second.clone(), first.clone()];
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
         for row in &frame.choices {
@@ -2896,7 +3010,7 @@ mod step_frame_tests {
         choices.found = std::sync::Arc::new(std::sync::OnceLock::from(found));
         let none = Default::default();
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let parakeet = &frame.choices[1];
+        let parakeet = &frame.choices[2];
         assert_eq!(parakeet.id, "parakeet-unified-en-0.6b");
         assert_eq!(parakeet.pill.as_deref(), Some("Use Handy’s Copy"));
         let detail = parakeet.detail.as_deref().unwrap();
@@ -2904,13 +3018,13 @@ mod step_frame_tests {
         let pills: Vec<_> = frame
             .choices
             .iter()
-            .filter(|c| c.id != parakeet.id)
+            .filter(|c| c.id != parakeet.id && c.id != SPEECH_CLOUD_ROW)
             .map(|c| c.pill.as_deref())
             .collect();
         assert!(pills.iter().all(|p| *p == Some("Download")), "{pills:?}");
         choices.speech = vec!["parakeet-unified-en-0.6b".into()];
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        assert_eq!(frame.choices[1].status.as_deref(), Some("From Handy"));
+        assert_eq!(frame.choices[2].status.as_deref(), Some("From Handy"));
         assert_eq!(
             frame.note.as_deref(),
             Some(
@@ -2919,7 +3033,7 @@ mod step_frame_tests {
         );
         choices.speech.push("cohere-transcribe-03-2026".into());
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        assert_eq!(frame.choices[2].status.as_deref(), Some("Queued"));
+        assert_eq!(frame.choices[3].status.as_deref(), Some("Queued"));
         assert_eq!(
             frame.note.as_deref(),
             Some(

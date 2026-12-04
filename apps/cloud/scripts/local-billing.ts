@@ -44,6 +44,9 @@ const billingVars: Record<string, string> = {
   ANTHROPIC_API_KEY: 'local-simulator',
   AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`,
   AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
+  // Powermove Cloud transcription against the simulator's Scribe stand-in.
+  ELEVENLABS_API_KEY: 'local-simulator',
+  ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,
 };
 const setup = await run(['bun', 'scripts/stripe-setup.ts'], { STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_API_BASE: stripe.url });
 process.stdout.write(setup);

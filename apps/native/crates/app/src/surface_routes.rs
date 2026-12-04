@@ -201,6 +201,8 @@ impl Controller {
             "cloudPortal" => crate::cloud::manage_billing(cx),
             "cloudCheckoutCancel" => crate::cloud::cancel_checkout(cx),
             "cloudExtraUsage" => crate::cloud::add_extra_usage(cx),
+            // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
+            "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),
             "cloudBilling" => crate::cloud::refresh_billing(cx),
             command if command.starts_with("cloudCheckout.") => {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();

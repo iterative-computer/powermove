@@ -135,6 +135,9 @@ pub struct Billing {
     pub extra: Option<Extra>,
     /// None when extra usage isn't sold (or before it shipped).
     pub extra_pack: Option<ExtraPack>,
+    /// This period's credits that transcription used (Powermove Cloud), out
+    /// of `used`: the rest is inference. Zero from a backend before it.
+    pub transcription: u64,
 }
 /// What `GET /v2/billing` said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +470,7 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
         plans,
         extra,
         extra_pack,
+        transcription: value["usage"]["transcription"].as_u64().unwrap_or(0),
     }))
 }
 /// `YYYY-MM-DD`.
@@ -1187,6 +1191,7 @@ mod tests {
             plans: vec![],
             extra: None,
             extra_pack: None,
+            transcription: 0,
         };
         assert_eq!(billing(0, 0).low_credits(), None);
         assert_eq!(billing(1000, 1000).low_credits(), None);

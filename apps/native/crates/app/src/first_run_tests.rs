@@ -1624,7 +1624,8 @@ fn chosen_speech_models_download_in_the_order_asked() {
     flow.action("not_now");
     flow.action("continue");
     titled(&flow.frame(), "Speech to text");
-    let ids: Vec<String> = flow.frame().choices.iter().map(|c| c.id.clone()).collect();
+    // The models, after Powermove Cloud's row (Free: Local is chosen).
+    let ids: Vec<String> = flow.frame().choices.iter().skip(1).map(|c| c.id.clone()).collect();
     flow.action(&format!("pill:{}", ids[6]));
     flow.action(&format!("pill:{}", ids[0]));
     flow.action(&format!("pill:{}", ids[2]));
@@ -1642,12 +1643,17 @@ fn chosen_speech_models_download_in_the_order_asked() {
         .map(|c| c.id.clone())
         .collect();
     assert_eq!(queued, [ids[0].clone(), ids[6].clone()]);
+    // Cloud, then Local again: the pick is kept and saved.
+    flow.action("segment:cloud");
+    assert_eq!(flow.frame().segments.unwrap().chosen, "cloud");
+    flow.action("segment:local");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert_eq!(choices["speechModels"], json!([ids[6], ids[0]]));
+    assert_eq!(choices["speechSource"], "local");
 }
 /// Aero runs on the Powermove account: its Connect on the agent step goes
 /// back to the account step's sign-in, never to a ChatGPT sign-in.
@@ -2133,5 +2139,5 @@ fn onboarding_finds_a_model_hex_keeps_under_its_home() {
     );
     let none = Default::default();
     let frame = step_frame(Onboard::Transcription, &flow.choices, &none, None, None);
-    assert_eq!(frame.choices[0].pill.as_deref(), Some("Use Hex’s Copy"));
+    assert_eq!(frame.choices[1].pill.as_deref(), Some("Use Hex’s Copy"));
 }
