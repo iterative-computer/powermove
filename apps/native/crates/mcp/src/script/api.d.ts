@@ -853,6 +853,8 @@ interface Join {
   edgeInWord: { out: string | null; in: string | null };
   /** The words the cut removes (the same media skipped forward): listening calls one it still hears `left:<word>`. */
   gone?: string[];
+  /** words inside the recorded cut that it doesn't name: the edit keeps them, so the join is heard missing them (`listen.verdict` missing:<word>) until the cut is adjusted off them */
+  owed?: string[];
   /** Seconds from the picture cut to the first word (video clips). */
   voiceIn: Seconds | null;
   /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
