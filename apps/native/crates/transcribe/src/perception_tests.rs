@@ -1345,3 +1345,36 @@ fn word_edges_reach_out_to_their_own_sound() {
     assert!(edges_on_sound(&mut kept, &levels, None, &|i| i == 0).is_empty());
     assert_eq!(kept[0].end, 1.38);
 }
+
+/// w258, the five-tips take: a list says a new item each time ("1 million
+/// views, 6 million views") and is no restart; a phrase begun again and
+/// dropped, then redone after a reset ("150,000 views. 150,000… Okay.
+/// 150,000 views,") is a retake, the last saying the one to keep.
+#[test]
+fn a_list_is_no_restart_and_a_phrase_redone_after_a_reset_is_a_retake() {
+    let said = [
+        ("150,000", 7.5, 8.3), ("views.", 8.3, 8.7), ("150,000", 8.7, 8.86), ("Okay.", 10.67, 11.16),
+        ("150,000", 11.48, 12.02), ("views,", 12.02, 12.3), ("1", 12.32, 12.46), ("million", 12.46, 12.88), ("views,", 12.88, 13.02),
+        ("6", 13.02, 13.3), ("million", 13.3, 13.7), ("views,", 13.7, 14.0), ("60,000", 14.1, 14.6), ("likes.", 14.6, 15.0),
+    ];
+    let words: Vec<Word> = said.iter().map(|(t, a, b)| w(t, *a, *b)).collect();
+    let levels = Levels::from_pcm(&sound(16., &[(7., 15.5, "voice")]), RATE);
+    let groups = retakes(&words, &levels);
+    assert!(
+        groups.iter().all(|g| !g.phrase.contains("million")),
+        "a list of items is no restart: {groups:#?}"
+    );
+    let g = groups
+        .iter()
+        .find(|g| g.phrase.starts_with("150,000 views"))
+        .unwrap_or_else(|| panic!("the redone take: {groups:#?}"));
+    assert_eq!(g.kind, "restart", "{g:#?}");
+    assert_eq!(g.confidence, "high", "{g:#?}");
+    assert_eq!(g.deliveries.last().unwrap().start, 11.48, "{g:#?}");
+    // A real restart is still one.
+    let again: Vec<Word> = [("we", 0.0, 0.2), ("were", 0.2, 0.4), ("in", 0.4, 0.5), ("the,", 0.5, 0.7), ("we", 1.2, 1.4), ("were", 1.4, 1.6), ("in", 1.6, 1.7), ("the", 1.7, 1.8), ("city.", 1.8, 2.2)]
+        .iter()
+        .map(|(t, a, b)| w(t, *a, *b))
+        .collect();
+    assert!(retakes(&again, &levels).iter().any(|g| g.kind == "restart"));
+}
