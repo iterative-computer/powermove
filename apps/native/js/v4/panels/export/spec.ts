@@ -162,6 +162,7 @@ export const dynamicRanges = [
 ];
 export const qualities = [
   { v: "draft", label: "Draft · 4 Mbps" },
+  { v: "social", label: "Social · 8 Mbps" },
   { v: "high", label: "High · 16 Mbps" },
   { v: "max", label: "Max · 40 Mbps" },
 ];

@@ -78,6 +78,7 @@ mod agent_speech;
 mod captions_generate;
 mod captions_seen;
 mod verified;
+mod intent;
 mod faces;
 mod insets;
 mod overlays;

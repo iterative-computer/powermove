@@ -34,7 +34,7 @@ const CONTEXT: f64 = 0.3;
 /// in it and [`HEARING`]), kept in the profile's media cache so the same
 /// audio gets the same verdict in every review and every session (w233: joins
 /// nobody touched flipped clean and clipped between reviews).
-const HEARING: &str = "listen-6";
+const HEARING: &str = "listen-7";
 /// Words heard this near the composition's start (seconds) have little sound
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
@@ -51,9 +51,12 @@ struct Played {
     path: PathBuf,
     source: (f64, f64),
 }
+/// Only the words the edit means to play: a word a recorded cut removes is
+/// never expected, wherever the cut's edge sits in it (w261).
 fn played(
     pieces: &[Piece],
     words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    intent: &crate::intent::Intent,
 ) -> Vec<Played> {
     let mut out: Vec<Played> = vec![];
     for piece in pieces {
@@ -63,7 +66,7 @@ fn played(
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
         for w in reading.words.iter().filter(|w| p::spoken(w)) {
-            if w.end <= s0 || w.start >= s1 {
+            if w.end <= s0 || w.start >= s1 || intent.removes(piece.path, w) {
                 continue;
             }
             let (a, b) = (w.start.max(s0), w.end.min(s1));
@@ -210,13 +213,14 @@ pub fn joins(
     duration: f64,
     pieces: &[Piece],
     words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    intent: &crate::intent::Intent,
     joins: &mut [Value],
 ) -> Value {
     let started = Instant::now();
     if joins.is_empty() {
         return json!({"joins": 0, "ms": 0});
     }
-    let played = played(pieces, words);
+    let played = played(pieces, words, intent);
     // Every join of the composition (a piece of a media meeting another that
     // skips its source), whether or not it is listened to now.
     let mut cuts_at: Vec<f64> = vec![];
@@ -297,6 +301,7 @@ pub fn joins(
                 h.update(&ms(w.said.kept));
             }
             h.update(join["gone"].to_string().as_bytes());
+            h.update(join["owed"].to_string().as_bytes());
             h.update(join["audio"]["breaths"].to_string().as_bytes());
             h.update(join["audio"]["clicks"].to_string().as_bytes());
             h.finalize().to_hex()[..32].to_owned()
@@ -486,10 +491,15 @@ pub fn joins(
                     // The text judge (w257): both ears' words set against
                     // every word the edit keeps, in order, by their letters;
                     // the read's times only break ties between repeats.
-                    let meant: Vec<pm_transcribe::verify::Meant> = played
+                    // The words the cut took without naming them are meant
+                    // too, at the join: not hearing them is a word lost.
+                    let mut meant: Vec<pm_transcribe::verify::Meant> = played
                         .iter()
                         .map(|w| pm_transcribe::verify::Meant { text: w.said.text.clone(), at: w.said.start - a })
                         .collect();
+                    let owed = join["owed"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    let place = meant.partition_point(|m| m.at < at - 1e-4);
+                    meant.splice(place..place, owed.map(|t| pm_transcribe::verify::Meant { text: t.to_owned(), at }));
                     v["text"] = l::by_text(&meant, &heard, &second, at);
                     // A word both ears pass over is held to its letters too
                     // (the listener's test): forced onto this window's
@@ -536,7 +546,9 @@ pub fn joins(
         // A join cut at a dip or on the same word sits in sound by design:
         // the levels don't judge it.
         // (A fade over another voice, `overlap`, is no dip: levels judge it.)
-        let tight = join["tight"].is_object() && join["tight"]["overlap"] != true;
+        // A run-in cut (a filler cut where it runs into a kept word) sits in
+        // sound by design too: the ears judge it.
+        let tight = join["tight"].is_object() && (join["tight"]["overlap"] != true || join["tight"]["runIn"] == true);
         let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
         let (out_w, in_w) = (edge("out"), edge("in"));
         let doubled = join["doubled"].as_str().map(str::to_owned);
@@ -595,6 +607,22 @@ pub fn joins(
                 v["nearStart"] = json!(format!("{} s from the composition's start: the ear hears little before it", r2(w.said.start)));
             }
         }
+        // A word inside the cut's span that the cut doesn't name is a word
+        // the edit keeps whose sound the cut took (w261: "the earth. flew
+        // F-22s" graded clean while the join's own lists had "I" gone): lost
+        // by construction, whatever the ears made of the join.
+        let owed: Vec<&str> = join["owed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let (one, judges) = match owed.first() {
+            Some(w) if !one.starts_with("missing:") && !one.starts_with("clipped:") => {
+                let mut j = judges;
+                j["owed"] = json!(owed);
+                j["agree"] = json!(false);
+                j["why"] = json!(format!("the cut takes “{}”, which it doesn't name: the edit keeps it, and its sound is cut", owed.join(" ")));
+                v["confidence"] = json!(1.0);
+                (format!("missing:{w}"), j)
+            }
+            _ => (one, judges),
+        };
         v["verdict"] = json!(one);
         v["judges"] = judges;
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();

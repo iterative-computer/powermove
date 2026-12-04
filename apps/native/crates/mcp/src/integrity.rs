@@ -12,6 +12,11 @@
 //!
 //! Only what the edit changed is judged: a gap or overlap the composition
 //! already had is the person's, and stays.
+//!
+//! Clips that meet meet exactly (w261): two pieces a fraction of a frame
+//! apart (0.2 µs, from times summed in seconds) let a frame fall between
+//! them, a black frame in the export. A join the edit leaves under a frame
+//! apart but not touching is broken too.
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -48,7 +53,7 @@ fn clips(doc: &Value) -> Vec<Clip> {
             let asset = l["d"]["asset"].as_str().filter(|a| !a.is_empty())?;
             let from = l["from"].as_f64()?;
             let end = from + l["dur"].as_f64()?;
-            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false;
+            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false || l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
             let audible = !muted && (kind == "audio" || l["d"]["embeddedAudio"] == true);
             let edge = |transition: &str, keys: [&str; 2]| -> f64 {
                 let t = scalar(&l[transition]["dur"]).unwrap_or(0.);
@@ -72,6 +77,9 @@ fn clips(doc: &Value) -> Vec<Clip> {
 /// whole. `placed` are the layers the edit set out to place (their joins
 /// and overlaps are the edit's purpose); `fps` sets the tolerance (under
 /// half a frame is the same time).
+/// Times this close (seconds) are one time: float noise in sums of frames.
+const SAME_TIME: f64 = 1e-9;
+
 pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64) -> Vec<String> {
     let tol = 0.5 / fps.max(1.) + 1e-4;
     let was = clips(before);
@@ -136,6 +144,35 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
                         r(at)
                     ),
                 });
+            }
+        }
+    }
+    // Sub-frame gaps: two clips of one kind that end and start within half a
+    // frame of each other but don't touch, with nothing of their kind
+    // playing between, unless the composition had that gap already.
+    let gap_between = |list: &[Clip], a: &Clip, b: &Clip| -> Option<f64> {
+        let gap = b.from - a.end;
+        let covered = list.iter().any(|o| o.id != a.id && o.id != b.id && o.kind == a.kind && o.from <= a.end && o.end >= b.from);
+        (a.kind == b.kind && gap > SAME_TIME && gap <= tol && !covered).then_some(gap)
+    };
+    for a in &now {
+        for b in &now {
+            if a.id == b.id || placed.contains(&a.id) || placed.contains(&b.id) {
+                continue;
+            }
+            let Some(gap) = gap_between(&now, a, b) else { continue };
+            let had = match (find(&was, &a.id), find(&was, &b.id)) {
+                (Some(i), Some(j)) => gap_between(&was, &was[i], &was[j]).is_some_and(|g| (g - gap).abs() <= SAME_TIME),
+                _ => false,
+            };
+            if !had && reported.insert((a.id.clone(), b.id.clone())) {
+                out.push(format!(
+                    "{} ends {} µs before {} starts at {} s: a frame can fall between them (clips that meet start where the other ends, on the frame)",
+                    a.id,
+                    (gap * 1e6 * 1000.).round() / 1000.,
+                    b.id,
+                    r(b.from)
+                ));
             }
         }
     }
@@ -288,6 +325,19 @@ mod tests {
         let placed: HashSet<String> = ["Lb".to_owned()].into();
         assert!(broken(&before, &moved, &placed, 30.).is_empty());
         assert!(!broken(&before, &moved, &HashSet::new(), 30.).is_empty());
+    }
+
+    #[test]
+    fn a_sub_frame_gap_the_edit_leaves_is_broken_and_an_old_one_stays() {
+        // The ayers pieces: 2e-7 s apart after a ripple.
+        let before = json!({"layers": [clip("La", 0., 26.62662662662663), clip("Lb", 26.62662662662663, 2.)]});
+        let drift = json!({"layers": [clip("La", 0., 26.62662662662663), clip("Lb", 26.62662682749416, 2.)]});
+        let found = broken(&before, &drift, &HashSet::new(), 29.97);
+        assert!(found.iter().any(|f| f.contains("µs before Lb")), "{found:?}");
+        assert!(broken(&drift, &drift, &HashSet::new(), 29.97).is_empty());
+        // Frames summed in seconds meet within float noise: not a gap.
+        let exact = json!({"layers": [clip("La", 0., 1001. / 30000. * 798.), clip("Lb", 798. * 1001. / 30000. + 1e-13, 2.)]});
+        assert!(broken(&before, &exact, &HashSet::new(), 29.97).is_empty());
     }
 
     #[test]

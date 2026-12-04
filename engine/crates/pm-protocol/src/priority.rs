@@ -451,6 +451,8 @@ pub enum AlphaOutput {
 #[serde(rename_all = "camelCase")]
 pub enum QualityTier {
     Draft,
+    /// A post for social video (w261): 8 Mbps, plenty for 1080p.
+    Social,
     High,
     Max,
 }
@@ -459,6 +461,7 @@ impl QualityTier {
     pub const fn bitrate_mbps(self) -> u32 {
         match self {
             QualityTier::Draft => 4,
+            QualityTier::Social => 8,
             QualityTier::High => 16,
             QualityTier::Max => 40,
         }
@@ -1150,6 +1153,7 @@ mod tests {
             "images use image tags"
         );
         assert_eq!(QualityTier::Max.bitrate_mbps(), 40);
+        assert_eq!(QualityTier::Social.bitrate_mbps(), 8);
     }
 
     #[test]
