@@ -2887,8 +2887,14 @@ impl Properties {
             .get("d")
             .map(|d| member(d, "style"))
             .unwrap_or_default();
-        let style =
+        let mut style =
             serde_json::to_value(pm_captions::normalize_caption_style(&style)).unwrap_or_default();
+        // The style stores no shadow or backplate while they are off.
+        for key in pm_captions::PROTECTION_KEYS {
+            if style[key].is_null() {
+                style[key] = json!(0);
+            }
+        }
         let locked = !model.editable(layer);
         let mut groups: Vec<(&str, &str, Vec<Value>)> = vec![
             ("captions", "Captions", vec![]),
@@ -3008,6 +3014,10 @@ impl Properties {
                 .2
                 .push(row(self, "boxRadius", "Corner Radius", radius));
         }
+        let shadow = number(self, "shadow", "px", 0., Some(200.), 1.);
+        groups[1].2.push(row(self, "shadow", "Shadow", shadow));
+        let plate = number(self, "backplate", "%", 0., Some(100.), 1.);
+        groups[1].2.push(row(self, "backplate", "Backplate", plate));
         groups[2].2.push(row(
             self,
             "placement",
