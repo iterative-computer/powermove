@@ -491,6 +491,32 @@ pub fn joins(
                         .map(|w| pm_transcribe::verify::Meant { text: w.said.text.clone(), at: w.said.start - a })
                         .collect();
                     v["text"] = l::by_text(&meant, &heard, &second, at);
+                    // A word both ears pass over is held to its letters too
+                    // (the listener's test): forced onto this window's
+                    // sound, against the same word in its own recording.
+                    // Letters that fit nearly as well are in the sound (a
+                    // name, a quieter voice): unsure, not the verdict.
+                    let lost = v["text"]["verdict"].as_str().is_some_and(|t| ["clipped:", "missing:", "garbled"].iter().any(|k| t.starts_with(k)));
+                    let said: Vec<String> = v["text"]["ear"]["meant"].as_str().unwrap_or("").split_whitespace().map(p::token).collect();
+                    if lost && let Some(aligner) = &aligner {
+                        let near = |i: usize| (expected[i].start.max(at) - expected[i].end.min(at)).max(0.);
+                        let mut held = vec![];
+                        for word in &said {
+                            let Some(i) = (0..expected.len()).filter(|&i| p::token(&expected[i].text) == *word).min_by(|&x, &y| near(x).total_cmp(&near(y))) else { continue };
+                            let Some(fit) = fits.get(i).copied().flatten() else { continue };
+                            let w = here[i];
+                            let Some(pcm) = crate::dialogue::pcm(&w.path, (w.source.0 - CONTEXT).max(0.), w.source.1 + CONTEXT) else { continue };
+                            if let Some(own) = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0] {
+                                held.push((word.clone(), fit.score, own.score));
+                            }
+                        }
+                        if !held.is_empty() && held.iter().all(|(_, here, own)| *here >= own - l::DROP) {
+                            let t = v["text"]["verdict"].clone();
+                            v["text"]["unsure"] = t;
+                            v["text"]["verdict"] = json!("clean");
+                            v["text"]["letters"] = json!(held.iter().map(|(w, h, o)| json!({"word": w, "here": (f64::from(*h) * 100.).round() / 100., "recording": (f64::from(*o) * 100.).round() / 100.})).collect::<Vec<_>>());
+                        }
+                    }
                 }
                 v["discontinuity"] = l::discontinuity(&sound[k], at);
                 if std::fs::create_dir_all(&store).is_ok() {

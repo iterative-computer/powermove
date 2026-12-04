@@ -49,6 +49,9 @@ pub struct Mismatch {
     /// The meant words and what was heard instead.
     pub said: String,
     pub instead: String,
+    /// The meant word heard only in part, when one is (a clipped word in a
+    /// run that disagrees as a whole).
+    pub clipped: Option<usize>,
     /// At the first or last word the recording holds (a window's edge,
     /// where a word may be cut by the window, not the edit).
     pub edge: bool,
@@ -117,10 +120,35 @@ struct Token {
     at: f64,
     end: f64,
 }
+/// Informal spellings a speech model writes for the words a script spells
+/// out ("gonna" for "going to"): compared as the words they stand for.
+const INFORMAL: &[(&str, &[&str])] = &[
+    ("gonna", &["going", "to"]),
+    ("wanna", &["want", "to"]),
+    ("gotta", &["got", "to"]),
+    ("kinda", &["kind", "of"]),
+    ("sorta", &["sort", "of"]),
+    ("lemme", &["let", "me"]),
+    ("gimme", &["give", "me"]),
+    ("dunno", &["don't", "know"]),
+    ("cause", &["because"]),
+    ("cuz", &["because"]),
+    ("alright", &["all", "right"]),
+];
+/// A word's spoken tokens, informal spellings spelled out.
+fn said(text: &str) -> Vec<String> {
+    spoken(text)
+        .into_iter()
+        .flat_map(|t| match INFORMAL.iter().find(|(w, _)| *w == t) {
+            Some((_, full)) => full.iter().map(|s| (*s).to_owned()).collect(),
+            None => vec![t],
+        })
+        .collect()
+}
 fn tokens_of_meant(meant: &[Meant]) -> Vec<Token> {
     let mut out = vec![];
     for (i, m) in meant.iter().enumerate() {
-        for t in spoken(&m.text) {
+        for t in said(&m.text) {
             out.push(Token { text: t, word: i, at: m.at, end: m.at });
         }
     }
@@ -129,10 +157,10 @@ fn tokens_of_meant(meant: &[Meant]) -> Vec<Token> {
 fn tokens_of_heard(heard: &[Word]) -> Vec<Token> {
     let mut out = vec![];
     for (i, w) in heard.iter().enumerate() {
-        let said = spoken(&w.text);
-        let n = said.len().max(1) as f64;
+        let words = said(&w.text);
+        let n = words.len().max(1) as f64;
         let step = (w.end - w.start).max(0.) / n;
-        for (k, t) in said.into_iter().enumerate() {
+        for (k, t) in words.into_iter().enumerate() {
             let at = w.start + step * k as f64;
             out.push(Token { text: t, word: i, at, end: at + step });
         }
@@ -299,7 +327,8 @@ pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> 
         heard_tokens.dedup();
         let mut heard_words: Vec<usize> = heard_tokens.iter().map(|&t| h[t].word).collect();
         heard_words.dedup();
-        let partial = meant_words.iter().any(|&x| matched_in[x] > 0);
+        let clipped = meant_words.iter().copied().find(|&x| matched_in[x] > 0);
+        let partial = clipped.is_some();
         // Heard twice: an extra word the same as the meant word beside it.
         let beside: Vec<usize> = [ops[..k].iter().rev().find_map(|o| word_of(o.1)), ops[end + 1..].iter().find_map(|o| word_of(o.1))]
             .into_iter()
@@ -350,6 +379,7 @@ pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> 
             end: finish,
             said,
             instead,
+            clipped,
             edge,
         });
         k = end + 1;
@@ -405,6 +435,9 @@ mod tests {
         assert_eq!(d.mismatches[0].kind, Kind::Garbled);
         // A hesitation the edit kept unwritten costs nothing.
         let d = diff(&meant("so we went", 0.), &heard("so um we went", 0.), false);
+        assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
+        // An informal spelling is the words it stands for.
+        let d = diff(&meant("we are going to win", 0.), &heard("we are gonna win", 0.), false);
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
     }
     #[test]

@@ -528,7 +528,7 @@ pub fn by_text(meant: &[crate::verify::Meant], ear: &[Word], second: &[Word], at
     let verdict_of = |m: &Mismatch| -> String {
         let first_word = |text: &str| text.split_whitespace().next().unwrap_or("").to_owned();
         match m.kind {
-            Kind::Clipped => format!("clipped:{}", first_word(&m.said)),
+            Kind::Clipped => format!("clipped:{}", m.clipped.and_then(|k| meant.get(k)).map_or_else(|| first_word(&m.said), |w| w.text.trim().to_owned())),
             Kind::Missing => format!("missing:{}", first_word(&m.said)),
             Kind::Garbled => "garbled".to_owned(),
             Kind::Doubled => format!("doubled:{}", first_word(&m.instead)),
@@ -688,6 +688,9 @@ mod tests {
         let late = heard_words("editing 150,000 views one billion", 0.);
         assert_eq!(by_text(&all, &late, &late, 0.3)["verdict"], "clean");
         // Doubled at the cut, and a word the cut removes still playing.
+        // The clipped word is named, not the first of the run.
+        let run = heard_words("of editors 80,000 views one million", 0.);
+        assert_eq!(by_text(&all, &run, &heard_words("of editor ty thousand views one milion", 0.), 0.6)["verdict"], "clipped:150,000");
         let both = heard_words("of editing editing 150,000 views", 0.);
         assert_eq!(by_text(&all, &both, &both, 0.45)["verdict"], "doubled:editing");
         let left = heard_words("of editing okay 150,000 views", 0.);

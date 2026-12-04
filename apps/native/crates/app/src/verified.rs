@@ -49,7 +49,12 @@ pub struct Cue {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub meant: Vec<Meant>,
+    /// Where each meant word comes from: its media and source seconds.
+    pub sources: Vec<(PathBuf, f64, f64)>,
     pub joins: Vec<f64>,
+    /// Words the read has across a join's edge (the cut inside them), by
+    /// join: named in a finding there.
+    pub cut_words: Vec<(f64, String)>,
     pub cues: Vec<Cue>,
     pub duration: f64,
     /// Media whose words aren't read yet: the words can't be checked.
@@ -92,7 +97,7 @@ pub fn plan_of(
     end: f64,
 ) -> Plan {
     let mut plan = Plan { duration: (end - start).max(0.), ..Plan::default() };
-    let mut meant: Vec<Meant> = vec![];
+    let mut meant: Vec<(Meant, (PathBuf, f64, f64))> = vec![];
     for (path, c) in pieces {
         let Some(reading) = words.get(path) else {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -113,14 +118,14 @@ pub fn plan_of(
             }
             let text = w.text.trim().to_owned();
             // A picture and its separated sound play the same words once.
-            if meant.iter().any(|m| (m.at - (at - start)).abs() < 0.02 && m.text == text) {
+            if meant.iter().any(|(m, _)| (m.at - (at - start)).abs() < 0.02 && m.text == text) {
                 continue;
             }
-            meant.push(Meant { text, at: at - start });
+            meant.push((Meant { text, at: at - start }, (path.clone(), w.start, w.end)));
         }
     }
-    meant.sort_by(|a, b| a.at.total_cmp(&b.at));
-    plan.meant = meant;
+    meant.sort_by(|a, b| a.0.at.total_cmp(&b.0.at));
+    (plan.meant, plan.sources) = meant.into_iter().unzip();
     // Joins: where a piece ends and another starts inside the export, other
     // than the same media carrying straight on.
     for (pa, a) in pieces {
@@ -132,6 +137,15 @@ pub fn plan_of(
         let next = pieces.iter().any(|(_, b)| (b.from - at).abs() < 1e-3);
         if next && !through && !plan.joins.iter().any(|j| (j - (at - start)).abs() < 1e-3) {
             plan.joins.push(at - start);
+            // The read's words this join's edges cut inside.
+            let edges = [(pa, a.source(at))].into_iter().chain(pieces.iter().filter(|(_, b)| (b.from - at).abs() < 1e-3).map(|(pb, b)| (pb, b.trim)));
+            for (path, edge) in edges {
+                for w in words.get(path).into_iter().flat_map(|r| r.words.iter()) {
+                    if pm_transcribe::perception::spoken(w) && w.start + 0.05 < edge && edge < w.end - 0.05 {
+                        plan.cut_words.push((at - start, w.text.trim().to_owned()));
+                    }
+                }
+            }
         }
     }
     plan.joins.sort_by(f64::total_cmp);
@@ -202,7 +216,7 @@ fn quoted(m: &Mismatch) -> String {
         Kind::Missing => format!("“{}” is not heard", m.said),
         Kind::Clipped => format!("“{}” is clipped (heard “{}”)", m.said, m.instead),
         Kind::Garbled => format!("“{}” comes out as “{}”", m.said, m.instead),
-        Kind::Extra => format!("“{}” plays, a word the edit doesn't keep", m.instead),
+        Kind::Extra => format!("“{}” plays where the edit keeps no word (a word a cut meant to remove, or what is left of one)", m.instead),
         Kind::Doubled => format!("“{}” plays twice", m.instead),
     }
 }
@@ -266,6 +280,10 @@ pub fn judge_words(plan: &Plan, ear: &[Word], second: &[Word]) -> Value {
         if m.kind == Kind::Extra && m.instead.split_whitespace().all(pm_transcribe::perception::is_filler) {
             continue;
         }
+        // A hesitation the ears don't write is no word lost.
+        if matches!(m.kind, Kind::Missing | Kind::Clipped) && !m.said.is_empty() && m.said.split_whitespace().all(pm_transcribe::perception::is_filler) {
+            continue;
+        }
         let both = second.is_empty() || overlaps(m, &other);
         if !both {
             unsure += 1;
@@ -274,11 +292,16 @@ pub fn judge_words(plan: &Plan, ear: &[Word], second: &[Word]) -> Value {
         let join = plan.joins.iter().copied().find(|&j| m.start - AT_JOIN <= j && j <= m.end + AT_JOIN);
         let time = r2(m.start);
         let (rank, message) = match join {
-            Some(j) => ("blocking", format!("The file at {time:.2} s: {} at the join at {:.2} s.", quoted(m), r2(j))),
+            Some(j) => {
+                let inside: Vec<&str> = plan.cut_words.iter().filter(|(at, _)| (at - j).abs() < 1e-3).map(|(_, w)| w.as_str()).collect();
+                let edge = if inside.is_empty() { String::new() } else { format!(" The read has “{}” across that edge: the cut is inside it. Move the edge onto the quiet beside the word (pm.cuts.adjust), or restore the cut.", inside.join(" ")) };
+                ("blocking", format!("The file at {time:.2} s: {} at the join at {:.2} s.{edge}", quoted(m), r2(j)))
+            }
             None => ("listen", format!("The file at {time:.2} s: {}; no join is there, so it may be the read's word: listen.", quoted(m))),
         };
         findings.push(json!({"kind": format!("words-{}", serde_json::to_value(m.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()),
-            "rank": rank, "message": message, "time": time, "meant": m.said, "heard": m.instead, "join": join.map(r2)}));
+            "rank": rank, "message": message, "time": time, "meant": m.said, "heard": m.instead, "join": join.map(r2),
+            "words": m.meant, "span": [m.start, m.end]}));
     }
     let heard_text = ear.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
     json!({"checked": true, "meant": plan.meant.len(), "heard": ear.len(), "findings": findings, "unsure": unsure,
@@ -371,9 +394,17 @@ fn frame_plan(cues: &[Cue], fps: f64) -> Vec<(f64, Option<usize>, Vec<String>)> 
     let shown_at = |c: &Cue, t: f64| -> Vec<String> {
         c.words.iter().filter(|(_, at)| *at <= t - 0.1).flat_map(|(w, _)| crate::captions_seen::tokens(w)).collect()
     };
+    let letters = |words: &[String]| words.iter().map(|w| w.chars().count()).sum::<usize>();
     for (k, c) in cues.iter().enumerate() {
-        let first = c.words.first().map_or(c.start, |w| w.1).max(c.start);
-        let early = (first + 0.12).min(c.end - frame);
+        // Early: once a few letters show (text recognition passes over a
+        // lone "I" or "6").
+        let first = c
+            .words
+            .iter()
+            .map(|w| w.1.max(c.start) + 0.12)
+            .find(|&t| letters(&shown_at(c, t)) >= 4)
+            .unwrap_or(c.end);
+        let early = first.min(c.end - frame);
         let late = c.end - 1.5 * frame;
         for t in [early, late] {
             if t > c.start && !out.iter().any(|(x, _, _)| (x - t).abs() < frame) {
@@ -415,6 +446,10 @@ fn judge_frame(cues: &[Cue], at: f64, cue: Option<usize>, want: &[String], lines
         .collect();
     match cue {
         Some(k) => {
+            // A lone letter or digit is past what text recognition reads
+            // reliably: the longer words decide.
+            let long: Vec<&String> = want.iter().filter(|w| w.chars().count() >= 2).collect();
+            let want: Vec<&String> = if long.is_empty() { want.iter().collect() } else { long };
             let seen = want.iter().filter(|w| read.iter().any(|r| crate::captions_seen::same_word(w, r))).count();
             if seen == 0 || seen * 2 < want.len() {
                 return Some(json!({"kind": "caption-missing", "rank": "blocking", "time": time, "expected": cues[k].text, "read": said,
@@ -430,6 +465,49 @@ fn judge_frame(cues: &[Cue], at: f64, cue: Option<usize>, want: &[String], lines
         }
         None => (!ghost.is_empty()).then(|| json!({"kind": "caption-stale", "rank": "blocking", "time": time, "read": said,
             "message": format!("The file at {time:.2} s shows “{said}” between cues, where no caption should be.")})),
+    }
+}
+
+/// A blocking word finding the ears agree on is held to the letters too
+/// (the listener's test, w233): the meant words forced onto the file's
+/// sound there, against the same words in their own recording. Letters
+/// that fit nearly as well as in the recording are in the file (a quieter
+/// voice both ears pass over): worth a listen, not blocking.
+fn letters_heard(plan: &Plan, pcm: &[f32], f: &mut Value) {
+    use pm_transcribe::listen::DROP;
+    const RATE: f64 = 16_000.;
+    if f["rank"] != "blocking" || !matches!(f["kind"].as_str(), Some("words-missing" | "words-clipped" | "words-garbled")) {
+        return;
+    }
+    let idx: Vec<usize> = f["words"].as_array().into_iter().flatten().filter_map(|v| v.as_u64().map(|v| v as usize)).collect();
+    let (Some(&first), Some(&last)) = (idx.first(), idx.last()) else { return };
+    let Some(aligner) = crate::transcription::word_aligner() else { return };
+    // The words with two neighbours either side, so the forced alignment
+    // has the same anchors in the file and in the recording; only the
+    // words in question are scored.
+    let (lo, hi) = (first.saturating_sub(2), (last + 2).min(plan.meant.len() - 1));
+    let texts: Vec<&str> = (lo..=hi).map(|i| plan.meant[i].text.as_str()).collect();
+    let score = |fits: Vec<Option<align::LetterFit>>| -> Option<f32> {
+        let s: Vec<f32> = fits.into_iter().enumerate().filter(|(k, _)| (first..=last).contains(&(lo + k))).filter_map(|(_, x)| x).map(|x| x.score).collect();
+        (!s.is_empty()).then(|| s.iter().sum::<f32>() / s.len() as f32)
+    };
+    let span = f["span"].as_array().map(|a| (a[0].as_f64().unwrap_or(0.), a[1].as_f64().unwrap_or(0.))).unwrap_or((0., 0.));
+    let (a, b) = (span.0.min(plan.meant[lo].at) - 0.3, span.1.max(plan.meant[hi].at) + 0.6);
+    let (i, k) = (((a.max(0.)) * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+    if k <= i {
+        return;
+    }
+    let Some(in_file) = score(align::letter_fits(&aligner.emissions(&pcm[i..k]), &texts)) else { return };
+    let (Some(s0), Some(s1)) = (plan.sources.get(lo), plan.sources.get(hi)) else { return };
+    // Neighbours from another media (or far apart in the source) leave
+    // the recording's window to the words' own media.
+    let (s0, s1) = if s0.0 == s1.0 && s1.2 - s0.1 < 8. { (s0, s1) } else { (&plan.sources[first], &plan.sources[last]) };
+    let Some(own) = crate::dialogue::pcm(&s0.0, (s0.1 - 0.3).max(0.), s1.2 + 0.3) else { return };
+    let Some(recorded) = score(align::letter_fits(&aligner.emissions(&own), &texts)) else { return };
+    f["letters"] = json!({"file": (f64::from(in_file) * 100.).round() / 100., "recording": (f64::from(recorded) * 100.).round() / 100.});
+    if in_file >= recorded - DROP {
+        f["rank"] = json!("listen");
+        f["message"] = json!(format!("{} Both ears pass over it, but its letters are in the file's sound about as well as in its own recording (a quieter voice?): listen.", f["message"].as_str().unwrap_or("")));
     }
 }
 
@@ -457,11 +535,34 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
         }
         _ => heard_error = Some("the file has no sound to hear".into()),
     }
-    let words = match &heard_error {
+    let mut words = match &heard_error {
         Some(e) => json!({"checked": false, "why": format!("the file's sound couldn't be heard: {e}")}),
         None => judge_words(plan, &ear, &second),
     };
-    let mut caption_findings: Vec<Value> = if heard_error.is_none() { judge_cue_timing(&plan.cues, &ear, fps) } else { vec![] };
+    if let (Some(pcm), Some(findings)) = (&pcm, words["findings"].as_array_mut()) {
+        for f in findings.iter_mut() {
+            letters_heard(plan, pcm, f);
+        }
+        for f in findings.iter_mut() {
+            if let Some(o) = f.as_object_mut() {
+                o.remove("words");
+                o.remove("span");
+            }
+        }
+    }
+    // When each word is said, by the aligner's own letters where its free
+    // decode hears the same word near the speech model's time.
+    let timed: Vec<Word> = ear
+        .iter()
+        .map(|w| {
+            let mine = pm_transcribe::spoken::spoken(&w.text).concat();
+            match second.iter().find(|g| (g.start - w.start).abs() < 0.35 && !mine.is_empty() && verify::same_as(&mine, &g.text, true)) {
+                Some(g) => Word { start: g.start, end: g.end, ..w.clone() },
+                None => w.clone(),
+            }
+        })
+        .collect();
+    let mut caption_findings: Vec<Value> = if heard_error.is_none() { judge_cue_timing(&plan.cues, &timed, fps) } else { vec![] };
     let mut frames_read = 0;
     let mut seen = 0;
     if burned && !plan.cues.is_empty() {
