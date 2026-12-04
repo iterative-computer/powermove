@@ -478,6 +478,26 @@ pub fn plan(
                 tail["from"] = json!(at);
                 tail["dur"] = json!(end - at);
                 tail["d"]["trim"] = prop(trim + offset * rate);
+                // Each join keeps its one cut record (w252: the tail was a
+                // copy holding the head's records too, so pm.cuts listed the
+                // earlier join at the split and restore/adjust refused it as
+                // "cut again at this join"): the head keeps the join before
+                // it, the tail the join after it; held cuts stay on the head.
+                let keep = |l: &mut Value, edge_in: bool| {
+                    if let Some(list) = l["cuts"].as_array_mut() {
+                        list.retain(|r| (r["edge"] == "in") == edge_in);
+                        if list.is_empty()
+                            && let Some(o) = l.as_object_mut()
+                        {
+                            o.remove("cuts");
+                        }
+                    }
+                };
+                keep(&mut l, true);
+                keep(&mut tail, false);
+                if let Some(o) = tail.as_object_mut() {
+                    o.remove("held");
+                }
                 l["dur"] = json!(offset);
                 l["transitionOut"] = Value::Null;
                 tail["transitionIn"] = Value::Null;

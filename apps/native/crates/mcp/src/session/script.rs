@@ -3464,14 +3464,16 @@ mod tests {
     }
 
     /// pm.media.words: compact [i, text, start, end] tuples to the millisecond,
-    /// across transcript pages, and the dialogue words of an asset.
+    /// the dialogue read's by default (w252: one index space with
+    /// pm.media.dialogue and tighten's cuts), the raw transcript's across its
+    /// pages with dialogue: false.
     #[test]
     fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
         let (f, _) = talking();
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
-            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id);\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nreturn { w, d };"}),
+            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id, { dialogue: false });\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nconst plain = await pm.media.words(id, { start: 1 });\nreturn { w, d, plain };"}),
         );
         assert_eq!(ran["isError"], false, "{ran}");
         assert_eq!(
@@ -3479,6 +3481,7 @@ mod tests {
             json!({
                 "w": [[0, "Hello", 0.123, 0.5], [1, "there", 0.55, 0.988], [2, "friend", 1.1, 1.667]],
                 "d": [[1, "um", 1.033, 1.467]],
+                "plain": [[1, "um", 1.033, 1.467]],
             }),
             "{ran}"
         );

@@ -16,7 +16,7 @@ unsafe extern "C" {}
 
 /// Faces in one RGBA8 frame: `[x0, y0, x1, y1]` as fractions of the frame
 /// from the top left. Empty when the detector isn't there or fails.
-fn in_frame(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+pub(crate) fn in_frame(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
         return vec![];

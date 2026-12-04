@@ -2913,6 +2913,19 @@ impl EngineHook for EngineJobs {
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
         Ok(crate::insets::detect(&frames))
     }
+    fn layout(&self, request: &FrameRequest) -> Result<pm_mcp::media_tools::Layout> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        let frames_out = frames
+            .iter()
+            .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
+                faces: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::faces::in_frame(pixels, *w, *h)))
+                    .unwrap_or_default(),
+                text: crate::overlays::text_lines(pixels, *w, *h),
+            })
+            .collect();
+        Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
+    }
     fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
@@ -2922,7 +2935,7 @@ impl EngineHook for EngineJobs {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
         let size = (request.plan.cell_width, request.plan.cell_height);
         let cells = self.source_frames(&request.request, &times, size)?;
-        sheet(&cells, &request.plan)
+        sheet(&cells, &request.plan, &cell_labels(request))
     }
     /// Each cell is a full engine job, so a long sheet returns a finished prefix.
     fn composition_sheet(&self, request: &SheetRequest) -> Result<SheetOutput> {
@@ -2955,7 +2968,7 @@ impl EngineHook for EngineJobs {
             Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
         );
         Ok(SheetOutput {
-            image: sheet(&cells, &plan)?,
+            image: sheet(&cells, &plan, &cell_labels(request))?,
             completed: cells.len(),
         })
     }
@@ -3196,7 +3209,61 @@ pub(crate) fn image(pixels: &[u8], width: u32, height: u32) -> Result<Image> {
         mime_type: "image/png".into(),
     })
 }
-fn sheet(cells: &[Rgba], plan: &SheetPlan) -> Result<Image> {
+/// Each cell's time as its label ("12.40"), in the sheet's own time base.
+fn cell_labels(request: &SheetRequest) -> Vec<String> {
+    request.cells.iter().map(|c| format!("{:.2}", c.composition.unwrap_or(c.source))).collect()
+}
+/// Digits, a point and a colon, 3×5, one row of bits per line (top first).
+fn glyph(ch: char) -> Option<[u8; 5]> {
+    Some(match ch {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        '.' => [0, 0, 0, 0, 2],
+        ':' => [0, 2, 0, 2, 0],
+        '-' => [0, 0, 7, 0, 0],
+        _ => return None,
+    })
+}
+/// `text` in white on a dark plate at (x, y) of an RGBA canvas `width`
+/// wide, each font pixel `k`×`k`.
+fn stamp(canvas: &mut [u8], width: u32, height: u32, x: u32, y: u32, text: &str, k: u32) {
+    let chars: Vec<[u8; 5]> = text.chars().filter_map(glyph).collect();
+    let (pw, ph) = ((chars.len() as u32 * 4 + 1) * k, 7 * k);
+    let mut put = |px: u32, py: u32, rgb: [u8; 3]| {
+        if px < width && py < height {
+            let i = ((py * width + px) * 4) as usize;
+            canvas[i..i + 3].copy_from_slice(&rgb);
+            canvas[i + 3] = 255;
+        }
+    };
+    for py in 0..ph {
+        for px in 0..pw {
+            put(x + px, y + py, [16, 16, 16]);
+        }
+    }
+    for (n, g) in chars.iter().enumerate() {
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..3u32 {
+                if bits & (4 >> col) != 0 {
+                    for dy in 0..k {
+                        for dx in 0..k {
+                            put(x + (1 + n as u32 * 4 + col) * k + dx, y + (1 + row as u32) * k + dy, [255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+fn sheet(cells: &[Rgba], plan: &SheetPlan, labels: &[String]) -> Result<Image> {
     let (cell_w, cell_h) = (plan.cell_width, plan.cell_height);
     let (width, height) = (cell_w * plan.columns as u32, cell_h * plan.rows as u32);
     let mut canvas = vec![0u8; (width * height * 4) as usize];
@@ -3209,6 +3276,11 @@ fn sheet(cells: &[Rgba], plan: &SheetPlan) -> Result<Image> {
             let source = line * cell_w as usize * 4;
             canvas[start..start + cell_w as usize * 4]
                 .copy_from_slice(&fitted[source..source + cell_w as usize * 4]);
+        }
+        // Its time in the cell's corner (w252: no cell said when it was).
+        if let Some(label) = labels.get(index) {
+            let k = (cell_h / 60).clamp(1, 4);
+            stamp(&mut canvas, width, height, column as u32 * cell_w + k, row as u32 * cell_h + k, label, k);
         }
     }
     image(&canvas, width, height)

@@ -78,6 +78,7 @@ mod captions_generate;
 mod captions_seen;
 mod faces;
 mod insets;
+mod overlays;
 mod captions_panel;
 mod cut_review;
 mod see_changes;

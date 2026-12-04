@@ -356,8 +356,17 @@ pub fn list(p: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
     layers.sort_by_key(|l| l["type"] != "video");
-    for l in layers {
+    // A copy on a piece away from its join (an old split's) is listed only
+    // when no piece at the join holds it.
+    let mut ordered: Vec<(&Value, &Value)> = vec![];
+    for l in layers.iter().copied() {
         for r in records(l) {
+            ordered.push((l, r));
+        }
+    }
+    ordered.sort_by_key(|(l, r)| (l["type"] != "video", !at_its_join(p, l, r)));
+    for (l, r) in ordered {
+        {
             let Some(id) = r["id"].as_str() else { continue };
             if !seen.insert(id.to_owned()) {
                 continue;
@@ -770,13 +779,47 @@ fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
         .is_some_and(|g| protected(g, layers, seen))
 }
 fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
-    p["layers"]
+    let all: Vec<(usize, Value)> = p["layers"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
         .filter_map(|(i, l)| Some((i, records(l).find(|r| r["id"] == id)?.clone())))
-        .collect()
+        .collect();
+    // A record copied onto a piece that isn't at its join (a split before
+    // w252 copied the head's records onto the tail): only the piece at the
+    // join holds it, per layer type.
+    let layers = p["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut out = vec![];
+    for kind in ["video", "audio"] {
+        let mine: Vec<&(usize, Value)> = all.iter().filter(|(i, _)| layers[*i]["type"] == kind).collect();
+        if mine.len() <= 1 {
+            out.extend(mine.into_iter().cloned());
+            continue;
+        }
+        let at: Vec<&(usize, Value)> = mine.iter().copied().filter(|(i, r)| at_its_join(p, &layers[*i], r)).collect();
+        match at.is_empty() {
+            true => out.push(mine[0].clone()),
+            false => out.extend(at.into_iter().cloned()),
+        }
+    }
+    out.extend(all.iter().filter(|(i, _)| !matches!(layers[*i]["type"].as_str(), Some("video" | "audio"))).cloned());
+    out
+}
+/// Whether piece `l` sits where its record `r` says the cut was: its source
+/// In at the removed media's end (edge in) or its source Out at its start.
+fn at_its_join(p: &Value, l: &Value, r: &Value) -> bool {
+    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+    let rate = rate_of(l);
+    let slack = 0.5 * rate / fps;
+    let [sa, sb] = [r["source"][0].as_f64(), r["source"][1].as_f64()].map(|v| v.unwrap_or(f64::NAN));
+    // Or a join that leaves media out (a split's continuous join leaves none).
+    let gap = |edge_in: bool| join_source(p, l, edge_in).is_some_and(|(a, b)| b - a > SAME);
+    if r["edge"] == "in" {
+        (trim_of(l) - sb).abs() < slack || gap(true)
+    } else {
+        (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate - sa).abs() < slack || gap(false)
+    }
 }
 fn shift_keys(l: &mut Value, by: f64) {
     fn walk(v: &mut Value, by: f64) {
