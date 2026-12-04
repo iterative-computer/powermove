@@ -94,6 +94,14 @@ pub fn catalog() -> &'static Value {
                 // Reels show 1–4 words at a time, and a transcript mishears
                 // names: both asked at generation, not cue by cue (w221).
                 let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                // Every caption preset the caption engine ships (w254 added
+                // cinematic and documentary to the frozen six).
+                let styles: Value = serde_json::from_str(include_str!(
+                    "../../../../../engine/crates/pm-captions/src/styles.json"
+                ))
+                .expect("caption styles");
+                let ids: Vec<Value> = styles["presets"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+                properties.insert("style".into(), serde_json::json!({"type":"string","enum":ids}));
                 properties.insert("maxWords".into(), serde_json::json!({
                     "type":"integer","minimum":1,"maximum":12,
                     "description":"Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."

@@ -5,28 +5,23 @@ description: Punch in on a talking head across jump cuts (about 110%) and on lin
 
 # Punch-ins on a talking head
 
-Change the framing so a jump cut reads as a new angle and the lines that matter land closer.
+A good punch-in makes a jump cut read as a new angle and brings the lines that matter closer.
 
 ## Where
-- **Across a jump cut** (two pieces of the same shot meeting): step in so it reads as a new angle. Inside one sentence a mild step is enough; come back out where the thought ends, not at the next cut.
-- **On emphasis:** a punchline, a key claim, a reveal, a strong reaction. Back out when that thought ends.
-- **After a long removed wait:** give the incoming line the tighter frame, so the cut moves toward the speaker.
-- Hold each framing at least 2–3 s. Punching in on every sentence becomes a rhythm the viewer notices.
-- A long uncut stretch (over about 15 s) can take a framing change on a beat between sentences.
+- **Across a jump cut:** two pieces of the same shot meeting. Step in, and come back out where the thought ends.
+- **On emphasis:** a punchline, a key claim, a reveal. Back out when that thought ends.
+- Hold each framing at least 2–3 s. A punch-in on every sentence becomes a rhythm the viewer notices.
 
 ## How far
-- Jump cut: about 110–115% of the wide frame.
-- Emphasis: about 120%. Further only for a deliberate close-up.
-- Don't enlarge past what the source holds: a 1080p source in a 1080p frame softens past about 120%.
-
-## Where the face sits
-- Eyes about a third down from the top, a little more room on the side the speaker looks toward. Chin and mouth always in frame.
-- Place the frame from where the face is through the whole piece (look at its first, middle and last frame), so a lean doesn't take it out.
+- Jump cut: about 110–115%. Emphasis: about 120%.
+- Don't go past what the source holds: a 1080p source in a 1080p frame softens past about 120%.
+- Eyes about a third down, chin and mouth always in frame, a little more room on the side the speaker looks toward.
 
 ## How
-- `pm.timeline.tighten` hides the jump cuts it makes by default, per join: a punch-in framed on the face where the jump shows (112%; `punchIn: { scale, focus }` changes it, `focus` used where no face is found), a 2–4 frame dissolve where the head barely moves, nothing where it doesn't show. Its `joins` say what each join got and why. Pass `shots` so real shot changes aren't treated as jumps; `punchIn: false` when the person wants no punch-ins.
-- On any piece: `pm.properties.set(clip, "scale.x", 110)`, the same for `"scale.y"`, and `"position.x"` / `"position.y"` to put the eyes a third down. Change framing only on a cut, never mid-word; punch-ins are cuts, not moves.
+- `pm.timeline.tighten` and `pm.reels.make` already hide the jump cuts they make: a punch-in framed on the face (112%), a short dissolve where the head barely moves, or nothing. `punchIn: { scale }` changes the size; `punchIn: false` means none. Pass `shots` so real shot changes aren't treated as jumps.
+- After cutting by hand, `pm.punchIn.realternate()` lays alternating punch-ins again (110% unless you pass `scale`).
+- On one piece: `pm.properties.set(clip, "scale.x", 115)`, the same for `"scale.y"`, and `"position.x"` / `"position.y"` to place the eyes. Change framing only on a cut, never mid-word.
 
 ## Check
-- `pm.look.frames` at each framing change: eyes a third down, nothing cropped that matters, no framing on screen for under about 1 s.
-- Walk the cuts in `pm.layers.list()` order: two neighbouring pieces of the same media at the same scale are a jump cut still left without a framing change.
+- `pm.look.frames` at each framing change: eyes a third down, nothing important cropped, no framing on screen for under about 1 s.
+- Walk the pieces in `pm.layers.list()` order: two neighbours from the same media at the same scale are a jump cut still showing.

@@ -377,6 +377,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
         declarations: d,
         data: json!({"effects": effect_rows, "transitions": transition_rows, "presets": presets,
             "properties": paths, "layerTypes": layer_types,
+            "captionStyleKeys": caption_styles()["default"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
             "compositionTools": crate::catalog::COMPOSITION_TOOLS}),
     }
 }

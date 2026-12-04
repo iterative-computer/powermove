@@ -681,6 +681,10 @@ impl McpSession {
             return self.script_ui_call(args).map(Ok);
         }
         if name == SKILLS {
+            if matches!(args["op"].as_str(), Some("house" | "saveHouse")) {
+                let project = self.active.as_ref().and_then(|a| a.project.clone());
+                return script_house_call(args, project.as_deref()).map(Ok);
+            }
             return script_skills_call(args).map(Ok);
         }
         if name == PROGRESS {
@@ -3671,6 +3675,33 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
         let listed = headless_commands("seek");
         assert_eq!(listed["commands"][0]["command"], "transport.seek", "{listed}");
         assert_eq!(headless_commands("")["commands"].as_array().unwrap().len(), SCRIPT_ALLOWED_COMMANDS.len());
+    }
+}
+
+/// `pm.presets.saved` / `pm.presets.save`: house styles kept in the
+/// profile, the open project's beside the person's.
+fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
+    use pm_agents::skills;
+    let kind = args["kind"].as_str().unwrap_or("caption");
+    match args["op"].as_str() {
+        Some("house") => {
+            let user = skills::house(kind, None).map(|(s, _)| s);
+            let project_style = project.and_then(|p| skills::house(kind, Some(p))).filter(|(_, w)| *w == "project").map(|(s, _)| s);
+            let uses = if project_style.is_some() { json!("project") } else if user.is_some() { json!("user") } else { Value::Null };
+            Ok(json!({"kind": kind, "project": project_style, "user": user, "uses": uses}))
+        }
+        Some("saveHouse") => {
+            let scope = args["scope"].as_str().unwrap_or("user");
+            let project = match scope {
+                "user" => None,
+                "project" => Some(project.ok_or_else(|| Error::invalid("No project is open: save the house style for the person (scope: \"user\"), or open a project first."))?),
+                other => return Err(Error::invalid(format!("scope is \"project\" or \"user\", not \"{other}\"."))),
+            };
+            let style = args.get("style").filter(|s| !s.is_null());
+            skills::save_house(kind, project, style).map_err(|e| Error::invalid(e.to_string()))?;
+            Ok(json!({"kind": kind, "scope": scope, "style": style.cloned().unwrap_or(Value::Null)}))
+        }
+        _ => Err(Error::invalid("pm.presets: use saved or save.")),
     }
 }
 
