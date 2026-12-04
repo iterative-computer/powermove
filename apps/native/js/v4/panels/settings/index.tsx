@@ -1337,8 +1337,8 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended models first (Parakeet Ultra, then Parakeet Unified EN, as
-  // onboarding lists them), then the rest in catalogue order.
+  // The recommended model first (Parakeet Ultra, as onboarding lists it), then
+  // the rest in catalogue order.
   const speech = model.publication.speech
     .filter(
       (item) =>

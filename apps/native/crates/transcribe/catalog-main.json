@@ -1,5 +1,5 @@
 {
- "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02; Cohere Transcribe no longer recommended: it smooths over ums and restarts, owner decision 2026-12-03)",
+ "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02; Cohere Transcribe no longer recommended: it smooths over ums and restarts, owner decision 2026-12-03; Parakeet Unified EN no longer recommended: Parakeet Ultra replaced it as the default)",
  "models": [
   {
    "id": "parakeet-ultra",
@@ -64,7 +64,7 @@
    "timing": "word",
    "speed": 0.79,
    "accuracy": 0.9,
-   "recommended": true,
+   "recommended": false,
    "featured": true,
    "wordTimestamps": true,
    "lag": [

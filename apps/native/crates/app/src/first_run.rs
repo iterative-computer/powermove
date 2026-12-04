@@ -1513,9 +1513,9 @@ pub(crate) fn step_frame(
             ..Frame::default()
         }),
         Onboard::Transcription => {
-            // Every model in the catalogue, the recommended ones first
-            // (Parakeet Ultra, the default for editing, then Parakeet Unified
-            // EN), then the catalogue's order; each line
+            // Every model in the catalogue, the recommended one first
+            // (Parakeet Ultra, the default for editing), then the
+            // catalogue's order; each line
             // as Settings › Speech words it (size, languages, captions). None
             // is preselected: nothing downloads unless asked. The word-timing
             // aligner follows the first model that lands, and the note says so.
@@ -2922,18 +2922,16 @@ mod step_frame_tests {
                 "{detail}"
             );
         }
-        // Parakeet Ultra (the default) first, then Parakeet Unified EN, both
-        // tagged; Nemotron and Cohere Transcribe (it smooths over fillers) not.
+        // Parakeet Ultra (the default) first and the only model tagged;
+        // Parakeet Unified EN (the old default) follows untagged, as do
+        // Nemotron and Cohere Transcribe (it smooths over fillers).
         assert_eq!(ids[..2], ["parakeet-ultra", "parakeet-unified-en-0.6b"]);
         let tagged: Vec<_> = models
             .iter()
             .filter(|c| c.badge.is_some())
             .map(|c| c.label.as_str())
             .collect();
-        assert_eq!(
-            tagged,
-            ["Parakeet Ultra", "Parakeet Unified EN"]
-        );
+        assert_eq!(tagged, ["Parakeet Ultra"]);
         assert_eq!(frame.note, None);
     }
     /// Cloud | Local: Free starts on Local with the list in use and Cloud

@@ -1162,12 +1162,12 @@ mod tests {
     fn the_pinned_catalog_is_mains() {
         let models = catalog();
         assert_eq!(models.len(), 8);
-        // Main's catalogue, but for two owner decisions: the native catalogue
-        // recommends Parakeet Unified EN, not Nemotron (2026-11-25), nor Cohere
-        // Transcribe, which smooths over fillers (2026-12-03); and Parakeet
-        // Ultra, which keeps every filler and
-        // restart, leads it (2026-12-02), so it is the default for a new
-        // install (the first model ready, as `reselect` picks it).
+        // Main's catalogue, but for owner decisions: Parakeet Ultra, which
+        // keeps every filler and restart, leads it (2026-12-02), so it is the
+        // default for a new install (the first model ready, as `reselect`
+        // picks it), and it is the only model recommended: not Nemotron
+        // (2026-11-25), nor Cohere Transcribe, which smooths over fillers
+        // (2026-12-03), nor Parakeet Unified EN, the old default.
         let first = &models[0];
         assert_eq!(first.id, "parakeet-ultra");
         assert!(first.recommended && first.featured && first.word_timestamps);
@@ -1179,13 +1179,7 @@ mod tests {
             .filter(|m| m.recommended)
             .map(|m| m.id.as_str())
             .collect();
-        assert_eq!(
-            recommended,
-            [
-                "parakeet-ultra",
-                "parakeet-unified-en-0.6b"
-            ]
-        );
+        assert_eq!(recommended, ["parakeet-ultra"]);
         for model in catalog_with_aligner() {
             let file = &model.files[0];
             assert!(file.url.starts_with("https://huggingface.co/"), "{}", file.url);

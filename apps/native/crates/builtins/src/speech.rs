@@ -541,7 +541,7 @@ mod tests {
     fn the_editing_model_is_named_only_to_profiles_on_the_old_default() {
         let models = json!([
             {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":true,"state":"absent"},
-            {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":true,"state":"ready"},
+            {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":false,"state":"ready"},
             {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
         ]);
         let status = |active: &str, chosen: bool| json!({"activeModelId":active,"activeModelChosen":chosen,"models":models});
