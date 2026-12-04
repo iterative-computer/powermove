@@ -331,6 +331,85 @@ fn transitions_keep_channels_of_the_same_type() {
     assert!(get(&layer(&s, "box"), &["transitionIn"]).is_null());
 }
 
+#[test]
+fn audio_effects_live_in_the_audio_chain() {
+    let mut s = store();
+    let eq = || AddEffect {
+        layer_id: "sound".into(),
+        effect_id: "eq1".into(),
+        definition: EffectDefinition {
+            effect_type: "audio.eq".into(),
+            version: 1,
+            label: "Parametric EQ".into(),
+            params: vec![ParamDefinition {
+                key: "b1Gain".into(),
+                kind: "number".into(),
+                default: Value::Number(0.0),
+                min: Some(-24.0),
+                max: Some(24.0),
+                reference: false,
+            }],
+            source_processing: false,
+            backdrop: false,
+        },
+        parameters: Map::new(),
+        inputs: None,
+        open: true,
+        enabled: true,
+        enabled_animation: None,
+        index: None,
+    };
+    run(&mut s, EffectCommand::Add(Box::new(eq())));
+    let l = layer(&s, "sound");
+    assert!(l.get("fx").is_none_or(|f| f.as_array().unwrap().is_empty()));
+    assert_eq!(get(&l, &["audioFx", "0", "type"]).as_str(), Some("audio.eq"));
+
+    // Ids are unique across both chains, and picture layers without sound refuse.
+    refused(&mut s, EffectCommand::Add(Box::new(eq())));
+    let mut on_text = eq();
+    on_text.layer_id = "title".into();
+    on_text.effect_id = "eq2".into();
+    let e = refused(&mut s, EffectCommand::Add(Box::new(on_text)));
+    assert!(e.to_string().contains("audio effects"), "{e}");
+
+    run(
+        &mut s,
+        PropertyCommand::Set(SetProperty::new("sound", "eq1.b1Gain", -6.0, 0.0)),
+    );
+    assert_eq!(
+        num(&layer(&s, "sound"), &["audioFx", "0", "p", "b1Gain", "v"]),
+        -6.0
+    );
+    run(
+        &mut s,
+        EffectCommand::Set {
+            layer_id: "sound".into(),
+            effect: "eq1".into(),
+            patch: EffectPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        get(&layer(&s, "sound"), &["audioFx", "0", "on"]),
+        &Value::Bool(false)
+    );
+    run(
+        &mut s,
+        EffectCommand::Remove {
+            layer_id: "sound".into(),
+            effect: "eq1".into(),
+        },
+    );
+    assert!(
+        get(&layer(&s, "sound"), &["audioFx"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // ── compositions ────────────────────────────────────────────────────────────
 
 #[test]

@@ -50,9 +50,14 @@ fn choice(key: &str, label: &str, def: f64, options: &[(f64, &str)]) -> Paramete
         .iter()
         .map(|(v, label)| json!({"v": v, "label": label}))
         .collect();
-    let max = options.len().saturating_sub(1) as f64;
+    let (min, max) = options
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), o| {
+            let v = o["v"].as_f64().unwrap_or(0.);
+            (lo.min(v), hi.max(v))
+        });
     param(json!({
-        "k": key, "label": label, "def": def, "min": 0, "max": max, "step": 1,
+        "k": key, "label": label, "def": def, "min": min, "max": max, "step": 1,
         "unit": "", "advanced": false, "options": options,
     }))
 }
@@ -68,10 +73,11 @@ fn definition(id: &str, label: &str, group: &str, mut params: Vec<Parameter>, mi
     let mut metadata = serde_json::Map::new();
     metadata.insert("version".into(), json!(1));
     metadata.insert("audio".into(), json!(true));
+    metadata.insert("audioGroup".into(), json!(group));
     Definition {
         id: id.into(),
         label: label.into(),
-        group: Some(group.into()),
+        group: Some("Audio".into()),
         params,
         frag: String::new(),
         metadata,
@@ -181,7 +187,7 @@ pub fn dehum() -> Definition {
         "De-hum",
         "Repair",
         vec![
-            choice("frequency", "Frequency", 1., &[(0., "50 Hz"), (1., "60 Hz")]),
+            choice("frequency", "Mains Frequency", 60., &[(50., "50 Hz"), (60., "60 Hz")]),
             number("harmonics", "Harmonics", 4., [1., 8.], 1., ""),
             number("reduction", "Reduction", 30., [0., 60.], 0.1, "dB"),
             number("q", "Q", 30., [5., 100.], 0.1, ""),

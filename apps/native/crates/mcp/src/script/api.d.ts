@@ -413,6 +413,37 @@ declare namespace pm {
     function evenSpeakers(clips: Clips, options?: EvenSpeakers): Promise<VoicesEvened>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
+    /** Audio effect chains: on a clip, on a nested composition's layer (its whole submix), or on the master bus (`"master"`, the open composition's). Effects run in order, after the clip's gain and fades; playback and export hear the same. */
+    namespace effects {
+      /** The audio effects: id, label, category (EQ, Dynamics, Repair, Space, Channel), one line on what it does, and parameters. */
+      function list(filter?: { category?: string }): AudioEffectInfo[];
+      /** One audio effect's parameters: names, ranges, units, defaults, options. */
+      function describe(effect: AudioEffectId): AudioEffectInfo;
+      /** Add an audio effect with typed parameters (at the end, or at `index`). A compressor's `sidechain` is the layer it ducks under. */
+      function add<E extends AudioEffectId>(target: LayerId | "master", effect: E, params?: AudioEffectParams[E], options?: { index?: number }): Promise<AudioEffect>;
+      /** The audio effects on a clip, track or "master", in processing order. */
+      function on(target: LayerId | "master"): Promise<(AudioEffect & { label: string; enabled: boolean })[]>;
+      /** An audio effect's values: at the playhead on a layer, with `keyed` keys for values that change over time; static on the master bus. */
+      function get(effect: AudioEffect): Promise<AudioEffectValues>;
+      /** Change an audio effect's parameters: static, or keys at `time` (composition seconds; layers only). */
+      function set<E extends AudioEffectId>(effect: AudioEffect, params: AudioEffectParams[E], options?: { time?: Seconds }): Promise<void>;
+      /** Bypass (false) or turn back on. */
+      function enable(effect: AudioEffect, on: boolean): Promise<void>;
+      /** Move an effect in its chain (0 runs first). */
+      function move(effect: AudioEffect, index: number): Promise<void>;
+      function remove(effect: AudioEffect): Promise<void>;
+    }
+    /** Voice enhance: each clip's speech isolated from noise and room by the on-device model (rendered once per clip and cached), blended in by `amount` (0–100 %, default 70; 0 is the original). Adds Voice Enhance first in the clip's chain, or updates it. Compare before/after with pm.audio.effects.enable(fx, false). */
+    function enhance(clips: LayerId | readonly LayerId[], options?: { amount?: number; dereverb?: number }): Promise<AudioEffect[]>;
+    /** Audio presets: built-in chains (voice-cleanup, podcast-voice, interview, room-match, music-bed) and the person's saved ones. */
+    namespace presets {
+      function list(): AudioPreset[];
+      /** Put a preset's chain on clips, tracks or "master" (replacing their audio effects unless `replace: false`). music-bed with `duckUnder` ducks under that voice layer. Voice Enhance is skipped on "master". */
+      function apply(targets: LayerId | "master" | readonly (LayerId | "master")[], preset: string, options?: { replace?: boolean; duckUnder?: LayerId }): Promise<AudioEffect[]>;
+      /** Save a chain as a preset: from a clip's or "master"'s effects, or a list of steps. Scope "user" (default, every project) or "project". */
+      function save(id: string, from: LayerId | "master" | readonly AudioPresetStep[], options?: { scope?: "user" | "project"; label?: string; description?: string }): { id: string; scope: "user" | "project"; chain: AudioPresetStep[] };
+      function remove(id: string, options?: { scope?: "user" | "project" }): void;
+    }
     /** Not yet built: constant-power audio crossfades between adjacent clips. */
     const crossfade: NotYetBuilt<"pm.audio.crossfade(a, b, duration): constant-power audio crossfade (not yet built)">;
     /** Not yet built: tempo / beat detection (BPM and beat times) for music beds. */
@@ -1065,6 +1096,12 @@ interface MediaAsset { id: MediaId; name: string; kind: string; duration: Second
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
 type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
 interface ImportResult { asset: MediaId; layer: LayerId | null }
+/** An audio effect in a chain: `layer` is the clip or track id, or "master". */
+interface AudioEffect { readonly id: string; readonly layer: LayerId | "master"; readonly effect: AudioEffectId }
+interface AudioEffectInfo { id: AudioEffectId; label: string; category: string; description: string; extension: boolean; params: ParamInfo[] }
+interface AudioEffectValues extends AudioEffect { label: string; enabled: boolean; params: Record<string, number | boolean | string>; keyed?: Record<string, { time: Seconds; value: number | boolean }[]> }
+interface AudioPresetStep { effect: AudioEffectId; params?: Record<string, number | boolean | string>; enabled?: boolean }
+interface AudioPreset { id: string; label: string; description: string; scope: "built-in" | "user" | "project"; chain: AudioPresetStep[] }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
 interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; /** With levels: true, the peak level per 10 ms (dBFS) from `start` (source seconds). */ levels: { start: Seconds; rate: number; db: number[] } | null; raw: JsonObject; /** Options outside their limits, clamped: "minSilence 0.03 → 0.05 (limits 0.05 to 10)". */ clamped?: string[] }

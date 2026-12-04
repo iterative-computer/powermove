@@ -208,7 +208,7 @@ pub fn learn(name: &str, preference: &str) -> io::Result<PathBuf> {
 /// person's, `Styles/projects/<project key>/<kind>.json` one project's.
 pub const STYLES: &str = "Styles";
 /// The kinds of house style that can be saved.
-pub const STYLE_KINDS: &[&str] = &["caption"];
+pub const STYLE_KINDS: &[&str] = &["caption", "audio"];
 
 fn style_path(profile: &Path, kind: &str, project: Option<&str>) -> io::Result<PathBuf> {
     if !STYLE_KINDS.contains(&kind) {

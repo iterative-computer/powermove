@@ -6523,6 +6523,208 @@
       return copy;
     };
 
+    // Audio effects (w264): a chain of audio.* effects on a clip, on a
+    // nested composition's layer (its whole submix), or on the master bus
+    // ("master": the open composition's own chain). Layer chains are the
+    // same entries as picture effects, so their values key and evaluate
+    // like any property (`<effect id>.<key>`); the master chain's values
+    // are static.
+    const MASTER = "master";
+    const audioInfo = (id) => REG.audioEffects.find((e) => e.id === id);
+    const audioType = (id) => {
+      const full = typeof id === "string" && id && !id.includes(".") ? `audio.${id}` : id;
+      return audioInfo(full) ? full : fail(`No audio effect ${JSON.stringify(id)}. Did you mean ${near(String(id), REG.audioEffects.map((e) => e.id)).map((v) => JSON.stringify(v)).join(", ")}? pm.audio.effects.list() lists them.`);
+    };
+    const audioHandle = (target, id, effect) => Object.freeze({ id, layer: target, effect });
+    const audioHandleOf = (fx) =>
+      isObj(fx) && typeof fx.id === "string" && typeof fx.layer === "string" && typeof fx.effect === "string" && fx.effect.startsWith("audio.")
+        ? fx
+        : fail("Pass an audio effect from pm.audio.effects.add or pm.audio.effects.on.");
+    const masterChain = () => [...(call("get_project_state", { indexOnly: true }).composition.audioEffects ?? [])];
+    const setMaster = async (chain) => void (await one({ type: "set_composition", patch: { audioFx: chain } }));
+    const masterAt = (chain, id) => {
+      const i = chain.findIndex((e) => e.id === id);
+      return i >= 0 ? i : fail(`No audio effect "${id}" on the master bus. pm.audio.effects.on("master") lists them.`);
+    };
+    const audioLayer = (target) => call("get_project_state", { layerId: target, propertyLimit: 200, keyframeLimit: 50 }).layers[0] ?? fail(`No layer "${target}".`);
+    const audioFxAdd = async (target, effect, params, o = {}) => {
+      const type = audioType(effect);
+      const info = audioInfo(type);
+      const { values, inputs } = split(info, params);
+      if (target === MASTER) {
+        if (Object.keys(inputs).length) fail(`The master bus takes no sidechain; key ${type} on a clip or track instead.`);
+        const chain = masterChain();
+        let n = chain.length + 1;
+        while (chain.some((e) => e.id === `master${n}`)) n++;
+        const p = {};
+        for (const q of info.params) if (q.type !== "layer") p[q.key] = { v: q.key in values ? values[q.key] : q.default, kf: [], expr: null };
+        const at = o.index === undefined ? chain.length : Math.max(0, Math.min(chain.length, o.index));
+        chain.splice(at, 0, { id: `master${n}`, type, version: 1, on: true, p });
+        await setMaster(chain);
+        return audioHandle(MASTER, `master${n}`, type);
+      }
+      const r = await one({ type: "add_effect", target, effect: type, parameters: values, ...(Object.keys(inputs).length ? { inputs } : {}) });
+      const h = audioHandle(target, needId(r.effectId, "pm.audio.effects.add"), type);
+      if (o.index !== undefined) await one({ type: "set_effect", target, effect: h.id, patch: { index: o.index } });
+      return h;
+    };
+    const audioFxOn = (target) => {
+      const label = (type) => audioInfo(type)?.label ?? type;
+      if (target === MASTER) return masterChain().map((e) => ({ ...audioHandle(MASTER, e.id, e.type), label: label(e.type), enabled: e.on !== false }));
+      return (audioLayer(target).audioEffects ?? []).map((e) => ({ ...audioHandle(target, e.id, e.type), label: label(e.type), enabled: e.enabled !== false }));
+    };
+    // An effect's values: at the playhead for a layer's (and its keys where
+    // a value changes over time), static on the master bus.
+    const audioFxGet = (fx) => {
+      const { layer: target, id, effect } = audioHandleOf(fx);
+      const info = audioInfo(effect);
+      const out = { id, layer: target, effect, label: info?.label ?? effect, enabled: true, params: {}, keyed: {} };
+      if (target === MASTER) {
+        const e = masterChain()[masterAt(masterChain(), id)];
+        out.enabled = e.on !== false;
+        for (const [k, ch] of Object.entries(e.p ?? {})) out.params[k] = isObj(ch) ? ch.v : ch;
+        delete out.keyed;
+        return out;
+      }
+      const item = audioLayer(target);
+      const e = (item.audioEffects ?? []).find((x) => x.id === id) ?? fail(`No audio effect "${id}" on ${target}. pm.audio.effects.on("${target}") lists them.`);
+      out.enabled = e.enabled !== false;
+      for (const p of item.properties ?? []) {
+        if (!p.path.startsWith(`${id}.`) || p.path.endsWith(".$enabled")) continue;
+        const k = p.path.slice(id.length + 1);
+        out.params[k] = p.value;
+        if (p.keyframes?.length) out.keyed[k] = p.keyframes.map((f) => ({ time: f.compositionTime ?? f.time, value: f.value }));
+      }
+      for (const [k, input] of Object.entries(e.inputs ?? {})) if (isObj(input) && input.layerId) out.params[k] = input.layerId;
+      if (!Object.keys(out.keyed).length) delete out.keyed;
+      return out;
+    };
+    const audioFxSet = async (fx, params, o = {}) => {
+      const { layer: target, id, effect } = audioHandleOf(fx);
+      const { values, inputs } = split(audioInfo(effect), params);
+      if (target === MASTER) {
+        if (o.time !== undefined) fail("The master bus's values are static; key a value on a clip or a track (pm.audio.effects.set(fx, params, { time })).");
+        if (Object.keys(inputs).length) fail("The master bus takes no sidechain.");
+        const chain = masterChain();
+        const e = chain[masterAt(chain, id)];
+        e.p = { ...(e.p ?? {}) };
+        for (const [k, v] of Object.entries(values)) e.p[k] = { v, kf: [], expr: null };
+        return setMaster(chain);
+      }
+      if (Object.keys(inputs).length) await one({ type: "set_effect", target, effect: id, patch: { inputs } });
+      if (Object.keys(values).length) {
+        await edit(Object.entries(values).map(([k, value]) => ({ type: "set_property", target, path: `${id}.${k}`, value, ...(o.time !== undefined ? { time: o.time, mode: "keyframe" } : { mode: "static" }) })));
+      }
+    };
+    const audioFxPatch = async (fx, patch) => {
+      const { layer: target, id } = audioHandleOf(fx);
+      if (target !== MASTER) return void (await one({ type: "set_effect", target, effect: id, patch }));
+      const chain = masterChain();
+      const i = masterAt(chain, id);
+      if (patch.enabled !== undefined) chain[i] = { ...chain[i], on: patch.enabled };
+      if (patch.index !== undefined) {
+        const [e] = chain.splice(i, 1);
+        chain.splice(Math.max(0, Math.min(chain.length, patch.index)), 0, e);
+      }
+      await setMaster(chain);
+    };
+    const audioFxRemove = async (fx) => {
+      const { layer: target, id } = audioHandleOf(fx);
+      if (target !== MASTER) return void (await one({ type: "remove_effect", target, effect: id }));
+      const chain = masterChain();
+      chain.splice(masterAt(chain, id), 1);
+      await setMaster(chain);
+    };
+    const audioTargets = (targets) => list(targets).map((t) => (typeof t === "string" ? t : fail("pm.audio: pass clip ids (or \"master\").")));
+    // Voice enhance: the clip's speech isolated by the on-device model
+    // (rendered once per clip and cached), blended in by amount.
+    const enhance = async (clips, o = {}) => {
+      const amount = o.amount ?? 70;
+      if (typeof amount !== "number" || amount < 0 || amount > 100) fail(`pm.audio.enhance amount is 0–100 (percent of the enhanced voice); got ${JSON.stringify(o.amount)}.`);
+      const out = [];
+      for (const target of audioTargets(clips)) {
+        if (target === MASTER) fail("pm.audio.enhance works per clip (each clip's voice is rendered on its own); pass clip ids.");
+        const params = { amount, ...(o.dereverb !== undefined ? { dereverb: o.dereverb } : {}) };
+        const have = audioFxOn(target).find((e) => e.effect === "audio.voice");
+        if (have) {
+          await audioFxSet(have, params);
+          if (!have.enabled) await audioFxPatch(have, { enabled: true });
+          out.push(audioHandle(target, have.id, have.effect));
+        } else out.push(await audioFxAdd(target, "audio.voice", params, { index: 0 }));
+      }
+      return out;
+    };
+    // Built-in chains. Values follow common speech practice (high pass under
+    // the voice, gentle presence, ~3:1 levelling, de-ess, -1 dB ceiling);
+    // nothing is fitted to a particular recording.
+    const AUDIO_PRESETS = [
+      { id: "voice-cleanup", label: "Voice Clean-up", description: "Noise and room taken down, rumble cut, sibilance tamed, peaks held.",
+        chain: [["audio.voice", { amount: 70 }], ["audio.eq", { hpOn: true, hpFreq: 80, hpSlope: 1 }], ["audio.expander", {}], ["audio.deesser", {}], ["audio.limiter", { ceiling: -1 }]] },
+      { id: "podcast-voice", label: "Podcast Voice", description: "Close, even, present: clean-up, mud cut, presence lift, 3:1 levelling, de-ess, limiter.",
+        chain: [["audio.voice", { amount: 60 }], ["audio.eq", { hpOn: true, hpFreq: 80, hpSlope: 1, b1On: true, b1Freq: 300, b1Gain: -2.5, b1Q: 1, b3On: true, b3Freq: 3500, b3Gain: 2, b3Q: 0.8, hsOn: true, hsFreq: 10000, hsGain: 1.5 }],
+          ["audio.compressor", { threshold: -20, ratio: 3, attack: 10, release: 120, makeup: 4 }], ["audio.deesser", { frequency: 6000, threshold: -30, reduction: 6 }], ["audio.limiter", { ceiling: -1 }]] },
+      { id: "interview", label: "Interview (two lavs)", description: "Each lav clip: both mic channels summed to mono (so one lav per side plays in both ears), clean-up, pops and rumble cut, levelled, gated between lines.",
+        chain: [["audio.channel", { mode: 1 }], ["audio.voice", { amount: 50 }], ["audio.eq", { hpOn: true, hpFreq: 100, hpSlope: 1 }], ["audio.deplosive", {}], ["audio.compressor", { threshold: -22, ratio: 2.5, attack: 8, release: 150, makeup: 3 }], ["audio.expander", { threshold: -48 }], ["audio.limiter", { ceiling: -1 }]] },
+      { id: "room-match", label: "Room Match", description: "A dry close mic sat in the room: rumble cut, a touch of low-mid body, a short room.",
+        chain: [["audio.eq", { hpOn: true, hpFreq: 90, hsOn: true, hsFreq: 9000, hsGain: -2 }], ["audio.reverb", { size: 25, damping: 60, predelay: 6, mix: 10 }]] },
+      { id: "music-bed", label: "Music Bed", description: "Music under speech: lows tidied, the voice's presence band carved out, gently levelled; with duckUnder it ducks under that voice.",
+        chain: [["audio.eq", { hpOn: true, hpFreq: 35, b2On: true, b2Freq: 1000, b2Gain: -2, b2Q: 0.7, b3On: true, b3Freq: 3000, b3Gain: -3, b3Q: 0.9 }], ["audio.compressor", { threshold: -24, ratio: 2, attack: 20, release: 250 }]] },
+    ];
+    const savedAudioPresets = () => {
+      const h = skillsCall({ op: "house", kind: "audio" });
+      const pick = (s, scope) => Object.entries(isObj(s?.presets) ? s.presets : {}).map(([id, p]) => ({ id, label: p.label ?? id, description: p.description ?? "", scope, chain: p.chain ?? [] }));
+      return [...pick(h.project, "project"), ...pick(h.user, "user")];
+    };
+    const audioPresets = {
+      list: () => [...AUDIO_PRESETS.map((p) => ({ id: p.id, label: p.label, description: p.description, scope: "built-in", chain: p.chain.map(([effect, params]) => ({ effect, params })) })), ...savedAudioPresets()],
+      apply: async (targets, preset, o = {}) => {
+        const found = AUDIO_PRESETS.find((p) => p.id === preset) ?? savedAudioPresets().find((p) => p.id === preset);
+        if (!found) fail(`No audio preset "${preset}". pm.audio.presets.list() lists them: ${[...AUDIO_PRESETS.map((p) => p.id), ...savedAudioPresets().map((p) => p.id)].join(", ")}.`);
+        const steps = found.chain.map((s) => (Array.isArray(s) ? { effect: s[0], params: s[1] } : s));
+        const out = [];
+        for (const target of audioTargets(targets)) {
+          if (o.replace !== false) for (const e of audioFxOn(target)) await audioFxRemove(e);
+          const added = [];
+          for (const s of steps) {
+            const type = audioType(s.effect);
+            if (target === MASTER && type === "audio.voice") continue; // voice is per clip
+            const params = { ...(s.params ?? {}) };
+            if (type === "audio.compressor" && o.duckUnder && target !== MASTER && found.id === "music-bed") Object.assign(params, { sidechain: o.duckUnder, threshold: -30, ratio: 4, attack: 5, release: 300 });
+            const h = await audioFxAdd(target, type, params);
+            if (s.enabled === false) await audioFxPatch(h, { enabled: false });
+            added.push(h);
+          }
+          out.push(...added);
+        }
+        return out;
+      },
+      save: (id, from, o = {}) => {
+        if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,40}$/.test(id)) fail("pm.audio.presets.save(id, from): id is lowercase letters, digits and dashes.");
+        if (AUDIO_PRESETS.some((p) => p.id === id)) fail(`"${id}" is a built-in preset; save under another id.`);
+        const scope = o.scope ?? "user";
+        if (scope !== "user" && scope !== "project") fail(`pm.audio.presets.save: scope is "user" or "project", not ${JSON.stringify(scope)}.`);
+        const chain = typeof from === "string"
+          ? audioFxOn(from).map((e) => { const g = audioFxGet(e); return { effect: g.effect, params: Object.fromEntries(Object.entries(g.params).filter(([k]) => audioInfo(g.effect)?.params.some((q) => q.key === k && q.type !== "layer"))), ...(g.enabled ? {} : { enabled: false }) }; })
+          : Array.isArray(from) ? from.map((s) => { const type = audioType(s.effect); split(audioInfo(type), s.params); return { effect: type, params: { ...(s.params ?? {}) }, ...(s.enabled === false ? { enabled: false } : {}) }; })
+          : fail("pm.audio.presets.save(id, from): from is a clip id, \"master\", or [{ effect, params }].");
+        if (!chain.length) fail(`${from} has no audio effects to save.`);
+        const h = skillsCall({ op: "house", kind: "audio" });
+        const current = (scope === "project" ? h.project : h.user) ?? {};
+        const presets = { ...(isObj(current.presets) ? current.presets : {}), [id]: { label: o.label ?? id, description: o.description ?? "", chain } };
+        skillsCall({ op: "saveHouse", kind: "audio", scope, style: { presets } });
+        return { id, scope, chain };
+      },
+      remove: (id, o = {}) => {
+        const scope = o.scope ?? "user";
+        const h = skillsCall({ op: "house", kind: "audio" });
+        const current = (scope === "project" ? h.project : h.user) ?? {};
+        if (!isObj(current.presets) || !(id in current.presets)) fail(`No saved ${scope} audio preset "${id}".`);
+        const presets = { ...current.presets };
+        delete presets[id];
+        skillsCall({ op: "saveHouse", kind: "audio", scope, style: Object.keys(presets).length ? { presets } : null });
+      },
+    };
+
     const pm = {
       show: (...frames) => {
         // Never throws (w242): what cannot be shown is a warning.
@@ -7982,6 +8184,19 @@
           for (const layerId of list(clips)) call("edit_video", { operation: "audio", layerId, ...o });
         },
         loudness: (s) => pm.media.waveform(s),
+        effects: {
+          list: (filter) => (filter?.category ? REG.audioEffects.filter((e) => e.category === filter.category) : REG.audioEffects),
+          describe: (id) => audioInfo(audioType(id)),
+          add: async (target, effect, params, o) => audioFxAdd(target, effect, params, o),
+          on: async (target) => audioFxOn(target),
+          get: async (fx) => audioFxGet(fx),
+          set: async (fx, params, o) => audioFxSet(fx, params, o),
+          enable: async (fx, on) => audioFxPatch(fx, { enabled: on !== false }),
+          move: async (fx, index) => audioFxPatch(fx, { index }),
+          remove: async (fx) => audioFxRemove(fx),
+        },
+        enhance: async (clips, o = {}) => enhance(clips, o),
+        presets: audioPresets,
       },
       look: {
         frames: async (times, o = {}) => {

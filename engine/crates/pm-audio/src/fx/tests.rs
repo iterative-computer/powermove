@@ -162,11 +162,11 @@ fn de_hum_cuts_the_mains_and_its_harmonics_only() {
             (0.2 * (2.0 * PI * 60.0 * t).sin() + 0.1 * (2.0 * PI * 180.0 * t).sin()) as f32
         })
         .collect();
-    let mut c = chain(defs::DEHUM, &[("frequency", 1.0), ("harmonics", 4.0), ("reduction", 40.0)], 1);
+    let mut c = chain(defs::DEHUM, &[("frequency", 60.0), ("harmonics", 4.0), ("reduction", 40.0)], 1);
     let mut buf = vec![hum];
     run(&mut c, &mut buf, 512);
     assert!(db(peak(&buf[0][n / 2..]) / 0.3) < -25.0, "{}", peak(&buf[0][n / 2..]));
-    let mut c = chain(defs::DEHUM, &[("frequency", 1.0), ("reduction", 40.0)], 1);
+    let mut c = chain(defs::DEHUM, &[("frequency", 60.0), ("reduction", 40.0)], 1);
     let mut voice = vec![sine(1000.0, 0.3, n / 2)];
     run(&mut c, &mut voice, 512);
     assert!(db(peak(&voice[0][n / 4..]) / 0.3).abs() < 0.2);

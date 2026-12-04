@@ -128,7 +128,9 @@ fn entry_topic(kind: &str, row: &Value) -> String {
             ""
         }
     );
-    let call = if kind == "effect" {
+    let call = if kind == "effect" && id.starts_with("audio.") {
+        format!("await pm.audio.effects.add(clip | \"master\", {}, {{", json!(id))
+    } else if kind == "effect" {
         format!("await pm.effects.add(layer, {}, {{", json!(id))
     } else {
         format!(
@@ -361,6 +363,15 @@ pub fn overview(registry: &Registry) -> String {
             );
         }
     }
+    out.push_str("Audio effects (pm.audio.effects; on a clip, a track or \"master\"; types [\"effect:<id>\"] for parameters):\n");
+    for e in registry.data["audioEffects"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "    {} — {}",
+            e["id"].as_str().unwrap_or(""),
+            e["description"].as_str().unwrap_or("")
+        );
+    }
     out.push_str("Transitions:\n");
     for t in registry.data["transitions"]
         .as_array()
@@ -438,7 +449,10 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     }
     for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {
         if let Some(id) = name.strip_prefix(&format!("{kind}:")) {
-            let rows = registry.data[list].as_array().cloned().unwrap_or_default();
+            let mut rows = registry.data[list].as_array().cloned().unwrap_or_default();
+            if kind == "effect" {
+                rows.extend(registry.data["audioEffects"].as_array().cloned().unwrap_or_default());
+            }
             return rows
                 .iter()
                 .find(|r| r["id"] == id)
@@ -554,7 +568,7 @@ pub fn library(registry: &Registry) -> String {
             help.insert(name.into(), json!(text));
         }
     }
-    for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {
+    for (kind, list) in [("effect", "effects"), ("effect", "audioEffects"), ("transition", "transitions")] {
         for row in registry.data[list].as_array().into_iter().flatten() {
             help.insert(
                 format!("{kind}:{}", row["id"].as_str().unwrap_or("")),

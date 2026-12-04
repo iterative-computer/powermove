@@ -987,7 +987,11 @@ pub fn find_prop<'a>(layer: &'a Node, key: &JsString) -> JsResult<Got<'a>> {
     }
     let fid = split_part(k, 0).unwrap_or(b"");
     let pk = split_part(k, 1);
-    let effects = node::array_or_empty(node::member(l, "fx"))?;
+    // Picture effects, then the audio chain (`audioFx`, same entry shape;
+    // ids are unique across both).
+    let effects = node::array_or_empty(node::member(l, "fx"))?
+        .iter()
+        .chain(node::array_or_empty(node::member(l, "audioFx"))?.iter());
     let mut found_fx = None;
     for f in effects {
         let id = node::get_checked(Some(f), b"id")?;
@@ -1066,7 +1070,8 @@ pub fn all_props<'a>(
             });
         }
     }
-    for fx in node::array_or_empty(node::member(l, "fx"))? {
+    let audio = node::array_or_empty(node::member(l, "audioFx"))?;
+    for fx in node::array_or_empty(node::member(l, "fx"))?.iter().chain(audio.iter()) {
         let fx_id = node::get_checked(Some(fx), b"id")?.to_js();
         let group = node::get(fx, b"type").to_js();
         let on = node::member(Some(fx), "on");

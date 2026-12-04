@@ -217,7 +217,11 @@ impl ChainPlan {
                     animated.push(i);
                 }
             }
-            let sidechain = node::string(static_value(node::member(p, "sidechain")))
+            // The key layer: a layer input (`inputs.sidechain.layerId`, as
+            // the kernel stores layer parameters), else a plain id in `p`.
+            let input = node::member(node::member(node::member(entry, "inputs"), "sidechain"), "layerId");
+            let sidechain = node::string(input)
+                .or_else(|| node::string(static_value(node::member(p, "sidechain"))))
                 .map(|s| s.to_string_lossy())
                 .filter(|s| !s.is_empty());
             slots.push(SlotPlan {

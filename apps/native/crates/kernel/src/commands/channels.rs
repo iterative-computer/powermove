@@ -178,10 +178,13 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
         }
         wrap(layer, &[key(k)]);
     }
-    if let Some(fx_id) = channel.strip_suffix(".$enabled")
-        && let Some(i) = index_by_id(layer.get("fx"), fx_id)
-    {
-        wrap(layer, &[key("fx"), Step::Index(i), key("on")]);
+    if let Some(fx_id) = channel.strip_suffix(".$enabled") {
+        for chain in ["fx", "audioFx"] {
+            if let Some(i) = index_by_id(layer.get(chain), fx_id) {
+                wrap(layer, &[key(chain), Step::Index(i), key("on")]);
+                break;
+            }
+        }
     }
     if let Some(rest) = channel.strip_prefix("m.")
         && let Some((mask_id, field @ ("shape" | "mode" | "on"))) = rest.split_once('.')
@@ -361,11 +364,14 @@ pub(crate) fn find(layer: &Value, channel: &str) -> Option<Vec<Step>> {
     }
     let mut parts = channel.split('.');
     let (fx_id, param) = (parts.next()?, parts.next()?);
-    let i = index_by_id(layer.get("fx"), fx_id)?;
+    // A picture effect, else an audio effect (ids are unique across both).
+    let (chain, i) = ["fx", "audioFx"]
+        .into_iter()
+        .find_map(|chain| index_by_id(layer.get(chain), fx_id).map(|i| (chain, i)))?;
     if param == "$enabled" {
-        found(vec![key("fx"), Step::Index(i), key("on")])
+        found(vec![key(chain), Step::Index(i), key("on")])
     } else {
-        found(vec![key("fx"), Step::Index(i), key("p"), key(param)])
+        found(vec![key(chain), Step::Index(i), key("p"), key(param)])
     }
 }
 
@@ -544,13 +550,16 @@ pub(crate) fn all(layer: &Value) -> Vec<(String, Vec<Step>)> {
             out.push((format!("l.{k}"), vec![key(k)]));
         }
     }
-    if let Some(fx) = layer.get("fx").and_then(Value::as_array) {
+    for chain in ["fx", "audioFx"] {
+        let Some(fx) = layer.get(chain).and_then(Value::as_array) else {
+            continue;
+        };
         for (i, e) in fx.iter().enumerate() {
             let id = e.get("id").and_then(Value::as_str).unwrap_or_default();
             if e.get("on").is_some_and(is_property) {
                 out.push((
                     format!("{id}.$enabled"),
-                    vec![key("fx"), Step::Index(i), key("on")],
+                    vec![key(chain), Step::Index(i), key("on")],
                 ));
             }
             if let Some(p) = e.get("p").and_then(Value::as_object) {
@@ -559,7 +568,7 @@ pub(crate) fn all(layer: &Value) -> Vec<(String, Vec<Step>)> {
                         let k = k.to_string_lossy();
                         out.push((
                             format!("{id}.{k}"),
-                            vec![key("fx"), Step::Index(i), key("p"), Step::Key(k)],
+                            vec![key(chain), Step::Index(i), key("p"), Step::Key(k)],
                         ));
                     }
                 }

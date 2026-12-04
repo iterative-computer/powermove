@@ -22,7 +22,7 @@ impl DeHum {
     }
 
     pub fn configure(&mut self, v: &Values, rate: f64) {
-        let f0 = if v.get("frequency").round() as i64 == 0 { 50.0 } else { 60.0 };
+        let f0 = if v.get("frequency") < 55.0 { 50.0 } else { 60.0 };
         let harmonics = (v.get("harmonics").round() as usize).clamp(1, MAX_HARMONICS);
         let cut = -v.get("reduction").clamp(0.0, 60.0);
         let q = v.get("q").max(1.0);

@@ -216,6 +216,7 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
         "masteringPeak",
         "audioGain",
         "audioLimit",
+        "audioFx",
     ];
     let o = v
         .as_object()
@@ -274,6 +275,7 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
             Some(Value::Null) => Some(None),
             Some(_) => Some(Some(number(v, "audioLimit", 0.)?)),
         },
+        audio_fx: v.get("audioFx").map(model),
         export_defaults: None,
     })
 }
@@ -1044,7 +1046,7 @@ fn plan_on(
             "add_effect" => {
                 let id = target()?;
                 let name = required(&c, "effect")?;
-                let definition = definition(state, "effects", &name)?;
+                let definition = definition(state, effect_registry(&name), &name)?;
                 for (key, value) in c["parameters"].as_object().into_iter().flatten() {
                     check_parameter_name(&definition, &name, key)?;
                     check_grade_value(&definition, key, value)?;
@@ -1093,12 +1095,11 @@ fn plan_on(
                     return Err(Error::invalid("Unsupported effect field"));
                 }
                 let layer = p.layer(&id).unwrap_or_default();
-                let instance = layer["fx"]
-                    .as_array()
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|fx| fx["id"] == c["effect"] || fx["type"] == c["effect"])
-                    })
+                let instance = ["fx", "audioFx"]
+                    .into_iter()
+                    .filter_map(|chain| layer[chain].as_array())
+                    .flatten()
+                    .find(|fx| fx["id"] == c["effect"] || fx["type"] == c["effect"])
                     .ok_or_else(|| Error::invalid("Effect not found"))?;
                 data = json!({"id":id,"effectId":instance["id"]});
                 EffectCommand::Set {
@@ -1701,6 +1702,16 @@ fn caption_source(command: &mut Value, offset_cues: bool) -> Result<CueSource> {
     Ok(CueSource::Cues(model(&cues)))
 }
 
+/// The registry an effect type is defined in: audio effects (`audio.*`) have
+/// their own.
+fn effect_registry(kind: &str) -> &'static str {
+    if pm_kernel::commands::effects::chain_for_type(kind) == pm_kernel::commands::effects::AUDIO_FX {
+        pm_kernel::state::AUDIO_EFFECTS
+    } else {
+        "effects"
+    }
+}
+
 fn definition(
     state: Option<&pm_kernel::state::StateSnapshot>,
     registry: &str,
@@ -1955,11 +1966,13 @@ fn effect_parameter(
 ) -> Option<(Value, String)> {
     let (effect, key) = path.split_once('.')?;
     let layer = layer?;
-    let instance = layer["fx"]
-        .as_array()?
-        .iter()
+    let instance = ["fx", "audioFx"]
+        .into_iter()
+        .filter_map(|chain| layer[chain].as_array())
+        .flatten()
         .find(|fx| fx["id"] == effect)?;
-    let definition = definition(state, "effects", instance["type"].as_str()?).ok()?;
+    let kind = instance["type"].as_str()?;
+    let definition = definition(state, effect_registry(kind), kind).ok()?;
     Some((definition, key.to_owned()))
 }
 

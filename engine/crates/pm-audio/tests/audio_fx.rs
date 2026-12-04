@@ -118,7 +118,8 @@ fn a_sidechained_compressor_ducks_music_under_the_voice() {
     write_wav(&music, SR, &[tone(SR, 3.0, 200.0, 0.3)]);
     write_wav(&voice, SR, &[tone(SR, 1.0, 3000.0, 0.5)]);
     let rig = Rig::new(&[("m", &music), ("v", &voice)]);
-    let duck = chain(&[fx_with(
+    // The key layer as the kernel stores a layer parameter.
+    let compressor = fx_with(
         "k",
         "audio.compressor",
         "true",
@@ -127,9 +128,10 @@ fn a_sidechained_compressor_ducks_music_under_the_voice() {
             ("ratio", ch("10")),
             ("attack", ch("5")),
             ("release", ch("100")),
-            ("sidechain", ch(r#""V""#)),
         ],
-    )]);
+    );
+    let keyed = format!(r#"{},"inputs":{{"sidechain":{{"layerId":"V"}}}}}}"#, &compressor[..compressor.len() - 1]);
+    let duck = chain(&[keyed]);
     let doc = project(
         30.0,
         3.0,

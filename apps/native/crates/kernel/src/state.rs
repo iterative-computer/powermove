@@ -45,6 +45,7 @@ pub const REGISTRIES: &[&str] = &[
     "commands",
     "keybindings",
     "effects",
+    AUDIO_EFFECTS,
     "transitions",
     "layerTypes",
     "themes",
@@ -119,6 +120,9 @@ pub struct StateSnapshot {
 /// The kernel's own effect and transition providers (v1 registered its
 /// built-in transitions at boot too). They sit first in the stack, so an
 /// extension registering the same id wins and disposal reveals the built-in.
+/// The registry of audio effect definitions (`pm_fx_defs::audio`).
+pub const AUDIO_EFFECTS: &str = "audioEffects";
+
 fn builtin_registries() -> Arc<BTreeMap<String, Vec<Registration>>> {
     static SEED: std::sync::OnceLock<Arc<BTreeMap<String, Vec<Registration>>>> =
         std::sync::OnceLock::new();
@@ -139,6 +143,14 @@ fn builtin_registries() -> Arc<BTreeMap<String, Vec<Registration>>> {
             .effects
             .iter()
             .map(|d| register("effects", "effect", d))
+            // Audio effects (`audio.*`) sit in their own registry: the
+            // picture effect browsers and the renderer never list them.
+            .chain(
+                pm_fx_defs::audio::definitions()
+                    .iter()
+                    .map(|d| register(AUDIO_EFFECTS, "audioEffect", d))
+                    .collect::<Vec<_>>(),
+            )
             .chain(
                 pm_fx_defs::builtins()
                     .transitions
