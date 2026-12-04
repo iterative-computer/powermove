@@ -2744,7 +2744,7 @@ fn reels_start_and_end_on_whole_sentences_and_warn_on_a_back_reference() {
 #[test]
 fn compact_dialogue_pages_its_words_and_word_tuples_carry_their_index() {
     let f = Fixture::new();
-    let many: Vec<Value> = (0..1500)
+    let many: Vec<Value> = (0..6000)
         .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
         .collect();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!([]) }));
@@ -2766,12 +2766,12 @@ fn compact_dialogue_pages_its_words_and_word_tuples_carry_their_index() {
     assert!(num(&pages[0]["n"]) > 100., "the first page holds words: {r}");
     let mut next = 0.;
     for p in pages {
-        assert!(num(&p["size"]) < 14000., "{r}");
+        assert!(num(&p["size"]) < 56000., "{r}");
         assert_eq!(num(&p["first"]), next, "{r}");
         next += num(&p["n"]);
-        assert_eq!(p["total"], 1500, "{r}");
+        assert_eq!(p["total"], 6000, "{r}");
     }
-    assert_eq!(next, 1500., "{r}");
+    assert_eq!(next, 6000., "{r}");
     // Word 500 sits at 100 s: its tuple starts with its index.
     assert_eq!(r["span"][0][0], 500, "{r}");
     assert_eq!(r["span"][0][1], "word", "{r}");
@@ -3209,10 +3209,10 @@ fn cut_ids_check_help_names_every_namespace_and_an_unmeasured_mix_says_why() {
 #[test]
 fn every_dialogue_page_holds_its_own_lines_and_gaps_and_result_pages_parse() {
     let f = Fixture::new();
-    let many: Vec<Value> = (0..1500)
+    let many: Vec<Value> = (0..6000)
         .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
         .collect();
-    let gaps: Vec<Value> = (0..1500).filter(|i| i % 9 == 8).map(|i| json!({"afterWord": i, "beforeWord": i + 1, "start": 0.2 * i as f64 + 0.15, "end": 0.2 * i as f64 + 0.2, "quiet": true, "says": "quiet", "sound": []})).collect();
+    let gaps: Vec<Value> = (0..6000).filter(|i| i % 9 == 8).map(|i| json!({"afterWord": i, "beforeWord": i + 1, "start": 0.2 * i as f64 + 0.15, "end": 0.2 * i as f64 + 0.2, "quiet": true, "says": "quiet", "sound": []})).collect();
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!(gaps) }));
     let r = f.script(
         &json!([]),
@@ -3237,9 +3237,9 @@ fn every_dialogue_page_holds_its_own_lines_and_gaps_and_result_pages_parse() {
         assert!(num(&p["gaps"]) >= 1., "every page has its gaps: {r}");
         assert_eq!(p["linesIn"], true, "{r}");
         assert_eq!(p["gapsIn"], true, "{r}");
-        assert!(num(&p["size"]) < 14000., "{r}");
+        assert!(num(&p["size"]) < 56000., "{r}");
     }
-    assert_eq!(next, 1500., "{r}");
+    assert_eq!(next, 6000., "{r}");
     // The whole read, oversized: each page of it is the read with a run of
     // its words.
     let mut s = f.session();

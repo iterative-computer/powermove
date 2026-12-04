@@ -2347,7 +2347,8 @@ mod tests {
     fn reading_all_skills_comes_in_pages_that_fit_a_return() {
         let first = super::script_skills_call(&json!({"op":"read","name":"all"})).unwrap();
         let pages = first["pages"].as_u64().unwrap();
-        assert!(pages >= 2, "{}", first["pages"]);
+        let total: usize = pm_agents::skills::library().iter().map(|s| s.text.len()).sum();
+        assert!(pages as usize >= total.div_ceil(SKILL_PAGE + 1024), "{} pages for {total} bytes", first["pages"]);
         let mut seen = String::new();
         for page in 1..=pages {
             let read = super::script_skills_call(&json!({"op":"read","name":"all","page":page})).unwrap();
@@ -2375,7 +2376,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+            json!({"script":"return Array.from({ length: 16000 }, (_, i) => `word ${i}`);"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         // No finish: the host is gone, and the next one remembers nothing.
@@ -2386,7 +2387,7 @@ mod tests {
             script::TOOL,
             json!({"script":"return (pm.result.last() as string[]).length;"}),
         );
-        assert_eq!(result(&last)["value"], 4000, "{last}");
+        assert_eq!(result(&last)["value"], 16000, "{last}");
     }
 
     /// w227: pm.state set in one turn is there in the next even when the
@@ -2413,7 +2414,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+            json!({"script":"return Array.from({ length: 16000 }, (_, i) => `word ${i}`);"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         session.finish(true).unwrap();
@@ -2429,7 +2430,7 @@ mod tests {
             script::TOOL,
             json!({"script":"return (pm.result.last() as string[]).length;"}),
         );
-        assert_eq!(result(&last)["value"], 4000, "{last}");
+        assert_eq!(result(&last)["value"], 16000, "{last}");
     }
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
