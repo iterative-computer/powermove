@@ -811,6 +811,12 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
+        if matches!(
+            action["type"].as_str(),
+            Some("mod.toggle" | "mod.switch" | "mod.reset" | "mod.customize")
+        ) {
+            return Ok(true);
+        }
         if action["type"] == "extension.enabled" {
             let latest = self.settings_snapshot()?;
             return Ok(latest["extensions"]
@@ -1092,6 +1098,44 @@ impl Backend {
                 store.set_language(action["value"].as_str().ok_or("Choose a language.")?)?;
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == "theme.mode" => {
+                let mode = action["value"]
+                    .as_str()
+                    .filter(|m| matches!(*m, "system" | "light" | "dark"))
+                    .ok_or("Theme mode must be system, light, or dark")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "themeMode", "args": [mode]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "theme.preset" => {
+                let id = action["value"]
+                    .as_str()
+                    .filter(|id| pm_design::ThemeOverride::preset(id).is_some())
+                    .ok_or("Unknown theme preset")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "themePreset", "args": [id]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "workspace.preset" => {
+                let id = action["value"]
+                    .as_str()
+                    .filter(|id| {
+                        matches!(
+                            *id,
+                            "powermove" | "after-effects" | "premiere-pro" | "davinci-resolve"
+                        )
+                    })
+                    .ok_or("Unknown workspace preset")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "workspacePreset", "args": [id]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("write") => {
                 let value = &action["value"];
                 if action["id"] == "memory.enabled" {
@@ -1217,6 +1261,35 @@ impl Backend {
                 ))
             }
             Some("extensions.retry") => Ok(NativeCommand::Value(self.settings_snapshot()?)),
+            Some("mod.toggle") => {
+                let id = action["id"].as_str().ok_or("Interface mod id")?;
+                let enabled = action["enabled"].as_bool().ok_or("Interface mod enabled")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modToggle", "args": [id, enabled]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.switch") => {
+                let preset = action["preset"].as_str().ok_or("Interface mod preset")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modSwitch", "args": [preset]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.reset") => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({"name": "modReset", "args": []})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.customize") => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({"name": "modCustomize", "args": []})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("speech") => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 let id = action["id"].as_str().ok_or("Speech model")?;
@@ -1321,6 +1394,12 @@ impl Backend {
                 self.native
                     .platform
                     .push(("command".into(), json!({"name": "bringWorkspace"})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("row") if action["action"] == "theme.reset" => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({"name": "themeReset"})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             // Keychain consent belongs to the app: it asks before anything is read.
@@ -1957,7 +2036,68 @@ fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
         .ok_or("Invalid setting value".into())
 }
 
+pub(crate) fn theme_tokens_schema(
+    scheme: pm_design::Scheme,
+    override_state: Option<&pm_design::ThemeOverride>,
+) -> Result<Value, String> {
+    let entries = match override_state {
+        Some(over) => over
+            .schema(scheme, pm_design::Accessibility::default())
+            .map_err(|e| e.0)?,
+        None => pm_design::Tokens::new(scheme, pm_design::Accessibility::default()).schema(),
+    };
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
 pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
+    if key == "themeOverride" {
+        if value.is_null() {
+            return Ok(());
+        }
+        let parsed: pm_design::ThemeOverride = serde_json::from_value(value.clone())
+            .map_err(|e| format!("Invalid themeOverride: {e}"))?;
+        if let Some(mode) = parsed.mode.as_deref()
+            && !matches!(mode, "system" | "light" | "dark")
+        {
+            return Err("Invalid themeOverride mode".into());
+        }
+        parsed
+            .resolve(pm_design::Scheme::Dark, Default::default())
+            .map_err(|e| e.0)?;
+        parsed
+            .resolve(pm_design::Scheme::Light, Default::default())
+            .map_err(|e| e.0)?;
+        return Ok(());
+    }
+    if key == "chromeOverride" {
+        if value.is_null() {
+            return Ok(());
+        }
+        let Some(obj) = value.as_object() else {
+            return Err("chromeOverride must be a JSON object or null".into());
+        };
+        if obj
+            .get("panelHeaders")
+            .or_else(|| obj.get("panel_headers"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("settings")))
+        {
+            return Err("settings panel header is protected".into());
+        }
+        if obj
+            .get("toolbar")
+            .and_then(|t| t.get("hidden"))
+            .and_then(Value::as_array)
+            .is_some_and(|h| {
+                h.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| id.eq_ignore_ascii_case("settings"))
+            })
+        {
+            return Err("settings toolbar item is protected".into());
+        }
+        return Ok(());
+    }
     let valid = match key {
         "themeMode" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         "openProjectsIn" => matches!(value.as_str(), Some("tabs" | "windows")),
@@ -2468,5 +2608,66 @@ mod agent_client_tests {
             "errors":{"claude-code":"Claude Code could not change its settings."}}));
         assert_eq!(rows[0]["id"], "agents.claude-code");
         assert_eq!(rows[0]["error"], "Claude Code could not change its settings.");
+    }
+}
+
+#[cfg(test)]
+mod theme_and_chrome_tests {
+    use super::{theme_tokens_schema, validate_profile};
+    use serde_json::json;
+
+    #[test]
+    fn theme_override_and_chrome_override_profiles_validate() {
+        assert!(validate_profile("themeOverride", &json!(null)).is_ok());
+        assert!(
+            validate_profile(
+                "themeOverride",
+                &json!({
+                    "mode": "dark",
+                    "darkTokens": { "colors.window": "#1D1D1D", "metrics.gap": 4 }
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile(
+                "themeOverride",
+                &json!({ "darkTokens": { "colors.unknown": "#FFFFFF" } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({
+                    "panel_headers": { "assets": { "title": "Project" } },
+                    "toolbar": { "hidden": ["export"] }
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({ "toolbar": { "hidden": ["settings"] } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({ "panel_headers": { "settings": { "hidden": true } } })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn theme_tokens_schema_lists_all_patchable_tokens() {
+        let schema = theme_tokens_schema(pm_design::Scheme::Dark, None).unwrap();
+        let arr = schema.as_array().unwrap();
+        assert_eq!(arr.len(), pm_design::Tokens::PATCHABLE.len());
+        assert!(arr.iter().any(|e| e["name"] == "colors.window"));
+        assert!(arr.iter().any(|e| e["name"] == "colors.accent"));
     }
 }

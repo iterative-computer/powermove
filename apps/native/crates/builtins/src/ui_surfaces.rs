@@ -76,6 +76,39 @@ pub const BUILTIN_SLOTS: [&str; 44] = [
     "store.bottom",
 ];
 
+/// Inline Properties panel section slot IDs for non-destructive extension augmentation.
+pub const INSPECTOR_SECTION_SLOTS: [&str; 8] = [
+    "inspector.section:top",
+    "inspector.section:tool-defaults",
+    "inspector.section:composition",
+    "inspector.section:content",
+    "inspector.section:transform",
+    "inspector.section:effects",
+    "inspector.section:masks",
+    "inspector.section:bottom",
+];
+
+/// Matches explicit and custom `inspector.section:<sectionId>` inline Properties slots.
+pub fn is_inspector_section_slot(id: &str) -> bool {
+    if is_protected_surface(id) {
+        return false;
+    }
+    if INSPECTOR_SECTION_SLOTS.contains(&id) {
+        return true;
+    }
+    let Some(section) = id.strip_prefix("inspector.section:") else {
+        return false;
+    };
+    !section.is_empty()
+        && !is_protected_surface(section)
+        && section.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 /// Settings and its descendants are reserved for Powermove.
 pub fn is_protected_surface(id: &str) -> bool {
     id.eq_ignore_ascii_case("settings")
@@ -87,12 +120,12 @@ pub fn is_protected_surface(id: &str) -> bool {
             })
 }
 
-/// Accepts a named slot or a safe panel id followed by `.top` or `.bottom`.
+/// Accepts a named slot, an inline `inspector.section:*` slot, or a safe panel id followed by `.top` or `.bottom`.
 pub fn is_valid_slot(slot: &str) -> bool {
     if is_protected_surface(slot) {
         return false;
     }
-    if BUILTIN_SLOTS.contains(&slot) {
+    if BUILTIN_SLOTS.contains(&slot) || is_inspector_section_slot(slot) {
         return true;
     }
     let Some((panel, "top" | "bottom")) =
@@ -123,6 +156,10 @@ pub(crate) fn surfaces() -> Value {
         .into_iter()
         .chain(["panel:<panelId>.top", "panel:<panelId>.bottom"])
         .collect();
+    let inspector_section_slots: Vec<_> = INSPECTOR_SECTION_SLOTS
+        .into_iter()
+        .chain(["inspector.section:<sectionId>"])
+        .collect();
     let replaceable_panels: Vec<_> = BUILTIN_PANELS
         .iter()
         .map(|p| p.id.as_str())
@@ -134,6 +171,7 @@ pub(crate) fn surfaces() -> Value {
         "statusBarTargets": STATUS_BAR_TARGETS,
         "statusBarSides": STATUS_BAR_SIDES,
         "slots": slots,
+        "inspectorSectionSlots": inspector_section_slots,
         "contextMenus": CONTEXT_MENUS,
         "replaceablePanels": replaceable_panels,
         "excluded": ["settings"],
@@ -318,4 +356,30 @@ fn valid_menu(value: &Value, depth: usize) -> bool {
                         && optional(item, "submenu", |v| valid_menu(v, depth + 1))
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_section_slots_are_validated_and_advertised() {
+        for slot in INSPECTOR_SECTION_SLOTS {
+            assert!(is_inspector_section_slot(slot), "{slot}");
+            assert!(is_valid_slot(slot), "{slot}");
+        }
+        assert!(is_inspector_section_slot("inspector.section:custom-plugin"));
+        assert!(is_valid_slot("inspector.section:custom_1"));
+        assert!(!is_inspector_section_slot("inspector.section:"));
+        assert!(!is_inspector_section_slot("inspector.section:settings"));
+        assert!(!is_inspector_section_slot("inspector.section:../bad"));
+        assert!(!is_inspector_section_slot("inspector.top"));
+        assert!(!is_valid_slot("inspector.section:settings.sub"));
+        let catalog = surfaces();
+        let advertised = catalog["inspectorSectionSlots"].as_array().unwrap();
+        for slot in INSPECTOR_SECTION_SLOTS {
+            assert!(advertised.contains(&json!(slot)));
+        }
+        assert!(advertised.contains(&json!("inspector.section:<sectionId>")));
+    }
 }

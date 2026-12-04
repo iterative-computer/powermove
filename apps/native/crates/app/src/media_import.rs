@@ -83,6 +83,7 @@ impl Controller {
                             plan,
                             place_at.map(|at| (at, None)),
                             None,
+                            None,
                             SvgPlacement::default(),
                             cx,
                         );
@@ -329,8 +330,13 @@ impl Controller {
         self.pro_media.preferences().import_to_timeline
     }
     /// The Tracks timeline as it is: several files imported to the
-    /// playhead lie end to end there instead of on top of each other.
-    fn track_run(&self, cx: &App) -> Option<pm_builtins::media_import::TrackRun> {
+    /// playhead lie end to end there instead of on top of each other, and a
+    /// drop onto a specific track targets that lane first.
+    fn track_run(
+        &self,
+        preferred_lane: Option<(bool, u32)>,
+        cx: &App,
+    ) -> Option<pm_builtins::media_import::TrackRun> {
         use pm_panel_timeline::{TimelineMode, tracks::Area};
         let model = self.builtins.timeline.as_ref()?.read(cx).model();
         if model.mode != TimelineMode::Tracks {
@@ -343,7 +349,10 @@ impl Controller {
             .filter(|i| i.area != Area::Captions)
             .map(|i| (i.area == Area::Audio, i.lane as u32, i.from, i.from + i.duration))
             .collect();
-        Some(pm_builtins::media_import::TrackRun { occupied })
+        Some(pm_builtins::media_import::TrackRun {
+            occupied,
+            preferred_lane,
+        })
     }
     /// Files dropped on the viewer: placed at the playhead, on top.
     pub(crate) fn drop_on_viewer(
@@ -387,18 +396,29 @@ impl Controller {
         match drop.what {
             Dropped::Files { paths, alt } => {
                 let svg = svg_drop_placement(alt, None, Some(self.time()));
-                self.import_drop(paths, alt, Some((drop.at, drop.index)), None, svg, cx)
-            }
-            Dropped::ProjectItems | Dropped::ProjectItemsAsImage => self.place_project_items_at(
-                drop.at,
-                drop.index,
-                svg_drop_placement(
-                    matches!(drop.what, Dropped::ProjectItemsAsImage),
+                self.import_drop_on_track(
+                    paths,
+                    alt,
+                    Some((drop.at, drop.index)),
                     None,
-                    Some(self.time()),
-                ),
-                cx,
-            ),
+                    drop.target_track,
+                    svg,
+                    cx,
+                )
+            }
+            Dropped::ProjectItems | Dropped::ProjectItemsAsImage => {
+                self.place_project_items_on_track(
+                    drop.at,
+                    drop.index,
+                    drop.target_track,
+                    svg_drop_placement(
+                        matches!(drop.what, Dropped::ProjectItemsAsImage),
+                        None,
+                        Some(self.time()),
+                    ),
+                    cx,
+                )
+            }
         }
     }
     /// The Project panel's dragged items placed at `at` from stack `index`
@@ -720,6 +740,17 @@ impl Controller {
         svg: SvgPlacement,
         cx: &mut Context<Self>,
     ) {
+        self.place_project_items_on_track(at, index, None, svg, cx);
+    }
+
+    pub(crate) fn place_project_items_on_track(
+        &mut self,
+        at: f64,
+        index: Option<usize>,
+        target_track: Option<(bool, u32)>,
+        svg: SvgPlacement,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(runtime), Some(published)) =
             (self.builtins.runtime.clone(), self.published.clone())
         else {
@@ -730,6 +761,11 @@ impl Controller {
         };
         let check = runtime.clone();
         let still = self.pro_media.preferences().still();
+        let track_run = if index.is_none() || target_track.is_some() {
+            self.track_run(target_track, cx)
+        } else {
+            None
+        };
         let document = published.snapshot.doc_id;
         let revision = published.revision();
         let composition = published.snapshot.open_comp();
@@ -743,13 +779,14 @@ impl Controller {
                         _ => (drag.assets, vec![]),
                     };
                     Some(
-                        pm_builtins::media_import::place_items_with_svg(
+                        pm_builtins::media_import::place_items_in_tracks(
                             &published,
                             &assets,
                             &compositions,
                             at,
                             index,
                             still,
+                            track_run.as_ref(),
                             svg,
                         )
                         .map(|(layers, commands, notices)| (drag.name, layers, commands, notices)),
@@ -809,6 +846,20 @@ impl Controller {
         svg: SvgPlacement,
         cx: &mut Context<Self>,
     ) {
+        self.import_drop_on_track(paths, alt, place, folder, None, svg, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_drop_on_track(
+        &mut self,
+        paths: Vec<PathBuf>,
+        alt: bool,
+        place: Option<(f64, Option<usize>)>,
+        folder: Option<String>,
+        target_track: Option<(bool, u32)>,
+        svg: SvgPlacement,
+        cx: &mut Context<Self>,
+    ) {
         let media = self.open_dropped_project(paths, cx);
         if media.is_empty() {
             return;
@@ -841,7 +892,7 @@ impl Controller {
                 if v.session.is_none() {
                     return;
                 }
-                v.bring(plan, place, folder, svg, cx);
+                v.bring(plan, place, folder, target_track, svg, cx);
                 drop(received);
             });
         })
@@ -855,6 +906,7 @@ impl Controller {
         plan: Brought,
         place: Option<(f64, Option<usize>)>,
         folder: Option<String>,
+        target_track: Option<(bool, u32)>,
         svg: SvgPlacement,
         cx: &mut Context<Self>,
     ) {
@@ -870,12 +922,15 @@ impl Controller {
             );
         }
         if !plan.files.is_empty() {
+            let track_run = target_track
+                .and_then(|preferred| self.track_run(Some(preferred), cx));
             self.import(
                 ImportRequest {
                     paths: plan.files,
                     folder: folder.clone(),
                     place_at: place.map(|(at, _)| at),
                     place_index: place.and_then(|(_, index)| index),
+                    track_run,
                     svg,
                     ..Default::default()
                 },
@@ -1178,13 +1233,14 @@ impl Controller {
         // What plays now: an imported file that is a missing item relinks it.
         request.originals = self.media_base.originals.clone();
         request.still = self.pro_media.preferences().still();
-        if request.place_at.is_some()
+        if request.track_run.is_none()
+            && request.place_at.is_some()
             && request.place_index.is_none()
             && request.replace.is_none()
             && request.sequence.is_none()
             && request.paths.len() > 1
         {
-            request.track_run = self.track_run(cx);
+            request.track_run = self.track_run(None, cx);
         }
         // Close and quit wait for this fence, so an import never lands half way.
         let Some(operation) = self.mcp.try_operation() else {

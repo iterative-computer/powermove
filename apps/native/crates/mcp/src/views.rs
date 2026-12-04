@@ -144,8 +144,13 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
 /// its own).
 pub fn open_composition(host: &Automation, id: &str) -> Result<(String, String)> {
     let view = host.original_view(id)?;
-    let root = view
-        .snapshot
+    open_composition_from_snapshot(&view.snapshot, id)
+}
+pub(crate) fn open_composition_from_snapshot(
+    snapshot: &pm_kernel::Snapshot,
+    id: &str,
+) -> Result<(String, String)> {
+    let root = snapshot
         .root()
         .ok_or_else(|| Error::invalid("Missing document"))?;
     let text = |node: Option<&pm_model::Node>| {
@@ -179,55 +184,97 @@ pub fn composition_change(
     )
 }
 
+fn node_str(n: Option<&pm_model::Node>) -> Option<&str> {
+    match n?.kind() {
+        pm_model::NodeKind::String(s) => s.as_str(),
+        _ => None,
+    }
+}
+fn node_num(n: Option<&pm_model::Node>) -> Option<f64> {
+    match n?.kind() {
+        pm_model::NodeKind::Number(v) => Some(*v),
+        _ => None,
+    }
+}
+fn node_json(n: Option<&pm_model::Node>) -> Value {
+    n.map_or(Value::Null, |node| json_value(&node.to_value()))
+}
+fn comp_summary(id: &str, c: &pm_model::Node, open: Option<&str>) -> Value {
+    let layer_count = pm_kernel::model::layers_of(c).count();
+    json!({
+        "id": id,
+        "name": node_json(c.get("name")),
+        "width": node_json(c.get("w")),
+        "height": node_json(c.get("h")),
+        "fps": node_json(c.get("fps")),
+        "duration": node_json(c.get("dur")),
+        "layerCount": layer_count,
+        "open": Some(id) == open,
+    })
+}
+fn assets_from_root(root: &pm_model::Node) -> Vec<&pm_model::Node> {
+    use pm_kernel::asset_order::{FIELD, arrange};
+    let Some(pm_model::NodeKind::Object(assets)) = root.get("assets").map(pm_model::Node::kind)
+    else {
+        return Vec::new();
+    };
+    let order = root.get(FIELD);
+    let keys: Vec<pm_model::JsString> = assets
+        .keys()
+        .filter_map(|k| k.as_str().map(pm_model::JsString::from))
+        .collect();
+    arrange(keys, &|id| {
+        node_num(order.and_then(|o| o.get(id.as_str()?)))
+    })
+    .into_iter()
+    .filter_map(|id| assets.get(id.as_str()?.as_bytes()))
+    .collect()
+}
+
 pub fn project_state(host: &Automation, id: &str, a: &Value) -> Result<Value> {
     project_state_at(host, id, a, host.selection(id)?, host.playhead(id))
 }
-pub fn project_state_at(
-    host: &Automation,
+pub(crate) fn compositions_summary(root: &pm_model::Node) -> Vec<Value> {
+    let open = node_str(root.get("compId"));
+    let mut compositions = match root.get("comps").map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Object(comps)) if !comps.is_empty() => comps
+            .iter()
+            .filter_map(|(cid, c)| cid.as_str().map(|cid| comp_summary(cid, c, open)))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    if compositions.is_empty() {
+        let cid = node_str(root.get("id")).unwrap_or("");
+        compositions.push(comp_summary(cid, root, Some(cid)));
+    }
+    compositions
+}
+pub(crate) fn project_state_from_snapshot(
+    snapshot: &pm_kernel::Snapshot,
+    compositions: Vec<Value>,
+    media_registry: Option<&dyn crate::media::MediaRegistry>,
     id: &str,
     a: &Value,
     selection: Value,
     time: f64,
+    revision: u64,
 ) -> Result<Value> {
-    let p = host.read_document(id)?;
-    let original = host.original_view(id)?;
-    let original = json_value(
-        &original
-            .snapshot
-            .document
-            .to_value()
-            .ok_or_else(|| Error::invalid("Missing document"))?,
-    );
-    let open = original["compId"].as_str();
-    let mut compositions = original["comps"].as_object().map(|comps| comps.iter().map(|(id, c)|
-        json!({"id":id,"name":c["name"],"width":c["w"],"height":c["h"],"fps":c["fps"],
-            "duration":c["dur"],"layerCount":c["layers"].as_array().map_or(0, Vec::len),"open":Some(id.as_str()) == open})
-    ).collect::<Vec<_>>()).unwrap_or_default();
-    if compositions.is_empty() {
-        compositions.push(json!({"id":original["id"],"name":original["name"],"width":original["w"],"height":original["h"],"fps":original["fps"],"duration":original["dur"],"layerCount":original["layers"].as_array().map_or(0, Vec::len),"open":true}));
-    }
-    let view = host.view(id)?;
-    let mut result = project_state_with_document(
-        p,
+    let target = snapshot.render_comp();
+    let mut result = project_state_from_document(
+        &snapshot.document,
         selection,
         time,
-        host.revision(id)?,
+        revision,
         a,
-        &view.snapshot.document,
     )?;
-
-
-    let target = host.view(id)?.snapshot.render_comp();
     if a.get("compositionId").is_some() {
         result["composition"]["id"] = json!(target);
-    }
-    if a.get("compositionId").is_some()
-        && let Some(comp) = compositions.iter().find(|c| c["id"] == target)
-    {
-        result["composition"]["name"] = comp["name"].clone();
+        if let Some(comp) = compositions.iter().find(|c| c["id"] == target) {
+            result["composition"]["name"] = comp["name"].clone();
+        }
     }
     result["compositions"] = json!(compositions);
-    if let Some(registry) = host.media_registry.as_deref()
+    if let Some(registry) = media_registry
         && let Some(assets) = result["mediaAssets"].as_array_mut()
     {
         for asset in assets {
@@ -241,6 +288,35 @@ pub fn project_state_at(
     }
     Ok(result)
 }
+pub fn project_state_at(
+    host: &Automation,
+    id: &str,
+    a: &Value,
+    selection: Value,
+    time: f64,
+) -> Result<Value> {
+    let original = host.original_view(id)?;
+    let orig_root = original
+        .snapshot
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
+    let compositions = compositions_summary(orig_root);
+    let view = if host.composition.is_some() {
+        host.view(id)?
+    } else {
+        original
+    };
+    project_state_from_snapshot(
+        &view.snapshot,
+        compositions,
+        host.media_registry.as_deref(),
+        id,
+        a,
+        selection,
+        time,
+        view.revision,
+    )
+}
 /// Shared frozen digest for an immutable actor publication.
 pub fn project_state_data(
     p: Value,
@@ -253,25 +329,25 @@ pub fn project_state_data(
         Some(pm_model::canonical::canonical_project(model(&p))),
         revision,
     );
-    project_state_with_document(p, selection, time, revision, a, &document)
+    project_state_from_document(&document, selection, time, revision, a)
 }
-fn project_state_with_document(
-    p: Value,
+fn project_state_from_document(
+    document: &pm_model::Document,
     selection: Value,
     time: f64,
     revision: u64,
     a: &Value,
-    document: &pm_model::Document,
 ) -> Result<Value> {
-    let mut queries =
-        (a["indexOnly"] != true).then(|| pm_kernel::queries::QueryContext::new(document));
-    let comp = p["compId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("@root:{}", p["id"].as_str().unwrap_or("")));
-    let layers = p["layers"]
-        .as_array()
+    let root = document
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
+    let comp_id = pm_kernel::model::open_comp_id(root);
+    let comp = comp_id
+        .clone()
+        .unwrap_or_else(|| format!("@root:{}", node_str(root.get("id")).unwrap_or("")));
+    let comp_node = pm_kernel::model::comp_node(root, comp_id.as_deref())
         .ok_or_else(|| Error::invalid("Missing layers"))?;
+    let total_layers = pm_kernel::model::layers_of(comp_node).count();
     let index_only = a["indexOnly"] == true;
     let offset = count(a, "layerOffset", 0);
     let layer_ids: Option<Vec<&str>> = a["layerIds"]
@@ -294,35 +370,33 @@ fn project_state_with_document(
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    let matching = layers
-        .iter()
+    let single_id = a.get("layerId").and_then(Value::as_str);
+    let has_layer_id_filter = a.get("layerId").is_some();
+    let matching = pm_kernel::model::layers_of(comp_node)
         .enumerate()
         .filter(|(_, l)| {
-            (a.get("layerId").is_none() || a["layerId"] == l["id"])
-                && layer_ids.as_ref().is_none_or(|ids| {
-                    l["id"]
-                        .as_str()
-                        .is_some_and(|id| ids.contains(&id))
-                })
+            let lid = node_str(l.get("id"));
+            (!has_layer_id_filter || (single_id.is_some() && lid == single_id))
+                && layer_ids
+                    .as_ref()
+                    .is_none_or(|ids| lid.is_some_and(|id| ids.contains(&id)))
                 && (search.is_empty()
-                    || l["name"]
-                        .as_str()
+                    || node_str(l.get("name"))
                         .unwrap_or("")
                         .to_lowercase()
                         .contains(&search)
-                    || l["id"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&search))
+                    || lid.unwrap_or("").to_lowercase().contains(&search))
         })
         .collect::<Vec<_>>();
     let prop_offset = count(a, "propertyOffset", 0);
     let prop_limit = count(a, "propertyLimit", 100).max(1);
     let key_offset = count(a, "keyframeOffset", 0);
     let key_limit = count(a, "keyframeLimit", 8);
+    let mut queries =
+        (!index_only).then(|| pm_kernel::queries::QueryContext::new(document));
     let mut page = vec![];
-    for (index, l) in matching.iter().skip(offset).take(limit) {
+    for (index, layer_node) in matching.iter().skip(offset).take(limit) {
+        let l = node_json(Some(layer_node));
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
         // Its transitions, so an agent can see what set_transition made
         // (type, dur, pairing); they were nowhere in the state (w188).
@@ -349,16 +423,29 @@ fn project_state_with_document(
                 let key = entry["key"].as_str().unwrap_or("");
                 let prop = entry["path"]
                     .get("value")
-                    .or_else(|| at_path(l, &entry["path"]))
+                    .or_else(|| at_path(&l, &entry["path"]))
                     .cloned()
                     .unwrap_or(Value::Null);
                 let keys = prop["kf"].as_array().cloned().unwrap_or_default();
-                let value=json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"evP","comp":comp,"open":comp,"layer":index,"t":time,"key":key,"prop":prop}))).map_err(Error::kernel)?);
+                let static_prop = prop.is_object()
+                    && keys.is_empty()
+                    && prop.get("expr").is_none_or(|e| e.is_null() || e == false || e == "")
+                    && prop
+                        .get("legacyVertices")
+                        .is_none_or(|v| v.is_null() || v == false)
+                    && prop
+                        .get("legacyShape")
+                        .is_none_or(|v| v.is_null() || v == false);
+                let value = if static_prop {
+                    prop.get("v").cloned().unwrap_or(Value::Null)
+                } else {
+                    json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"evP","comp":comp,"open":comp,"layer":index,"t":time,"key":key,"prop":prop}))).map_err(Error::kernel)?)
+                };
                 let frames=keys.iter().skip(key_offset).take(key_limit).map(|k|json!({"time":round(k["t"].as_f64().unwrap_or(0.)),"compositionTime":round(l["from"].as_f64().unwrap_or(0.)+k["t"].as_f64().unwrap_or(0.)),"value":k["v"],"hold":k["hold"]==true})).collect::<Vec<_>>();
                 props.push(json!({"path":key,"value":value,"keyframeCount":keys.len(),"nextKeyframeOffset":if key_limit>0&&key_offset.saturating_add(key_limit)<keys.len(){Some(key_offset+key_limit)}else{None},"keyframes":frames,"expression":prop["expr"].as_str().filter(|s|!s.is_empty()),"handEdited":l["locked_intent"].get(key).is_some_and(|v|!v.is_null()&&v!=&json!(false))||l["locked_intent"].get(key.split('.').next().unwrap_or("")).is_some_and(|v|!v.is_null()&&v!=&json!(false))}));
             }
             item["content"] = if l["type"] == "captions" {
-                caption_digest(l, a)
+                caption_digest(&l, a)
             } else {
                 l.get("d").cloned().unwrap_or(json!({}))
             };
@@ -383,15 +470,96 @@ fn project_state_with_document(
         }
         page.push(item);
     }
-    let assets = crate::assets_in_order(&p);
-    let media = if index_only {
-        vec![]
+    let ordered_assets = if index_only {
+        Vec::new()
     } else {
-        assets.iter().filter(|a|a["kind"]=="video"||a["kind"]=="audio").map(|a|{let mut v=json!({"id":a["id"],"name":a["name"],"kind":a["kind"],"duration":a["dur"],"available":false,"hasAudio":false});for k in ["w","h"]{if let Some(n)=a.get(k){v[if k=="w"{"width"}else{"height"}]=n.clone();}}v}).collect()
+        assets_from_root(root)
     };
-    Ok(
-        json!({"projectId":p["id"],"projectName":p["name"],"composition":{"id":p.get("compId").filter(|v| v.is_string()).unwrap_or(&p["id"]),"name":p.get("compName").filter(|v| v.is_string()).unwrap_or(&p["name"]),"width":p["w"],"height":p["h"],"fps":p["fps"],"duration":p["dur"],"workArea":p["work"],"background":p.get("backgroundFill").unwrap_or(&p["bg"]),"playhead":round(time),"revision":revision},"layerCount":layers.len(),"mediaAssets":media,"videoEditingTool":"edit_video","threeDEditingTool":"edit_3d","modelAssets":if index_only{vec![]}else{assets.iter().filter(|a|a["kind"]=="model"||a["kind"]=="image").map(|a|{let mut o=json!({"id":a["id"],"name":a["name"],"kind":a["kind"]});if let Some(f)=a.get("format"){o["format"]=f.clone();}o}).collect::<Vec<_>>()},"selection":selection,"memory":if crate::memory::enabled(&p){crate::memory::index(&p["memory"])}else{json!({"enabled":false})},"layers":page,"parameters":if index_only{json!({})}else{p.get("params").cloned().unwrap_or(json!({}))},"markers":if index_only{json!([])}else{p.get("markers").cloned().unwrap_or(json!([]))},"availableOperations":crate::commands::OPERATIONS,"availableCapabilities":null,"pagination":{"layerOffset":offset,"layerLimit":limit,"matchingLayerCount":matching.len(),"nextLayerOffset":if offset.saturating_add(page.len())<matching.len(){Some(offset+page.len())}else{None},"indexOnly":index_only,"keyframeOffset":key_offset,"propertyOffset":prop_offset,"propertyLimit":prop_limit,"note":"This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."}}),
-    )
+    let media: Vec<Value> = ordered_assets
+        .iter()
+        .filter(|a| matches!(node_str(a.get("kind")), Some("video" | "audio")))
+        .map(|a| {
+            let mut v = json!({
+                "id": node_json(a.get("id")),
+                "name": node_json(a.get("name")),
+                "kind": node_json(a.get("kind")),
+                "duration": node_json(a.get("dur")),
+                "available": false,
+                "hasAudio": false
+            });
+            for k in ["w", "h"] {
+                if let Some(n) = a.get(k) {
+                    v[if k == "w" { "width" } else { "height" }] = node_json(Some(n));
+                }
+            }
+            v
+        })
+        .collect();
+    let models: Vec<Value> = ordered_assets
+        .iter()
+        .filter(|a| matches!(node_str(a.get("kind")), Some("model" | "image")))
+        .map(|a| {
+            let mut o = json!({
+                "id": node_json(a.get("id")),
+                "name": node_json(a.get("name")),
+                "kind": node_json(a.get("kind")),
+            });
+            if let Some(f) = a.get("format") {
+                o["format"] = node_json(Some(f));
+            }
+            o
+        })
+        .collect();
+    let proj_id = node_json(root.get("id"));
+    let proj_name = node_json(root.get("name"));
+    let comp_name_val = comp_node
+        .get("name")
+        .or_else(|| root.get("compName"))
+        .or_else(|| root.get("name"));
+    let comp_out_id = comp_id
+        .as_deref()
+        .map(|s| json!(s))
+        .unwrap_or_else(|| proj_id.clone());
+    let mem_json = crate::memory::index(&node_json(root.get("memory")));
+    Ok(json!({
+        "projectId": proj_id,
+        "projectName": proj_name,
+        "composition": {
+            "id": comp_out_id,
+            "name": node_json(comp_name_val),
+            "width": node_json(comp_node.get("w")),
+            "height": node_json(comp_node.get("h")),
+            "fps": node_json(comp_node.get("fps")),
+            "duration": node_json(comp_node.get("dur")),
+            "workArea": node_json(comp_node.get("work")),
+            "background": node_json(comp_node.get("backgroundFill").or_else(|| comp_node.get("bg"))),
+            "playhead": round(time),
+            "revision": revision
+        },
+        "layerCount": total_layers,
+        "mediaAssets": media,
+        "videoEditingTool": "edit_video",
+        "threeDEditingTool": "edit_3d",
+        "modelAssets": models,
+        "selection": selection,
+        "memory": mem_json,
+        "layers": page,
+        "parameters": if index_only { json!({}) } else { comp_node.get("params").map_or_else(|| json!({}), |n| node_json(Some(n))) },
+        "markers": if index_only { json!([]) } else { comp_node.get("markers").map_or_else(|| json!([]), |n| node_json(Some(n))) },
+        "availableOperations": crate::commands::OPERATIONS,
+        "availableCapabilities": null,
+        "pagination": {
+            "layerOffset": offset,
+            "layerLimit": limit,
+            "matchingLayerCount": matching.len(),
+            "nextLayerOffset": if offset.saturating_add(page.len()) < matching.len() { Some(offset + page.len()) } else { None },
+            "indexOnly": index_only,
+            "keyframeOffset": key_offset,
+            "propertyOffset": prop_offset,
+            "propertyLimit": prop_limit,
+            "note": "This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."
+        }
+    }))
 }
 fn caption_digest(l: &Value, a: &Value) -> Value {
     let cues = l["d"]["cues"].as_array().cloned().unwrap_or_default();
@@ -401,14 +569,115 @@ fn caption_digest(l: &Value, a: &Value) -> Value {
     json!({"style":l["d"].get("style").cloned().unwrap_or(json!({})),"language":l["d"]["language"],"cueCount":cues.len(),"cueOffset":offset,"cueTimes":"composition seconds","cues":cues.iter().skip(offset).take(limit).map(|c|{let mut v=json!({"id":c["id"],"start":round(c["start"].as_f64().unwrap_or(0.)+from),"end":round(c["end"].as_f64().unwrap_or(0.)+from),"text":c["text"]});if let Some(words)=c["words"].as_array().filter(|a|!a.is_empty()){v["words"]=json!(words.len());}v}).collect::<Vec<_>>()})
 }
 pub fn timeline(host: &Automation, id: &str, a: &Value) -> Result<Value> {
-    let p = host.read_document(id)?;
-    timeline_data(
-        p,
-        host.selection(id)?,
-        host.playhead(id),
-        host.revision(id)?,
+    let view = host.view(id)?;
+    let selection = host.selection(id)?;
+    let time = host.playhead(id);
+    timeline_from_snapshot(
+        &view.snapshot,
+        view.revision,
+        selection["layers"].clone(),
+        time,
         a,
     )
+}
+pub(crate) fn timeline_from_snapshot(
+    snapshot: &pm_kernel::Snapshot,
+    revision: u64,
+    selection_layers: Value,
+    time: f64,
+    a: &Value,
+) -> Result<Value> {
+    let root = snapshot
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
+    let comp_id = pm_kernel::model::open_comp_id(root);
+    let comp_node = pm_kernel::model::comp_node(root, comp_id.as_deref())
+        .ok_or_else(|| Error::invalid("Missing layers"))?;
+    let offset = count(a, "offset", 0);
+    let limit = count(a, "limit", 100);
+    let fps = node_num(comp_node.get("fps")).unwrap_or(30.);
+    let duration = node_json(comp_node.get("dur"));
+    let work_area = node_json(comp_node.get("work"));
+    let project_id = node_json(root.get("id"));
+    let total = pm_kernel::model::layers_of(comp_node).count();
+    let mut queries: Option<pm_kernel::queries::QueryContext> = None;
+    let mut strips = vec![];
+    for (i, layer_node) in pm_kernel::model::layers_of(comp_node)
+        .enumerate()
+        .skip(offset)
+        .take(limit)
+    {
+        let l = node_json(Some(layer_node));
+        let from = l["from"].as_f64().unwrap_or(0.);
+        let dur = l["dur"].as_f64().unwrap_or(0.);
+        let visible = if l["on"].is_object() {
+            let q = queries.get_or_insert_with(|| {
+                pm_kernel::queries::QueryContext::new(&snapshot.document)
+            });
+            json_value(
+                &q.evaluate(None, l["id"].as_str().unwrap(), "l.on", time)
+                    .map_err(Error::kernel)?,
+            )
+        } else {
+            l["on"].clone()
+        };
+        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        if l["type"] == "video" || l["type"] == "audio" {
+            let eval = |key: &str, default: f64, queries: &mut Option<pm_kernel::queries::QueryContext>| -> Result<f64> {
+                let channel = &l["d"][key];
+                let animated = channel["kf"].as_array().is_some_and(|k| !k.is_empty())
+                    || channel["expr"].as_str().is_some_and(|e| !e.is_empty());
+                if channel.is_object() && !animated {
+                    return Ok(channel["v"].as_f64().unwrap_or(default));
+                }
+                if channel.is_object() {
+                    let q = queries.get_or_insert_with(|| {
+                        pm_kernel::queries::QueryContext::new(&snapshot.document)
+                    });
+                    let value = json_value(
+                        &q.evaluate(None, l["id"].as_str().unwrap(), &format!("c.{key}"), from)
+                            .map_err(Error::kernel)?,
+                    );
+                    Ok(value.as_f64().unwrap_or(default))
+                } else {
+                    Ok(l["d"][key].as_f64().unwrap_or(default))
+                }
+            };
+            let trim = eval("trim", 0., &mut queries)?;
+            let speed = eval("speed", 1., &mut queries)?;
+            let animated = ["trim", "speed", "sourceTime", "timeRemap"]
+                .iter()
+                .any(|k| {
+                    l["d"][k]["kf"].as_array().is_some_and(|a| !a.is_empty())
+                        || l["d"][k]["expr"].as_str().is_some_and(|s| !s.is_empty())
+                        || *k == "timeRemap" && l["d"][k] == true
+                });
+            if let Some(asset) = l["d"].get("asset") {
+                v["assetId"] = asset.clone();
+            }
+            v["sourceIn"] = json!(trim);
+            v["speed"] = json!(speed);
+            v["animatedTiming"] = json!(animated);
+            v["sourceOut"] = if animated {
+                Value::Null
+            } else {
+                json!(trim + dur * speed)
+            };
+            v["embeddedAudio"] = json!(l["d"]["embeddedAudio"] == true);
+        }
+        strips.push(v);
+    }
+    let mut out = json!({"projectId":project_id,"revision":revision,"fps":fps,"duration":duration,"playhead":time,"workArea":work_area,"selection":selection_layers,"total":total,"offset":offset,"nextOffset":if offset.saturating_add(limit)<total{Some(offset+limit)}else{None},"stackOrder":"Topmost first. Each layer has its own strip; overlaps are composited in stack order.","strips":strips});
+    if a["cuts"] == true {
+        let p = json_value(&pm_model::canonical::realize_project(
+            snapshot
+                .document
+                .to_value()
+                .ok_or_else(|| Error::invalid("Missing document"))?,
+        ));
+        out["cuts"] = json!(crate::cut_review::list(&p));
+    }
+    Ok(out)
 }
 /// Shared frozen timeline digest for an immutable actor publication.
 pub fn timeline_data(

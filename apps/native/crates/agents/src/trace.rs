@@ -80,8 +80,25 @@ pub fn detail(name: &str, input: &Value) -> String {
     if !input.is_object() {
         return String::new();
     }
-    let n = name.to_lowercase();
-    let d = match n.as_str() {
+    let lower = name.trim().to_lowercase();
+    let short = if lower.starts_with("mcp__") {
+        lower.splitn(3, "__").nth(2).unwrap_or(&lower)
+    } else {
+        lower.as_str()
+    };
+    if matches!(short, "run_script" | "script") {
+        let label = text(input, "label");
+        let chosen = if !label.is_empty() {
+            label
+        } else {
+            text(input, "description")
+        };
+        return truncate(
+            &clean(&chosen.replace("\r\n", "\n").replace('\r', "\n")).replace('\n', " ⏎ "),
+            200,
+        );
+    }
+    let d = match short {
         "bash" | "shell" => text(input, "command"),
         "read" | "edit" | "write" | "multiedit" | "notebookedit" => text(input, "file_path"),
         "read_file" | "edit_file" | "write_file" => text(input, "path"),
@@ -115,6 +132,7 @@ pub fn detail(name: &str, input: &Value) -> String {
         d
     } else {
         [
+            "label",
             "command",
             "file_path",
             "path",
@@ -128,8 +146,9 @@ pub fn detail(name: &str, input: &Value) -> String {
             input
                 .as_object()
                 .unwrap()
-                .values()
-                .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "script" | "code"))
+                .find_map(|(_, v)| v.as_str().filter(|s| !s.is_empty()))
         })
         .unwrap_or("")
         .into()

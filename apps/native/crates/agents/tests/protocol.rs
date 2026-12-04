@@ -439,6 +439,20 @@ fn bounded_activity_formatting_keeps_unicode_and_line_structure() {
             .count(),
         2000
     );
+    assert_eq!(
+        trace::detail(
+            "mcp__powermove__run_script",
+            &json!({"label":"Raise captions","script":"const ls = await pm.layers.list();"})
+        ),
+        "Raise captions"
+    );
+    assert_eq!(
+        trace::detail(
+            "run_script",
+            &json!({"script":"const ls = await pm.compositions.list();"})
+        ),
+        ""
+    );
 }
 
 #[test]

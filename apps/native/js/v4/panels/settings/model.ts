@@ -13,8 +13,32 @@ import {
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
+export type ModTabFilter = "all" | "mods" | "forks" | "extensions";
+
+export interface InterfaceModItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  kind: "chrome" | "rail" | "tabs" | "timeline" | "status" | "preset";
+  enabled: boolean;
+  preview?: Record<string, Json>;
+}
+
+export interface InterfaceModsSnapshot {
+  revision: number;
+  activeName: string;
+  activeSubtitle: string;
+  hasMods: boolean;
+  accent: string;
+  windowBg: string;
+  panelBg: string;
+  flatChrome: boolean;
+  presets: readonly { id: string; label: string }[];
+  mods: readonly InterfaceModItem[];
+}
 
 const capabilities: Record<ExtensionCategory, string[]> = {
+  "Built-in Forks": [],
   Effects: ["effects", "transitions"],
   Panels: ["panels"],
   Appearance: ["themes"],
@@ -53,6 +77,8 @@ export interface Extension {
   enabled: boolean;
   about: string;
   includes: string[];
+  isFork?: boolean;
+  replaces?: string[];
   shortcuts: string[];
   files: string[];
   variables: Row[];
@@ -128,6 +154,7 @@ export interface Publication {
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
+  interfaceMods?: InterfaceModsSnapshot | null;
   speech: readonly SpeechModel[];
   /** The Models group's quiet line (a profile on the old default model). */
   speechNote?: string | null;
@@ -145,6 +172,10 @@ export type Action =
   | { type: "extensions.retry" }
   | { type: "extension.finder"; id: string }
   | { type: "store.open" }
+  | { type: "mod.toggle"; id: string; enabled: boolean }
+  | { type: "mod.switch"; preset: string }
+  | { type: "mod.reset" }
+  | { type: "mod.customize" }
   | {
       type: "speech";
       id: string;
@@ -204,6 +235,7 @@ export class SettingsModel {
   searching = false;
   matches = emptyMatches();
   extensionFilter: ExtensionFilter = "all";
+  modTab: ModTabFilter = "all";
   extensionTypeOptions: readonly ExtensionType[] = extensionTypes;
   extensionCounts: Record<ExtensionFilter, number> = { all: 0, enabled: 0, off: 0, attention: 0 };
   private readonly openExtensionGroups = new Set<ExtensionCategory>();
@@ -476,6 +508,11 @@ export class SettingsModel {
     );
     this.changed();
   }
+  setModTab(tab: ModTabFilter) {
+    if (this.modTab === tab) return;
+    this.modTab = tab;
+    this.changed();
+  }
   filterExtensions(query: string, type: ExtensionType = this.extensionType) {
     if (query === this.extensionQuery && type === this.extensionType) return;
     if (query.trim() !== this.extensionQuery.trim() || type !== this.extensionType)
@@ -502,6 +539,13 @@ export class SettingsModel {
           .includes(query)
       ) {
         matches.sections.add("project");
+        matches.count++;
+      }
+    }
+    for (const mod of this.publication.interfaceMods?.mods ?? []) {
+      const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
+      if (!query || text.includes(query)) {
+        matches.sections.add("extensions");
         matches.count++;
       }
     }

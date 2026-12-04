@@ -46,6 +46,7 @@ import {
   type Message,
   type Run,
   type ScriptFailure,
+  type ScriptTrace,
   type ToolDetail,
   type ToolsRow,
   modelDisplayName,
@@ -424,6 +425,7 @@ const CitationContext = createContext<{
   jump?: Citation & { nonce: number };
   reveal: (q: Citation) => void;
 } | null>(null);
+const ProseSendContext = createContext<Send | null>(null);
 function QuoteSource({
   id,
   text,
@@ -764,6 +766,79 @@ function ProseBlock({
           </text>
         </div>
       );
+    case "image": {
+      const send = useContext(ProseSendContext);
+      const basename =
+        b.path
+          .split(/[?#]/)[0]
+          ?.split(/[\\/]/)
+          .filter(Boolean)
+          .at(-1) ?? b.path;
+      const caption = b.alt || basename || "Image";
+      const previewRadius = t("metrics.inner_radius");
+      return (
+        <div
+          role="group"
+          label={caption}
+          style={{ ...card, gap: t("metrics.gap") }}
+        >
+          {!b.remote && (
+            <div
+              style={{
+                width: "100%",
+                height: 168,
+                position: "relative",
+                overflow: "hidden",
+                borderRadius: previewRadius,
+                background: t("colors.fill"),
+                borderWidth: t("metrics.border"),
+                borderColor: t("colors.hairline"),
+              }}
+            >
+              <img
+                resource={`local-image:${b.path}`}
+                alt={caption}
+                metadata={{ pmKit: { presence: true } }}
+                style={{
+                  position: "absolute",
+                  inset: "fill",
+                  borderRadius: previewRadius,
+                }}
+              />
+            </div>
+          )}
+          <div
+            style={{
+              ...row,
+              justifyContent: "between",
+              gap: t("metrics.text_padding"),
+            }}
+          >
+            <text style={{ ...strong, ...shrink, flexGrow: 1 }}>{caption}</text>
+            {send && (
+              <div style={{ ...row, gap: t("metrics.gap"), flexShrink: 0 }}>
+                <UI.PushButton
+                  style={cardControl}
+                  label={b.remote ? "Open in Browser" : "Open"}
+                  onClick={() =>
+                    send({ type: "openMedia", path: b.path, reveal: false })
+                  }
+                />
+                {!b.remote && (
+                  <UI.PushButton
+                    style={cardControl}
+                    label="Show in Finder"
+                    onClick={() =>
+                      send({ type: "openMedia", path: b.path, reveal: true })
+                    }
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
     case "table":
       return (
         <div
@@ -2413,7 +2488,7 @@ function Step({
   }
 }
 const STATUS_WORD: Record<string, string> = {
-  error: "Failed",
+  error: "Didn’t finish",
   stopped: "Stopped",
   waiting: "Waiting",
   continued: "Continued",
@@ -2465,9 +2540,19 @@ function Tools({
     <div
       role="list"
       label="Tool activity details"
-      // Opened by a press, the rows spring in under the summary.
+      // Opened by a press, the rows spring in under the summary along a quiet hairline spine.
       metadata={headerless ? undefined : { reveal: true }}
-      style={column}
+      style={
+        headerless
+          ? column
+          : {
+              ...column,
+              marginLeft: t("metrics.gap"),
+              paddingLeft: t("metrics.gap"),
+              borderLeftWidth: t("metrics.border"),
+              borderColor: t("colors.hairline"),
+            }
+      }
     >
       {r.details.map((d, i) => (
         <ToolLine
@@ -2481,13 +2566,14 @@ function Tools({
     </div>
   );
   if (headerless) return details;
-  const word = r.status === "error" ? "Failed" : r.meta;
+  const word = r.meta;
+  const heading = running && r.toolCount ? `${r.title}…` : r.title;
   return (
-    <div role="group" label={r.summary} style={column}>
+    <div role="group" label={r.label} style={column}>
       <button
         id={`${r.key}-work`}
         role="button"
-        label={`${r.summary}${word ? `, ${word}` : ""}`}
+        label={`${r.title}${word ? `, ${word}` : ""}`}
         title={r.tooltip ?? r.summary}
         aria-expanded={open}
         tabIndex={0}
@@ -2513,7 +2599,7 @@ function Tools({
             color: t(running ? "colors.text" : "colors.secondary"),
           }}
         >
-          {r.summary}
+          {heading}
         </text>
         <div style={{ flexGrow: 1 }} />
         {word && (
@@ -2522,7 +2608,7 @@ function Tools({
               ...faint,
               flexShrink: 0,
               paddingLeft: t("metrics.gap"),
-              color: t(r.failedCount > 0 ? "colors.danger" : "colors.muted"),
+              color: t("colors.muted"),
               fontVariantNumeric: "tabular-nums",
             }}
           >
@@ -2541,8 +2627,8 @@ const codeText: Style = {
   lineHeight: t("typography.dense_leading"),
 };
 /** One tool call on one line: its glyph, what it did and on what, and how it
- * ended (failed, with its exit code; or how long it took). Pressed, it opens
- * to the whole call and what it printed. */
+ * ended (quiet status or how long it took). Pressed, it opens to structured
+ * details or raw output on demand. */
 function ToolLine({
   d,
   k,
@@ -2557,6 +2643,7 @@ function ToolLine({
 }) {
   const thought = d.kind === "thought";
   const failed = d.status === "error";
+  const recovered = failed && d.recovered === true;
   const running = d.status === "running" && !thought;
   // What the line can't hold: the whole call, its output, its exit code.
   const call = !thought && !d.task && d.call && d.call.replace(/\s+/g, " ") !== d.target
@@ -2564,9 +2651,10 @@ function ToolLine({
     : !thought && !d.task && d.call.length > 80
       ? d.call
       : "";
+  const structured = !!(d.failure || d.trace);
   const expandable = thought
     ? d.output.length > d.target.length
-    : !!(call || d.output || (failed && d.exitCode));
+    : !!(call || d.output || structured || (failed && d.exitCode));
   const auto = (!!d.task && failed) || (thought && d.status === "running");
   const open = expandable && (local.open[k] ?? auto);
   const traceOpen = local.open[`${k}:trace`] ?? false;
@@ -2575,23 +2663,26 @@ function ToolLine({
       ? d.task.status === "cancelled"
         ? "stop.fill"
         : failed
-          ? "xmark"
+          ? "circle.dashed"
           : "checkmark"
-      : FAMILY_SYMBOL[d.family];
-  const exit = failed && d.exitCode !== undefined && d.exitCode !== 0
+      : failed
+        ? "circle.dashed"
+        : FAMILY_SYMBOL[d.family];
+  const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
-  const word =
-    STATUS_WORD[d.status] ??
-    (d.task?.status === "cancelled"
-      ? "Stopped"
-      : d.task?.status === "waiting"
-        ? "Waiting"
-        : running
-          ? ""
-          : d.span);
+  const word = recovered
+    ? "Retried"
+    : STATUS_WORD[d.status] ??
+      (d.task?.status === "cancelled"
+        ? "Stopped"
+        : d.task?.status === "waiting"
+          ? "Waiting"
+          : running
+            ? ""
+            : d.span);
   const status = [word, exit].filter(Boolean).join(" · ");
-  const code = !thought && !d.task && ["run", "read", "edit", "search"].includes(d.family);
+  const code = !thought && !d.task && !failed && ["run", "read", "edit", "search"].includes(d.family);
   const line = (
     <>
       <div style={glyphColumn}>
@@ -2602,7 +2693,7 @@ function ToolLine({
           <div
             metadata={{ symbol }}
             style={{
-              color: t(failed ? "colors.danger" : "colors.muted"),
+              color: t(failed ? "colors.faint" : "colors.muted"),
               symbolSize: t("metrics.symbol_inline"),
               flexShrink: 0,
             }}
@@ -2612,7 +2703,15 @@ function ToolLine({
       <text
         style={{
           ...quiet,
-          color: t(thought ? "colors.secondary" : "colors.text"),
+          color: t(
+            recovered
+              ? "colors.faint"
+              : failed
+                ? "colors.muted"
+                : thought
+                  ? "colors.secondary"
+                  : "colors.text",
+          ),
           flexShrink: 0,
           paddingRight: t("space.xs"),
         }}
@@ -2624,6 +2723,9 @@ function ToolLine({
           {...(code ? { "data-pm-variant": "code" } : {})}
           style={{
             ...(code ? codeText : faint),
+            ...(failed
+              ? { color: t(recovered ? "colors.faint" : "colors.muted") }
+              : {}),
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: code && d.family !== "run" ? "middle" : "ellipsis",
@@ -2637,7 +2739,7 @@ function ToolLine({
         <text
           style={{
             ...faint,
-            color: t(failed ? "colors.danger" : "colors.muted"),
+            color: t(recovered ? "colors.faint" : "colors.muted"),
             flexShrink: 0,
             paddingLeft: t("metrics.gap"),
             fontVariantNumeric: "tabular-nums",
@@ -2660,6 +2762,9 @@ function ToolLine({
     borderRadius: t("metrics.inner_radius"),
     padding: t("metrics.text_padding"),
   };
+  const traceCount = d.failure
+    ? d.failure.calls
+    : (d.trace?.steps.length ?? 0);
   return (
     <div
       role="listitem"
@@ -2728,7 +2833,8 @@ function ToolLine({
                 </div>
               )}
               {d.failure && <ScriptFailureLines id={d.sourceId} f={d.failure} well={well} />}
-              {d.failure && (
+              {d.trace && <ScriptTraceLines trace={d.trace} />}
+              {structured && d.output && (
                 <button
                   role="button"
                   label={traceOpen ? "Hide trace" : "Trace"}
@@ -2740,11 +2846,13 @@ function ToolLine({
                 >
                   <Chevron open={traceOpen} />
                   <text style={faint}>
-                    {`Trace · ${d.failure.calls} ${d.failure.calls === 1 ? "call" : "calls"}`}
+                    {traceCount > 0
+                      ? `Trace · ${traceCount} ${traceCount === 1 ? "call" : "calls"}`
+                      : "Trace"}
                   </text>
                 </button>
               )}
-              {d.output && (!d.failure || traceOpen) && (
+              {d.output && (!structured || traceOpen) && (
                 <div style={well}>
                   <QuoteSource
                     id={d.sourceId}
@@ -2759,7 +2867,7 @@ function ToolLine({
                 </div>
               )}
               {exit && (
-                <text style={{ ...faint, color: t("colors.danger") }}>
+                <text style={{ ...faint, color: t("colors.muted") }}>
                   {`Exited with code ${d.exitCode}`}
                 </text>
               )}
@@ -2778,7 +2886,7 @@ function ScriptFailureLines({ id, f, well }: { id: string; f: ScriptFailure; wel
   const where = [f.line, f.call, f.op].filter(Boolean).join(" · ");
   return (
     <>
-      <QuoteSource id={id} text={f.error} style={{ ...quiet, color: t("colors.danger") }} />
+      <QuoteSource id={id} text={f.error} style={{ ...quiet, color: t("colors.secondary") }} />
       {where && <text style={{ ...faint, ...shrink }}>{where}</text>}
       {f.args && (
         <div style={well}>
@@ -2791,6 +2899,52 @@ function ScriptFailureLines({ id, f, well }: { id: string; f: ScriptFailure; wel
         </div>
       )}
     </>
+  );
+}
+
+/** Structured inner Powermove operations from a succeeding script call. */
+function ScriptTraceLines({ trace }: { trace: ScriptTrace }) {
+  return (
+    <div style={{ ...column, gap: t("metrics.gap"), ...shrink }}>
+      {trace.steps.map((s, i) => (
+        <div
+          key={`${s.op}-${i}`}
+          style={{ ...row, gap: t("metrics.gap"), ...shrink }}
+        >
+          <text
+            style={{
+              ...faint,
+              color: t(s.ok ? "colors.secondary" : "colors.muted"),
+              ...shrink,
+              flexGrow: 1,
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {s.label}
+          </text>
+          {s.durationMs !== undefined && (
+            <text
+              style={{
+                ...faint,
+                color: t("colors.faint"),
+                flexShrink: 0,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {s.durationMs < 1000
+                ? `${Math.round(s.durationMs)}ms`
+                : `${(s.durationMs / 1000).toFixed(1)}s`}
+            </text>
+          )}
+        </div>
+      ))}
+      {trace.undo && (
+        <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
+          {`Undo: ${trace.undo}`}
+        </text>
+      )}
+    </div>
   );
 }
 
@@ -4756,9 +4910,11 @@ export function AgentView({
     </div>
   );
   return (
-    <CitationContext.Provider value={citationContext}>
-      {content}
-    </CitationContext.Provider>
+    <ProseSendContext.Provider value={send}>
+      <CitationContext.Provider value={citationContext}>
+        {content}
+      </CitationContext.Provider>
+    </ProseSendContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

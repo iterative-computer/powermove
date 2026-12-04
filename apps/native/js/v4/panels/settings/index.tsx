@@ -566,6 +566,7 @@ function SpeechRow({
   );
 }
 const extensionSymbols: Record<ExtensionCategory, string> = {
+  "Built-in Forks": "arrow.triangle.branch",
   Effects: "wand.and.stars",
   Panels: "rectangle.split.2x1",
   Appearance: "paintpalette",
@@ -794,44 +795,131 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     );
   const counts = model.extensionCounts;
   const state = model.publication.extensionsState;
+  const modState = model.publication.interfaceMods ?? {
+    revision: 0,
+    activeName: "Default Powermove",
+    activeSubtitle: "Default Powermove appearance",
+    hasMods: false,
+    accent: "#FF7614",
+    windowBg: "#161618",
+    panelBg: "#242428",
+    flatChrome: false,
+    presets: [
+      { id: "default", label: "Powermove Default" },
+      { id: "davinci-resolve", label: "DaVinci Resolve" },
+      { id: "after-effects", label: "After Effects" },
+      { id: "premiere-pro", label: "Premiere Pro" },
+      { id: "blender", label: "Blender" },
+      { id: "capcut", label: "CapCut Minimal" },
+    ],
+    mods: [],
+  };
+  const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
+  const interfaceMods = modState.mods.filter(
+    (m) =>
+      !q ||
+      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
+  );
+  const installedExts = model.extensions;
+  const forkExts = installedExts.filter(
+    (e) => e.isFork || e.type === "Built-in Forks",
+  );
+  const regularExts = installedExts.filter(
+    (e) => !e.isFork && e.type !== "Built-in Forks",
+  );
+  const totalTabCount =
+    modState.mods.length + forkExts.length + regularExts.length;
+  const visibleCategories = model.categories.filter((category) => {
+    if (model.modTab === "mods") return false;
+    if (model.modTab === "forks") return category === "Built-in Forks";
+    if (model.modTab === "extensions") return category !== "Built-in Forks";
+    return true;
+  });
+  const showInterfaceModsList =
+    (model.modTab === "all" || model.modTab === "mods") && interfaceMods.length > 0;
   const openStore = (
     <Button
-      label="Open Store"
+      label="Browse Store"
       disabled={!model.services}
       onClick={() => {
         void model.perform({ type: "store.open" });
       }}
     />
   );
-  // Nothing installed: one card, not a search, filters and counts of zero.
-  if (state === "ready" && counts.all === 0)
-    return (
-      <Group title="Extensions" untitled>
-        <div
-          role="group"
-          label="No extensions yet"
-          metadata={{ settingsLayout: "row" }}
-        >
-          <RowCopy title="No extensions yet" />
-          <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
-        </div>
-      </Group>
-    );
   return (
     <>
-      {/* The page header names the page; a search's results name it here. */}
       {model.query.trim() ? (
         <div metadata={{ settingsLayout: "note" }}>
-          <text role="heading" metadata={{ settingsLayout: "heading" }}>Extensions</text>
+          <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
+      {/* Active Interface Studio Banner */}
+      <div
+        id="settings.mods.banner"
+        role="group"
+        label={modState.activeName}
+        metadata={{
+          settingsLayout: "modBanner",
+          activeName: modState.activeName,
+          activeSubtitle: modState.activeSubtitle,
+          accent: modState.accent,
+          windowBg: modState.windowBg,
+          panelBg: modState.panelBg,
+          flatChrome: modState.flatChrome,
+        }}
+      >
+        <UI.PopUpButton
+          id="settings.mods.switch"
+          binding="settings.mods.switch"
+          label="Switch"
+          value="switch"
+          options={[
+            { v: "switch", label: "Switch" },
+            ...modState.presets.map((p) => ({ v: p.id, label: p.label })),
+          ]}
+          disabled={!model.services}
+          onChange={(event) => {
+            const preset = String(event.value ?? "");
+            if (preset && preset !== "switch") {
+              void model.perform({ type: "mod.switch", preset });
+            }
+          }}
+        />
+        <Button
+          label="Customize…"
+          disabled={!model.services}
+          onClick={() => {
+            void model.perform({ type: "mod.customize" });
+          }}
+        />
+        <Button
+          label="Reset"
+          disabled={!model.services || !modState.hasMods}
+          onClick={() => {
+            void model.perform({ type: "mod.reset" });
+          }}
+        />
+      </div>
+      {/* Filter tabs + search */}
       <div metadata={{ settingsLayout: "line" }}>
+        <UI.SegmentedControl
+          id="settings.mods.tabs"
+          label="Mods & extensions filter"
+          value={model.modTab}
+          options={[
+            { id: "all", label: `All ${totalTabCount}` },
+            { id: "mods", label: `Mods ${modState.mods.length}` },
+            { id: "forks", label: `Forks ${forkExts.length}` },
+            { id: "extensions", label: `Extensions ${regularExts.length}` },
+          ]}
+          onChange={(id) => model.setModTab(id as "all" | "mods" | "forks" | "extensions")}
+        />
         <UI.TextField
-          label="Search extensions"
+          label="Filter mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Search extensions",
+            placeholder: "Filter mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
@@ -839,33 +927,39 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             if (typeof event.value === "string") model.filterExtensions(event.value);
           }}
         />
-        <UI.PopUpButton
-          label="Extension Type"
-          binding={bindings.extensionType}
-          value={model.extensionType}
-          options={model.extensionTypeOptions.map((type) => ({
-            v: type,
-            label: type === "All Types" ? "All types" : type,
-          }))}
-          onChange={(event) => {
-            const type = event.value as ExtensionType;
-            if (model.extensionTypeOptions.includes(type))
-              model.filterExtensions(model.extensionQuery, type);
-          }}
-        />
       </div>
-      <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          fitContent
-          options={extensionFilters.map((filter) => ({
-            id: filter,
-            label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-          }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
-      </div>
+      {/* Interface Mods native Settings list */}
+      {showInterfaceModsList ? (
+        <Group title="Interface Mods">
+          {interfaceMods.map((mod) => (
+            <div
+              key={`mod:${mod.id}`}
+              id={`settings.modrow.${mod.id}`}
+              role="group"
+              label={mod.name}
+              metadata={{ settingsLayout: "row" }}
+            >
+              <RowCopy title={mod.name} detail={mod.subtitle} />
+              <UI.Switch
+                binding={`settings.mods.toggle.${mod.id}`}
+                disabled={!model.services || model.pending.has(mod.id)}
+                label={mod.name}
+                value={mod.enabled}
+                onChange={(event) => {
+                  if (typeof event.value === "boolean") {
+                    void model.perform({
+                      type: "mod.toggle",
+                      id: mod.id,
+                      enabled: event.value,
+                    });
+                  }
+                }}
+              />
+            </div>
+          ))}
+        </Group>
+      ) : null}
+      {/* Full categorized native extension list */}
       {state === "loading" ? (
         <UI.ProgressRow label="Loading extensions…" />
       ) : state === "error" ? (
@@ -884,18 +978,20 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         <UI.EmptyState label="Extensions are unavailable in this session." explanation="" action={null} />
       ) : (
         <>
-          {model.categories.length > 0 ? (
-            model.categories.map((category) => <ExtensionRows key={category} category={category} model={model} />)
-          ) : (
+          {visibleCategories.length > 0 ? (
+            visibleCategories.map((category) => (
+              <ExtensionRows key={category} category={category} model={model} />
+            ))
+          ) : !showInterfaceModsList && counts.all > 0 ? (
             <UI.EmptyState
-              label={counts.all > 0 ? "No Results" : "No Extensions"}
-              explanation={counts.all > 0 ? "No extensions match this filter." : "Extensions you install appear here."}
+              label="No Results"
+              explanation="No extensions match this filter."
               action={null}
             />
-          )}
+          ) : null}
           <div metadata={{ settingsLayout: "note" }}>
             <Copy secondary>
-              {`${counts.all} installed · ${counts.enabled} enabled · ${counts.off} off`}
+              {`${modState.mods.filter((m) => m.enabled).length} interface mods · ${counts.all} installed extensions · ${counts.enabled} enabled · ${counts.off} off`}
             </Copy>
           </div>
         </>
@@ -906,7 +1002,10 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           label="Powermove Store"
           metadata={{ settingsLayout: "row" }}
         >
-          <RowCopy title="Powermove Store" />
+          <RowCopy
+            title="Powermove Store"
+            detail="Discover community themes, interface mods, panels, and effects."
+          />
           <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
         </div>
       </Group>

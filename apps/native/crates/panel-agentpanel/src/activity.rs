@@ -112,6 +112,7 @@ pub struct Trace {
     pub rows: Rows,
     serial: u64,
     answer_sources: HashMap<String, String>,
+    text_blocks: HashMap<String, String>,
     pub placements: Vec<String>,
 }
 impl Trace {
@@ -137,6 +138,22 @@ impl Trace {
         }
         Ok(())
     }
+    pub fn finish_text(&mut self, now: u64) -> Result<()> {
+        let ids: Vec<String> = self
+            .rows
+            .order
+            .iter()
+            .filter(|row| row.value["kind"] == "text" && row.value["live"] == true)
+            .map(|row| row.id.clone())
+            .collect();
+        for id in ids {
+            self.rows.update(&id, |v| {
+                v["live"] = json!(false);
+                v["endedAt"] = json!(now);
+            })?;
+        }
+        Ok(())
+    }
     /// Provider events emitted by pm-agents; no source code is evaluated here.
     /// UI-placement metadata filtering belongs to the provider/placement adapter.
     /// Full thought/text/output bytes are retained; the view may request excerpts.
@@ -149,18 +166,33 @@ impl Trace {
                     return Ok(());
                 }
                 if kind == "thought" && crate::placement::is_message(text) {
+                    self.finish_text(now)?;
                     return Ok(());
                 }
                 let field = if kind == "thought" { "label" } else { "text" };
                 let row_kind = if kind == "thought" { "thought" } else { "text" };
+                let block_key = if kind == "answer" {
+                    answer_block_key(event)
+                } else {
+                    None
+                };
                 if kind == "answer" {
                     self.finish_thought(now)?;
+                    if event["boundary"] == true {
+                        self.finish_text(now)?;
+                    } else if let Some(k) = &block_key
+                        && let Some(last) = self.rows.last()
+                        && last.value["kind"] == "text"
+                        && last.value["live"] == true
+                        && self.text_blocks.get(&last.id).is_some_and(|prev| prev != k)
+                    {
+                        self.finish_text(now)?;
+                    }
+                } else {
+                    self.finish_text(now)?;
                 }
                 let id = match self.rows.last() {
-                    Some(r)
-                        if r.value["kind"] == row_kind
-                            && (kind != "thought" || r.value["live"] == true) =>
-                    {
+                    Some(r) if r.value["kind"] == row_kind && r.value["live"] == true => {
                         r.id.clone()
                     }
                     _ => {
@@ -168,21 +200,31 @@ impl Trace {
                         let value = if kind == "thought" {
                             json!({"id":id,"kind":row_kind,"label":"","live":true,"startedAt":now})
                         } else {
-                            json!({"id":id,"kind":row_kind,"text":""})
+                            json!({"id":id,"kind":row_kind,"text":"","live":true,"startedAt":now})
                         };
                         self.rows.upsert(id.clone(), value)?;
+                        if let Some(k) = block_key.clone() {
+                            self.text_blocks.insert(id.clone(), k);
+                        }
                         id
                     }
                 };
                 if kind == "answer" {
+                    if let Some(k) = block_key {
+                        self.text_blocks.entry(id.clone()).or_insert(k);
+                    }
                     let mut raw = self.answer_sources.get(&id).cloned().unwrap_or_else(|| {
                         self.rows.get(&id).expect("text row").value["text"]
                             .as_str()
                             .unwrap_or_default()
                             .into()
                     });
-                    if !raw.is_empty() && crate::placement::is_message(text) {
-                        raw.push('\n');
+                    if !raw.is_empty() {
+                        if crate::placement::is_message(text) {
+                            raw.push('\n');
+                        } else if needs_answer_boundary(&raw, text) {
+                            raw.push_str("\n\n");
+                        }
                     }
                     raw.push_str(text);
                     let split = crate::placement::split(&raw, true);
@@ -201,9 +243,14 @@ impl Trace {
                     })?;
                 }
             }
+            "answer-end" | "text-end" | "turn-end" => {
+                self.finish_thought(now)?;
+                self.finish_text(now)?;
+            }
             "tool-start" => {
                 let id = event_id(event)?;
                 self.finish_thought(now)?;
+                self.finish_text(now)?;
                 if self.rows.get(id).is_some() {
                     self.rows.update(id, |v| {
                         // A harness that learns which tool a call ran names it.
@@ -267,6 +314,7 @@ impl Trace {
                     return Err(Error::Invalid("questions"));
                 }
                 self.finish_thought(now)?;
+                self.finish_text(now)?;
                 let mut row = event.clone();
                 row["id"] = json!(id);
                 row["status"] = json!("open");
@@ -293,6 +341,7 @@ impl Trace {
                     .filter(|s| !s.is_empty())
                     .ok_or(Error::Invalid("task id"))?;
                 self.finish_thought(now)?;
+                self.finish_text(now)?;
                 let status = match task["status"].as_str().unwrap_or_default() {
                     "queued" | "running" | "waiting" => "running",
                     "failed" | "interrupted" => "error",
@@ -355,6 +404,7 @@ impl Trace {
 
     pub fn seal(&mut self, now: u64) -> Result<()> {
         self.finish_thought(now)?;
+        self.finish_text(now)?;
         for (id, raw) in &self.answer_sources {
             self.rows.update(id, |v| v["text"] = json!(settled_answer(raw)))?;
         }
@@ -379,6 +429,97 @@ impl Trace {
 }
 fn settled_answer(raw: &str) -> String {
     crate::placement::split(&pm_agents::launch::reply_text(raw), false).text
+}
+
+fn answer_block_key(event: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for field in ["turnId", "messageId", "itemId", "blockId"] {
+        if let Some(val) = event.get(field).filter(|v| !v.is_null()) {
+            let s = match val {
+                Value::String(s) if !s.is_empty() => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            parts.push(format!("{field}={s}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("|"))
+}
+
+fn is_single_prose_opener(raw: &str, punct_len: usize) -> bool {
+    let word = &raw[..raw.len() - punct_len];
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase() && chars.all(|c| c.is_ascii_alphabetic())
+}
+
+fn starts_with_markdown_block(s: &str) -> bool {
+    if s.starts_with("```")
+        || s.starts_with("---")
+        || s.starts_with("***")
+        || s.starts_with("**")
+        || s.starts_with("- ")
+        || s.starts_with("* ")
+        || s.starts_with("+ ")
+        || s.starts_with("> ")
+        || s == ">"
+    {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('#') {
+        let hashes = rest.trim_start_matches('#');
+        if hashes.starts_with(' ') || (hashes.is_empty() && s.len() >= 2) {
+            return true;
+        }
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && s[digits..].starts_with(". ")
+}
+
+fn starts_sentence_or_block(s: &str, after_colon: bool) -> bool {
+    if starts_with_markdown_block(s) {
+        return true;
+    }
+    if after_colon && (s.starts_with('{') || s.starts_with('[')) {
+        return true;
+    }
+    let trimmed = s.trim_start_matches(['"', '\'', '(', '[', '*', '_']);
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn needs_answer_boundary(raw: &str, text: &str) -> bool {
+    if raw.is_empty() || text.is_empty() {
+        return false;
+    }
+    if raw.ends_with(char::is_whitespace) || text.starts_with(char::is_whitespace) {
+        return false;
+    }
+    if text.starts_with(['.', ',', ';', ':', '!', '?', ')', ']', '}']) {
+        return false;
+    }
+    if raw.ends_with("```") && raw.matches("```").count() >= 2 {
+        return starts_sentence_or_block(text, false);
+    }
+    if raw.starts_with('{') && raw.ends_with('}') && raw.contains(':') {
+        return starts_sentence_or_block(text, false);
+    }
+    let Some(last) = raw.chars().last() else {
+        return false;
+    };
+    if !matches!(last, '.' | '!' | '?' | ':' | '…') {
+        return false;
+    }
+    let has_space = raw.chars().any(char::is_whitespace);
+    let prose_context = has_space || is_single_prose_opener(raw, last.len_utf8());
+    if !prose_context {
+        return false;
+    }
+    starts_sentence_or_block(text, last == ':')
 }
 
 fn event_id(event: &Value) -> Result<&str> {
@@ -635,4 +776,255 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
         }
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Trace;
+    use serde_json::json;
+
+    fn render_text(events: &[serde_json::Value]) -> String {
+        let mut trace = Trace::default();
+        for (i, ev) in events.iter().enumerate() {
+            trace.receive(ev, i as u64 + 1).unwrap();
+        }
+        trace.seal(1000).unwrap();
+        trace
+            .rows
+            .values()
+            .filter(|v| v["kind"] == "text")
+            .filter_map(|v| v["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn sentence_and_block_boundaries_never_glue() {
+        let cases = [
+            (
+                vec![
+                    json!({"kind":"answer","text":"Applied the change."}),
+                    json!({"kind":"answer","text":"I'll check the layout now."}),
+                ],
+                "change.I'll",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","text":"Step 1 complete."}),
+                    json!({"kind":"thought","text":"POWERMOVE_UI_TARGET {\"kind\":\"panel\",\"id\":\"timeline\",\"label\":\"Timeline\"}"}),
+                    json!({"kind":"answer","text":"Inspecting panel."}),
+                ],
+                "complete.Inspecting",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","itemId":"a","text":"First finished."}),
+                    json!({"kind":"answer","itemId":"b","text":"Second starts."}),
+                ],
+                "finished.Second",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","blockId":0,"text":"First block."}),
+                    json!({"kind":"answer","blockId":1,"text":"Second block."}),
+                ],
+                "block.Second",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","text":"First turn."}),
+                    json!({"kind":"answer-end"}),
+                    json!({"kind":"answer","text":"Second turn."}),
+                ],
+                "turn.Second",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","text":"Done."}),
+                    json!({"kind":"answer","text":"## Verification"}),
+                ],
+                "Done.##",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","text":"```ts\nreturn 1;\n```"}),
+                    json!({"kind":"answer","text":"All good."}),
+                ],
+                "```All",
+            ),
+            (
+                vec![
+                    json!({"kind":"answer","text":"{\"ok\":true}"}),
+                    json!({"kind":"answer","text":"Verified."}),
+                ],
+                "}Verified.",
+            ),
+        ];
+        for (events, forbidden) in cases {
+            let rendered = render_text(&events);
+            assert!(!rendered.contains(forbidden), "found {forbidden} in {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn normal_token_streams_never_oversplit() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["hel", "lo"], "hello"),
+            (&["Hel", "lo ", "world."], "Hello world."),
+            (&["3.", "14"], "3.14"),
+            (&["v1.", "2.0"], "v1.2.0"),
+            (&["pm.", "layers"], "pm.layers"),
+            (&["pm.", "layers.", "list()"], "pm.layers.list()"),
+            (&["https://", "example.", "com/path"], "https://example.com/path"),
+            (&["api.", "d.ts"], "api.d.ts"),
+            (&["#FF", "6B", "1A"], "#FF6B1A"),
+        ];
+        for (chunks, expected) in cases {
+            let events: Vec<_> = chunks
+                .iter()
+                .map(|c| json!({"kind": "answer", "text": c}))
+                .collect();
+            assert_eq!(render_text(&events), *expected);
+        }
+    }
+
+    #[test]
+    fn answer_end_seals_live_text_row() {
+        let mut trace = Trace::default();
+        trace.receive(&json!({"kind":"answer","text":"First."}), 1).unwrap();
+        assert_eq!(trace.rows.at(0).unwrap().value["live"], true);
+        trace.receive(&json!({"kind":"answer-end"}), 2).unwrap();
+        assert_eq!(trace.rows.at(0).unwrap().value["live"], false);
+        assert_eq!(trace.rows.at(0).unwrap().value["endedAt"], 2);
+        trace.receive(&json!({"kind":"answer","text":"Second."}), 3).unwrap();
+        assert_eq!(trace.rows.len(), 2);
+        assert_eq!(trace.rows.at(0).unwrap().value["text"], "First.");
+        assert_eq!(trace.rows.at(1).unwrap().value["text"], "Second.");
+        assert_eq!(trace.rows.at(1).unwrap().value["live"], true);
+    }
+
+    #[test]
+    fn hundred_adversarial_streaming_cases_and_oversplits_have_zero_defects() {
+        let pairs_1 = [
+            ("Applied the change.", "I'll check the layout now.", "change.I'll"),
+            ("Updated the title.", "Next I will verify.", "title.Next"),
+            ("Added the blur effect.", "Checking frames.", "effect.Checking"),
+            ("Removed unused layers.", "Here is the summary:", "layers.Here"),
+            ("Saved the workspace.", "Everything looks aligned.", "workspace.Everything"),
+            ("Switched to After Effects keymap.", "You can test cmd+t now.", "keymap.You"),
+            ("Created 3 keyframes.", "Let me render a preview.", "keyframes.Let"),
+            ("Done!", "All checks passed.", "Done!All"),
+            ("Ready?", "Let's inspect the timeline.", "Ready?Let's"),
+            ("Note:", "Only one Undo step was created.", "Note:Only"),
+            ("Set opacity to 80%.", "Now adjusting scale.", "80%.Now"),
+            ("Grouped the lower third.", "Moving it to safe margin.", "third.Moving"),
+            ("Imported audio.wav.", "Measuring loudness now.", "audio.wav.Measuring"),
+            ("Trimmed the tail clip.", "Closing the gap.", "clip.Closing"),
+            ("Reset theme tokens.", "Dark mode is active.", "tokens.Dark"),
+            ("Added marker at 2.5s.", "Rendering comparison.", "2.5s.Rendering"),
+            ("Fixed the typo.", "Re-running type-check.", "typo.Re-running"),
+            ("Selected the text layer.", "Updating font weight.", "layer.Updating"),
+            ("Export queued.", "Polling status now.", "queued.Polling"),
+            ("Completed step 1.", "Moving to step 2.", "1.Moving"),
+        ];
+        for (a, b, glue) in pairs_1 {
+            let rendered = render_text(&[
+                json!({"kind": "answer", "text": a}),
+                json!({"kind": "answer", "text": b}),
+            ]);
+            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
+        }
+        for idx in 0..20 {
+            let rendered = render_text(&[
+                json!({"kind": "answer", "text": format!("Step {idx} complete.")}),
+                json!({"kind": "thought", "text": format!("POWERMOVE_UI_TARGET {{\"kind\":\"panel\",\"id\":\"timeline\",\"label\":\"Timeline {idx}\"}}")}),
+                json!({"kind": "answer", "text": format!("Inspecting panel {idx}.")}),
+            ]);
+            assert!(!rendered.contains("complete.Inspecting"), "{rendered:?}");
+        }
+        for idx in 0..20 {
+            let rendered = render_text(&[
+                json!({"kind": "answer", "itemId": format!("msg-a-{idx}"), "text": format!("First block {idx} finished.")}),
+                json!({"kind": "answer", "itemId": format!("msg-b-{idx}"), "text": format!("Second block {idx} starts here.")}),
+            ]);
+            assert!(!rendered.contains("finished.Second"), "{rendered:?}");
+        }
+        let md_pairs = [
+            ("Summary:", "- Added layer", "Summary:- Added"),
+            ("Changes:", "1. Moved dock", "Changes:1. Moved"),
+            ("Done.", "## Verification", "Done.##"),
+            ("Result:", "### Details", "Result:###"),
+            ("Code:", "```ts\nreturn 1;\n```", "Code:```ts"),
+            ("```ts\nreturn 1;\n```", "All good.", "```All"),
+            ("Checked.", "> Note: preserved edits.", "Checked.>"),
+            ("First paragraph.", "Second paragraph.", "paragraph.Second"),
+            ("List complete.", "* Item A", "complete.* Item"),
+            ("Heading.", "---", "Heading.---"),
+            ("Updated **bold**.", "Next **item**.", "**bold**.Next"),
+            ("See `pm.layers`.", "Also `pm.effects`.", "`.Also"),
+            ("Step A done.", "Step B next.", "done.Step"),
+            ("Pass 1.", "Pass 2.", "1.Pass"),
+            ("Checked [timeline].", "Checked [viewer].", "].Checked"),
+            ("Phase 1:", "- Layout", "1:- Layout"),
+            ("Phase 2:", "- Theme", "2:- Theme"),
+            ("Output:", "{\"ok\":true}", "Output:{\"ok\""),
+            ("{\"ok\":true}", "Verified.", "}Verified."),
+            ("End of log.", "**Outcome:** Ready.", "log.**Outcome:**"),
+        ];
+        for (a, b, glue) in md_pairs {
+            let rendered = render_text(&[
+                json!({"kind": "answer", "text": a}),
+                json!({"kind": "answer", "text": b}),
+            ]);
+            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
+        }
+        let punct_pairs = [
+            ("(done)", "Checking next.", ")Checking"),
+            ("[ok]", "Proceeding.", "]Proceeding"),
+            ("\"Title\"", "Added at 0s.", "\"Added"),
+            ("'Layer 1'", "Locked.", "'Locked"),
+            ("Wait...", "Found it.", "...Found"),
+            ("Done!", "Next step.", "!Next"),
+            ("Ready?", "Yes.", "?Yes"),
+            ("Count: 5.", "Total: 10.", "5.Total"),
+            ("Width 1920px.", "Height 1080px.", "1920px.Height"),
+            ("Updated.", "I'll inspect.", "Updated.I'll"),
+            ("Changed.", "We're set.", "Changed.We're"),
+            ("Saved.", "It's live.", "Saved.It's"),
+            ("Built.", "No errors.", "Built.No"),
+            ("Checked.", "Zero warnings.", "Checked.Zero"),
+            ("Applied.", "Rendering.", "Applied.Rendering"),
+            ("Finished!", "Closing.", "Finished!Closing"),
+            ("Verified?", "Confirmed.", "Verified?Confirmed"),
+            ("Aligned.", "Centered.", "Aligned.Centered"),
+            ("Muted.", "Ducked.", "Muted.Ducked"),
+            ("Exported.", "Done.", "Exported.Done"),
+        ];
+        for (idx, (a, b, glue)) in punct_pairs.iter().enumerate() {
+            let rendered = render_text(&[
+                json!({"kind": "answer", "itemId": format!("p1-{idx}"), "text": a}),
+                json!({"kind": "answer", "itemId": format!("p2-{idx}"), "text": b}),
+            ]);
+            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
+        }
+        let delta_cases: &[(&[&str], &str)] = &[
+            (&["Hel", "lo ", "world."], "Hello world."),
+            (&["pm.", "layers.", "list()"], "pm.layers.list()"),
+            (&["v1.", "2.0"], "v1.2.0"),
+            (&["api.", "d.ts"], "api.d.ts"),
+            (&["col", "or", "Wheels"], "colorWheels"),
+            (&["3.", "14159"], "3.14159"),
+            (&["https://", "example.", "com/path"], "https://example.com/path"),
+            (&["foo_", "bar_", "baz"], "foo_bar_baz"),
+            (&["100", "%"], "100%"),
+            (&["#FF", "6B", "1A"], "#FF6B1A"),
+        ];
+        for (chunks, expected) in delta_cases {
+            let events: Vec<_> = chunks
+                .iter()
+                .map(|c| json!({"kind": "answer", "text": c}))
+                .collect();
+            assert_eq!(render_text(&events), *expected);
+        }
+    }
 }

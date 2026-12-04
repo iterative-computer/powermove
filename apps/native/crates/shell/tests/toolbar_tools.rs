@@ -21,7 +21,136 @@ fn main() {
     assert!(g.border_shape_capsule);
     assert!(g.shape_symbol_fixed, "the Shape segment's symbol changed with the shape");
     assert_eq!(g.control_size, PINNED_SIZE, "the Tools pill's laid-out size changed");
+    verify_after_effects_flat_toolbar(mtm);
+    verify_reset_restores_capsule(mtm);
+    verify_custom_component_mount_and_unmount(mtm);
     println!("toolbar_tools: ok");
+}
+#[cfg(target_os = "macos")]
+fn verify_after_effects_flat_toolbar(mtm: objc2::MainThreadMarker) {
+    let mut registry = pm_design::ControlStyleRegistry::default();
+    registry
+        .apply_preset("after-effects")
+        .expect("after-effects preset must validate");
+    let probe = pm_shell::probe_toolbar_with_controls(mtm, &registry);
+    assert!(
+        probe.tools_is_flat_replacement,
+        "after-effects must replace toolbar.tools with PMFlatToolsView: {probe:?}"
+    );
+    assert!(!probe.tools_item_bordered, "toolbar.tools must be unbordered to remove glass capsule");
+    assert!(!probe.tools_border_shape_capsule, "flat tools must not keep Capsule borderShape");
+    assert!(
+        (probe.tools_corner_radius - 2.0).abs() < 1e-6,
+        "after-effects tools corner radius must be 2.0, got {}",
+        probe.tools_corner_radius
+    );
+    assert_eq!(probe.tools_button_count, 5);
+    assert!(probe.tools_has_tooltips_and_ax);
+    assert!(
+        probe.add_is_flat_replacement,
+        "after-effects must replace toolbar.add with PMFlatToolbarButton: {probe:?}"
+    );
+    assert!(
+        probe.add_menu_item_count > 0,
+        "after-effects flat toolbar.add must keep live add_menu items: {probe:?}"
+    );
+    assert!(!probe.add_item_bordered, "toolbar.add must be flattened");
+    assert!(!probe.export_item_bordered, "toolbar.export must be flattened");
+    assert!(probe.settings_present, "settings must remain present in toolbar");
+    assert!(probe.settings_item_bordered, "settings must stay bordered/untouched");
+    assert!(!probe.settings_item_hidden, "settings must never be hidden");
+}
+
+#[cfg(target_os = "macos")]
+fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {
+    let mut registry = pm_design::ControlStyleRegistry::default();
+    registry.apply_preset("after-effects").unwrap();
+    registry.reset(None).unwrap();
+    let probe = pm_shell::probe_toolbar_with_controls(mtm, &registry);
+    assert!(!probe.tools_is_flat_replacement);
+    assert!(probe.tools_border_shape_capsule);
+    assert_eq!(probe.tools_button_count, 5);
+    assert!(!probe.add_is_flat_replacement);
+    assert!(probe.add_item_bordered);
+    assert!(probe.add_menu_item_count > 0);
+    assert!(probe.export_item_bordered);
+    assert!(probe.settings_present);
+    assert!(probe.settings_item_bordered);
+    assert!(!probe.settings_item_hidden);
+}
+
+#[cfg(target_os = "macos")]
+fn verify_custom_component_mount_and_unmount(mtm: objc2::MainThreadMarker) {
+    use pm_design::{ControlStyleRegistry, UiComponentKind, UiComponentSpec, UiMountMode};
+
+    let mut registry = ControlStyleRegistry::default();
+    let spec = UiComponentSpec {
+        id: "custom.tools.row".into(),
+        kind: UiComponentKind::Row,
+        label: Some("Custom Tools".into()),
+        icon: None,
+        tooltip: None,
+        accessibility_label: Some("Custom Tools".into()),
+        command: None,
+        command_args: None,
+        state_key: None,
+        value: None,
+        options: vec![],
+        variant: None,
+        style: None,
+        children: vec![
+            UiComponentSpec {
+                id: "custom.tool.one".into(),
+                kind: UiComponentKind::Button,
+                label: Some("One".into()),
+                icon: None,
+                tooltip: Some("Custom Tool One".into()),
+                accessibility_label: Some("Custom Tool One".into()),
+                command: Some("toolSelect".into()),
+                command_args: None,
+                state_key: None,
+                value: None,
+                options: vec![],
+                variant: None,
+                style: None,
+                children: vec![],
+            },
+            UiComponentSpec {
+                id: "custom.tool.two".into(),
+                kind: UiComponentKind::Button,
+                label: Some("Two".into()),
+                icon: None,
+                tooltip: Some("Custom Tool Two".into()),
+                accessibility_label: Some("Custom Tool Two".into()),
+                command: Some("toolPen".into()),
+                command_args: None,
+                state_key: None,
+                value: None,
+                options: vec![],
+                variant: None,
+                style: None,
+                children: vec![],
+            },
+        ],
+    };
+    registry
+        .mount("toolbar.tools", UiMountMode::Replace, spec)
+        .expect("mount on toolbar.tools must succeed");
+    let mounted = pm_shell::probe_toolbar_with_controls(mtm, &registry);
+    assert!(!mounted.tools_is_flat_replacement);
+    assert!(!mounted.tools_item_bordered);
+    assert!(!mounted.tools_border_shape_capsule);
+    assert_eq!(mounted.tools_button_count, 2);
+    assert!(mounted.tools_has_tooltips_and_ax);
+    assert!(mounted.settings_present);
+    assert!(mounted.settings_item_bordered);
+    assert!(!mounted.settings_item_hidden);
+
+    assert!(registry.unmount("toolbar.tools").expect("unmount"));
+    let restored = pm_shell::probe_toolbar_with_controls(mtm, &registry);
+    assert!(!restored.tools_is_flat_replacement);
+    assert!(restored.tools_border_shape_capsule);
+    assert_eq!(restored.tools_button_count, 5);
 }
 /// The Tools control's laid-out size in a unified toolbar, in points.
 #[cfg(target_os = "macos")]

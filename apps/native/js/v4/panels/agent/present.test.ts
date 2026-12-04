@@ -98,7 +98,7 @@ test("consecutive calls share one group; prose and questions break it", () => {
   if (group.kind !== "tools") throw new Error("group");
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
-  expect(group.meta).toBe("1 failed · 2s");
+  expect(group.meta).toBe("1 didn’t finish · 2s");
   expect(group.summary).toBe("Inspected the project · ran 1 command");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
@@ -459,8 +459,89 @@ test("Aero's ops read as a person would say them, failed or not (w187)", () => {
   );
   // A lone failed preview never reads as generated images.
   expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
-    "Previewed an effect · 1 failed",
+    "Previewed an effect · 1 didn’t finish",
   );
+});
+
+test("recovered tool retries stay out of failure counts and run_script hides raw code", () => {
+  const failReply = JSON.stringify({
+    calls: "get_timeline",
+    changed: false,
+    error: 'Line 3: Error: No layer "Lcedyvwx" in this composition.',
+    failedCall: {
+      label: "Read timeline",
+      op: "get_timeline",
+      argsShape: { limit: 500, offset: 0 },
+    },
+    ok: false,
+    trace: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+    ],
+    typeCheckMs: 17,
+  });
+  const okReply = JSON.stringify({
+    ok: true,
+    changed: true,
+    undo: "One Undo step: Agent · Raise captions.",
+    trace: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+      { label: "Apply commands", op: "apply_commands", durationMs: 18, ok: true },
+    ],
+  });
+  const rows = activity([
+    step("s1", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "Raise captions",
+      output: failReply,
+      status: "error",
+      startedAt: 0,
+      endedAt: 1000,
+    }),
+    step("s2", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "const ls = await pm.compositions.list();",
+      output: failReply,
+      status: "error",
+      startedAt: 1000,
+      endedAt: 2000,
+    }),
+    step("s3", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "const ls = await pm.compositions.list();",
+      output: okReply,
+      status: "done",
+      startedAt: 2000,
+      endedAt: 3000,
+    }),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.status).toBe("done");
+  expect(group.failedCount).toBe(0);
+  expect(group.meta).toBe("3s");
+  expect(group.title).toBe("Raise captions");
+  expect(group.summary).toBe("Edited the composition");
+  expect(group.details.map((d) => d.family)).toEqual(["panel", "panel", "panel"]);
+  expect(group.details.map((d) => d.recovered ?? false)).toEqual([true, true, false]);
+  expect(group.details[1]!.target).toBe("");
+  expect(group.details[1]!.call).toBe("");
+  expect(group.details[2]!.verb).toBe("Raise captions");
+  expect(group.details[2]!.target).toBe("2 steps");
+  expect(group.details[2]!.trace).toEqual({
+    changed: true,
+    undo: "Raise captions",
+    steps: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+      { label: "Apply commands", op: "apply_commands", durationMs: 18, ok: true },
+    ],
+  });
+  expect(group.tooltip).toContain("Retried · Raise captions");
 });
 
 test("a failed script reads as its error, the failing call and its argument shape", () => {
@@ -534,5 +615,57 @@ describe("Review Cuts groups", () => {
     expect(cutLabel(cut("a", "filler", 0, 0.3, { words: "um" }))).toBe("“um”");
     expect(cutLabel(cut("b", "pause", 0, 1.26))).toBe("Pause · 1.3 s");
     expect(cutSummary("retake", [cut("c", "retake", 0, 1)])).toBe("Removed 1 restart · 1.0 s");
+  });
+});
+
+describe("markdown images", () => {
+  test("parses local image paths with unescaped macOS spaces into image blocks", () => {
+    const blocks = markdown(
+      "Before\n\n![Resolve-style editor](/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png)\n\nAfter",
+    );
+    expect(blocks).toEqual([
+      { kind: "p", runs: [{ t: "Before" }] },
+      {
+        kind: "image",
+        alt: "Resolve-style editor",
+        path: "/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png",
+        remote: false,
+      },
+      { kind: "p", runs: [{ t: "After" }] },
+    ]);
+  });
+
+  test("handles file:// URLs, angle brackets, balanced parens, and remote images", () => {
+    const blocks = markdown(
+      "![Frame 1](file:///Users/chike/Application%20Support/shot%20(1).png)\n\n![Remote](https://example.test/a.png \"cap\")",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "image",
+        alt: "Frame 1",
+        path: "/Users/chike/Application Support/shot (1).png",
+        remote: false,
+      },
+      {
+        kind: "image",
+        alt: "Remote",
+        path: "https://example.test/a.png",
+        remote: true,
+      },
+    ]);
+  });
+
+  test("inline strips raw markdown image syntax inside list items", () => {
+    const blocks = markdown(
+      "- ![Resolve shot](/Users/chike/Library/Application Support/shot.png)",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "li",
+        marker: "•",
+        depth: 0,
+        runs: [{ t: "Resolve shot", c: true }],
+      },
+    ]);
   });
 });

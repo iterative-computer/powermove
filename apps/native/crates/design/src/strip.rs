@@ -169,7 +169,9 @@ const LIGHT: LightStrip = LightStrip {
 impl Tokens {
     /// Corner of a strip `height` points tall: about a quarter of its height.
     pub fn strip_radius(&self, height: f32) -> f32 {
-        (height * 0.27).clamp(self.metrics.inner_radius, self.metrics.panel_radius)
+        let max = self.metrics.panel_radius.max(0.0);
+        let min = self.metrics.inner_radius.max(0.0).min(max);
+        (height * 0.27).clamp(min, max)
     }
     /// Even space between neighbouring strips, so each reads as its own object.
     pub fn strip_gap(&self) -> f32 {

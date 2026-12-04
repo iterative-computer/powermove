@@ -168,6 +168,10 @@ pub trait Integration {
     fn paints_own_ground(&self, _id: &str, _cx: &App) -> bool {
         false
     }
+    /// True when built-in panel `id` is currently replaced by another panel.
+    fn panel_replaced(&self, _id: &str, _cx: &App) -> bool {
+        false
+    }
     /// Format facts on the status line's trailing side (`1920×1080 · 30 fps`).
     fn status_trailing(&self, _cx: &App) -> String {
         String::new()

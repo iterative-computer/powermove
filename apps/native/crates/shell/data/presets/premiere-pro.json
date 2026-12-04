@@ -182,6 +182,27 @@
    ]
   },
   {
+   "command": "timeline.toggleSnapping",
+   "args": [],
+   "keys": [
+    "s"
+   ]
+  },
+  {
+   "command": "timeline.moveTrackUp",
+   "args": [],
+   "keys": [
+    "alt+up"
+   ]
+  },
+  {
+   "command": "timeline.moveTrackDown",
+   "args": [],
+   "keys": [
+    "alt+down"
+   ]
+  },
+  {
    "command": "toolHand",
    "args": [],
    "keys": [
@@ -242,6 +263,14 @@
    "args": [],
    "keys": [
     "cmd+alt+k"
+   ]
+  },
+  {
+   "command": "compositionSettings",
+   "args": [],
+   "keys": [
+    "cmd+alt+shift+k",
+    "ctrl+alt+k"
    ]
   }
  ]

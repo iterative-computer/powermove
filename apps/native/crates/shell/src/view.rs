@@ -78,6 +78,13 @@ impl Gesture {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq)]
+struct MountedInputTarget {
+    key: String,
+    command: Option<String>,
+    command_args: Option<serde_json::Value>,
+}
+
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
@@ -188,7 +195,18 @@ pub struct Editor {
     motion: crate::motion::Motion<u64>,
     header_tools_widths: Rc<RefCell<HashMap<String, f32>>>,
     extension_slot_heights: Rc<RefCell<HashMap<String, f32>>>,
+    chrome_rail_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
+    chrome_rail_rects: HashMap<String, Rect>,
     hidden_panel_headers: std::collections::HashSet<String>,
+    pub chrome: crate::control_plane::EditorChromeState,
+    pub controls: pm_design::ControlStyleRegistry,
+    pub suspended_mods: std::collections::BTreeMap<String, serde_json::Value>,
+    pub studio_name: Option<String>,
+    interface_mod_revision: std::cell::Cell<u64>,
+    component_cmd_tx: Option<async_channel::Sender<Command>>,
+    component_notify_tx: Option<async_channel::Sender<bool>>,
+    mounted_values: Rc<RefCell<serde_json::Map<String, serde_json::Value>>>,
+    mounted_input_focus: Rc<RefCell<Option<MountedInputTarget>>>,
     #[cfg(test)]
     rendered_tab_labels: HashMap<(usize, usize), Vec<RenderedTabLabel>>,
     deferred_panel_commands: Vec<String>,
@@ -278,7 +296,7 @@ impl Editor {
         let layout = workspace::layout(&record);
         let project = "shell-untitled".to_string();
         let editor = cx.weak_entity();
-        Self {
+        let mut this = Self {
             scene: cx.new(|_| WorkspaceView(editor)),
             agent_build_slots: HashMap::new(),
             integration: None,
@@ -343,11 +361,328 @@ impl Editor {
             motion: Default::default(),
             header_tools_widths: Rc::default(),
             extension_slot_heights: Rc::default(),
+            chrome_rail_sizes: Rc::default(),
+            chrome_rail_rects: HashMap::new(),
             hidden_panel_headers: Default::default(),
+            chrome: Default::default(),
+            controls: Default::default(),
+            suspended_mods: Default::default(),
+            studio_name: None,
+            interface_mod_revision: std::cell::Cell::new(1),
+            component_cmd_tx: None,
+            component_notify_tx: None,
+            mounted_values: Rc::default(),
+            mounted_input_focus: Rc::default(),
             #[cfg(test)]
             rendered_tab_labels: HashMap::new(),
             deferred_panel_commands: Vec::new(),
+        };
+        this.hydrate_interface_mod();
+        this
+    }
+
+    fn hydrate_interface_mod(&mut self) {
+        let Some(session_path) = &self.session_path else {
+            return;
+        };
+        let mod_path = crate::interface_mod::PersistedInterfaceMod::path_for_session(session_path);
+        let Some(persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path) else {
+            return;
+        };
+        if let Some(theme_override) = persisted.theme {
+            if let Err(err) = crate::theme::set_override(theme_override) {
+                eprintln!("Warning: could not apply persisted theme override: {}", err.0);
+            }
+        } else if std::env::var_os("PM_NATIVE_THEME").is_none() {
+            let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
+        self.chrome = persisted.chrome;
+        self.controls = persisted.controls;
+        self.suspended_mods = persisted.suspended_mods;
+        self.studio_name = persisted.studio_name;
+        self.prune_mounted_component_state();
+        if let Some(km_val) = persisted.keymap {
+            match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
+                Ok(table) => {
+                    if let Some(h) = &self.host {
+                        h.borrow_mut().set_keymap(table);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Warning: could not apply persisted keymap: {err}");
+                }
+            }
+        }
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
+        }
+    }
+
+    /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
+    pub fn persist_interface_mod(&self) {
+        self.interface_mod_revision
+            .set(self.interface_mod_revision.get().wrapping_add(1));
+        let Some(session_path) = &self.session_path else {
+            return;
+        };
+        let mod_path = crate::interface_mod::PersistedInterfaceMod::path_for_session(session_path);
+        let mut bundle =
+            crate::interface_mod::PersistedInterfaceMod::from_control_plane(&self.control_plane());
+        bundle.suspended_mods = self.suspended_mods.clone();
+        bundle.studio_name = self.studio_name.clone();
+        if let Err(err) = bundle.save_atomic(&mod_path) {
+            eprintln!("Warning: could not persist interface-mod.json: {err}");
+        }
+    }
+
+    /// Returns the live Settings › Mods & Extensions snapshot for this editor window.
+    pub fn interface_mods_fact(&self) -> serde_json::Value {
+        let plane = self.control_plane();
+        let workspace_name = workspace::record_name(&self.record);
+        crate::interface_mod::build_interface_mods_fact(
+            &plane,
+            &self.tokens,
+            workspace_name,
+            self.studio_name.as_deref(),
+            &self.suspended_mods,
+            self.interface_mod_revision.get(),
+        )
+    }
+
+    /// Toggles one interface mod card ON or OFF from Settings › Mods & Extensions.
+    pub fn toggle_interface_mod(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use serde_json::json;
+        if let Some(preset) = id.strip_prefix("mod.preset.") {
+            if enabled {
+                let (bundle, ws) =
+                    crate::interface_mod::build_onboarding_blend(&[preset.to_owned()], "");
+                self.apply_persisted_interface_mod(bundle, Some(&ws), cx)?;
+            } else {
+                self.reset_interface_mods(cx)?;
+            }
+            return Ok(());
+        }
+        match id {
+            "mod.studio" => {
+                if !enabled {
+                    let fact = self.interface_mods_fact();
+                    let name = fact["activeName"]
+                        .as_str()
+                        .unwrap_or("Saved Interface Mod")
+                        .to_owned();
+                    let subtitle = fact["activeSubtitle"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut bundle =
+                        crate::interface_mod::PersistedInterfaceMod::from_control_plane(
+                            &self.control_plane(),
+                        );
+                    bundle.studio_name = Some(name.clone());
+                    self.suspended_mods.insert(
+                        "mod.studio".into(),
+                        json!({
+                            "name": name,
+                            "subtitle": subtitle,
+                            "bundle": bundle,
+                        }),
+                    );
+                    let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
+                    self.chrome = crate::control_plane::EditorChromeState::default();
+                    self.controls = pm_design::ControlStyleRegistry::default();
+                    self.studio_name = None;
+                    self.prune_mounted_component_state();
+                    if let Ok(table) = crate::keymap::set_active_keymap(crate::keymap::Keymap::default())
+                        && let Some(h) = &self.host
+                    {
+                        h.borrow_mut().set_keymap(table);
+                    }
+                } else if let Some(saved) = self.suspended_mods.remove("mod.studio") {
+                    if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
+                        saved["bundle"].clone(),
+                    ) {
+                        self.apply_persisted_interface_mod(bundle, None, cx)?;
+                        return Ok(());
+                    }
+                }
+            }
+            "mod.flat-chrome" => {
+                if !enabled {
+                    let saved_theme = crate::theme::current_override();
+                    let saved_toolbar = self.chrome.toolbar.clone();
+                    let mut saved_controls = std::collections::BTreeMap::new();
+                    self.controls.controls.retain(|k, v| {
+                        if k == "timeline:mode" || k.starts_with("chrome.") {
+                            true
+                        } else {
+                            saved_controls.insert(k.clone(), v.clone());
+                            false
+                        }
+                    });
+                    self.suspended_mods.insert(
+                        id.to_owned(),
+                        json!({
+                            "theme": saved_theme,
+                            "toolbar": saved_toolbar,
+                            "controls": saved_controls,
+                        }),
+                    );
+                    let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
+                    self.chrome.toolbar = crate::control_plane::ToolbarOverride::default();
+                } else if let Some(saved) = self.suspended_mods.remove(id) {
+                    if let Ok(theme) = serde_json::from_value::<pm_design::ThemeOverride>(saved["theme"].clone()) {
+                        let _ = crate::theme::set_override(theme);
+                    }
+                    if let Ok(tb) = serde_json::from_value::<crate::control_plane::ToolbarOverride>(saved["toolbar"].clone()) {
+                        self.chrome.toolbar = tb;
+                    }
+                    if let Ok(map) = serde_json::from_value::<std::collections::BTreeMap<String, pm_design::ControlStyle>>(saved["controls"].clone()) {
+                        for (k, v) in map {
+                            self.controls.controls.insert(k, v);
+                        }
+                    }
+                }
+            }
+            "mod.rail.bottom" | "mod.rail.top" | "mod.rail.left" | "mod.rail.right" => {
+                let slot = match id {
+                    "mod.rail.bottom" => "chrome.bottomBar",
+                    "mod.rail.top" => "chrome.topBar",
+                    "mod.rail.left" => "chrome.leftRail",
+                    _ => "chrome.rightRail",
+                };
+                if !enabled {
+                    let comp = self.controls.components.remove(slot);
+                    let style = self.controls.controls.remove(slot);
+                    self.suspended_mods.insert(
+                        id.to_owned(),
+                        json!({ "component": comp, "style": style }),
+                    );
+                } else if let Some(saved) = self.suspended_mods.remove(id) {
+                    if let Ok(Some(comp)) = serde_json::from_value::<Option<pm_design::UiComponentMount>>(saved["component"].clone()) {
+                        self.controls.components.insert(slot.to_owned(), comp);
+                    }
+                    if let Ok(Some(style)) = serde_json::from_value::<Option<pm_design::ControlStyle>>(saved["style"].clone()) {
+                        self.controls.controls.insert(slot.to_owned(), style);
+                    }
+                }
+            }
+            "mod.mode-tabs" => {
+                if !enabled {
+                    let style = self.controls.controls.remove("timeline:mode");
+                    self.suspended_mods.insert(id.to_owned(), json!({ "style": style }));
+                } else if let Some(saved) = self.suspended_mods.remove(id) {
+                    if let Ok(Some(style)) = serde_json::from_value::<Option<pm_design::ControlStyle>>(saved["style"].clone()) {
+                        self.controls.controls.insert("timeline:mode".into(), style);
+                    }
+                }
+            }
+            "mod.timeline-chrome" => {
+                if !enabled {
+                    let saved = std::mem::take(&mut self.chrome.timeline);
+                    self.suspended_mods.insert(id.to_owned(), json!(saved));
+                } else if let Some(saved) = self.suspended_mods.remove(id) {
+                    if let Ok(tl) = serde_json::from_value::<crate::control_plane::TimelineChromeOverride>(saved) {
+                        self.chrome.timeline = tl;
+                    }
+                }
+            }
+            "mod.status-bar" => {
+                if !enabled {
+                    let saved = std::mem::take(&mut self.chrome.status_bar);
+                    self.suspended_mods.insert(id.to_owned(), json!(saved));
+                } else if let Some(saved) = self.suspended_mods.remove(id) {
+                    if let Ok(sb) = serde_json::from_value::<crate::control_plane::StatusBarOverride>(saved) {
+                        self.chrome.status_bar = sb;
+                    }
+                }
+            }
+            _ => return Err(format!("Unknown interface mod {id:?}")),
+        }
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
+        }
+        self.persist_interface_mod();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Resets all active and suspended interface mods back to stock Powermove.
+    pub fn reset_interface_mods(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.suspended_mods.clear();
+        self.studio_name = None;
+        self.chrome = crate::control_plane::EditorChromeState::default();
+        self.controls = pm_design::ControlStyleRegistry::default();
+        let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
+        let _ = crate::keymap::set_active_keymap(crate::keymap::Keymap::default());
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
+        }
+        self.persist_interface_mod();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a persisted/blended interface mod bundle (used by Settings Switch & Onboarding).
+    pub fn apply_persisted_interface_mod(
+        &mut self,
+        bundle: crate::interface_mod::PersistedInterfaceMod,
+        workspace_preset: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        bundle.validate()?;
+        if let Some(theme) = bundle.theme {
+            crate::theme::set_override(theme).map_err(|e| e.0)?;
+        } else {
+            let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
+        }
+        if let Some(km_val) = bundle.keymap {
+            let km = crate::keymap::parse(&km_val)?;
+            crate::keymap::set_active_keymap(km)?;
+        }
+        self.chrome = bundle.chrome;
+        self.controls = bundle.controls;
+        self.suspended_mods = bundle.suspended_mods;
+        self.studio_name = bundle.studio_name;
+        if let Some(ws) = workspace_preset {
+            let _ = self.apply_workspace_preset(ws);
+        }
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
+        }
+        self.persist_interface_mod();
+        cx.notify();
+        Ok(())
+    }
+
+    fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        let target_id = if preset_id == "default" {
+            crate::workspace::FALLBACK
+        } else {
+            preset_id
+        };
+        if let Some(rec) = crate::workspace::preset(target_id) {
+            self.show_record(rec);
+            plane.active_workspace_id = target_id.to_owned();
+        }
+        Ok(())
     }
     /// Shows `text` in the status bar for a moment.
     fn notify_status(&mut self, text: String, cx: &mut Context<Self>) {
@@ -442,15 +777,11 @@ impl Editor {
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
-            let tokens = crate::theme::tokens(
-                match window.appearance() {
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                        pm_design::Scheme::Dark
-                    }
-                    _ => pm_design::Scheme::Light,
-                },
-                crate::native::settings(),
-            );
+            let fallback = match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
+                _ => pm_design::Scheme::Light,
+            };
+            let tokens = crate::theme::effective_tokens(fallback, crate::native::settings());
             // A window's appearance is reported more often than it changes:
             // the same look rebuilds nothing (PM-400).
             if tokens == self.tokens {
@@ -458,7 +789,11 @@ impl Editor {
             }
             self.tokens = tokens;
             if let Some(h) = &self.host {
-                h.borrow_mut().update_tokens(self.tokens.clone());
+                let mut h = h.borrow_mut();
+                h.update_tokens(self.tokens.clone());
+                if !self.controls.is_empty() {
+                    h.apply_control_styles(&self.controls);
+                }
             }
             cx.notify();
         }
@@ -494,11 +829,237 @@ impl Editor {
         }
         cx.notify();
     }
-    fn rebuild_tokens(&mut self) {
-        self.tokens = crate::theme::tokens(self.tokens.scheme, crate::native::settings());
+    pub fn rebuild_tokens(&mut self) {
+        self.tokens =
+            crate::theme::effective_tokens(self.tokens.scheme, crate::native::settings());
         if let Some(h) = &self.host {
-            h.borrow_mut().update_tokens(self.tokens.clone());
+            let mut h = h.borrow_mut();
+            h.update_tokens(self.tokens.clone());
+            if !self.controls.is_empty() {
+                h.apply_control_styles(&self.controls);
+            }
         }
+    }
+
+    /// Snapshots the live editor UI state into an [`EditorControlPlane`].
+    pub fn control_plane(&self) -> crate::control_plane::EditorControlPlane {
+        crate::control_plane::EditorControlPlane {
+            layout: self.layout.clone(),
+            maximized_panel: self.maximized_panel.clone(),
+            active_tool: self.tool.clone(),
+            active_shape_variant: "rect".into(),
+            chrome: self.chrome.clone(),
+            theme: crate::theme::current_override(),
+            keymap: crate::keymap::active_keymap(),
+            workspaces: self.workspaces.records.clone(),
+            active_workspace_id: self.layout.workspace.clone(),
+            workspace_trash: self.workspaces.trashed.clone(),
+            controls: self.controls.clone(),
+        }
+    }
+
+    /// Sets the live control style registry and forwards it to the native host.
+    pub fn set_control_styles(&mut self, registry: pm_design::ControlStyleRegistry) {
+        self.controls = registry;
+        self.prune_mounted_component_state();
+        if let Some(h) = &self.host {
+            h.borrow_mut().apply_control_styles(&self.controls);
+        }
+        self.persist_interface_mod();
+    }
+
+    /// Applies an [`EditorControlPlane`] atomically to this live editor window.
+    pub fn apply_control_plane(
+        &mut self,
+        plane: &crate::control_plane::EditorControlPlane,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        plane.layout.validate().map_err(|e| e.to_string())?;
+        crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
+        let table = crate::keymap::set_active_keymap(plane.keymap.clone())?;
+        self.slides.armed = true;
+        self.layout = plane.layout.clone();
+        self.maximized_panel = plane.maximized_panel.clone();
+        self.tool = plane.active_tool.clone();
+        self.chrome = plane.chrome.clone();
+        self.controls = plane.controls.clone();
+        self.prune_mounted_component_state();
+        let store = Rc::make_mut(&mut self.workspaces);
+        store.records = plane.workspaces.clone();
+        store.current = Some(plane.active_workspace_id.clone());
+        store.trashed = plane.workspace_trash.clone();
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.set_keymap(table);
+            h.select_tool(&self.tool);
+            h.set_shape_variant(&plane.active_shape_variant);
+            h.apply_toolbar_override(&self.chrome.toolbar);
+            h.apply_control_styles(&self.controls);
+        }
+        self.save();
+        cx.notify();
+        Ok(())
+    }
+
+    fn prune_mounted_component_state(&mut self) {
+        if self.controls.components.is_empty() {
+            self.mounted_values.borrow_mut().clear();
+            *self.mounted_input_focus.borrow_mut() = None;
+            return;
+        }
+        let mut active_keys = std::collections::HashSet::new();
+        let mut active_input_keys = std::collections::HashSet::new();
+        for mount in self.controls.components.values() {
+            collect_mounted_state_keys(
+                &mount.component,
+                1,
+                &mut active_keys,
+                &mut active_input_keys,
+            );
+        }
+        self.mounted_values
+            .borrow_mut()
+            .retain(|k, _| active_keys.contains(k));
+        let mut focus = self.mounted_input_focus.borrow_mut();
+        if focus
+            .as_ref()
+            .is_some_and(|target| !active_input_keys.contains(&target.key))
+        {
+            *focus = None;
+        }
+    }
+
+    fn current_mounted_input_text(&self, key: &str) -> String {
+        if let Some(val) = self
+            .mounted_values
+            .borrow()
+            .get(key)
+            .and_then(|v| v.as_str())
+        {
+            return val.to_owned();
+        }
+        for mount in self.controls.components.values() {
+            if let Some(spec) = find_mounted_component_by_key(&mount.component, key, 1) {
+                if let Some(sk) = spec.state_key.as_deref() {
+                    let from_editor = match sk {
+                        "activeTool" | "tool" => Some(self.tool.as_str()),
+                        "activeWorkspaceId" => Some(self.layout.workspace.as_str()),
+                        "workspace" => Some(workspace::record_name(&self.record)),
+                        "maximizedPanel" => self.maximized_panel.as_deref(),
+                        "status" => Some(self.status.as_str()),
+                        _ => None,
+                    };
+                    if let Some(s) = from_editor {
+                        return s.to_owned();
+                    }
+                }
+                if let Some(s) = spec.value.as_ref().and_then(|v| v.as_str()) {
+                    return s.to_owned();
+                }
+                return String::new();
+            }
+        }
+        String::new()
+    }
+
+    /// Captures a transactional [`UiSnapshot`] from this live editor window.
+    pub fn capture_ui_snapshot(&self) -> crate::control_plane::UiSnapshot {
+        self.control_plane().capture_ui_snapshot()
+    }
+
+    /// Restores a previously captured [`UiSnapshot`] atomically on this editor window.
+    pub fn restore_ui_snapshot(
+        &mut self,
+        snapshot: &crate::control_plane::UiSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.restore_ui_snapshot(snapshot)?;
+        self.apply_control_plane(&plane, cx)
+    }
+
+    /// Atomically applies a named editor preset (`"after-effects"`, `"premiere-pro"`,
+    /// `"davinci-resolve"`, `"powermove"`).
+    pub fn apply_named_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.apply_named_preset(preset_id)?;
+        self.apply_control_plane(&plane, cx)
+    }
+
+    /// Sets or updates a programmatic panel header override (protects `"settings"`).
+    pub fn set_panel_header_override(
+        &mut self,
+        panel_id: &str,
+        patch: crate::control_plane::PanelHeaderOverride,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.chrome.set_panel_header(panel_id, patch)?;
+        self.persist_interface_mod();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a programmatic toolbar override to this editor window.
+    pub fn set_toolbar_override(
+        &mut self,
+        override_: crate::control_plane::ToolbarOverride,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.chrome.set_toolbar(override_)?;
+        if let Some(h) = &self.host {
+            h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
+        }
+        self.persist_interface_mod();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a programmatic status bar override to this editor window.
+    pub fn set_status_bar_override(
+        &mut self,
+        override_: crate::control_plane::StatusBarOverride,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.set_status_bar(override_);
+        self.persist_interface_mod();
+        cx.notify();
+    }
+
+    /// Applies a programmatic timeline chrome override to this editor window.
+    pub fn set_timeline_chrome_override(
+        &mut self,
+        override_: crate::control_plane::TimelineChromeOverride,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.set_timeline(override_);
+        self.persist_interface_mod();
+        cx.notify();
+    }
+
+    /// Pops out `panel_id` into a floating panel overlay.
+    pub fn popout_panel(
+        &mut self,
+        panel_id: &str,
+        rect: crate::control_plane::FloatingPanelRect,
+        cx: &mut Context<Self>,
+    ) -> Result<crate::control_plane::FloatingPanelRect, String> {
+        let mut plane = self.control_plane();
+        let stored = plane.popout_panel(panel_id, rect)?;
+        self.apply_control_plane(&plane, cx)?;
+        Ok(stored)
+    }
+
+    /// Docks a floating panel back into `dock_id`.
+    pub fn dock_floating(
+        &mut self,
+        panel_id: &str,
+        dock_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.dock_floating(panel_id, dock_id)?;
+        self.apply_control_plane(&plane, cx)
     }
     pub fn bind_project(&mut self, project: String) {
         self.parked.clear();
@@ -639,6 +1200,7 @@ impl Editor {
             self.commit(after);
         }
         self.persist_session();
+        self.persist_interface_mod();
     }
 
     fn workspace_with_layout(&self, layout: &Layout) -> serde_json::Value {
@@ -1026,11 +1588,19 @@ impl Editor {
     /// nor a panel whose header is hidden).
     fn folded(&self, id: &str) -> bool {
         id != layout::VIEWER
-            && !self.hidden_panel_headers.contains(id)
-            && self
-                .layout
-                .find(id)
-                .is_some_and(|(d, g, _)| self.layout.docks[d].groups[g].collapsed)
+            && self.layout.find(id).is_some_and(|(d, g, _)| {
+                let group = &self.layout.docks[d].groups[g];
+                group.collapsed && !self.group_header_hidden(group)
+            })
+    }
+    /// Only collapse a dock group's tab/header strip when it is a single-tab
+    /// group so multi-tab groups never trap inactive tabs.
+    fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
+        group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active())
+    }
+    /// Whether `id`'s header is currently marked hidden in `hidden_panel_headers`.
+    pub fn is_panel_header_hidden(&self, id: &str) -> bool {
+        self.hidden_panel_headers.contains(id)
     }
     fn dock_visible(&self, id: &str) -> bool {
         self.layout.docks.iter().any(|d| {
@@ -2571,13 +3141,16 @@ impl Editor {
             })
             .map(|p| p.rect)
     }
+    /// The window-point rect of a mounted window chrome rail (`chrome.topBar`,
+    /// `chrome.bottomBar`, `chrome.leftRail`, `chrome.rightRail`) in the last
+    /// layout pass; `None` when unmounted or hidden.
+    pub fn chrome_rail_rect(&self, target: &str) -> Option<Rect> {
+        self.chrome_rail_rects.get(target).copied()
+    }
     /// The header's window-space rect after column scrolling.
     pub fn panel_header_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, _) = self.layout.find(id)?;
-        if self
-            .hidden_panel_headers
-            .contains(self.layout.docks[dock].groups[group].active())
-        {
+        if self.group_header_hidden(&self.layout.docks[dock].groups[group]) {
             return None;
         }
         self.geometry
@@ -2652,6 +3225,9 @@ impl Editor {
             version: self.layout.version,
             workspace: workspace::new_id(),
             docks,
+            full_width_bottom: self.layout.full_width_bottom,
+            horizontal_docks: self.layout.horizontal_docks.clone(),
+            row_groups: self.layout.row_groups.clone(),
         };
         layout.validate()?;
         let taken: Vec<String> = self
@@ -3231,10 +3807,11 @@ impl Editor {
         let m = t.metrics;
         let c = t.colors.clone();
         let viewport = w.viewport_size();
-        let native_top = self
-            .host
-            .as_ref()
-            .map_or(m.toolbar, |h| h.borrow().toolbar_inset());
+        let toolbar_hidden = self.chrome.toolbar.visible == Some(false);
+        let native_top = self.host.as_ref().map_or_else(
+            || if toolbar_hidden { m.titlebar } else { m.toolbar },
+            |h| h.borrow().toolbar_inset(),
+        );
         let integration = self.integration.clone();
         let extension_menus = integration.as_ref().is_some_and(|i| i.has_extension_context_menus(cx));
         if let Some(host) = &self.host {
@@ -3247,28 +3824,35 @@ impl Editor {
         };
         let toolbar_slots =
             ["toolbar.leading", "toolbar.center", "toolbar.trailing"].map(|id| slot(id, w, cx));
-        let toolbar_strip = toolbar_slots.iter().any(|zone| !zone.is_empty()).then(|| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(native_top))
-                .h(px(m.control))
-                .when(extension_menus, |d| d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        if let Some(i) = this.integration.clone() {
-                            i.surface_context_menu("toolbar:context", (e.position.x.into(), e.position.y.into()), cx);
-                        }
-                    }),
-                ))
-                .flex()
-                .items_center()
-                .gap(px(m.gap))
-                .px(px(m.inset))
-                .overflow_hidden()
-                .children(toolbar_slots.into_iter().enumerate().map(
-                    |(index, zone)| {
+        let has_toolbar_strip = toolbar_slots.iter().any(|zone| !zone.is_empty());
+        let build_toolbar_strip = |strip_y: f32, cx: &mut Context<Self>| {
+            has_toolbar_strip.then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(strip_y))
+                    .h(px(m.control))
+                    .when(extension_menus, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                if let Some(i) = this.integration.clone() {
+                                    i.surface_context_menu(
+                                        "toolbar:context",
+                                        (e.position.x.into(), e.position.y.into()),
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(m.gap))
+                    .px(px(m.inset))
+                    .overflow_hidden()
+                    .children(toolbar_slots.into_iter().enumerate().map(|(index, zone)| {
                         div()
                             .flex_1()
                             .min_w(px(0.))
@@ -3277,38 +3861,193 @@ impl Editor {
                             .when(index == 1, |d| d.justify_center())
                             .when(index == 2, |d| d.justify_end())
                             .children(zone)
-                    },
-                ))
-        });
-        let top = native_top
-            + if toolbar_strip.is_some() {
-                m.control
-            } else {
-                0.
-            };
+                    }))
+            })
+        };
+        let toolbar_strip_h = if has_toolbar_strip { m.control } else { 0. };
         if let Some(home) = self.integration.clone().and_then(|i| i.home(w, cx)) {
+            let top = native_top + toolbar_strip_h;
+            let toolbar_strip = build_toolbar_strip(native_top, cx);
             return self
                 .render_home(home, top, cx)
                 .children(toolbar_strip)
                 .into_any_element();
         }
-        let header_mods = header_mods(
-            self.integration
-                .as_ref()
-                .map_or_else(Vec::new, |i| i.panel_header_mods(cx)),
+        let mut header_patches = self
+            .integration
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.panel_header_mods(cx));
+        for (panel_id, over) in &self.chrome.panel_headers {
+            header_patches.push(PanelHeaderMod {
+                panel_id: panel_id.clone(),
+                title: over.title.clone(),
+                icon: over.icon.clone(),
+                badge: over.badge.clone(),
+                hidden: over.hidden,
+            });
+        }
+        let header_mods = header_mods(header_patches);
+        let mut hidden_headers = std::collections::HashSet::new();
+        for (id, patch) in &header_mods {
+            if patch.hidden == Some(true) {
+                hidden_headers.insert(id.clone());
+                if let Some(alias) = panel_header_alias(id)
+                    && header_mods.get(alias).and_then(|p| p.hidden) != Some(false)
+                {
+                    hidden_headers.insert(alias.to_owned());
+                }
+            }
+        }
+        self.hidden_panel_headers = hidden_headers;
+        let status_bar_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else {
+            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar")
+        };
+        let effective_status_h = if status_bar_style.has_override {
+            status_bar_style.height.unwrap_or(m.status)
+        } else {
+            m.status
+        };
+        let status_visible =
+            self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
+        let status_h = if status_visible { effective_status_h } else { 0. };
+
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let mut top_bar_cfg = self.resolve_chrome_rail(
+            CHROME_TOP_BAR,
+            true,
+            toolbar_hidden,
+            &t,
         );
-        self.hidden_panel_headers = header_mods
-            .iter()
-            .filter(|(_, patch)| patch.hidden == Some(true))
-            .map(|(id, _)| id.clone())
-            .collect();
-        // The toolbar band already separates the docks from the window's top
-        // edge; the other three sides keep the dock gap.
+        let mut bottom_bar_cfg = self.resolve_chrome_rail(
+            CHROME_BOTTOM_BAR,
+            true,
+            false,
+            &t,
+        );
+        let mut left_rail_cfg = self.resolve_chrome_rail(
+            CHROME_LEFT_RAIL,
+            false,
+            false,
+            &t,
+        );
+        let mut right_rail_cfg = self.resolve_chrome_rail(
+            CHROME_RIGHT_RAIL,
+            false,
+            false,
+            &t,
+        );
+        self.chrome_rail_sizes.borrow_mut().retain(|k, _| {
+            matches!(
+                (k.as_str(), &top_bar_cfg, &bottom_bar_cfg, &left_rail_cfg, &right_rail_cfg),
+                (CHROME_TOP_BAR, Some(_), _, _, _)
+                    | (CHROME_BOTTOM_BAR, _, Some(_), _, _)
+                    | (CHROME_LEFT_RAIL, _, _, Some(_), _)
+                    | (CHROME_RIGHT_RAIL, _, _, _, Some(_))
+            )
+        });
+
+        let top_bar_replaces_titlebar = toolbar_hidden && top_bar_cfg.is_some();
+        let toolbar_strip_y = if let Some(cfg) = top_bar_cfg.as_ref()
+            && toolbar_hidden
+        {
+            cfg.size.1
+        } else {
+            native_top
+        };
+        let toolbar_strip = build_toolbar_strip(toolbar_strip_y, cx);
+        let top_bar_y = if toolbar_hidden {
+            0.
+        } else {
+            native_top + toolbar_strip_h
+        };
+        let (middle_top, dock_top) = if let Some(cfg) = top_bar_cfg.as_mut() {
+            let h = cfg.size.1.min(vh.max(0.));
+            cfg.rect = Rect {
+                x: 0.,
+                y: top_bar_y,
+                w: vw.max(0.),
+                h,
+            };
+            let middle_top = top_bar_y
+                + h
+                + if toolbar_hidden {
+                    toolbar_strip_h
+                } else {
+                    0.
+                };
+            (middle_top, middle_top + m.dock_gap)
+        } else {
+            let top = native_top + toolbar_strip_h;
+            (top, top)
+        };
+
+        let bottom_bar_h = if let Some(cfg) = bottom_bar_cfg.as_mut() {
+            let available = (vh - status_h - middle_top).max(0.);
+            let h = cfg.size.1.min(available);
+            let y = (vh - status_h - h).max(middle_top);
+            cfg.rect = Rect {
+                x: 0.,
+                y,
+                w: vw.max(0.),
+                h,
+            };
+            h
+        } else {
+            0.
+        };
+        let middle_bottom = (vh - status_h - bottom_bar_h).max(middle_top);
+        let middle_h = (middle_bottom - middle_top).max(0.);
+
+        let (left_rail_w, dock_left) = if let Some(cfg) = left_rail_cfg.as_mut() {
+            let w = cfg.size.0.min(vw.max(0.));
+            cfg.rect = Rect {
+                x: 0.,
+                y: middle_top,
+                w,
+                h: middle_h,
+            };
+            (w, w + m.dock_gap)
+        } else {
+            (0., m.dock_gap)
+        };
+        let (right_rail_w, dock_right) = if let Some(cfg) = right_rail_cfg.as_mut() {
+            let w = cfg.size.0.min((vw - left_rail_w).max(0.));
+            cfg.rect = Rect {
+                x: (vw - w).max(0.),
+                y: middle_top,
+                w,
+                h: middle_h,
+            };
+            (w, w + m.dock_gap)
+        } else {
+            (0., m.dock_gap)
+        };
+
+        self.chrome_rail_rects.clear();
+        for cfg in [
+            top_bar_cfg.as_ref(),
+            bottom_bar_cfg.as_ref(),
+            left_rail_cfg.as_ref(),
+            right_rail_cfg.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.chrome_rail_rects
+                .insert(cfg.target.to_owned(), cfg.rect);
+        }
+
+        // The toolbar band (or mounted topBar) separates the docks from the
+        // window's top edge; any mounted bottom/side rails inset the remaining
+        // edges with `dock_gap`.
         self.dock_bounds = Rect {
-            x: m.dock_gap,
-            y: top,
-            w: (f32::from(viewport.width) - m.dock_gap * 2.).max(0.),
-            h: (f32::from(viewport.height) - top - m.status - m.dock_gap).max(0.),
+            x: dock_left,
+            y: dock_top,
+            w: (vw - dock_left - dock_right).max(0.),
+            h: (middle_bottom - dock_top - m.dock_gap).max(0.),
         };
         // Freeze content measurements during a splitter drag, so every delta
         // uses the same starting geometry. Explicitly resized heights win below.
@@ -3473,7 +4212,7 @@ impl Editor {
             let group = &self.layout.docks[p.dock].groups[p.group];
             let id = group.active();
             if id.eq_ignore_ascii_case("settings")
-                || (group.collapsed && id != "viewer" && !self.hidden_panel_headers.contains(id))
+                || (group.collapsed && id != "viewer" && !self.group_header_hidden(group))
             {
                 continue;
             }
@@ -3497,27 +4236,63 @@ impl Editor {
                 });
             panel_slots.insert(id.to_owned(), slots);
         }
-        let viewer = self
-            .geometry
-            .panels
-            .iter()
-            .find(|p| self.layout.docks[p.dock].groups[p.group].active() == "viewer")
-            .map(|p| {
-                let header = if self.hidden_panel_headers.contains("viewer") {
-                    0.
-                } else {
-                    m.header
-                };
-                let [start, end] = panel_slots
-                    .get("viewer")
-                    .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
-                Rect {
-                    x: p.rect.x + m.border,
-                    y: p.rect.y + header + start,
-                    w: (p.rect.w - m.border * 2.).max(0.),
-                    h: (p.rect.h - header - start - end - m.border).max(0.),
-                }
-            });
+        let viewer_replaced = self
+            .integration
+            .as_ref()
+            .is_some_and(|i| i.panel_replaced("viewer", cx))
+            || (!self.controls.is_empty()
+                && self
+                    .controls
+                    .components
+                    .get("panel.viewer")
+                    .is_some_and(|m| m.mode == pm_design::UiMountMode::Replace));
+        let viewer = if viewer_replaced {
+            None
+        } else {
+            self.geometry
+                .panels
+                .iter()
+                .find(|p| self.layout.docks[p.dock].groups[p.group].active() == "viewer")
+                .map(|p| {
+                    let header = if self.group_header_hidden(&self.layout.docks[p.dock].groups[p.group]) {
+                        0.
+                    } else {
+                        m.header
+                    };
+                    let [mut start, mut end] = panel_slots
+                        .get("viewer")
+                        .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
+                    if !self.controls.is_empty()
+                        && let Some(mount) = self.controls.components.get("panel.viewer")
+                    {
+                        match mount.mode {
+                            pm_design::UiMountMode::Prepend => {
+                                start += self
+                                    .extension_slot_heights
+                                    .borrow()
+                                    .get("panel-mount:viewer.top")
+                                    .copied()
+                                    .unwrap_or_default();
+                            }
+                            pm_design::UiMountMode::Append => {
+                                end += self
+                                    .extension_slot_heights
+                                    .borrow()
+                                    .get("panel-mount:viewer.bottom")
+                                    .copied()
+                                    .unwrap_or_default();
+                            }
+                            pm_design::UiMountMode::Replace => {}
+                        }
+                    }
+                    Rect {
+                        x: p.rect.x + m.border,
+                        y: p.rect.y + header + start,
+                        w: (p.rect.w - m.border * 2.).max(0.),
+                        h: (p.rect.h - header - start - end - m.border).max(0.),
+                    }
+                })
+        };
         // Studio 3D views split the viewer's body into panes; the first is
         // the main viewer, the host draws the others (3d-studio.md §2).
         let viewer = match (&self.host, viewer) {
@@ -3877,7 +4652,94 @@ impl Editor {
                     }
                 }
             })
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let focused_target = this.mounted_input_focus.borrow().clone();
+                if let Some(target) = focused_target
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.function
+                {
+                    if pm_design::is_protected_ui_target(&target.key).is_some()
+                        || pm_design::is_protected_command(&target.key).is_some()
+                    {
+                        *this.mounted_input_focus.borrow_mut() = None;
+                        cx.notify();
+                        return;
+                    }
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            *this.mounted_input_focus.borrow_mut() = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "enter" => {
+                            let current_text = this.current_mounted_input_text(&target.key);
+                            if let Some(cmd) = target
+                                .command
+                                .as_deref()
+                                .filter(|c| pm_design::is_protected_command(c).is_none())
+                            {
+                                let args = crate::kit::merge_command_args_with_value(
+                                    target.command_args.as_ref(),
+                                    serde_json::json!(current_text),
+                                );
+                                if this.host.is_none() && this.component_cmd_tx.is_none() {
+                                    this.command(
+                                        Command {
+                                            name: cmd.to_owned(),
+                                            args: vec![args],
+                                            token: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    send_mounted_component_command(
+                                        this.host.as_ref(),
+                                        this.component_cmd_tx.as_ref(),
+                                        cmd,
+                                        Some(args),
+                                    );
+                                }
+                            }
+                            *this.mounted_input_focus.borrow_mut() = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "backspace" => {
+                            let mut text = this.current_mounted_input_text(&target.key);
+                            text.pop();
+                            this.mounted_values
+                                .borrow_mut()
+                                .insert(target.key, serde_json::Value::String(text));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {
+                            let key_char = e
+                                .keystroke
+                                .key_char
+                                .as_deref()
+                                .or_else(|| (e.keystroke.key == "space").then_some(" "));
+                            if let Some(ch) = key_char
+                                && !ch.is_empty()
+                                && !ch.chars().any(char::is_control)
+                            {
+                                let mut text = this.current_mounted_input_text(&target.key);
+                                text.push_str(ch);
+                                this.mounted_values
+                                    .borrow_mut()
+                                    .insert(target.key, serde_json::Value::String(text));
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
                     return;
@@ -3906,7 +4768,7 @@ impl Editor {
                     cx.notify();
                 }
             }));
-        if self.host.is_none() {
+        if self.host.is_none() && !toolbar_hidden && !top_bar_replaces_titlebar {
             root = root.child(
                 positioned(Rect {
                     x: m.inset,
@@ -3931,12 +4793,144 @@ impl Editor {
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
-        let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
+        let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+            .with_controls(&self.controls);
+        if self.host.is_none()
+            && self.component_cmd_tx.is_none()
+            && !self.controls.components.is_empty()
+        {
+            let (tx, rx) = async_channel::unbounded::<Command>();
+            self.component_cmd_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
+            let (tx, rx) = async_channel::unbounded::<bool>();
+            self.component_notify_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(focus_editor) = rx.recv().await {
+                    let mut should_focus = focus_editor;
+                    while let Ok(more) = rx.try_recv() {
+                        should_focus |= more;
+                    }
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            if should_focus {
+                                window.focus(&v.focus, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let component_interaction = if self.controls.components.is_empty() {
+            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
+        } else {
+            let host_for_cmd = self.host.clone();
+            let cmd_tx_for_comp = self.component_cmd_tx.clone();
+            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
+                Rc::new(move |cmd, args| {
+                    send_mounted_component_command(
+                        host_for_cmd.as_ref(),
+                        cmd_tx_for_comp.as_ref(),
+                        &cmd,
+                        args,
+                    );
+                });
+            let mounted_values_for_change = self.mounted_values.clone();
+            let notify_tx_for_change = self.component_notify_tx.clone();
+            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
+                Rc::new(move |key, value| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return;
+                    }
+                    mounted_values_for_change.borrow_mut().insert(key, value);
+                    if let Some(tx) = &notify_tx_for_change {
+                        let _ = tx.try_send(false);
+                    }
+                });
+            let mounted_focus_for_cb = self.mounted_input_focus.clone();
+            let notify_tx_for_focus = self.component_notify_tx.clone();
+            let on_focus_input: Rc<
+                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
+            > = Rc::new(move |next| {
+                let next_target = next.and_then(|(key, command, command_args)| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return None;
+                    }
+                    let safe_cmd =
+                        command.filter(|c| pm_design::is_protected_command(c).is_none());
+                    Some(MountedInputTarget {
+                        key,
+                        command: safe_cmd,
+                        command_args,
+                    })
+                });
+                let should_focus = next_target.is_some();
+                *mounted_focus_for_cb.borrow_mut() = next_target;
+                if let Some(tx) = &notify_tx_for_focus {
+                    let _ = tx.try_send(should_focus);
+                }
+            });
+            let focused_input = self
+                .mounted_input_focus
+                .borrow()
+                .as_ref()
+                .map(|t| t.key.clone());
+            crate::kit::ComponentInteraction {
+                on_command: on_component_command,
+                on_value_change: Some(on_value_change),
+                focused_input,
+                on_focus_input: Some(on_focus_input),
+            }
+        };
+        let component_state = if self.controls.components.is_empty() {
+            serde_json::Value::Null
+        } else {
+            let base = serde_json::json!({
+                "activeTool": self.tool,
+                "tool": self.tool,
+                "activeWorkspaceId": self.layout.workspace,
+                "workspace": workspace::record_name(&self.record),
+                "maximizedPanel": self.maximized_panel,
+                "status": self.status,
+            });
+            let mounted = self.mounted_values.borrow();
+            crate::kit::merge_component_state(&base, &mounted)
+        };
+        let bottom_reserved = status_h + bottom_bar_h;
+        let bottom_margin = if bottom_bar_h > 0. {
+            m.dock_gap
+        } else if status_visible {
+            m.inset
+        } else {
+            m.dock_gap
+        };
         let above_status = Rect {
-            x: 0.,
+            x: left_rail_w,
             y: 0.,
-            w: f32::from(viewport.width),
-            h: (f32::from(viewport.height) - m.status - m.inset).max(0.),
+            w: (f32::from(viewport.width) - left_rail_w - right_rail_w).max(0.),
+            h: (f32::from(viewport.height) - bottom_reserved - bottom_margin).max(0.),
         };
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
@@ -3945,7 +4939,7 @@ impl Editor {
         for p in ordered {
             let group = &self.layout.docks[p.dock].groups[p.group];
             let id = group.active().to_string();
-            let is_viewer = id == "viewer";
+            let is_viewer = id == "viewer" && !viewer_replaced;
             let native_id = self
                 .integration
                 .as_ref()
@@ -3958,21 +4952,21 @@ impl Editor {
             let tabs = group.tabs.clone();
             let active = group.active.min(tabs.len() - 1);
             // Folded to its header (a double-click on the header).
-            let hide_header = self.hidden_panel_headers.contains(&id);
+            let hide_header = self.group_header_hidden(group);
             let header_height = if hide_header { 0. } else { m.header };
             let collapsed = group.collapsed && !is_viewer && !hide_header;
             let multi = tabs.len() > 1;
             let [(top_slot, top_height), (bottom_slot, bottom_height)] =
                 panel_slots.remove(&id).unwrap_or([(None, 0.), (None, 0.)]);
+            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
             let tab_title = |tab: &str| {
-                header_mods
-                    .get(tab)
+                header_mod_for(tab)
                     .and_then(|patch| patch.title.as_deref())
                     .map(str::to_owned)
                     .unwrap_or_else(|| panels.title(tab).to_owned())
             };
             let tab_decoration = |tab: &str| {
-                let patch = header_mods.get(tab);
+                let patch = header_mod_for(tab);
                 let icon = patch.and_then(|p| p.icon.as_deref());
                 let badge = patch
                     .and_then(|p| p.badge.as_deref())
@@ -4018,6 +5012,52 @@ impl Editor {
             } else {
                 header_rect.y - p.rect.y
             };
+            let panel_id_target = format!("panel.{id}");
+            let panel_protected = pm_design::is_protected_ui_target(&id).is_some();
+            let panel_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&panel_id_target) {
+                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
+            } else if self.controls.controls.contains_key("chrome.panel") {
+                self.controls.resolve(&t, "card", "panelHeader", "chrome.panel")
+            } else {
+                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
+            };
+            let panel_explicit_radius = !self.controls.is_empty()
+                && !panel_protected
+                && (crate::kit::has_explicit_radius(
+                    &self.controls,
+                    "card",
+                    "panelHeader",
+                    &panel_id_target,
+                ) || crate::kit::has_explicit_radius(
+                    &self.controls,
+                    "card",
+                    "panelHeader",
+                    "chrome.panel",
+                ));
+            let header_target = format!("panelHeader.{id}");
+            let header_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&header_target) {
+                self.controls.resolve(&t, "tabBar", "panelHeader", &header_target)
+            } else {
+                self.controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
+            };
+            let tab_style = if self.controls.is_empty() || panel_protected {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else {
+                self.controls.resolve(&t, "tab", "panelHeader", "chrome.tab")
+            };
+            let tab_explicit_radius = !self.controls.is_empty()
+                && !panel_protected
+                && crate::kit::has_explicit_radius(&self.controls, "tab", "panelHeader", "chrome.tab");
+            let header_mount = (!self.controls.is_empty() && !panel_protected)
+                .then(|| self.controls.components.get(&header_target))
+                .flatten();
+            let panel_mount = (!self.controls.is_empty() && !panel_protected)
+                .then(|| self.controls.components.get(&panel_id_target))
+                .flatten();
             // Where the panel shows this frame: its place, plus what is left
             // of its travel there. Its tabs and its extension body follow.
             let shown = self.slides.shown(&id, p.rect);
@@ -4032,14 +5072,37 @@ impl Editor {
                     p.focus_style(|s| s.ring(px(m.border * 2.)).ring_color(rgb(c.focus)))
                 })
                 .accessibility_id(format!("shell.panel.{id}"))
-                .aria_label(panels.title(&id).to_string())
+                .aria_label(tab_title(&id))
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
                 .elevated(&t, pm_design::Elevation::Panel)
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
-                .when(header_offset <= 0., |p| p.overflow_hidden());
+                .when(header_offset <= (shown.h - m.header).max(0.), |p| {
+                    p.overflow_hidden()
+                });
+            if panel_style.has_override {
+                if panel_explicit_radius {
+                    panel = panel.rounded(px(panel_style.radius));
+                }
+                if panel_style.shadow == Some(false) {
+                    panel = panel.shadow_none();
+                }
+                if let Some(bc) = panel_style.border_color {
+                    let bw = if panel_style.border_width > 0.0 {
+                        panel_style.border_width
+                    } else {
+                        1.0
+                    };
+                    panel = panel.border(px(bw)).border_color(rgb(bc));
+                } else if panel_style.border_width > 0.0 {
+                    panel = panel.border(px(panel_style.border_width));
+                }
+                if panel_style.opacity < 1.0 {
+                    panel = panel.opacity(panel_style.opacity);
+                }
+            }
             let native_body_visible = native_id.is_some() && !collapsed;
             if let Some(native_id) = native_id.filter(|_| !collapsed) {
                 // A native body (an extension's web page) takes the pointer
@@ -4105,6 +5168,8 @@ impl Editor {
             } else if !is_viewer || !native {
                 panel = panel.bg(if is_viewer {
                     rgb(c.viewer)
+                } else if panel_style.has_override && let Some(fill) = panel_style.fill {
+                    tint(fill, 1.)
                 } else {
                     tint(c.panel, t.translucency.panel)
                 });
@@ -4115,7 +5180,7 @@ impl Editor {
                 .integration
                 .as_ref()
                 .is_some_and(|i| i.paints_own_ground(&id, cx));
-            let custom_title = header_mods.get(&id).is_some_and(|patch| {
+            let custom_title = header_mod_for(&id).is_some_and(|patch| {
                 patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
             });
             let custom = self
@@ -4129,7 +5194,7 @@ impl Editor {
             let mut header = div()
                 .id(format!("header-{}-{}", p.dock, p.group))
                 .role(Role::Group)
-                .aria_label(format!("{} header", panels.title(&id)))
+                .aria_label(format!("{} header", tab_title(&id)))
                 .group(group_name.clone())
                 .flex()
                 .items_center()
@@ -4174,9 +5239,64 @@ impl Editor {
                         this.tab_menu(&menu_header, e.position, cx);
                     }),
                 );
+            if panel_style.has_override && panel_explicit_radius {
+                header = header.rounded_t(px(panel_style.radius));
+            }
+            if header_style.has_override {
+                if let Some(fill) = header_style.fill {
+                    header = header.bg(rgb(fill));
+                }
+                if let Some(h_val) = header_style.height {
+                    header = header.h(px(h_val));
+                }
+                if let Some(px_val) = header_style.padding_x {
+                    header = header.px(px(px_val));
+                }
+                if let Some(py_val) = header_style.padding_y {
+                    header = header.py(px(py_val));
+                }
+                if let Some(bc) = header_style.border_color {
+                    let bw = if header_style.border_width > 0.0 {
+                        header_style.border_width
+                    } else {
+                        1.0
+                    };
+                    header = header.border_b(px(bw)).border_color(rgb(bc));
+                } else if header_style.border_width > 0.0 {
+                    header = header.border_b(px(header_style.border_width));
+                }
+                if header_style.opacity < 1.0 {
+                    header = header.opacity(header_style.opacity);
+                }
+            }
+            let header_replaced = header_mount
+                .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
+            if let Some(mount) = header_mount
+                && mount.mode == pm_design::UiMountMode::Prepend
+            {
+                header = header.child(kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                ));
+            }
+            if header_replaced && let Some(mount) = header_mount {
+                header = header.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .child(kit.render_component_interactive(
+                            &mount.component,
+                            &component_state,
+                            &component_interaction,
+                        )),
+                );
+            }
             // Scopes keeps the shell title: its own header overflowed to "S" (PM-668).
-            let shell_title = multi || custom.is_none() || id == "scopes" || custom_title;
-            if !shell_title {
+            let shell_title = !header_replaced && (multi || custom.is_none() || id == "scopes" || custom_title);
+            if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }
             // The strip stands as far in from the panel's edge as its tabs
@@ -4341,6 +5461,11 @@ impl Editor {
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
+                    let eff_tab_radius = if tab_style.has_override && tab_explicit_radius {
+                        tab_style.radius
+                    } else {
+                        tab_radius
+                    };
                     let mut cell = div()
                         .id(format!("tab-{tab}"))
                         .role(Role::Tab)
@@ -4369,7 +5494,7 @@ impl Editor {
                         .items_center()
                         .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
-                            s.rounded(px(tab_radius)).when(fill > 0.004, |s| {
+                            s.rounded(px(eff_tab_radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
@@ -4377,14 +5502,74 @@ impl Editor {
                         .text_color(if ghost {
                             tint(c.text, 0.4)
                         } else if selected || !multi {
-                            tint(c.text, 1.)
+                            if tab_style.has_override
+                                && let Some(tc) = tab_style.active_text_color.or(tab_style.text_color)
+                            {
+                                tint(tc, 1.)
+                            } else if !multi
+                                && header_style.has_override
+                                && let Some(tc) = header_style.text_color
+                            {
+                                tint(tc, 1.)
+                            } else {
+                                tint(c.text, 1.)
+                            }
+                        } else if tab_style.has_override
+                            && let Some(tc) = tab_style.text_color
+                        {
+                            tint(tc, 1.)
                         } else {
                             tint(c.secondary, 1.)
                         })
-                        .text_size(px(label_size))
+                        .text_size(px(if tab_style.has_override {
+                            tab_style.font_size.unwrap_or(label_size)
+                        } else {
+                            label_size
+                        }))
                         .font_family(pm_design::TEXT_FONT)
-                        .font_weight(label_weight)
+                        .font_weight(if tab_style.has_override
+                            && let Some(fw) = tab_style.font_weight
+                        {
+                            FontWeight(fw)
+                        } else {
+                            label_weight
+                        })
                         .whitespace_nowrap();
+                    if tab_style.has_override {
+                        if multi {
+                            if selected {
+                                if let Some(sf) = tab_style.selected_fill.or(tab_style.fill) {
+                                    cell = cell.bg(rgb(sf));
+                                }
+                            } else {
+                                if let Some(f) = tab_style.fill {
+                                    cell = cell.bg(rgb(f));
+                                }
+                                if let Some(hf) = tab_style.hover_fill {
+                                    cell = cell.hover_style(move |s| s.bg(rgb(hf)));
+                                }
+                            }
+                            if let Some(bc) = tab_style.border_color {
+                                let bw = if tab_style.border_width > 0.0 {
+                                    tab_style.border_width
+                                } else {
+                                    1.0
+                                };
+                                cell = cell.border(px(bw)).border_color(rgb(bc));
+                            } else if tab_style.border_width > 0.0 {
+                                cell = cell.border(px(tab_style.border_width));
+                            }
+                            if let Some(px_val) = tab_style.padding_x {
+                                cell = cell.px(px(px_val));
+                            }
+                        }
+                        if let Some(h_val) = tab_style.height {
+                            cell = cell.h(px(h_val));
+                        }
+                        if tab_style.opacity < 1.0 {
+                            cell = cell.opacity(tab_style.opacity);
+                        }
+                    }
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
@@ -4653,41 +5838,46 @@ impl Editor {
                         })),
                 );
             }
-            let ext_actions = self
-                .integration
-                .as_ref()
-                .map(|i| i.panel_header_actions(&id, cx))
-                .unwrap_or_default();
-            let [viewer_left, viewer_right] = if is_viewer && !hide_header {
+            let ext_actions = if header_replaced {
+                Vec::new()
+            } else {
+                self.integration
+                    .as_ref()
+                    .map(|i| i.panel_header_actions(&id, cx))
+                    .unwrap_or_default()
+            };
+            let [viewer_left, viewer_right] = if !header_replaced && is_viewer && !hide_header {
                 ["viewer.controls.left", "viewer.controls.right"].map(|id| slot(id, w, cx))
             } else {
                 [vec![], vec![]]
             };
             let has_custom = custom.is_some();
-            header = header.children(viewer_left);
-            if let Some(custom) = custom {
-                header = header.child(
-                    div()
-                        .when(multi, |d| {
-                            let widths = self.header_tools_widths.clone();
-                            let id = id.clone();
-                            d.flex_none()
-                                .ml_auto()
-                                .on_children_prepainted(move |children, w, _| {
-                                    if let Some(bounds) = children.first() {
-                                        let width = f32::from(bounds.size.width).ceil();
-                                        if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
-                                            w.on_next_frame(|w, _| w.refresh());
+            if !header_replaced {
+                header = header.children(viewer_left);
+                if let Some(custom) = custom {
+                    header = header.child(
+                        div()
+                            .when(multi, |d| {
+                                let widths = self.header_tools_widths.clone();
+                                let id = id.clone();
+                                d.flex_none()
+                                    .ml_auto()
+                                    .on_children_prepainted(move |children, w, _| {
+                                        if let Some(bounds) = children.first() {
+                                            let width = f32::from(bounds.size.width).ceil();
+                                            if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
+                                                w.on_next_frame(|w, _| w.refresh());
+                                            }
                                         }
-                                    }
-                                })
-                        })
-                        .when(!multi, |d| d.flex_1().min_w(px(0.)))
-                        .h_full()
-                        .child(custom),
-                );
+                                    })
+                            })
+                            .when(!multi, |d| d.flex_1().min_w(px(0.)))
+                            .h_full()
+                            .child(custom),
+                    );
+                }
+                header = header.children(viewer_right);
             }
-            header = header.children(viewer_right);
             if !ext_actions.is_empty() {
                 let mut strip = div()
                     .flex()
@@ -4751,7 +5941,7 @@ impl Editor {
                 }
                 header = header.child(strip);
             }
-            if !has_custom && !is_viewer {
+            if !header_replaced && !has_custom && !is_viewer {
                 // The original app's “…” button: this panel's menu (Add Panel
                 // as Tab is in it).
                 let options_group: SharedString = format!("options-{}-{}", p.dock, p.group).into();
@@ -4803,6 +5993,15 @@ impl Editor {
                         ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
+            }
+            if let Some(mount) = header_mount
+                && mount.mode == pm_design::UiMountMode::Append
+            {
+                header = header.child(kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                ));
             }
             // A folded panel says so: an unfold button at the header's
             // trailing edge (a double-click on the header does the same).
@@ -4894,10 +6093,32 @@ impl Editor {
                 let focused = f.contains_focused(w, cx);
                 i.panel_focused(&id, focused, cx);
             }
-            let body_height = (p.rect.h - header_height - top_height - bottom_height).max(0.);
+            let (mount_top, mount_bottom) = match panel_mount {
+                Some(mount) => match mount.mode {
+                    pm_design::UiMountMode::Prepend => (
+                        self.extension_slot_heights
+                            .borrow()
+                            .get(&format!("panel-mount:{id}.top"))
+                            .copied()
+                            .unwrap_or_default(),
+                        0.,
+                    ),
+                    pm_design::UiMountMode::Append => (
+                        0.,
+                        self.extension_slot_heights
+                            .borrow()
+                            .get(&format!("panel-mount:{id}.bottom"))
+                            .copied()
+                            .unwrap_or_default(),
+                    ),
+                    pm_design::UiMountMode::Replace => (0., 0.),
+                },
+                None => (0., 0.),
+            };
+            let body_height = (p.rect.h - header_height - top_height - bottom_height - mount_top - mount_bottom).max(0.);
             // The app's panel callback measures a header-inclusive rect.
             let body_bounds = Rect {
-                y: p.rect.y + header_height + top_height - m.header,
+                y: p.rect.y + header_height + top_height + mount_top - m.header,
                 h: body_height + m.header,
                 ..p.rect
             };
@@ -4911,7 +6132,7 @@ impl Editor {
                 Some(
                     div()
                         .w_full()
-                        .h(px((p.rect.h - header_height).max(0.)))
+                        .h(px((p.rect.h - header_height - mount_top - mount_bottom).max(0.)))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -4942,9 +6163,93 @@ impl Editor {
             } else {
                 content
             };
+            let content = if let Some(mount) = panel_mount {
+                let mounted = kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                );
+                let body_h = (p.rect.h - header_height).max(0.);
+                let mount_heights = self.extension_slot_heights.clone();
+                let top_key = format!("panel-mount:{id}.top");
+                let bottom_key = format!("panel-mount:{id}.bottom");
+                match mount.mode {
+                    pm_design::UiMountMode::Replace => Some(
+                        div()
+                            .w_full()
+                            .h(px(body_h))
+                            .p(px(t.space.md))
+                            .overflow_hidden()
+                            .child(mounted)
+                            .into_any_element(),
+                    ),
+                    pm_design::UiMountMode::Prepend => {
+                        let heights = mount_heights.clone();
+                        Some(
+                            div()
+                                .w_full()
+                                .h(px(body_h))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .p(px(t.space.xs))
+                                        .child(mounted)
+                                        .on_children_prepainted(move |bounds, w, _| {
+                                            let h = bounds
+                                                .first()
+                                                .map_or(0., |b| f32::from(b.size.height))
+                                                + t.space.xs * 2.;
+                                            let mut map = heights.borrow_mut();
+                                            if (map.get(&top_key).copied().unwrap_or_default() - h).abs() > 0.5 {
+                                                map.insert(top_key.clone(), h);
+                                                w.on_next_frame(|w, _| w.refresh());
+                                            }
+                                        }),
+                                )
+                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                                .into_any_element(),
+                        )
+                    }
+                    pm_design::UiMountMode::Append => {
+                        let heights = mount_heights.clone();
+                        Some(
+                            div()
+                                .w_full()
+                                .h(px(body_h))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .p(px(t.space.xs))
+                                        .child(mounted)
+                                        .on_children_prepainted(move |bounds, w, _| {
+                                            let h = bounds
+                                                .first()
+                                                .map_or(0., |b| f32::from(b.size.height))
+                                                + t.space.xs * 2.;
+                                            let mut map = heights.borrow_mut();
+                                            if (map.get(&bottom_key).copied().unwrap_or_default() - h).abs() > 0.5 {
+                                                map.insert(bottom_key.clone(), h);
+                                                w.on_next_frame(|w, _| w.refresh());
+                                            }
+                                        }),
+                                )
+                                .into_any_element(),
+                        )
+                    }
+                }
+            } else {
+                content
+            };
             if let Some(content) = content {
+                let height = (p.rect.h - header_height).max(0.);
                 if let Some(viewport) = self.geometry.side_docks.get(&p.dock) {
-                    let height = (p.rect.h - header_height).max(0.);
                     let y = p.rect.y + header_height;
                     let clip_start = header_offset.max(viewport.y - y);
                     let clip_end = height.min(viewport.y + viewport.h - y);
@@ -4954,7 +6259,9 @@ impl Editor {
                         div()
                             .relative()
                             .flex_none()
+                            .w_full()
                             .h(px(height))
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .absolute()
@@ -4970,12 +6277,21 @@ impl Editor {
                                             .top(px(-clip_start))
                                             .w_full()
                                             .h(px(height))
+                                            .overflow_hidden()
                                             .child(content),
                                     ),
                             ),
                     );
                 } else {
-                    panel = panel.child(content);
+                    panel = panel.child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .h(px(height))
+                            .overflow_hidden()
+                            .child(content),
+                    );
                 }
             } else if !native_body_visible {
                 let unknown = format!("No installed extension provides “{id}”.");
@@ -5085,6 +6401,21 @@ impl Editor {
             self.native_clip_rects = native_panels.clips.clone();
         }
         let _ = native_geometry.set(native_panels);
+        let splitter_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else {
+            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter")
+        };
+        let splitter_accent = if splitter_style.has_override {
+            splitter_style.accent.unwrap_or(c.accent)
+        } else {
+            c.accent
+        };
+        let splitter_line_color = if splitter_style.has_override {
+            splitter_style.border_color.or(splitter_style.fill)
+        } else {
+            None
+        };
         for (i, d) in self.geometry.dividers.clone().into_iter().enumerate() {
             let divd = d.clone();
             let key_divider = d.clone();
@@ -5113,8 +6444,8 @@ impl Editor {
                         let angle = if d.horizontal { 90. } else { 180. };
                         div().flex_1().bg(linear_gradient(
                             angle,
-                            linear_color_stop(crate::kit::ink(c.accent, from), 0.),
-                            linear_color_stop(crate::kit::ink(c.accent, to), 1.),
+                            linear_color_stop(crate::kit::ink(splitter_accent, from), 0.),
+                            linear_color_stop(crate::kit::ink(splitter_accent, to), 1.),
                         ))
                     };
                     let bar = div()
@@ -5137,6 +6468,18 @@ impl Editor {
                             .w(px(thick))
                     }
                 });
+            let splitter_line = splitter_line_color.map(|line_col| {
+                let reach = m.splitter_reach;
+                let thick = splitter_style.border_width.max(1.);
+                let across = if d.horizontal { d.rect.h } else { d.rect.w };
+                let offset = reach + (across - thick) / 2.;
+                let line = div().absolute().bg(rgb(line_col));
+                if d.horizontal {
+                    line.left_0().right_0().top(px(offset)).h(px(thick))
+                } else {
+                    line.top_0().bottom_0().left(px(offset)).w(px(thick))
+                }
+            });
             // As in Final Cut and After Effects, the splitter is the gap
             // itself: nothing is drawn on it, the resize cursor says it can
             // be dragged, along its whole length and a few points into the
@@ -5211,6 +6554,7 @@ impl Editor {
                         cx.notify();
                     }
                 }))
+                .children(splitter_line)
                 .children(glow)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -5440,15 +6784,38 @@ impl Editor {
         if matches!(&self.gesture, Some(Gesture::Area(d)) if d.moved) {
             root = root.child(div().absolute().size_full().cursor(CursorStyle::Crosshair));
         }
-        let (status_items_list, status_mods) = self
+        let (mut status_items_list, status_mods) = self
             .integration
             .as_ref()
             .map_or_else(Default::default, |i| i.status_bar_extensions(cx));
-        let workspace = status_segment(
-            &status_mods,
-            "workspace",
-            workspace::record_name(&self.record).to_owned(),
-        );
+        if let Some(custom_items) = &self.chrome.status_bar.items {
+            for item in custom_items {
+                if let Some(parsed) = parse_status_bar_override_item(item) {
+                    status_items_list.push(parsed);
+                }
+            }
+        }
+        let hide_defaults = self.chrome.status_bar.hide_defaults.unwrap_or(false);
+        let hide_state = self.chrome.status_bar.hide_state.unwrap_or(hide_defaults);
+        let hide_dimensions = self
+            .chrome
+            .status_bar
+            .hide_dimensions
+            .unwrap_or(hide_defaults);
+        let hide_workspace = self
+            .chrome
+            .status_bar
+            .hide_workspace
+            .unwrap_or(hide_defaults);
+        let workspace = (!hide_workspace)
+            .then(|| {
+                status_segment(
+                    &status_mods,
+                    "workspace",
+                    workspace::record_name(&self.record).to_owned(),
+                )
+            })
+            .flatten();
         // Status bar (language §2): quiet facts. Left: document facts (or a
         // message); right: the workspace pop-up.
         let left = self
@@ -5462,7 +6829,9 @@ impl Editor {
         } else {
             left
         };
-        let left = status_segment(&status_mods, "state", left);
+        let left = (!hide_state)
+            .then(|| status_segment(&status_mods, "state", left))
+            .flatten();
         let offline = status_segment(
             &status_mods,
             "offline",
@@ -5470,13 +6839,17 @@ impl Editor {
                 .as_ref()
                 .map_or_else(String::new, |i| i.status_alert(cx)),
         );
-        let dimensions = status_segment(
-            &status_mods,
-            "dimensions",
-            self.integration
-                .as_ref()
-                .map_or_else(String::new, |i| i.status_trailing(cx)),
-        );
+        let dimensions = (!hide_dimensions)
+            .then(|| {
+                status_segment(
+                    &status_mods,
+                    "dimensions",
+                    self.integration
+                        .as_ref()
+                        .map_or_else(String::new, |i| i.status_trailing(cx)),
+                )
+            })
+            .flatten();
         let mut has_center = false;
         let mut status_zones = [
             ("left", "statusBar.left"),
@@ -5496,7 +6869,7 @@ impl Editor {
                     .gap(px(m.gap))
                     .min_w(px(0.))
                     .overflow_hidden()
-                    .children(items.into_iter().map(|item| {
+                    .children(items.into_iter().enumerate().map(|(idx, item)| {
                         let color = match item.tone.as_str() {
                             "accent" => c.accent,
                             "warning" => c.warning,
@@ -5505,7 +6878,7 @@ impl Editor {
                         };
                         let command = item.command.clone();
                         div()
-                            .id(SharedString::from(format!("status-{}", item.command)))
+                            .id(SharedString::from(format!("status-{}-{}", item.id, idx)))
                             .flex()
                             .items_center()
                             .gap(px(t.space.xs))
@@ -5546,115 +6919,561 @@ impl Editor {
         root = root
             .child(Self::titlebar_band(native_top))
             .children(toolbar_strip);
+        for cfg in [
+            top_bar_cfg.as_ref(),
+            left_rail_cfg.as_ref(),
+            right_rail_cfg.as_ref(),
+            bottom_bar_cfg.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            root = root.child(self.render_chrome_rail(
+                cfg,
+                &t,
+                &kit,
+                &component_state,
+                &component_interaction,
+            ));
+        }
+        for (float_id, float_rect) in &self.chrome.floating_panels {
+            if !float_rect.visible || pm_design::is_protected_ui_target(float_id).is_some() {
+                continue;
+            }
+            let float_target = format!("floating.{float_id}");
+            let floating_style = if self.controls.is_empty() {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else if self.controls.controls.contains_key(&float_target) {
+                self.controls.resolve(&t, "card", "floating", &float_target)
+            } else if self.controls.controls.contains_key("chrome.floatingPanel") {
+                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
+            } else if self.controls.controls.contains_key("glass.floating") {
+                self.controls.resolve(&t, "card", "floating", "glass.floating")
+            } else {
+                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
+            };
+            if floating_style.hidden {
+                continue;
+            }
+            let floating_explicit_radius = !self.controls.is_empty()
+                && (crate::kit::has_explicit_radius(&self.controls, "card", "floating", &float_target)
+                    || crate::kit::has_explicit_radius(
+                        &self.controls,
+                        "card",
+                        "floating",
+                        "chrome.floatingPanel",
+                    )
+                    || crate::kit::has_explicit_radius(
+                        &self.controls,
+                        "card",
+                        "floating",
+                        "glass.floating",
+                    ));
+            let float_header_style = if self.controls.is_empty() {
+                pm_design::ResolvedControlStyle::unmodified(&t)
+            } else {
+                self.controls
+                    .resolve(&t, "panelHeader", "floating", "chrome.panelHeader")
+            };
+            let header_mod = panel_header_mod(&header_mods, float_id);
+            let hide_header = header_mod.and_then(|p| p.hidden) == Some(true)
+                || self.hidden_panel_headers.contains(float_id.as_str());
+            let title = header_mod
+                .and_then(|p| p.title.as_deref())
+                .unwrap_or_else(|| panels.title(float_id))
+                .to_owned();
+            let icon = header_mod.and_then(|p| p.icon.as_deref());
+            let badge = header_mod
+                .and_then(|p| p.badge.as_deref())
+                .filter(|b| !b.is_empty());
+            let header_h = if hide_header {
+                0.
+            } else if float_header_style.has_override {
+                float_header_style.height.unwrap_or(m.header)
+            } else {
+                m.header
+            };
+            let body = self
+                .integration
+                .as_ref()
+                .and_then(|i| {
+                    i.panel(
+                        float_id,
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            w: float_rect.width,
+                            h: (float_rect.height - header_h).max(0.),
+                        },
+                        w,
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|| div().flex_1().into_any_element());
+            let body = if !self.controls.is_empty()
+                && let Some(mount) = self.controls.components.get(&float_target)
+            {
+                let mounted = kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                );
+                match mount.mode {
+                    pm_design::UiMountMode::Replace => div()
+                        .size_full()
+                        .p(px(t.space.md))
+                        .overflow_hidden()
+                        .child(mounted)
+                        .into_any_element(),
+                    pm_design::UiMountMode::Prepend => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                        .into_any_element(),
+                    pm_design::UiMountMode::Append => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
+                        .into_any_element(),
+                }
+            } else {
+                body
+            };
+            let dock_target_id = float_id.clone();
+            let mut float_panel = positioned(Rect {
+                x: float_rect.x,
+                y: float_rect.y,
+                w: float_rect.width,
+                h: float_rect.height,
+            })
+            .id(SharedString::from(format!("floating-{float_id}")))
+            .accessibility_id(format!("shell.floating.{float_id}"))
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .flex()
+            .flex_col()
+            .corner(&t, m.panel_radius)
+            .elevated(&t, pm_design::Elevation::Sheet)
+            .bg(rgb(c.floating))
+            .overflow_hidden();
+            if floating_style.has_override {
+                if floating_explicit_radius {
+                    float_panel = float_panel.rounded(px(floating_style.radius));
+                }
+                if floating_style.shadow == Some(false) {
+                    float_panel = float_panel.shadow_none();
+                }
+                if let Some(fill) = floating_style.fill {
+                    if floating_style.material.is_glass()
+                        && let Some(alpha) = floating_style.glass_opacity
+                    {
+                        float_panel = float_panel.bg(crate::kit::ink(fill, alpha));
+                    } else {
+                        float_panel = float_panel.bg(rgb(fill));
+                    }
+                } else if floating_style.material.is_glass()
+                    && let Some(gt) = floating_style.glass_tint
+                {
+                    float_panel = float_panel.bg(crate::kit::ink(
+                        gt,
+                        floating_style.glass_opacity.unwrap_or(0.75),
+                    ));
+                }
+                if let Some(bc) = floating_style.border_color {
+                    let bw = if floating_style.border_width > 0.0 {
+                        floating_style.border_width
+                    } else {
+                        1.0
+                    };
+                    float_panel = float_panel.border(px(bw)).border_color(rgb(bc));
+                } else if floating_style.border_width > 0.0 {
+                    float_panel = float_panel.border(px(floating_style.border_width));
+                }
+                if floating_style.opacity < 1.0 {
+                    float_panel = float_panel.opacity(floating_style.opacity);
+                }
+            }
+            if !hide_header {
+                let mut float_hdr = div()
+                    .h(px(header_h))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(m.inset))
+                    .border_b_1()
+                    .border_color(rgb(if floating_style.has_override
+                        && let Some(bc) = floating_style.border_color
+                    {
+                        bc
+                    } else {
+                        c.separator
+                    }));
+                if float_header_style.has_override {
+                    if let Some(fill) = float_header_style.fill {
+                        float_hdr = float_hdr.bg(rgb(fill));
+                    }
+                    if let Some(bc) = float_header_style.border_color {
+                        float_hdr = float_hdr.border_color(rgb(bc));
+                    }
+                }
+                let title_color = if floating_style.has_override {
+                    floating_style.text_color.unwrap_or(c.text)
+                } else {
+                    c.text
+                };
+                float_hdr = float_hdr
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .children(icon.map(|icon| {
+                                crate::symbol::symbol(
+                                    icon,
+                                    m.symbol_inline,
+                                    crate::symbol::Weight::Medium,
+                                    c.secondary,
+                                    w,
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(t.typography.title))
+                                    .font_weight(FontWeight(t.typography.medium_weight))
+                                    .text_color(rgb(title_color))
+                                    .child(title),
+                            )
+                            .children(badge.map(|badge| {
+                                div()
+                                    .px(px(t.space.xs))
+                                    .rounded(px(m.control_radius))
+                                    .bg(rgb(c.selected_fill))
+                                    .text_color(rgb(c.accent))
+                                    .text_size(px(t.typography.minimum))
+                                    .child(badge.to_owned())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("floating-dock-{float_id}")))
+                            .role(Role::Button)
+                            .aria_label("Dock panel")
+                            .px(px(m.gap))
+                            .h(px(m.hit))
+                            .flex()
+                            .items_center()
+                            .rounded(px(m.control_radius))
+                            .text_size(px(t.typography.minimum))
+                            .text_color(rgb(c.secondary))
+                            .hover_style(|s| s.bg(rgb(c.hover)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let _ = this.dock_floating(&dock_target_id, "right", cx);
+                            }))
+                            .child("Dock"),
+                    );
+                float_panel = float_panel.child(float_hdr);
+            }
+            root = root.child(
+                float_panel.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
+            );
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
-        root.child(
-            positioned(Rect {
-                x: 0.,
-                y: f32::from(viewport.height) - m.status,
-                w: f32::from(viewport.width),
-                h: m.status,
-            })
-            .id("status-bar")
-            .when(extension_menus, |d| d.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if let Some(i) = this.integration.clone() {
-                        i.surface_context_menu("statusBar:context", (e.position.x.into(), e.position.y.into()), cx);
-                    }
-                }),
-            ))
-            .accessibility_id("shell.status")
-            .role(Role::Status)
-            .aria_label("Status")
-            .aria_value(left.clone().unwrap_or_default())
-            .flex()
-            .items_center()
-            .gap(px(m.inset))
-            .px(px(m.inset + m.gap))
-            .text_size(px(t.typography.minimum))
-            .text_color(rgb(c.muted))
-            .child(
-                div()
+        if !status_visible {
+            return root.into_any_element();
+        }
+        let status_left = status_zones.next().flatten();
+        let status_center = status_zones.next().flatten();
+        let status_right = status_zones.next().flatten();
+        let sb_leading_mount = (!self.controls.is_empty())
+            .then(|| self.controls.components.get("statusBar.leading"))
+            .flatten();
+        let sb_trailing_mount = (!self.controls.is_empty())
+            .then(|| self.controls.components.get("statusBar.trailing"))
+            .flatten();
+        let ws_style = if self.controls.is_empty() {
+            pm_design::ResolvedControlStyle::unmodified(&t)
+        } else if self.controls.controls.contains_key("status.workspace") {
+            self.controls.resolve(&t, "select", "statusBar", "status.workspace")
+        } else {
+            self.controls.resolve(&t, "select", "statusBar", "chrome.statusWorkspace")
+        };
+        let ws_explicit_radius = !self.controls.is_empty()
+            && (crate::kit::has_explicit_radius(
+                &self.controls,
+                "select",
+                "statusBar",
+                "chrome.statusWorkspace",
+            ) || crate::kit::has_explicit_radius(
+                &self.controls,
+                "select",
+                "statusBar",
+                "status.workspace",
+            ));
+        let status_explicit_radius = !self.controls.is_empty()
+            && crate::kit::has_explicit_radius(
+                &self.controls,
+                "banner",
+                "statusBar",
+                "chrome.statusBar",
+            );
+        let leading_el = if let Some(mount) = sb_leading_mount {
+            let mounted = kit.render_component_interactive(
+                &mount.component,
+                &component_state,
+                &component_interaction,
+            );
+            match mount.mode {
+                pm_design::UiMountMode::Replace => div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .items_center()
                     .gap(px(m.gap))
-                    .children(left.map(|text| div().truncate().child(text)))
-                    .children(status_zones.next().flatten()),
-            )
-            .children(status_zones.next().flatten())
-            .child(
-                div()
-                    .when(has_center, |d| d.flex_1())
+                    .child(mounted),
+                pm_design::UiMountMode::Prepend => div()
+                    .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .justify_end()
                     .gap(px(m.gap))
-                    .children(status_zones.next().flatten())
-                    .children(offline.filter(|s| !s.is_empty()).map(|alert| {
-                        div()
-                            .id("status-alert")
-                            .accessibility_id("shell.status.alert")
-                            .role(Role::Button)
-                            .aria_label(alert.clone())
-                            .flex_none()
-                            .px(px(m.gap))
-                            .h(px(m.hit))
-                            .flex()
-                            .items_center()
-                            .rounded(px(m.control_radius))
-                            .text_color(rgb(c.danger))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if let Some(i) = this.integration.clone() {
-                                    i.status_alert_pressed(window, cx);
-                                }
-                            }))
-                            .child(alert)
-                    }))
-                    .children(dimensions.filter(|s| !s.is_empty()).map(|facts| {
-                        div()
-                            .flex_none()
-                            .font_features(FontFeatures(std::sync::Arc::new(vec![(
-                                "tnum".into(),
-                                1,
-                            )])))
-                            .child(facts)
-                    }))
-                    .children(workspace.map(|workspace| {
-                        div()
-                            .id("status-workspace")
-                            .track_focus(&self.workspace_focus)
-                            .tab_index(2000)
-                            .on_click(cx.listener(|this, e: &ClickEvent, _, _| {
-                                this.workspace_menu(e.position())
-                            }))
-                            .role(Role::Button)
-                            .aria_label(format!("Workspace: {workspace}"))
-                            .flex()
-                            .items_center()
-                            .gap(px(m.border * 2.))
-                            .px(px(m.gap))
-                            .h(px(m.hit))
-                            .rounded(px(m.control_radius))
-                            // A control among the bar's quiet facts: the primary
-                            // ink, so it never reads as a disabled one.
-                            .text_color(rgb(c.text))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .child(workspace.to_string())
-                            .child(crate::symbol::symbol(
-                                "chevron.up.chevron.down",
-                                m.symbol_inline - 2.,
-                                crate::symbol::Weight::Medium,
-                                c.muted,
-                                w,
-                            ))
-                    })),
-            ),
+                    .child(mounted)
+                    .children(left.clone().map(|text| div().truncate().child(text)))
+                    .children(status_left),
+                pm_design::UiMountMode::Append => div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(px(m.gap))
+                    .children(left.clone().map(|text| div().truncate().child(text)))
+                    .children(status_left)
+                    .child(mounted),
+            }
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(m.gap))
+                .children(left.clone().map(|text| div().truncate().child(text)))
+                .children(status_left)
+        };
+        let trailing_el = if let Some(mount) = sb_trailing_mount
+            && mount.mode == pm_design::UiMountMode::Replace
+        {
+            div()
+                .when(has_center, |d| d.flex_1())
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(m.gap))
+                .child(kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                ))
+        } else {
+            let prepended = sb_trailing_mount
+                .filter(|m| m.mode == pm_design::UiMountMode::Prepend)
+                .map(|mount| {
+                    kit.render_component_interactive(
+                        &mount.component,
+                        &component_state,
+                        &component_interaction,
+                    )
+                });
+            let appended = sb_trailing_mount
+                .filter(|m| m.mode == pm_design::UiMountMode::Append)
+                .map(|mount| {
+                    kit.render_component_interactive(
+                        &mount.component,
+                        &component_state,
+                        &component_interaction,
+                    )
+                });
+            div()
+                .when(has_center, |d| d.flex_1())
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(m.gap))
+                .children(prepended)
+                .children(status_right)
+                .children(offline.filter(|s| !s.is_empty()).map(|alert| {
+                    div()
+                        .id("status-alert")
+                        .accessibility_id("shell.status.alert")
+                        .role(Role::Button)
+                        .aria_label(alert.clone())
+                        .flex_none()
+                        .px(px(m.gap))
+                        .h(px(m.hit))
+                        .flex()
+                        .items_center()
+                        .rounded(px(m.control_radius))
+                        .text_color(rgb(c.danger))
+                        .hover_style(|s| s.bg(rgb(c.hover)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            if let Some(i) = this.integration.clone() {
+                                i.status_alert_pressed(window, cx);
+                            }
+                        }))
+                        .child(alert)
+                }))
+                .children(dimensions.filter(|s| !s.is_empty()).map(|facts| {
+                    div()
+                        .flex_none()
+                        .font_features(FontFeatures(std::sync::Arc::new(vec![(
+                            "tnum".into(),
+                            1,
+                        )])))
+                        .child(facts)
+                }))
+                .children(workspace.map(|workspace| {
+                    let ws_hover = if ws_style.has_override {
+                        ws_style.hover_fill.unwrap_or(c.hover)
+                    } else {
+                        c.hover
+                    };
+                    let ws_text = if ws_style.has_override {
+                        ws_style.text_color.unwrap_or(c.text)
+                    } else {
+                        c.text
+                    };
+                    let ws_chevron = if ws_style.has_override {
+                        ws_style
+                            .muted_text_color
+                            .or(ws_style.text_color)
+                            .unwrap_or(c.muted)
+                    } else {
+                        c.muted
+                    };
+                    let mut ws_btn = div()
+                        .id("status-workspace")
+                        .track_focus(&self.workspace_focus)
+                        .tab_index(2000)
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, _| {
+                            this.workspace_menu(e.position())
+                        }))
+                        .role(Role::Button)
+                        .aria_label(format!("Workspace: {workspace}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(m.border * 2.))
+                        .px(px(m.gap))
+                        .h(px(m.hit))
+                        .rounded(px(m.control_radius))
+                        // A control among the bar's quiet facts: the primary
+                        // ink, so it never reads as a disabled one.
+                        .text_color(rgb(ws_text))
+                        .hover_style(move |s| s.bg(rgb(ws_hover)))
+                        .child(workspace.to_string())
+                        .child(crate::symbol::symbol(
+                            "chevron.up.chevron.down",
+                            m.symbol_inline - 2.,
+                            crate::symbol::Weight::Medium,
+                            ws_chevron,
+                            w,
+                        ));
+                    if ws_style.has_override {
+                        if ws_explicit_radius {
+                            ws_btn = ws_btn.rounded(px(ws_style.radius));
+                        }
+                        if let Some(fill) = ws_style.fill {
+                            ws_btn = ws_btn.bg(rgb(fill));
+                        }
+                        if let Some(bc) = ws_style.border_color {
+                            ws_btn = ws_btn
+                                .border(px(ws_style.border_width.max(1.0)))
+                                .border_color(rgb(bc));
+                        } else if ws_style.border_width > 0.0 {
+                            ws_btn = ws_btn.border(px(ws_style.border_width));
+                        }
+                        if let Some(h_val) = ws_style.height {
+                            ws_btn = ws_btn.h(px(h_val));
+                        }
+                        if let Some(px_val) = ws_style.padding_x {
+                            ws_btn = ws_btn.px(px(px_val));
+                        }
+                        if ws_style.opacity < 1.0 {
+                            ws_btn = ws_btn.opacity(ws_style.opacity);
+                        }
+                    }
+                    ws_btn
+                }))
+                .children(appended)
+        };
+        let mut status_bar = positioned(Rect {
+            x: 0.,
+            y: f32::from(viewport.height) - effective_status_h,
+            w: f32::from(viewport.width),
+            h: effective_status_h,
+        })
+        .id("status-bar")
+        .when(extension_menus, |d| d.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                if let Some(i) = this.integration.clone() {
+                    i.surface_context_menu("statusBar:context", (e.position.x.into(), e.position.y.into()), cx);
+                }
+            }),
+        ))
+        .accessibility_id("shell.status")
+        .role(Role::Status)
+        .aria_label("Status")
+        .aria_value(left.unwrap_or_default())
+        .flex()
+        .items_center()
+        .gap(px(m.inset))
+        .px(px(m.inset + m.gap))
+        .text_size(px(t.typography.minimum))
+        .text_color(rgb(c.muted));
+        if status_bar_style.has_override {
+            if let Some(fill) = status_bar_style.fill {
+                status_bar = status_bar.bg(rgb(fill));
+            }
+            if let Some(tc) = status_bar_style.text_color {
+                status_bar = status_bar.text_color(rgb(tc));
+            }
+            if let Some(bc) = status_bar_style.border_color {
+                let bw = if status_bar_style.border_width > 0.0 {
+                    status_bar_style.border_width
+                } else {
+                    1.0
+                };
+                status_bar = status_bar.border_t(px(bw)).border_color(rgb(bc));
+            } else if status_bar_style.border_width > 0.0 {
+                status_bar = status_bar.border_t(px(status_bar_style.border_width));
+            }
+            if status_explicit_radius {
+                status_bar = status_bar.rounded(px(status_bar_style.radius));
+            }
+            if let Some(px_val) = status_bar_style.padding_x {
+                status_bar = status_bar.px(px(px_val));
+            }
+            if status_bar_style.opacity < 1.0 {
+                status_bar = status_bar.opacity(status_bar_style.opacity);
+            }
+        }
+        root.child(
+            status_bar
+                .child(leading_el)
+                .children(status_center)
+                .child(trailing_el),
         )
         .into_any_element()
     }
@@ -5695,6 +7514,74 @@ fn fill_rounded_off(
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+fn collect_mounted_state_keys(
+    spec: &pm_design::UiComponentSpec,
+    depth: usize,
+    active_keys: &mut std::collections::HashSet<String>,
+    active_input_keys: &mut std::collections::HashSet<String>,
+) {
+    if depth > pm_design::MAX_COMPONENT_DEPTH
+        || pm_design::is_protected_ui_target(&spec.id).is_some()
+    {
+        return;
+    }
+    if let Some(key) = crate::kit::effective_component_state_key(spec) {
+        if spec.kind == pm_design::UiComponentKind::Input {
+            active_input_keys.insert(key.clone());
+        }
+        active_keys.insert(key);
+    }
+    for child in &spec.children {
+        collect_mounted_state_keys(child, depth + 1, active_keys, active_input_keys);
+    }
+}
+
+fn find_mounted_component_by_key<'a>(
+    spec: &'a pm_design::UiComponentSpec,
+    key: &str,
+    depth: usize,
+) -> Option<&'a pm_design::UiComponentSpec> {
+    if depth > pm_design::MAX_COMPONENT_DEPTH
+        || pm_design::is_protected_ui_target(&spec.id).is_some()
+    {
+        return None;
+    }
+    if crate::kit::effective_component_state_key(spec).as_deref() == Some(key) {
+        return Some(spec);
+    }
+    for child in &spec.children {
+        if let Some(found) = find_mounted_component_by_key(child, key, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn send_mounted_component_command(
+    host: Option<&Rc<RefCell<Host>>>,
+    cmd_tx: Option<&async_channel::Sender<Command>>,
+    cmd: &str,
+    args: Option<serde_json::Value>,
+) {
+    if pm_design::is_protected_command(cmd).is_some() {
+        return;
+    }
+    let args_vec = match args {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr,
+        Some(other) => vec![other],
+    };
+    if let Some(host) = host {
+        host.borrow().send_command(cmd, args_vec);
+    } else if let Some(tx) = cmd_tx {
+        let _ = tx.try_send(Command {
+            name: cmd.to_owned(),
+            args: args_vec,
+            token: None,
+        });
     }
 }
 
@@ -9681,6 +11568,67 @@ fn status_items<'a>(
     items
 }
 
+fn parse_status_bar_override_item(value: &serde_json::Value) -> Option<ExtensionStatusBarItem> {
+    let obj = value.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let text = obj
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let side = obj
+        .get("side")
+        .and_then(|v| v.as_str())
+        .unwrap_or("right")
+        .to_owned();
+    let command = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    Some(ExtensionStatusBarItem {
+        id,
+        side,
+        order: obj.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        text,
+        icon: obj.get("icon").and_then(|v| v.as_str()).map(str::to_owned),
+        tooltip: obj
+            .get("tooltip")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        tone: obj
+            .get("tone")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_owned(),
+        clickable: obj
+            .get("clickable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!command.is_empty()),
+        command,
+    })
+}
+
+fn panel_header_alias(id: &str) -> Option<&'static str> {
+    match id {
+        "assets" => Some("media"),
+        "media" => Some("assets"),
+        _ => None,
+    }
+}
+
+fn panel_header_mod<'a>(
+    mods: &'a HashMap<String, PanelHeaderMod>,
+    id: &str,
+) -> Option<&'a PanelHeaderMod> {
+    mods.get(id)
+        .or_else(|| panel_header_alias(id).and_then(|alias| mods.get(alias)))
+}
+
 fn header_mods(patches: Vec<PanelHeaderMod>) -> HashMap<String, PanelHeaderMod> {
     let mut mods: HashMap<String, PanelHeaderMod> = HashMap::new();
     for patch in patches {
@@ -9758,6 +11706,265 @@ fn slot_column(
                 }
             }),
     )
+}
+
+pub const CHROME_TOP_BAR: &str = "chrome.topBar";
+pub const CHROME_BOTTOM_BAR: &str = "chrome.bottomBar";
+pub const CHROME_LEFT_RAIL: &str = "chrome.leftRail";
+pub const CHROME_RIGHT_RAIL: &str = "chrome.rightRail";
+const CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET: f32 = 78.0;
+
+fn chrome_top_bar_leading_inset(
+    toolbar_hidden: bool,
+    padding_x: Option<f32>,
+    default_pad: f32,
+) -> f32 {
+    let base = padding_x.unwrap_or(default_pad).max(0.);
+    if toolbar_hidden {
+        base.max(CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET)
+    } else {
+        base
+    }
+}
+
+fn chrome_rail_inner_radius(tokens: &Tokens, outer_radius: f32, inset: f32) -> f32 {
+    if outer_radius > 0. {
+        tokens.radius.nested(outer_radius, inset.max(0.))
+    } else {
+        0.
+    }
+}
+
+fn chrome_rail_aria_label(target: &str) -> &'static str {
+    match target {
+        CHROME_TOP_BAR => "Top bar",
+        CHROME_BOTTOM_BAR => "Bottom bar",
+        CHROME_LEFT_RAIL => "Left rail",
+        CHROME_RIGHT_RAIL => "Right rail",
+        _ => "Chrome rail",
+    }
+}
+
+struct ChromeRailPlan {
+    target: &'static str,
+    style: pm_design::ResolvedControlStyle,
+    explicit_radius: bool,
+    horizontal: bool,
+    window_drag: bool,
+    pad_left: f32,
+    pad_right: f32,
+    pad_y: f32,
+    gap: f32,
+    border_width: f32,
+    size: (f32, f32),
+    rect: Rect,
+}
+
+impl Editor {
+    fn resolve_chrome_rail(
+        &self,
+        target: &'static str,
+        horizontal: bool,
+        window_drag: bool,
+        t: &Tokens,
+    ) -> Option<ChromeRailPlan> {
+        if self.controls.is_empty() {
+            return None;
+        }
+        let _mount = self.controls.components.get(target)?;
+        let style = self.controls.resolve(t, "card", "panelHeader", target);
+        if style.hidden {
+            return None;
+        }
+        let explicit_radius =
+            crate::kit::has_explicit_radius(&self.controls, "card", "panelHeader", target);
+        let m = &t.metrics;
+        let default_px = if horizontal { m.inset } else { m.gap };
+        let default_py = if horizontal { t.space.xs } else { m.inset };
+        let pad_right = style.padding_x.unwrap_or(default_px).max(0.);
+        let pad_left = if target == CHROME_TOP_BAR {
+            chrome_top_bar_leading_inset(window_drag, style.padding_x, default_px)
+        } else {
+            pad_right
+        };
+        let pad_y = style.padding_y.unwrap_or(default_py).max(0.);
+        let gap = style.gap.unwrap_or(t.space.sm).max(0.);
+        let border_width = if style.has_override {
+            if style.border_color.is_some() {
+                style.border_width.max(1.0)
+            } else {
+                style.border_width.max(0.0)
+            }
+        } else {
+            0.0
+        };
+        let measured = self
+            .chrome_rail_sizes
+            .borrow()
+            .get(target)
+            .copied()
+            .unwrap_or((0., 0.));
+        let size = if horizontal {
+            let h = style
+                .height
+                .unwrap_or_else(|| {
+                    let measured_h = if measured.1 > 0. {
+                        measured.1 + pad_y * 2. + border_width
+                    } else {
+                        0.
+                    };
+                    measured_h.max(m.header)
+                })
+                .max(0.);
+            (0., h)
+        } else {
+            let min_w = m.control + pad_left + pad_right + border_width;
+            let measured_w = if measured.0 > 0. {
+                measured.0 + pad_left + pad_right + border_width
+            } else {
+                0.
+            };
+            (measured_w.max(min_w), 0.)
+        };
+        Some(ChromeRailPlan {
+            target,
+            style,
+            explicit_radius,
+            horizontal,
+            window_drag,
+            pad_left,
+            pad_right,
+            pad_y,
+            gap,
+            border_width,
+            size,
+            rect: Rect::default(),
+        })
+    }
+
+    fn render_chrome_rail(
+        &self,
+        plan: &ChromeRailPlan,
+        t: &Tokens,
+        kit: &crate::kit::Kit,
+        component_state: &serde_json::Value,
+        component_interaction: &crate::kit::ComponentInteraction,
+    ) -> Stateful<Div> {
+        let mount = &self.controls.components[plan.target];
+        let c = &t.colors;
+        let style = &plan.style;
+        let outer_radius = if style.has_override && plan.explicit_radius {
+            style.radius.max(0.)
+        } else {
+            0.
+        };
+        let mut rail = positioned(plan.rect)
+            .id(SharedString::from(format!("chrome-rail-{}", plan.target)))
+            .accessibility_id(format!("shell.{}", plan.target))
+            .role(if plan.target == CHROME_BOTTOM_BAR {
+                Role::Group
+            } else {
+                Role::Toolbar
+            })
+            .aria_label(chrome_rail_aria_label(plan.target))
+            .flex()
+            .when(plan.horizontal, |d| d.flex_col().justify_center())
+            .when(!plan.horizontal, |d| d.flex_row().justify_center())
+            .pl(px(plan.pad_left))
+            .pr(px(plan.pad_right))
+            .py(px(plan.pad_y))
+            .gap(px(plan.gap))
+            .overflow_hidden()
+            .text_color(rgb(style.text_color.unwrap_or(c.text)));
+
+        if let Some(fill) = style.fill {
+            if style.material.is_glass()
+                && let Some(alpha) = style.glass_opacity
+            {
+                rail = rail.bg(crate::kit::ink(fill, alpha));
+            } else {
+                rail = rail.bg(rgb(fill));
+            }
+        } else if style.material.is_glass()
+            && let Some(gt) = style.glass_tint
+        {
+            rail = rail.bg(crate::kit::ink(gt, style.glass_opacity.unwrap_or(0.68)));
+        } else {
+            rail = rail.bg(tint(c.panel, t.translucency.panel));
+        }
+
+        if let Some(fs) = style.font_size {
+            rail = rail.text_size(px(fs));
+        }
+        if let Some(fw) = style.font_weight {
+            rail = rail.font_weight(FontWeight(fw));
+        }
+        if outer_radius > 0. {
+            rail = rail.rounded(px(outer_radius));
+        }
+        if plan.border_width > 0. {
+            let bc = style.border_color.unwrap_or(c.separator);
+            if outer_radius > 0. {
+                rail = rail.border(px(plan.border_width)).border_color(rgb(bc));
+            } else {
+                let bw = px(plan.border_width);
+                rail = match plan.target {
+                    CHROME_TOP_BAR => rail.border_b(bw),
+                    CHROME_BOTTOM_BAR => rail.border_t(bw),
+                    CHROME_LEFT_RAIL => rail.border_r(bw),
+                    CHROME_RIGHT_RAIL => rail.border_l(bw),
+                    _ => rail.border(bw),
+                }
+                .border_color(rgb(bc));
+            }
+        }
+        if style.shadow == Some(true) {
+            rail = rail.elevated(t, pm_design::Elevation::Panel);
+        } else if style.shadow == Some(false) {
+            rail = rail.shadow_none();
+        }
+        if style.has_override && style.opacity < 1.0 {
+            rail = rail.opacity(style.opacity);
+        }
+        if plan.window_drag {
+            rail = rail.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                if e.click_count == 2 {
+                    window.titlebar_double_click();
+                } else if e.click_count == 1 && !e.modifiers.modified() {
+                    window.start_window_move();
+                }
+            });
+        }
+
+        let inset = plan.pad_left.min(plan.pad_right).min(plan.pad_y);
+        let inner_radius = chrome_rail_inner_radius(t, outer_radius, inset);
+        let rendered = kit.render_component_interactive(
+            &mount.component,
+            component_state,
+            component_interaction,
+        );
+        let sizes = self.chrome_rail_sizes.clone();
+        let key = plan.target.to_owned();
+        let wrapper = if plan.horizontal {
+            div().w_full().flex().flex_col()
+        } else {
+            div().h_full().flex().flex_row().flex_none()
+        }
+        .when(inner_radius > 0., |d| d.rounded(px(inner_radius)))
+        .child(rendered)
+        .on_children_prepainted(move |bounds, w, _| {
+            if let Some(first) = bounds.first() {
+                let measured = (f32::from(first.size.width), f32::from(first.size.height));
+                let mut sizes = sizes.borrow_mut();
+                let prev = sizes.get(&key).copied().unwrap_or((0., 0.));
+                if (prev.0 - measured.0).abs() > 0.5 || (prev.1 - measured.1).abs() > 0.5 {
+                    sizes.insert(key.clone(), measured);
+                    w.on_next_frame(|w, _| w.refresh());
+                }
+            }
+        });
+        rail.child(wrapper)
+    }
 }
 
 #[cfg(test)]
@@ -9848,5 +12055,274 @@ mod extension_chrome_tests {
         assert_eq!(inspector.hidden, Some(true));
         assert_eq!(mods.len(), 1);
         assert!(header_mods(vec![]).is_empty());
+
+        let alias_mods = header_mods(vec![
+            PanelHeaderMod {
+                panel_id: "media".into(),
+                title: Some("Media Bin".into()),
+                icon: Some("folder".into()),
+                badge: Some("2".into()),
+                hidden: Some(true),
+            },
+        ]);
+        assert_eq!(
+            panel_header_mod(&alias_mods, "assets").and_then(|p| p.title.as_deref()),
+            Some("Media Bin")
+        );
+        let reverse_mods = header_mods(vec![
+            PanelHeaderMod {
+                panel_id: "assets".into(),
+                title: Some("Assets".into()),
+                icon: None,
+                badge: None,
+                hidden: Some(true),
+            },
+        ]);
+        assert_eq!(
+            panel_header_mod(&reverse_mods, "media").and_then(|p| p.title.as_deref()),
+            Some("Assets")
+        );
+    }
+}
+
+#[cfg(test)]
+mod chrome_rail_tests {
+    use super::*;
+    use pm_design::{ControlStyle, UiComponentKind, UiComponentMount, UiComponentSpec, UiMountMode};
+
+    fn mount_rail(
+        editor: &mut Editor,
+        target: &str,
+        kind: UiComponentKind,
+        label: &str,
+    ) {
+        let comp = UiComponentSpec {
+            id: format!("test.{target}"),
+            kind,
+            label: Some(label.to_owned()),
+            icon: None,
+            tooltip: None,
+            variant: None,
+            state_key: None,
+            value: None,
+            command: None,
+            command_args: None,
+            accessibility_label: None,
+            options: Vec::new(),
+            children: vec![UiComponentSpec {
+                id: format!("test.{target}.btn"),
+                kind: UiComponentKind::Button,
+                label: Some(label.to_owned()),
+                icon: None,
+                tooltip: None,
+                variant: None,
+                state_key: None,
+                value: None,
+                command: None,
+                command_args: None,
+                accessibility_label: None,
+                options: Vec::new(),
+                children: Vec::new(),
+                style: None,
+            }],
+            style: None,
+        };
+        editor.controls.components.insert(
+            target.to_owned(),
+            UiComponentMount {
+                target: target.to_owned(),
+                mode: UiMountMode::Replace,
+                component: comp,
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn chrome_rail_targets_reserve_dock_bounds_and_place_rails_accurately(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens.clone(), None, cx);
+            editor.chrome.toolbar.visible = Some(false);
+            editor.chrome.status_bar.visible = Some(false);
+            mount_rail(&mut editor, CHROME_TOP_BAR, UiComponentKind::Row, "Top");
+            mount_rail(&mut editor, CHROME_BOTTOM_BAR, UiComponentKind::Row, "Pages");
+            mount_rail(&mut editor, CHROME_LEFT_RAIL, UiComponentKind::Column, "Tools");
+            mount_rail(&mut editor, CHROME_RIGHT_RAIL, UiComponentKind::Column, "Actions");
+            editor
+                .controls
+                .set(
+                    CHROME_TOP_BAR,
+                    ControlStyle {
+                        height: Some(44.),
+                        fill: Some(0x18181b),
+                        border_color: Some(0x27272a),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+                .controls
+                .set(
+                    CHROME_BOTTOM_BAR,
+                    ControlStyle {
+                        height: Some(48.),
+                        fill: Some(0x141417),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let m = v.tokens.metrics;
+            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
+            let left = v.chrome_rail_rect(CHROME_LEFT_RAIL).expect("leftRail rect");
+            let right = v.chrome_rail_rect(CHROME_RIGHT_RAIL).expect("rightRail rect");
+
+            let vw = top.w;
+            let vh = bottom.y + bottom.h;
+            assert_eq!(top, Rect { x: 0., y: 0., w: vw, h: 44. });
+            assert_eq!(bottom, Rect { x: 0., y: vh - 48., w: vw, h: 48. });
+            assert_eq!(left.x, 0.);
+            assert_eq!(left.y, 44.);
+            assert_eq!(left.h, vh - 44. - 48.);
+            assert!(left.w >= m.control);
+            assert_eq!(right.y, 44.);
+            assert_eq!(right.h, vh - 44. - 48.);
+            assert!((right.x + right.w - vw).abs() < 0.01);
+
+            assert_eq!(v.dock_bounds.x, left.w + m.dock_gap);
+            assert_eq!(v.dock_bounds.y, 44. + m.dock_gap);
+            assert!((v.dock_bounds.x + v.dock_bounds.w - (right.x - m.dock_gap)).abs() < 0.01);
+            assert!((v.dock_bounds.y + v.dock_bounds.h - (bottom.y - m.dock_gap)).abs() < 0.01);
+
+            for p in &v.geometry.panels {
+                assert!(p.rect.x >= v.dock_bounds.x - 0.01);
+                assert!(p.rect.y >= v.dock_bounds.y - 0.01);
+                assert!(p.rect.x + p.rect.w <= v.dock_bounds.x + v.dock_bounds.w + 0.01);
+                assert!(p.rect.y + p.rect.h <= v.dock_bounds.y + v.dock_bounds.h + 0.01);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn chrome_top_bar_clears_traffic_lights_when_native_toolbar_hidden(cx: &mut TestAppContext) {
+        assert_eq!(
+            chrome_top_bar_leading_inset(true, None, 12.),
+            CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET
+        );
+        assert_eq!(
+            chrome_top_bar_leading_inset(true, Some(16.), 12.),
+            CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET
+        );
+        assert_eq!(chrome_top_bar_leading_inset(true, Some(96.), 12.), 96.);
+        assert_eq!(chrome_top_bar_leading_inset(false, None, 12.), 12.);
+        assert_eq!(chrome_top_bar_leading_inset(false, Some(20.), 12.), 20.);
+
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens.clone(), None, cx);
+            editor.chrome.toolbar.visible = Some(false);
+            mount_rail(&mut editor, CHROME_TOP_BAR, UiComponentKind::Row, "Custom");
+            editor
+                .controls
+                .set(
+                    CHROME_TOP_BAR,
+                    ControlStyle {
+                        height: Some(40.),
+                        padding_x: Some(10.),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            assert_eq!(top.x, 0.);
+            assert_eq!(top.y, 0.);
+            assert_eq!(top.h, 40.);
+            let plan = v
+                .resolve_chrome_rail(CHROME_TOP_BAR, true, true, &v.tokens)
+                .expect("topBar plan");
+            assert!(plan.pad_left >= CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET);
+            assert_eq!(plan.pad_right, 10.);
+        });
+
+        // When native toolbar is visible, chrome.topBar starts below it without traffic light inset.
+        view.update(cx, |v, cx| {
+            v.chrome.toolbar.visible = Some(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            assert_eq!(top.y, v.tokens.metrics.toolbar);
+            let plan = v
+                .resolve_chrome_rail(CHROME_TOP_BAR, true, false, &v.tokens)
+                .expect("topBar plan");
+            assert_eq!(plan.pad_left, 10.);
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_chrome_rails_reserve_zero_space_and_respect_concentric_radii(cx: &mut TestAppContext) {
+        let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        assert_eq!(chrome_rail_inner_radius(&t, 0., 8.), 0.);
+        assert_eq!(chrome_rail_inner_radius(&t, 12., 4.), t.radius.nested(12., 4.));
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(t.clone(), None, cx);
+            mount_rail(&mut editor, CHROME_TOP_BAR, UiComponentKind::Row, "Top");
+            mount_rail(&mut editor, CHROME_BOTTOM_BAR, UiComponentKind::Row, "Bottom");
+            mount_rail(&mut editor, CHROME_LEFT_RAIL, UiComponentKind::Column, "Left");
+            editor
+                .controls
+                .set(
+                    CHROME_TOP_BAR,
+                    ControlStyle {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+                .controls
+                .set(
+                    CHROME_LEFT_RAIL,
+                    ControlStyle {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+                .controls
+                .set(
+                    CHROME_BOTTOM_BAR,
+                    ControlStyle {
+                        height: Some(42.),
+                        radius: Some(12.),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            editor
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let m = v.tokens.metrics;
+            assert!(v.chrome_rail_rect(CHROME_TOP_BAR).is_none());
+            assert!(v.chrome_rail_rect(CHROME_LEFT_RAIL).is_none());
+            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
+            let vh = bottom.y + bottom.h + m.status;
+            assert_eq!(bottom.y, vh - m.status - 42.);
+            assert_eq!(v.dock_bounds.x, m.dock_gap);
+            assert_eq!(v.dock_bounds.y, m.toolbar);
+            assert_eq!(v.dock_bounds.h, vh - m.toolbar - m.status - 42. - m.dock_gap);
+        });
     }
 }

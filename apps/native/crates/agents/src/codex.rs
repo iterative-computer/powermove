@@ -150,6 +150,8 @@ struct Turn {
     final_text: String,
     streamed: BTreeSet<String>,
     reply_streams: BTreeMap<String, ReplyStream>,
+    last_answer_item: Option<String>,
+    answer_ended: bool,
     unscoped: bool,
     question_messages: BTreeSet<String>,
     questions: BTreeMap<String, Value>,
@@ -237,6 +239,8 @@ impl Client {
                 final_text: String::new(),
                 streamed: BTreeSet::new(),
                 reply_streams: BTreeMap::new(),
+                last_answer_item: None,
+                answer_ended: false,
                 unscoped: false,
                 question_messages: BTreeSet::new(),
                 questions: BTreeMap::new(),
@@ -771,9 +775,19 @@ impl Client {
             if let Some(delta) = p["delta"].as_str() {
                 let prose = t.reply_streams.entry(item.clone()).or_default().push(delta);
                 if !prose.is_empty() {
+                    if t.answer_ended
+                        || (!item.is_empty()
+                            && t.last_answer_item
+                                .as_ref()
+                                .is_some_and(|prev| !prev.is_empty() && prev != &item))
+                    {
+                        e.trace(&id, json!({"kind":"answer-end"}));
+                        t.answer_ended = false;
+                    }
                     if item.is_empty() {
                         t.unscoped = true;
                     } else {
+                        t.last_answer_item = Some(item.clone());
                         t.streamed.insert(item);
                     }
                     e.trace(&id, json!({"kind":"answer","text":prose}));
@@ -822,9 +836,21 @@ impl Client {
                     if !t.unscoped && !t.streamed.contains(&iid) {
                         let prose = crate::launch::reply_text(&text(item, "text"));
                         if !prose.is_empty() {
+                            if t.answer_ended
+                                || (!iid.is_empty()
+                                    && t.last_answer_item
+                                        .as_ref()
+                                        .is_some_and(|prev| !prev.is_empty() && prev != &iid))
+                            {
+                                e.trace(&id, json!({"kind":"answer-end"}));
+                            }
+                            if !iid.is_empty() {
+                                t.last_answer_item = Some(iid.clone());
+                            }
                             e.trace(&id, json!({"kind":"answer","text":prose}));
                         }
                     }
+                    t.answer_ended = true;
                 }
             } else if let Some(trace) = tool_trace(item, method_is(m, "item/completed")) {
                 e.trace(&id, trace);
@@ -1130,4 +1156,59 @@ fn a_failed_command_keeps_what_it_printed_and_its_exit_code() {
     let end = tool_trace(&silent, true).unwrap();
     assert_eq!(end["output"], "failed");
     assert_eq!(end["exitCode"], 2);
+}
+
+#[cfg(test)]
+#[test]
+fn distinct_agent_messages_emit_answer_end_boundary() {
+    let mut c = Client::default();
+    let _ = c.run(
+        Run {
+            id: "r1".into(),
+            cwd: "/tmp".into(),
+            prompt: "hi".into(),
+            model: None,
+            reasoning_effort: None,
+            schema: None,
+            image_paths: vec![],
+            config: empty_config(),
+            resume_thread: None,
+            project: None,
+        },
+        0,
+    );
+    let _ = c.receive(json!({"id": 1, "result": {}}), 1);
+    let _ = c.receive(json!({"id": 2, "result": {"thread": {"id": "t1"}}}), 2);
+    let _ = c.receive(json!({"id": 3, "result": {"turn": {"id": "u1"}}}), 3);
+    let first = c.receive(
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"m1","delta":"Applied the change."}}),
+        4,
+    );
+    assert!(matches!(
+        first.events.as_slice(),
+        [Event::Trace { value, .. }] if value == &json!({"kind":"answer","text":"Applied the change."})
+    ));
+    let _ = c.receive(
+        json!({"method":"item/completed","params":{"threadId":"t1","turnId":"u1","item":{"id":"m1","type":"agentMessage","text":"Applied the change."}}}),
+        5,
+    );
+    let second = c.receive(
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"m2","delta":"I'll check now."}}),
+        6,
+    );
+    let traces: Vec<Value> = second
+        .events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Trace { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        traces,
+        vec![
+            json!({"kind":"answer-end"}),
+            json!({"kind":"answer","text":"I'll check now."}),
+        ]
+    );
 }

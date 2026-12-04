@@ -87,6 +87,13 @@ export interface LayerRow extends RowBase {
   canBe3D?: boolean;
   /** Shy: no row while Hide Shy Layers is on. */
   shy?: boolean;
+  motionBlur?: boolean;
+  blendMode?: string;
+  audioMuted?: boolean;
+  hasAudio?: boolean;
+  from?: number;
+  duration?: number;
+  fps?: number;
   transformable: boolean;
   parent: { name: string; set: boolean };
   nameEditor?: TextLease;
@@ -118,6 +125,12 @@ export interface TrackRow extends RowBase {
   summary?: string;
   audio: boolean;
   enabled: boolean;
+  /** Every clip on this track is soloed. */
+  solo?: boolean;
+  /** True when the track currently holds no clips (e.g. an empty V1 under V2). */
+  empty?: boolean;
+  /** First Audio track directly beneath Video/Captions tracks (V/A divider). */
+  sectionStart?: boolean;
   /** The lane has property rows to show; without it no chevron is drawn. */
   canOpen: boolean;
   expanded: boolean;
@@ -138,6 +151,8 @@ export interface TimelineFrame {
   focused?: boolean;
   mode: Mode;
   showTypeBadges?: boolean;
+  columns?: string[];
+  showColumnHeaders?: boolean;
   toolbarDensity?: "compact" | "comfortable";
   view: View;
   playing: boolean;
@@ -200,6 +215,8 @@ export type Intent =
         | "solo"
         | "shy"
         | "threeD"
+        | "motionBlur"
+        | "blendMode"
         | "parent"
         | "mute";
     }

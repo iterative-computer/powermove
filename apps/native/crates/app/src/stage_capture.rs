@@ -546,7 +546,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
 
 /// The window `number` as the window server composites it (this app's own
 /// window: no screen-recording grant), straight RGBA.
-fn capture_window(number: u32) -> Option<image::RgbaImage> {
+pub(crate) fn capture_window(number: u32) -> Option<image::RgbaImage> {
     use std::ffi::c_void;
     #[repr(C)]
     struct Rect {

@@ -790,3 +790,34 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
     }
     Ok(result)
 }
+
+/// Optional host-supplied live editor control-plane hooks (wired by `pm-app` in Wave 3C).
+/// Every method returns `Option<...>` so standalone/headless sessions run the
+/// in-session `SessionControlPlane` fallback by default when `None` is returned.
+pub trait McpServices: Send + Sync {
+    /// Unified control-plane entrypoint (`"tools.set"`, `"layout.movePanel"`, etc.).
+    fn control_call(
+        &self,
+        _project: Option<&str>,
+        _op: &str,
+        _args: &Value,
+    ) -> Option<Result<Value>> {
+        None
+    }
+    /// Captures an opaque UI state snapshot before a script runs for atomic rollback.
+    fn capture_ui_snapshot(&self, _project: Option<&str>) -> Option<Result<Value>> {
+        None
+    }
+    /// Restores a previously captured opaque UI state snapshot on script failure.
+    fn restore_ui_snapshot(&self, _project: Option<&str>, _snapshot: &Value) -> Option<Result<()>> {
+        None
+    }
+    /// Waits for newly published extension registrations to settle and returns health diagnostics.
+    fn extension_ready_health(
+        &self,
+        _project: Option<&str>,
+        _ids: &[String],
+    ) -> Option<Result<Value>> {
+        None
+    }
+}

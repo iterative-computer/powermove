@@ -228,6 +228,9 @@ mod tests {
             flex_bases: Default::default(),
             version: 1,
             workspace: "test".into(),
+            full_width_bottom: false,
+            horizontal_docks: Vec::new(),
+            row_groups: Default::default(),
             docks: vec![
                 Dock {
                     id: "left".into(),

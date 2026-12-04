@@ -41,6 +41,9 @@ pub struct Client {
     approvals: Approvals,
     session: Option<String>,
     streaming: bool,
+    active_text_block: Option<u64>,
+    text_emitted: bool,
+    answer_ended: bool,
     tools: BTreeMap<u64, Tool>,
     hidden: BTreeSet<String>,
     compact: Option<String>,
@@ -59,6 +62,9 @@ impl Client {
             return Err("Claude has finished reading input.".into());
         }
         self.steered = true;
+        if self.text_emitted {
+            self.answer_ended = true;
+        }
         Ok(Effects {
             outgoing: vec![user_message(prompt, images)],
             ..Effects::default()
@@ -79,6 +85,9 @@ impl Client {
             approvals: Approvals::default(),
             session: None,
             streaming: false,
+            active_text_block: None,
+            text_emitted: false,
+            answer_ended: false,
             tools: BTreeMap::new(),
             hidden: BTreeSet::new(),
             compact: None,
@@ -381,11 +390,41 @@ impl Client {
         }
         Some(e)
     }
+    fn emit_answer(&mut self, block_index: Option<u64>, text: Value, e: &mut Effects) {
+        if text.as_str().is_none_or(str::is_empty) {
+            return;
+        }
+        if self.answer_ended
+            || (block_index.is_some()
+                && self.active_text_block.is_some()
+                && self.active_text_block != block_index)
+        {
+            e.trace(&self.run, json!({"kind":"answer-end"}));
+            self.answer_ended = false;
+        }
+        if let Some(index) = block_index {
+            self.active_text_block = Some(index);
+        }
+        self.text_emitted = true;
+        e.trace(&self.run, json!({"kind":"answer","text":text}));
+    }
+    fn end_answer_for_hidden_tool(&mut self, e: &mut Effects) {
+        if self.text_emitted && !self.answer_ended {
+            e.trace(&self.run, json!({"kind":"answer-end"}));
+        }
+        self.text_emitted = false;
+        self.active_text_block = None;
+        self.answer_ended = false;
+    }
     fn stream(&mut self, v: &Value, e: &mut Effects) {
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
                 self.streaming = true;
                 self.tools.clear();
+                if self.text_emitted {
+                    self.answer_ended = true;
+                    self.active_text_block = None;
+                }
             }
             "content_block_start" => {
                 let b = &v["content_block"];
@@ -394,6 +433,7 @@ impl Client {
                     let name = text(b, "name");
                     if name == "AskUserQuestion" {
                         self.hidden.insert(id.clone());
+                        self.end_answer_for_hidden_tool(e);
                     }
                     if let Some(index) = v["index"].as_u64()
                         && self.tools.len() < 64
@@ -411,15 +451,16 @@ impl Client {
                         );
                     }
                 } else if b["type"] == "text" && !text(b, "text").is_empty() {
-                    e.trace(&self.run, json!({"kind":"answer","text":b["text"]}));
+                    self.emit_answer(v["index"].as_u64(), b["text"].clone(), e);
                 }
             }
             "content_block_delta" => {
                 let d = &v["delta"];
                 match d["type"].as_str().unwrap_or("") {
-                    "text_delta" => e.trace(
-                        &self.run,
-                        json!({"kind":"answer","text":crate::trace::fragment(&d["text"])}),
+                    "text_delta" => self.emit_answer(
+                        v["index"].as_u64(),
+                        json!(crate::trace::fragment(&d["text"])),
+                        e,
                     ),
                     "thinking_delta" => e.trace(
                         &self.run,
@@ -437,6 +478,11 @@ impl Client {
                 }
             }
             "content_block_stop" => {
+                if v["index"].as_u64().is_some()
+                    && v["index"].as_u64() == self.active_text_block
+                {
+                    self.answer_ended = true;
+                }
                 if let Some(t) = v["index"].as_u64().and_then(|i| self.tools.remove(&i))
                     && t.name != "AskUserQuestion"
                 {
@@ -452,12 +498,16 @@ impl Client {
     }
     fn block(&mut self, b: &Value, e: &mut Effects) {
         match b["type"].as_str().unwrap_or("") {
-            "text" => e.trace(&self.run, json!({"kind":"answer","text":b["text"]})),
+            "text" => {
+                self.emit_answer(None, b["text"].clone(), e);
+                self.answer_ended = true;
+            }
             "thinking" => e.trace(&self.run, json!({"kind":"thought","text":b["thinking"]})),
             "tool_use" => {
                 let name = text(b, "name");
                 if name == "AskUserQuestion" {
                     self.hidden.insert(text(b, "id"));
+                    self.end_answer_for_hidden_tool(e);
                     return;
                 }
                 let tool = name.to_lowercase();
@@ -681,5 +731,33 @@ mod steering_tests {
                 .iter()
                 .any(|e| matches!(e, Event::Completed { .. }))
         );
+    }
+    #[test]
+    fn multiple_text_blocks_and_ask_user_question_emit_answer_end() {
+        let mut c = client();
+        let _ = c.receive(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}));
+        let e1 = c.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"First done."}}}));
+        assert!(matches!(
+            e1.events.as_slice(),
+            [Event::Trace { value, .. }] if value == &json!({"kind":"answer","text":"First done."})
+        ));
+        let stop = c.receive(json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}));
+        assert!(stop.events.is_empty());
+        let e2 = c.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Second block."}}}));
+        assert_eq!(
+            e2.events
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    Event::Trace { value, .. } => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                json!({"kind":"answer-end"}),
+                json!({"kind":"answer","text":"Second block."}),
+            ]
+        );
+        let q = c.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"ask-1","name":"AskUserQuestion"}}}));
+        assert!(q.events.iter().any(|ev| matches!(ev, Event::Trace { value, .. } if value == &json!({"kind":"answer-end"}))));
     }
 }

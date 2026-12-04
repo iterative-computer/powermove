@@ -9,6 +9,7 @@ pub(crate) struct Inputs {
     state_revision: u64,
     media_revision: u64,
     facts: Vec<Value>,
+    tool: Value,
     time: f64,
 }
 
@@ -32,9 +33,23 @@ impl Inputs {
             "layer-effects" | "color" | "assets" | "fxbrowser" | "easing" => &[],
             _ => return None,
         };
+        let published = backend.published()?;
+        let state = backend.kernel.state();
+        let tool = if backend.panel_id == "inspector" {
+            let ui_tool = state
+                .ui
+                .get(&backend.identity.project)
+                .map_or(&published.ui_state.tool, |u| &u.tool);
+            serde_json::json!({
+                "ui": crate::data::wire(ui_tool),
+                "fact": backend.native.facts.get("tool").cloned().unwrap_or(Value::Null),
+            })
+        } else {
+            Value::Null
+        };
         Some(Self {
-            published: backend.published()?,
-            state_revision: backend.kernel.state().revision,
+            published,
+            state_revision: state.revision,
             media_revision: if backend.panel_id == "assets" {
                 backend.native.media_sequence
             } else {
@@ -44,6 +59,7 @@ impl Inputs {
                 .iter()
                 .map(|key| backend.native.facts[*key].clone())
                 .collect(),
+            tool,
             time: backend.time(),
         })
     }
@@ -56,6 +72,7 @@ impl Inputs {
             || (panel != "assets" && self.state_revision != current.state_revision)
             || self.media_revision != current.media_revision
             || self.facts != current.facts
+            || self.tool != current.tool
             || (reads_time && self.time != current.time)
         {
             return false;

@@ -1070,6 +1070,62 @@ fn p1_resize_keeps_unrelated_fluid_group() {
     }
 }
 
+#[test]
+fn side_splitter_pushes_past_a_floored_neighbour() {
+    let t = tokens();
+    let bounds = Rect {
+        x: 0.,
+        y: 0.,
+        w: 1200.,
+        h: 900. + 2. * t.metrics.dock_gap,
+    };
+    for (delta, divider_group) in [(500., 0), (-500., 1)] {
+        let mut layout = Layout::preset("design");
+        let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
+        layout.docks[di].groups = ["project", "easing", "fxbrowser"]
+            .into_iter()
+            .map(|id| Group {
+                tabs: vec![id.into()],
+                active: 0,
+                size: Some(300.),
+                collapsed: false,
+            })
+            .collect();
+        let natural = Default::default();
+        let before = layout.geometry_with_panel_heights(bounds, &t, &natural);
+        let divider = before
+            .dividers
+            .iter()
+            .find(|d| d.dock == di && d.group == Some(divider_group))
+            .unwrap()
+            .clone();
+        layout.resize_with_panel_heights(&divider, delta, bounds, &t, &natural);
+        let after = layout.geometry_with_panel_heights(bounds, &t, &natural);
+        let h: Vec<f32> = after
+            .panels
+            .iter()
+            .filter(|p| p.dock == di)
+            .map(|p| p.rect.h)
+            .collect();
+        let floors: Vec<f32> = layout.docks[di]
+            .groups
+            .iter()
+            .map(|g| group_least(g, &t))
+            .collect();
+        assert!((h.iter().sum::<f32>() - 900.).abs() < 0.5, "column keeps its height: {h:?}");
+        if delta > 0. {
+            // The middle panel reached its floor and the last one gave too.
+            assert!((h[1] - floors[1]).abs() < 0.5, "middle floored: {h:?}");
+            assert!(h[2] < 300., "last panel pushed: {h:?}");
+            assert!(h[0] > 300. + (300. - floors[1]), "first took both: {h:?}");
+        } else {
+            assert!((h[1] - floors[1]).abs() < 0.5, "middle floored: {h:?}");
+            assert!(h[0] < 300., "first panel pushed: {h:?}");
+            assert!(h[2] > 300. + (300. - floors[1]), "last took both: {h:?}");
+        }
+    }
+}
+
 fn sticky_geometry(scroll: f32) -> (Layout, Geometry, Tokens) {
     let t = tokens();
     let mut l = Layout::preset("design");

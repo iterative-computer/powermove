@@ -30,6 +30,8 @@ pub(super) struct State {
     model: RefCell<Launcher>,
     tokens: RefCell<Tokens>,
     toolbar_mod: RefCell<Option<ExtensionToolbarMod>>,
+    control_style: RefCell<Option<pm_design::ResolvedControlStyle>>,
+    hovered: Cell<bool>,
     target: Retained<Target>,
     presence_visible: Cell<bool>,
     hover: RefCell<Option<Retained<NSTimer>>>,
@@ -52,6 +54,8 @@ define_class!(
         }
         #[unsafe(method(mouseEntered:))]
         fn entered(&self, _: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.paint_control_style();
             if let Some(t) = self.ivars().hover.borrow_mut().take() { t.invalidate(); }
             let weak = objc2::rc::Weak::new(self);
             let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| { if let Some(button)=weak.load() {button.show_tasks();} });
@@ -59,6 +63,8 @@ define_class!(
         }
         #[unsafe(method(mouseExited:))]
         fn exited(&self, _: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.paint_control_style();
             if let Some(t) = self.ivars().hover.borrow_mut().take() { t.invalidate(); }
             self.schedule_leave();
         }
@@ -107,7 +113,7 @@ impl AgentButton {
         tokens: Tokens,
     ) -> Retained<Self> {
         let b: Retained<Self> = unsafe {
-            msg_send![super(Self::alloc(mtm).set_ivars(State { model:RefCell::new(Launcher::default()), tokens:RefCell::new(tokens), toolbar_mod:RefCell::default(), target, presence_visible:Cell::new(false), hover:RefCell::new(None), popover:RefCell::new(None), task_refresh:RefCell::new(None) })), initWithFrame:NSRect::new(NSPoint::ZERO,NSSize::new(32.,28.))]
+            msg_send![super(Self::alloc(mtm).set_ivars(State { model:RefCell::new(Launcher::default()), tokens:RefCell::new(tokens), toolbar_mod:RefCell::default(), control_style:RefCell::new(None), hovered:Cell::new(false), target, presence_visible:Cell::new(false), hover:RefCell::new(None), popover:RefCell::new(None), task_refresh:RefCell::new(None) })), initWithFrame:NSRect::new(NSPoint::ZERO,NSSize::new(32.,28.))]
         };
         unsafe {
             b.setTarget(Some(&b));
@@ -143,6 +149,78 @@ impl AgentButton {
             self.ivars().toolbar_mod.replace(patch);
             self.paint();
         }
+    }
+    /// Applies or clears a flat/square developer control style override on the Agent button.
+    pub(super) fn apply_control_style(&self, resolved: &pm_design::ResolvedControlStyle) {
+        let next = resolved
+            .wants_flat_native_replacement()
+            .then(|| resolved.clone());
+        if *self.ivars().control_style.borrow() == next {
+            return;
+        }
+        *self.ivars().control_style.borrow_mut() = next;
+        self.paint_control_style();
+        if self.ivars().control_style.borrow().is_none() {
+            self.paint();
+        }
+    }
+    fn paint_control_style(&self) {
+        let style = self.ivars().control_style.borrow().clone();
+        let tokens = self.ivars().tokens.borrow().clone();
+        let Some(style) = style else {
+            self.setBordered(true);
+            self.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+            self.setContentTintColor(None);
+            self.setAlphaValue(1.0);
+            if let Some(layer) = self.layer() {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                layer.setBackgroundColor(None);
+                layer.setBorderWidth(0.0);
+                layer.setBorderColor(None);
+                layer.setCornerRadius(0.0);
+                CATransaction::commit();
+            }
+            return;
+        };
+        self.setBordered(false);
+        self.setWantsLayer(true);
+        let hovered = self.ivars().hovered.get();
+        let fill = if style.material == pm_design::ControlMaterial::Transparent {
+            if hovered { style.hover_fill } else { None }
+        } else if hovered {
+            style.hover_fill.or(style.fill)
+        } else {
+            style.fill
+        };
+        let ink = style.text_color.unwrap_or(tokens.colors.text);
+        self.setContentTintColor(Some(&native_color(ink)));
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setCornerRadius(f64::from(style.radius));
+            layer.setMasksToBounds(style.shadow != Some(true));
+            layer.setBackgroundColor(fill.map(|rgb| native_color(rgb).CGColor()).as_deref());
+            if style.border_width > 0.0
+                && let Some(border_rgb) = style.border_color
+            {
+                layer.setBorderWidth(f64::from(style.border_width));
+                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
+            } else {
+                layer.setBorderWidth(0.0);
+                layer.setBorderColor(None);
+            }
+            if style.shadow == Some(true) {
+                layer.setShadowOpacity(0.22);
+                layer.setShadowRadius(4.0);
+                layer.setShadowOffset(NSSize::new(0.0, -1.0));
+            } else {
+                layer.setShadowOpacity(0.0);
+                layer.setShadowRadius(0.0);
+            }
+            CATransaction::commit();
+        }
+        self.setAlphaValue(f64::from(style.opacity));
     }
     pub(super) fn publish(&self, snapshot: Snapshot, tokens: Tokens) {
         let state = self.ivars();
@@ -200,6 +278,9 @@ impl AgentButton {
         }
 
         self.update_help();
+        if self.ivars().control_style.borrow().is_some() {
+            self.paint_control_style();
+        }
     }
     fn update_help(&self) {
         let state = self.ivars();

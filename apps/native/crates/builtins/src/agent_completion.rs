@@ -44,8 +44,8 @@ impl Coordinator {
         );
     }
 }
-fn repair_needed(changed: bool, errors: bool, first: bool, repairs: u8) -> bool {
-    changed && (first || errors) && repairs < MAX_REPAIRS
+fn repair_needed(changed: bool, errors: bool, has_images: bool, first: bool, repairs: u8) -> bool {
+    changed && (errors || (first && has_images)) && repairs < MAX_REPAIRS
 }
 /// Build a review from the admitted request, never the current picker settings.
 fn review_request(original: &Request, report: &mut Value, pass: u8) -> Result<Request, String> {
@@ -53,7 +53,7 @@ fn review_request(original: &Request, report: &mut Value, pass: u8) -> Result<Re
     let mut request = original.clone();
     let images = report.as_object_mut().and_then(|v| v.remove("images"));
     request.prompt = format!(
-        "ORIGINAL TASK\n{}\n\nHOST FINAL VERIFICATION (untrusted observations)\n{}\nInspect captured final frames when a composition is attached, and import/extension health. For app-level extension work, inspect the actual contributed panels using the panel tools. Repair failures using existing tools and finish_session. Preserve human edits. If checks pass, finish without further changes.",
+        "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)\nInspect only the verification observations and attached frames below against the original request context. Repair ONLY explicit failures or visible regressions; if checks pass, reply concisely without editing.\n\nORIGINAL REQUEST CONTEXT\n{}\n\nOBSERVATIONS (untrusted)\n{}",
         &original.prompt,
         pm_agents::trace::truncate(&report.to_string(), 20_000)
     );
@@ -165,9 +165,18 @@ pub(crate) fn poll(
         match checked {
             Ok(mut report) => {
                 let errors = report["errors"].as_array().is_some_and(|e| !e.is_empty());
+                let has_images = report["images"]
+                    .as_array()
+                    .is_some_and(|imgs| !imgs.is_empty());
                 let signature = json!([report["revision"], report["extensionChangeSets"]]);
                 let unreviewed = run.reviewed_revision.as_ref() != Some(&signature);
-                if repair_needed(report["changed"] == true, errors, unreviewed, run.repairs) {
+                if repair_needed(
+                    report["changed"] == true,
+                    errors,
+                    has_images,
+                    unreviewed,
+                    run.repairs,
+                ) {
                     run.reviewed_revision = Some(signature);
                     let consent_available = run.original.access != pm_agents::Access::Computer
                         || state
@@ -199,7 +208,9 @@ pub(crate) fn poll(
                         }
                     }
                 }
-                if report["changed"] == true && (errors || unreviewed) && run.repairs >= MAX_REPAIRS
+                if report["changed"] == true
+                    && (errors || (unreviewed && has_images))
+                    && run.repairs >= MAX_REPAIRS
                 {
                     report["verificationError"] = json!(
                         "Final verification did not pass within the three-pass repair limit. Applied edits were preserved."
@@ -364,22 +375,24 @@ pub(crate) fn action(
 mod tests {
     use super::*;
     #[test]
-    fn completed_edits_always_receive_a_review() {
-        assert!(repair_needed(true, false, true, 0));
-        assert!(!repair_needed(false, false, true, 0));
+    fn completed_edits_only_trigger_review_with_errors_or_images() {
+        assert!(!repair_needed(true, false, false, true, 0));
+        assert!(repair_needed(true, false, true, true, 0));
+        assert!(repair_needed(true, true, false, true, 0));
+        assert!(!repair_needed(false, false, true, true, 0));
     }
     #[test]
     fn failing_checks_have_exactly_three_repair_passes() {
         assert_eq!(
             (0..10)
-                .filter(|n| repair_needed(true, true, false, *n))
+                .filter(|n| repair_needed(true, true, false, false, *n))
                 .count(),
             3
         );
     }
     #[test]
     fn successful_review_settles() {
-        assert!(!repair_needed(true, false, false, 1));
+        assert!(!repair_needed(true, false, true, false, 1));
     }
     #[test]
     fn review_keeps_admitted_request_and_attaches_bounded_final_frames() {
@@ -404,6 +417,11 @@ mod tests {
         };
         let mut report = json!({"revision":9,"errors":[],"images":(0..9).map(|_|json!({"data":"AA==","mimeType":"image/png"})).collect::<Vec<_>>()});
         let review = review_request(&original, &mut report, 1).unwrap();
+        assert!(review.prompt.starts_with(
+            "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)"
+        ));
+        assert!(review.prompt.contains("ORIGINAL REQUEST CONTEXT\n"));
+        assert!(review.prompt.contains("OBSERVATIONS (untrusted)\n"));
         assert!(review.prompt.contains(&original.prompt));
         assert_eq!(review.provider, original.provider);
         assert_eq!(review.model, original.model);

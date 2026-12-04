@@ -74,8 +74,8 @@ export const sectionCopy: Record<
     symbol: "waveform.and.mic",
   },
   extensions: {
-    title: "Extensions",
-    description: "Manage extensions and turn them on or off.",
+    title: "Mods & Extensions",
+    description: "Manage live interface mods, built-in forks, and installed extensions.",
     symbol: "puzzlepiece.extension",
   },
 };
@@ -477,6 +477,7 @@ export function accountRows(): Row[] {
 // What an extension is, in the order the list shows them (v1.3.2's groups).
 export const extensionTypes = [
   "All Types",
+  "Built-in Forks",
   "Effects",
   "Panels",
   "Appearance",

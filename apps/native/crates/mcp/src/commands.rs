@@ -385,6 +385,30 @@ pub fn clean_commands(raw: &[Value]) -> Result<Vec<Value>> {
     raw.iter().enumerate().map(|(index, raw)| clean_command(raw, index, true)).collect()
 }
 
+fn command_fields(kind: &str) -> Option<&'static [String]> {
+    static FIELDS: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    let map = FIELDS.get_or_init(|| {
+        crate::catalog::catalog()["commandFields"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let list = v
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect();
+                        (k.clone(), list)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    map.get(kind).map(Vec::as_slice)
+}
+
 fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
     const LIMIT: usize = 1_000_000;
     let suffix = if atomic {
@@ -417,47 +441,46 @@ fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
             OPERATIONS.join(", ")
         )));
     };
-    let fields = crate::catalog::catalog()["commandFields"][kind]
-        .as_array()
-        .ok_or_else(invalid)?;
+    let fields = command_fields(kind).ok_or_else(invalid)?;
     // A field the command doesn't take is refused, not dropped: a
     // misspelt `params` used to apply the effect with every default and
     // report ok.
-    let unknown = source
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, _)| k.as_str())
-        .filter(|k| *k != "type" && !fields.iter().any(|f| f == *k))
-        .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        let takes = fields
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|f| *f != "type");
-        let hints = unknown
-            .iter()
-            .filter_map(|k| {
-                nearest(k, takes.clone()).map(|n| format!(" Did you mean {n} for {k}?"))
-            })
-            .collect::<String>();
-        return Err(Error::invalid(format!(
-            "{kind} at index {index} has no field {}.{suffix}{hints} {kind} takes {}.",
-            unknown.join(", "),
-            takes.collect::<Vec<_>>().join(", ")
-        )));
+    if let Some(obj) = source.as_object() {
+        let has_unknown = obj
+            .keys()
+            .any(|k| k != "type" && !fields.iter().any(|f| f == k));
+        if has_unknown {
+            let unknown: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "type" && !fields.iter().any(|f| f == *k))
+                .collect();
+            let takes = fields.iter().map(String::as_str).filter(|f| *f != "type");
+            let hints = unknown
+                .iter()
+                .filter_map(|k| {
+                    nearest(k, takes.clone()).map(|n| format!(" Did you mean {n} for {k}?"))
+                })
+                .collect::<String>();
+            return Err(Error::invalid(format!(
+                "{kind} at index {index} has no field {}.{suffix}{hints} {kind} takes {}.",
+                unknown.join(", "),
+                takes.collect::<Vec<_>>().join(", ")
+            )));
+        }
     }
-    let mut cleaned = serde_json::Map::new();
+    let mut cleaned = serde_json::Map::with_capacity(fields.len());
     for key in fields {
-        let key = key.as_str().unwrap();
-        if let Some(value) = source.get(key) {
-            cleaned.insert(key.into(), value.clone());
+        if let Some(value) = source.get(key.as_str()) {
+            cleaned.insert(key.clone(), value.clone());
         }
     }
     let mut command = Value::Object(cleaned);
-    let serialized = pm_model::json::to_canonical_string(&model(&command));
-    if serialized.encode_utf16().count() > LIMIT {
-        return Err(invalid());
+    if approx_json_bytes(&command, LIMIT / 2) > LIMIT / 2 {
+        let serialized = pm_model::json::to_canonical_string(&model(&command));
+        if serialized.encode_utf16().count() > LIMIT {
+            return Err(invalid());
+        }
     }
     if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {
         return Err(invalid());
@@ -486,6 +509,33 @@ fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
     }
     Ok(command)
 }
+fn approx_json_bytes(value: &Value, cap: usize) -> usize {
+    let mut stack = vec![value];
+    let mut total = 0usize;
+    while let Some(v) = stack.pop() {
+        total += match v {
+            Value::Null | Value::Bool(_) => 5,
+            Value::Number(_) => 24,
+            Value::String(s) => s.len() + 2,
+            Value::Array(arr) => {
+                stack.extend(arr.iter());
+                arr.len() + 2
+            }
+            Value::Object(obj) => {
+                for (k, val) in obj {
+                    total += k.len() + 4;
+                    stack.push(val);
+                }
+                2
+            }
+        };
+        if total > cap {
+            return total;
+        }
+    }
+    total
+}
+
 /// The closest name to a misspelt one: a plural/prefix form or at most two
 /// edits away.
 pub(crate) fn nearest<'a>(given: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -591,7 +641,29 @@ pub(crate) fn plan_edits(
     state: &pm_kernel::state::StateSnapshot,
     mode: EditMode,
 ) -> Result<Edits> {
-    plan_on(DocumentStore::scratch(snapshot), selection, cleaned.into_iter(), time, Some(state), Some(mode))
+    let mut scratch = DocumentStore::scratch(snapshot);
+    scratch.set_runtime_state(state.clone(), None);
+    plan_edits_on_store(
+        &mut scratch,
+        None,
+        selection,
+        cleaned.into_iter(),
+        time,
+        Some(state),
+        Some(mode),
+    )
+}
+
+pub(crate) fn plan_edits_on_store(
+    scratch: &mut DocumentStore,
+    gesture: Option<pm_kernel::GestureId>,
+    selection: &[String],
+    cleaned: impl Iterator<Item = Result<Value>>,
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+    mode: Option<EditMode>,
+) -> Result<Edits> {
+    plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
 }
 
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
@@ -613,13 +685,25 @@ fn plan_on(
     if let Some(state) = state {
         scratch.set_runtime_state(state.clone(), None);
     }
+    plan_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
+}
+
+fn plan_on_store(
+    scratch: &mut DocumentStore,
+    gesture: Option<pm_kernel::GestureId>,
+    selection: &[String],
+    cleaned: impl Iterator<Item = Result<Value>>,
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+    mode: Option<EditMode>,
+) -> Result<Edits> {
     let mut batch = Batch {
         commands: vec![],
         results: vec![],
         descriptions: vec![],
         selection: selection.to_vec(),
     };
-    let before = mode.map(|_| Doc::of(&scratch));
+    let before = mode.map(|_| Doc::of(scratch));
     let compact = mode.is_some_and(|mode| !mode.verbose);
     let mut other_ids = Vec::new();
     let mut activity = Vec::new();
@@ -632,7 +716,7 @@ fn plan_on(
             "set_property" => {
                 let id = target()?;
                 let path = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &path) {
+                if let Some((definition, key)) = effect_parameter(state, &p, &id, &path) {
                     check_grade_value(&definition, &key, &c["value"])?;
                 }
                 let mut s =
@@ -676,7 +760,7 @@ fn plan_on(
             "replace_keyframes" => {
                 let id = target()?;
                 let channel = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &channel) {
+                if let Some((definition, key)) = effect_parameter(state, &p, &id, &channel) {
                     for k in c["keyframes"].as_array().into_iter().flatten() {
                         check_grade_value(&definition, &key, &k["value"])?;
                     }
@@ -1250,9 +1334,16 @@ fn plan_on(
             }
             _ => return Err(Error::unavailable(format!("kernel command: {kind}"))),
         };
-        scratch
-            .execute(cmd.clone(), Origin::Mcp)
-            .map_err(Error::kernel)?;
+        let cmd_slice = std::slice::from_ref(&cmd);
+        if let Some(gid) = gesture {
+            scratch
+                .update_gesture(gid, cmd_slice)
+                .map_err(|e| Error::kernel(e.to_string()))?;
+        } else {
+            scratch
+                .execute(cmd.clone(), Origin::Mcp)
+                .map_err(Error::kernel)?;
+        }
         let after = Doc::of(scratch);
         if kind == "group_layers" {
             batch.selection = vec![data["id"].as_str().unwrap().into()];
@@ -1446,14 +1537,14 @@ fn plan_on(
     };
     for (index, command) in cleaned.enumerate() {
         if mode.is_none_or(|mode| mode.atomic) {
-            plan(&mut scratch, &mut batch, index, command?)?;
+            plan(scratch, &mut batch, index, command?)?;
             continue;
         }
         let prior = scratch.snapshot();
         let selection = batch.selection.clone();
-        if let Err(error) = command.and_then(|c| plan(&mut scratch, &mut batch, index, c)) {
+        if let Err(error) = command.and_then(|c| plan(scratch, &mut batch, index, c)) {
             if scratch.revision() != prior.revision {
-                scratch = DocumentStore::scratch(&prior);
+                *scratch = DocumentStore::scratch(&prior);
                 if let Some(state) = state {
                     scratch.set_runtime_state(state.clone(), None);
                 }
@@ -1464,7 +1555,7 @@ fn plan_on(
     }
     let (mut new_ids, changed_layer_ids) = before.map_or_else(
         || (Vec::new(), Vec::new()),
-        |before| layer_delta(&before, &Doc::of(&scratch)),
+        |before| layer_delta(&before, &Doc::of(scratch)),
     );
     for id in other_ids {
         if !new_ids.contains(&id) {
@@ -1950,16 +2041,19 @@ fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()>
 /// <key>") of `layer` belongs to, and the key; None for any other property.
 fn effect_parameter(
     state: Option<&pm_kernel::state::StateSnapshot>,
-    layer: Option<Value>,
+    doc: &Doc,
+    layer_id: &str,
     path: &str,
 ) -> Option<(Value, String)> {
     let (effect, key) = path.split_once('.')?;
-    let layer = layer?;
-    let instance = layer["fx"]
-        .as_array()?
-        .iter()
-        .find(|fx| fx["id"] == effect)?;
-    let definition = definition(state, "effects", instance["type"].as_str()?).ok()?;
+    let layer = doc.layer_node(layer_id)?;
+    let fx = match layer.get("fx").map(Node::kind) {
+        Some(NodeKind::Array(fx)) => fx,
+        _ => return None,
+    };
+    let instance = fx.iter().find(|fx| text_of(fx.get("id")) == Some(effect))?;
+    let kind = text_of(instance.get("type"))?;
+    let definition = definition(state, "effects", kind).ok()?;
     Some((definition, key.to_owned()))
 }
 

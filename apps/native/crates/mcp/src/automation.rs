@@ -252,6 +252,7 @@ pub struct Automation {
     presence: Vec<mpsc::SyncSender<crate::presence::Presence>>,
     pub engine: Option<Arc<dyn EngineHook>>,
     pub surfaces: Option<Arc<dyn SurfaceHook>>,
+    pub services: Option<Arc<dyn crate::services::McpServices>>,
     /// Resolves a provider run's grant token (`--agent-run`) to its run id and
     /// MCP access. Only the app issues tokens.
     pub agent_grants: Option<AgentGrants>,
@@ -330,6 +331,7 @@ impl Automation {
             presence: Vec::new(),
             engine: None,
             surfaces: None,
+            services: None,
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
@@ -1787,6 +1789,7 @@ pub struct ActorAutomation {
     pub kernel: KernelHandle,
     pub engine: Option<Arc<dyn EngineHook>>,
     pub surfaces: Option<Arc<dyn SurfaceHook>>,
+    pub services: Option<Arc<dyn crate::services::McpServices>>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub export_child: Arc<dyn crate::services::ExportChild>,
 }
@@ -1796,6 +1799,7 @@ impl ActorAutomation {
             kernel,
             engine: None,
             surfaces: None,
+            services: None,
             media_registry: None,
             export_child: Arc::new(crate::services::NativeExportChild),
         }

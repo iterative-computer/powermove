@@ -1,0 +1,25 @@
+[package]
+name = "pm-mcp-bench"
+description = "Objective, real-execution benchmark suite for Powermove MCP capabilities, latency, wire efficiency, control surface, and streaming/guidance integrity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pm-agents = { path = "../agents" }
+pm-builtins = { path = "../builtins" }
+pm-design = { path = "../design" }
+pm-kernel = { path = "../kernel" }
+pm-mcp = { path = "../mcp" }
+pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-panel-agentpanel = { path = "../panel-agentpanel" }
+pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+pm-shell = { path = "../shell" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+
+[[bin]]
+name = "pm-mcp-bench"
+path = "src/main.rs"

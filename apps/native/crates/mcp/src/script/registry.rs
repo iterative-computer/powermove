@@ -94,6 +94,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
 
 /// The registry half of the declarations plus the data `pm.effects.list`,
 /// `pm.transitions.list` and `pm.presets.list` read at run time.
+#[derive(Clone)]
 pub struct Registry {
     pub declarations: String,
     pub data: Value,

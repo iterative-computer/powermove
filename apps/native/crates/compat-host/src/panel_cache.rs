@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, rc::Rc};
 
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SNAPSHOTS: usize = 12;
+const MAX_SNAPSHOTS: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PanelSnapshotKey {
@@ -159,19 +159,19 @@ mod tests {
     #[test]
     fn snapshot_cache_evicts_the_least_recently_used_image_at_both_limits() {
         let mut cache = PanelSnapshots::default();
-        for id in 0..12 {
+        for id in 0..MAX_SNAPSHOTS {
             cache.insert(key(id as u64 % 3, id), 1024, id);
         }
         assert_eq!(cache.get(&key(0, 0)).as_deref(), Some(&0));
-        cache.insert(key(0, 12), 1024, 12);
+        cache.insert(key(0, MAX_SNAPSHOTS), 1024, MAX_SNAPSHOTS);
         assert_eq!(cache.get(&key(1, 1)), None);
-        assert_eq!(cache.entries.len(), 12);
-        cache.insert(key(0, 13), MAX_SNAPSHOT_BYTES - 1024, 13);
+        assert_eq!(cache.entries.len(), MAX_SNAPSHOTS);
+        cache.insert(key(0, MAX_SNAPSHOTS + 1), MAX_SNAPSHOT_BYTES - 1024, MAX_SNAPSHOTS + 1);
         assert_eq!(cache.entries.len(), 2);
         assert_eq!(cache.bytes, MAX_SNAPSHOT_BYTES);
         assert_eq!(cache.get(&key(0, 0)), None);
-        cache.insert(key(1, 14), MAX_SNAPSHOT_BYTES + 1, 14);
-        assert_eq!(cache.get(&key(1, 14)), None);
+        cache.insert(key(1, MAX_SNAPSHOTS + 2), MAX_SNAPSHOT_BYTES + 1, MAX_SNAPSHOTS + 2);
+        assert_eq!(cache.get(&key(1, MAX_SNAPSHOTS + 2)), None);
     }
 
     #[test]

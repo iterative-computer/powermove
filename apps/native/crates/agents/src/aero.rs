@@ -287,10 +287,13 @@ fn describe(tool: &str) -> (&'static str, bool) {
     match tool {
         "script" => (SCRIPT, true),
         "look" => (
-            "Render real pixels: frames (the composition), panel (a live panel capture), effect_lab \
-             {effectId, parameterSets, backdrop} (each image comes back as a handle; args.view: true \
-             attaches them at once); view (args.images: handles) attaches stored images. Media samples, \
-             contact sheets, waveforms and transcripts are pm calls in a script.",
+            "Render real pixels: window (fast screenshot of the entire Powermove window), \
+             toolbar (top toolbar strip), home / recents / trash / store / editor (quick visual \
+             capture of those surfaces, restoring the active view automatically), panel (a live \
+             panel capture by panelId), frames (the composition), effect_lab {effectId, parameterSets, \
+             backdrop} (each image comes back as a handle; args.view: true attaches them at once); \
+             view (args.images: handles) attaches stored images. Media samples, contact sheets, \
+             waveforms and transcripts are pm calls in a script.",
             false,
         ),
         "export" => (
@@ -1565,6 +1568,7 @@ fn drive(
         if completed && let Some((message, next)) = pending.pop_front() {
             checkpoint_session(&mut runtime, &writer, deadline);
             text.clear();
+            trace(json!({"kind":"answer-end"}))?;
             tool_tx
                 .send(Work::Begin)
                 .map_err(|_| "Aero's tool worker stopped.")?;
@@ -1593,6 +1597,7 @@ fn drive(
                         text: "Checking and repairing the result…".into(),
                     })?;
                     text.clear();
+                    trace(json!({"kind":"answer-end"}))?;
                     answer_hook(question, HookAnswer::Continue(&prompt()))?;
                 } else {
                     // The core asks once more after the last continuation;
