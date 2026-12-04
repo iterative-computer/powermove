@@ -1755,6 +1755,54 @@
       return { ...measured, adjusted: true, reached: reached && ceilingMet, peakLimited: peakLimited && !reached, limiter, ceiling: { asked: ceiling, met: ceilingMet }, ...(note ? { note } : {}) };
     };
 
+    // House styles (w254): a caption style saved once for the person or the
+    // project (pm.presets.save); captions use it whenever no style is asked.
+    const CAPTION_KEYS = new Set(REG.captionStyleKeys ?? []);
+    const captionPresetIds = () => REG.presets.filter((p) => p.kind === "caption").map((p) => p.id);
+    const houseCaption = () => {
+      let h = null;
+      try { h = skillsCall({ op: "house", kind: "caption" }); } catch { return null; }
+      return h?.uses && h[h.uses] != null ? { style: h[h.uses], scope: h.uses } : null;
+    };
+    const checkCaptionStyle = (style, where) => {
+      if (typeof style === "string") {
+        if (!captionPresetIds().includes(style)) fail(`${where}: no caption preset "${style}". The presets: ${captionPresetIds().join(", ")}.`);
+        return style;
+      }
+      if (!isObj(style)) fail(`${where}: a caption preset id or a CaptionStyle object.`);
+      const bad = Object.keys(style).filter((k) => !CAPTION_KEYS.has(k));
+      if (bad.length) fail(`${where}: ${bad.join(", ")} ${bad.length === 1 ? "is not a caption style key" : "are not caption style keys"} (the CaptionStyle type lists them).`);
+      if (style.preset !== undefined && style.preset !== "custom") checkCaptionStyle(style.preset, where);
+      return { ...style };
+    };
+    const presetOf = (style) => (typeof style === "string" ? style : isObj(style) ? style.preset : undefined);
+    // A soft fade in and out of each cue (Cinematic): the captions layer's
+    // opacity, keyed per cue. Cues less than 0.12 s apart stay up between
+    // them. `fade` in seconds (at most a third of a cue); 0 clears it.
+    const CUE_FADE = { cinematic: 0.25 };
+    const fadeKey = (layerId) => `__caption_fade:${layerId}`;
+    const cueFades = async (layerId, fade) => {
+      const cap = strips().find((x) => x.id === layerId);
+      if (!cap) return null;
+      const had = safeStateGet(fadeKey(layerId));
+      if (!(fade > 0)) {
+        if (had) { await one({ type: "replace_keyframes", target: layerId, path: "opacity", keyframes: [{ time: 0, value: 100 }] }); safeStateSet(fadeKey(layerId), 0); }
+        return 0;
+      }
+      const cues = await pm.captions.cues(layerId);
+      const keys = [];
+      for (let i = 0; i < cues.length; i++) {
+        const c = cues[i], prev = cues[i - 1], next = cues[i + 1];
+        const f = Math.min(fade, (c.end - c.start) / 3);
+        if (!(prev && c.start - prev.end < 0.12)) keys.push({ time: c.start, value: 0 }, { time: c.start + f, value: 100 });
+        if (!(next && next.start - c.end < 0.12)) keys.push({ time: c.end - f, value: 100 }, { time: c.end, value: 0 });
+      }
+      const fixed = keys.map((k) => ({ time: Number(k.time.toFixed(4)), value: k.value })).filter((k, i, a) => i === 0 || k.time > a[i - 1].time + 1e-4);
+      await one({ type: "replace_keyframes", target: layerId, path: "opacity", keyframes: fixed.length ? fixed : [{ time: 0, value: 100 }] });
+      safeStateSet(fadeKey(layerId), fade);
+      return fade;
+    };
+
     // Captions over clips (transcribed) or the edit as it plays (fromEdit:
     // the media's kept dialogue read); never across a cut; clear of insets
     // in the footage unless avoidInsets: false.
@@ -1771,9 +1819,18 @@
       // A replace map asked for here is a correction of the words too: the
       // transcript and the dialogue reads spell them so from now on.
       if (isObj(o?.replace) && Object.keys(o.replace).length) safeStateSet(CORRECTIONS, { ...captionCorrections(), ...o.replace });
-      const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(Object.keys(replace).length ? { replace } : {}) });
+      // No style asked: the saved house style (the project's, else the
+      // person's), else the preset default.
+      const house = o?.style === undefined ? houseCaption() : null;
+      const look = o?.style ?? house?.style;
+      const preset = presetOf(look);
+      const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(preset && preset !== "custom" && captionPresetIds().includes(preset) ? { style: preset } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(Object.keys(replace).length ? { replace } : {}) });
       if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
       const layer = needId(r.layerId, "pm.captions.generate");
+      if (isObj(look)) {
+        const { preset: _p, ...over } = look;
+        if (Object.keys(over).length) await one({ type: "edit_captions", target: layer, op: "style", style: over });
+      }
       // A size asked for is the most the placement and the fit may use.
       if (typeof o?.size === "number" && o.size > 0) await one({ type: "edit_captions", target: layer, op: "style", style: { size: o.size } });
       const names = await consistentNames(layer);
@@ -1782,11 +1839,13 @@
       const placed = o?.avoidInsets === false ? null : (o?.band !== undefined || o?.lock) ? await placeBand(layer, { band: o.band, lock: o.lock }) : await captionsClearOf(layer, pictures);
       // Captions of the edit follow it (w238): cuts.adjust, restore and apply
       // re-flow them from the words that play, keeping hand edits.
-      if (o?.fromEdit) safeStateSet(captionsEditKey(), { layer, ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace === false ? { replace: false } : isObj(o?.replace) ? { replace: o.replace } : {}) });
+      const fade = typeof o?.fade === "number" ? Math.max(0, Math.min(1, o.fade)) : CUE_FADE[preset] ?? 0;
+      if (o?.fromEdit) safeStateSet(captionsEditKey(), { layer, ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace === false ? { replace: false } : isObj(o?.replace) ? { replace: o.replace } : {}), ...(fade > 0 ? { fade } : {}) });
       // Every cue's longest word fits the column, highlight and all, or the
       // captions come down until it does.
       const fit = await fitCaptions(layer).catch(() => null);
-      return { layer, cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0, ...(Object.keys(replace).length ? { replace } : {}), ...(names.length ? { names } : {}),
+      if (fade > 0) await cueFades(layer, fade);
+      return { layer, cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0, ...(house ? { house: house.scope } : {}), ...(fade > 0 ? { fade } : {}), ...(Object.keys(replace).length ? { replace } : {}), ...(names.length ? { names } : {}),
         ...(placed?.insets?.length ? { insets: placed.insets } : {}), ...(placed?.faces?.length ? { faces: placed.faces } : {}), ...(placed?.moved ? { moved: placed.moved } : {}), ...(placed?.placed ? { placed: placed.placed } : {}), ...(placed?.band ? { band: placed.band } : {}),
         ...(fit ? { fit } : {}), ...(placed?.note || fit?.note ? { note: [placed?.note, fit?.note].filter(Boolean).join(" ") } : {}) };
     };
@@ -1854,6 +1913,7 @@
       await consistentNames(rec.layer);
       const set = placementOf(rec.layer) ?? rec.set;
       const placed = isObj(set) ? await placeCuesByFace(rec.layer, set).catch(() => null) : null;
+      if (rec.fade > 0) await cueFades(rec.layer, rec.fade).catch(() => null);
       const after = fixes.length ? await pm.captions.cues(rec.layer) : fresh;
       const changed = after.length !== before.length || after.some((c, i) => cueKey(c.text) !== cueKey(before[i]?.text ?? "") || Math.abs(c.start - (before[i]?.start ?? -1)) > 1e-3);
       return { layer: rec.layer, reflowed: true, changed, cues: after.length, was: before.length, ...(kept.length ? { handEdits: kept } : {}),
@@ -6964,7 +7024,7 @@
                 } catch { /* reviewed again by pm.review */ }
               }
               // Placed for the whole set afterwards (one band, per-cue moves).
-              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}), avoidInsets: false });
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, ...(houseCaption() ? {} : { style: "pop" }), maxWords: 3, ...(o.captions ?? {}), avoidInsets: false });
               // Two voices (an interview) at one level before the mix is set.
               let voices = null;
               if (o.evenSpeakers !== false) {
@@ -7568,6 +7628,17 @@
       },
       presets: {
         list: (kind) => (kind ? REG.presets.filter((p) => p.kind === kind) : REG.presets),
+        saved: (kind = "caption") => {
+          const h = skillsCall({ op: "house", kind });
+          return { project: h.project ?? null, user: h.user ?? null, uses: h.uses ?? null };
+        },
+        save: (kind, style, o = {}) => {
+          if (kind !== "caption") fail(`pm.presets.save(kind, style): only "caption" house styles are saved, not "${kind}".`);
+          const scope = o?.scope ?? "user";
+          if (scope !== "user" && scope !== "project") fail(`pm.presets.save: scope is "user" or "project", not ${JSON.stringify(scope)}.`);
+          const r = skillsCall({ op: "saveHouse", kind, scope, style: style === null ? null : checkCaptionStyle(style, "pm.presets.save") });
+          return { kind, scope: r.scope, style: r.style ?? null };
+        },
       },
       text: {
         title: async (content, o = {}) => title(content, o),
@@ -7600,6 +7671,14 @@
         },
         style: async (layerId, style) => {
           await one({ type: "edit_captions", target: layerId, op: "style", style: typeof style === "string" ? { preset: style } : style });
+          // Cinematic fades each cue in and out; another look takes it off.
+          const preset = presetOf(style);
+          if (preset !== undefined) {
+            const fade = CUE_FADE[preset] ?? 0;
+            await cueFades(layerId, fade).catch(() => null);
+            const rec = safeStateGet(captionsEditKey());
+            if (isObj(rec) && rec.layer === layerId) safeStateSet(captionsEditKey(), { ...rec, fade });
+          }
           // A placed layer keeps its placement through a restyle (w242:
           // positions jumped after captions.style): the cue moves are made
           // again for the new band, from the same base.
@@ -7614,6 +7693,10 @@
           const fixes = e?.op === "update" && Array.isArray(e.cues) ? e.cues.filter((c) => typeof c?.text === "string" && c.id) : [];
           const before = fixes.length ? new Map((await pm.captions.cues(layerId)).map((c) => [c.id, c])) : new Map();
           await one({ type: "edit_captions", target: layerId, ...e });
+          // Faded cues (cinematic) fade on their new times after a merge,
+          // split, move or insert (w254 run: the fades stayed on the old ones).
+          const fade = safeStateGet(fadeKey(layerId));
+          if (fade > 0 && e?.op !== "update") await cueFades(layerId, fade).catch(() => null);
           const learned = {};
           for (const c of fixes) {
             const was = before.get(c.id);

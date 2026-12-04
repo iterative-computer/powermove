@@ -310,6 +310,10 @@ declare namespace pm {
   namespace presets {
     /** Caption style presets and easing presets, with what each looks like. */
     function list(kind?: "caption" | "ease"): PresetInfo[];
+    /** The saved house styles: the open project's, the person's, and which one captions use (`uses`: the project's wins). */
+    function saved(kind?: "caption"): HouseStyles;
+    /** Save a house style once, when the person asks for a lasting look ("always caption like this"): pm.captions.generate and reels.make use it whenever no style is asked for. `scope` "user" (default: all their projects) or "project" (this project only; it wins over theirs). null clears it. */
+    function save(kind: "caption", style: CaptionPreset | CaptionStyle | null, options?: { scope?: "user" | "project" }): HouseStyleSaved;
   }
 
   // #topic text
@@ -324,7 +328,7 @@ declare namespace pm {
 
   // #topic captions
   namespace captions {
-    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. No cue runs across a cut. Placed below the face and clear of insets, in the safe zone (`placed`, `band`), shrunk until every word fits with its highlight (`fit`); this run's corrections apply too (`replace: false` skips them); names keep one spelling. */
+    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). Without `style`, the saved house style (pm.presets.saved) is used, else classic. `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. No cue runs across a cut. Placed below the face and clear of insets, in the safe zone (`placed`, `band`), shrunk until every word fits with its highlight (`fit`); this run's corrections apply too (`replace: false` skips them); names keep one spelling. */
     function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
@@ -553,7 +557,7 @@ type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm
 type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
 /** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
 interface ColorEncoding { primaries: ColorPrimaries; transfer: ColorTransfer; matrix: "identity" | "bt709" | "bt601" | "bt2020Ncl" | "bt2020Cl"; range: "limited" | "full"; bitDepth: number; hdr: string | null; log: "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4" | null }
-/** One file, understood. Transcript times are source seconds; speakers aren't separated by on-device transcription (speaker is null). */
+/** One file, understood. Transcript times are source seconds. The transcript's segments carry no speaker (null); who says each word is in the dialogue read: pm.media.dialogue(asset, { compact: true }) words carry a speaker number with two voices or more. */
 /** pm.media.understand without `full`: what fits one script return. */
 interface UnderstandingCompact extends Omit<Understanding, "transcript" | "dialogue"> {
   transcript: { language: string | null; text: string; /** [start, end, text] per line; left out (with `more`) when the whole would not fit */ segments?: [Seconds, Seconds, string][]; more?: string } | null;
@@ -708,6 +712,8 @@ interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "c
 interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
 interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
+interface HouseStyles { project: CaptionPreset | CaptionStyle | null; user: CaptionPreset | CaptionStyle | null; uses: "project" | "user" | null }
+interface HouseStyleSaved { kind: "caption"; scope: "user" | "project"; style: CaptionPreset | CaptionStyle | null }
 /** A keyframe at a composition time (pm converts it to the layer's own time). */
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
@@ -991,14 +997,8 @@ interface TextPatch { text?: string; font?: string; weight?: number; size?: numb
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
-type CaptionEdit =
-  | { op: "replace" | "insert"; cues: readonly CueInput[] }
-  | { op: "update"; cues: readonly { id: CueId; start?: Seconds; end?: Seconds; text?: string }[] }
-  | { op: "delete" | "merge"; ids: readonly CueId[] }
-  | { op: "split"; id: CueId; at: Seconds }
-  | { op: "move"; by: Seconds; ids?: readonly CueId[] }
-  | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
-interface CaptionsResult { layer: LayerId; cues: number; /** Insets found in the footage (composition pixels). */ insets?: { x0: number; y0: number; x1: number; y1: number }[]; /** Faces found in the footage (composition pixels): captions keep clear of them too. */ faces?: { x0: number; y0: number; x1: number; y1: number }[]; /** Where the captions moved to keep clear of them (offsetY; maxLines, offsetX and maxWidth for one line or a column beside an inset; size when that needed it). */ moved?: { offsetY: number; maxLines?: number; offsetX?: number; maxWidth?: number; size?: number }; /** where the band went (below the face, …) and its top and bottom in pixels */ placed?: string; band?: [number, number]; /** the replace map applied (corrections from this run under those asked) */ replace?: { [heard: string]: string }; /** names made consistent */ names?: { from: string; to: string }[]; /** the size every cue fits at; shrunk when the longest word didn't fit */ fit?: { size: number; was?: number; column: number; shrunk: boolean; word?: string; note?: string };
+type CaptionEdit = | { op: "replace" | "insert"; cues: readonly CueInput[] } | { op: "update"; cues: readonly { id: CueId; start?: Seconds; end?: Seconds; text?: string }[] } | { op: "delete" | "merge"; ids: readonly CueId[] } | { op: "split"; id: CueId; at: Seconds } | { op: "move"; by: Seconds; ids?: readonly CueId[] } | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
+interface CaptionsResult { layer: LayerId; cues: number; /** whose saved house style was used (no style was asked for) */ house?: "project" | "user"; /** each cue's fade in and out, in seconds */ fade?: Seconds; /** Insets found in the footage (composition pixels). */ insets?: { x0: number; y0: number; x1: number; y1: number }[]; /** Faces found in the footage (composition pixels): captions keep clear of them too. */ faces?: { x0: number; y0: number; x1: number; y1: number }[]; /** Where the captions moved to keep clear of them (offsetY; maxLines, offsetX and maxWidth for one line or a column beside an inset; size when that needed it). */ moved?: { offsetY: number; maxLines?: number; offsetX?: number; maxWidth?: number; size?: number }; /** where the band went (below the face, …) and its top and bottom in pixels */ placed?: string; band?: [number, number]; /** the replace map applied (corrections from this run under those asked) */ replace?: { [heard: string]: string }; /** names made consistent */ names?: { from: string; to: string }[]; /** the size every cue fits at; shrunk when the longest word didn't fit */ fit?: { size: number; was?: number; column: number; shrunk: boolean; word?: string; note?: string };
   /** pm.reels.make: the one size every reel of the set shows its captions at (the smallest any fits at), and whether they share one band (`from` the reel whose band it is); `note` when no one band clears every reel's faces and insets. */
   shared?: { size: number; sameBand: boolean; from: string | null; /** seconds of the set's cues with a face or inset in the shared band (each moved), of all cue seconds */ covered?: number | null; of?: number; note?: string };
   /** pm.reels.make: cues that moved off the shared band while a face or inset was in it (`by` px, + down), and cues with no clear band (`over`). */
@@ -1018,7 +1018,7 @@ interface CaptionFit { fits: boolean; size: number; fitsAt: number; column: numb
 interface Listen { listen?: boolean }
 /** compact: one return's worth; cursor: the word index a page starts at (the last page's nextCursor). */
 interface DialogueOpts { compact?: true; cursor?: number }
-interface CaptionGen { style?: CaptionPreset; /** the size in px (the most placement and fit may use: they only shrink it) */ size?: number; maxWords?: number; /** heard → said; false skips this run's earlier corrections */ replace?: { [heard: string]: string } | false; fromEdit?: boolean; avoidInsets?: boolean; /** one steady band: "lower" (below the face, clear of insets; reels' default), "upper", or { y } (its top, px or a fraction of the height) */ band?: CaptionBand; /** every cue stays in the band (no cue moves off a face); word highlighting stays */ lock?: boolean }
+interface CaptionGen { style?: CaptionPreset; /** the size in px (the most placement and fit may use: they only shrink it) */ size?: number; maxWords?: number; /** heard → said; false skips this run's earlier corrections */ replace?: { [heard: string]: string } | false; fromEdit?: boolean; avoidInsets?: boolean; /** one steady band: "lower" (below the face, clear of insets; reels' default), "upper", or { y } (its top, px or a fraction of the height) */ band?: CaptionBand; /** every cue stays in the band (no cue moves off a face); word highlighting stays */ lock?: boolean; /** a soft fade in and out of each cue, in seconds (cinematic: 0.25 unless given; 0: none) */ fade?: Seconds }
 type CaptionBand = "lower" | "upper" | { y: number };
 interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[] }
 /** A range rippleDelete takes out, with its cut's kind and reason. */

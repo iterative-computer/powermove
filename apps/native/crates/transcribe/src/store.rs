@@ -93,9 +93,53 @@ pub fn catalog_with_aligner() -> Vec<Model> {
     models.push(aligner());
     models
 }
-/// Where the cloud choice is kept, beside main's `settings.json`.
+/// Where the Cloud | Local choice is kept, beside main's `settings.json`.
 const CLOUD_FILE: &str = "cloud.json";
+/// The person's own ElevenLabs key (Settings › Transcription › Advanced).
 const CLOUD_PROVIDER: &str = "elevenlabs-scribe-v3";
+const POWERMOVE_PROVIDER: &str = "powermove";
+const LOCAL_PROVIDER: &str = "local";
+/// Where transcription runs, as the person chose it. Unset, it follows the
+/// plan: Powermove Cloud on Aerolite, this Mac on Free.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Unset,
+    /// The models on this Mac.
+    Local,
+    /// Powermove Cloud, on the account's Aerolite credits.
+    Powermove,
+    /// ElevenLabs with the person's own key.
+    Byo,
+}
+impl Source {
+    fn provider(self) -> Option<&'static str> {
+        match self {
+            Self::Unset => None,
+            Self::Local => Some(LOCAL_PROVIDER),
+            Self::Powermove => Some(POWERMOVE_PROVIDER),
+            Self::Byo => Some(CLOUD_PROVIDER),
+        }
+    }
+    fn of(provider: &str) -> Self {
+        match provider {
+            CLOUD_PROVIDER => Self::Byo,
+            POWERMOVE_PROVIDER => Self::Powermove,
+            LOCAL_PROVIDER => Self::Local,
+            _ => Self::Unset,
+        }
+    }
+    /// The Cloud | Local choice this source shows as (`cloud` or `local`),
+    /// with `aerolite` deciding an unset one.
+    pub fn segment(self, aerolite: bool) -> &'static str {
+        match self {
+            Self::Powermove | Self::Byo => "cloud",
+            Self::Local => "local",
+            Self::Unset if aerolite => "cloud",
+            Self::Unset => "local",
+        }
+    }
+}
 /// Headroom kept free on the disk after a model lands.
 const DISK_HEADROOM: u64 = 256 * 1024 * 1024;
 const CANCELLED: &str = "The download was cancelled.";
@@ -152,8 +196,8 @@ struct State {
     /// a look is under way).
     scanned: Option<Instant>,
     scanning: bool,
-    /// Cloud transcription is on (`cloud.json`); off unless the person turns it on.
-    cloud: bool,
+    /// Where transcription runs (`cloud.json`); unset until the person picks.
+    source: Source,
 }
 /// How long a look at the other apps' folders stands before `status` looks again.
 const RESCAN: Duration = Duration::from_secs(20);
@@ -209,10 +253,11 @@ impl Store {
             Err(e) => return Err(unopened(e)),
         };
         let mut state = store.state.lock().unwrap();
-        state.cloud = std::fs::read(root.join(CLOUD_FILE))
+        state.source = std::fs::read(root.join(CLOUD_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|v| v["provider"] == CLOUD_PROVIDER);
+            .and_then(|v| v["provider"].as_str().map(Source::of))
+            .unwrap_or_default();
         state.active = settings["activeModelId"].as_str().map(str::to_owned);
         state.chosen = settings["activeModelChosen"] == true;
         if let Some(language) = settings["language"].as_str().filter(|l| valid_language(l)) {
@@ -425,7 +470,8 @@ impl Store {
         let active = state.active.clone().filter(|id| state.ready.contains(id));
         let chosen = active.is_some() && state.chosen;
         let mut status = json!({"models":models,"activeModelId":active,"activeModelChosen":chosen,"available":true,"language":state.language,
-            "transcribeOnImport":state.on_import,"storageBytes":storage,"cloud":state.cloud});
+            "transcribeOnImport":state.on_import,"storageBytes":storage,"cloud":state.source == Source::Byo,
+            "source":state.source.provider()});
         if let Some(error) = &state.settings_error {
             status["settingsError"] = json!(error);
         }
@@ -474,25 +520,34 @@ impl Store {
             .iter()
             .any(|m| m.is_aligner() && state.downloads.contains_key(&m.id))
     }
-    /// Whether transcription goes to the cloud provider (with the person's key).
+    /// Whether transcription goes to ElevenLabs with the person's own key.
     pub fn cloud(&self) -> bool {
-        self.state.lock().unwrap().cloud
+        self.source() == Source::Byo
     }
-    /// Turns cloud transcription on or off; saved before it shows.
+    /// Turns the person's own ElevenLabs key on or off; off leaves the
+    /// choice unset (it follows the plan again). Saved before it shows.
     pub fn set_cloud(&self, on: bool) -> Result<(), String> {
+        self.set_source(if on { Source::Byo } else { Source::Unset })
+    }
+    /// Where transcription runs, as chosen.
+    pub fn source(&self) -> Source {
+        self.state.lock().unwrap().source
+    }
+    /// Saves where transcription runs (`Unset` forgets the choice).
+    pub fn set_source(&self, source: Source) -> Result<(), String> {
         let unsaved = |e: std::io::Error| format!("The cloud setting couldn’t be saved: {e}");
         let file = self.root.join(CLOUD_FILE);
-        if on {
-            std::fs::create_dir_all(&self.root).map_err(unsaved)?;
-            std::fs::write(&file, format!("{}\n", json!({"provider": CLOUD_PROVIDER})))
-                .map_err(unsaved)?;
-        } else {
-            match std::fs::remove_file(&file) {
+        match source.provider() {
+            Some(provider) => {
+                std::fs::create_dir_all(&self.root).map_err(unsaved)?;
+                std::fs::write(&file, format!("{}\n", json!({"provider": provider}))).map_err(unsaved)?;
+            }
+            None => match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(unsaved(e)),
                 _ => {}
-            }
+            },
         }
-        self.state.lock().unwrap().cloud = on;
+        self.state.lock().unwrap().source = source;
         (self.changed)();
         Ok(())
     }
@@ -1253,6 +1308,26 @@ mod tests {
         assert!(again.cloud());
         again.set_cloud(false).unwrap();
         assert!(!Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap().cloud());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn the_cloud_or_local_choice_is_kept_and_unset_follows_the_plan() {
+        let root = scratch("source");
+        let store = Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap();
+        assert_eq!(store.source(), Source::Unset);
+        assert_eq!(store.status()["source"], Value::Null);
+        assert_eq!((Source::Unset.segment(true), Source::Unset.segment(false)), ("cloud", "local"));
+        store.set_source(Source::Local).unwrap();
+        assert_eq!(Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap().source(), Source::Local);
+        assert_eq!(Source::Local.segment(true), "local");
+        store.set_source(Source::Powermove).unwrap();
+        let again = Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap();
+        assert_eq!(again.source(), Source::Powermove);
+        assert!(!again.cloud(), "Powermove Cloud is not the person's own key");
+        assert_eq!(again.status()["source"], "powermove");
+        assert_eq!(Source::Byo.segment(false), "cloud");
+        again.set_source(Source::Unset).unwrap();
+        assert!(!root.join("models").join(CLOUD_FILE).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

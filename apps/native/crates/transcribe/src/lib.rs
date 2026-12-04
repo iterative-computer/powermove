@@ -6,6 +6,7 @@ pub mod align;
 pub mod cloud;
 pub mod found;
 pub mod ear;
+pub mod flac;
 pub mod listen;
 pub mod locate;
 pub mod music;

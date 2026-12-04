@@ -39,6 +39,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'),
     OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
     AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
+    ELEVENLABS_API_KEY: 'simulator-elevenlabs', ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,
   };
   deliver = async (payload, signature) => (await app.request('/v2/stripe/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': signature }, body: payload }, env)).status;
   const user = await seedSession(data, env, email);

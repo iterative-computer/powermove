@@ -5,47 +5,52 @@ description: First cut of talking footage: take out fillers, false starts, retak
 
 # Dialogue pass
 
-Keep what the speaker meant and the order they said it in. The edit must look and sound like a person made it, not only be correct: tighten hides the jump cuts it makes and paces the joins like the speech (below). Music, grading, captions and creative transitions wait for their own request.
+Good looks like this: the speaker's meaning and order are kept, every sentence is whole, no word is clipped, and each join sounds and looks like a person cut it. Music, grading and captions wait for their own request.
 
 ## Rough cut
 For a dead-space rough cut ("cut out the dead space", nothing else), make one call: `pm.timeline.roughCut(clip)`. It brings every pause of 0.5 s or more down to the natural air at the words, keeps programme whole, leaves plain cuts and hears only the joins near speech. Check the result's summary and you're done. No review frames, and no export unless the person asks. Fillers and restarts are the full pass below.
 
-## Read first
-- `pm.media.dialogue(asset, { compact: true })` is the first read, sized to fit one return: words as `[i, text, start, end]`, sentences as `lines`, and gaps, fillers, restarts and cues by word index. A long clip's words come in pages, each with its own lines, gaps, fillers, restarts and cues: read the next with `{ compact: true, cursor: nextCursor }`. A gap tuple's first index is the word it follows (`afterWord`). Spelling fixes (`pm.captions.edit`, a captions `replace`) spell the words in every read and in `pm.timeline.transcript()`; indices never change. `pm.media.words(asset, { dialogue: true, start, end })` reads a span, each tuple with its index first. `pm.media.understand(asset, { dialogue: true, full: true })` has the full read (without `full` it is compact: the transcript as lines, restarts and fillers by word index, counts): words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. Sound in a gap is a missed word or a laugh (review), or the programme (below).
-- Read the whole transcript before cutting. A retake can sit a minute after the first try.
+## Read
+- Start with `pm.media.dialogue(asset, { compact: true })`. It gives words as `[i, text, start, end]`, sentences as `lines`, and `gaps`, `fillers` and `restarts` by word index. A long clip comes in pages: pass `cursor: nextCursor`.
+- Read the whole transcript before you cut. A retake can come a minute after the first try.
+- Cut by word index, never by guessed seconds.
 
 ## What goes
-- **Restarts and retakes.** When a line is started again, cut the first try and keep the last complete one, with any lead-in word the keeper lacks ("so", "and yes"). A restart needn't repeat the words: "these things, that all science…" drops "these things". When a speaker corrects themselves ("wait, actually"), cut the wrong line together with the moment of noticing. Keep a mistake only when it is part of the story. A stumble said in one breath ("that that", "and and", "what I, what I") has no quiet to cut in: name the first saying as the cut and the gate joins it on the repeated word when the two deliveries match on their sound (the range comes back with `sameWord`; the dialogue read's retake groups say which are `capable`). When they don't match it is held with the measurement (`sameWord.r`): leave it, or cut exactly where you choose. Name the first saying as a retake (or kind "restart") and tighten tries the other ways to cut it for you, in order, each through the gate and then by ear: cut the first saying; cut the second's repeat instead and keep the first when the first is clean ("I actually … I read now" → "I actually read now", which keeps "actually"); the whole false start back to where its phrase begins; or the deepest point between the sayings. A way that keeps every word goes first. The range says which won and why the others didn't (`restart`); only when none places safely and sounds clean is the restart held, with each way and its verdict in review (`alternatives`). The dialogue read's retake groups list the same ways in advance (`candidates`), with the same letters. A filler or aside you cut next to a restart stays its own cut, and the restart keeps its ways to cut. Lock words no cut may take with `keep: [wordIdx…]` (on tighten or on a cut). Held cuts stay in the project until you settle (`pm.cuts.apply`) or dismiss (`pm.cuts.dismiss`) them: `pm.cuts.held()` lists them with their options, so you needn't keep tighten's whole return. Listening's verdicts are steady (the same audio gives the same verdict) and a word the speech model hears is not called clipped on the letter fits alone (`unsure`). Where voices overlap the dialogue read marks the words (`overlapped`) and a cut edge there says so (`overlap`); correct who says what with `pm.media.assignSpeaker(asset, [from, to], speaker)`.
-- **Stumbles.** In "that that changes", cut the first "that": the join lands where the speaker broke off. Keep doubled words the sentence needs ("checked in in Boston") and repetition used for emphasis.
-- **Fillers.** Cut "um", "uh", "er", and "like"/"you know" used as filler, when the line plays better without them. Keep one that carries hesitation the moment needs. The read's fillers sit where they sound: one the aligner timed where nothing sounds is moved onto its held hum (`relocated`), and a hesitation the speech model wrote as a word ("and uh follow" read "and I'll follow") is listed by its word index (`"sound, written as a word"`): cut that index like any filler. A hesitation the transcript dropped altogether, heard among the speech as a level, voiced hum, is put into the words as "uh" (`"sound, not written"`): cut its index the same way. `pm.media.locate(asset, word)` says where any word sounds, how sure, and whether it runs into the words either side with a boundary by sound.
-- **Asides and crew talk.** Muttered self-talk, "is it recording?", "let me do that again" go, with the wait around them. A line said to the viewer at full voice stays.
-- **Noises between lines.** Breaths, sighs, lip smacks, coughs and throat-clears beside a join go with the gap.
+- **Restarts and retakes.** Cut the earlier tries and keep the last complete one, with any lead-in word it lacks. A self-correction ("wait, actually") goes with the wrong line. Keep a mistake that is part of the story.
+- **Stumbles.** In "that that changes", cut the first "that". Keep doubles the sentence needs ("checked in in Boston") and repetition for emphasis.
+- **Fillers.** Cut "um", "uh", "er", and "like" or "you know" used as filler. Keep one only when the hesitation carries the moment. The read also lists hesitations the transcript missed: cut those indices too.
+- **Asides and crew talk.** "Is it recording?", "let me do that again" and muttered self-talk go, with the wait around them.
+- **Noises at a join.** Breaths, sighs, lip smacks and coughs go with the gap.
+- **Unsure?** A repeat that may be deliberate gets `check: "unsure"`, so it lands in review. A taste call gets `check: "creative"`.
 
-## Pacing (numbers to aim for, never one length everywhere)
-- Inside a sentence: about 0.10 s word to word; less mid-thought, a little more where a clause ends.
-- Between sentences: about 0.12–0.18 s; more after a line that lands (a question, the end of a point, a laugh), and a breath before a new thought.
-- Tighten does this by default (`rhythm: "natural"`): each join's air comes from its context and from where that pause sat among the speaker's own pauses, so the rhythm keeps their shape, just tighter; each range says what it left and why (`leave`, `paced`). Passing `leave` numbers (or `rhythm: "even"`) gives every join the same air: only for a deliberately even read.
-- A pause of about 1 s or more with nothing happening is dead air: bring it down to the beat. Keep a longer pause only where it earns it (a beat before a reveal, a laugh, a result appearing on screen).
-- The speaker's own short pauses (under about 0.3 s) are how they talk: leave them.
-- Programme is not dead air: cards, music, cutaways and fades (`pm.media.structure`) stay whole with their transitions; only the air beside them goes (`protected`). `protect: [[s, e]]` keeps more, `protect: false` cuts through; a leave over 2 s is allowed there.
-- Leave about 0.05 s of room tone after the last kept word and 0.05 s before the next, so no word is clipped.
-- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Tighten folds one for you (`minPiece: 1`, the default): the pause trim beside it stays out, so the piece joins its neighbour; with no pause to keep and no word worth keeping in it (a stranded "Like"), it goes with the cut beside it (`folded` lists both).
-- A breath at a join goes whole or stays whole, never half (`breaths: "take"`, the default; `"keep"` for a slower read).
+## Pacing
+- About 0.10 s inside a sentence and 0.12–0.18 s between sentences. Leave more after a line that lands, and a breath before a new thought.
+- A pause of about 1 s with nothing happening is dead air. Keep a longer one only where it earns it: a reveal, a laugh.
+- Pauses under about 0.3 s are how the speaker talks. Leave them.
+- Music, title cards, cutaways and fades are programme, not dead air. Tighten keeps them whole.
 
 ## How
-- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { cuts, deadAir: 0.3, joined: "take" })`. `joined: "take"` cuts a filler said in one breath with a disposable word beside it ("like um") together with that word, which has no quiet of its own to cut against (`joinedTaken` lists them). A conjunction (but, and, so, or, because) carries the sentence and stays (`joinedKept`): name it in a cut only when the line reads without it. It reads the dialogue words itself (the same indices and edges as `dialogue.words`). Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); every pause of `deadAir` or more comes down to `leave` on its own (the pacing above), and `pauses: [{ after, leave }]` keeps a beat that earns it. - Joins: every join where the face or picture jumps is hidden per join, from the faces and picture either side (`joins`: `did` and `why` for each): a gentle punch-in framed on the face (112%, alternating in and out) where the jump shows; a 2–4 frame dissolve where the framing is static and the head barely moves, or where a punch would leave a framing under about 1.2 s; nothing where the jump is invisible or lands under a cutaway (an inset, b-roll). The person can say "no punch-ins" (`punchIn: false`: dissolves only) or "just cuts" (`jumpCuts: false`). Tell them what each join got.
-- Sound at the joins: a piece whose voice sits 4 dB or more off the rest, with a step at its join, is evened with clip gain (at most 6 dB); a room-tone or tone step at a join is bridged with a 2-frame crossfade of the clip's own air (`sound`). `pm.review()`'s joins say `roomJumpDb` and `toneJumpDb` too.
-- Cuts that meet (an aside, then a retake, then a filler) become one join; each keeps its own kind and reason (`parts`).
-- A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays. A group with `confidence: "low"` is a repeat that may be deliberate (a clarification, emphasis): read the sentence and cut it only if it is a stumble, with `check: "unsure"`.
-- When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
-- Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
-- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now) and `options`: cut exactly at the lowest point between the words (`now`, with its dB), or take the word the filler runs into too (`cut`, e.g. "but um" when "but" is disposable). Keeping that word (`keeps`, crossfaded) is offered only where the sound changes between them (`boundary`: a dip, or the voice turning into a hiss); "but um", "for like" and "and uh" run straight together, so there it isn't. `pm.cuts.apply` listens to every join it makes (`heard`; `left:<word>` means a word the cut removes still plays) and puts a crossfaded cut back when it isn't clean. Settle each one, or leave it and say so. A cut that still plays a word it named says so (`keptWords`, and whether it sounds at all: a word timed onto its neighbour's quiet tail plays nothing). An option with no clean edge isn't offered: the review says so plainly.
-- Read your result as heard: `pm.timeline.transcript()` gives the edit's words in playback order.
-- A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way. To take out a stretch exactly and close up, `pm.timeline.rippleDelete({ start, end, kind, reason })`; the composition shortens with it. Don't rebuild cuts from split, remove and move.
+One call, by word index:
+```ts
+const r = await pm.timeline.tighten(clip, {
+  cuts: [
+    { from: 12, to: 12, kind: "filler", reason: "um" },
+    { from: 40, to: 52, kind: "retake", reason: "restarted the line" },
+  ],
+  deadAir: 0.3, joined: "take",
+});
+```
+- Each cut names `from` and `to` (inclusive), a `kind` (filler, retake, aside) and a one-line `reason`. A retake gets other ways to cut tried for you.
+- Pass `deadAir: 0.3` so every pause between thoughts is paced; on its own, tighten trims only pauses of 1 s or more. The natural `rhythm` follows the speaker's own pauses. Pass `leave` only for a deliberately even read.
+- `pauses: [{ after, leave }]` keeps a beat that earns it. `keep` locks words no cut may take.
+- Tighten hides each jump cut (a punch-in on the face, a short dissolve, or nothing) and evens level steps at the joins. `punchIn: false` means no punch-ins; `jumpCuts: false` means plain cuts. Tell the person what each join got (`joins`).
+- A cut tighten can't place cleanly is held, with options. List them with `pm.cuts.held()`. Settle one with `pm.cuts.apply(option)`, all with `pm.cuts.settle()`, or leave one as it plays with `pm.cuts.dismiss(id)`.
+- A sound no word explains is cut in seconds: `pm.timeline.cut(clip, ranges)`. Never rebuild cuts from split, remove and move.
 
 ## Check
-- `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.
-- Read the transcript of the result: every sentence whole, no stray word, questions still meet their answers.
-- `pm.look.frames` at a few joins; listen to any join you doubt.
-- Finish with `pm.review({ listen: true })` and fix any clipped or doubled joins: it renders each join, hears it again and says which word sounds clipped, doubled or garbled. Each join's `listen.verdict` is one verdict from every judge (the ear, a second ear, the levels and the words; `judges.agree` says whether they did). Its first frame per heard join is a join card (levels, the edge, the words and what was heard); `pm.look.join(cutId)` draws one for any join. Nudge one cut's edge with `pm.cuts.adjust(id, { outEdge, inEdge, leave })`, or put it at a source time with `outAt`/`inAt` (`snap: "dip"` takes the lowest level within 0.06 s); cuts land on whole frames and `onFrames` says where (no restore and redo); after a fix, `pm.review({ joins: [cutId] })` hears just those joins again (under a second). A held cut's options (`pm.cuts.held()`) are read against the edit as it is now, and `pm.cuts.apply(option)` cuts what still plays of it. `pm.timeline.toComposition(sourceTime)` and `toSource(time)` map times through the cuts.
-- Report: seconds removed, cuts by kind, the longest pause left and why.
+- Read `pm.timeline.transcript()`: every sentence whole, no stray word, every question still meets its answer.
+- Run `pm.review({ listen: true })`: no cut inside a word, no clipped or doubled join, no flash frame.
+- Fix a join with `pm.cuts.adjust(id, { outEdge, inEdge, leave })`, then `pm.review({ joins: [id] })` hears just that join again.
+- `pm.look.join(id)` draws one join. Look at a few with `pm.look.frames`.
+- The person can put any cut back: `pm.cuts.list()`, `pm.cuts.restore(id)`.
+- Report the seconds removed, the cuts by kind, and the longest pause left and why.

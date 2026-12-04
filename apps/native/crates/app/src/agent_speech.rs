@@ -412,9 +412,7 @@ impl AgentSpeech {
             })
     }
     fn ready(words: bool) -> bool {
-        transcription::store()
-            .and_then(|s| s.model_for(words))
-            .is_some()
+        transcription::can_transcribe(words)
     }
     /// The transcription job of `path`'s source `start`–`end`: one already
     /// asked for with the same file, span, language and model, else a new

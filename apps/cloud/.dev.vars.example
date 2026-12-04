@@ -33,6 +33,9 @@ OPENAI_API_KEY=local-simulator
 ANTHROPIC_API_KEY=local-simulator
 AERO_OPENAI_BASE_URL=http://localhost:4010/openai/v1
 AERO_ANTHROPIC_BASE_URL=http://localhost:4010/anthropic/v1
+# Powermove Cloud transcription against the simulator's Scribe stand-in.
+ELEVENLABS_API_KEY=local-simulator
+ELEVENLABS_BASE_URL=http://localhost:4010/elevenlabs
 
 # What Aero costs. A development fixture (test/fixtures/pricing.json) with a FAKE credit unit (1 credit = $0.001);
 # production's real one lives only in the AERO_PRICING Worker secret.

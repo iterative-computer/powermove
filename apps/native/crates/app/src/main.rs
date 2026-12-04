@@ -537,6 +537,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
         transcription::install(&profile);
+        cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }

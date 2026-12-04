@@ -72,6 +72,9 @@ pub struct WelcomeView {
     list_scroll: ScrollHandle,
     /// Tab's stops on the tiles (`Frame::tiles`), in order.
     tile_focus: Vec<FocusHandle>,
+    /// The segmented control over the choices, with the option ids it was
+    /// made for.
+    segmented: Option<(Vec<String>, Entity<NativeControl>)>,
 }
 impl WelcomeView {
     pub fn set_extension_slot(&mut self, render: ExtensionSlot, cx: &mut Context<Self>) {
@@ -114,6 +117,7 @@ impl WelcomeView {
             shake: (0, 0.),
             list_scroll: ScrollHandle::new(),
             tile_focus: vec![],
+            segmented: None,
         }
     }
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
@@ -641,6 +645,97 @@ impl WelcomeView {
     /// button (Connect, Download) or what the row says of itself. A list of
     /// plain options marks the chosen one with the accent's check, nothing
     /// else; a list with buttons (the agents) has no check.
+    /// The kit's glass segmented control (Home's Grid | List), the column's
+    /// width; a pick sends `segment:<id>`. Headless, the same capsules drawn.
+    fn segments(
+        &mut self,
+        segments: &welcome::Segments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ids: Vec<String> = segments.options.iter().map(|(id, _)| id.clone()).collect();
+        let index = ids.iter().position(|id| *id == segments.chosen).unwrap_or(0);
+        if !crate::text::available(window) {
+            let t = &self.tokens;
+            return div()
+                .id("welcome-segments")
+                .role(Role::RadioGroup)
+                .aria_label(segments.label.clone())
+                .flex()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded_full()
+                .bg(rgba(alpha(t.colors.text, ink().well)))
+                .children(segments.options.iter().enumerate().map(|(i, (id, label))| {
+                    let action = format!("segment:{id}");
+                    div()
+                        .id(SharedString::from(format!("segment-{id}")))
+                        .role(Role::RadioButton)
+                        .aria_selected(i == index)
+                        .flex_1()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .when(i == index, |d| d.bg(rgba(alpha(t.colors.text, ink().edge))))
+                        .text_size(px(ts().sm))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.colors.text))
+                        .child(label.clone())
+                        .on_click(cx.listener(move |v, _, _, cx| v.act(&action, cx)))
+                }))
+                .into_any_element();
+        }
+        let value = serde_json::json!(index);
+        if let Some((made_for, control)) = &self.segmented
+            && *made_for == ids
+        {
+            control.update(cx, |c, cx| c.update(&value, &[], false, cx));
+            return control.clone().into_any_element();
+        }
+        let tokens = self.tokens.clone();
+        let options: Vec<serde_json::Value> = segments
+            .options
+            .iter()
+            .map(|(_, label)| serde_json::json!({ "label": label }))
+            .collect();
+        let control = cx.new(|cx| {
+            let mut control = NativeControl::new(
+                ControlSpec {
+                    kind: Kind::Segmented,
+                    label: &segments.label,
+                    identifier: "welcome-segments",
+                    value: &value,
+                    options,
+                    disabled: false,
+                    default: false,
+                    destructive: false,
+                    inline: false,
+                    quiet: false,
+                    pull: false,
+                    tint: None,
+                    symbol: None,
+                    glass: true,
+                    well: false,
+                },
+                &tokens,
+                window,
+                cx,
+            );
+            control.set_build_snapshot(self.snapshot.map(crate::stage::snapshot_build));
+            control
+        });
+        let chosen = ids.clone();
+        cx.subscribe(&control, move |v: &mut Self, _, value: &serde_json::Value, cx| {
+            if let Some(id) = value.as_u64().and_then(|i| chosen.get(i as usize)) {
+                v.act(&format!("segment:{id}"), cx);
+            }
+        })
+        .detach();
+        self.segmented = Some((ids, control.clone()));
+        control.into_any_element()
+    }
     fn choice_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tokens.clone();
         let c = &t.colors;
@@ -745,7 +840,9 @@ impl WelcomeView {
             let pill = choice
                 .pill
                 .clone()
+                .filter(|_| !choice.disabled)
                 .map(|label| self.pill(&format!("pill:{}", choice.id), &label, window, cx));
+            let quiet = choice.disabled;
             // A tag with a detail beside it (a speech model) sits after the
             // name, smaller, so the row keeps two lines: the name, then the
             // detail on one line. A tag alone (Powermove's agent) stands in
@@ -805,7 +902,9 @@ impl WelcomeView {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .hover_style(|s| s.bg(rgba(alpha(c.text, ink().wash))))
+                .aria_disabled(quiet)
+                .when(!quiet, |d| d.hover_style(|s| s.bg(rgba(alpha(c.text, ink().wash)))))
+                .when(quiet, |d| d.opacity(0.5))
                 .children(mark)
                 .child(
                     div()
@@ -860,7 +959,9 @@ impl WelcomeView {
                         window,
                     ))
                 })
-                .on_click(cx.listener(move |v, _, _, cx| v.act(&format!("choose:{id}"), cx)));
+                .when(!quiet, |d| {
+                    d.on_click(cx.listener(move |v, _, _, cx| v.act(&format!("choose:{id}"), cx)))
+                });
             group = group.child(row);
         }
         group.into_any_element()
@@ -1126,6 +1227,11 @@ impl WelcomeView {
         }
         if !frame.steps.is_empty() {
             controls = controls.child(self.steps(&kit, sliding.then(|| self.time())));
+        }
+        if let Some(segments) = &frame.segments {
+            // Centred in the column, as the title and the line over it.
+            let control = self.segments(segments, window, cx);
+            controls = controls.child(div().w_full().flex().justify_center().child(control));
         }
         if !frame.choices.is_empty() {
             controls = controls.child(if frame.tiles {

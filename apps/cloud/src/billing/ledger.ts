@@ -85,6 +85,9 @@ export interface BillingState {
       paid plan, and not paused); and `paused` while a payment of it is refunded or disputed and a teammate hasn't
       resolved it. */
   extra: { remaining: number; usable: boolean; paused: boolean };
+  /** This period's plan credits used, by what used them (one pool): inference (its spend in whole credits, rounded
+      up) and transcription (the rest of `credits.used`, so the two add up to it). */
+  usage: { inference: number; transcription: number };
 }
 
 const day = (date: Date) => date.toISOString().slice(0, 10);
@@ -97,7 +100,7 @@ export async function billingState(db: Db, userId: string, unit: number | null, 
   const extraLeft = unit === null ? 0 : Math.max(0, Math.floor((await extraBalance(db, userId, unit)).remainingNano / unit));
   const paused = await extraPaused(db, userId);
   if (!sub || !status || status === 'canceled' || !isPlanId(sub.plan)) {
-    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused } };
+    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };
   }
   const plan = planById(sub.plan);
   const period = { start: sub.currentPeriodStart, end: sub.currentPeriodEnd };
@@ -105,8 +108,10 @@ export async function billingState(db: Db, userId: string, unit: number | null, 
   const rows = await db.select({
     date: sql<string>`to_char(${creditLedger.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`,
     nano: sql<string>`sum(${planSpent})`,
+    transcription: sql<string>`coalesce(sum(${planSpent}) filter (where ${creditLedger.model} like 'transcribe/%'), 0)`,
   }).from(creditLedger).where(and(eq(creditLedger.userId, userId), inPeriod(period)))
     .groupBy(sql`1`);
+  const transcriptionNano = rows.reduce((sum, row) => sum + Number(row.transcription), 0);
   const byDay = new Map(rows.map(row => [row.date, Number(row.nano)]));
   // Each day shows the whole plan credits its spending crossed (the running total's rounded-up credits, day over
   // day), so the days add up to `used` exactly. Extra usage isn't in this month's chart.
@@ -119,15 +124,20 @@ export async function billingState(db: Db, userId: string, unit: number | null, 
     daily.push({ date: day(cursor), credits: upTo - shown });
     shown = upTo;
   }
+  const credits = balance && unit !== null ? displayCredits(balance, unit) : { included: 0, used: 0, remaining: 0 };
+  // Inference keeps its whole credits as before; transcription shows the rest of `used`.
+  const inferenceNano = rows.reduce((sum, row) => sum + Number(row.nano), 0) - transcriptionNano;
+  const transcription = unit === null ? 0 : credits.used - Math.min(credits.used, Math.ceil(inferenceNano / unit));
   return {
     plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents, interval: 'month' },
     status,
     cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
-    credits: balance && unit !== null ? displayCredits(balance, unit) : { included: 0, used: 0, remaining: 0 },
+    credits,
     period: { start: period.start.toISOString(), end: period.end.toISOString() },
     daily,
     plans,
     extra: { remaining: extraLeft, usable: status === 'active' && !paused && await periodPaid(db, userId, period), paused },
+    usage: { inference: credits.used - transcription, transcription },
   };
 }
 

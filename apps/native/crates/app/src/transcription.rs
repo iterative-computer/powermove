@@ -7,7 +7,7 @@
 use pm_transcribe::{
     pipeline::{self, Audio, Recognizer, Segment, Timing},
     runtime::{Model, RunResult, Runtime},
-    store::{Store, catalog_with_aligner},
+    store::{Source, Store, catalog_with_aligner},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -439,8 +439,17 @@ pub struct Resolved {
     setting: String,
     /// The aligner re-times this model's words (it is downloaded).
     pub aligner: Option<PathBuf>,
-    /// The person's ElevenLabs key: the request goes to the cloud.
-    cloud_key: Option<String>,
+    /// The request goes to the cloud: Powermove Cloud, or ElevenLabs with
+    /// the person's own key.
+    cloud: Option<Cloud>,
+}
+/// Where a cloud request goes.
+#[derive(Clone)]
+enum Cloud {
+    /// Powermove Cloud on the account's session (Aerolite credits).
+    Powermove,
+    /// ElevenLabs with the person's key.
+    Byo(String),
 }
 impl Resolved {
     /// What a transcript of this request is cached under: the model, and
@@ -463,14 +472,30 @@ pub fn cache_id_now(word_timestamps: bool) -> String {
     let Some(store) = store() else {
         return String::new();
     };
-    if store.cloud() {
-        return cloud_model().id;
+    match pm_builtins::speech::effective(store.source(), pm_builtins::speech::plan()) {
+        Source::Byo => return cloud_model().id,
+        Source::Powermove if pm_builtins::speech::plan().signed_in => return powermove_model().id,
+        _ => {}
     }
     let model = store
         .model_for(word_timestamps)
         .map(|(m, _)| m.id)
         .unwrap_or_default();
     cache_name(&model, store.aligner_file().is_some())
+}
+/// Whether a request could run now (without reading the Keychain): in the
+/// cloud (Powermove Cloud signed in, or the person's own key saved), or on
+/// this Mac's model (`word_timestamps`: one that times each word).
+pub fn can_transcribe(word_timestamps: bool) -> bool {
+    let Some(store) = store() else {
+        return false;
+    };
+    let plan = pm_builtins::speech::plan();
+    match pm_builtins::speech::effective(store.source(), plan) {
+        Source::Byo if pm_builtins::speech::cloud_key().is_some() => true,
+        Source::Powermove if plan.signed_in => true,
+        _ => store.model_for(word_timestamps).is_some(),
+    }
 }
 /// The tag aligned transcripts carry beside their model id.
 const ALIGNED: &str = "aligned";
@@ -494,6 +519,25 @@ fn cloud_model() -> pm_transcribe::store::Model {
         license: String::new(),
         files: vec![],
     }
+}
+/// Powermove Cloud as a model: Scribe v3 behind Powermove's own key.
+fn powermove_model() -> pm_transcribe::store::Model {
+    pm_transcribe::store::Model {
+        id: "powermove-cloud-scribe-v3".into(),
+        name: pm_transcribe::cloud::POWERMOVE_NAME.into(),
+        description: pm_builtins::speech::CLOUD_LINE.into(),
+        recommended: true,
+        ..cloud_model()
+    }
+}
+/// The Powermove account cloud transcription runs on (set once the account
+/// service starts).
+static ACCOUNT: Mutex<Option<Arc<dyn pm_agents::inference::PowermoveAccount>>> = Mutex::new(None);
+pub fn set_account(account: Arc<dyn pm_agents::inference::PowermoveAccount>) {
+    *ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()) = Some(account);
+}
+fn account() -> Option<Arc<dyn pm_agents::inference::PowermoveAccount>> {
+    ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 /// The ElevenLabs key's Keychain item (this build's own, as provider keys are).
 fn cloud_key_service() -> String {
@@ -536,26 +580,61 @@ pub fn remove_cloud_key() -> Result<(), String> {
 pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved, Failure> {
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
-    if store.cloud() {
-        let key = read_cloud_key().ok_or_else(|| {
-            Failure::ModelMissing(
-                "Add your ElevenLabs API key in Settings › Transcription, or turn Transcribe in the Cloud off.".into(),
-            )
-        })?;
+    let cloud_language = || {
         let setting = store.language();
         let language = language
             .or(Some(&setting))
             .filter(|l| *l != "auto")
             .map(str::to_owned);
-        return Ok(Resolved {
-            model: cloud_model(),
-            dir: PathBuf::new(),
-            language,
-            setting,
-            aligner: None,
-            cloud_key: Some(key),
-        });
+        (language, setting)
+    };
+    let plan = pm_builtins::speech::plan();
+    match pm_builtins::speech::effective(store.source(), plan) {
+        Source::Byo => {
+            let key = read_cloud_key().ok_or_else(|| {
+                Failure::ModelMissing(
+                    "Add your ElevenLabs API key in Settings › Transcription, or turn Use Your Own ElevenLabs Key off.".into(),
+                )
+            })?;
+            let (language, setting) = cloud_language();
+            return Ok(Resolved {
+                model: cloud_model(),
+                dir: PathBuf::new(),
+                language,
+                setting,
+                aligner: None,
+                cloud: Some(Cloud::Byo(key)),
+            });
+        }
+        // Powermove Cloud needs the account; signed out, this Mac's model
+        // stands in (with a quiet note), else it says why.
+        Source::Powermove if plan.signed_in => {
+            let (language, setting) = cloud_language();
+            return Ok(Resolved {
+                model: powermove_model(),
+                dir: PathBuf::new(),
+                language,
+                setting,
+                aligner: None,
+                cloud: Some(Cloud::Powermove),
+            });
+        }
+        Source::Powermove => {
+            let why = pm_transcribe::cloud::Refusal::SignedOut.to_string();
+            return resolve_local(store, word_timestamps, language)
+                .inspect(|_| fell_back(&why))
+                .map_err(|_| Failure::ModelMissing(format!("{why} Or download a model in Settings › Transcription to transcribe on this Mac.")));
+        }
+        _ => {}
     }
+    resolve_local(store, word_timestamps, language)
+}
+/// This Mac's model for the request.
+fn resolve_local(
+    store: &Store,
+    word_timestamps: bool,
+    language: Option<&str>,
+) -> Result<Resolved, Failure> {
     let Some((model, dir)) = store.model_for(word_timestamps) else {
         let message = if word_timestamps && store.active().is_some() {
             "Captions need a speech model that times each word in the spoken language."
@@ -572,8 +651,14 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
         language,
         setting,
         aligner: store.aligner_file(),
-        cloud_key: None,
+        cloud: None,
     })
+}
+/// Powermove Cloud wasn't used and this Mac's model stood in: Settings ›
+/// Transcription says so quietly, until the cloud transcribes again.
+fn fell_back(why: &str) {
+    eprintln!("[transcription] cloud fell back to this Mac: {why}");
+    pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this Mac.")));
 }
 /// The worker's QoS class for the job it starts: utility for a background
 /// job, background class on battery (efficiency cores); default otherwise.
@@ -632,6 +717,55 @@ pub fn transcribe(
         ));
     }
     let resolved = resolve(request.word_timestamps, request.language.as_deref())?;
+    match resolved.cloud.clone() {
+        Some(Cloud::Byo(key)) => {
+            let model_id = resolved.cache_id();
+            transcribe_in_cloud(request, Transport::Byo(&key), resolved.language, model_id, &cancel, progress)
+                .map_err(|e| match e {
+                    CloudFailure::Fallback(why) => Failure::Failed(why),
+                    CloudFailure::Failure(failure) => failure,
+                })
+        }
+        Some(Cloud::Powermove) => {
+            let model_id = resolved.cache_id();
+            let (language, word_timestamps, wanted) = (resolved.language, request.word_timestamps, request.language.clone());
+            match transcribe_in_cloud(request.clone(), Transport::Powermove, language, model_id, &cancel, progress) {
+                Ok(transcript) => {
+                    pm_builtins::speech::set_note(None);
+                    Ok(transcript)
+                }
+                // Offline, out of credits or no plan: this Mac's model, if
+                // there is one, with a quiet note; else it says why.
+                Err(CloudFailure::Fallback(why)) => {
+                    let store = store().ok_or_else(|| Failure::Failed(why.clone()))?;
+                    let local = resolve_local(store, word_timestamps, wanted.as_deref()).map_err(|_| {
+                        Failure::Failed(format!("{why} Download a model in Settings › Transcription to transcribe on this Mac."))
+                    })?;
+                    fell_back(&why);
+                    transcribe_locally(request, local, cancel, |_| {})
+                }
+                Err(CloudFailure::Failure(failure)) => Err(failure),
+            }
+        }
+        None => transcribe_locally(request, resolved, cancel, progress),
+    }
+}
+/// Transcribes `request` on this Mac's model whatever the Cloud | Local
+/// choice: a second opinion (dialogue perception's re-read of a hole) that
+/// never spends cloud credits. `ModelMissing` without a local model.
+pub fn transcribe_on_this_mac(request: Request, cancel: Arc<AtomicBool>) -> Result<Transcript, Failure> {
+    let store = store()
+        .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
+    let local = resolve_local(store, request.word_timestamps, request.language.as_deref())?;
+    transcribe_locally(request, local, cancel, |_| {})
+}
+/// Runs `request` on this Mac's model (`resolved`) on the worker.
+fn transcribe_locally(
+    request: Request,
+    resolved: Resolved,
+    cancel: Arc<AtomicBool>,
+    progress: impl FnMut(f64) + Send + 'static,
+) -> Result<Transcript, Failure> {
     let model_id = resolved.cache_id();
     let Resolved {
         model,
@@ -639,11 +773,8 @@ pub fn transcribe(
         language,
         setting,
         aligner,
-        cloud_key,
+        cloud: _,
     } = resolved;
-    if let Some(key) = cloud_key {
-        return transcribe_in_cloud(request, &key, language, model_id, &cancel, progress);
-    }
     let requested = request.language.clone();
     let file = dir.join(&model.files[0].name);
     let (reply, answer) = mpsc::channel();
@@ -724,42 +855,82 @@ pub fn word_aligner() -> Option<Arc<pm_transcribe::align::Aligner>> {
     aligner(&store()?.aligner_file()?)
 }
 
-/// Sends the request's audio to ElevenLabs Scribe with the person's key
-/// (Transcribe in the Cloud is on). The span is decoded here, as for a local
-/// model, and the words come back in source seconds.
+/// How a cloud request's audio travels.
+enum Transport<'a> {
+    Byo(&'a str),
+    Powermove,
+}
+/// Why a cloud request gave no transcript: the local model may stand in
+/// (offline, the plan or its credits), or not (cancelled, a bad file).
+enum CloudFailure {
+    Fallback(String),
+    Failure(Failure),
+}
+impl From<Failure> for CloudFailure {
+    fn from(failure: Failure) -> Self {
+        Self::Failure(failure)
+    }
+}
+/// Sends the request's audio to the cloud (Powermove Cloud, or ElevenLabs
+/// Scribe with the person's key) as FLAC. The span is decoded here, as for
+/// a local model, and the words come back in source seconds.
 fn transcribe_in_cloud(
     request: Request,
-    key: &str,
+    transport: Transport,
     language: Option<String>,
     model_id: String,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f64),
-) -> Result<Transcript, Failure> {
+) -> Result<Transcript, CloudFailure> {
     let span = pipeline::padded_span(request.start, request.end);
     let end = span.end.unwrap_or(f64::INFINITY);
     let samples = listen(&request.path, &[(span.start, end)])
         .map_err(Failure::Failed)?
         .ok_or_else(|| Failure::Failed(NO_AUDIO.into()))?;
     if cancel.load(Ordering::Relaxed) {
-        return Err(Failure::Cancelled);
+        return Err(Failure::Cancelled.into());
     }
     progress(0.05);
     let scratch = std::env::temp_dir().join("pm-cloud-transcription");
-    let heard = pm_transcribe::cloud::scribe(
-        pm_transcribe::cloud::SCRIBE_ENDPOINT,
-        key,
-        &samples,
-        language.as_deref(),
-        &scratch,
-        cancel,
-    )
-    .map_err(|e| {
-        if cancel.load(Ordering::Relaxed) {
-            Failure::Cancelled
-        } else {
-            Failure::Failed(e)
+    let heard = match transport {
+        Transport::Byo(key) => pm_transcribe::cloud::scribe(
+            pm_transcribe::cloud::SCRIBE_ENDPOINT,
+            key,
+            &samples,
+            language.as_deref(),
+            &scratch,
+            cancel,
+        )
+        .map_err(|e| {
+            if cancel.load(Ordering::Relaxed) {
+                Failure::Cancelled
+            } else {
+                Failure::Failed(e)
+            }
+        })?,
+        Transport::Powermove => {
+            use pm_transcribe::cloud::Refusal;
+            let account = account();
+            let session = account.as_ref().and_then(|a| a.session()).filter(|s| s.origin != "review");
+            let Some(session) = session else {
+                return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
+            };
+            match pm_transcribe::cloud::powermove(&session.origin, &session.token, &samples, language.as_deref(), &scratch, cancel) {
+                Ok(heard) => heard,
+                Err(Refusal::Cancelled) => return Err(Failure::Cancelled.into()),
+                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Billing(_))) => {
+                    return Err(CloudFailure::Fallback(refusal.to_string()));
+                }
+                Err(Refusal::SignedOut) => {
+                    if let Some(account) = &account {
+                        account.ended();
+                    }
+                    return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
+                }
+                Err(Refusal::Failed(why)) => return Err(Failure::Failed(why).into()),
+            }
         }
-    })?;
+    };
     let words: Vec<pipeline::Word> = heard
         .segments
         .into_iter()

@@ -41,6 +41,12 @@ const STOCK: &[(&str, &str)] = &[
         "color-match",
         include_str!("../skills/color-match/SKILL.md"),
     ),
+    ("podcast-edit", include_str!("../skills/podcast-edit/SKILL.md")),
+    ("b-roll", include_str!("../skills/b-roll/SKILL.md")),
+    (
+        "titles-lower-thirds",
+        include_str!("../skills/titles-lower-thirds/SKILL.md"),
+    ),
     (
         "split-edits",
         include_str!("../skills/split-edits/SKILL.md"),
@@ -198,6 +204,82 @@ pub fn learn(name: &str, preference: &str) -> io::Result<PathBuf> {
     learn_in(&profile, name, preference)
 }
 
+/// Where a profile keeps saved house styles: `Styles/<kind>.json` is the
+/// person's, `Styles/projects/<project key>/<kind>.json` one project's.
+pub const STYLES: &str = "Styles";
+/// The kinds of house style that can be saved.
+pub const STYLE_KINDS: &[&str] = &["caption"];
+
+fn style_path(profile: &Path, kind: &str, project: Option<&str>) -> io::Result<PathBuf> {
+    if !STYLE_KINDS.contains(&kind) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("No house style of kind \"{kind}\": the kinds are {}.", STYLE_KINDS.join(", ")),
+        ));
+    }
+    let dir = profile.join(STYLES);
+    Ok(match project {
+        Some(project) => {
+            use sha2::Digest as _;
+            let key: String = sha2::Sha256::digest(project.as_bytes())
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            dir.join("projects").join(key).join(format!("{kind}.json"))
+        }
+        None => dir.join(format!("{kind}.json")),
+    })
+}
+/// The saved house style of `kind`: the project's, else the person's.
+/// Returns the style and whose it is ("project" or "user").
+pub fn house_in(
+    profile: &Path,
+    kind: &str,
+    project: Option<&str>,
+) -> Option<(serde_json::Value, &'static str)> {
+    let read = |p: Option<&str>| -> Option<serde_json::Value> {
+        let text = fs::read_to_string(style_path(profile, kind, p).ok()?).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    project
+        .and_then(|p| read(Some(p)).map(|s| (s, "project")))
+        .or_else(|| read(None).map(|s| (s, "user")))
+}
+/// Saves (or with `None` clears) a house style for the person or, with
+/// `project`, for that project only. Returns the file it wrote.
+pub fn save_house_in(
+    profile: &Path,
+    kind: &str,
+    project: Option<&str>,
+    style: Option<&serde_json::Value>,
+) -> io::Result<PathBuf> {
+    let path = style_path(profile, kind, project)?;
+    match style {
+        Some(style) => {
+            fs::create_dir_all(path.parent().expect("style folder"))?;
+            crate::runtime::atomic_write(&path, style.to_string().as_bytes())?;
+        }
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        },
+    }
+    Ok(path)
+}
+pub fn house(kind: &str, project: Option<&str>) -> Option<(serde_json::Value, &'static str)> {
+    house_in(&profile()?, kind, project)
+}
+pub fn save_house(
+    kind: &str,
+    project: Option<&str>,
+    style: Option<&serde_json::Value>,
+) -> io::Result<PathBuf> {
+    let profile = profile()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "This app has no profile."))?;
+    save_house_in(&profile, kind, project, style)
+}
+
 /// A request that starts with `/<skill>` carries that guide in full: the
 /// pinned guide is the run's direction, and the rest is the request.
 pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
@@ -248,6 +330,25 @@ mod tests {
                 skill.description
             );
             assert_eq!(skill.source, Source::Stock);
+        }
+    }
+
+    /// Lean guides (w254): what good looks like, the calls that get there and
+    /// how to check. A skill and a clip read must fit one 16 KB return.
+    #[test]
+    fn every_stock_guide_is_lean() {
+        for skill in library_in(None) {
+            let most = match skill.name.as_str() {
+                "dialogue-pass" => 5 * 1024,
+                "reels" => 4 * 1024,
+                _ => 2560,
+            };
+            assert!(
+                skill.text.len() <= most,
+                "{} is {} bytes (at most {most})",
+                skill.name,
+                skill.text.len()
+            );
         }
     }
 
@@ -321,6 +422,27 @@ mod tests {
         );
         assert!(learn_in(&profile, "no-such-skill", "x").is_err());
         assert!(learn_in(&profile, "dialogue-pass", "   ").is_err());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_house_style_is_the_projects_else_the_persons() {
+        let profile = scratch("house");
+        assert!(house_in(&profile, "caption", Some("/p/a.pm")).is_none());
+        save_house_in(&profile, "caption", None, Some(&serde_json::json!("cinematic"))).unwrap();
+        assert_eq!(
+            house_in(&profile, "caption", Some("/p/a.pm")),
+            Some((serde_json::json!("cinematic"), "user"))
+        );
+        let mine = serde_json::json!({"preset": "whisper", "size": 40});
+        save_house_in(&profile, "caption", Some("/p/a.pm"), Some(&mine)).unwrap();
+        assert_eq!(house_in(&profile, "caption", Some("/p/a.pm")), Some((mine, "project")));
+        // Another project still gets the person's.
+        assert_eq!(house_in(&profile, "caption", Some("/p/b.pm")).unwrap().1, "user");
+        save_house_in(&profile, "caption", Some("/p/a.pm"), None).unwrap();
+        save_house_in(&profile, "caption", Some("/p/a.pm"), None).unwrap();
+        assert_eq!(house_in(&profile, "caption", Some("/p/a.pm")).unwrap().1, "user");
+        assert!(save_house_in(&profile, "font", None, None).is_err());
         fs::remove_dir_all(profile).unwrap();
     }
 

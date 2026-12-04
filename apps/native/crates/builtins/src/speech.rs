@@ -14,6 +14,58 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 /// The saved ElevenLabs key, masked (`sk_…a1b2`), as the app last read it.
 static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Powermove's plan as transcription needs it: signed in, and on a paid,
+/// active plan (Aerolite) whose credits Powermove Cloud spends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub signed_in: bool,
+    pub aerolite: bool,
+}
+static PLAN: std::sync::Mutex<Plan> = std::sync::Mutex::new(Plan {
+    signed_in: false,
+    aerolite: false,
+});
+/// The quiet note the last cloud transcription left when it fell back to
+/// this Mac (offline, out of credits), until one succeeds in the cloud.
+static NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The app reports the account's plan whenever it changes.
+pub fn set_plan(plan: Plan) {
+    let mut current = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != plan {
+        *current = plan;
+        drop(current);
+        changed();
+    }
+}
+pub fn plan() -> Plan {
+    *PLAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The transcription worker reports a fallback (or clears it).
+pub fn set_note(note: Option<String>) {
+    let mut current = NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != note {
+        *current = note;
+        drop(current);
+        changed();
+    }
+}
+pub fn note_now() -> Option<String> {
+    NOTE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+/// Where transcription runs now: the person's choice, or, unset, Powermove
+/// Cloud on Aerolite and this Mac on Free.
+pub fn effective(source: pm_transcribe::store::Source, plan: Plan) -> pm_transcribe::store::Source {
+    use pm_transcribe::store::Source;
+    match source {
+        Source::Unset if plan.aerolite => Source::Powermove,
+        Source::Unset => Source::Local,
+        other => other,
+    }
+}
+/// Powermove Cloud's one line, as onboarding and Settings word it.
+pub const CLOUD_LINE: &str = "Most accurate. Uses your Aerolite credits.";
+
 /// The app reports whether a cloud key is saved (masked) after reading it.
 pub fn set_cloud_key(masked: Option<String>) {
     *CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()) = masked;
@@ -254,6 +306,9 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
         .iter()
         .find(|m| m["id"].as_str().is_some() && m["id"] == status["activeModelId"]);
     let cloud = status["cloud"] == true;
+    let plan = plan();
+    let source = effective(source_of(status), plan);
+    let in_cloud = source != pm_transcribe::store::Source::Local;
     let language = status["language"].as_str().unwrap_or("auto");
     let mut codes: Vec<String> = active
         .and_then(|m| m["languageCodes"].as_array())
@@ -283,8 +338,9 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             .into(),
     };
     let storage = status["storageBytes"].as_u64().unwrap_or(0);
-    // With no model nothing runs: the row says so and points at the models.
-    let installed = active.is_some();
+    // With no model (and the cloud off) nothing runs: the row says so and
+    // points at the models.
+    let installed = active.is_some() || in_cloud;
     let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
     "label":"Transcribe Speech on Import","control":"switch",
     "value": installed && status["transcribeOnImport"] != false,
@@ -294,38 +350,86 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
     } else {
         "Download a model below to transcribe clips with speech as you import them."
     }});
-    vec![
+    // Cloud | Local leads: it decides what the rest of the page is for.
+    source_rows(status, plan)
+        .into_iter()
+        .chain([
         on_import,
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
-            "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en")}),
+            "detail":detail,"disabled":!in_cloud && (active.is_none() || active.is_some_and(|m| m["languages"] == "en"))}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
             "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
             "detail": if cloud {
-                "Transcribe in the Cloud is on: audio goes to ElevenLabs instead of these models."
+                "Your own ElevenLabs key is on: audio goes to ElevenLabs instead of these models."
+            } else if in_cloud {
+                "Cloud is on: audio goes to Powermove Cloud instead of these models."
             } else {
                 "Transcription runs on this Mac and your audio is never uploaded."
             }}),
-    ]
-    .into_iter()
-    .chain(cloud_rows(cloud))
-    .collect()
+        ])
+        .chain(cloud_rows(cloud))
+        .collect()
 }
-/// Cloud: the switch (off until turned on, and only with a key) and the
-/// person's own ElevenLabs key.
+/// The source the store has (`status.source`).
+fn source_of(status: &Value) -> pm_transcribe::store::Source {
+    use pm_transcribe::store::Source;
+    match status["source"].as_str() {
+        Some("powermove") => Source::Powermove,
+        Some("local") => Source::Local,
+        Some("elevenlabs-scribe-v3") => Source::Byo,
+        _ if status["cloud"] == true => Source::Byo,
+        _ => Source::Unset,
+    }
+}
+/// Whether the Models list is the one in use (Local): greyed out otherwise.
+pub(crate) fn local_in_use(status: &Value) -> bool {
+    effective(source_of(status), plan()) == pm_transcribe::store::Source::Local
+}
+/// Cloud | Local, then Powermove Cloud's row: Recommended, its line, and
+/// Buy Aerolite on Free (Checkout, as Settings › Account's).
+fn source_rows(status: &Value, plan: Plan) -> Vec<Value> {
+    let segment = source_of(status).segment(plan.aerolite);
+    // A fallback's quiet note stays in view; otherwise the line is for
+    // VoiceOver.
+    let note = note_now();
+    let detail = match (&note, segment) {
+        (Some(note), _) => note.clone(),
+        (None, "cloud") => CLOUD_LINE.to_owned(),
+        (None, _) => "Runs on this Mac. Your audio is never uploaded.".to_owned(),
+    };
+    let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
+        "label":"Transcribe With","control":"choice","value":segment,
+        "options":[{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}],"detail":detail});
+    if note.is_some() {
+        choice["reading"] = json!(true);
+    }
+    let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
+    let offer = if plan.aerolite {
+        json!({"id":"speech.powermove","section":"transcription","group":"Source",
+            "label":name,"control":"status","value":"Included with Aerolite","detail":CLOUD_LINE,"reading":true})
+    } else {
+        json!({"id":"speech.powermove","section":"transcription","group":"Source",
+            "label":name,"control":"action","action":"speech.buy","actionLabel":"Buy Aerolite",
+            "detail":CLOUD_LINE,"reading":true})
+    };
+    vec![choice, offer]
+}
+/// Advanced: the person's own ElevenLabs key, and the switch that uses it
+/// (off until turned on, and only with a key).
 fn cloud_rows(on: bool) -> Vec<Value> {
     let key = cloud_key();
-    let switch = json!({"id":"speech.cloud","section":"transcription","group":"Cloud",
-        "label":"Transcribe in the Cloud","control":"switch","value": on && key.is_some(),
+    let switch = json!({"id":"speech.cloud","section":"transcription","group":"Advanced",
+        "label":"Use Your Own ElevenLabs Key","control":"switch","value": on && key.is_some(),
         "disabled": key.is_none() && !on,
-        "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key. It keeps every um and restart. Off: nothing leaves this Mac.", pm_transcribe::cloud::SCRIBE_NAME)});
+        "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key instead of Powermove Cloud. It keeps every um and restart.", pm_transcribe::cloud::SCRIBE_NAME)});
     let key_row = match key {
-        Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+        Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
             "actionLabel":"Remove","target":masked,
             "detail":format!("{masked} · Saved in your Keychain. Billed to your ElevenLabs account.")}),
-        None => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+        None => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
             "actionLabel":"Add Key…",
             "detail":"Not added. Cloud transcription uses your own ElevenLabs account."}),
@@ -396,8 +500,11 @@ mod tests {
                 .starts_with("Download a model")
         );
     }
+    /// The page's rows after Cloud | Local and Powermove Cloud's.
     fn rows_of(status: &Value) -> Vec<Value> {
-        rows(status)
+        let rows = rows(status);
+        assert_eq!((rows[0]["id"].as_str(), rows[1]["id"].as_str()), (Some("speech.source"), Some("speech.powermove")));
+        rows[2..].to_vec()
     }
     #[test]
     fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {
@@ -446,6 +553,37 @@ mod tests {
         assert_eq!(note(&status("parakeet-ultra", false)), None);
         assert_eq!(note(&status("cohere-transcribe-03-2026", false)), None);
         assert_eq!(note(&json!({"activeModelId":null,"models":models})), None);
+    }
+    /// Cloud | Local follows the plan until the person picks; Powermove
+    /// Cloud's row offers Buy Aerolite on Free and says it is included on
+    /// Aerolite.
+    #[test]
+    fn cloud_or_local_follows_the_plan_until_picked() {
+        use pm_transcribe::store::Source;
+        let free = Plan { signed_in: true, aerolite: false };
+        let aerolite = Plan { signed_in: true, aerolite: true };
+        assert_eq!(effective(Source::Unset, free), Source::Local);
+        assert_eq!(effective(Source::Unset, aerolite), Source::Powermove);
+        assert_eq!(effective(Source::Local, aerolite), Source::Local);
+        assert_eq!(effective(Source::Powermove, free), Source::Powermove);
+        assert_eq!(effective(Source::Byo, free), Source::Byo);
+        let unset = json!({"source":null});
+        let rows = source_rows(&unset, free);
+        assert_eq!(rows[0]["id"], "speech.source");
+        assert_eq!(rows[0]["value"], "local");
+        assert_eq!(rows[0]["options"], json!([{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}]));
+        assert_eq!(rows[1]["label"], "Powermove Cloud · Recommended");
+        assert_eq!(rows[1]["detail"], CLOUD_LINE);
+        assert_eq!((rows[1]["action"].clone(), rows[1]["actionLabel"].clone()), (json!("speech.buy"), json!("Buy Aerolite")));
+        let rows = source_rows(&unset, aerolite);
+        assert_eq!(rows[0]["value"], "cloud");
+        assert_eq!(rows[0]["detail"], CLOUD_LINE);
+        assert_eq!((rows[1]["control"].clone(), rows[1]["value"].clone()), (json!("status"), json!("Included with Aerolite")));
+        let local = json!({"source":"local"});
+        assert_eq!(source_rows(&local, aerolite)[0]["value"], "local");
+        // The person's own key counts as Cloud.
+        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free)[0]["value"], "cloud");
+        assert_eq!(source_of(&json!({"source":"powermove"})), Source::Powermove);
     }
     #[test]
     fn languages_read_by_name() {

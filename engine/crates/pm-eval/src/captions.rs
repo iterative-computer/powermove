@@ -152,7 +152,16 @@ pub struct CaptionStyle {
 }
 
 /// `CAPTION_PRESETS` ids.
-const PRESETS: [&str; 6] = ["classic", "boxed", "whisper", "spotlight", "pop", "paper"];
+const PRESETS: [&str; 8] = [
+    "classic",
+    "boxed",
+    "whisper",
+    "spotlight",
+    "pop",
+    "cinematic",
+    "documentary",
+    "paper",
+];
 
 /// `DEFAULT_CAPTION_STYLE`.
 pub fn default_caption_style() -> CaptionStyle {

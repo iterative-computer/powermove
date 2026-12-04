@@ -88,6 +88,19 @@ pub struct Choice {
     pub pill: Option<String>,
     /// What the row says in place of its button ("Connected · …").
     pub status: Option<String>,
+    /// Not in use (the speech models while Cloud is chosen): drawn quiet,
+    /// and neither the row nor its button acts.
+    pub disabled: bool,
+}
+/// A mode switch over the choices (the speech step's Cloud | Local): the
+/// kit's glass segmented control. A pick sends `segment:<id>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Segments {
+    /// What it switches, for VoiceOver.
+    pub label: String,
+    /// Each option: its id and its title.
+    pub options: Vec<(String, String)>,
+    pub chosen: String,
 }
 /// The first run's steps, shown on the Welcome: their names and the one
 /// under way (`None`: none yet).
@@ -121,6 +134,8 @@ pub struct Frame {
     pub rows: Vec<Row>,
     pub names: Option<Names>,
     pub choices: Vec<Choice>,
+    /// A segmented control over the choices.
+    pub segments: Option<Segments>,
     pub chosen: Option<String>,
     pub cards: bool,
     pub details: Option<String>,

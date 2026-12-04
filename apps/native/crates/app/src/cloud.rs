@@ -994,6 +994,9 @@ pub(crate) fn init_with(
         human,
         ended: false,
     });
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
+        cx.global::<Cloud>().worker.clone(),
+    )));
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -1128,6 +1131,38 @@ impl pm_agents::inference::PowermoveAccount for AeroAccount {
         }
     }
 }
+/// A headless eval host (`--listen`) on a local development stack: the
+/// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
+/// Powermove Cloud transcription, with its plan read once. Nothing without
+/// a local session.
+pub fn headless_account(profile: PathBuf) {
+    let origin = store_install::origin();
+    let Some(sealed) = local_session(origin) else {
+        return;
+    };
+    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+        return;
+    };
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let Ok(pending) = worker.submit(|host| host.billing()) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        match pending.try_take() {
+            Ok(Some(answer)) => break Some(answer),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
+        if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
+    // The worker lives for the process.
+    std::mem::forget(worker);
+}
 /// The account Aero runs on, once the account service has started.
 pub fn aero_account(
     cx: &App,
@@ -1165,6 +1200,8 @@ fn billing_fact(billed: &Billed) -> Value {
         }),
         "cancelAtPeriodEnd":billing.cancel_at_period_end,
         "credits":{"included":billing.included,"used":billing.used,"remaining":billing.remaining},
+        // One pool: what transcription used of it, beside inference.
+        "usage":{"inference":billing.used.saturating_sub(billing.transcription),"transcription":billing.transcription.min(billing.used)},
         "resets":billing.resets().map(short_day),
         // The period's length in days: the daily chart's slots.
         "periodDays":billing.period.map(|(start, end)| {
@@ -1183,9 +1220,22 @@ fn billing_fact(billed: &Billed) -> Value {
             .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
         "waiting":billed.waiting,"error":billed.error})
 }
+/// Transcription's view of the account: signed in, and on an active paid
+/// plan (Powermove Cloud spends its credits; unset, Cloud is the default).
+fn share_plan(cx: &App) {
+    let Some(cloud) = cx.try_global::<Cloud>() else {
+        return;
+    };
+    let signed_in = cloud.signed_in && cloud.account.is_some();
+    let aerolite = signed_in
+        && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
+            if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
+}
 /// Every editor republishes its built-ins, so Settings shows the change.
 fn changed(cx: &mut App) {
     cx.global_mut::<Cloud>().revision += 1;
+    share_plan(cx);
     // Deferred: a command arrives inside its editor's update, and every
     // editor (that one too) republishes Settings.
     cx.defer(|cx| {

@@ -204,7 +204,7 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
         }),
         enabled: Box::new(|| {
             transcription::store()
-                .is_some_and(|s| s.transcribes_on_import() && s.active().is_some())
+                .is_some_and(|s| s.transcribes_on_import() && transcription::can_transcribe(true))
         }),
         on_battery: Box::new(on_battery),
     }

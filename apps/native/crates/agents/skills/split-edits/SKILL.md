@@ -5,24 +5,20 @@ description: J and L cuts: the next voice leads into its shot, or a line carries
 
 # Split edits (J and L cuts)
 
-Not built yet in Powermove: there is no call that offsets a join's sound from its picture (`pm.timeline.ljCut` is a placeholder). Tell the person so, and don't fake one by duplicating clips. What follows is the taste for when it lands.
+Not built yet: no call offsets a join's sound from its picture (`pm.timeline.ljCut` is a placeholder). Tell the person, and don't fake one by duplicating clips. This is the taste for when it lands.
 
 ## Where it helps
-- Between two people talking, or two angles of an interview: the next speaker's voice leads into their shot (J), or a line finishes over the listener's face (L).
+- Between two people talking: the next voice leads into their shot (J), or a line finishes over the listener (L).
 - Into a reaction: the line carries on while we see it land.
-- Into a new scene: its sound arrives a moment early.
-- Out of B-roll back to the speaker: their voice comes in under the last of the B-roll.
+- Out of b-roll: the speaker's voice comes in under the last of it.
 
 ## Where to keep the cut straight
-- A jump cut inside one person's talking head: same shot, same voice, nothing to lead into.
-- A cut on a hard beat, a punchline or a reveal, where sound and picture changing together is the point.
-- Where the moved sound would bring back words or noise a cut removed.
+- A jump cut inside one talking head: same shot, same voice, nothing to lead into.
+- A hard beat, a punchline or a reveal, where sound and picture changing together is the point.
 
 ## How far
-- A voice leading in: about 0.25 s (6–8 frames).
-- A line carried over a reaction: 0.5–1 s, as long as the reaction needs.
-- Each edge of the moved sound sits in a pause between words, never inside one.
-- Use them where they help: a whole edit of split joins blurs every change of shot.
+- A voice leading in: about 0.25 s (6–8 frames). A line over a reaction: 0.5–1 s.
+- Each edge of the moved sound sits in a pause, never inside a word. Use them where they help, not on every join.
 
 ## Until it is built
-- Audio on its own layer (`pm.timeline.separateAudio(clip)`) can be trimmed with `pm.timeline.trim` to lead or trail the picture by hand; check with `pm.review()` that no word is cut.
+- Put the sound on its own layer (`pm.timeline.separateAudio(clip)`) and trim it with `pm.timeline.trim` to lead or trail the picture. Check with `pm.review()` that no word is cut.
