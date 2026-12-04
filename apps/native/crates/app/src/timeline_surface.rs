@@ -1267,6 +1267,11 @@ impl TimelineSurface {
     }
     /// A drag's snap guide moved to `guide`: the system's alignment tick
     /// when it catches a target, once, never again while it stays caught.
+    /// Whether a playhead scrub snaps to clip edges, markers and keys: the
+    /// magnet (View ▸ Timeline Snapping), inverted by Shift, as clips do.
+    fn scrub_snaps(&self, shift: bool) -> bool {
+        !self.model.track_snap_disabled != shift
+    }
     fn catch_snap(&mut self, guide: Option<f64>) {
         if guide.is_some() && guide != self.snap_guide {
             self.snap_ticks += 1;
@@ -3610,7 +3615,7 @@ impl TimelineSurface {
             let time = self.time_at(x).clamp(0., self.model.index.duration);
             if let Ok(mut scrub) = Scrub::begin(self.model.index.clone(), time)
                 && let Ok(HostEffect::Seek(time)) =
-                    scrub.update(time, event.modifiers.shift, self.snap_radius())
+                    scrub.update(time, self.scrub_snaps(event.modifiers.shift), self.snap_radius())
             {
                 let time = frame_time(&self.model, time);
                 let before = self.delegate.time(cx);
@@ -4971,6 +4976,7 @@ impl TimelineSurface {
             _ => {}
         }
         let time_at = self.time_mapper();
+        let snaps = self.scrub_snaps(event.modifiers.shift);
         match &mut self.gesture {
             Gesture::Dragging {
                 origin,
@@ -5198,7 +5204,7 @@ impl TimelineSurface {
                 // land in one frame, and each seek is the viewer's command,
                 // the app's tick and the extensions' time.
                 if let Ok(HostEffect::Seek(time)) =
-                    scrub.update(time, event.modifiers.shift, radius)
+                    scrub.update(time, snaps, radius)
                     && frame_time(&self.model, time) != *sought
                 {
                     *sought = frame_time(&self.model, time);
@@ -8039,8 +8045,9 @@ impl Render for TimelineSurface {
             })
             .on_modifiers_changed(cx.listener(|s, event: &ModifiersChangedEvent, _, cx| {
                 let radius = s.snap_radius();
+                let snaps = s.scrub_snaps(event.modifiers.shift);
                 if let Gesture::Scrub { scrub, .. } = &mut s.gesture {
-                    if let Ok(HostEffect::Seek(time)) = scrub.modifiers(event.modifiers.shift, radius) {
+                    if let Ok(HostEffect::Seek(time)) = scrub.modifiers(snaps, radius) {
                         s.delegate.seek(frame_time(&s.model, time), cx);
                     }
                     cx.notify();

@@ -2806,16 +2806,17 @@ impl Scrub {
             raw_time: time,
         })
     }
+    /// `snap`: whether this sample snaps (the magnet, inverted by Shift).
     pub fn update(
         &mut self,
         time: f64,
-        shift: bool,
+        snap: bool,
         tolerance: f64,
     ) -> Result<HostEffect, ModelError> {
         finite(time)?;
         self.raw_time = time;
         let raw = time.clamp(0., self.index.duration);
-        if shift && self.targets.is_none() {
+        if snap && self.targets.is_none() {
             self.targets = Some(
                 playhead_targets(&self.index)
                     .into_iter()
@@ -2831,7 +2832,7 @@ impl Scrub {
             raw,
             self.targets.as_deref().unwrap_or_default(),
             tolerance,
-            shift,
+            snap,
         );
         Ok(HostEffect::Seek(delta))
     }
@@ -2842,8 +2843,8 @@ impl Scrub {
         self.targets.is_some()
     }
     /// Modifier changes at rest re-evaluate the last pointer sample.
-    pub fn modifiers(&mut self, shift: bool, tolerance: f64) -> Result<HostEffect, ModelError> {
-        self.update(self.raw_time, shift, tolerance)
+    pub fn modifiers(&mut self, snap: bool, tolerance: f64) -> Result<HostEffect, ModelError> {
+        self.update(self.raw_time, snap, tolerance)
     }
 }
 fn snap_targets(

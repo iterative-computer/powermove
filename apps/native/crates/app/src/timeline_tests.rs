@@ -3191,6 +3191,30 @@ fn ruler_press_and_drag_scrubs_frame_exact_without_editing(cx: &mut TestAppConte
     // release (PM-310: only Properties follows each frame meanwhile).
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
 }
+/// The magnet governs the playhead too: a ruler scrub that crosses a clip's
+/// last frame stops on it within the snap radius, and Shift lets it go.
+#[gpui::test]
+fn a_ruler_scrub_stops_on_a_clip_edge_with_the_magnet_and_shift_lets_it_go(cx: &mut TestAppContext) {
+    for shift in [false, true] {
+        let mut s = stage(cx, 1);
+        let origin = s.origin();
+        let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+        let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
+        let edge = pm_panel_timeline::last_frame(0., s.out_of("l0"), 30.);
+        assert!(pps / 30. < 20., "a frame is {} points: the overshoot reaches the next", pps / 30.);
+        let y = px(tokens().metrics.ruler / 2.);
+        let x = |t: f64| origin + point(px(column + (t * pps) as f32), y);
+        let modifiers = if shift { Modifiers::shift() } else { Modifiers::none() };
+        // 12 points past it: inside the 15-point snap radius.
+        s.drag(cx, x(edge - 0.5), x(edge) + point(px(12.), px(0.)), modifiers);
+        let last = *s.recorder.seeks.borrow().last().unwrap();
+        if shift {
+            assert!(last > edge + 1e-6, "Shift lets the edge go: {last} vs {edge}");
+        } else {
+            assert!((last - edge).abs() < 1e-6, "the magnet holds the edge: {last} vs {edge}");
+        }
+    }
+}
 /// 2.0.9 aborted on a ruler click: a scrub's end reaches the editor from
 /// inside the timeline's own update, and the editor's facts read the edit
 /// tool by reading the timeline. They read the surface's shared tool instead.
