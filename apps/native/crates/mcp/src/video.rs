@@ -400,7 +400,12 @@ pub fn plan(
                 // nearest one, or the one inside the media or the
                 // composition when the nearest would pass them.
                 let on = |t: f64| (t * fps).round() / fps;
-                let start = if on(start) < start.min(first.max(0.)) - 1e-6 {
+                // A frame that passes the media's edge by a sliver is inside
+                // it (w262: 6444 frames at 30000/1001 end 0.2 ms before 6444
+                // frames of a 29.97 composition, and the floor lost a frame
+                // of every 29.97 and 59.94 export).
+                let sliver = 0.25 / fps;
+                let start = if on(start) < start.min(first.max(0.)) - sliver {
                     (start * fps - 1e-6).ceil() / fps
                 } else {
                     on(start)
@@ -409,7 +414,7 @@ pub fn plan(
                     Some(last) if asked_stop > end => last.max(end),
                     _ => f64::INFINITY,
                 });
-                let stop = if on(stop) > limit + 1e-6 {
+                let stop = if on(stop) > comp_dur + 1e-6 || on(stop) > limit + sliver {
                     (stop * fps + 1e-6).floor() / fps
                 } else {
                     on(stop)
@@ -444,7 +449,7 @@ pub fn plan(
                 let offset = start - from;
                 let source_in = (trim + offset * rate).max(0.);
                 let held_by_media = (asked_start < from && asked_start < first - 1e-6)
-                    || (asked_stop > end && last.is_some_and(|l| asked_stop > l.max(end) + 1e-6));
+                    || (asked_stop > end && last.is_some_and(|l| asked_stop > l.max(end) + sliver));
                 if held_by_media {
                     clip["note"] = json!(format!(
                         "The media holds {:.3}–{:.3} s here, so the clip runs {:.3}–{:.3} s (asked {:.3}–{:.3} s).",

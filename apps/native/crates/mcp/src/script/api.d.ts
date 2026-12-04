@@ -24,6 +24,45 @@ type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 /** Cubic-bezier handles [x1, y1, x2, y2], or a preset name. */
 type Ease = EasePreset | readonly [number, number, number, number];
 
+/** A layer mask's id (pm.masks.add / pm.masks.list). */
+type MaskId = string & { readonly __kind: "mask" };
+/** How a mask combines with the masks above it: add (union), subtract (cut out), intersect (keep only the overlap), difference (keep where exactly one covers). */
+type MaskMode = "add" | "subtract" | "intersect" | "difference";
+/** [x0, y0, x1, y1]: fractions from the top left (of the layer's picture for a video, image or solid; of the frame otherwise). */
+type MaskBox = readonly [number, number, number, number];
+interface MaskOptions {
+  shape?: "rect" | "ellipse";
+  box?: MaskBox;
+  /** Soft edge width in composition pixels (0: hard). */
+  feather?: number;
+  /** Degrees, about the box's centre. */
+  rotation?: number;
+  mode?: MaskMode;
+  /** Cover what lies outside the shape instead. */
+  inverted?: boolean;
+  name?: string;
+}
+interface MaskPatch extends Omit<MaskOptions, "shape"> { on?: boolean }
+interface MaskKey { time: Seconds; box?: MaskBox; feather?: number; rotation?: number; ease?: Ease }
+interface MaskInfo { id: MaskId; name: string; shape: "rect" | "ellipse"; mode: MaskMode; inverted: boolean; on: boolean; box: MaskBox; feather: number; rotation: number; of: "picture" | "frame"; animated?: ("box" | "feather" | "rotation")[]; path?: true }
+interface RegionOptions extends MaskOptions { start?: Seconds; end?: Seconds; over?: LayerId; keys?: readonly MaskKey[]; maskName?: string }
+interface MaskedRegion<E extends EffectId> { layer: LayerId; mask: MaskId; effect: Effect<E> }
+interface Rolled { from: Seconds; at: Seconds; clips: LayerId[]; clamped?: true; note?: string }
+interface Slid { start: Seconds; end: Seconds; moved: Seconds }
+interface SplitEdit { picture: Seconds; sound: Seconds; kind: "L" | "J" | "cut"; audio: [LayerId, LayerId]; clamped?: true; note?: string }
+interface ToLength { duration: Seconds; frames: number; fps: number; trimmed?: { clip: LayerId; from: Seconds; to: Seconds }[]; aligned?: { layer: LayerId; end?: Seconds; removed?: true }[] }
+interface Crossfaded { at: Seconds; duration: Seconds; how: string; clips: [LayerId, LayerId]; audio?: [LayerId, LayerId] }
+interface StatOptions extends GraphicsStyle { at: Seconds; duration?: Seconds; kicker?: string; label?: string; place?: "lowerLeft" | "lowerRight" | "upperLeft" | "upperRight" | "center"; count?: boolean; countFrom?: number }
+interface StatCard { plate: LayerId; bar: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
+interface EndCardOptions extends GraphicsStyle { at?: Seconds; duration?: Seconds; kicker?: string; cta?: string }
+interface EndCard { backdrop: LayerId; kicker: LayerId | null; headline: LayerId; button: LayerId | null; cta: LayerId | null; fade: LayerId; layers: LayerId[]; start: Seconds; end: Seconds }
+interface CountOptions { to: number; from?: number; start?: Seconds; end?: Seconds; decimals?: number; separator?: string; prefix?: string; suffix?: string; ease?: Ease }
+interface Counted { layer: LayerId; from: string; to: string; start: Seconds; end: Seconds; keys: number }
+interface GraphicsHouse { project: GraphicsStyle | null; user: GraphicsStyle | null; uses: "project" | "user" | null }
+interface GraphicsSaved { kind: "graphics"; scope: "user" | "project"; style: GraphicsStyle | null }
+interface Slipped { sourceIn: Seconds; sourceOut: Seconds }
+interface InsertEdit { clip: LayerId; edit: "insert" | "overwrite"; at: Seconds; length: Seconds; moved?: number; split?: LayerId[]; spanning?: LayerId[]; removed?: LayerId[]; trimmed?: LayerId[]; note?: string; captions?: Json }
+
 /** A place in pm for something not built yet: calling it is a type error that says what it will do and where it comes from. */
 type NotYetBuilt<What extends string> = { readonly __notYetBuilt: What };
 
@@ -142,7 +181,7 @@ declare namespace pm {
     function get(id: LayerId): Promise<LayerDetail>;
     /** Batch-read multiple layers in full (one host read instead of scanning per id). */
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
-    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. */
+    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. A solid's or shape's c.w, c.h and c.radius animate like any property (pm.keyframes.set), so a bar can grow without stretching its corners. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
     /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
     function set(ids: LayerId | readonly LayerId[], patch: LayerPatch, options?: { preserveHandEdits?: boolean }): Promise<void>;
@@ -219,16 +258,24 @@ declare namespace pm {
     function rippleDelete(range: RippleRange): Promise<Omit<CutResult, "snapped" | "held">>;
     /** Trim or extend a clip within its source: new composition start and/or end, on frames. An edge past what the media holds stops at the media's own start or end (`clamped`, with a note). An end past the composition's grows it (`extended`; `extend: false` refuses). `ripple: true`: the clip keeps its start and everything after closes up (a shortening is recorded as a cut, with `kind`/`reason` or a trim's) or opens up by what it gains. A captions, text or other layer without media takes new times too (captions keep their cues inside). Captions made from the edit follow. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }, options?: TrimOptions): Promise<Trimmed>;
-    /** Change which part of the source plays, without moving the clip. */
-    function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
+    /** Change which part of the source plays, without moving the clip: a new source in point, or `{ by }` seconds later (− earlier). Returns the source range now playing. */
+    function slip(clip: LayerId, to: Seconds | { by: Seconds }): Promise<Slipped>;
+    /** Roll the cut at `at` to `to` (on a frame): the clip ending there and the one starting there both change, so the cut plays earlier or later and nothing else moves. Pictures and sounds that meet there roll together (`clip` rolls one). Each side keeps to its media (`clamped`, with where it landed). */
+    function roll(at: Seconds, to: Seconds, options?: { clip?: LayerId }): Promise<Rolled>;
+    /** Slide a clip between its neighbours by `delta` seconds (+ later): it keeps its source range; the clip before ends later or earlier and the one after starts with it. */
+    function slide(clip: LayerId, delta: Seconds): Promise<Slid>;
     /** Speed ramp one video clip with a time curve (the inspector's Time › Remap): each key puts a source time (seconds into its media) at a composition time, eased between keys, so the clip runs slow, fast and slow again as one clip (never copies). The clip keeps its start and ends on the last key's frame; the composition grows (or, when it ended with its content, follows). Its own sound follows the curve. null turns remapping off. */
     function remap(clip: LayerId, keys: readonly RemapKey[] | null): Promise<void>;
-    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes. Later clips, spanning captions (and cues) and spanning music/audio beds ripple with it, and a composition that ended with its content still does; `ripple: false` leaves them. Not available yet: retimed sound. A clip with its own sound can't change speed: cut instead, or separate and drop its sound. */
-    function speed(clip: LayerId, speed: number, options?: { ripple?: boolean }): Promise<void>;
-    /** Not yet built: split-edit L/J cuts offsetting video and audio boundaries. */
-    const ljCut: NotYetBuilt<"pm.timeline.ljCut(clip, offset): L/J split edits (not yet built)">;
-    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. */
-    function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
+    /** Constant speed (2 = twice as fast) of a video or audio clip; its source range is kept, so its length changes. Its own sound plays at the new speed at its own pitch (Maintain Audio Pitch; `keepPitch: false`: the pitch follows the speed). Later clips, spanning captions (and cues) and spanning music/audio beds ripple with it, and a composition that ended with its content still does; `ripple: false` leaves them. */
+    function speed(clip: LayerId, speed: number, options?: { ripple?: boolean; keepPitch?: boolean }): Promise<void>;
+    /** J and L cuts: the sound's cut at the picture cut at `at` moves by `offset` seconds (+ an L cut: the outgoing sound runs on under the next picture; − a J cut: the next sound starts under the outgoing picture). Each side's sound goes onto its own audio layer (as Separate Audio does) and their cut is rolled; the pictures stay. */
+    function ljCut(at: Seconds, offset: Seconds): Promise<SplitEdit>;
+    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. Nothing else moves (edit "place", the default). */
+    function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit?: "place" }): Promise<LayerId>;
+    /** An insert edit: clips playing across `at` are split there and everything from `at` on moves later by the new clip's length (on frames), so the edit grows; the clip goes into the stack of the clips it joins. Layers without media playing across `at` (captions, titles, a bed) stay (`spanning`). An overwrite edit: what the same kind of clip (picture or sound) plays over the new clip's range is cut out and the new clip plays there; nothing moves. */
+    function insert(asset: MediaId, options: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit: "insert" | "overwrite" }): Promise<InsertEdit>;
+    /** Make the edit exactly `seconds` long, on whole frames ("make it 15 seconds"): longer, the last picture runs on at its end; shorter, the edit stops on that frame and what plays past it goes or ends there; with `clip`, that clip is trimmed or extended and what follows ripples. What ended with the edit (an end card, a bed, captions) ends with it again; the composition's duration is set to it. Fails when the media has no more to give. */
+    function toLength(seconds: Seconds, options?: { clip?: LayerId }): Promise<ToLength>;
     /** Move clips: `at` places the earliest start, `delta` shifts them (on whole frames, or exactly onto another clip's edge within half a frame). Past the composition's end it grows to hold them (`extended`), unless `extend: false`. Captions made from the edit follow. */
     function move(clips: LayerId | readonly LayerId[], to: Place & { extend?: boolean }): Promise<{ extended?: { from: Seconds; to: Seconds }; captions?: Json } | void>;
     /** Duplicate clips at a time or offset; returns the copies in order. */
@@ -284,14 +331,30 @@ declare namespace pm {
     function move(effect: Effect<EffectId> | AppliedEffect, index: number): Promise<void>;
   }
 
+  // #topic masks
+  /** Layer masks (the inspector's Mask rows): limit a layer, or an effect, to a region. A box is [x0, y0, x1, y1] in fractions from the top left: of the layer's own picture for a video, image or solid (a face box from pm.media.shots or pm.reframe.read is one, on a clip of that media), of the frame for any other layer (an adjustment layer, text). Masks combine top to bottom by mode. */
+  namespace masks {
+    /** Add a mask (default: a rect over the middle half, hard-edged, adding); returns its id. A mask on a clip cuts the clip to the shape (what lies outside shows what is beneath); to change only a region's look, use region. */
+    function add(layer: LayerId, options?: MaskOptions): Promise<MaskId>;
+    /** A layer's masks, top first, with their box, feather and rotation at the playhead and which of them are animated. */
+    function list(layer: LayerId): Promise<MaskInfo[]>;
+    /** Change a mask's box, feather, rotation, mode, inversion, name or on. With `time`, box, feather and rotation become keyframes at that composition time (eased with `ease`). */
+    function set(layer: LayerId, mask: MaskId, patch: MaskPatch, options?: { time?: Seconds; ease?: Ease }): Promise<void>;
+    /** Animate a mask: keys at composition times (box, feather, rotation each optional), replacing that field's earlier animation; a wipe's edge or a moving face is followed this way. */
+    function animate(layer: LayerId, mask: MaskId, keys: readonly MaskKey[]): Promise<void>;
+    function remove(layer: LayerId, mask: MaskId): Promise<void>;
+    /** An effect in one region of the frame only: an adjustment layer (start–end, default `over`'s span or the whole composition; placed just above `over`, else on top) holding the effect, masked to `box` (frame fractions; default ellipse) with `feather` and optional `keys`. A regional grade (colorWheels on the webcam half of a wipe), a blurred face or logo (gaussianBlur over its box), a shaped vignette fix (exposure with inverted: true and a wide feather). */
+    function region<E extends EffectId>(effect: E, params: EffectParams[E], options?: RegionOptions): Promise<MaskedRegion<E>>;
+  }
+
   // #topic color
   namespace color {
     /** Grade clips with one look (Color Wheels, plus a log-to-Rec.709 Color Space Transform first on log footage such as Apple Log, S-Log3, V-Log, LogC). strength 0–1 (default 1); wheels overrides any Color Wheels parameter. */
     function grade(clips: readonly LayerId[], options?: GradeOpts): Promise<Effect<"colorWheels">[]>;
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
-    /** Not yet built: luma percentiles and white balance of a layer at a time. */
-    const measure: NotYetBuilt<"pm.color.measure(layer, time): luma percentiles and white balance (w190)">;
+    /** Measure colour instead of eyeballing it: per frame, luma mean and percentiles (0–100), RGB means, white balance (rOverG, bOverG, `warmth` = ln((R/G)/(B/G)): + warm / − cool, `tint` + green / − magenta, read from near-neutral pixels when there are enough, and the `cast` that names it), black and white levels (0.5th / 99.5th luma percentile) with crushed and clipped shares, saturation, a 10-column waveform [p5, p50, p95] and a vectorscope summary; with several frames, their `mean`. Target "composition" (default) or a clip: the rendered frame, every grade applied (a clip: at its own times unless `at`/`span` say); an asset, a `{ path }` or `source: true`: the source frames before any effect. `region` [x0, y0, x1, y1] as fractions of the frame (e.g. a grey card or a face). Measure, adjust (pm.color.grade, Color Balance…), measure again until the numbers say neutral. */
+    function measure(target?: MediaSource | "composition", options?: ColorMeasureOptions): Promise<ColorMeasurement>;
     /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
     function lut(layer: LayerId, file: string, options?: Omit<EffectParams["applyColorLut"], "lut">): Promise<Effect<"applyColorLut">>;
   }
@@ -312,8 +375,11 @@ declare namespace pm {
     function list(kind?: "caption" | "ease"): PresetInfo[];
     /** The saved house styles: the open project's, the person's, and which one captions use (`uses`: the project's wins). */
     function saved(kind?: "caption"): HouseStyles;
+    function saved(kind: "graphics"): GraphicsHouse;
     /** Save a house style once, when the person asks for a lasting look ("always caption like this"): pm.captions.generate and reels.make use it whenever no style is asked for. `scope` "user" (default: all their projects) or "project" (this project only; it wins over theirs). null clears it. */
     function save(kind: "caption", style: CaptionPreset | CaptionStyle | null, options?: { scope?: "user" | "project" }): HouseStyleSaved;
+    /** The look of titles, lower thirds, stat cards and end cards (pm.text.title / stat / endCard use it when the call doesn't say). */
+    function save(kind: "graphics", style: GraphicsStyle | null, options?: { scope?: "user" | "project" }): GraphicsSaved;
   }
 
   // #topic text
@@ -322,6 +388,12 @@ declare namespace pm {
     function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
     function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
+    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an accent bar, an optional `kicker` above the value and `label` under it; it slides in at `at` (on the line that states it) and out after `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
+    function stat(value: string | number, options: StatOptions): Promise<StatCard>;
+    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) in an outlined button, built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
+    function endCard(headline: string, options?: EndCardOptions): Promise<EndCard>;
+    /** Count a text layer's number from `from` (0) to `to` between `start` (its start) and `end` (1.5 s later), eased (`ease`, default easeOut), with `decimals`, a thousands `separator` (",") and a `prefix`/`suffix` ("$", "%"). Its text is keyed (held) on each frame it changes; any text can be keyed the same way: pm.keyframes.set(layer, "c.text", [{ time, value, hold: true }]). */
+    function count(layer: LayerId, options: CountOptions): Promise<Counted>;
     /** Add a text layer. Position is in composition pixels from the top-left. */
     function add(content: string, options?: TextOptions): Promise<LayerId>;
     /** Change a text layer's words or style. */
@@ -348,8 +420,15 @@ declare namespace pm {
     function corrections(): Promise<Replace>;
     /** Whether every cue fits the column, highlight and all, and the size it fits at. */
     function fit(layer: LayerId): Promise<CaptionFit>;
-    /** The captions as SRT or WebVTT text. */
+    /** The captions as SRT or WebVTT text. With options: re-cut by phrase to delivery rules (CaptionRules; e.g. 42 characters, 2 lines, 17–20 cps) and, with `path`, written to the export folder under that name ("Film.srt"); returns the text, the file and a report (longest line, cues over a rule). */
     function exportText(layer: LayerId, format: "srt" | "vtt"): Promise<string>;
+    function exportText(layer: LayerId, format: "srt" | "vtt", options: CaptionRules & { path?: string; replace?: boolean }): Promise<CaptionFile>;
+    /** The spoken sentences the captions hold ({ i, text, start, end }, composition seconds): translate each yourself, then pm.captions.translate. */
+    function sentences(layer: LayerId): Promise<{ i: number; text: string; start: Seconds; end: Seconds }[]>;
+    /** A subtitle layer in another language from your translations (one line per pm.captions.sentences entry, in order): each line re-timed to the speech it translates and cut to the rules; tagged `language` (sidecars name it Film.es.srt). */
+    function translate(layer: LayerId, language: string, lines: readonly string[], options?: CaptionRules & { name?: string; style?: CaptionStyleInput }): Promise<{ layer: LayerId; cues: number; report: CaptionReport }>;
+    /** Re-cut a layer's cues in place to delivery rules (burned-in subtitles to a spec). */
+    function segment(layer: LayerId, rules?: CaptionRules): Promise<{ cues: number; report: CaptionReport }>;
     namespace corrections {
       /** Take corrections out by their heard words: the transcript and later generates spell those words as heard again. */
       function remove(heard: string | readonly string[]): Promise<{ removed: string[]; corrections: Replace }>;
@@ -413,14 +492,16 @@ declare namespace pm {
     function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
     /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result). Rare transients take any limiting; the loudest 5% of the speech (`peakP95Db`, its 10 ms peaks) takes at most 4 dB, so speech reaches −14 and −16 LUFS at −1 dBTP. `reached` says whether the target was met; when not, `peakLimited` and a `note` say why and what to do. */
     function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
-    /** Even the voices of an interview or call: each speaker the dialogue read tells apart (Dialogue.speakers) comes to the mean of their speech levels (or `targetDb`), at most ±12 dB. A piece one person speaks gets one gain; a piece where the speaker changes gets a short ramp in the gap between turns (c.gain / c.audioGain keys). Then set loudness with mixLoudness. */
+    /** Even the voices of an interview or call: every line (one speaker's run) is measured (LUFS) and brought to `targetLufs` (default the speakers' mean), at most ±12 dB, with a short ramp in the gap where the voice changes (c.gain on audio clips, c.audioGain on video clips). Honours pm.media.assignSpeaker. Returns each line's level, gain and the mix re-measured there (`spreadLu` between speakers). Then set overall loudness with mixLoudness. */
     function evenSpeakers(clips: Clips, options?: EvenSpeakers): Promise<VoicesEvened>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
-    /** Not yet built: constant-power audio crossfades between adjacent clips. */
-    const crossfade: NotYetBuilt<"pm.audio.crossfade(a, b, duration): constant-power audio crossfade (not yet built)">;
-    /** Not yet built: tempo / beat detection (BPM and beat times) for music beds. */
-    const bpm: NotYetBuilt<"pm.audio.bpm(source): tempo and beat grid detection (not yet built)">;
+    /** Constant-power crossfade across the cut where clip `a` ends and clip `b` starts (video with its own sound, or audio). Up to 0.2 s (the default) it is the join's own overlap: both sides play on past the cut, equal power, no handles taken from the edit. Longer, each side's sound goes onto its own audio layer, overlapping by `duration` centred on the cut, with equal-power gain keys (other gain keys kept); that needs media past each side's edge. */
+    function crossfade(a: LayerId, b: LayerId, duration?: Seconds): Promise<Crossfaded>;
+    /** Listen to music for its pulse (agents can't hear; this can): tempo with confidence and half/double-time alternatives, beat and downbeat (bar) times, meter, and onsets (hits, notes, accents) with their strength 0–1. Times are on the composition timeline for a clip (beats the clip doesn't play are left out), else the source's seconds. Cut on `beats` or `downbeats`; strong `onsets` (strength ≥ 0.5) are the hits. Under 0.5 `tempoConfidence` the sound has no steady pulse (speech, ambience). `tempo` prefers that BPM when the pulse is ambiguous. */
+    function beats(source: MediaSource, options?: { start?: Seconds; end?: Seconds; tempo?: number }): Promise<Beats>;
+    /** Line up two recordings of the same sound (two cameras of one take, a camera's scratch track and a separate recorder): cross-correlates their sound and returns `offset` (a sound at t in a is at t + offset in b, source seconds), `confidence` 0–1, `driftPpm` (one clock running fast) and, for two clips, `shift`: move b by it (b's start += shift) and they play in sync; for a clip and an asset, `bFrom`: where b's start goes on the timeline. Handles partial overlap; `search` limits the offsets tried (seconds); start/end limit a's window. Under 0.5 confidence there is no clear match. */
+    function align(a: MediaSource, b: MediaSource, options?: { search?: Seconds; start?: Seconds; end?: Seconds }): Promise<Alignment>;
   }
 
   // #topic look
@@ -573,7 +654,7 @@ interface Understanding {
   name: string;
   kind: string;
   duration: Seconds;
-  video: { width: number; height: number; fps: number; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
+  video: { width: number; height: number; fps: number; /** the picture's frame count and [first frame starts, last frame ends] in source seconds: trim to frames / fps, not duration × fps (the container can run a frame longer) */ frames?: number; picture?: [Seconds, Seconds]; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
   audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
   /** The words are in `words`; a segment holds its own words again only with `full: true`. */
   transcript: (Omit<Transcript, "segments"> & { segments: { start: Seconds; end: Seconds; text: string; words?: Word[]; speaker: string | null }[] }) | null;
@@ -591,7 +672,7 @@ interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcr
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 /** sentence-start: a sentence's first word or two play and the edit cuts away or ends; back-reference: the edit opens on "like I said" or the like, pointing at something it doesn't play. */
-interface Finding { kind: "flash-frame" | "blank" | "gap" | "overlap" | "doubled-audio" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; /** "blocking": fix it; "listen": worth a listen (a breath cut or click by ear). ok means no blocking finding. */ rank: "blocking" | "listen"; message: string; time: Seconds | null; /** the same as time (the name tighten and joins use) */ at: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "gap" | "overlap" | "doubled-audio" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "graphic-over-speech" | "other"; /** "blocking": fix it; "listen": worth a listen (a breath cut or click by ear). ok means no blocking finding. */ rank: "blocking" | "listen"; message: string; time: Seconds | null; /** the same as time (the name tighten and joins use) */ at: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
@@ -681,7 +762,7 @@ interface Layer {
   hasAudio?: boolean;
 }
 /** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
-type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
 /** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";
@@ -701,7 +782,8 @@ interface LayerDetail extends Layer {
   /** Clips with sound: the clip's gain as set (1 = as recorded; tighten's eased voice steps and evened speakers show here), in dB, and its keys when it changes over the clip (composition seconds). Set it with pm.audio.set. */
   audio?: { gain: number; gainDb: number | null; keys?: { time: Seconds; gain: number; gainDb: number | null }[] };
 }
-interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean }
+/** `params`: each parameter as set now (a keyed one: its value at the playhead's read, named in `animated`). */
+interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean; params: { [param: string]: Json }; animated?: string[] }
 /** An effect on a layer, returned by pm.effects.add. */
 interface Effect<E extends EffectId> {
   readonly id: EffectInstanceId;
@@ -731,8 +813,12 @@ interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
 /** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */
-interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
-interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
+interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number;
+  /** Moves with this layer from now on; it shows where its own position puts it (composition pixels) at its start, as pm.layers.set({ parent }) keeps it. Parent before animating the parent. */
+  parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
+interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+  /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
+  parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** One editing skill (pm.skills.list). */
 interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added"; /** Its text's size. */ bytes: number }
@@ -1006,8 +1092,10 @@ interface JoinSound { at: Seconds; levelJumpDb: number | null; roomJumpDb: numbe
 /** A [start, end] range in seconds. */
 type Span = readonly [Seconds, Seconds];
 interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
-interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
-interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
+interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
+interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
+  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
+  tracking?: number; leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
@@ -1022,6 +1110,10 @@ interface CaptionsResult { layer: LayerId; cues: number; /** whose saved house s
 interface ReelWord { word: number }
 interface ReelRange { /** source seconds, or { word } to start just before that word (the snap keeps it) */ start: Seconds | ReelWord; /** source seconds, or { word } to end just after that word (the snap keeps it) */ end: Seconds | ReelWord; name?: string; cuts?: readonly WordCut[]; /** false: exactly as given, not snapped to whole sentences */ snap?: boolean; /** false: this reel cuts no restart its cuts don't name */ restarts?: boolean }
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
+/** Subtitle delivery rules (defaults: 42 characters a line, 2 lines, 0.83–7 s, 20 characters a second). dropFillers takes out um/uh, stutters and cut-off words. */
+interface CaptionRules { maxCharsPerLine?: number; maxLines?: number; minDuration?: Seconds; maxDuration?: Seconds; maxCps?: number; dropFillers?: boolean; gap?: Seconds }
+interface CaptionReport { cues: number; longestLine: number; overLines: number; overCps: number; maxCps: number; short: number; long: number; dropped: number }
+interface CaptionFile { text: string; cues: number; path?: string; report?: CaptionReport; note?: string }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
 /** `fromEdit: true`: caption the edit as it plays (every piece's kept words from the dialogue read, in composition time; clips may be []); run it after the cuts, nothing to remap. `avoidInsets: false` leaves the captions where the style puts them instead of clear of a picture-in-picture inset. */
 /** heard → said */
@@ -1039,19 +1131,25 @@ type CaptionBand = "lower" | "upper" | { y: number };
 interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a locked lower band too tall for the room under the faces: the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
+/** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
+interface GraphicsStyle { font?: string; color?: Color; muted?: Color; accent?: Color; plate?: Color; weight?: number }
 interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string }
 interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];
 /** `targetDb`: the speech level every voice comes to (default: the mean of theirs). */
-interface EvenSpeakers { targetDb?: number }
-/** What pm.audio.evenSpeakers set: each speaker's measured level and gain, the clips it set and how many got ramps at speaker changes. */
-/** Each speaker's level where these clips play it and the gain that brings it to the speakers' mean; every turn of 0.4 s or more also comes to its speaker's level (by at most 6 dB), so a handoff never jumps. `turns`: speaker turns levelled. */
-interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; turns?: number; note?: string }
+/** targetLufs: the loudness every line comes to (default: the speakers' mean); targetDb is the same, kept for older scripts. */
+interface EvenSpeakers { targetLufs?: number; targetDb?: number }
+/** What pm.audio.evenSpeakers set. Each line (one speaker's run, split at long pauses) was measured (BS.1770 LUFS) and brought to `targetLufs` (a line under 1 s takes its speaker's gain; at most ±12 dB), with short ramps in the gaps between voices. Speakers follow the words' speaker as pm.media.assignSpeaker left it. `mixLufs` / `spreadLu`: the composition's mix read again per line and per speaker after the change. `clips`: pieces set; `keyed`: pieces given ramps. */
+interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelLufs: number | null; gainDb: number; talkSeconds: Seconds; mixLufs?: number | null }[]; lines: { speaker: number; start: Seconds; end: Seconds; text: string; levelLufs: number | null; gainDb: number | null; mixLufs: number | null }[]; targetLufs?: number; spreadLu?: number; clips: number; keyed: number; linesOmitted?: number; note?: string }
 /** pm.reframe.clips options. `shots`: shot changes in source seconds (default: found in the footage; false: one framing per piece); `graphics: false` ignores graphics that hold still over the media. */
-interface ReframeOpts { shots?: readonly Seconds[] | false; graphics?: boolean; /** false: one framing per shot, whatever text comes and goes in it */ text?: boolean }
+interface ReframeOpts { shots?: readonly Seconds[] | false; graphics?: boolean; /** false: one framing per shot, whatever text comes and goes in it */ text?: boolean;
+  /** "auto" (default): fill the frame, except a shot with no face whose drawn-in text or graphics no fill keeps whole or out, which is shown whole over a blurred, soundless copy of itself filling the frame; "fill"; "fit" (every piece whole over its blurred fill). */
+  layout?: "auto" | "fill" | "fit";
+  /** Blur the footage's own subtitle lines where the frame shows them (before new captions go on). */
+  coverSubtitles?: boolean }
 /** Each piece framed: its shot (source seconds), zoom past the fill, punch-in kept, whether a face was placed, each text block and graphic of its shot "in" (wholly in frame), "out" or "cut" (no framing kept it whole or out), and `follow` when keys follow a moving face. */
-interface Reframed { pieces: { id: LayerId; at: Seconds; source: [Seconds, Seconds]; shot: [Seconds, Seconds]; zoom: number; punchIn?: number; face: "placed" | "none found"; text: ("in" | "out" | "cut")[]; graphics: ("in" | "out" | "cut")[]; follow?: string; cut?: string[] }[]; shots: number; /** how many framing changes are where text came on or went off */ textChanges?: number; /** pieces split at a camera change or a text change (composition and source seconds) */ split?: { at: Seconds; source: Seconds }[]; /** joins whose dissolve became a cut because the framing changes there */ dissolvesToCuts?: Seconds[]; /** pieces that started or ended one or two frames into a neighbouring shot: the frames trimmed (ripple) at its start or end, or `kept` with why */ strays?: { piece: LayerId; at: Seconds; start?: number; end?: number; kept?: true; note?: string }[]; summary: string }
+interface Reframed { pieces: { id: LayerId; at: Seconds; source: [Seconds, Seconds]; shot: [Seconds, Seconds]; zoom: number; punchIn?: number; face: "placed" | "none found"; text: ("in" | "out" | "cut")[]; graphics: ("in" | "out" | "cut")[]; follow?: string; cut?: string[]; layout?: "fit"; fill?: LayerId; subtitlesCovered?: number }[]; shots: number; /** how many framing changes are where text came on or went off */ textChanges?: number; /** pieces split at a camera change or a text change (composition and source seconds) */ split?: { at: Seconds; source: Seconds }[]; /** joins whose dissolve became a cut because the framing changes there */ dissolvesToCuts?: Seconds[]; /** pieces that started or ended one or two frames into a neighbouring shot: the frames trimmed (ripple) at its start or end, or `kept` with why */ strays?: { piece: LayerId; at: Seconds; start?: number; end?: number; kept?: true; note?: string }[]; summary: string }
 type FracBox = [number, number, number, number];
 interface PictureRead { asset: MediaId; range: [Seconds, Seconds]; cuts: Seconds[]; graphics: FracBox[]; shots: { start: Seconds; end: Seconds; /** where text that comes and goes in the shot comes on or goes off */ textChanges?: Seconds[]; faces: { t: Seconds; faces: FracBox[] }[]; subject: { t: Seconds; face: FracBox }[]; text: { box: FracBox; share: number }[]; graphics: FracBox[] }[] }
 interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; /** Each reel is framed per shot (pm.reframe.clips: faces placed, text drawn into the footage kept whole or out); false keeps one centred fill. */ reframe?: ReframeOpts | false; tighten?: TightenOptions | false; captions?: CaptionGen | false; /** false leaves two voices as recorded. */ evenSpeakers?: boolean; loudness?: number | false; /** true: no listening to the joins (faster; review with listen after). */ quick?: boolean; /** false: no placement frame per reel. */ frames?: boolean; /** false: ranges as given (default: each ends on a sentence's end, and starts on its sentence's start when that is within 4 s, else off any word with a warning; `snapped` says how). Either way a range never ends on a sentence's first word or two. */ snap?: boolean; /** false: the read's restarts no cut names stay (default: each delivery before the last said the same way is cut, as a restart; `restarts` lists them). Low-confidence repeats and doubled intensifiers ("very, very") always stay. */ restarts?: boolean; /** false: held cuts are left for you (default: each tries its exact-dip options, a filler taken with a filler, and a cut between the quietest points either side, each listened to and put back unless heard clean; `settled` and `held` say what happened). */ settle?: boolean; /** true: every range, join and measurement in `cut` (default compact, to fit what a script returns). */ full?: boolean }
@@ -1077,7 +1175,66 @@ interface Reel { composition: CompositionId; name: string; /** the media range i
   failed?: true; error?: string }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
-type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
+/** An asset, a clip, or a file by absolute path (read without importing it; reads only: probe, waveform, loudness, look, beats, align). */
+type MediaSource = { asset: MediaId } | { clip: LayerId } | { path: string } | MediaId | LayerId | MediaAsset | Layer;
+interface ColorMeasureOptions { at?: Seconds | readonly Seconds[]; span?: [Seconds, Seconds]; count?: number; region?: [number, number, number, number]; source?: boolean }
+interface ColorFrame {
+  time: Seconds;
+  pixels: number;
+  luma: { mean: number; p1: number; p5: number; p25: number; p50: number; p75: number; p95: number; p99: number };
+  rgb: { r: number; g: number; b: number };
+  whiteBalance: { rOverG: number; bOverG: number; cast: string; warmth: number; tint: number; basis: string; neutralShare: number };
+  levels: { black: number; white: number; crushed: number; clipped: number };
+  saturation: { mean: number; p95: number };
+  waveform: [number, number, number][];
+  vectorscope: { meanCb: number; meanCr: number; castHueDeg: number; castChroma: number; chromaP50: number; chromaP95: number; hues: Record<string, number> };
+}
+interface ColorMeasurement {
+  of: "rendered composition" | "source frames";
+  frames: ColorFrame[];
+  /** Several frames: their means. */
+  mean?: { luma: number; lumaP50: number; black: number; white: number; warmth: number; tint: number; rOverG: number; bOverG: number; saturation: number };
+}
+interface Beats {
+  /** Beats per minute (from the beats found). */
+  tempo: number;
+  /** 0–1: how steady and clear the pulse is. */
+  tempoConfidence: number;
+  /** Other readings of the same pulse (half / double time) and their score against the chosen one (1 = as likely). */
+  alternatives: { tempo: number; score: number }[];
+  /** Beats per bar (3 or 4). */
+  meter: number;
+  beats: Seconds[];
+  /** Onset strength on each beat, 0–1. */
+  beatStrength: number[];
+  /** The first beat of each bar. */
+  downbeats: Seconds[];
+  /** 0–1: how clearly the bar's first beat stands out (low: treat downbeats as a guess). */
+  downbeatConfidence: number;
+  onsets: { time: Seconds; strength: number }[];
+  /** "composition" for a clip, else "source". */
+  timeBase: string;
+  window: { start: Seconds; end: Seconds };
+}
+interface Alignment {
+  /** A sound at t in a is at t + offset in b (each source's own seconds). */
+  offset: Seconds;
+  /** 0–1: how alike the two sound at that offset and how clearly it beats every other. */
+  confidence: number;
+  correlation: number;
+  /** The next best offset over a second away. */
+  runnerUp?: { offset: Seconds; correlation: number } | null;
+  /** How the offset changes along the take, parts per million (b's clock fast reads positive); null when too short to tell. */
+  driftPpm: number | null;
+  /** Where the two overlap, in a's source seconds. */
+  overlap: [Seconds, Seconds];
+  /** Each checked stretch: [a's time, its offset, its correlation]. */
+  windows: [Seconds, Seconds, number][];
+  /** Two clips: move b by this (b's start += shift) to play in sync with a. */
+  shift?: Seconds;
+  /** A clip and an asset: where b's start goes on the timeline. */
+  bFrom?: Seconds;
+}
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
@@ -1180,6 +1337,8 @@ type Command = HandEditOption & (
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
+  | { type: "edit_timing"; target: LayerId; action: "roll" | "slide" | "speed"; edge?: "in" | "out"; time?: Seconds; delta?: Seconds; speed?: number; ripple?: boolean; keepPitch?: boolean }
+  | { type: "edit_mask"; target: LayerId; action: "add" | "remove" | "set" | "reorder"; maskId?: MaskId; shape?: "rect" | "ellipse"; index?: number; time?: Seconds; patch?: { mode?: MaskMode; on?: boolean; inverted?: boolean; name?: string } }
   | { type: "set_scene_parameter"; name: string; label?: string; control?: string; value: Json; min?: number; max?: number; options?: readonly Json[] }
   | { type: "transform_layers"; transform: { [key: string]: Json }; state?: { [key: string]: Json } }
   | { type: "create_section"; section: { [key: string]: Json } }

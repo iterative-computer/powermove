@@ -179,6 +179,41 @@ fn roll_moves_the_edit_between_neighbours_and_clamps() {
     assert_eq!(s.history().undo_label(), Some("Roll Edit"));
 }
 
+/// A picture's cut rolls with the next picture, not with a separated sound
+/// (or a title) that starts at the same cut and comes first in the stack.
+#[test]
+fn roll_takes_the_neighbour_of_the_same_kind() {
+    let sounds = r#""layers": [
+    {"id": "sa", "type": "audio", "name": "A sound", "from": 0, "dur": 2, "on": true,
+     "d": {"asset": "v1", "trim": 0, "speed": 1}, "p": {}},
+    {"id": "s", "type": "audio", "name": "B sound", "from": 2, "dur": 3, "on": true,
+     "d": {"asset": "v1", "trim": 5, "speed": 1}, "p": {}},"#;
+    let doc = parse(&PROJECT.replacen(r#""layers": ["#, sounds, 1)).unwrap();
+    let mut s = DocumentStore::new_untitled(doc);
+    run(
+        &mut s,
+        TimingCommand::Roll {
+            layer_id: "a".into(),
+            edge: TimeEdge::Out,
+            time: 2.5,
+        },
+    );
+    assert_eq!(span(&s, "a"), (0.0, 2.5));
+    assert_eq!(span(&s, "b"), (2.5, 2.5), "the next picture gives way");
+    assert_eq!(span(&s, "s"), (2.0, 3.0), "the sound at the cut stays");
+    run(
+        &mut s,
+        TimingCommand::Roll {
+            layer_id: "sa".into(),
+            edge: TimeEdge::Out,
+            time: 2.6,
+        },
+    );
+    assert_eq!(span(&s, "sa"), (0.0, 2.6));
+    assert!(close(span(&s, "s").0, 2.6), "the sounds roll together");
+    assert_eq!(span(&s, "b"), (2.5, 2.5), "the pictures stay");
+}
+
 #[test]
 fn slide_moves_the_layer_between_its_neighbours() {
     let mut s = store();

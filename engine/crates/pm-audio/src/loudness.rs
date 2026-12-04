@@ -32,6 +32,8 @@ pub struct TruePeak {
     history: Vec<[f64; 16]>,
     sample_peak: f64,
     true_peak: f64,
+    /// The true peak since the last [`Self::take_block`].
+    block_peak: f64,
 }
 
 impl TruePeak {
@@ -65,7 +67,13 @@ impl TruePeak {
             history: vec![[0.0; 16]; channels.max(1)],
             sample_peak: 0.0,
             true_peak: 0.0,
+            block_peak: 0.0,
         }
+    }
+
+    /// The true peak since the last call (linear), and a fresh block.
+    pub fn take_block(&mut self) -> f64 {
+        std::mem::take(&mut self.block_peak)
     }
 
     pub fn push(&mut self, planar: &[&[f32]], frames: usize) {
@@ -84,6 +92,7 @@ impl TruePeak {
                         acc += h * t;
                     }
                     self.true_peak = self.true_peak.max(acc.abs());
+                    self.block_peak = self.block_peak.max(acc.abs()).max(x.abs());
                 }
             }
         }
@@ -118,6 +127,10 @@ pub struct MixLoudness {
     pub peak_p95_db: Option<f64>,
     /// Rendered voice errors, if any.
     pub errors: Vec<(String, String)>,
+    /// The mix's 100 ms K-weighted sub-blocks from `first` (spans read from them).
+    pub blocks: Blocks,
+    /// The true peak (linear) of each 10 ms from `first`.
+    pub peaks: Vec<f32>,
 }
 
 /// The `q` quantile of the blocks' peaks that sound (over −60 dBFS), in dB.
@@ -148,17 +161,10 @@ pub fn measure_mix(
     let mut scratch = vec![Vec::<f32>::new(); channels];
     let block = (format.sample_rate as usize / 100).max(1);
     let mut blocks_peak: Vec<f32> = vec![];
+    let mut true_peaks: Vec<f32> = vec![];
     let (mut run, mut run_peak) = (0usize, 0f32);
     let summary = crate::offline::render(mixer, first, end, 4096, |_, inter| {
         let frames = inter.len() / channels.max(1);
-        for frame in inter.chunks(channels.max(1)) {
-            run_peak = frame.iter().fold(run_peak, |m, v| m.max(v.abs()));
-            run += 1;
-            if run == block {
-                blocks_peak.push(run_peak);
-                (run, run_peak) = (0, 0.);
-            }
-        }
         for (c, buf) in scratch.iter_mut().enumerate() {
             buf.clear();
             buf.reserve(frames);
@@ -166,11 +172,29 @@ pub fn measure_mix(
                 buf.push(inter[i * channels + c]);
             }
         }
-        let planar: Vec<&[f32]> = scratch.iter().map(|c| c.as_slice()).collect();
-        meter.push(&planar, frames);
-        peak.push(&planar, frames);
+        // 10 ms at a time, so each block's sample and true peak are kept.
+        let mut at = 0;
+        while at < frames {
+            let take = (block - run).min(frames - at);
+            let planar: Vec<&[f32]> = scratch.iter().map(|c| &c[at..at + take]).collect();
+            for frame in &inter[at * channels..(at + take) * channels] {
+                run_peak = run_peak.max(frame.abs());
+            }
+            meter.push(&planar, take);
+            peak.push(&planar, take);
+            run += take;
+            at += take;
+            if run == block {
+                blocks_peak.push(run_peak);
+                true_peaks.push(peak.take_block() as f32);
+                (run, run_peak) = (0, 0.);
+            }
+        }
         Ok(())
     })?;
+    if run > 0 {
+        true_peaks.push(peak.take_block() as f32);
+    }
     let blocks = meter.finish();
     let measured = blocks.loudness(0, usize::MAX);
     let (true_peak, sample_peak) = peak.finish();
@@ -182,7 +206,58 @@ pub fn measure_mix(
         sample_peak_db: peak_db(sample_peak),
         clipping: true_peak >= 1.0 || sample_peak >= 1.0,
         errors: summary.errors,
+        blocks,
+        peaks: true_peaks,
     })
+}
+
+/// Loudness of a span of a measured programme.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpanLoudness {
+    /// Gated integrated loudness (LUFS); a span under 400 ms reads from its
+    /// 100 ms blocks (gated the same way).
+    pub integrated: Option<f64>,
+    /// The loudest 3 s (short-term) and 400 ms (momentary) windows inside
+    /// it (LUFS); short-term needs 3 s.
+    pub short_term_max: Option<f64>,
+    pub momentary_max: Option<f64>,
+}
+
+impl Blocks {
+    /// Loudness of several spans of sub-blocks (`[first, last)` each) read
+    /// as one programme: their 400 ms windows gated together. One span is
+    /// its own integrated loudness and maxima.
+    pub fn spans(&self, spans: &[(usize, usize)]) -> SpanLoudness {
+        let mut momentary = vec![];
+        let mut short = vec![];
+        let mut singles = vec![];
+        for &(a, b) in spans {
+            let span = &self.energy[a.min(self.energy.len())..b.min(self.energy.len())];
+            singles.extend_from_slice(span);
+            let mean = |w: &[f64]| w.iter().sum::<f64>() / w.len() as f64;
+            if span.len() >= 4 {
+                momentary.extend(span.windows(4).map(mean));
+            }
+            if span.len() >= 30 {
+                short.extend(span.windows(30).map(mean));
+            }
+        }
+        let gated = |blocks: &[f64]| -> Option<f64> {
+            let loud: Vec<f64> = blocks.iter().copied().filter(|z| lufs(*z) > -70.).collect();
+            if loud.is_empty() {
+                return None;
+            }
+            let gate = lufs(loud.iter().sum::<f64>() / loud.len() as f64) - 10.;
+            let kept: Vec<f64> = loud.into_iter().filter(|z| lufs(*z) > gate).collect();
+            (!kept.is_empty()).then(|| lufs(kept.iter().sum::<f64>() / kept.len() as f64))
+        };
+        let max = |v: &[f64]| v.iter().copied().filter(|z| lufs(*z) > -70.).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z)))).map(lufs);
+        SpanLoudness {
+            integrated: if momentary.is_empty() { gated(&singles) } else { gated(&momentary) },
+            short_term_max: max(&short),
+            momentary_max: max(&momentary),
+        }
+    }
 }
 
 /// One biquad, transposed direct form II.
@@ -432,6 +507,30 @@ mod tests {
     /// 4× oversampling true peak catches inter-sample peaks: an fs/4 sine
     /// sampled at 45° has sample peak 0.7071 (−3.01 dBFS) but true peak 1.0
     /// (0.00 dBTP), while a well-sampled 1 kHz sine reads its true amplitude.
+    #[test]
+    fn spans_read_each_level_and_groups_read_together() {
+        // 4 s at −6 dBFS then 4 s 10 dB down: each span reads its own level,
+        // a short span reads from its 100 ms blocks, a group reads both.
+        let rate = 48_000;
+        let mut tone = sine(rate, 997., 0.5, 4.);
+        tone.extend(sine(rate, 997., 0.5 / 10f64.sqrt(), 4.));
+        let mut meter = Meter::new(rate, 1);
+        meter.push(&[&tone], tone.len());
+        let blocks = meter.finish();
+        let loud = blocks.spans(&[(0, 40)]);
+        let soft = blocks.spans(&[(40, 80)]);
+        let gap = loud.integrated.unwrap() - soft.integrated.unwrap();
+        assert!((gap - 10.).abs() < 0.3, "{loud:?} {soft:?}");
+        assert!((loud.short_term_max.unwrap() - loud.integrated.unwrap()).abs() < 0.3);
+        let short = blocks.spans(&[(10, 13)]);
+        assert!((short.integrated.unwrap() - loud.integrated.unwrap()).abs() < 0.3, "{short:?}");
+        assert_eq!(short.short_term_max, None);
+        let both = blocks.spans(&[(0, 40), (40, 80)]);
+        // The quieter half is under the relative gate's 10 LU only just: both count.
+        assert!(both.integrated.unwrap() < loud.integrated.unwrap() && both.integrated.unwrap() > soft.integrated.unwrap());
+        assert_eq!(blocks.spans(&[(200, 300)]).integrated, None);
+    }
+
     #[test]
     fn true_peak_measures_intersample_peaks_and_bandlimited_sine() {
         let mut tp = TruePeak::new(1);

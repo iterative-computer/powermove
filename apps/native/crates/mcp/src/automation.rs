@@ -173,6 +173,15 @@ pub trait EngineHook: Send + Sync {
             "engine rendered mix loudness worker",
         ))
     }
+    /// Where one recording sounds against another (cross-correlation of
+    /// their loudness contours).
+    fn align(&self, _: &crate::media_tools::AlignRequest) -> Result<Value> {
+        Err(Error::unavailable("engine sound alignment"))
+    }
+    /// Tempo, beats, bars and onsets of what a source plays.
+    fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
+        Err(Error::unavailable("engine beat reading"))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the

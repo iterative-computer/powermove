@@ -1962,6 +1962,7 @@ dependencies = [
  "pm-protocol",
  "pm-stretch",
  "pm-time",
+ "realfft",
  "rubato",
  "serde",
  "serde_json",

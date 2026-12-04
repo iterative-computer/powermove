@@ -178,6 +178,7 @@ impl pm_mcp::EngineHook for Heard {
             peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
+                spans: serde_json::Value::Null,
         })
     }
     fn waveform(
@@ -201,8 +202,35 @@ impl pm_mcp::EngineHook for Heard {
                 _ => {}
             }
         }
+        // Loudness per asked span: the energy mean of the voiced levels
+        // (a stand-in for the engine's gated LUFS).
+        let mean = |ranges: &[(f64, f64)]| -> Option<f64> {
+            let e: Vec<f64> = ranges
+                .iter()
+                .flat_map(|(a, b)| (0..((b - a) * 100.).round() as usize).map(move |i| a + i as f64 / 100.))
+                .map(|t| f64::from(self.level(t)))
+                .filter(|l| *l > -70.)
+                .map(|l| 10f64.powf(l / 10.))
+                .collect();
+            (!e.is_empty()).then(|| 10. * (e.iter().sum::<f64>() / e.len() as f64).log10())
+        };
+        let loudness = if r.spans.is_empty() {
+            json!({})
+        } else {
+            let mut groups: Vec<(String, Vec<(f64, f64)>)> = vec![];
+            for (a, b, g) in &r.spans {
+                if let Some(g) = g {
+                    match groups.iter_mut().find(|x| &x.0 == g) {
+                        Some(x) => x.1.push((*a, *b)),
+                        None => groups.push((g.clone(), vec![(*a, *b)])),
+                    }
+                }
+            }
+            json!({"spans": r.spans.iter().map(|(a, b, g)| json!({"start": a, "end": b, "group": g, "integratedLufs": mean(&[(*a, *b)])})).collect::<Vec<_>>(),
+                "groups": groups.iter().map(|(g, x)| json!({"group": g, "integratedLufs": mean(x)})).collect::<Vec<_>>()})
+        };
         Ok(pm_mcp::media_tools::Waveform {
-            loudness: json!({}),
+            loudness,
             silences,
             image: None,
             levels: r
@@ -2675,7 +2703,8 @@ impl pm_mcp::services::Speech for Voices {
 /// the clip's edge keys nothing (the ramp over "living." at a cut).
 #[test]
 fn even_speakers_turns_only_between_played_words() {
-    let f = Fixture::new();
+    // Speaker 0 heard at -20 dB, speaker 1 at -30 dB (source seconds).
+    let f = measured(Heard { voice: vec![(1.0, 3.0, -20.), (4.0, 6.0, -30.)] });
     f.host.lock().unwrap().speech = Some(Arc::new(Voices));
     let mut s = f.session();
     ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
@@ -2692,6 +2721,11 @@ fn even_speakers_turns_only_between_played_words() {
     assert_eq!(keys.len(), 4, "{r}");
     assert!(keys.iter().all(|t| !(1.4..2.6).contains(t)), "{r}");
     assert!((keys[1] - 2.96).abs() < 0.02 && (keys[2] - 3.04).abs() < 0.02, "{r}");
+    // w262: each line is levelled from its own measured loudness: the
+    // quieter speaker's line comes up 10 dB more than the louder one's.
+    let lines = r["e"]["lines"].as_array().expect("lines");
+    let gain = |speaker: i64| lines.iter().find(|l| l["speaker"] == speaker).map(|l| num(&l["gainDb"])).unwrap();
+    assert!((gain(1) - gain(0) - 10.).abs() < 0.6, "{r}");
 }
 
 /// w232: source-second words with a long opening sentence (a question after
@@ -3491,6 +3525,61 @@ fn assign_speaker_is_kept_with_the_media() {
     f.script(&json!([]), "return await pm.media.assignSpeaker(\"a\" as MediaId, [1, 2], 0);");
     let doc = f.host.lock().unwrap().read_document(&f.id).unwrap();
     assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
+}
+
+/// A dialogue read that names its speakers as the project's media record
+/// corrects them, the way the app's speech service does.
+struct Corrected;
+impl pm_mcp::services::Speech for Corrected {
+    fn transcribe(&self, frozen: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let assigned = frozen.project["assets"][args["assetId"].as_str().unwrap_or("")]["speakers"].clone();
+        let words: Vec<Value> = [("One", 1.0, 1.3, 0), ("two", 1.4, 1.7, 0), ("three", 2.0, 2.3, 1), ("four", 2.4, 2.7, 1)]
+            .iter()
+            .map(|(t, a, b, s)| {
+                let mid = (a + b) / 2.;
+                let s = assigned.as_array().into_iter().flatten().rev()
+                    .find(|r| r["start"].as_f64().unwrap() <= mid && mid <= r["end"].as_f64().unwrap())
+                    .map_or(json!(s), |r| r["speaker"].clone());
+                json!([t, a, b, s])
+            })
+            .collect();
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": words, "gaps": [], "speakers": {"count": 2}})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w262: a read kept for the same file (the second dialogue read answers at
+/// once) names the speakers as corrected since: assignSpeaker counts in the
+/// next script's words.
+#[test]
+fn a_kept_dialogue_read_follows_speaker_corrections() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Corrected));
+    {
+        let mut h = f.host.lock().unwrap();
+        let r = h.revision(&f.id).unwrap();
+        h.apply_commands(
+            &f.id,
+            vec![MediaCommand::AddAsset{asset_id:"k".into(),asset:pm_model::json::parse(r#"{"id":"k","name":"Kept talk","kind":"video","dur":60,"w":1080,"h":1920,"persisted":true,"fingerprint":"v2:kept","sourcePath":"/synthetic/kept.mp4"}"#).unwrap()}.into()],
+            "Synthetic fixture",
+            Origin::Mcp,
+            r,
+            1,
+        )
+        .unwrap();
+    }
+    let speakers = "return (await pm.media.words({ asset: \"k\" as MediaId })).map((w) => w[4] ?? null) as unknown as Json;";
+    assert_eq!(f.script(&json!([]), speakers), json!([0, 0, 1, 1]));
+    f.script(&json!([]), "return await pm.media.assignSpeaker(\"k\" as MediaId, [1, 2], 0);");
+    assert_eq!(f.script(&json!([]), speakers), json!([0, 0, 0, 1]));
 }
 
 /// w238: pm.progress lines reach the call's client while the script runs:
@@ -5470,4 +5559,21 @@ fn a_banner_wiping_in_is_framed_out_from_its_first_frame() {
     // From the change on, the banner is wholly in frame or wholly out.
     let w = window(&pieces[1]);
     assert!(whole_or_out(BANNER, w), "the banner cut by {w:?}: {r}");
+}
+
+/// pm.timeline.duplicate answers with the copy's id (w263: the strips
+/// planner's answer rides under `strips`, and every duplicate, the blurred
+/// fill behind a fitted shot among them, failed for want of it).
+#[test]
+fn a_duplicate_returns_its_copy() {
+    let f = Fixture::new();
+    let out = f.script(
+        &json!([]),
+        "const [copy] = await pm.timeline.duplicate([pm.ids.layer(\"clip\")], { at: 0 });\nconst l = (await pm.layers.list()).find((x) => x.id === copy);\nreturn { copy, start: l?.start ?? null, type: l?.type ?? null };",
+    );
+    let copy = out["copy"].as_str().unwrap_or_default();
+    assert!(copy.starts_with('L') && copy != "clip", "{out}");
+    assert_eq!(out["type"], "video", "{out}");
+    assert_eq!(num(&out["start"]), 0., "{out}");
+    assert_eq!(f.layers().len(), 2);
 }

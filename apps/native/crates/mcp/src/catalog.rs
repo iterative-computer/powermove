@@ -139,6 +139,88 @@ pub fn catalog() -> &'static Value {
             }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
+                // Colour reads of the frames instead of the frames (w262).
+                tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
+                    "description":"Return colour measurements of each frame (luma and RGB statistics, white-balance cast, black and white levels, saturation, a waveform and vectorscope summary) instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
+                });
+            }
+            if matches!(tool["name"].as_str(), Some("probe_media" | "sample_media_frames" | "media_waveform" | "media_contact_sheet")) {
+                // A file read by path without importing it (an export, any media; w262).
+                tool["inputSchema"]["properties"]["path"] = serde_json::json!({
+                    "type":"string","minLength":1,
+                    "description":"An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."
+                });
+            }
+            if tool["name"] == "sample_media_frames" {
+                tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
+                    "description":"Return colour measurements of each decoded frame instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
+                });
+            }
+            if tool["name"] == "media_waveform" {
+                tool["inputSchema"]["properties"]["spans"] = serde_json::json!({
+                    "type":"array","maxItems":4000,
+                    "items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":["number","string"]}},
+                    "description":"Loudness of each [start, end, group?] span from the same read (composition or source seconds as the target reads them): integrated, short-term and momentary maxima, true peak; spans sharing a group are also measured together."
+                });
+                tool["inputSchema"]["properties"]["beats"] = serde_json::json!({
+                    "type":["boolean","object"],
+                    "properties":{"tempo":{"type":"number","minimum":30,"maximum":300}},
+                    "additionalProperties":false,
+                    "description":"Read the music instead: tempo (with confidence and half/double-time alternatives), beat and downbeat times, meter, and onsets with their strength, over the window. tempo: beats per minute to prefer when the pulse is ambiguous."
+                });
+                tool["inputSchema"]["properties"]["align"] = serde_json::json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{
+                        "assetId":{"type":"string","minLength":1},
+                        "layerId":{"type":"string","minLength":1},
+                        "path":{"type":"string","minLength":1},
+                        "search":{"type":"number","exclusiveMinimum":0}
+                    },
+                    "description":"Line up a second recording of the same sound (another camera, a separate recorder) with this one: returns the offset (b's time of a sound minus this one's), confidence, drift, and for clips how far to move the second. search: the largest offset tried, seconds."
+                });
+            }
+            if tool["name"] == "export_video" {
+                // Sound only, stills, a data rate or size limit, stems (w262).
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                properties.insert("format".into(), serde_json::json!({
+                    "type":"string","enum":["mp4","prores","webm","wav","m4a","mp3","png","jpeg"],
+                    "description":"mp4 (default), prores or webm video; wav (24-bit 48 kHz) or m4a (AAC) sound only; png or jpeg: one still frame (at). mp3 is refused: no licence-clean encoder ships."
+                }));
+                properties.insert("stems".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"With wav or m4a: also one file per track (each audio clip or video's sound, as it plays in the mix, master and limiter left off), named after the track."
+                }));
+                properties.insert("bitrateKbps".into(), serde_json::json!({
+                    "type":"number","minimum":64,"maximum":400000,
+                    "description":"Data rate in kb/s: the picture's for mp4/webm (instead of quality), the sound's for m4a (default 256)."
+                }));
+                properties.insert("targetMegabytes".into(), serde_json::json!({
+                    "type":"number","exclusiveMinimum":0,
+                    "description":"mp4/webm: stay under this file size (MB); the picture's data rate is set from the length."
+                }));
+                properties.insert("at".into(), serde_json::json!({
+                    "type":"number","minimum":0,
+                    "description":"png/jpeg: the composition time of the still. Default the playhead."
+                }));
+            }
+            if tool["name"] == "export_captions" {
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                properties.insert("sentences".into(), serde_json::json!({"type":"boolean","description":"Return the spoken sentences the cues hold (to translate), not a file."}));
+                properties.insert("translate".into(), serde_json::json!({"type":"array","maxItems":5000,"items":{"type":"string","maxLength":2000},"description":"One translated line per sentence (from sentences: true), in order: returns cues timed to the speech each translates, cut to rules."}));
+                properties.insert("rules".into(), serde_json::json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{"maxCharsPerLine":{"type":"integer","minimum":8,"maximum":200},"maxLines":{"type":"integer","minimum":1,"maximum":4},
+                        "minDuration":{"type":"number","minimum":0},"maxDuration":{"type":"number","minimum":0.5},"maxCps":{"type":"number","minimum":5},
+                        "dropFillers":{"type":"boolean"},"gap":{"type":"number","minimum":0}},
+                    "description":"Re-cut the cues by phrase from their words to these deliverable rules before writing them."
+                }));
+                properties.insert("path".into(), serde_json::json!({"type":"string","minLength":1,"description":"Write the file into the export folder under this name."}));
+                properties.insert("replace".into(), serde_json::json!({"type":"boolean"}));
+                properties.insert("returnCues".into(), serde_json::json!({"type":"boolean","description":"With rules: also return the re-cut cues (layer seconds, with their words)."}));
             }
             let overlay = &speed_catalog()["overlays"][tool["name"].as_str().unwrap()];
             if let Some(note) = overlay["note"].as_str() {
@@ -151,6 +233,15 @@ pub fn catalog() -> &'static Value {
         }
         transition_fields(&mut value);
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
+        value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch"]);
+        value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
+        // A reparent keeps the layer's pose at `time` (w263: pm parents
+        // at the layer's start, not wherever the playhead is).
+        if let Some(fields) = value["commandFields"]["set_layer"].as_array_mut()
+            && !fields.iter().any(|f| f == "time")
+        {
+            fields.push(Value::String("time".into()));
+        }
         // Several videos in one project: a new or duplicated composition,
         // which compositionId then targets.
         value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);

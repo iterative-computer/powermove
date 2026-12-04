@@ -362,7 +362,7 @@ fn project_state_with_document(
             } else {
                 l.get("d").cloned().unwrap_or(json!({}))
             };
-            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"shape":m["shape"],"mode":m["mode"],"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
+            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"name":m["name"],"shape":m["shape"],"mode":m["mode"],"on":m["on"],"inverted":m["inverted"]==true,"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
             item["propertyCount"] = json!(entries.len());
             item["nextPropertyOffset"] =
                 json!(if prop_offset.saturating_add(prop_limit) < entries.len() {

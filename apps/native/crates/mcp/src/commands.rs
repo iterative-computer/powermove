@@ -7,12 +7,14 @@
 //! JSON when a result needs it), so a call costs what its commands touch, not
 //! the project's size.
 use crate::{Error, Result, json_value, model};
+use pm_kernel::commands::timing::{TimeEdge, TimingCommand};
 use pm_kernel::commands::{
     captions::{AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat, CueSource},
     comps::{CompPatch, NewComp},
     effects::EffectPatch,
     keyframes::{EaseSpec, KeyframeSpec, ReplaceKeyframes, SimplifyScope},
     layers::{AddLayer, LayerPatch, ParentChange},
+    masks::{MaskCommand, MaskPatch, MaskShape},
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
@@ -31,6 +33,8 @@ pub const OPERATIONS: &[&str] = &[
     "set_expression",
     "set_content",
     "edit_vector",
+    "edit_mask",
+    "edit_timing",
     "set_layer",
     "set_composition",
     "add_composition",
@@ -764,7 +768,7 @@ fn plan_on(
             }
             "set_layer" => {
                 let id = target()?;
-                let mut patch = layer_patch(&c["patch"], time)?;
+                let mut patch = layer_patch(&c["patch"], number(&c, "time", time)?)?;
                 if let Some(ref mut parent) = patch.parent
                     && let Some(ref s) = parent.parent
                 {
@@ -872,6 +876,118 @@ fn plan_on(
                 let id = target()?;
                 data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
                 crate::vector_commands::plan(&c, id, time)?
+            }
+            // Layer masks (w263): add, remove, set (mode, on, inverted,
+            // name) and reorder; a mask's shape, feather and the rest are
+            // `m.<id>.<field>` properties (set_property, replace_keyframes).
+            "edit_mask" => {
+                let id = target()?;
+                let mask_id = || required(&c, "maskId");
+                let action = required(&c, "action")?;
+                let mask: Command = match action.as_str() {
+                    "add" => {
+                        let mask_id = text(&c, "maskId").unwrap_or_else(|| pm_kernel::new_id("K"));
+                        let shape = match c["shape"].as_str() {
+                            None | Some("rect") => MaskShape::Rect,
+                            Some("ellipse") => MaskShape::Ellipse,
+                            Some(other) => {
+                                return Err(Error::invalid(format!(
+                                    "Unknown mask shape {other}: rect or ellipse"
+                                )));
+                            }
+                        };
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Add {
+                            layer_id: id,
+                            mask_id,
+                            shape,
+                        }
+                        .into()
+                    }
+                    "remove" => {
+                        let mask_id = mask_id()?;
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Remove {
+                            layer_id: id,
+                            mask_ids: vec![mask_id],
+                        }
+                        .into()
+                    }
+                    "set" => {
+                        let mask_id = mask_id()?;
+                        let patch = &c["patch"];
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Set {
+                            layer_id: id,
+                            mask_id,
+                            patch: MaskPatch {
+                                mode: text(patch, "mode"),
+                                on: patch["on"].as_bool(),
+                                inverted: patch["inverted"].as_bool(),
+                                name: text(patch, "name"),
+                                time: number(&c, "time", time)?,
+                            },
+                        }
+                        .into()
+                    }
+                    "reorder" => {
+                        let mask_id = mask_id()?;
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Reorder {
+                            layer_id: id,
+                            mask_id,
+                            index: index(&c, "index")?,
+                        }
+                        .into()
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "Unknown mask action {other}: add, remove, set or reorder"
+                        )));
+                    }
+                };
+                mask
+            }
+            // The editor's timing edits (w263): Roll an edit point (both
+            // sides of a cut move together), Slide a clip between its
+            // neighbours, and Speed/Duration with Maintain Audio Pitch.
+            "edit_timing" => {
+                let id = target()?;
+                let action = required(&c, "action")?;
+                data = json!({"id":id,"action":action});
+                match action.as_str() {
+                    "roll" => TimingCommand::Roll {
+                        layer_id: id,
+                        edge: match c["edge"].as_str() {
+                            Some("in") => TimeEdge::In,
+                            Some("out") => TimeEdge::Out,
+                            _ => {
+                                return Err(Error::invalid(
+                                    "A roll moves the clip's \"in\" or \"out\" edge",
+                                ));
+                            }
+                        },
+                        time: number(&c, "time", time)?,
+                    }
+                    .into(),
+                    "slide" => TimingCommand::Slide {
+                        layer_id: id,
+                        delta: number(&c, "delta", 0.)?,
+                    }
+                    .into(),
+                    "speed" => TimingCommand::SetSpeed {
+                        layer_id: id,
+                        speed: number(&c, "speed", 1.)?,
+                        ripple: c["ripple"].as_bool().unwrap_or(false),
+                        keep_pitch: c["keepPitch"].as_bool(),
+                    }
+                    .into(),
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "Unknown timing action {other}: roll, slide or speed"
+                        )));
+                    }
+                }
             }
             "set_content" => {
                 let id = target()?;
@@ -1508,6 +1624,8 @@ pub fn describe(c: &Value) -> String {
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
         "edit_vector" => "Edit vector",
+        "edit_mask" => "Edit mask",
+        "edit_timing" => "Edit timing",
         "add_captions" => "Add Captions",
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",
