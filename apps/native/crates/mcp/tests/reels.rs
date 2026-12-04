@@ -4738,3 +4738,27 @@ fn a_title_card_is_found_and_kept_whole_through_a_cleanup() {
     assert!(plays(&f, 2.6, 7.9), "{:?} {r}", played(&f));
     assert_eq!(r["protected"].as_array().map(Vec::len), Some(1), "{r}");
 }
+
+/// A card the transcript heard a word in (the music misheard as "mean.",
+/// stretched over 2.9 s): the talking is on camera and the card shows no
+/// face, so it is still programme, kept whole, its word never cut.
+#[test]
+fn a_card_with_a_misheard_word_in_it_is_still_kept_whole() {
+    let (words, heard) = carded();
+    let mut w = words.as_array().unwrap().clone();
+    w.insert(4, json!({"text":"mean.","start":4.0,"end":6.9}));
+    let words = json!(w);
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Pictured(heard)));
+    f.host.lock().unwrap().speech = Some(Arc::new(Scored(words)));
+    let r = f.script(
+        &json!([]),
+        "const st = await pm.media.structure(pm.ids.media(\"a\"));\n\
+         const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: 0.3, punchIn: false, rhythm: \"even\", cuts: [{ from: 4, to: 4, kind: \"filler\", reason: \"test\" }] });\n\
+         return { st, review: t.review.map((x) => x.why) } as unknown as Json;",
+    );
+    let card = r["st"]["sections"].as_array().unwrap().iter().find(|s| s["kind"] == "card").cloned().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(card["wordsInside"], 1, "{r}");
+    assert!(plays(&f, 2.6, 7.9), "{:?} {r}", played(&f));
+    assert!(r["review"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("protected")), "{r}");
+}

@@ -3010,7 +3010,7 @@
     // takes in its own transitions (the dissolve or fade into and out of a
     // card), so a cut that meets it keeps them. Protected sections are what
     // tighten, reels.make and cleanup never shorten.
-    const STRUCTURE_GAP = 1, MUSIC_MIN = 2, SHOT_UNSPOKEN = 0.25, SHOT_SPOKEN_MAX = 1;
+    const STRUCTURE_GAP = 1, MUSIC_MIN = 2, SHOT_UNSPOKEN = 0.25, SHOT_SPOKEN_MAX = 1, WORD_CAP = 0.6, ON_CAMERA = 0.7, SHOT_FACELESS = 0.5;
     const structureKept = new Map();
     const structureOf = async (asset, o = {}) => {
       const m = media().find((x) => x.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`);
@@ -3029,6 +3029,9 @@
       if (end - at >= STRUCTURE_GAP) quiet.push([at, end]);
       if (!words.length && end > 0) quiet.splice(0, quiet.length, [0, end]);
       const spoken = (a, b) => words.reduce((n, [x, y]) => n + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
+      // Speech by its words, each at most WORD_CAP s (a word the transcript
+      // stretched over a music bed, "mean." for 2.9 s, is no 2.9 s of talk).
+      const said = (a, b) => words.reduce((n, [x, y]) => n + Math.max(0, Math.min(b, Math.min(y, x + WORD_CAP)) - Math.max(a, x)), 0);
       const r3 = (x) => Number(x.toFixed(3));
       const found = [];
       for (const run of read.music ?? []) {
@@ -3037,14 +3040,24 @@
           why: long ? `tonal sound ${run.overNoiseDb} dB over the recording's noise where nobody speaks (a music bed or sting)` : `a short burst of tonal sound ${run.overNoiseDb} dB over the noise (a laugh, a reaction or a sting): not protected unless you protect it`, music: long });
       }
       const shots = Array.isArray(pic?.shots) ? pic.shots : [];
+      // Is the talking on camera? Most of the speech in shots with a face.
+      const faceRead = shots.filter((x) => Array.isArray(x.faces));
+      const talk = faceRead.reduce((n, x) => n + said(x.start, x.end), 0);
+      const onCamera = faceRead.length > 1 && talk > 0 && faceRead.filter((x) => x.faces.length).reduce((n, x) => n + said(x.start, x.end), 0) >= ON_CAMERA * talk;
       for (const sh of shots) {
         const len = sh.end - sh.start;
         if (len < 0.4) continue;
         // Programme picture holds (almost) no speech: under a quarter of it
         // and a second at most (a word at its edge); a speaker's own shot,
-        // however long its pauses, holds more.
-        const said = spoken(sh.start, sh.end), share = said / len;
-        if (share >= SHOT_UNSPOKEN || said > SHOT_SPOKEN_MAX) continue;
+        // however long its pauses, holds more. Where the talking is on
+        // camera, a shot with no face whose words fill under half of it is
+        // programme too: its words are likely the transcript hearing the
+        // music (w251: "mean." and "I would tell uh" over two question cards).
+        const heard = said(sh.start, sh.end), share = heard / len;
+        const strict = share < SHOT_UNSPOKEN && heard <= SHOT_SPOKEN_MAX;
+        const faceless = onCamera && Array.isArray(sh.faces) && !sh.faces.length && share < SHOT_FACELESS;
+        const insideWords = words.filter(([x, y]) => (x + y) / 2 > sh.start && (x + y) / 2 < sh.end).length;
+        if (!strict && !faceless) continue;
         const textArea = (sh.text ?? []).reduce((n, r) => n + (r[2] - r[0]) * (r[3] - r[1]), 0);
         const faces = sh.faces ?? null;
         const [kind, why, confidence] = sh.black
@@ -3058,7 +3071,8 @@
         const pad = pic?.step ?? 0.25;
         const a = sh.opened && sh.opened.kind !== "cut" ? Math.max(0, sh.opened.start - pad) : sh.start;
         const b = sh.closed ? (sh.closed.kind !== "cut" ? sh.closed.end + pad : sh.closed.end) : sh.end;
-        found.push({ kind, start: a, end: b, confidence, why, shot: [sh.start, sh.end], transitions: { in: sh.opened?.kind ?? null, out: sh.closed?.kind ?? null }, ...(faces ? { faces: faces.length } : {}), ...(sh.text ? { text: sh.text.length } : {}) });
+        const inside = faceless ? insideWords : 0;
+        found.push({ kind, start: a, end: b, confidence: inside ? Math.min(confidence, 0.75) : confidence, why: inside ? `${why}; the ${inside} word${inside === 1 ? "" : "s"} the transcript has in it ${inside === 1 ? "is" : "are"} likely music misheard (no face on screen where the talking is on camera)` : why, shot: [sh.start, sh.end], ...(inside ? { whole: true, wordsInside: inside } : {}), transitions: { in: sh.opened?.kind ?? null, out: sh.closed?.kind ?? null }, ...(faces ? { faces: faces.length } : {}), ...(sh.text ? { text: sh.text.length } : {}) });
       }
       // A fade out and back in around a stretch nobody speaks in.
       for (const bd of pic?.boundaries ?? []) {
@@ -3073,6 +3087,8 @@
       const rank = { card: 4, fade: 3, cutaway: 2, music: 1, sound: 0 };
       const pieces = [];
       for (const f of found) {
+        // A faceless shot read as programme over words the transcript misheard is kept whole.
+        if (f.whole) { pieces.push(f); continue; }
         for (const [qa, qb] of quiet) {
           const [a, b] = [Math.max(f.start, qa - 0.05), Math.min(f.end, qb + 0.05)];
           if (b - a >= Math.min(0.5, (f.end - f.start) * 0.5)) pieces.push({ ...f, start: a, end: b });
@@ -3086,13 +3102,13 @@
           const lead = rank[p.kind] > rank[last.kind] ? p : last;
           last.evidence.push(p.kind);
           Object.assign(last, { kind: lead.kind, why: lead === p ? `${p.why}; ${last.why}` : `${last.why}; ${p.why}`, end: Math.max(last.end, p.end), confidence: Math.min(0.97, Math.max(last.confidence, p.confidence) + 0.1),
-            music: last.music || p.music || undefined, transitions: lead.transitions ?? last.transitions, shot: lead.shot ?? last.shot, faces: lead.faces ?? last.faces, text: lead.text ?? last.text });
+            music: last.music || p.music || undefined, transitions: lead.transitions ?? last.transitions, shot: lead.shot ?? last.shot, wordsInside: lead.wordsInside ?? last.wordsInside, faces: lead.faces ?? last.faces, text: lead.text ?? last.text });
         } else sections.push({ ...p, evidence: [p.kind] });
       }
       const out = {
         asset, duration: r3(end),
         sections: sections.map((x) => ({ kind: x.kind, start: r3(x.start), end: r3(x.end), seconds: r3(x.end - x.start), confidence: x.confidence, protect: x.kind !== "sound", why: x.why,
-          ...(x.music && x.kind !== "music" ? { music: true } : {}), ...(x.transitions ? { transitions: x.transitions } : {}), ...(x.shot ? { shot: x.shot.map(r3) } : {}), ...(x.faces !== undefined ? { faces: x.faces } : {}), evidence: [...new Set(x.evidence)] })),
+          ...(x.music && x.kind !== "music" ? { music: true } : {}), ...(x.wordsInside ? { wordsInside: x.wordsInside } : {}), ...(x.transitions ? { transitions: x.transitions } : {}), ...(x.shot ? { shot: x.shot.map(r3) } : {}), ...(x.faces !== undefined ? { faces: x.faces } : {}), evidence: [...new Set(x.evidence)] })),
         shots: shots.length,
         // Where the picture changes (source seconds): a join there is a real
         // shot change, never a jump to hide.
