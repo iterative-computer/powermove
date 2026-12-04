@@ -238,8 +238,8 @@ export class SettingsModel {
   modTab: ModTabFilter = "all";
   extensionTypeOptions: readonly ExtensionType[] = extensionTypes;
   extensionCounts: Record<ExtensionFilter, number> = { all: 0, enabled: 0, off: 0, attention: 0 };
-  private readonly openExtensionGroups = new Set<ExtensionCategory>();
-  private readonly closedSearchGroups = new Set<ExtensionCategory>();
+  private readonly openExtensionGroups = new Set<string>();
+  private readonly closedSearchGroups = new Set<string>();
   readonly pending = new Set<string>();
   /** A row's latest choice while it is saving, shown in its place. */
   private readonly chosen = new Map<string, Json>();
@@ -343,7 +343,8 @@ export class SettingsModel {
   }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
+      ((this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
+        !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {
@@ -352,6 +353,21 @@ export class SettingsModel {
     } else {
       this.openExtensionGroups.delete(category);
       this.closedSearchGroups.add(category);
+    }
+    this.changed();
+  }
+  interfaceModsGroupOpen() {
+    return this.openExtensionGroups.has("Interface Mods") ||
+      ((this.searchingExtensions || this.modTab === "mods") &&
+        !this.closedSearchGroups.has("Interface Mods"));
+  }
+  setInterfaceModsGroupOpen(open: boolean) {
+    if (open) {
+      this.openExtensionGroups.add("Interface Mods");
+      this.closedSearchGroups.delete("Interface Mods");
+    } else {
+      this.openExtensionGroups.delete("Interface Mods");
+      this.closedSearchGroups.add("Interface Mods");
     }
     this.changed();
   }
@@ -510,6 +526,7 @@ export class SettingsModel {
   }
   setModTab(tab: ModTabFilter) {
     if (this.modTab === tab) return;
+    this.closedSearchGroups.clear();
     this.modTab = tab;
     this.changed();
   }

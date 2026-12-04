@@ -928,37 +928,60 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           }}
         />
       </div>
-      {/* Interface Mods native Settings list */}
-      {showInterfaceModsList ? (
-        <Group title="Interface Mods">
-          {interfaceMods.map((mod) => (
-            <div
-              key={`mod:${mod.id}`}
-              id={`settings.modrow.${mod.id}`}
-              role="group"
-              label={mod.name}
-              metadata={{ settingsLayout: "row" }}
-            >
-              <RowCopy title={mod.name} detail={mod.subtitle} />
-              <UI.Switch
-                binding={`settings.mods.toggle.${mod.id}`}
-                disabled={!model.services || model.pending.has(mod.id)}
-                label={mod.name}
-                value={mod.enabled}
-                onChange={(event) => {
-                  if (typeof event.value === "boolean") {
-                    void model.perform({
-                      type: "mod.toggle",
-                      id: mod.id,
-                      enabled: event.value,
-                    });
-                  }
+      {/* Interface Mods collapsible disclosure group (matches extension categories) */}
+      {showInterfaceModsList ? (() => {
+        const modsOpen = model.interfaceModsGroupOpen();
+        const modCountLabel = `${interfaceMods.length} ${interfaceMods.length === 1 ? "mod" : "mods"}`;
+        return (
+          <div role="group" label="Interface Mods" metadata={{ settingsLayout: "group" }}>
+            <UI.FormGroup label="Interface Mods">
+              <UI.PushButton
+                id="settings.extensions.toggle.Interface Mods"
+                label={`Interface Mods, ${modCountLabel}`}
+                attr={{ "aria-expanded": modsOpen }}
+                metadata={{
+                  settingsLayout: "disclosureRow",
+                  symbol: "slider.horizontal.3",
+                  title: "Interface Mods",
+                  count: interfaceMods.length,
+                  expanded: modsOpen,
                 }}
-              />
-            </div>
-          ))}
-        </Group>
-      ) : null}
+                onClick={() => model.setInterfaceModsGroupOpen(!modsOpen)}
+              >
+                {`Interface Mods · ${interfaceMods.length}`}
+              </UI.PushButton>
+              {modsOpen
+                ? interfaceMods.map((mod) => (
+                    <div
+                      key={`mod:${mod.id}`}
+                      id={`settings.modrow.${mod.id}`}
+                      role="group"
+                      label={mod.name}
+                      metadata={{ settingsLayout: "row" }}
+                    >
+                      <RowCopy title={mod.name} detail={mod.subtitle} />
+                      <UI.Switch
+                        binding={`settings.mods.toggle.${mod.id}`}
+                        disabled={!model.services || model.pending.has(mod.id)}
+                        label={mod.name}
+                        value={mod.enabled}
+                        onChange={(event) => {
+                          if (typeof event.value === "boolean") {
+                            void model.perform({
+                              type: "mod.toggle",
+                              id: mod.id,
+                              enabled: event.value,
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                  ))
+                : null}
+            </UI.FormGroup>
+          </div>
+        );
+      })() : null}
       {/* Full categorized native extension list */}
       {state === "loading" ? (
         <UI.ProgressRow label="Loading extensions…" />
