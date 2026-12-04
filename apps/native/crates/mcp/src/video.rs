@@ -818,7 +818,7 @@ pub fn cut_spans_rounding(
             // Nothing is said in it: the sliver goes with the cut.
             match spans.last_mut() {
                 Some(prev) => prev.1 = b,
-                None if b - from >= least - EPS => spans.push((from, b)),
+                None if b - from >= frame - EPS => spans.push((from, b)),
                 None => continue,
             }
             kept = b;
@@ -829,7 +829,11 @@ pub fn cut_spans_rounding(
         } else {
             kept + frames.max(if sliver { 2. } else { 0. }) / fps
         };
-        if b - a < least - EPS {
+        // At the clip's start or end a cut is a trim and flashes nothing:
+        // one frame is enough there (w258: trimming a stray first frame was
+        // dropped and the call said nothing).
+        let edge = a <= from + EPS || b >= end - EPS;
+        if b - a < if edge { frame } else { least } - EPS {
             continue;
         }
         match spans.last_mut() {
@@ -1027,8 +1031,9 @@ fn pieces(
 /// The kept pieces stay on the clip's place in the stack (the first keeps
 /// its id); a crossfade stays paired with the piece that now has that edge.
 /// Every later layer closes up by the time cut before its start, as
-/// Shift-Delete does (a layer that overlaps a cut stays, so do locked ones,
-/// and a group carries its members). When what moved ended last, the
+/// Shift-Delete does (one that starts inside a cut closes up onto it; a
+/// layer that starts before a cut and runs across it stays, so do locked
+/// ones, and a group carries its members). When what moved ended last, the
 /// composition shortens by the time cut (its tail kept), never past content
 /// that stayed.
 fn cut(
@@ -1095,7 +1100,7 @@ fn cut(
     let (spans, moved) = cut_spans_rounding(&ranges, &words, &taken, &beside, from, end, fps)?;
     if spans.is_empty() {
         return Err(Error::invalid(
-            "Every range is shorter than one frame once kept off the words around it, so nothing was cut.",
+            "Nothing was cut: once kept off the words around it, every range is under two frames inside the clip (a cut there takes at least two, so it never flashes) or under one frame at its start or end.",
         ));
     }
     let removed: f64 = spans.iter().map(|(a, b)| b - a).sum();
@@ -1312,12 +1317,26 @@ fn cut(
                 .and_then(|l| l["group"].as_str());
         }
     }
+    // How far the cut pulls back a layer that starts at `t`: by every span
+    // that starts before it. A layer that starts inside a removed span moves
+    // by all of it, with what follows (its place against the next clip
+    // kept); only a layer that starts before the cut and runs across it (a
+    // bed, a background) stays. A clip that ran a frame into the cut clip
+    // once stayed put as if it spanned the cut, and left a gap behind it and
+    // its own speech doubled over the next clip (w258).
+    let pulled = |t: f64| -> f64 {
+        spans
+            .iter()
+            .filter(|(a, _)| *a < t - 1e-6)
+            .map(|(a, b)| b - a)
+            .sum::<f64>()
+    };
     let moves = |l: &Value| {
         let lid = l["id"].as_str().unwrap_or("");
         !cut_ids.contains(lid)
             && !holding.contains(lid)
             && !protected(l, layers, &mut HashSet::new())
-            && shift(l["from"].as_f64().unwrap_or(0.)) > 0.
+            && pulled(l["from"].as_f64().unwrap_or(0.)) > 1e-9
     };
     let carried = |l: &Value| {
         let mut seen = HashSet::new();
@@ -1341,7 +1360,7 @@ fn cut(
         let delta = if at >= end - 1e-6 {
             tail_delta
         } else {
-            -(shift(at) * fps).round() / fps
+            -(pulled(at) * fps).round() / fps
         };
         let lid = layer["id"].as_str().unwrap().to_owned();
         match by_delta.iter_mut().find(|(d, _)| (*d - delta).abs() < 1e-9) {
@@ -1369,7 +1388,7 @@ fn cut(
         let stop = start + layer["dur"].as_f64().unwrap_or(0.);
         if cut_ids.contains(&lid)
             || !matches!(kind, "captions" | "adjustment")
-            || shift(start) > 0.
+            || pulled(start) > 1e-9
             || stop <= spans[0].0 + 1e-6
             || protected(layer, layers, &mut HashSet::new())
             || layer["lock"] == true

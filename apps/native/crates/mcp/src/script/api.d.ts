@@ -587,7 +587,7 @@ interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcr
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 /** sentence-start: a sentence's first word or two play and the edit cuts away or ends; back-reference: the edit opens on "like I said" or the like, pointing at something it doesn't play. */
-interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; /** "blocking": fix it; "listen": worth a listen (a breath cut or click by ear). ok means no blocking finding. */ rank: "blocking" | "listen"; message: string; time: Seconds | null; /** the same as time (the name tighten and joins use) */ at: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "gap" | "overlap" | "doubled-audio" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; /** "blocking": fix it; "listen": worth a listen (a breath cut or click by ear). ok means no blocking finding. */ rank: "blocking" | "listen"; message: string; time: Seconds | null; /** the same as time (the name tighten and joins use) */ at: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
@@ -726,7 +726,7 @@ interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visib
 interface Word { text: string; start: Seconds; end: Seconds }
 /** One editing skill (pm.skills.list). */
 interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added"; /** Its text's size. */ bytes: number }
-/** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
+/** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. A cut that removes nothing throws with each range's reason instead. A range that runs across clips (framing splits, the next clip) is cut there as one: only its own two edges meet the sound. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
   /** Held ranges at a glance: how many ranges were not cut and the seconds they keep; `warning` says so in one line whenever any were held. */
@@ -745,6 +745,8 @@ interface CutResult {
   sameWord?: { range: [Seconds, Seconds]; to: [Seconds, Seconds]; word: string; r: number; offset: Seconds; crossfade: Seconds; note: string }[];
   /** Ranges (or parts of them) not attempted, and why: under a frame, or no clip plays there. */
   skipped?: { range: [Seconds, Seconds]; why: string }[];
+  /** `skipped` in one line, whenever any range was not attempted. */
+  notCut?: string;
   /** Exact ranges: the measured level at each edge (composition seconds before the cut), whether it is quiet, and what sounds there. */
   edges?: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; db: number; quiet: boolean; sounding: string | null }[];
   /** kind "restart" ranges: the way each was cut and every candidate's verdict (heard at its join); `putBack` when none sounded clean. */

@@ -382,6 +382,9 @@
     if (n.words !== undefined) note.words = String(n.words);
     if (check) note.check = check === true ? "unsure" : check;
     if (n.exact ?? o?.exact) note.exact = true;
+    // An edge pinned where asked: not a join of its own (where a cut runs on
+    // into the next clip) or one pm.cuts.adjust keeps still.
+    if (Array.isArray(n.pin) && (n.pin[0] === true || n.pin[1] === true)) note.pin = [n.pin[0] === true, n.pin[1] === true];
     // A short crossfade where a held filler runs into a word kept (w241).
     if (typeof n.fade === "number" && n.fade > 0 && n.fade <= 0.05) Object.assign(note, { fade: n.fade, fadeEdge: n.fadeEdge === "start" ? "start" : "end" });
     return { s, e, note };
@@ -2726,6 +2729,10 @@
       if (a > s.from + 1e-6) ranges.push({ start: s.from, end: a, ...say, exact: true });
       if (b < s.end - 1e-6) ranges.push({ start: b, end: s.end, ...say, exact: true });
       let cut = null;
+      const grows = Math.max(0, s.from - a) + Math.max(0, b - s.end) > 1e-6;
+      // Asked for a change that rounds to none: refused with why (w258: a
+      // ripple trim changed nothing and said nothing).
+      if (!ranges.length && !grows) fail(`pm.timeline.trim: nothing to trim. On the composition's frames (${fps} fps) ${s.name} already plays ${Number(s.from.toFixed(3))}–${Number(s.end.toFixed(3))} s (asked ${e.start ?? s.from}–${e.end ?? s.end} s); edges move by whole frames.`);
       if (ranges.length) cut = await cutEdit(ranges);
       // Lengthening: the media before (head) or after (tail) the clip comes
       // back, later layers move on by as much, the start stays.
@@ -2779,7 +2786,14 @@
           const segEnd = Math.min(e, chosen.end);
           if (segEnd - pos >= 1 / fps) {
             const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
-            entry.ranges.push({ start: pos, end: segEnd, ...note });
+            // Where the range runs on across a clip's edge (framing splits of
+            // one take, or the next clip), that edge is no join: everything
+            // either side of it goes, so it is cut where it is and only the
+            // range's own two edges meet the sound (w258: every split edge
+            // was held and a cut across splits removed nothing).
+            const runsIn = pos > s + 1e-6, runsOn = segEnd < e - 1e-6;
+            const pin = runsIn || runsOn ? { pin: [runsIn || note.pin?.[0] === true, runsOn || note.pin?.[1] === true] } : {};
+            entry.ranges.push({ start: pos, end: segEnd, ...note, ...pin });
             byClip.set(chosen.id, entry);
           }
           pos = segEnd;
@@ -2813,7 +2827,13 @@
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(sameWord.length ? { sameWord } : {}), ...(skipped.length ? { skipped } : {}) });
+      // A cut either cuts or says why not: nothing removed is a failure
+      // with every range's reason, never a success reading removed: 0 (w258).
+      if (!(removed > 0) && !cuts) {
+        const why = [...held.map((h) => `[${h.range[0]}, ${h.range[1]}] held${h.note ? `: ${h.note}` : ""}`), ...skipped.map((k) => `[${Number(k.range[0].toFixed(3))}, ${Number(k.range[1].toFixed(3))}] ${k.why}`)];
+        fail(`Nothing was cut. ${why.length ? why.slice(0, 4).join("; ") + (why.length > 4 ? `; and ${why.length - 4} more` : "") : "No clip plays in those ranges."}`);
+      }
+      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(sameWord.length ? { sameWord } : {}), ...(skipped.length ? { skipped, notCut: `${skipped.length} range${skipped.length === 1 ? "" : "s"} not cut: ${skipped.slice(0, 3).map((k) => `[${Number(k.range[0].toFixed(3))}, ${Number(k.range[1].toFixed(3))}] ${k.why}`).join("; ")}` } : {}) });
     };
     // Held ranges are never silent: a count, the seconds kept and a one-line
     // warning sit at the top of the result (w221: a head cut of 36 s was held
@@ -5951,6 +5971,32 @@
       const clips = t.strips.filter((x) => (x.type === "video" || x.type === "image") && x.visible !== false);
       for (const c of clips) {
         if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
+      }
+      // The programme whole (w258: a ripple left a 1.32 s gap and 1.36 s of
+      // the speech twice, and review saw a 0.04 s blank): every hole in the
+      // picture between the first clip and the last, and any two clips of
+      // one recording playing at once past a blended join, are blocking.
+      {
+        const tol = 0.5 / fps + 1e-4;
+        const prog = t.strips.filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && !x.group && x.visible !== false).sort((a, b) => a.from - b.from);
+        let reach = null, last = null;
+        for (const c of prog.filter((x) => x.type === "video")) {
+          if (reach !== null && c.from > reach + tol) add("gap", `Nothing plays for ${(c.from - reach).toFixed(2)} s between ${last.name} and ${c.name} (${reach.toFixed(2)}–${c.from.toFixed(2)} s). Close it up.`, Number(reach.toFixed(3)), [last.id, c.id], Number((c.from - reach).toFixed(3)), 0);
+          if (reach === null || c.end > reach) { reach = c.end; last = c; }
+        }
+        const sounding = (x) => x.type === "audio" || x.embeddedAudio === true;
+        for (let i = 0; i < prog.length; i++) {
+          for (let j = i + 1; j < prog.length; j++) {
+            const [a, b] = [prog[i], prog[j]];
+            if (a.assetId !== b.assetId) continue;
+            const o = Math.min(a.end, b.end) - Math.max(a.from, b.from);
+            // A blended join overlaps its sides by up to 50 ms on purpose.
+            if (!(o > 0.05 + tol)) continue;
+            const at = Number(Math.max(a.from, b.from).toFixed(3));
+            if (sounding(a) && sounding(b)) add("doubled-audio", `${a.name} and ${b.name} play the same recording at once for ${o.toFixed(2)} s from ${at} s: the speech is heard twice.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+            else if (a.type === b.type) add("overlap", `${a.name} and ${b.name} show the same footage at once for ${o.toFixed(2)} s from ${at} s.`, at, [a.id, b.id], Number(o.toFixed(3)), 0);
+          }
+        }
       }
       // Jump cuts: back-to-back pieces of the same footage that skip source
       // time at the same framing. The frames on both sides show whether it
