@@ -86,7 +86,8 @@ impl Contributions {
             .filter_map(|(field, owners)| Some((field.as_str(), &owners.last()?.2)))
     }
     /// `workspace` with the contributions over its `chrome`.
-    pub(crate) fn effective(&self, workspace: &pm_model::Value) -> pm_model::Value {
+    #[cfg(test)]
+    fn effective(&self, workspace: &pm_model::Value) -> pm_model::Value {
         let state = self.state();
         overlay(workspace, Self::shown(&state))
     }

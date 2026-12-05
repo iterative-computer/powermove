@@ -1404,6 +1404,29 @@ mod tests {
         assert_eq!(OutputMode::Pq.mastering().params().unwrap()[0], 1.);
         assert_eq!(OutputMode::Hlg.mastering().params().unwrap()[0], 2.);
     }
+    /// Looks slice 5: the viewer scope's `materials.guides` colour the
+    /// guides and safe areas (both viewers draw `overlay_lines`); stock
+    /// keeps today's colours, and a look keeps the stock alpha.
+    #[test]
+    fn guide_colours_follow_the_viewer_look() {
+        let stock = overlay_lines(true, true, &Default::default());
+        assert!(stock[..8].iter().all(|l| l.color == SAFE_COLOR));
+        assert!(stock[8..].iter().all(|l| l.color == GUIDE_COLOR));
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default())
+            .with_recipes(std::sync::Arc::new(
+                pm_design::look::Recipes::parse(&serde_json::json!({"scopes":{"viewer":{"materials":{"guides":{"color":"#ffffff","safe":"#ff0000"}}}}}))
+                    .unwrap(),
+            ));
+        assert_eq!(t.panel("timeline").look.styles.materials.guides, Default::default());
+        let look = t.panel("viewer").look.styles.materials.guides;
+        let lines = overlay_lines(true, true, &look);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(lines[8..].iter().all(|l| near(l.color, [1., 1., 1., GUIDE_COLOR[3]])), "{:?}", lines[8].color);
+        // sRGB red in linear P3: mostly red with a little green and blue.
+        let red = lines[0].color;
+        assert!(red[0] > 0.8 && red[1] < 0.05 && red[2] < 0.02 && red[3] == SAFE_COLOR[3], "{red:?}");
+        assert_eq!(lines.iter().map(|l| l.ends).collect::<Vec<_>>(), stock.iter().map(|l| l.ends).collect::<Vec<_>>());
+    }
     #[test]
     fn overlays_are_normalized_closed_rectangles_and_fit_the_engine_limit() {
         assert!(overlay_lines(false, false, &Default::default()).is_empty());

@@ -453,4 +453,28 @@ mod tests {
         }
         assert_eq!(width, 0.);
     }
+
+    /// Paused/playing parity (looks slice 5): the playing head's CALayer
+    /// frames, flipped back to the timeline's top-down space, are exactly
+    /// the paused head's pin and line, stock and under a look's playhead.
+    #[test]
+    fn the_playing_head_places_the_paused_geometry() {
+        let stock = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+        let recipes = pm_design::look::Recipes::parse(
+            &serde_json::json!({"materials":{"playhead":{"width":3,"head":17}}}),
+        )
+        .unwrap();
+        let looked = stock.clone().with_recipes(std::sync::Arc::new(recipes));
+        for t in [stock, looked] {
+            let p = t.playhead();
+            let (x, bottom, ruler, tall) = (240.5, 30., t.metrics.ruler as f64, 180.);
+            let (line, pin) = flipped(&p, x, bottom, ruler, tall);
+            let (paused_pin, paused_line) = p.geometry(x, ruler, tall);
+            // y up from `bottom` back to y down from the top of `tall`.
+            let line_top = tall - (line[1] - bottom) - line[3];
+            assert_eq!([line[0], line_top, line[2], line[3]], paused_line);
+            let pin_top = line_top + line[3] - pin[1] - pin[3];
+            assert_eq!([line[0] + pin[0], pin_top, pin[2], pin[3]], paused_pin);
+        }
+    }
 }

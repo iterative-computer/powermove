@@ -215,6 +215,56 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
     );
 }
 
+/// Looks slice 5: `timeline.chrome` is a reversible adapter. An
+/// extension's call shows over the stored workspace through the same decode
+/// as stored values (legacy clamps, the 224-point gutter sentinel, the
+/// 5-point clip cap, the reversed surface order), is never written into the
+/// workspace, and leaves with the extension.
+#[test]
+fn timeline_chrome_contributions_decode_like_the_stored_workspace() {
+    use pm_design::{Accessibility, Scheme, Tokens};
+    use serde_json::json;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(
+        r##"{"id":"chrome","name":"Chrome","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    kernel.open("chrome", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let runtime = Builtins::new(kernel.clone(), "chrome", || {}).unwrap();
+    let source = "export function activate({ timeline }) { timeline.chrome({ rowHeight: 40.4, gutterWidth: 224, clipRadius: 9, rulerHeight: 99, surfaceOrder: 'reversed' }); }";
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    let base = Tokens::new(Scheme::Dark, Accessibility::default());
+    let stored = || kernel.published("chrome").unwrap();
+    let shown = || crate::builtins::timeline_chrome(base.clone(), &runtime.timeline_published(stored()).workspace);
+    settle(runtime.mount_extension("chrome-ext", &graph, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shown().metrics.track_row != 40. {
+        assert!(Instant::now() < deadline, "the contribution never showed: {:?}", runtime.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    }
+    let t = shown();
+    let legacy = pm_model::json::parse(
+        r#"{"chrome":{"timeline":{"rowHeight":40,"gutterWidth":224,"clipRadius":9,"rulerHeight":42,"surfaceOrder":"reversed"},"timelineSurfaceOrder":"reversed"}}"#,
+    )
+    .unwrap();
+    assert_eq!(t, crate::builtins::timeline_chrome(base.clone(), &legacy), "one decode for both");
+    assert_eq!((t.metrics.layer_column, t.metrics.clip_radius, t.metrics.ruler), (base.metrics.layer_column, 5., 42.));
+    assert_eq!((t.colors.panel, t.colors.panel_secondary), (base.colors.panel_secondary, base.colors.panel));
+    let at_rest = crate::builtins::timeline_chrome(base.clone(), &stored().workspace);
+    assert_ne!(at_rest.metrics.track_row, 40., "nothing reached the stored workspace");
+    runtime.unmount_extension("chrome-ext");
+    while shown() != at_rest {
+        assert!(Instant::now() < deadline, "the contribution never left");
+        thread::sleep(Duration::from_millis(5));
+    }
+    runtime.close();
+    actor.shutdown();
+}
+
 #[test]
 fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
     use pm_builtins::{BUILTIN_SLOTS, SLOT_PREFIX};
