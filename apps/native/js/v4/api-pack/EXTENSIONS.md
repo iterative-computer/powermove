@@ -195,15 +195,18 @@ the extension's contributions when its realm closes.
 - **Themes and timeline**. Use `themes.register({ id, title, tokens })` to
   register a theme and `themes.activate(id | null)` to select it. Token keys
   are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
-  `"#rrggbb"` or numbers. `controls` restyles controls: today
-  `controls: { checkbox: { ink, on: { ink } } }` (the checked box and the
-  unchecked outline; `"#rrggbb"` or a colour token). `scopes` restyles a
+  `"#rrggbb"` or numbers. `controls` restyles control families, the same
+  in the GPUI kit and V4's drawn kit: `checkbox: { ink, on: { ink } }` (the
+  checked box and the unchecked outline), `progress: { track, fill }`,
+  `disclosure: { ink }` (the chevron) and `row: { selected: { fill } }`;
+  each paint is `"#rrggbb"` or a colour token. `scopes` restyles a
   surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
   other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
   fork keeps the built-in's id). A panel draws with the window's recipe, then
   its surface's, then its own, state by state. An invalid recipe throws and
-  the publish is refused; a paint under 3:1 against the panel draws the stock
-  ink. AppKit checkboxes keep the system's mark.
+  the publish is refused. A paint under its floor draws the stock paint: 3:1
+  against the panel for a control, 4.5:1 for the text on a selected row, none
+  for a progress track. AppKit checkboxes keep the system's mark.
   `themes.activate(id)` is a request: it shows the theme unless the person
   has chosen a look (the palette's Theme: …, View ▸ Reset Look to
   Powermove), and it acts once per published source, so asking again on

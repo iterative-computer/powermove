@@ -706,11 +706,17 @@ export type MenuContribution =
 
 /** A colour in a control recipe: `"#rrggbb"` or a colour token (`"colors.accent"`). */
 export type LookPaint = `#${string}` | `colors.${string}`;
-/** Control recipes a theme restyles. Slice 1 reaches the checkbox's ink: the
- * checked box and the unchecked box's outline, in the GPUI kit and V4's drawn
- * check alike (an AppKit checkbox keeps the system's mark). */
+/** Control recipes a theme restyles, one family per control both the GPUI
+ * kit and V4's drawn kit draw. An AppKit checkbox keeps the system's mark. */
 export interface LookControls {
+  /** The checked box and the unchecked box's outline. */
   checkbox?: { ink?: LookPaint; on?: { ink?: LookPaint } };
+  /** A determinate bar: its track and its travelled part. */
+  progress?: { track?: LookPaint; fill?: LookPaint };
+  /** A disclosure chevron. */
+  disclosure?: { ink?: LookPaint };
+  /** A selected row's fill (the text on it keeps 4.5:1). */
+  row?: { selected?: { fill?: LookPaint } };
 }
 export interface Themes {
   /** Registers a theme. `controls` restyle controls window-wide and
