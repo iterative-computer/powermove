@@ -11,13 +11,15 @@
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained, runtime::AnyObject, sel,
 };
 use objc2_app_kit::*;
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CATransaction;
+use pm_design::{ControlMaterial, ControlShape, ResolvedControlStyle, Tokens};
 use serde_json::{Value, json};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 /// The slider is normalized to 0..1. Its target translates this position
 /// into the panel's value only when the left button releases it.
@@ -145,14 +147,737 @@ define_class!(
     }
 );
 
+fn font_weight_for(weight: f32) -> NSFontWeight {
+    unsafe {
+        if weight >= 700.0 {
+            NSFontWeightBold
+        } else if weight >= 600.0 {
+            NSFontWeightSemibold
+        } else if weight >= 500.0 {
+            NSFontWeightMedium
+        } else if weight <= 300.0 {
+            NSFontWeightLight
+        } else {
+            NSFontWeightRegular
+        }
+    }
+}
+
+fn concentric_inner_radius(outer: f64, pad: f64) -> f64 {
+    if outer <= 0.0 {
+        0.0
+    } else {
+        (outer - pad).max(1.0)
+    }
+}
+
+fn segment_rects(
+    width: f64,
+    height: f64,
+    count: usize,
+    widths: &[f64],
+    fill_equally: bool,
+    pad: f64,
+    gap: f64,
+) -> Vec<NSRect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let avail_w = (width - pad * 2.0).max(0.0);
+    let avail_h = (height - pad * 2.0).max(0.0);
+    let total_gap = gap * count.saturating_sub(1) as f64;
+    let content_w = (avail_w - total_gap).max(0.0);
+    let use_equal = fill_equally || widths.len() != count || widths.iter().any(|&w| w <= 0.0);
+    let total_raw: f64 = if use_equal {
+        count as f64
+    } else {
+        widths.iter().sum::<f64>().max(1.0)
+    };
+    let mut out = Vec::with_capacity(count);
+    let mut x = pad;
+    for i in 0..count {
+        let seg_w = if use_equal {
+            content_w / count as f64
+        } else {
+            content_w * (widths[i] / total_raw)
+        };
+        let next_x = x + seg_w;
+        let rx = x.round();
+        let rw = (next_x.round() - rx).max(0.0);
+        out.push(NSRect::new(NSPoint::new(rx, pad), NSSize::new(rw, avail_h)));
+        x = next_x + gap;
+    }
+    out
+}
+
+struct FlatSegmentButtonState {
+    index: Cell<usize>,
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
+    selected: Cell<bool>,
+    enabled: Cell<bool>,
+    label_text: RefCell<String>,
+    has_image: Cell<bool>,
+    label_field: Retained<NSTextField>,
+    icon_view: Retained<NSImageView>,
+    underline_view: Retained<NSView>,
+    style: RefCell<ResolvedControlStyle>,
+    tokens: RefCell<Tokens>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMFlatSegmentButton"]
+    #[ivars = FlatSegmentButtonState]
+    struct PMFlatSegmentButton;
+
+    impl PMFlatSegmentButton {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+            }
+            for area in self.trackingAreas().to_vec() {
+                self.removeTrackingArea(&area);
+            }
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
+                    self.bounds(),
+                    NSTrackingAreaOptions::MouseEnteredAndExited
+                        | NSTrackingAreaOptions::ActiveAlways
+                        | NSTrackingAreaOptions::InVisibleRect,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.paint_layer();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.paint_layer();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            let idx = self.ivars().index.get();
+            let Some(owner) = self.owner_control() else {
+                return;
+            };
+            if !self.ivars().enabled.get()
+                || !owner.isEnabled()
+                || !owner.isEnabledForSegment(idx as isize)
+            {
+                return;
+            }
+            let Some(window) = self.window() else {
+                return;
+            };
+            self.ivars().pressed.set(true);
+            self.paint_layer();
+            let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+            let deadline = NSDate::distantFuture();
+            while let Some(next) = window.nextEventMatchingMask_untilDate_inMode_dequeue(
+                mask,
+                Some(&deadline),
+                unsafe { NSEventTrackingRunLoopMode },
+                true,
+            ) {
+                let pt = self.convertPoint_fromView(next.locationInWindow(), None);
+                let inside = self.mouse_inRect(pt, self.bounds());
+                if next.r#type() == NSEventType::LeftMouseUp {
+                    self.ivars().pressed.set(false);
+                    self.ivars().hovered.set(inside);
+                    self.paint_layer();
+                    if inside && owner.isEnabled() && owner.isEnabledForSegment(idx as isize) {
+                        owner.setSelectedSegment(idx as isize);
+                        unsafe {
+                            owner.sendAction_to(owner.action(), owner.target().as_deref());
+                        }
+                    }
+                    return;
+                }
+                self.ivars().hovered.set(inside);
+                self.ivars().pressed.set(inside);
+                self.paint_layer();
+            }
+            self.ivars().pressed.set(false);
+            self.paint_layer();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.paint_layer();
+        }
+    }
+);
+
+impl PMFlatSegmentButton {
+    fn new(mtm: MainThreadMarker, style: &ResolvedControlStyle, tokens: &Tokens) -> Retained<Self> {
+        let label_field = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        label_field.setAlignment(NSTextAlignment::Center);
+        label_field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        label_field.setAccessibilityElement(false);
+
+        let icon_view = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::ZERO);
+        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        icon_view.setAccessibilityElement(false);
+        icon_view.setHidden(true);
+
+        let underline_view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        underline_view.setWantsLayer(true);
+        underline_view.setHidden(true);
+        underline_view.setAccessibilityElement(false);
+
+        let btn: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(FlatSegmentButtonState {
+                    index: Cell::new(0),
+                    hovered: Cell::new(false),
+                    pressed: Cell::new(false),
+                    selected: Cell::new(false),
+                    enabled: Cell::new(true),
+                    label_text: RefCell::new(String::new()),
+                    has_image: Cell::new(false),
+                    label_field: label_field.clone(),
+                    icon_view: icon_view.clone(),
+                    underline_view: underline_view.clone(),
+                    style: RefCell::new(style.clone()),
+                    tokens: RefCell::new(tokens.clone()),
+                })),
+                initWithFrame: NSRect::ZERO
+            ]
+        };
+        btn.setWantsLayer(true);
+        btn.setAccessibilityElement(true);
+        btn.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
+        btn.addSubview(&icon_view);
+        btn.addSubview(&label_field);
+        btn.addSubview(&underline_view);
+        btn
+    }
+
+    fn owner_control(&self) -> Option<Retained<SegmentedControl>> {
+        let parent = unsafe { self.superview() }?;
+        let grand = unsafe { parent.superview() }?;
+        grand.downcast::<SegmentedControl>().ok()
+    }
+
+    fn update_content(
+        &self,
+        index: usize,
+        label: &str,
+        image: Option<&NSImage>,
+        tip: Option<&str>,
+        selected: bool,
+        enabled: bool,
+        style: &ResolvedControlStyle,
+        tokens: &Tokens,
+    ) {
+        let state = self.ivars();
+        state.index.set(index);
+        state.selected.set(selected);
+        state.enabled.set(enabled);
+        *state.style.borrow_mut() = style.clone();
+        *state.tokens.borrow_mut() = tokens.clone();
+
+        if *state.label_text.borrow() != label {
+            *state.label_text.borrow_mut() = label.to_owned();
+            state.label_field.setStringValue(&NSString::from_str(label));
+        }
+        state.label_field.setHidden(label.is_empty());
+
+        if let Some(img) = image {
+            state.icon_view.setImage(Some(img));
+            state.icon_view.setHidden(false);
+            state.has_image.set(true);
+        } else {
+            state.icon_view.setImage(None);
+            state.icon_view.setHidden(true);
+            state.has_image.set(false);
+        }
+
+        let a11y_label = if !label.is_empty() {
+            label
+        } else {
+            tip.unwrap_or("")
+        };
+        self.setAccessibilityLabel(Some(&NSString::from_str(a11y_label)));
+        self.setAccessibilitySelected(selected);
+        self.setAccessibilityEnabled(enabled);
+        self.setToolTip(tip.filter(|t| !t.is_empty()).map(NSString::from_str).as_deref());
+    }
+
+    fn layout_content(&self, inner_r: f64) {
+        let state = self.ivars();
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setCornerRadius(inner_r);
+            layer.setMasksToBounds(true);
+            CATransaction::commit();
+        }
+
+        let has_label = !state.label_text.borrow().is_empty();
+        let has_image = state.has_image.get();
+        let pad_x = 4.0;
+        let icon_sz = if has_image {
+            (h - 6.0).clamp(10.0, 16.0)
+        } else {
+            0.0
+        };
+
+        if has_label {
+            state.label_field.sizeToFit();
+        }
+        let label_sz = if has_label {
+            state.label_field.frame().size
+        } else {
+            NSSize::ZERO
+        };
+        let gap = if has_label && has_image { 4.0 } else { 0.0 };
+        let max_label_w = (w - pad_x * 2.0 - icon_sz - gap).max(0.0);
+        let draw_label_w = label_sz.width.min(max_label_w);
+        let total_w = icon_sz + gap + draw_label_w;
+        let start_x = ((w - total_w) * 0.5).max(pad_x).round();
+
+        if has_image {
+            let iy = ((h - icon_sz) * 0.5).round();
+            state
+                .icon_view
+                .setFrame(NSRect::new(NSPoint::new(start_x, iy), NSSize::new(icon_sz, icon_sz)));
+        }
+        if has_label {
+            let lx = if has_image {
+                start_x + icon_sz + gap
+            } else {
+                pad_x
+            };
+            let lw = if has_image {
+                draw_label_w
+            } else {
+                (w - pad_x * 2.0).max(0.0)
+            };
+            let lh = label_sz.height.min(h);
+            let ly = ((h - lh) * 0.5).round();
+            state
+                .label_field
+                .setFrame(NSRect::new(NSPoint::new(lx, ly), NSSize::new(lw, lh)));
+        }
+        state.underline_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, (h - 2.0).max(0.0)),
+            NSSize::new(w, 2.0),
+        ));
+    }
+
+    fn paint_layer(&self) {
+        let state = self.ivars();
+        let style = state.style.borrow();
+        let tokens = state.tokens.borrow();
+        let selected = state.selected.get();
+        let pressed = state.pressed.get();
+        let hovered = state.hovered.get();
+        let enabled = state.enabled.get() && !style.disabled;
+        let is_underline = matches!(style.variant.as_deref(), Some("underline" | "tab"));
+
+        let fill_rgb = if !enabled {
+            style.disabled_fill
+        } else if selected {
+            if is_underline {
+                style.selected_fill
+            } else {
+                style
+                    .selected_fill
+                    .or(style.active_fill)
+                    .or(style.accent)
+                    .or(Some(tokens.colors.accent))
+            }
+        } else if pressed {
+            style
+                .active_fill
+                .or(style.hover_fill)
+                .or(Some(tokens.colors.hover))
+        } else if hovered {
+            style.hover_fill.or(Some(tokens.colors.hover))
+        } else {
+            None
+        };
+
+        let text_rgb = if !enabled {
+            style.muted_text_color.unwrap_or(tokens.colors.muted)
+        } else if selected || pressed {
+            if is_underline && style.selected_fill.is_none() && style.active_text_color.is_none() {
+                style.text_color.unwrap_or(tokens.colors.text)
+            } else {
+                style
+                    .active_text_color
+                    .or(style.text_color)
+                    .unwrap_or(tokens.colors.selected_text)
+            }
+        } else {
+            style.text_color.unwrap_or(tokens.colors.text)
+        };
+
+        let ink = srgb(text_rgb);
+        state.label_field.setTextColor(Some(&ink));
+        state.icon_view.setContentTintColor(Some(&ink));
+        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
+        let weight = style
+            .font_weight
+            .map(font_weight_for)
+            .unwrap_or(unsafe {
+                if selected {
+                    NSFontWeightMedium
+                } else {
+                    NSFontWeightRegular
+                }
+            });
+        let font = NSFont::systemFontOfSize_weight(font_size, weight);
+        state.label_field.setFont(Some(&font));
+
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setBackgroundColor(fill_rgb.map(|rgb| srgb(rgb).CGColor()).as_deref());
+            CATransaction::commit();
+        }
+
+        let show_underline = is_underline && selected;
+        state.underline_view.setHidden(!show_underline);
+        if show_underline {
+            let accent_rgb = style
+                .accent
+                .or(style.active_fill)
+                .unwrap_or(tokens.colors.accent);
+            if let Some(ul_layer) = state.underline_view.layer() {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                ul_layer.setBackgroundColor(Some(&srgb(accent_rgb).CGColor()));
+                CATransaction::commit();
+            }
+        }
+        self.setAlphaValue(if enabled { 1.0 } else { 0.55 });
+    }
+}
+
+struct FlatSegmentedViewState {
+    buttons: RefCell<Vec<Retained<PMFlatSegmentButton>>>,
+    style: RefCell<ResolvedControlStyle>,
+    tokens: RefCell<Tokens>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMFlatSegmentedView"]
+    #[ivars = FlatSegmentedViewState]
+    struct PMFlatSegmentedView;
+
+    impl PMFlatSegmentedView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.paint_container();
+            for btn in self.ivars().buttons.borrow().iter() {
+                btn.paint_layer();
+            }
+        }
+    }
+);
+
+impl PMFlatSegmentedView {
+    fn new(mtm: MainThreadMarker, style: &ResolvedControlStyle, tokens: &Tokens) -> Retained<Self> {
+        let view: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(FlatSegmentedViewState {
+                    buttons: RefCell::new(Vec::new()),
+                    style: RefCell::new(style.clone()),
+                    tokens: RefCell::new(tokens.clone()),
+                })),
+                initWithFrame: NSRect::ZERO
+            ]
+        };
+        view.setWantsLayer(true);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        view.setAccessibilityElement(false);
+        view
+    }
+
+    fn sync_from_owner(
+        &self,
+        owner: &SegmentedControl,
+        style: &ResolvedControlStyle,
+        tokens: &Tokens,
+    ) {
+        *self.ivars().style.borrow_mut() = style.clone();
+        *self.ivars().tokens.borrow_mut() = tokens.clone();
+        self.sync_segments_and_state(owner);
+        self.paint_container();
+        self.relayout(owner);
+    }
+
+    fn sync_segments_and_state(&self, owner: &SegmentedControl) {
+        let mtm = self.mtm();
+        let count = owner.segmentCount().max(0) as usize;
+        let style = self.ivars().style.borrow().clone();
+        let tokens = self.ivars().tokens.borrow().clone();
+        let mut buttons = self.ivars().buttons.borrow_mut();
+
+        while buttons.len() > count {
+            if let Some(btn) = buttons.pop() {
+                btn.removeFromSuperview();
+            }
+        }
+        while buttons.len() < count {
+            let btn = PMFlatSegmentButton::new(mtm, &style, &tokens);
+            self.addSubview(&btn);
+            buttons.push(btn);
+        }
+
+        let control_enabled = owner.isEnabled();
+        let selected = owner.selectedSegment();
+        for (i, btn) in buttons.iter().enumerate() {
+            let seg = i as isize;
+            let label = owner
+                .labelForSegment(seg)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let image = owner.imageForSegment(seg);
+            let tip = owner.toolTipForSegment(seg).map(|s| s.to_string());
+            let seg_enabled = control_enabled && owner.isEnabledForSegment(seg);
+            let seg_selected = selected == seg;
+            btn.update_content(
+                i,
+                &label,
+                image.as_deref(),
+                tip.as_deref(),
+                seg_selected,
+                seg_enabled,
+                &style,
+                &tokens,
+            );
+            btn.paint_layer();
+        }
+    }
+
+    fn paint_container(&self) {
+        let style = self.ivars().style.borrow();
+        let tokens = self.ivars().tokens.borrow();
+        let h = self.bounds().size.height;
+        let is_underline = matches!(style.variant.as_deref(), Some("underline" | "tab"));
+        let outer_r = if is_underline {
+            f64::from(style.radius).min(4.0).max(0.0)
+        } else {
+            f64::from(style.radius).min((h * 0.5).max(0.0)).max(0.0)
+        };
+
+        self.setWantsLayer(true);
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setCornerRadius(outer_r);
+            layer.setMasksToBounds(style.shadow != Some(true));
+            let bg = if style.material == ControlMaterial::Transparent {
+                None
+            } else {
+                style.fill.or(Some(tokens.colors.field))
+            };
+            layer.setBackgroundColor(bg.map(|rgb| srgb(rgb).CGColor()).as_deref());
+            if style.border_width > 0.0
+                && let Some(border_rgb) = style.border_color
+            {
+                layer.setBorderWidth(f64::from(style.border_width));
+                layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
+            } else {
+                layer.setBorderWidth(0.0);
+                layer.setBorderColor(None);
+            }
+            layer.setShadowOpacity(0.0);
+            CATransaction::commit();
+        }
+    }
+
+    fn relayout(&self, owner: &SegmentedControl) {
+        let style = self.ivars().style.borrow().clone();
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        let is_underline = matches!(style.variant.as_deref(), Some("underline" | "tab"));
+        let pad = if is_underline {
+            f64::from(style.border_width).max(1.0)
+        } else {
+            2.0
+        };
+        let gap = f64::from(style.gap.unwrap_or(if is_underline { 0.0 } else { 2.0 })).max(0.0);
+        let outer_r = if is_underline {
+            f64::from(style.radius).min(4.0).max(0.0)
+        } else {
+            f64::from(style.radius).min((h * 0.5).max(0.0)).max(0.0)
+        };
+        let inner_r = if is_underline {
+            0.0
+        } else {
+            concentric_inner_radius(outer_r, pad)
+        };
+
+        let buttons = self.ivars().buttons.borrow();
+        let count = buttons.len();
+        let widths: Vec<f64> = (0..count)
+            .map(|i| owner.widthForSegment(i as isize).max(0.0))
+            .collect();
+        let fill_equally = owner.segmentDistribution() == NSSegmentDistribution::FillEqually;
+        let rects = segment_rects(w, h, count, &widths, fill_equally, pad, gap);
+        for (btn, rect) in buttons.iter().zip(rects) {
+            btn.setFrame(rect);
+            btn.layout_content(inner_r);
+            btn.paint_layer();
+        }
+    }
+}
+
+pub(crate) struct SegmentedControlState {
+    has_variants: Cell<bool>,
+    flat_active: Cell<bool>,
+    flat_view: RefCell<Option<Retained<PMFlatSegmentedView>>>,
+    hidden_stock_subviews: RefCell<Vec<usize>>,
+}
+
 define_class!(
     #[unsafe(super(NSSegmentedControl))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSegmentedControl"]
-    #[ivars = Cell<bool>]
+    #[ivars = SegmentedControlState]
     pub(crate) struct SegmentedControl;
 
     impl SegmentedControl {
+        // NOTE: Do NOT override `wantsUpdateLayer`, `updateLayer`, or `drawRect:`
+        // on an `NSSegmentedControl` subclass. On macOS 26/27 Liquid Glass, AppKit
+        // detects any custom `drawRect:`/`updateLayer` override and falls back out
+        // of `_NSCoreHostingView<AppKitSegmentedControl>`, clipping the selected
+        // capsule to a flat rectangle and double-drawing the tracking lens.
+        // Flat-chrome mode is handled purely via the opaque `PMFlatSegmentedView`
+        // overlay subview managed in `layout`, `setFrame:`, and `setFrameSize:`.
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            if self.ivars().flat_active.get() {
+                self.sync_flat_overlay_subviews();
+                if let Some(flat) = self.ivars().flat_view.borrow().as_ref() {
+                    flat.setFrame(self.bounds());
+                    flat.paint_container();
+                    flat.relayout(self);
+                }
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            unsafe {
+                let _: () = msg_send![super(self), setFrameSize: new_size];
+            }
+            if self.ivars().flat_active.get()
+                && let Some(flat) = self.ivars().flat_view.borrow().as_ref()
+            {
+                flat.setFrame(self.bounds());
+                flat.paint_container();
+                flat.relayout(self);
+            }
+        }
+
+        #[unsafe(method(setFrame:))]
+        fn set_frame(&self, frame: NSRect) {
+            unsafe {
+                let _: () = msg_send![super(self), setFrame: frame];
+            }
+            if self.ivars().flat_active.get()
+                && let Some(flat) = self.ivars().flat_view.borrow().as_ref()
+            {
+                flat.setFrame(self.bounds());
+                flat.paint_container();
+                flat.relayout(self);
+            }
+        }
+
+        #[unsafe(method(setSelectedSegment:))]
+        fn set_selected_segment(&self, selected: isize) {
+            unsafe {
+                let _: () = msg_send![super(self), setSelectedSegment: selected];
+            }
+            self.sync_flat_view();
+        }
+
+        #[unsafe(method(setEnabled:))]
+        fn set_enabled_override(&self, enabled: bool) {
+            unsafe {
+                let _: () = msg_send![super(self), setEnabled: enabled];
+            }
+            self.sync_flat_view();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
+            }
+            self.sync_flat_view();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidMoveToWindow];
+            }
+            self.sync_flat_view();
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let secondary = event.modifierFlags().contains(NSEventModifierFlags::Control);
@@ -195,7 +920,15 @@ impl SegmentedControl {
     /// AppKit supplies the bezel, selection and tracking in every context.
     pub(crate) fn new(mtm: MainThreadMarker, size: NSControlSize, count: usize) -> Retained<Self> {
         let control: Retained<Self> = unsafe {
-            msg_send![super(Self::alloc(mtm).set_ivars(Cell::new(false))), initWithFrame: NSRect::ZERO]
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(SegmentedControlState {
+                    has_variants: Cell::new(false),
+                    flat_active: Cell::new(false),
+                    flat_view: RefCell::new(None),
+                    hidden_stock_subviews: RefCell::new(Vec::new()),
+                })),
+                initWithFrame: NSRect::ZERO
+            ]
         };
         // macOS 27's Tabs role gives AppKit's neutral selection and the
         // tracking lens. The automatic value-selection role uses the accent.
@@ -216,9 +949,84 @@ impl SegmentedControl {
 
     /// Adds a native hold menu and chevron to a fixed-width toolbar segment.
     pub(crate) fn set_variants(&self, index: isize, menu: &NSMenu) {
-        self.ivars().set(true);
+        self.ivars().has_variants.set(true);
         self.setMenu_forSegment(Some(menu), index);
         self.setShowsMenuIndicator_forSegment(true, index);
+    }
+
+    fn sync_flat_overlay_subviews(&self) {
+        let mut hidden = self.ivars().hidden_stock_subviews.borrow_mut();
+        for subview in self.subviews().to_vec() {
+            if !subview.isKindOfClass(PMFlatSegmentedView::class()) && !subview.isHidden() {
+                let ptr = Retained::as_ptr(&subview) as usize;
+                if !hidden.contains(&ptr) {
+                    hidden.push(ptr);
+                }
+                subview.setHidden(true);
+            }
+        }
+        if let Some(flat) = self.ivars().flat_view.borrow().as_ref() {
+            flat.setHidden(false);
+        }
+    }
+
+    pub(crate) fn set_flat_style(&self, flat: Option<(&ResolvedControlStyle, &Tokens)>) {
+        let Some((style, tokens)) = flat else {
+            let was_active = self.ivars().flat_active.replace(false);
+            let removed = self.ivars().flat_view.borrow_mut().take();
+            if !was_active && removed.is_none() {
+                return;
+            }
+            if let Some(flat_view) = removed {
+                flat_view.removeFromSuperview();
+            }
+            let hidden: Vec<usize> = self
+                .ivars()
+                .hidden_stock_subviews
+                .borrow_mut()
+                .drain(..)
+                .collect();
+            for subview in self.subviews().to_vec() {
+                let ptr = Retained::as_ptr(&subview) as usize;
+                if hidden.contains(&ptr) {
+                    subview.setHidden(false);
+                }
+            }
+            self.setNeedsLayout(true);
+            NSView::setNeedsDisplay(self, true);
+            return;
+        };
+
+        self.ivars().flat_active.set(true);
+        let mtm = self.mtm();
+        let flat_view = {
+            let mut slot = self.ivars().flat_view.borrow_mut();
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let created = PMFlatSegmentedView::new(mtm, style, tokens);
+                self.addSubview(&created);
+                *slot = Some(created.clone());
+                created
+            }
+        };
+        flat_view.setFrame(self.bounds());
+        self.sync_flat_overlay_subviews();
+        flat_view.sync_from_owner(self, style, tokens);
+        self.setNeedsLayout(true);
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    pub(crate) fn sync_flat_view(&self) {
+        if !self.ivars().flat_active.get() {
+            return;
+        }
+        if let Some(flat) = self.ivars().flat_view.borrow().as_ref() {
+            flat.setFrame(self.bounds());
+            flat.sync_segments_and_state(self);
+            flat.paint_container();
+            flat.relayout(self);
+        }
     }
 
     /// Use AppKit's laid-out segment frames, which include inter-segment
@@ -236,7 +1044,10 @@ impl SegmentedControl {
         Some(self.convertRect_fromView(window.convertRectFromScreen(rect), None))
     }
     fn variant_at(&self, at: NSPoint) -> Option<(isize, NSRect, Retained<NSMenu>)> {
-        if !self.ivars().get() || !self.isEnabled() || !self.mouse_inRect(at, self.bounds()) {
+        if !self.ivars().has_variants.get()
+            || !self.isEnabled()
+            || !self.mouse_inRect(at, self.bounds())
+        {
             return None;
         }
         let window = self.window()?;
@@ -716,6 +1527,37 @@ impl Control {
                 NSControlStateValueOff
             }),
             Self::Segmented(v) => {
+                if !options.is_empty() {
+                    let mut resized = false;
+                    let count = options.len() as isize;
+                    if v.segmentCount() != count {
+                        v.setSegmentCount(count);
+                        resized = true;
+                    }
+                    for (i, option) in options.iter().enumerate() {
+                        let index = i as isize;
+                        if option.get("symbol").and_then(Value::as_str).is_none() {
+                            let title = option
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .or_else(|| option.as_str())
+                                .unwrap_or("");
+                            let next = NSString::from_str(title);
+                            if v.labelForSegment(index).as_deref() != Some(&*next) {
+                                v.setLabel_forSegment(&next, index);
+                                resized = true;
+                            }
+                        }
+                        let enabled = option.get("disabled") != Some(&Value::Bool(true));
+                        if v.isEnabledForSegment(index) != enabled {
+                            v.setEnabled_forSegment(enabled, index);
+                        }
+                    }
+                    if resized {
+                        v.invalidateIntrinsicContentSize();
+                        v.setNeedsLayout(true);
+                    }
+                }
                 let selected = value.as_i64().map_or(-1, |i| i as isize);
                 if v.selectedSegment() != selected {
                     v.setSelectedSegment(selected);
@@ -928,6 +1770,126 @@ fn srgb(rgb: u32) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.)
 }
 
+#[derive(Clone, Copy)]
+struct NativeControlBaseline {
+    bordered: bool,
+    bezeled: bool,
+    draws_background: bool,
+    bezel_style: Option<NSBezelStyle>,
+    border_shape: Option<NSControlBorderShape>,
+}
+
+fn capture_baseline(control: &Control) -> NativeControlBaseline {
+    match control {
+        Control::Button(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: Some(v.bezelStyle()),
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Popup(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: Some(v.bezelStyle()),
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Segmented(v) => NativeControlBaseline {
+            bordered: true,
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: v
+                .respondsToSelector(sel!(borderShape))
+                .then(|| v.borderShape()),
+        },
+        Control::Search(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: v.isBezeled(),
+            draws_background: v.drawsBackground(),
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Text(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: v.isBezeled(),
+            draws_background: v.drawsBackground(),
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Well(v) => NativeControlBaseline {
+            bordered: v.isBordered(),
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: None,
+        },
+        Control::Slider(_) | Control::Switch(_) => NativeControlBaseline {
+            bordered: true,
+            bezeled: false,
+            draws_background: false,
+            bezel_style: None,
+            border_shape: None,
+        },
+    }
+}
+
+fn target_border_shape(shape: ControlShape) -> Option<NSControlBorderShape> {
+    match shape {
+        ControlShape::Square | ControlShape::Rounded => {
+            Some(NSControlBorderShape::RoundedRectangle)
+        }
+        ControlShape::Capsule | ControlShape::Pill => Some(NSControlBorderShape::Capsule),
+        ControlShape::Auto => None,
+    }
+}
+
+fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, default_fill: Option<u32>) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setCornerRadius(f64::from(resolved.radius));
+        layer.setMasksToBounds(resolved.shadow != Some(true));
+        let fill = if resolved.material == ControlMaterial::Transparent {
+            None
+        } else {
+            resolved.fill.or(default_fill)
+        };
+        layer.setBackgroundColor(fill.map(|rgb| srgb(rgb).CGColor()).as_deref());
+        if resolved.border_width > 0.0
+            && let Some(border_rgb) = resolved.border_color
+        {
+            layer.setBorderWidth(f64::from(resolved.border_width));
+            layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
+        } else {
+            layer.setBorderWidth(0.0);
+            layer.setBorderColor(None);
+        }
+        if resolved.shadow == Some(false) {
+            layer.setShadowOpacity(0.0);
+        }
+        CATransaction::commit();
+    }
+}
+
+fn clear_flat_layer(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setBackgroundColor(None);
+        layer.setBorderWidth(0.0);
+        layer.setBorderColor(None);
+        layer.setCornerRadius(0.0);
+        CATransaction::commit();
+    }
+}
+
 pub struct NativeControl {
     /// A push button's accent, worn only while it is enabled.
     tint: Option<u32>,
@@ -966,6 +1928,8 @@ pub struct NativeControl {
     pub alpha: f32,
     /// A push button at work: its title, kept while a spinner stands in it.
     busy: Option<(Retained<NSString>, Retained<NSProgressIndicator>)>,
+    style_baseline: RefCell<Option<NativeControlBaseline>>,
+    last_control_style: RefCell<Option<ResolvedControlStyle>>,
     /// The look's public AppKit knobs this control wears now
     /// ([`NativeControl::apply_look`]): set again only when they change.
     knobs: pm_design::look::Slider,
@@ -1547,6 +2511,8 @@ impl NativeControl {
             search_value: None,
             alpha: 1.,
             busy: None,
+            style_baseline: RefCell::new(None),
+            last_control_style: RefCell::new(None),
             knobs: Default::default(),
         }
         .with_look(&t.look.styles)
@@ -2004,6 +2970,34 @@ impl NativeControl {
         if let Control::Popup(v) = &self.control {
             set_rows(&self._target, v, options, value);
         }
+        // A segmented control's segments may update across publications.
+        if let Control::Segmented(v) = &self.control {
+            let mut stored = self._target.ivars().options.borrow_mut();
+            if stored.as_slice() != options {
+                *stored = options.to_vec();
+                if v.segmentCount() != options.len() as isize {
+                    v.setSegmentCount(options.len() as isize);
+                }
+                for (i, option) in options.iter().enumerate() {
+                    let index = i as isize;
+                    let title = option
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .or_else(|| option.as_str())
+                        .unwrap_or("");
+                    if option.get("symbol").is_none() {
+                        v.setLabel_forSegment(&NSString::from_str(title), index);
+                    }
+                    let tip = option.get("tip").and_then(Value::as_str).unwrap_or(title);
+                    v.setToolTip_forSegment(Some(&NSString::from_str(tip)), index);
+                    v.setEnabled_forSegment(
+                        option.get("disabled") != Some(&Value::Bool(true)),
+                        index,
+                    );
+                }
+            }
+            v.sync_flat_view();
+        }
         // A slider's one option is its range.
         if let Control::Slider(_) = &self.control {
             let mut range = self._target.ivars().options.borrow_mut();
@@ -2033,6 +3027,260 @@ impl NativeControl {
                 .max(self.control.view().fittingSize().width as f32);
         }
         cx.notify();
+    }
+
+    /// Applies a developer-level [`ResolvedControlStyle`] override (or restores
+    /// stock AppKit appearance when `!resolved.has_override`).
+    pub fn apply_resolved_style(&self, resolved: &ResolvedControlStyle, t: &Tokens) {
+        if !resolved.has_override && self.last_control_style.borrow().is_none() {
+            return;
+        }
+        if self.last_control_style.borrow().as_ref() == Some(resolved) {
+            return;
+        }
+        if !resolved.has_override {
+            let baseline = self.style_baseline.borrow_mut().take();
+            *self.last_control_style.borrow_mut() = None;
+            let view = self.control.view();
+            clear_flat_layer(view);
+            view.setHidden(false);
+            view.setAlphaValue(1.0);
+            if let Control::Segmented(v) = &self.control {
+                v.set_flat_style(None);
+            }
+            if let Some(base) = baseline {
+                match &self.control {
+                    Control::Button(v) => {
+                        v.setBordered(base.bordered);
+                        if let Some(bezel) = base.bezel_style {
+                            v.setBezelStyle(bezel);
+                        }
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                        v.setContentTintColor(None);
+                        if matches!(self._target.ivars().kind, Kind::Push) {
+                            v.setBezelColor(
+                                self.tint.filter(|_| v.isEnabled()).map(srgb).as_deref(),
+                            );
+                        }
+                    }
+                    Control::Popup(v) => {
+                        v.setBordered(base.bordered);
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                        v.setContentTintColor(None);
+                    }
+                    Control::Segmented(v) => {
+                        v.set_flat_style(None);
+                        if let Some(shape) = base.border_shape
+                            && v.respondsToSelector(sel!(setBorderShape:))
+                        {
+                            v.setBorderShape(shape);
+                        }
+                    }
+                    Control::Slider(v) => {
+                        if v.respondsToSelector(sel!(setTrackFillColor:)) {
+                            v.setTrackFillColor(None);
+                        }
+                    }
+                    Control::Search(v) => {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                        v.setBackgroundColor(None);
+                        v.setTextColor(Some(&NSColor::labelColor()));
+                    }
+                    Control::Text(v) => {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                        v.setBackgroundColor(None);
+                        v.setTextColor(Some(&NSColor::labelColor()));
+                    }
+                    Control::Well(v) => {
+                        v.setBordered(base.bordered);
+                    }
+                    Control::Switch(_) => {}
+                }
+            }
+            return;
+        }
+
+        if self.style_baseline.borrow().is_none() {
+            *self.style_baseline.borrow_mut() = Some(capture_baseline(&self.control));
+        }
+        let baseline = *self.style_baseline.borrow();
+        *self.last_control_style.borrow_mut() = Some(resolved.clone());
+
+        let view = self.control.view();
+        view.setHidden(resolved.hidden);
+        view.setAlphaValue(f64::from(resolved.opacity));
+        if resolved.disabled {
+            self.control.enabled(false);
+        }
+
+        let flat = resolved.wants_flat_native_replacement();
+        let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+
+        match &self.control {
+            Control::Button(v) => {
+                let is_push = matches!(self._target.ivars().kind, Kind::Push);
+                if is_push && flat {
+                    v.setBordered(false);
+                    v.setBezelColor(None);
+                    let mut effective = resolved.clone();
+                    if v.state() == NSControlStateValueOn {
+                        effective.fill = resolved
+                            .selected_fill
+                            .or(resolved.active_fill)
+                            .or(resolved.fill);
+                    }
+                    apply_flat_layer(v.as_ref(), &effective, Some(t.colors.field));
+                    if let Some(rgb) = if v.state() == NSControlStateValueOn {
+                        resolved.active_text_color.or(resolved.text_color)
+                    } else {
+                        resolved.text_color
+                    } {
+                        v.setContentTintColor(Some(&srgb(rgb)));
+                    } else {
+                        v.setContentTintColor(None);
+                    }
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                        if resolved.material.is_glass() && glass_avail && is_push {
+                            v.setBezelStyle(NSBezelStyle::Glass);
+                        } else if let Some(bezel) = base.bezel_style {
+                            v.setBezelStyle(bezel);
+                        }
+                    }
+                    if let Some(shape) = target_border_shape(resolved.shape)
+                        && v.respondsToSelector(sel!(setBorderShape:))
+                    {
+                        v.setBorderShape(shape);
+                    }
+                    if is_push {
+                        if let Some(rgb) = resolved.accent.or(resolved.fill) {
+                            v.setBezelColor(Some(&srgb(rgb)));
+                        }
+                    }
+                    if let Some(rgb) = resolved.text_color {
+                        v.setContentTintColor(Some(&srgb(rgb)));
+                    }
+                }
+            }
+            Control::Popup(v) => {
+                if let Some(shape) = target_border_shape(resolved.shape)
+                    && v.respondsToSelector(sel!(setBorderShape:))
+                {
+                    v.setBorderShape(shape);
+                }
+                if flat && !self.inline {
+                    v.setBordered(false);
+                    apply_flat_layer(v.as_ref(), resolved, Some(t.colors.field));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                    }
+                }
+                if let Some(rgb) = resolved.text_color {
+                    v.setContentTintColor(Some(&srgb(rgb)));
+                }
+            }
+            Control::Segmented(v) => {
+                clear_flat_layer(v);
+                if flat {
+                    v.set_flat_style(Some((resolved, t)));
+                } else {
+                    v.set_flat_style(None);
+                    if let Some(shape) = target_border_shape(resolved.shape)
+                        .or_else(|| baseline.and_then(|b| b.border_shape))
+                        && v.respondsToSelector(sel!(setBorderShape:))
+                    {
+                        v.setBorderShape(shape);
+                    }
+                }
+            }
+            Control::Slider(v) => {
+                if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
+                    && v.respondsToSelector(sel!(setTrackFillColor:))
+                {
+                    v.setTrackFillColor(Some(&srgb(rgb)));
+                }
+                if flat && resolved.border_width > 0.0 {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+            Control::Search(v) => {
+                if flat {
+                    v.setBordered(false);
+                    v.setBezeled(false);
+                    v.setDrawsBackground(false);
+                    let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
+                    v.setBackgroundColor(None);
+                    if let Some(rgb) = resolved.text_color {
+                        v.setTextColor(Some(&srgb(rgb)));
+                    }
+                    apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                    }
+                    v.setBackgroundColor(None);
+                    v.setTextColor(Some(&NSColor::labelColor()));
+                }
+            }
+            Control::Text(v) => {
+                let was_borderless = baseline.is_some_and(|b| !b.bezeled && !b.bordered);
+                if flat && !was_borderless {
+                    v.setBordered(false);
+                    v.setBezeled(false);
+                    v.setDrawsBackground(false);
+                    let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
+                    v.setBackgroundColor(None);
+                    if let Some(rgb) = resolved.text_color {
+                        v.setTextColor(Some(&srgb(rgb)));
+                    }
+                    apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
+                } else {
+                    clear_flat_layer(v.as_ref());
+                    if let Some(base) = baseline {
+                        v.setBordered(base.bordered);
+                        v.setBezeled(base.bezeled);
+                        v.setDrawsBackground(base.draws_background);
+                    }
+                    v.setBackgroundColor(None);
+                    v.setTextColor(Some(&NSColor::labelColor()));
+                }
+            }
+            Control::Well(v) => {
+                if flat {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+            Control::Switch(v) => {
+                if flat && (resolved.fill.is_some() || resolved.border_color.is_some()) {
+                    apply_flat_layer(v.as_ref(), resolved, None);
+                } else {
+                    clear_flat_layer(v.as_ref());
+                }
+            }
+        }
     }
 }
 impl Render for NativeControl {
@@ -2522,5 +3770,33 @@ mod scroll_reveal_tests {
             })),
             (vec![], 1.)
         );
+    }
+}
+
+#[cfg(test)]
+mod flat_segmented_geometry_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn concentric_inner_radius_respects_outer_minus_padding_and_floor() {
+        assert_eq!(concentric_inner_radius(8.0, 2.0), 6.0);
+        assert_eq!(concentric_inner_radius(2.0, 2.0), 1.0);
+        assert_eq!(concentric_inner_radius(0.0, 2.0), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn segment_rects_divide_equally_or_proportionally_within_bounds() {
+        let equal = segment_rects(120.0, 24.0, 2, &[0.0, 0.0], true, 2.0, 2.0);
+        assert_eq!(equal.len(), 2);
+        assert_eq!(equal[0].origin.x, 2.0);
+        assert_eq!(equal[0].origin.y, 2.0);
+        assert_eq!(equal[0].size.width, 57.0);
+        assert_eq!(equal[0].size.height, 20.0);
+        assert_eq!(equal[1].origin.x, 61.0);
+        assert_eq!(equal[1].size.width, 57.0);
+
+        let weighted = segment_rects(102.0, 22.0, 2, &[20.0, 80.0], false, 1.0, 0.0);
+        assert_eq!(weighted[0].size.width, 20.0);
+        assert_eq!(weighted[1].size.width, 80.0);
     }
 }

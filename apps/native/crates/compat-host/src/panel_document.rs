@@ -1,7 +1,14 @@
 //! The current admitted DOM, ready to seed a new renderer without restarting
 //! the extension realm or retaining an ever-growing history of its batches.
 use pm_remote_dom::protocol::{Batch, NodeId, Op, Session};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PaintInvalidation {
+    None,
+    Panels(BTreeSet<String>),
+    Realm,
+}
 
 #[derive(Default)]
 struct Node {
@@ -33,18 +40,110 @@ impl PanelDocument {
     /// before paint. Its hide/show notifications do not change the bitmap.
     pub(crate) fn changes_paint(&self, batch: &Batch) -> bool {
         self.session.as_ref() != Some(&batch.session)
-            || batch.ops.iter().any(|op| match op {
-                Op::Listen { .. } | Op::ObserveResize { .. } | Op::Measure { .. } => false,
-                Op::Attribute { id, name, namespace: None, value: Some(style) }
-                    if name == "style" && fallback_style(style) => {
-                        !self.nodes.get(id).is_some_and(|node| {
-                            node.attributes.contains_key(&(None, "data-pm-contribution".into()))
-                                && matches!(node.attributes.get(&(None, "style".into())),
-                                    Some(Op::Attribute { value: Some(prior), .. }) if fallback_style(prior))
-                        })
-                    }
-                _ => true,
-            })
+            || batch.ops.iter().any(|op| self.op_changes_paint(op))
+    }
+
+    fn op_changes_paint(&self, op: &Op) -> bool {
+        match op {
+            Op::Listen { .. } | Op::ObserveResize { .. } | Op::Measure { .. } => false,
+            Op::Attribute {
+                id,
+                name,
+                namespace: None,
+                value: Some(style),
+            } if name == "style" && fallback_style(style) => {
+                !self.nodes.get(id).is_some_and(|node| {
+                    node.attributes
+                        .contains_key(&(None, "data-pm-contribution".into()))
+                        && matches!(
+                            node.attributes.get(&(None, "style".into())),
+                            Some(Op::Attribute {
+                                value: Some(prior),
+                                ..
+                            }) if fallback_style(prior)
+                        )
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// Walks up ancestor links to find the enclosing `data-pm-contribution`
+    /// panel id for `id`, if `id` belongs to a single contribution subtree.
+    fn contribution_of(&self, mut id: NodeId) -> Option<String> {
+        for _ in 0..256 {
+            let node = self.nodes.get(&id)?;
+            if let Some(Op::Attribute {
+                value: Some(panel), ..
+            }) = node
+                .attributes
+                .get(&(None, "data-pm-contribution".into()))
+            {
+                return Some(panel.clone());
+            }
+            id = node.parent?;
+        }
+        None
+    }
+
+    fn op_target_ids(op: &Op) -> (Option<NodeId>, Option<NodeId>) {
+        match op {
+            Op::Create { id, .. }
+            | Op::Attribute { id, .. }
+            | Op::Property { id, .. }
+            | Op::Text { id, .. }
+            | Op::Scroll { id, .. }
+            | Op::Focus { id, .. }
+            | Op::Blur { id }
+            | Op::Selection { id, .. } => (Some(*id), None),
+            Op::Range { anchor, focus, .. } => (*anchor, *focus),
+            Op::Insert { parent, id, .. } | Op::Remove { parent, id } => {
+                (Some(*id), Some(*parent))
+            }
+            Op::Listen { .. } | Op::ObserveResize { .. } | Op::Measure { .. } => (None, None),
+        }
+    }
+
+    /// Applies `batch` and reports whether paint snapshots need no invalidation,
+    /// per-panel invalidation, or full-realm invalidation.
+    pub(crate) fn apply_and_invalidation(&mut self, batch: &Batch) -> PaintInvalidation {
+        if self.session.as_ref() != Some(&batch.session) || batch.seq == 1 {
+            self.apply(batch);
+            return PaintInvalidation::Realm;
+        }
+        let mut paint_ops: Vec<(usize, Option<String>, Option<String>)> = Vec::new();
+        for (idx, op) in batch.ops.iter().enumerate() {
+            if !self.op_changes_paint(op) {
+                continue;
+            }
+            let (id, parent) = Self::op_target_ids(op);
+            let pre_id = id.and_then(|n| self.contribution_of(n));
+            let pre_parent = parent.and_then(|n| self.contribution_of(n));
+            paint_ops.push((idx, pre_id, pre_parent));
+        }
+        self.apply(batch);
+        if paint_ops.is_empty() {
+            return PaintInvalidation::None;
+        }
+        let mut panels = BTreeSet::new();
+        for (idx, pre_id, pre_parent) in paint_ops {
+            let op = &batch.ops[idx];
+            let (id, parent) = Self::op_target_ids(op);
+            let post_id = id.and_then(|n| self.contribution_of(n));
+            let post_parent = parent.and_then(|n| self.contribution_of(n));
+            let mut matched = false;
+            for owner in [pre_id, pre_parent, post_id, post_parent].into_iter().flatten() {
+                panels.insert(owner);
+                matched = true;
+            }
+            // Any paint-changing mutation that cannot be attributed to a
+            // contribution panel (e.g. global <style>, <head>, or <body>)
+            // invalidates the whole realm.
+            if !matched {
+                return PaintInvalidation::Realm;
+            }
+        }
+        PaintInvalidation::Panels(panels)
     }
 
     pub(crate) fn apply(&mut self, batch: &Batch) {
@@ -300,6 +399,82 @@ mod tests {
                     value: "current label".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn per_panel_invalidation_isolates_siblings_and_falls_back_for_global_edits() {
+        let session = Session {
+            panel: "compat".into(),
+            generation: 1,
+        };
+        let mut document = PanelDocument::default();
+        let batch = |seq, ops| Batch {
+            version: VERSION,
+            session: session.clone(),
+            seq,
+            caused_by: None,
+            ops,
+        };
+        let create = |id, name: &str| Op::Create {
+            id,
+            kind: NodeKind::Element,
+            name: name.into(),
+            namespace: None,
+        };
+        let attr = |id, name: &str, value: &str| Op::Attribute {
+            id,
+            name: name.into(),
+            namespace: None,
+            value: Some(value.into()),
+        };
+        assert_eq!(
+            document.apply_and_invalidation(&batch(
+                1,
+                vec![
+                    create(6, "section"),
+                    attr(6, "data-pm-contribution", "pong"),
+                    Op::Insert { parent: BODY, id: 6, before: None },
+                    create(7, "div"),
+                    Op::Insert { parent: 6, id: 7, before: None },
+                    create(8, "section"),
+                    attr(8, "data-pm-contribution", "anchor"),
+                    Op::Insert { parent: BODY, id: 8, before: None },
+                ],
+            )),
+            PaintInvalidation::Realm
+        );
+        // Updating a child inside `pong` invalidates ONLY `pong`.
+        assert_eq!(
+            document.apply_and_invalidation(&batch(
+                2,
+                vec![
+                    create(9, "span"),
+                    Op::Text { id: 9, value: "Score 1".into() },
+                    Op::Insert { parent: 7, id: 9, before: None },
+                ],
+            )),
+            PaintInvalidation::Panels(["pong".into()].into_iter().collect())
+        );
+        // Removing a child from `pong` invalidates ONLY `pong`.
+        assert_eq!(
+            document.apply_and_invalidation(&batch(
+                3,
+                vec![Op::Remove { parent: 7, id: 9 }],
+            )),
+            PaintInvalidation::Panels(["pong".into()].into_iter().collect())
+        );
+        // Mutating a global node outside any contribution invalidates the whole realm.
+        assert_eq!(
+            document.apply_and_invalidation(&batch(
+                4,
+                vec![
+                    create(10, "style"),
+                    Op::Text { id: 10, value: "body{color:red}".into() },
+                    Op::Insert { parent: BODY, id: 10, before: None },
+                ],
+            )),
+            PaintInvalidation::Realm
         );
     }
 }

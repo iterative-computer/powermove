@@ -481,6 +481,16 @@ pub struct Host {
     pub(crate) show_missing: bool,
     /// The application Agent panel's runs while a project is open.
     agent_carry: Option<pm_builtins::AgentCarry>,
+    /// Cached copy of `Editor::controls` synced from the shell so render-time
+    /// panel/slot mounting never re-entrantly reads `Editor` while it updates.
+    pub(crate) controls: pm_design::ControlStyleRegistry,
+    /// Cached copy of `Editor::chrome.timeline` synced from the shell.
+    pub(crate) timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
+    /// Cached copy of `Editor::interface_mods_fact()` synced from the shell for Settings.
+    pub(crate) interface_mods: Value,
+    /// Cached copy of `Editor::hidden_panel_headers()` synced from the shell so render-time
+    /// panel mounting never re-entrantly reads `Editor` while it is already being updated.
+    pub(crate) hidden_panel_headers: std::collections::BTreeSet<String>,
 }
 fn media_stamp(published: &pm_kernel::Published) -> pm_panel_media::Stamp {
     pm_panel_media::Stamp {
@@ -534,6 +544,11 @@ impl Controller {
             self.builtins.settings_me.take(),
             self.builtins.settings_watch.take(),
         );
+        let ui_mods = (
+            self.builtins.controls.clone(),
+            self.builtins.timeline_chrome.clone(),
+            self.builtins.interface_mods.clone(),
+        );
         self.builtins = Host::default();
         self.builtins.windows = windows;
         (
@@ -543,6 +558,11 @@ impl Controller {
             self.builtins.settings_me,
             self.builtins.settings_watch,
         ) = settings;
+        (
+            self.builtins.controls,
+            self.builtins.timeline_chrome,
+            self.builtins.interface_mods,
+        ) = ui_mods;
         self.builtins.agent_carry = carry;
         self.builtins.project = Some(project.clone());
         self.builtins.document = document;
@@ -550,18 +570,28 @@ impl Controller {
         if !application {
             let delegate = Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let tokens = self.host.borrow().tokens.clone();
+            let controls = self.builtins.controls.clone();
             let (kernel, outline) = (self.kernel.clone(), self.builtins.natives.outline.clone());
             let offline = self.offline_media();
             let surface = cx.new(|cx| {
-                crate::timeline_surface::TimelineSurface::new(
+                let mut ts = crate::timeline_surface::TimelineSurface::new_with_controls(
                     kernel,
                     project.clone(),
                     tokens,
+                    controls,
                     delegate,
                     outline,
                     offline,
                     cx,
-                )
+                );
+                let show_footer = self.builtins.timeline_chrome.show_footer.unwrap_or(true);
+                let show_zoom = self
+                    .builtins
+                    .timeline_chrome
+                    .show_zoom_slider
+                    .unwrap_or(true);
+                ts.set_footer_visibility(show_footer, show_zoom, cx);
+                ts
             });
             self.builtins
                 .natives
@@ -830,6 +860,11 @@ impl Controller {
     }
 }
 impl Host {
+    /// Whether a mounted runtime surface (or its pending publication) exists for `id`.
+    pub fn has_mounted_surface(&self, id: &str) -> bool {
+        self.views.contains_key(id) || self.pending.contains_key(id)
+    }
+
     fn owns_runtime(&self, runtime: &Arc<Builtins>) -> bool {
         self.runtime
             .as_ref()
@@ -1051,10 +1086,12 @@ impl Controller {
             .map(|s| s.effective_quality)
             .filter(|q| *q > 0.)
             .unwrap_or(1.);
+        let interface_mods = self.builtins.interface_mods.clone();
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "svgChanged": self.svg_changed_on_disk(),
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
-            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),
+            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"interfaceMods":interface_mods,
+            "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
@@ -2262,6 +2299,10 @@ impl Controller {
         bounds: pm_shell::layout::Rect,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.extensions.panel_replacements.contains_key("timeline") {
+            self.builtins.timeline_place = None;
+            return None;
+        }
         self.published.as_ref()?.snapshot.root()?;
         let tokens = self.host.borrow().tokens.clone();
         let body = (bounds.h - tokens.metrics.header).max(0.);
@@ -2274,6 +2315,10 @@ impl Controller {
                 t.show_pending_scene(cx);
                 cx.notify();
             });
+        }
+        let controls = self.builtins.controls.clone();
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |ts, cx| ts.set_control_styles(controls, cx));
         }
         Some(match &self.builtins.timeline {
             Some(timeline) => panel.child(timeline.clone()).into_any_element(),
@@ -2322,11 +2367,49 @@ impl Controller {
             // over it: one decode for both.
             t = timeline_chrome(t, &runtime.timeline_published(p.clone()).workspace);
         }
+        if id == "timeline" {
+            let tl = &self.builtins.timeline_chrome;
+            if let Some(rh) = tl.row_height {
+                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
+            }
+            if let Some(cr) = tl.clip_radius {
+                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
+            }
+            if tl.show_headers == Some(false) {
+                t.metrics.layer_column = 0.0;
+            } else if let Some(gw) = tl.gutter_width {
+                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
+            }
+            if let Some(ru) = tl.ruler_height {
+                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
+            }
+            if let Some(kf) = tl.keyframe_size {
+                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
+            }
+        }
+        let controls = if id == "timeline" {
+            Self::apply_timeline_chrome_to_controls(
+                &self.builtins.controls,
+                &self.builtins.timeline_chrome,
+            )
+        } else {
+            self.builtins.controls.clone()
+        };
         if let Some(publication) = self.builtins.pending.remove(id) {
             let (tokens, natives) = (t.clone(), self.builtins.natives.clone());
             let outline = natives.outline.clone();
-            let view =
-                cx.new(|cx| SurfaceView::new(runtime, publication, tokens, natives, window, cx));
+            let controls_for_view = controls.clone();
+            let view = cx.new(|cx| {
+                SurfaceView::new_with_controls(
+                    runtime,
+                    publication,
+                    tokens,
+                    controls_for_view,
+                    natives,
+                    window,
+                    cx,
+                )
+            });
             // Side panels' bodies scroll (`panel_body`): the panel grows
             // with its content. These panels size to their slot and own their scroll.
             if !matches!(id, "viewer" | "timeline" | "agent") {
@@ -2364,95 +2447,112 @@ impl Controller {
             .and_then(|(slot, _)| self.panel_builds.get(slot))
             .or_else(|| self.panel_builds.get(id))
             .cloned();
-        // The shell draws no header an extension hid; the view's header
-        // controls and the timeline clock follow, from the same patches.
-        let header_hidden =
-            pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
+        // The shell draws no header an extension or override hid; the view's
+        // header controls and the timeline clock follow.
+        let header_hidden = self.builtins.hidden_panel_headers.contains(id)
+            || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
         view.update(cx, |v, cx| {
             v.attach(window, cx);
-            if *v.tokens() != t {
-                v.retheme(t.clone(), cx);
+            if *v.tokens() != t || v.controls() != &controls {
+                v.retheme_with_controls(t.clone(), controls.clone(), cx);
             }
             v.set_panel_build(build, cx);
             v.set_header_hidden(header_hidden, window, cx);
         });
         if id == "timeline" {
-            let restored = self.builtins.natives.outline.set_native_only(false);
-            if let Some(timeline) = self.builtins.timeline.clone() {
-                self.builtins.timeline_tokens = Some(t.clone());
-                timeline.update(cx, |timeline, cx| {
-                    timeline.set_tokens(t.clone(), cx);
-                    if restored {
-                        timeline.published(cx);
-                    }
-                });
+            if self.extensions.panel_replacements.contains_key("timeline") {
+                self.builtins.timeline_place = None;
+            } else {
+                let restored = self.builtins.natives.outline.set_native_only(false);
+                if let Some(timeline) = self.builtins.timeline.clone() {
+                    self.builtins.timeline_tokens = Some(t.clone());
+                    timeline.update(cx, |timeline, cx| {
+                        timeline.set_tokens(t.clone(), cx);
+                        timeline.set_control_styles(controls.clone(), cx);
+                        if restored {
+                            timeline.published(cx);
+                        }
+                    });
+                }
+                self.builtins.timeline_place = Some((bounds, t.metrics.header));
             }
-            self.builtins.timeline_place = Some((bounds, t.metrics.header));
         }
         if id == "viewer" {
-            self.builtins.viewer_place = Some(bounds);
-            self.follow_guide_look(&t);
-            let body_h = (bounds.h - t.metrics.header).max(1.);
-            // With Studio 3D views the main viewer is the first pane.
-            let split = self.host.borrow().viewer_split.get();
-            let (body_w, body_h) = if split > 1 {
-                let r = pm_shell::layout::Rect {
-                    x: 0.,
-                    y: 0.,
-                    w: bounds.w,
-                    h: body_h,
-                };
-                let first = pm_shell::layout::view_tiles(r, split, t.metrics.border * 2.)[0];
-                (first.w, first.h)
+            if self.extensions.panel_replacements.contains_key("viewer") {
+                self.builtins.viewer_place = None;
+                self.builtins.frame_outline.show(
+                    &self.host.borrow(),
+                    false,
+                    t.colors.separator,
+                    t.metrics.border,
+                );
             } else {
-                (bounds.w, body_h)
-            };
-            let stage = [body_w as f64, body_h as f64];
-            if self.view.stage != stage {
-                // The chrome's Fit readout and zoom steps measure this slot.
-                self.view.stage = stage;
-                cx.defer_in(window, |v, _, cx| v.update_builtins(cx));
-            }
-            // Shown rulers take a band along the top and the leading edge;
-            // the composition fits inside them (the first pane with 3D views).
-            let inset = t.metrics.inset
-                + if self.rulers {
-                    t.metrics.viewer_ruler
+                let place_changed = self.builtins.viewer_place != Some(bounds);
+                self.builtins.viewer_place = Some(bounds);
+                self.follow_guide_look(&t);
+                let body_h = (bounds.h - t.metrics.header).max(1.);
+                // With Studio 3D views the main viewer is the first pane.
+                let split = self.host.borrow().viewer_split.get();
+                let (body_w, body_h) = if split > 1 {
+                    let r = pm_shell::layout::Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: bounds.w,
+                        h: body_h,
+                    };
+                    let first = pm_shell::layout::view_tiles(r, split, t.metrics.border * 2.)[0];
+                    (first.w, first.h)
                 } else {
-                    0.
+                    (bounds.w, body_h)
                 };
-            let fit = crate::panels::fit_scale(body_w, body_h, self.dimensions, inset);
-            // Free View fills the whole viewer body; the shot keeps its fit.
-            let free = self
-                .builtins
-                .gizmos
-                .as_ref()
-                .is_some_and(|g| g.read(cx).studio_free());
-            self.view.fill.set(free);
-            let scale = if free {
-                crate::panels::cover_scale(body_w, body_h, self.dimensions)
-            } else {
-                self.view.zoom.unwrap_or(fit).min(self.zoom_limit())
-            };
-            if self.view.scale.replace(scale) != scale
-                && let Some(gizmos) = &self.builtins.gizmos
-            {
-                gizmos.update(cx, |g, cx| g.redraw(cx));
+                let stage = [body_w as f64, body_h as f64];
+                let stage_changed = self.view.stage != stage;
+                if stage_changed {
+                    // The chrome's Fit readout and zoom steps measure this slot.
+                    self.view.stage = stage;
+                    cx.defer_in(window, |v, _, cx| v.update_builtins(cx));
+                }
+                // Shown rulers take a band along the top and the leading edge;
+                // the composition fits inside them (the first pane with 3D views).
+                let inset = t.metrics.inset
+                    + if self.rulers {
+                        t.metrics.viewer_ruler
+                    } else {
+                        0.
+                    };
+                let fit = crate::panels::fit_scale(body_w, body_h, self.dimensions, inset);
+                // Free View fills the whole viewer body; the shot keeps its fit.
+                let free = self
+                    .builtins
+                    .gizmos
+                    .as_ref()
+                    .is_some_and(|g| g.read(cx).studio_free());
+                self.view.fill.set(free);
+                let scale = if free {
+                    crate::panels::cover_scale(body_w, body_h, self.dimensions)
+                } else {
+                    self.view.zoom.unwrap_or(fit).min(self.zoom_limit())
+                };
+                if (self.view.scale.replace(scale) != scale || stage_changed || place_changed)
+                    && let Some(gizmos) = &self.builtins.gizmos
+                {
+                    gizmos.update(cx, |g, cx| g.redraw(cx));
+                }
+                self.host.borrow_mut().viewer_transform(
+                    self.dimensions,
+                    Some(scale),
+                    self.view.shown_pan(),
+                );
+                // A cropped canvas has its edges outside the pane: no outline.
+                let cropped = free || self.host.borrow().viewer_crop.get().is_some();
+                self.builtins.frame_outline.show(
+                    &self.host.borrow(),
+                    !cropped
+                        && crate::panels::needs_frame_outline(self.background, t.viewer_surround()),
+                    t.colors.separator,
+                    t.metrics.border,
+                );
             }
-            self.host.borrow_mut().viewer_transform(
-                self.dimensions,
-                Some(scale),
-                self.view.shown_pan(),
-            );
-            // A cropped canvas has its edges outside the pane: no outline.
-            let cropped = free || self.host.borrow().viewer_crop.get().is_some();
-            self.builtins.frame_outline.show(
-                &self.host.borrow(),
-                !cropped
-                    && crate::panels::needs_frame_outline(self.background, t.viewer_surround()),
-                t.colors.separator,
-                t.metrics.border,
-            );
         }
         let body = (bounds.h - t.metrics.header).max(0.);
         let keep = {
@@ -2555,7 +2655,18 @@ impl Controller {
             vec![]
         };
         // As tall as its content, at least its slot.
-        let height = view.read(cx).body_height(body);
+        let fitted_height = view.read(cx).body_height(body);
+        let (leading_slots, trailing_slots) = if id == "inspector" {
+            self.inspector_section_slots(&t, &handle, window, cx)
+        } else {
+            (vec![], vec![])
+        };
+        let height = if trailing_slots.is_empty() {
+            fitted_height
+        } else {
+            let natural = view.read(cx).natural_body_height();
+            if natural > 0.5 { natural } else { fitted_height }
+        };
         let panel_body = self
             .builtins
             .bodies
@@ -2566,14 +2677,25 @@ impl Controller {
                     view: view.clone(),
                     handle: handle.clone(),
                     height,
+                    min_height: body,
+                    leading_slots: leading_slots.clone(),
+                    trailing_slots: trailing_slots.clone(),
                 })
             })
             .clone();
         panel_body.update(cx, |b, cx| {
             // Half a point: the content's height is measured again every frame.
-            if (b.height - height).abs() > 0.5 || b.view != view {
+            if (b.height - height).abs() > 0.5
+                || (b.min_height - body).abs() > 0.5
+                || b.view != view
+                || b.leading_slots != leading_slots
+                || b.trailing_slots != trailing_slots
+            {
                 b.height = height;
+                b.min_height = body;
                 b.view = view.clone();
+                b.leading_slots = leading_slots;
+                b.trailing_slots = trailing_slots;
                 cx.notify();
             }
         });
@@ -2584,6 +2706,7 @@ impl Controller {
                 .h(px(body))
                 .flex()
                 .flex_col()
+                .overflow_hidden()
                 .on_scroll_wheel(on_wheel)
                 .children(top_slots)
                 .child(
@@ -2592,6 +2715,7 @@ impl Controller {
                         .flex_1()
                         .min_h(px(0.))
                         .w_full()
+                        .overflow_hidden()
                         .child(panel_body.cached(StyleRefinement::default().size_full())),
                 )
                 .children(bottom_slots)
@@ -2600,6 +2724,167 @@ impl Controller {
                 .into_any_element(),
         )
     }
+}
+pub(crate) fn is_inspector_section_slot(slot_id: &str) -> bool {
+    pm_builtins::is_valid_slot(slot_id) && slot_id.starts_with("inspector.section:")
+}
+
+pub(crate) fn inspector_section_slot_order(slot_id: &str) -> (u8, usize, &str) {
+    match slot_id {
+        "inspector.section:top" => (0, 0, slot_id),
+        "inspector.section:tool-defaults" => (0, 1, slot_id),
+        "inspector.section:composition" => (1, 0, slot_id),
+        "inspector.section:content" => (1, 1, slot_id),
+        "inspector.section:transform" => (1, 2, slot_id),
+        "inspector.section:effects" => (1, 3, slot_id),
+        "inspector.section:masks" => (1, 4, slot_id),
+        "inspector.section:bottom" => (1, 100, slot_id),
+        _ => (1, 50, slot_id),
+    }
+}
+
+impl Controller {
+    /// Instantiates and returns all live inline `inspector.section:*` extension
+    /// slot views partitioned into `(leading_slots, trailing_slots)` in deterministic
+    /// section order.
+    pub(crate) fn inspector_section_slots(
+        &mut self,
+        tokens: &pm_design::Tokens,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<Entity<SurfaceView>>, Vec<Entity<SurfaceView>>) {
+        if self.builtins.slots.is_empty() && self.builtins.pending_slots.is_empty() {
+            return (vec![], vec![]);
+        }
+        let matches_section = |key: &str| {
+            key.split_once(pm_builtins::SLOT_PREFIX)
+                .is_some_and(|(_, slot)| is_inspector_section_slot(slot))
+        };
+        let controls = self.builtins.controls.clone();
+        let ready_keys: Vec<String> = self
+            .builtins
+            .pending_slots
+            .keys()
+            .filter(|key| matches_section(key))
+            .cloned()
+            .collect();
+        if let Some(runtime) = self.builtins.runtime.clone() {
+            for key in ready_keys {
+                if let Some(publication) = self.builtins.pending_slots.remove(&key) {
+                    let natives = self.builtins.natives.clone();
+                    let t = tokens.clone();
+                    let rt = runtime.clone();
+                    let c = controls.clone();
+                    let view = cx.new(|cx| {
+                        SurfaceView::new_with_controls(rt, publication, t, c, natives, window, cx)
+                    });
+                    view.update(cx, |v, _| v.grows = true);
+                    self.builtins.slots.insert(key, view);
+                }
+            }
+        }
+        let mut entries: Vec<(String, String, Entity<SurfaceView>)> = self
+            .builtins
+            .slots
+            .iter()
+            .filter_map(|(key, view)| {
+                let (_, slot) = key.split_once(pm_builtins::SLOT_PREFIX)?;
+                is_inspector_section_slot(slot).then(|| {
+                    (slot.to_owned(), key.clone(), view.clone())
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            inspector_section_slot_order(&a.0)
+                .cmp(&inspector_section_slot_order(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut leading = Vec::new();
+        let mut trailing = Vec::new();
+        for (slot, _, view) in entries {
+            view.update(cx, |v, cx| {
+                v.attach(window, cx);
+                v.scrolls_in(scroll);
+                if v.tokens() != tokens || v.controls() != &controls {
+                    v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+                }
+            });
+            if inspector_section_slot_order(&slot).0 == 0 {
+                leading.push(view);
+            } else {
+                trailing.push(view);
+            }
+        }
+        (leading, trailing)
+    }
+
+    /// Lists all active and pending registered UI extension slots.
+    pub fn active_slots(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for key in self.builtins.slots.keys() {
+            if let Some((ext, slot)) = key.split_once(pm_builtins::SLOT_PREFIX) {
+                out.push(json!({
+                    "key": key,
+                    "extension": ext,
+                    "slot": slot,
+                    "inline": is_inspector_section_slot(slot),
+                    "ready": true,
+                }));
+            }
+        }
+        for key in self.builtins.pending_slots.keys() {
+            if let Some((ext, slot)) = key.split_once(pm_builtins::SLOT_PREFIX) {
+                out.push(json!({
+                    "key": key,
+                    "extension": ext,
+                    "slot": slot,
+                    "inline": is_inspector_section_slot(slot),
+                    "ready": false,
+                }));
+            }
+        }
+        out
+    }
+
+    /// Lists active inline `inspector.section:*` extension slots sorted in
+    /// Properties section render order.
+    pub fn active_inspector_section_slots(&self) -> Vec<Value> {
+        let mut items: Vec<(String, String, bool)> = self
+            .builtins
+            .slots
+            .keys()
+            .filter_map(|key| {
+                let (ext, slot) = key.split_once(pm_builtins::SLOT_PREFIX)?;
+                is_inspector_section_slot(slot)
+                    .then(|| (slot.to_owned(), ext.to_owned(), true))
+            })
+            .chain(self.builtins.pending_slots.keys().filter_map(|key| {
+                let (ext, slot) = key.split_once(pm_builtins::SLOT_PREFIX)?;
+                is_inspector_section_slot(slot)
+                    .then(|| (slot.to_owned(), ext.to_owned(), false))
+            }))
+            .collect();
+        items.sort_by(|a, b| {
+            inspector_section_slot_order(&a.0)
+                .cmp(&inspector_section_slot_order(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        items
+            .into_iter()
+            .map(|(slot, ext, ready)| {
+                let (leading, rank, _) = inspector_section_slot_order(&slot);
+                json!({
+                    "slot": slot,
+                    "extension": ext,
+                    "position": if leading == 0 { "leading" } else { "trailing" },
+                    "order": rank,
+                    "ready": ready,
+                })
+            })
+            .collect()
+    }
+
     /// Instantiates and returns all live extension slot views targeting `slot_id`.
     pub(crate) fn slot_elements(
         &mut self,
@@ -2620,6 +2905,7 @@ impl Controller {
             key.split_once(pm_builtins::SLOT_PREFIX)
                 .is_some_and(|(_, slot)| slot == slot_id)
         };
+        let controls = self.builtins.controls.clone();
         let ready_keys: Vec<String> = self
             .builtins
             .pending_slots
@@ -2633,7 +2919,10 @@ impl Controller {
                     let natives = self.builtins.natives.clone();
                     let t = tokens.clone();
                     let rt = runtime.clone();
-                    let view = cx.new(|cx| SurfaceView::new(rt, publication, t, natives, window, cx));
+                    let c = controls.clone();
+                    let view = cx.new(|cx| {
+                        SurfaceView::new_with_controls(rt, publication, t, c, natives, window, cx)
+                    });
                     view.update(cx, |v, _| v.grows = true);
                     self.builtins.slots.insert(key, view);
                 }
@@ -2651,8 +2940,8 @@ impl Controller {
             .map(|view| {
                 view.update(cx, |v, cx| {
                     v.attach(window, cx);
-                    if v.tokens() != tokens {
-                        v.retheme(tokens.clone(), cx);
+                    if v.tokens() != tokens || v.controls() != &controls {
+                        v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
                     }
                 });
                 div()
@@ -2675,8 +2964,10 @@ impl Controller {
         // Only a drawn body places the timeline's native playhead and timecode:
         // a header folded over no body leaves them out.
         let place = self.builtins.timeline_place;
+        let viewer_place = self.builtins.viewer_place;
         let _ = self.builtin_panel(id, bounds, window, cx);
         self.builtins.timeline_place = place;
+        self.builtins.viewer_place = viewer_place;
         let view = self.builtins.views.get(id)?.clone();
         if !view.read(cx).has_header() {
             return None;
@@ -4359,15 +4650,18 @@ impl Controller {
                             .cloned()
                             .unwrap_or_default();
                         if name == "workspaceSetLayout" {
-                            let owner = cx.entity();
+                            let shell = self.shell.clone();
+                            let layout = args.first().cloned().unwrap_or(Value::Null);
                             let runtime = runtime.clone();
                             cx.defer(move |cx| {
-                                let result = owner.update(cx, |v, cx| {
-                                    v.set_extension_workspace_layout(
-                                        args.first().unwrap_or(&Value::Null),
-                                        cx,
-                                    )
-                                });
+                                let result = match shell.and_then(|s| s.upgrade()) {
+                                    Some(editor) => {
+                                        crate::session::Controller::apply_extension_workspace_layout(
+                                            editor, &layout, cx,
+                                        )
+                                    }
+                                    None => Err(anyhow::anyhow!("No editor workspace is open.")),
+                                };
                                 runtime.platform_reply(
                                     request.id,
                                     result.map(|()| Value::Null).map_err(|e| e.to_string()),
@@ -4613,10 +4907,1356 @@ impl Controller {
                     .detach();
                     continue;
                 }
+                op if is_control_plane_ext_op(op) => {
+                    self.handle_control_plane_ext_request(op, &request.input, cx)
+                }
                 _ => Err(format!("Native service unavailable: {}", request.operation)),
             };
             runtime.platform_reply(request.id, result);
         }
+    }
+
+    /// Dispatches v4 extension host bridge calls (`ext.tools.*`, `ext.workspace.*`,
+    /// `ext.layout.*`, `ext.theme.*`, `ext.chrome.*`, `ext.keymap.*`, `ext.panels.*`)
+    /// to live Wave 2B/3B state & shell control plane APIs.
+    pub(crate) fn handle_control_plane_ext_request(
+        &mut self,
+        operation: &str,
+        input: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match operation {
+            // ---- Tools & Pre-Placement Tool Defaults ------------------------
+            "ext.tools.getState" => Ok(self.current_tool_state_json()),
+            "ext.tools.getDefaults" => {
+                let defaults = serde_json::to_value(self.current_tool_defaults())
+                    .map_err(|e| e.to_string())?;
+                if let Some(kind) = input
+                    .get("tool")
+                    .or_else(|| input.get("toolKind"))
+                    .or_else(|| input.get("kind"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let canonical = crate::session::canonical_tool_name(kind);
+                    Ok(defaults.get(&canonical).cloned().unwrap_or_else(|| json!({})))
+                } else {
+                    Ok(defaults)
+                }
+            }
+            "ext.tools.setDefaults" => {
+                let kind = input
+                    .get("tool")
+                    .or_else(|| input.get("toolKind"))
+                    .or_else(|| input.get("kind"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| crate::session::canonical_tool_name(&self.tool));
+                let patch = input
+                    .get("patch")
+                    .or_else(|| input.get("defaults"))
+                    .unwrap_or(input);
+                self.set_tool_defaults(&kind, patch, cx)
+            }
+            "ext.tools.set" | "ext.tools.setTool" => {
+                if let Some(shape) = input
+                    .get("shapeVariant")
+                    .or_else(|| input.get("toolShape"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.shape_variant = shape.to_owned();
+                    self.host.borrow_mut().set_shape_variant(shape);
+                    if let Some(shell) = self.shell.as_ref().and_then(|s| s.upgrade()) {
+                        let shape_owned = shape.to_owned();
+                        shell.update(cx, |editor, cx| {
+                            let mut plane = editor.control_plane();
+                            plane.active_shape_variant = shape_owned;
+                            let _ = editor.apply_control_plane(&plane, cx);
+                        });
+                    }
+                }
+                if let Some(raw_tool) = input.get("tool").and_then(Value::as_str) {
+                    let cmd = match raw_tool {
+                        "" | "select" => "toolSelect".to_owned(),
+                        "pen" => "toolPen".to_owned(),
+                        "text" => "toolText".to_owned(),
+                        "shape" => "toolShape".to_owned(),
+                        "camera" => "toolCamera".to_owned(),
+                        "hand" => "toolHand".to_owned(),
+                        "zoom" => "toolZoom".to_owned(),
+                        "crop" => "toolCrop".to_owned(),
+                        "eyedropper" => "toolEyedropper".to_owned(),
+                        "anchor" => "toolAnchor".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    if cmd.starts_with(crate::extensions::V4_TOOL) {
+                        self.host.borrow().send_command(&cmd, vec![]);
+                    } else if cmd.starts_with("tool") {
+                        self.tool = cmd.clone();
+                        self.host.borrow().send_command(&cmd, vec![]);
+                        self.sync_tool_state_to_ui(cx);
+                    } else {
+                        return Err(format!("Unknown tool: {raw_tool}"));
+                    }
+                } else {
+                    self.sync_tool_state_to_ui(cx);
+                }
+                Ok(self.current_tool_state_json())
+            }
+
+            // ---- Workspaces -------------------------------------------------
+            "ext.workspace.list" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| {
+                    let plane = editor.control_plane();
+                    json!({
+                        "activeWorkspaceId": plane.active_workspace_id,
+                        "workspaces": plane.list_workspaces(),
+                    })
+                }))
+            }
+            "ext.workspace.get" => {
+                let shell = self.shell_entity()?;
+                shell.read_with(cx, |editor, _| {
+                    let plane = editor.control_plane();
+                    let id = input
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&plane.active_workspace_id);
+                    plane
+                        .get_workspace(id)
+                        .ok_or_else(|| format!("Unknown workspace: {id}"))
+                })
+            }
+            "ext.workspace.activate" => {
+                let id = req_str(input, "id")?;
+                let shell = self.shell_entity()?;
+                let (result, changed_keymap) = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let prev_km = plane.keymap.clone();
+                    let activated = plane.activate_workspace(id)?;
+                    let changed_km = (plane.keymap != prev_km).then(|| plane.keymap.clone());
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<(Value, Option<pm_shell::keymap::Keymap>), String>((activated, changed_km))
+                })?;
+                if let Some(km) = changed_keymap {
+                    self.persist_keymap_to_kernel(&km, cx);
+                }
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.create" => {
+                let name = req_str(input, "name")?;
+                let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(false);
+                let shell = self.shell_entity()?;
+                let result = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let custom_layout = if let Some(spec) = input.get("layout").filter(|v| !v.is_null())
+                    {
+                        let mut layout = plane.layout.clone();
+                        layout.apply_full_spec(spec)?;
+                        Some(layout)
+                    } else {
+                        None
+                    };
+                    let mut created = plane.create_workspace(name, custom_layout)?;
+                    if activate
+                        && let Some(new_id) = created.get("id").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        created = plane.activate_workspace(&new_id)?;
+                    }
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(created)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.update" => {
+                let id = req_str(input, "id")?;
+                let patch = input.get("patch").unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let result = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let updated = plane.update_workspace(id, patch)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(updated)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.rename" => {
+                let id = req_str(input, "id")?;
+                let new_name = input
+                    .get("name")
+                    .or_else(|| input.get("newName"))
+                    .or_else(|| input.get("new_name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing workspace name".to_owned())?;
+                let shell = self.shell_entity()?;
+                let result = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let renamed = plane.rename_workspace(id, new_name)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(renamed)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.duplicate" => {
+                let id = req_str(input, "id")?;
+                let new_name = input
+                    .get("name")
+                    .or_else(|| input.get("newName"))
+                    .or_else(|| input.get("new_name"))
+                    .and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                let result = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let copy = plane.duplicate_workspace(id, new_name)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(copy)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.delete" => {
+                let id = req_str(input, "id")?;
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.delete_workspace(id)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<(), String>(())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(json!({ "deleted": id }))
+            }
+            "ext.workspace.reset" => {
+                let shell = self.shell_entity()?;
+                let result = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let target = input
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&plane.active_workspace_id)
+                        .to_owned();
+                    let reset = plane.reset_workspace(&target)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(reset)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.export" | "ext.workspace.exportJson" => {
+                let shell = self.shell_entity()?;
+                shell.read_with(cx, |editor, _| {
+                    let plane = editor.control_plane();
+                    plane.export_workspace_json(input.get("id").and_then(Value::as_str))
+                })
+            }
+            "ext.workspace.import" | "ext.workspace.importJson" => {
+                let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(false);
+                let raw = input
+                    .get("workspace")
+                    .or_else(|| input.get("record"))
+                    .or_else(|| input.get("json"))
+                    .unwrap_or(input);
+                let parsed: Value = if let Some(s) = raw.as_str() {
+                    serde_json::from_str(s).map_err(|e| format!("Invalid JSON: {e}"))?
+                } else {
+                    raw.clone()
+                };
+                let shell = self.shell_entity()?;
+                let (result, changed_keymap) = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let prev_km = plane.keymap.clone();
+                    let imported = plane.import_workspace_json(&parsed, activate)?;
+                    let changed_km = (plane.keymap != prev_km).then(|| plane.keymap.clone());
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<(Value, Option<pm_shell::keymap::Keymap>), String>((imported, changed_km))
+                })?;
+                if let Some(km) = changed_keymap {
+                    self.persist_keymap_to_kernel(&km, cx);
+                }
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(result)
+            }
+            "ext.workspace.applyPreset" => {
+                let preset_id = input
+                    .get("presetId")
+                    .or_else(|| input.get("preset"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing workspace presetId".to_owned())?;
+                let shell = self.shell_entity()?;
+                let keymap = shell.update(cx, |editor, cx| {
+                    editor.apply_named_preset(preset_id, cx)?;
+                    Ok::<pm_shell::keymap::Keymap, String>(editor.control_plane().keymap)
+                })?;
+                self.persist_keymap_to_kernel(&keymap, cx);
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| json!({
+                    "preset": preset_id,
+                    "workspaceId": editor.control_plane().active_workspace_id,
+                    "layout": editor.control_plane().layout_spec(),
+                })))
+            }
+
+            // ---- Layout -----------------------------------------------------
+            "ext.layout.get" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().layout_spec()))
+            }
+            "ext.layout.set" => {
+                let spec = input
+                    .get("spec")
+                    .or_else(|| input.get("layout"))
+                    .unwrap_or(input);
+                if let Some(max_panel) = spec
+                    .get("maximized_panel")
+                    .or_else(|| spec.get("maximizedPanel"))
+                    .and_then(Value::as_str)
+                {
+                    ensure_mutable_panel(max_panel)?;
+                }
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.apply_layout_spec(spec)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.movePanel" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                let as_tab = input.get("asTab").and_then(Value::as_bool).unwrap_or(true);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    if let Some(target_panel) = input
+                        .get("targetPanel")
+                        .or_else(|| input.get("target"))
+                        .and_then(Value::as_str)
+                        && as_tab
+                    {
+                        ensure_mutable_panel(target_panel)?;
+                        let index = input
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize);
+                        plane.layout.tab_with(panel, target_panel, index)?;
+                    } else {
+                        let dock_idx = if let Some(dock_id) = input
+                            .get("dockId")
+                            .or_else(|| input.get("dock"))
+                            .and_then(Value::as_str)
+                        {
+                            plane
+                                .layout
+                                .docks
+                                .iter()
+                                .position(|d| d.id == dock_id)
+                                .ok_or_else(|| format!("Unknown dock: {dock_id}"))?
+                        } else if let Some(i) = input
+                            .get("dock")
+                            .or_else(|| input.get("toDock"))
+                            .and_then(Value::as_u64)
+                        {
+                            i as usize
+                        } else {
+                            return Err("Missing dockId or targetPanel".to_owned());
+                        };
+                        let group_idx = input
+                            .get("group")
+                            .or_else(|| input.get("toGroup"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        plane
+                            .layout
+                            .move_panel(panel, dock_idx, group_idx, as_tab)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.tabWith" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                let target = input
+                    .get("targetId")
+                    .or_else(|| input.get("target"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing target panel".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                ensure_mutable_panel(target)?;
+                let index = input
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.layout.tab_with(panel, target, index)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.setSizes" => {
+                let dock_id = input
+                    .get("dockId")
+                    .or_else(|| input.get("dock"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing dockId".to_owned())?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    if let Some(size_val) = input.get("dockSize").or_else(|| input.get("size")) {
+                        let size = if size_val.is_null() {
+                            None
+                        } else {
+                            Some(
+                                size_val
+                                    .as_f64()
+                                    .ok_or_else(|| "dockSize must be a number or null".to_owned())?
+                                    as f32,
+                            )
+                        };
+                        plane.layout.set_dock_size(dock_id, size)?;
+                    }
+                    if let Some(groups_val) =
+                        input.get("groupSizes").or_else(|| input.get("sizes"))
+                    {
+                        let arr = groups_val
+                            .as_array()
+                            .ok_or_else(|| "groupSizes must be an array".to_owned())?;
+                        let sizes = arr
+                            .iter()
+                            .map(|v| {
+                                if v.is_null() {
+                                    Ok(None)
+                                } else {
+                                    v.as_f64()
+                                        .map(|f| Some(f as f32))
+                                        .ok_or_else(|| "Group sizes must be numbers or null".to_owned())
+                                }
+                            })
+                            .collect::<Result<Vec<Option<f32>>, String>>()?;
+                        plane.layout.set_group_sizes(dock_id, &sizes)?;
+                    }
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.collapse" => {
+                let target = input
+                    .get("target")
+                    .or_else(|| input.get("panelId"))
+                    .or_else(|| input.get("dockId"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panel or dock id".to_owned())?;
+                ensure_mutable_panel(target)?;
+                let collapsed = input
+                    .get("collapsed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.layout.set_panel_collapsed(target, collapsed)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.maximize" => {
+                let panel = input
+                    .get("panel")
+                    .or_else(|| input.get("panelId"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str);
+                if let Some(id) = panel {
+                    ensure_mutable_panel(id)?;
+                }
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.maximize_panel(panel)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.open" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let panels = editor.panels(cx);
+                    let mut plane = editor.control_plane();
+                    plane
+                        .layout
+                        .show_panel(panel, &panels)
+                        .map_err(|e| e.to_string())?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.close" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane
+                        .layout
+                        .close_panel(panel)
+                        .map_err(|e| e.to_string())?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<Value, String>(editor.control_plane().layout_spec())
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.layout.popout" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                let rect = pm_shell::control_plane::FloatingPanelRect {
+                    x: input.get("x").and_then(Value::as_f64).unwrap_or(120.) as f32,
+                    y: input.get("y").and_then(Value::as_f64).unwrap_or(120.) as f32,
+                    width: input
+                        .get("width")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(320.) as f32,
+                    height: input
+                        .get("height")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(420.) as f32,
+                    visible: input
+                        .get("visible")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                };
+                let shell = self.shell_entity()?;
+                let stored = shell.update(cx, |editor, cx| editor.popout_panel(panel, rect, cx))?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                serde_json::to_value(stored).map_err(|e| e.to_string())
+            }
+            "ext.layout.dockFloating" => {
+                let panel = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing panelId".to_owned())?;
+                ensure_mutable_panel(panel)?;
+                let dock_id = input
+                    .get("dockId")
+                    .or_else(|| input.get("dock"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing dockId".to_owned())?;
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| editor.dock_floating(panel, dock_id, cx))?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().layout_spec()))
+            }
+
+            // ---- Theme ------------------------------------------------------
+            "ext.theme.get" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| {
+                    let plane = editor.control_plane();
+                    json!({
+                        "mode": plane.theme.mode,
+                        "scheme": match editor.tokens.scheme {
+                            pm_design::Scheme::Dark => "dark",
+                            pm_design::Scheme::Light => "light",
+                        },
+                        "override": plane.theme,
+                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
+                    })
+                }))
+            }
+            "ext.theme.setMode" => {
+                let mode = input
+                    .get("mode")
+                    .and_then(|v| if v.is_null() { None } else { v.as_str() });
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.set_theme_mode(mode)?;
+                    editor.apply_control_plane(&plane, cx)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| {
+                    json!({
+                        "mode": editor.control_plane().theme.mode,
+                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
+                    })
+                }))
+            }
+            "ext.theme.patch" => {
+                let scheme = input
+                    .get("scheme")
+                    .and_then(Value::as_str)
+                    .map(parse_scheme)
+                    .transpose()?;
+                let mut string_entries: Vec<(String, String)> = Vec::new();
+                let mut numeric_entries: Vec<(String, f64)> = Vec::new();
+                let collect = |map: &serde_json::Map<String, Value>,
+                               str_out: &mut Vec<(String, String)>,
+                               num_out: &mut Vec<(String, f64)>|
+                 -> Result<(), String> {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            str_out.push((k.clone(), s.to_owned()));
+                        } else if let Some(n) = v.as_f64() {
+                            num_out.push((k.clone(), n));
+                        } else {
+                            return Err(format!("Unsupported theme token value for {k}"));
+                        }
+                    }
+                    Ok(())
+                };
+                if let Some(tokens) = input
+                    .get("tokens")
+                    .or_else(|| input.get("patch"))
+                    .and_then(Value::as_object)
+                {
+                    collect(tokens, &mut string_entries, &mut numeric_entries)?;
+                }
+                if let Some(numeric) = input.get("numeric").and_then(Value::as_object) {
+                    for (k, v) in numeric {
+                        let n = v
+                            .as_f64()
+                            .ok_or_else(|| format!("Numeric token {k} must be a number"))?;
+                        numeric_entries.push((k.clone(), n));
+                    }
+                }
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    if !string_entries.is_empty() {
+                        plane.patch_theme_tokens(scheme, string_entries)?;
+                    }
+                    if !numeric_entries.is_empty() {
+                        let refs: Vec<(&str, f64)> =
+                            numeric_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                        plane.patch_theme_numeric(scheme, refs)?;
+                    }
+                    editor.apply_control_plane(&plane, cx)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| {
+                    json!({
+                        "override": editor.control_plane().theme,
+                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
+                    })
+                }))
+            }
+            "ext.theme.applyCss" => {
+                let css = input
+                    .get("css")
+                    .and_then(|v| if v.is_null() { None } else { v.as_str().map(str::to_owned) });
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.set_theme_custom_css(css);
+                    editor.apply_control_plane(&plane, cx)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| {
+                    json!({ "customCss": editor.control_plane().theme.custom_css })
+                }))
+            }
+            "ext.theme.reset" => {
+                let keys = input
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    });
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    plane.reset_theme(keys.as_deref());
+                    editor.apply_control_plane(&plane, cx)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(shell.read_with(cx, |editor, _| {
+                    json!({
+                        "override": editor.control_plane().theme,
+                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
+                    })
+                }))
+            }
+            "ext.theme.schema" => {
+                let shell = self.shell_entity()?;
+                shell.read_with(cx, |editor, _| {
+                    let scheme = input
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .map(parse_scheme)
+                        .transpose()?
+                        .unwrap_or(editor.tokens.scheme);
+                    let accessibility = input
+                        .get("accessibility")
+                        .and_then(Value::as_str)
+                        .map(parse_accessibility)
+                        .transpose()?
+                        .unwrap_or(editor.tokens.accessibility);
+                    let entries = editor.control_plane().theme_schema(scheme, accessibility)?;
+                    serde_json::to_value(entries).map_err(|e| e.to_string())
+                })
+            }
+
+            // ---- Chrome (Toolbar, Panel Headers, Status Bar) ----------------
+            "ext.chrome.get" => {
+                let shell = self.shell_entity()?;
+                shell.read_with(cx, |editor, _| {
+                    serde_json::to_value(&editor.chrome).map_err(|e| e.to_string())
+                })
+            }
+            "ext.chrome.toolbar" | "ext.chrome.toolbar.set" => {
+                let reset = input
+                    .get("reset")
+                    .and_then(Value::as_bool)
+                    .or_else(|| input.get("patch").and_then(|p| p.get("reset")).and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let override_ = if reset {
+                    pm_shell::control_plane::ToolbarOverride::default()
+                } else {
+                    parse_toolbar_override(input)?
+                };
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| editor.set_toolbar_override(override_, cx))?;
+                Ok(shell.read_with(cx, |editor, _| {
+                    if operation == "ext.chrome.toolbar.set" {
+                        editor.chrome.toolbar.to_camel_json()
+                    } else {
+                        serde_json::to_value(&editor.chrome.toolbar).unwrap_or(Value::Null)
+                    }
+                }))
+            }
+            "ext.chrome.toolbar.get" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.chrome.toolbar.to_camel_json()))
+            }
+            "ext.chrome.panelHeaders" => {
+                let clear = input.get("clear").and_then(Value::as_bool).unwrap_or(false);
+                let panel_id = input
+                    .get("panelId")
+                    .or_else(|| input.get("panel"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str);
+                if let Some(id) = panel_id {
+                    ensure_mutable_panel(id)?;
+                }
+                let shell = self.shell_entity()?;
+                if clear {
+                    shell.update(cx, |editor, cx| {
+                        editor.chrome.clear_panel_header(panel_id);
+                        editor.save();
+                        cx.notify();
+                    });
+                } else {
+                    let id = panel_id.ok_or_else(|| "Missing panelId".to_owned())?;
+                    let patch_val = input.get("patch").unwrap_or(input);
+                    let patch: pm_shell::control_plane::PanelHeaderOverride =
+                        serde_json::from_value(patch_val.clone())
+                            .map_err(|e| format!("Invalid panel header patch: {e}"))?;
+                    shell.update(cx, |editor, cx| {
+                        editor.set_panel_header_override(id, patch, cx)
+                    })?;
+                }
+                Ok(shell.read_with(cx, |editor, _| {
+                    serde_json::to_value(&editor.chrome.panel_headers).unwrap_or(Value::Null)
+                }))
+            }
+            "ext.chrome.statusBar" => {
+                let override_: pm_shell::control_plane::StatusBarOverride =
+                    serde_json::from_value(input.get("patch").unwrap_or(input).clone())
+                        .map_err(|e| format!("Invalid status bar override: {e}"))?;
+                let shell = self.shell_entity()?;
+                shell.update(cx, |editor, cx| {
+                    editor.set_status_bar_override(override_, cx);
+                });
+                Ok(shell.read_with(cx, |editor, _| {
+                    serde_json::to_value(&editor.chrome.status_bar).unwrap_or(Value::Null)
+                }))
+            }
+
+            // ---- Keymap -----------------------------------------------------
+            "ext.keymap.get" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| {
+                    let plane = editor.control_plane();
+                    plane.export_keymap_json()
+                }))
+            }
+            "ext.keymap.presets" => {
+                let presets: Vec<Value> = pm_shell::keymap::list_presets()
+                    .into_iter()
+                    .map(|(id, label)| json!({ "id": id, "label": label }))
+                    .collect();
+                Ok(json!({ "presets": presets }))
+            }
+            "ext.keymap.setPreset" => {
+                let preset = input
+                    .get("presetId")
+                    .or_else(|| input.get("preset"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing keymap preset id".to_owned())?;
+                let shell = self.shell_entity()?;
+                let km = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let km = plane.apply_keymap_preset(preset)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<pm_shell::keymap::Keymap, String>(km)
+                })?;
+                self.persist_keymap_to_kernel(&km, cx);
+                Ok(pm_shell::keymap::to_value(&km))
+            }
+            "ext.keymap.bind" => {
+                let command = req_str(input, "command")?;
+                let keys = parse_key_list(input)?;
+                let args = input
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let shell = self.shell_entity()?;
+                let km = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let km = plane.bind_key(command, &keys, args)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<pm_shell::keymap::Keymap, String>(km)
+                })?;
+                self.persist_keymap_to_kernel(&km, cx);
+                Ok(pm_shell::keymap::to_value(&km))
+            }
+            "ext.keymap.unbind" => {
+                let command = req_str(input, "command")?;
+                let keys = parse_key_list_optional(input);
+                let shell = self.shell_entity()?;
+                let km = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let km = plane.unbind_key(command, &keys)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<pm_shell::keymap::Keymap, String>(km)
+                })?;
+                self.persist_keymap_to_kernel(&km, cx);
+                Ok(pm_shell::keymap::to_value(&km))
+            }
+            "ext.keymap.conflicts" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| {
+                    let conflicts: Vec<Value> = editor
+                        .control_plane()
+                        .keymap_conflicts()
+                        .into_iter()
+                        .map(|c| {
+                            let cmds: Vec<Value> = c
+                                .commands
+                                .into_iter()
+                                .map(|(command, args)| json!({ "command": command, "args": args }))
+                                .collect();
+                            json!({
+                                "chord": c.chord,
+                                "menu": c.menu,
+                                "commands": cmds,
+                            })
+                        })
+                        .collect();
+                    json!({ "conflicts": conflicts })
+                }))
+            }
+            "ext.keymap.set" => {
+                let val = input.get("keymap").or_else(|| input.get("value")).unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let km = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let km = plane.import_keymap_json(val)?;
+                    editor.apply_control_plane(&plane, cx)?;
+                    Ok::<pm_shell::keymap::Keymap, String>(km)
+                })?;
+                self.persist_keymap_to_kernel(&km, cx);
+                Ok(pm_shell::keymap::to_value(&km))
+            }
+
+            // ---- Panels & Inline Slots --------------------------------------
+            "ext.panels.listRegistered" => Ok(self.list_registered_panels(cx)),
+            "ext.panels.replace" => {
+                let builtin_id = input
+                    .get("builtinId")
+                    .or_else(|| input.get("builtin"))
+                    .or_else(|| input.get("target"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing builtinId".to_owned())?;
+                let replacement_id = input
+                    .get("replacementId")
+                    .or_else(|| input.get("replacement"))
+                    .or_else(|| input.get("panelId"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing replacementId".to_owned())?;
+                self.replace_builtin_panel(builtin_id, replacement_id, cx)
+            }
+            "ext.panels.restore" => {
+                let builtin_id = input
+                    .get("builtinId")
+                    .or_else(|| input.get("builtin"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing builtinId".to_owned())?;
+                self.restore_builtin_panel(builtin_id, cx)
+            }
+            "ext.panels.slots" => Ok(json!({
+                "slots": self.active_slots(),
+                "inspectorSections": self.active_inspector_section_slots(),
+            })),
+
+            // ---- Control Styling, Liquid Glass & Component Mounts -----------
+            "ext.controls.inventory" => {
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_inventory()))
+            }
+            "ext.controls.get" => {
+                let target = input.get("target").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_get(target)))
+            }
+            "ext.controls.set" => {
+                let target = req_str(input, "target")?;
+                let style = input.get("style").unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_set(target, style)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.setMany" => {
+                let map = input
+                    .get("styles")
+                    .or_else(|| input.get("map"))
+                    .unwrap_or(input);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_set_many(map)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.preset" => {
+                let name = input
+                    .get("name")
+                    .or_else(|| input.get("preset"))
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required string field: name".to_owned())?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_preset(name)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.mount" => {
+                let target = req_str(input, "target")?;
+                let spec = input
+                    .get("spec")
+                    .or_else(|| input.get("component"))
+                    .ok_or_else(|| "Missing required field: spec".to_owned())?;
+                let mode = input.get("mode").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_mount(target, spec, mode)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.unmount" => {
+                let target = req_str(input, "target")?;
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_unmount(target)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+            "ext.controls.reset" => {
+                let target = input.get("target").and_then(Value::as_str);
+                let shell = self.shell_entity()?;
+                let out = shell.update(cx, |editor, cx| {
+                    let mut plane = editor.control_plane();
+                    let res = plane.controls_reset(target)?;
+                    editor.set_control_styles(plane.controls);
+                    cx.notify();
+                    Ok::<Value, String>(res)
+                })?;
+                self.sync_shell_after_control_plane(&shell, cx);
+                Ok(out)
+            }
+
+            _ => Err(format!("Native service unavailable: {operation}")),
+        }
+    }
+
+    fn shell_entity(&self) -> Result<Entity<pm_shell::view::Editor>, String> {
+        self.shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .ok_or_else(|| "Shell editor is unavailable".to_owned())
+    }
+
+    fn apply_timeline_chrome_to_controls(
+        base: &pm_design::ControlStyleRegistry,
+        tl: &pm_shell::control_plane::TimelineChromeOverride,
+    ) -> pm_design::ControlStyleRegistry {
+        let mut out = base.clone();
+        let hide = |reg: &mut pm_design::ControlStyleRegistry, target: &str| {
+            reg.controls
+                .entry(target.to_owned())
+                .or_default()
+                .hidden = Some(true);
+        };
+        if tl.show_transport == Some(false) {
+            hide(&mut out, "timeline:play");
+        }
+        if tl.show_timecode == Some(false) {
+            hide(&mut out, "timeline:time");
+        }
+        if tl.show_graph_toggle == Some(false) {
+            hide(&mut out, "timeline:graph");
+            hide(&mut out, "timeline:graph-options");
+        }
+        if tl.show_mode_switch == Some(false) {
+            hide(&mut out, "timeline:mode");
+        }
+        if tl.show_comp_tabs == Some(false) {
+            hide(&mut out, "timeline:tabs");
+        }
+        if tl.show_empty_prompt == Some(false) {
+            hide(&mut out, "timeline:empty");
+        }
+        let hide_header_col = tl.show_headers == Some(false)
+            || tl.gutter_width.is_some_and(|w| w <= 0.5);
+        if hide_header_col
+            || (tl.show_transport == Some(false) && tl.show_timecode == Some(false))
+        {
+            hide(&mut out, "timeline:head");
+            hide(&mut out, "timeline:time");
+            hide(&mut out, "timeline:play");
+        }
+        if hide_header_col {
+            hide(&mut out, "timeline:graph");
+            hide(&mut out, "timeline:graph-options");
+            hide(&mut out, "timeline:outline");
+            hide(&mut out, "timeline:tracks");
+            hide(&mut out, "timeline:column-headers");
+        }
+        out
+    }
+
+    pub(crate) fn sync_surface_control_styles(
+        &mut self,
+        tokens: &pm_design::Tokens,
+        controls: &pm_design::ControlStyleRegistry,
+        cx: &mut App,
+    ) {
+        self.builtins.controls = controls.clone();
+        let tl = &self.builtins.timeline_chrome;
+        let show_footer = tl.show_footer.unwrap_or(true);
+        let show_zoom = tl.show_zoom_slider.unwrap_or(true);
+        let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, tl);
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |ts, cx| {
+                ts.set_control_styles(timeline_controls.clone(), cx);
+                ts.set_footer_visibility(show_footer, show_zoom, cx);
+            });
+        }
+        if let Some(wake) = &self.playback_wake {
+            let _ = wake.try_send(());
+        }
+        for (id, view) in &self.builtins.views {
+            let (view_tokens, view_controls) = if id == "timeline" {
+                (tokens.clone(), &timeline_controls)
+            } else {
+                (tokens.clone(), controls)
+            };
+            let hidden = self.builtins.hidden_panel_headers.contains(id)
+                || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
+            view.update(cx, |v, cx| {
+                if *v.tokens() != view_tokens || v.controls() != view_controls {
+                    v.retheme_with_controls(view_tokens, view_controls.clone(), cx);
+                }
+                v.set_header_hidden_deferred(hidden, cx);
+            });
+        }
+        for view in self.builtins.slots.values() {
+            view.update(cx, |v, cx| {
+                if v.tokens() != tokens || v.controls() != controls {
+                    v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn sync_hydrated_shell(
+        &mut self,
+        next_tokens: pm_design::Tokens,
+        next_controls: pm_design::ControlStyleRegistry,
+        next_timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
+        next_interface_mods: Value,
+        next_hidden_panel_headers: std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.builtins.timeline_chrome = next_timeline_chrome;
+        self.builtins.interface_mods = next_interface_mods;
+        self.builtins.hidden_panel_headers = next_hidden_panel_headers;
+        self.host.borrow_mut().tokens = next_tokens.clone();
+        self.sync_extension_control_styles(&next_controls);
+        self.sync_surface_control_styles(&next_tokens, &next_controls, cx);
+        self.update_builtins(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_shell_after_control_plane(
+        &mut self,
+        shell: &Entity<pm_shell::view::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let (
+            next_tokens,
+            next_controls,
+            next_timeline_chrome,
+            next_interface_mods,
+            next_hidden_panel_headers,
+        ) = shell.read_with(cx, |editor, _| {
+            (
+                editor.tokens.clone(),
+                editor.controls.clone(),
+                editor.chrome.timeline.clone(),
+                editor.interface_mods_fact(),
+                editor.hidden_panel_headers(),
+            )
+        });
+        self.sync_hydrated_shell(
+            next_tokens,
+            next_controls,
+            next_timeline_chrome,
+            next_interface_mods,
+            next_hidden_panel_headers,
+            cx,
+        );
+    }
+
+    fn persist_keymap_to_kernel(
+        &mut self,
+        map: &pm_shell::keymap::Keymap,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(value) = pm_model::json::parse(&pm_shell::keymap::to_value(map).to_string()) else {
+            return;
+        };
+        let pending = self
+            .kernel
+            .state_transaction(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Setting {
+                    key: "keymap".into(),
+                    value: Some(value),
+                }],
+                ..Default::default()
+            });
+        cx.spawn(async move |this, cx| {
+            let _ = pending.await;
+            let _ = this.update(cx, |c, cx| {
+                c.sync_keymap();
+                c.update_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn is_control_plane_ext_op(op: &str) -> bool {
+    op.starts_with("ext.tools.")
+        || op.starts_with("ext.workspace.")
+        || op.starts_with("ext.layout.")
+        || op.starts_with("ext.theme.")
+        || op.starts_with("ext.chrome.")
+        || op.starts_with("ext.keymap.")
+        || op.starts_with("ext.panels.")
+        || op.starts_with("ext.controls.")
+}
+
+pub(crate) fn ensure_mutable_panel(panel_id: &str) -> Result<&str, String> {
+    let trimmed = panel_id.trim();
+    if trimmed.is_empty() {
+        return Err("Panel id cannot be empty".into());
+    }
+    if pm_builtins::is_protected_surface(trimmed) {
+        return Err("settings panel is protected and cannot be modified by extensions".into());
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn parse_toolbar_override(
+    input: &Value,
+) -> Result<pm_shell::control_plane::ToolbarOverride, String> {
+    let mut obj = input
+        .get("patch")
+        .unwrap_or(input)
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "Toolbar override must be a JSON object".to_owned())?;
+    if let Some(v) = obj.remove("toolSegments") {
+        obj.entry("tool_segments").or_insert(v);
+    }
+    if let Some(v) = obj.remove("customItems") {
+        obj.entry("custom_items").or_insert(v);
+    }
+    if let Some(v) = obj.remove("displayMode") {
+        obj.entry("display_mode").or_insert(v);
+    }
+    let parsed: pm_shell::control_plane::ToolbarOverride =
+        serde_json::from_value(Value::Object(obj))
+            .map_err(|e| format!("Invalid toolbar override: {e}"))?;
+    if parsed
+        .hidden
+        .iter()
+        .any(|id| pm_builtins::is_protected_surface(id))
+    {
+        return Err("settings cannot be hidden in the toolbar".into());
+    }
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn req_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing required string field: {key}"))
+}
+
+fn parse_scheme(raw: &str) -> Result<pm_design::Scheme, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dark" => Ok(pm_design::Scheme::Dark),
+        "light" => Ok(pm_design::Scheme::Light),
+        _ => Err(format!("Invalid theme scheme: {raw}")),
+    }
+}
+
+fn parse_accessibility(raw: &str) -> Result<pm_design::Accessibility, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" | "default" | "normal" => Ok(pm_design::Accessibility {
+            reduce_transparency: false,
+            increase_contrast: false,
+            reduce_motion: false,
+        }),
+        "highcontrast" | "high_contrast" | "high-contrast" => Ok(pm_design::Accessibility {
+            reduce_transparency: false,
+            increase_contrast: true,
+            reduce_motion: false,
+        }),
+        _ => Err(format!("Invalid theme accessibility: {raw}")),
+    }
+}
+
+fn parse_key_list(input: &Value) -> Result<Vec<String>, String> {
+    let keys = parse_key_list_optional(input);
+    if keys.is_empty() {
+        return Err("Missing key chord(s) in keys/key".into());
+    }
+    Ok(keys)
+}
+
+fn parse_key_list_optional(input: &Value) -> Vec<String> {
+    if let Some(arr) = input.get("keys").and_then(Value::as_array) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect()
+    } else if let Some(single) = input
+        .get("key")
+        .or_else(|| input.get("chord"))
+        .and_then(Value::as_str)
+    {
+        let trimmed = single.trim();
+        if trimmed.is_empty() {
+            vec![]
+        } else {
+            vec![trimmed.to_owned()]
+        }
+    } else {
+        vec![]
     }
 }
 impl Controller {
@@ -5946,10 +7586,17 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     for (target, value) in [
         (&mut m.track_row, field("rowHeight", 22., 48., true)),
         // v1 wrote its default (224) into every workspace; only another value
-        // is a person's choice. The default takes the native, wider column.
+        // is a person's choice. `showHeaders: false` or `gutterWidth: 0` hides
+        // the track/layer header column completely (0 px).
         (
             &mut m.layer_column,
-            field("gutterWidth", 160., 640., true).filter(|w| *w != V1_DEFAULT_GUTTER),
+            if chrome["showHeaders"] == Value::Bool(false)
+                || chrome["showTrackHeaders"] == Value::Bool(false)
+            {
+                Some(0.)
+            } else {
+                field("gutterWidth", 0., 640., true).filter(|w| *w != V1_DEFAULT_GUTTER)
+            },
         ),
         (&mut m.ruler, field("rulerHeight", 20., 42., true)),
         (&mut m.keyframe, field("keyframeSize", 4., 12., false)),
@@ -6615,24 +8262,58 @@ pub(crate) struct PanelBody {
     handle: ScrollHandle,
     /// The panel's height: its content, at least the slot.
     height: f32,
+    min_height: f32,
+    leading_slots: Vec<Entity<crate::v4_view::SurfaceView>>,
+    trailing_slots: Vec<Entity<crate::v4_view::SurfaceView>>,
 }
 impl Render for PanelBody {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The Project body replays its drawing between edge-mask changes.
         // Native surfaces retain their own frame callbacks.
-        let native = self.view.read(cx).has_native();
-        div()
+        let native = self.view.read(cx).has_native()
+            || self.leading_slots.iter().any(|s| s.read(cx).has_native())
+            || self.trailing_slots.iter().any(|s| s.read(cx).has_native());
+        let has_inline_slots = !self.leading_slots.is_empty() || !self.trailing_slots.is_empty();
+        let scroller = div()
             .id(self.id.clone())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.handle)
             .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
-            .when(!native, |d| d.scroll_layer())
+            .when(!native, |d| d.scroll_layer());
+        if !has_inline_slots {
+            return scroller
+                .child(
+                    self.view
+                        .clone()
+                        .cached(StyleRefinement::default().w_full().h(px(self.height))),
+                )
+                .into_any_element();
+        }
+        scroller
             .child(
-                self.view
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h(px(self.height))),
+                div()
+                    .w_full()
+                    .min_h(px(self.min_height))
+                    .flex()
+                    .flex_col()
+                    .children(
+                        self.leading_slots
+                            .iter()
+                            .map(|slot| div().w_full().flex_none().child(slot.clone())),
+                    )
+                    .child(
+                        self.view
+                            .clone()
+                            .cached(StyleRefinement::default().w_full().h(px(self.height))),
+                    )
+                    .children(
+                        self.trailing_slots
+                            .iter()
+                            .map(|slot| div().w_full().flex_none().child(slot.clone())),
+                    ),
             )
+            .into_any_element()
     }
 }
 
@@ -6677,5 +8358,78 @@ mod agent_environment_tests {
         assert!(env.providers(), "Aero's plan and models are read");
         assert!(!env.provider_keys(), "no Keychain, key broker or sign-in watcher");
         assert!(env.secrets.is_none());
+    }
+}
+
+#[cfg(test)]
+mod control_plane_bridge_tests {
+    use super::{ensure_mutable_panel, inspector_section_slot_order, is_control_plane_ext_op, parse_toolbar_override};
+    use serde_json::json;
+
+    #[test]
+    fn inspector_section_slots_partition_and_order_deterministically() {
+        assert_eq!(inspector_section_slot_order("inspector.section:top").0, 0);
+        assert_eq!(
+            inspector_section_slot_order("inspector.section:tool-defaults").0,
+            0
+        );
+        assert_eq!(
+            inspector_section_slot_order("inspector.section:composition").0,
+            1
+        );
+        assert!(
+            inspector_section_slot_order("inspector.section:top")
+                < inspector_section_slot_order("inspector.section:tool-defaults")
+        );
+        assert!(
+            inspector_section_slot_order("inspector.section:tool-defaults")
+                < inspector_section_slot_order("inspector.section:composition")
+        );
+        assert!(
+            inspector_section_slot_order("inspector.section:masks")
+                < inspector_section_slot_order("inspector.section:custom")
+        );
+        assert!(
+            inspector_section_slot_order("inspector.section:custom")
+                < inspector_section_slot_order("inspector.section:bottom")
+        );
+    }
+
+    #[test]
+    fn control_plane_bridge_protects_settings_and_parses_toolbar_aliases() {
+        assert!(ensure_mutable_panel("settings").is_err());
+        assert!(ensure_mutable_panel("SETTINGS").is_err());
+        assert_eq!(ensure_mutable_panel("inspector").unwrap(), "inspector");
+
+        assert!(
+            parse_toolbar_override(&json!({ "hidden": ["settings"] })).is_err(),
+            "settings must stay visible in toolbar overrides"
+        );
+        let parsed = parse_toolbar_override(&json!({
+            "order": ["select", "pen"],
+            "toolSegments": ["text", "shape"],
+            "customItems": [
+                "space",
+                { "type": "flexibleSpace", "zone": "trailing", "order": 1 },
+                { "id": "ext-btn", "label": "Run" }
+            ],
+            "centered": [],
+            "style": "unifiedCompact",
+            "displayMode": "iconAndLabel",
+            "visible": false
+        }))
+        .unwrap();
+        assert_eq!(parsed.tool_segments, Some(vec!["text".into(), "shape".into()]));
+        assert_eq!(parsed.custom_items.len(), 3);
+        assert_eq!(parsed.centered, Some(Vec::new()));
+        assert_eq!(parsed.style.as_deref(), Some("unifiedCompact"));
+        assert_eq!(parsed.display_mode.as_deref(), Some("iconAndLabel"));
+        assert_eq!(parsed.visible, Some(false));
+        assert!(parse_toolbar_override(&json!({ "style": "invalidStyle" })).is_err());
+        assert!(parse_toolbar_override(&json!({ "displayMode": "invalidMode" })).is_err());
+        assert!(is_control_plane_ext_op("ext.tools.setDefaults"));
+        assert!(is_control_plane_ext_op("ext.keymap.bind"));
+        assert!(is_control_plane_ext_op("ext.panels.replace"));
+        assert!(!is_control_plane_ext_op("ext.fs.readText"));
     }
 }

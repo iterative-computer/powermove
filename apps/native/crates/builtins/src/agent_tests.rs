@@ -2847,6 +2847,81 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
 }
 
 #[test]
+fn completion_clean_changes_without_errors_or_images_settles_immediately() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            recorded.lock().unwrap().push(operation.to_owned());
+            Ok(json!({"changed":true,"revision":1,"errors":[],"images":[]}))
+        }));
+    panel.send("Synthetic clean UI/extension change");
+    panel.wait(idle);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.first().map(String::as_str), Some("begin"));
+    assert_eq!(
+        calls.iter().filter(|op| *op == "verify").count(),
+        1,
+        "clean edits with no errors and no images must settle after a single verify without relaunching"
+    );
+    let shared = panel.agent();
+    let state = shared.lock().unwrap();
+    let session = state.panel.session(state.panel.active_id()).unwrap();
+    assert!(
+        session.result.as_ref().unwrap().get("verificationError").is_none(),
+        "{:?}",
+        session.result
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
+fn completion_images_trigger_single_review_pass_then_settle() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            recorded.lock().unwrap().push(operation.to_owned());
+            Ok(json!({
+                "changed": true,
+                "revision": 1,
+                "errors": [],
+                "images": [{"data": "AA==", "mimeType": "image/png"}]
+            }))
+        }));
+    panel.send("Synthetic visual edit");
+    panel.wait(idle);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.first().map(String::as_str), Some("begin"));
+    assert_eq!(
+        calls.iter().filter(|op| *op == "verify").count(),
+        2,
+        "visual edits with captured frames trigger one review pass then settle"
+    );
+    let shared = panel.agent();
+    let state = shared.lock().unwrap();
+    let session = state.panel.session(state.panel.active_id()).unwrap();
+    assert!(
+        session.result.as_ref().unwrap().get("verificationError").is_none(),
+        "{:?}",
+        session.result
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
 fn completion_result_actions_reach_the_native_service_and_keep_preserves_history() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
@@ -2993,7 +3068,7 @@ fn completion_does_not_restore_revoked_computer_consent() {
                     .recv_timeout(Duration::from_secs(10))
                     .unwrap();
             }
-            Ok(json!({"changed":true,"revision":1,"errors":[],"images":[]}))
+            Ok(json!({"changed":true,"revision":1,"errors":["Synthetic capture failure"],"images":[]}))
         }));
     panel.send("Synthetic Full Access completion");
     observed.recv_timeout(Duration::from_secs(10)).unwrap();

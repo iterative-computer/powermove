@@ -28,6 +28,8 @@ pub struct Layout {
     /// A band at the bar's top that something docks in (the change bar while
     /// an agent's run waits for review): the controls sit under it.
     pub dock: f64,
+    /// Whether to draw and hit-test the bottom-left `- ◯ +` zoom slider.
+    pub show_zoom_slider: bool,
 }
 /// A part of the bar the pointer can be over or hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,9 @@ impl Layout {
     }
     /// The zoom slider's track: from, to.
     fn zoom_track(self, t: &Tokens) -> Option<(f64, f64)> {
+        if !self.show_zoom_slider {
+            return None;
+        }
         let from = self.inset(t) + ZOOM_GLYPH + t.metrics.gap as f64;
         let to = from + ZOOM_TRACK;
         (to + t.metrics.gap as f64 + ZOOM_GLYPH + self.inset(t) <= self.layer_column)
@@ -346,6 +351,7 @@ mod tests {
             scroll_y: 120.,
             content_height: 2400.,
             dock: 0.,
+            show_zoom_slider: true,
         }
     }
     #[test]

@@ -310,6 +310,65 @@ impl TimelineModel {
             self.index.revision,
         ))
     }
+    pub fn toggle_motion_blur(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
+        let l = self
+            .index
+            .layer(layer)
+            .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.kind == "audio" {
+            return Ok(Plan::default());
+        }
+        Ok(Plan::edit(
+            vec![
+                LayerCommand::Set {
+                    layer_id: layer.into(),
+                    patch: LayerPatch {
+                        motion_blur: Some(!l.motion_blur),
+                        time,
+                        ..Default::default()
+                    },
+                }
+                .into(),
+            ],
+            self.index.revision,
+        ))
+    }
+    pub fn cycle_blend_mode(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
+        const MODES: [&str; 7] = [
+            "normal",
+            "multiply",
+            "screen",
+            "add",
+            "overlay",
+            "darken",
+            "lighten",
+        ];
+        let l = self
+            .index
+            .layer(layer)
+            .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.kind == "audio" {
+            return Ok(Plan::default());
+        }
+        let next = MODES
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&l.blend_mode))
+            .map_or(MODES[0], |i| MODES[(i + 1) % MODES.len()]);
+        Ok(Plan::edit(
+            vec![
+                LayerCommand::Set {
+                    layer_id: layer.into(),
+                    patch: LayerPatch {
+                        blend: Some(next.to_owned()),
+                        time,
+                        ..Default::default()
+                    },
+                }
+                .into(),
+            ],
+            self.index.revision,
+        ))
+    }
     /// A track row's switch (Tracks mode, v1's track view): `lock` locks or
     /// unlocks every clip on the lane, `visibility` hides or shows them (an
     /// audio lane's `mute` or `visibility` mutes or unmutes them), and `solo`

@@ -1,6 +1,6 @@
 // The `pm` library a script edits with (declared in api.d.ts). Each function
 // is one host tool call, made with the same access, revision and Undo rules
-// as a direct call. `__registry` and `__help` are prepended by the host.
+// as a direct call. `__registry` is prepended by the host.
 "use strict";
 {
   const raw = globalThis.__call;
@@ -34,28 +34,6 @@
     },
   });
   const REG = __registry;
-  const HELP = __help;
-  // A word with no topic of its own (w252: pm.help("reframe") failed): the
-  // declarations whose name or doc mentions it, with their topics.
-  const helpSearch = (word) => {
-    const w = word.replace(/^pm\./, "").toLowerCase().trim();
-    if (w.length < 3) return null;
-    const hits = [];
-    for (const [name, text] of Object.entries(HELP)) {
-      if (typeof text !== "string" || name.startsWith("effect:") || name.startsWith("transition:")) continue;
-      const lines = text.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        const l = lines[i].trim();
-        if (!l || l.startsWith("/**") || l.startsWith("*") || l.startsWith("//")) continue;
-        const doc = lines[i - 1]?.trim().startsWith("/**") ? lines[i - 1].trim() : "";
-        if (!(l.toLowerCase().includes(w) || doc.toLowerCase().includes(w))) continue;
-        hits.push(`// ${name}\n${doc ? `${doc}\n` : ""}${l}`);
-        if (hits.length >= 14) break;
-      }
-      if (hits.length >= 14) break;
-    }
-    return hits.length ? `No topic "${word}"; these mention it:\n\n${hits.join("\n\n")}` : null;
-  };
   const fail = (message) => {
     throw new Error(message);
   };
@@ -399,6 +377,7 @@
   // pm.ui: the editor's surfaces as data. Reads no tool answers (the stored
   // keymap, settings) and `present` go through host `script.ui`.
   const uiCall = (args) => JSON.parse(raw("script.ui", JSON.stringify(args)));
+  const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
   const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
@@ -7630,7 +7609,28 @@
       // Where agents look for it first (w242): the same as pm.layers.isClip.
       isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
       progress: (message, done, total) => progress(message, done, total),
-      help: (topic) => HELP[topic ?? "overview"] ?? HELP[String(topic).replace(/^pm\./, "")] ?? HELP[String(topic).replace(/^pm\./, "").split(".")[0]] ?? helpSearch(String(topic)) ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
+      change: async (label, whyOrFn, maybeFn) => {
+        const fn = typeof whyOrFn === "function" ? whyOrFn : maybeFn;
+        if (typeof fn !== "function") fail("pm.change(label, [why], fn): supply a function.");
+        control("change.begin", { label, ...(typeof whyOrFn === "string" ? { why: whyOrFn } : {}) });
+        try {
+          const res = await fn();
+          control("change.commit", { label });
+          return res;
+        } catch (err) {
+          control("change.rollback", { label });
+          throw err;
+        }
+      },
+      context: async () => control("context.get", {}),
+      help: (topic) => {
+        const t = typeof topic === "string" ? topic.trim() : "";
+        try {
+          return control("script.help", { topic: t || "overview" }).text;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
       state: stateApi,
       result: resultApi,
       skills: skillsApi,
@@ -8973,6 +8973,11 @@
         closeGap: async (clips, start, end) => void call("edit_layer_strips", { operation: "close_gap", layerIds: [...clips], start, end }),
         remove: async (clip) => void call("edit_video", { operation: "remove", layerId: clip }),
         separateAudio: async (clip) => needId(video({ operation: "separate_audio", layerId: clip }).audioId, "pm.timeline.separateAudio"),
+        ripple: async (o = {}) => control("timeline.ripple", o),
+        roll: async (o) => control("timeline.roll", o ?? {}),
+        slide: async (o) => control("timeline.slide", o ?? {}),
+        link: async (o) => control("timeline.link", o ?? {}),
+        unlink: async (o) => control("timeline.unlink", o ?? {}),
       },
       properties: {
         set: async (layerId, path, value, o = {}) =>
@@ -9220,7 +9225,11 @@
         add: async (src, o = {}) => {
           const body = Array.isArray(src) ? { cues: src.map((c) => ({ ...c })) } : { text: src.text, ...(src.format ? { format: src.format } : {}) };
           const r = await one({ type: "add_captions", ...body, ...(o.name ? { name: o.name } : {}), ...(o.style ? { style: typeof o.style === "string" ? { preset: o.style } : o.style } : {}), ...(o.language ? { language: o.language } : {}) });
-          return needId(r.id, "pm.captions.add");
+          const layer = needId(r.id, "pm.captions.add");
+          const preset = presetOf(o.style);
+          const fade = typeof o?.fade === "number" ? Math.max(0, Math.min(1, o.fade)) : (preset ? CUE_FADE[preset] ?? 0 : 0);
+          if (fade > 0) await cueFades(layer, fade).catch(() => null);
+          return layer;
         },
         cues: async (layerId) => {
           const out = [];
@@ -9426,6 +9435,7 @@
           }
           return { text: segments.map((g) => g.text.trim()).join(" "), words: segments.flatMap((g) => g.words), segments, language };
         },
+        wait: async (facets, assets, o) => control("media.wait", { facets, ...(assets !== undefined ? { assets } : {}), ...(o ?? {}) }),
         replace: async (asset, path) => void call("replace_media", { assetId: asset, path }),
         rename: async (asset, name) => void call("manage_media", { operation: "rename", assetIds: [asset], name }),
         remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
@@ -9587,13 +9597,13 @@
           // by export_captions once it exists.
           const sidecar = captionRules && rest.captionsSidecar && rest.captionsSidecar !== "none" ? rest.captionsSidecar : null;
           if (sidecar) delete rest.captionsSidecar;
-          // wait: false starts it and returns its jobId at once (w242: exports
+          // wait: false (or background: true) starts it and returns its jobId at once (w242: exports
           // took 100–150 s with nothing to show); pm.exports.status(jobId)
           // reads how far it got and, once done, its file.
-          const { wait, ...args } = rest;
-          if (wait === false) {
+          const { wait, background, ...args } = rest;
+          if (wait === false || background === true) {
             const started = call("export_video", { ...(composition ? { ...args, compositionId: composition } : args), background: true });
-            return { ...started, status: started.status ?? "running", path: started.path ?? null };
+            return { ...started, status: started.status ?? "running", path: started.path ?? started.file ?? null };
           }
           let r = call("export_video", composition ? { ...args, compositionId: composition } : args);
           let said = -1;
@@ -9618,6 +9628,7 @@
           return { ...r, status: r.status ?? "done", path: out, ...(captionFiles ? { captionFiles } : {}), ...(asked && out && asked !== out ? { note: `Exports are written to the project's export folder: the file is ${out} (asked ${asked}).` } : {}) };
         },
         status: async (jobId) => {
+          if (jobId === undefined) return run("export_status", {});
           if (typeof jobId !== "string" || !jobId) fail("pm.exports.status(jobId): the jobId pm.exports.video({ wait: false }) returned.");
           const r = call("export_video", { jobId });
           return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
@@ -9632,6 +9643,7 @@
         run: (id, args) => run("run_command", { command: id, ...(args ? { args: [...args] } : {}) }),
       },
       extensions: {
+        staging: async () => control("extensions.staging", {}),
         validateEffect: (definition) => run("validate_effect", { definition }),
         updateSvg: async (l) => void call("update_svg_from_file", { layerId: l }),
         publish: (a) => run("publish_extensions", a),
@@ -9661,6 +9673,108 @@
         workspace: () => run("get_workspace_state", {}),
         inspectWorkspace: (a) => run("inspect_creative_workspace", a),
         inspectExtension: (a) => run("inspect_creative_extension", a),
+        slots: async () => control("panels.slots", {}),
+        listRegistered: async () => control("panels.listRegistered", {}),
+        replace: async (builtinId, replacementId) => control("panels.replace", { builtinId, replacementId }),
+        restore: async (builtinId) => control("panels.restore", { builtinId }),
+        inspectTree: async (panelId, opts) => control("panels.inspectTree", { panelId, ...(opts ?? {}) }),
+      },
+      tools: {
+        get: async () => control("tools.get", {}),
+        set: async (tool, o) => control("tools.set", { tool, ...(o ?? {}) }),
+        list: async () => control("tools.list", {}),
+        getDefaults: async (tool) => control("tools.getDefaults", tool ? { tool } : {}),
+        setDefaults: async (tool, patch) => control("tools.setDefaults", { tool, patch }),
+      },
+      layout: {
+        get: async () => control("layout.get", {}),
+        set: async (spec) => control("layout.set", { spec }),
+        movePanel: async (id, target) => control("layout.movePanel", { id, target }),
+        tabWith: async (id, targetId, index) => control("layout.tabWith", { id, targetId, ...(index !== undefined ? { index } : {}) }),
+        setSizes: async (a, b) => Array.isArray(b) ? control("layout.setSizes", { dockId: a, sizes: b }) : control("layout.setSizes", { sizesByDock: a }),
+        collapse: async (id, collapsed) => control("layout.collapse", { id, collapsed }),
+        maximize: async (id) => control("layout.maximize", { id }),
+        open: async (id) => control("layout.open", { id }),
+        close: async (id) => control("layout.close", { id }),
+        popout: async (id, rect) => control("layout.popout", { id, ...(rect ? { rect } : {}) }),
+        dockFloating: async (id, dockId) => control("layout.dockFloating", { id, ...(dockId ? { dockId } : {}) }),
+      },
+      workspace: {
+        list: async () => control("workspace.list", {}),
+        get: async (id) => control("workspace.get", id ? { id } : {}),
+        activate: async (id) => control("workspace.activate", { id }),
+        create: async (spec) => control("workspace.create", { spec }),
+        update: async (id, patch) => control("workspace.update", { id, patch }),
+        rename: async (id, newName) => control("workspace.rename", { id, newName }),
+        duplicate: async (id, newName) => control("workspace.duplicate", { id, ...(newName !== undefined ? { newName } : {}) }),
+        delete: async (id) => control("workspace.delete", { id }),
+        reset: async (id) => control("workspace.reset", id ? { id } : {}),
+        exportJson: async (id) => control("workspace.exportJson", id ? { id } : {}),
+        importJson: async (json, activate) => control("workspace.importJson", { json, ...(activate !== undefined ? { activate } : {}) }),
+        export: async (id) => control("workspace.export", id ? { id } : {}),
+        import: async (json, activate) => control("workspace.import", { json, ...(activate !== undefined ? { activate } : {}) }),
+        applyPreset: async (id) => control("workspace.applyPreset", { id }),
+      },
+      theme: {
+        get: async () => control("theme.get", {}),
+        setMode: async (mode) => control("theme.setMode", { mode }),
+        patch: async (tokens, o) => control("theme.patch", { tokens, ...(o ?? {}) }),
+        applyCss: async (css) => control("theme.applyCss", { css }),
+        reset: async (keys) => control("theme.reset", keys ? { keys: [...keys] } : {}),
+      },
+      chrome: {
+        toolbar: {
+          get: async () => control("chrome.toolbar.get", {}),
+          set: async (patch) => control("chrome.toolbar.set", { patch: patch ?? {} }),
+        },
+        panelHeaders: {
+          get: async () => control("chrome.panelHeaders.get", {}),
+          set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),
+          clear: async (panelId) => control("chrome.panelHeaders.clear", panelId ? { panelId } : {}),
+        },
+        statusBar: {
+          get: async () => control("chrome.statusBar.get", {}),
+          set: async (patch) => control("chrome.statusBar.set", { patch }),
+        },
+        timeline: {
+          get: async () => control("chrome.timeline.get", {}),
+          set: async (patch) => control("chrome.timeline.set", { patch }),
+        },
+      },
+      keymap: {
+        get: async () => control("keymap.get", {}),
+        presets: async () => control("keymap.presets", {}),
+        setPreset: async (id) => control("keymap.setPreset", { id }),
+        bind: async (spec) => control("keymap.bind", spec),
+        unbind: async (spec) => control("keymap.unbind", spec),
+        conflicts: async () => control("keymap.conflicts", {}),
+        set: async (keymap) => control("keymap.set", { keymap }),
+      },
+      viewport: {
+        get: async () => control("viewport.get", {}),
+        set: async (patch) => control("viewport.set", { patch }),
+      },
+      timelineUi: {
+        get: async () => control("timelineUi.get", {}),
+        set: async (patch) => control("timelineUi.set", { patch }),
+      },
+      fonts: {
+        list: async () => control("fonts.list", {}),
+        measure: async (spec) => control("fonts.measure", spec),
+      },
+      controls: {
+        inventory: async () => control("controls.inventory", {}),
+        get: async (target) => control("controls.get", target !== undefined ? { target } : {}),
+        set: async (target, style) => control("controls.set", { target, style }),
+        setMany: async (styles) => control("controls.setMany", { styles }),
+        preset: async (name) => control("controls.preset", { name }),
+        mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
+        unmount: async (target) => control("controls.unmount", { target }),
+        reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
+      },
+      agentTools: {
+        list: async () => control("agentTools.list", {}),
+        call: async (name, args) => control("agentTools.call", { name, args: args ?? [] }),
       },
       ui: (() => {
         const layout = () => call("get_panel_layout", {});

@@ -1,8 +1,15 @@
 import { HostClient, type HostQuery } from "../../src/host-api";
 import type { Json } from "../../src/protocol";
+import {
+  normalizeToolState,
+  type ToolDefaults,
+  type ToolKind,
+  type ToolState,
+} from "../../src/builtin";
 import type {
   Binding,
   InspectorModel,
+  InspectorSectionSlot,
   InspectorSnapshot,
   Intent,
   NativeRequest,
@@ -26,6 +33,8 @@ export class InspectorSession {
     playing: false,
     time: 0,
   };
+  private tool: ToolState | null = null;
+  private contributedSlots: InspectorSectionSlot[] = [];
   private started = false;
   constructor(
     readonly host: HostClient,
@@ -36,6 +45,49 @@ export class InspectorSession {
   ) {}
   inspect() {
     return this.snapshot;
+  }
+  toolState() {
+    return this.tool;
+  }
+  setToolState(next: ToolState | null) {
+    this.tool = next ? normalizeToolState(next) : null;
+    this.notify();
+  }
+  sectionSlots() {
+    return this.contributedSlots;
+  }
+  setSectionSlots(slots: InspectorSectionSlot[]) {
+    this.contributedSlots = structuredClone(slots);
+    this.notify();
+  }
+  async setToolDefaults<K extends ToolKind>(
+    kind: K,
+    patch: Partial<ToolDefaults[K]>,
+  ): Promise<ToolState> {
+    if (!this.alive) throw new Error("Inspector session retired");
+    const ack = await this.host.command("tool.setDefaults", {
+      tool: kind,
+      patch: patch as unknown as Json,
+    });
+    const next =
+      ack?.value && typeof ack.value === "object" && "tool" in (ack.value as object)
+        ? normalizeToolState(ack.value)
+        : normalizeToolState({
+            ...(this.tool ?? { tool: kind, toolShape: "rect", defaults: {} }),
+            ...(kind === "shape" && "variant" in patch && typeof patch.variant === "string"
+              ? { toolShape: patch.variant }
+              : {}),
+            defaults: {
+              ...(this.tool?.defaults ?? {}),
+              [kind]: {
+                ...(this.tool?.defaults?.[kind] ?? {}),
+                ...patch,
+              },
+            },
+          });
+    this.tool = next;
+    this.notify();
+    return next;
   }
   subscribe(callback: () => void) {
     this.listeners.add(callback);
@@ -98,6 +150,28 @@ export class InspectorSession {
       await this.dispose();
       throw error;
     }
+  }
+  async startToolSubscription(): Promise<void> {
+    if (!this.alive) return;
+    const stopTool = await this.host.subscribe(
+      "inspector:tool",
+      "project",
+      (value) => {
+        if (!this.alive) return;
+        if (
+          value &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof (value as Record<string, unknown>).tool === "string"
+        ) {
+          this.tool = normalizeToolState(value);
+          this.notify();
+        }
+      },
+      ["tool"],
+    );
+    if (this.alive) this.stops.push(stopTool);
+    else await stopTool();
   }
   /** The latest refresh asked for; an older one never publishes over it. */
   private refreshes = 0;
@@ -185,6 +259,11 @@ export class InspectorSession {
   }
   async dispatch(intent: Intent) {
     if (!this.alive) throw new Error("Inspector session retired");
+    if (intent.type === "set-value" && intent.row === "tool.text.font") {
+      if (typeof intent.value !== "string" || !intent.value.trim()) return false;
+      await this.setToolDefaults("text", { font: intent.value });
+      return true;
+    }
     // Stale UI events cannot mutate a newly selected layer through old row IDs.
     if ("row" in intent) {
       const row = this.row(intent.row);

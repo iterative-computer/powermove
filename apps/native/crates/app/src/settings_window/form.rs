@@ -2,6 +2,7 @@
 //! still owns its values, search results, actions and change listeners.
 mod agent_app_icons;
 mod credits;
+mod mod_cards;
 mod plans;
 mod previews;
 mod ring;
@@ -979,6 +980,7 @@ impl VirtualList {
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
+        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
         let document = Pile::new(mtm, false, 0., 0., 0.);
         set_document(&scroll, &document.stack);
@@ -1317,6 +1319,10 @@ enum Widget {
     /// Settings › Account's credits: the meter and the daily chart.
     Meter(Retained<credits::Meter>),
     Chart(Retained<credits::Chart>),
+    /// Settings › Mods & Extensions visual studio banner & 3x2 preview grid.
+    ModBanner(mod_cards::ModBanner),
+    ModGrid(mod_cards::ModGrid),
+    ModCard(mod_cards::ModCard),
 }
 
 impl Widget {
@@ -1339,6 +1345,9 @@ impl Widget {
             Self::Plans(value) => &value.stack,
             Self::Meter(value) => value,
             Self::Chart(value) => value,
+            Self::ModBanner(value) => &value.box_view,
+            Self::ModGrid(value) => &value.stack,
+            Self::ModCard(value) => &value.box_view,
         }
     }
 }
@@ -1507,6 +1516,32 @@ impl Render<'_, '_> {
                 let slots = m["slots"].as_u64().unwrap_or(0) as usize;
                 chart.set(days, slots, label(node));
             }
+            Widget::ModBanner(banner) => {
+                let views = self.children(&node.children);
+                banner.update(metadata(node), views);
+            }
+            Widget::ModGrid(grid) => {
+                let cards = self.children(&node.children);
+                grid.set(cards);
+            }
+            Widget::ModCard(card) => {
+                let mut open_btn = None;
+                let mut switches = Vec::new();
+                for &child_id in &node.children {
+                    let is_open = self
+                        .surface
+                        .node(child_id)
+                        .is_some_and(|n| self::layout(n) == "modCardOpen");
+                    if let Some(view) = self.node(child_id) {
+                        if is_open {
+                            open_btn = Some(view);
+                        } else {
+                            switches.push(view);
+                        }
+                    }
+                }
+                card.update(metadata(node), open_btn, switches);
+            }
             Widget::Image { view, resource } => {
                 let key = node.props.get("resource").and_then(Value::as_str);
                 if let Some(key) = key.filter(|key| resource.borrow().as_deref() != Some(*key))
@@ -1658,6 +1693,9 @@ impl Render<'_, '_> {
         match layout(node) {
             "meter" => Widget::Meter(credits::Meter::new(mtm)),
             "chart" => Widget::Chart(credits::Chart::new(mtm)),
+            "modBanner" => Widget::ModBanner(mod_cards::ModBanner::new(mtm)),
+            "modGrid" => Widget::ModGrid(mod_cards::ModGrid::new(mtm)),
+            "modCard" => Widget::ModCard(mod_cards::ModCard::new(mtm)),
             "row" => Widget::Row(Row::new(
                 mtm,
                 metadata(node)["agentApp"].as_str(),

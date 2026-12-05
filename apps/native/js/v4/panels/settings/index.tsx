@@ -566,6 +566,7 @@ function SpeechRow({
   );
 }
 const extensionSymbols: Record<ExtensionCategory, string> = {
+  "Built-in Forks": "arrow.triangle.branch",
   Effects: "wand.and.stars",
   Panels: "rectangle.split.2x1",
   Appearance: "paintpalette",
@@ -794,44 +795,49 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     );
   const counts = model.extensionCounts;
   const state = model.publication.extensionsState;
+  const modState = model.publication.interfaceMods ?? {
+    revision: 0,
+    activeName: "Default Powermove",
+    activeSubtitle: "Default Powermove appearance",
+    hasMods: false,
+    accent: "#FF7614",
+    windowBg: "#161618",
+    panelBg: "#242428",
+    flatChrome: false,
+    mods: [],
+  };
+  const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
+  const interfaceMods = modState.mods.filter(
+    (m) =>
+      !q ||
+      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
+  );
+  const visibleCategories = model.categories;
+  const showInterfaceModsList = interfaceMods.length > 0;
   const openStore = (
     <Button
-      label="Open Store"
+      label="Browse Store"
       disabled={!model.services}
       onClick={() => {
         void model.perform({ type: "store.open" });
       }}
     />
   );
-  // Nothing installed: one card, not a search, filters and counts of zero.
-  if (state === "ready" && counts.all === 0)
-    return (
-      <Group title="Extensions" untitled>
-        <div
-          role="group"
-          label="No extensions yet"
-          metadata={{ settingsLayout: "row" }}
-        >
-          <RowCopy title="No extensions yet" />
-          <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
-        </div>
-      </Group>
-    );
   return (
     <>
-      {/* The page header names the page; a search's results name it here. */}
       {model.query.trim() ? (
         <div metadata={{ settingsLayout: "note" }}>
-          <text role="heading" metadata={{ settingsLayout: "heading" }}>Extensions</text>
+          <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
+      {/* Search */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
-          label="Search extensions"
+          label="Filter mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Search extensions",
+            placeholder: "Filter mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
@@ -839,33 +845,62 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             if (typeof event.value === "string") model.filterExtensions(event.value);
           }}
         />
-        <UI.PopUpButton
-          label="Extension Type"
-          binding={bindings.extensionType}
-          value={model.extensionType}
-          options={model.extensionTypeOptions.map((type) => ({
-            v: type,
-            label: type === "All Types" ? "All types" : type,
-          }))}
-          onChange={(event) => {
-            const type = event.value as ExtensionType;
-            if (model.extensionTypeOptions.includes(type))
-              model.filterExtensions(model.extensionQuery, type);
-          }}
-        />
       </div>
-      <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          fitContent
-          options={extensionFilters.map((filter) => ({
-            id: filter,
-            label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-          }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
-      </div>
+      {/* Interface Mods collapsible disclosure group (matches extension categories) */}
+      {showInterfaceModsList ? (() => {
+        const modsOpen = model.interfaceModsGroupOpen();
+        const modCountLabel = `${interfaceMods.length} ${interfaceMods.length === 1 ? "mod" : "mods"}`;
+        return (
+          <div role="group" label="Interface Mods" metadata={{ settingsLayout: "group" }}>
+            <UI.FormGroup label="Interface Mods">
+              <UI.PushButton
+                id="settings.extensions.toggle.Interface Mods"
+                label={`Interface Mods, ${modCountLabel}`}
+                attr={{ "aria-expanded": modsOpen }}
+                metadata={{
+                  settingsLayout: "disclosureRow",
+                  symbol: "slider.horizontal.3",
+                  title: "Interface Mods",
+                  count: interfaceMods.length,
+                  expanded: modsOpen,
+                }}
+                onClick={() => model.setInterfaceModsGroupOpen(!modsOpen)}
+              >
+                {`Interface Mods · ${interfaceMods.length}`}
+              </UI.PushButton>
+              {modsOpen
+                ? interfaceMods.map((mod) => (
+                    <div
+                      key={`mod:${mod.id}`}
+                      id={`settings.modrow.${mod.id}`}
+                      role="group"
+                      label={mod.name}
+                      metadata={{ settingsLayout: "row" }}
+                    >
+                      <RowCopy title={mod.name} detail={mod.subtitle} />
+                      <UI.Switch
+                        binding={`settings.mods.toggle.${mod.id}`}
+                        disabled={!model.services || model.pending.has(mod.id)}
+                        label={mod.name}
+                        value={mod.enabled}
+                        onChange={(event) => {
+                          if (typeof event.value === "boolean") {
+                            void model.perform({
+                              type: "mod.toggle",
+                              id: mod.id,
+                              enabled: event.value,
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                  ))
+                : null}
+            </UI.FormGroup>
+          </div>
+        );
+      })() : null}
+      {/* Full categorized native extension list */}
       {state === "loading" ? (
         <UI.ProgressRow label="Loading extensions…" />
       ) : state === "error" ? (
@@ -884,20 +919,17 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         <UI.EmptyState label="Extensions are unavailable in this session." explanation="" action={null} />
       ) : (
         <>
-          {model.categories.length > 0 ? (
-            model.categories.map((category) => <ExtensionRows key={category} category={category} model={model} />)
-          ) : (
+          {visibleCategories.length > 0 ? (
+            visibleCategories.map((category) => (
+              <ExtensionRows key={category} category={category} model={model} />
+            ))
+          ) : !showInterfaceModsList && counts.all > 0 ? (
             <UI.EmptyState
-              label={counts.all > 0 ? "No Results" : "No Extensions"}
-              explanation={counts.all > 0 ? "No extensions match this filter." : "Extensions you install appear here."}
+              label="No Results"
+              explanation="No extensions match this filter."
               action={null}
             />
-          )}
-          <div metadata={{ settingsLayout: "note" }}>
-            <Copy secondary>
-              {`${counts.all} installed · ${counts.enabled} enabled · ${counts.off} off`}
-            </Copy>
-          </div>
+          ) : null}
         </>
       )}
       <Group title="Store">
@@ -906,7 +938,10 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           label="Powermove Store"
           metadata={{ settingsLayout: "row" }}
         >
-          <RowCopy title="Powermove Store" />
+          <RowCopy
+            title="Powermove Store"
+            detail="Discover community themes, interface mods, panels, and effects."
+          />
           <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
         </div>
       </Group>

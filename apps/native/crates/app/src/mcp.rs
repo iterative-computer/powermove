@@ -148,8 +148,10 @@ impl Tools {
         let _ = COMPLETION_HOST.set(self.host.clone());
     }
     pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
+        let mut automation = Automation::attached(host.clone(), exports);
+        automation.services = Some(Arc::new(crate::mcp_services::LiveBridgeServices));
         Self {
-            automation: Arc::new(Mutex::new(Automation::attached(host.clone(), exports))),
+            automation: Arc::new(Mutex::new(automation)),
             host,
         }
     }
@@ -165,22 +167,60 @@ pub struct Connection {
     session: McpSession,
 }
 impl Connection {
-    fn admit(&self, name: &str, wait: bool) -> Result<Option<Operation>> {
-        admit(&self.host, name, wait)
+    fn admit(&self, name: &str, args: &Value, wait: bool) -> Result<Option<Operation>> {
+        let active = self.session.active_project();
+        admit_for(&self.host, name, args, active, wait)
     }
     #[cfg(test)]
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
-        let _operation = self.admit(name, false)?;
+        let _operation = self.admit(name, args, false)?;
         self.session.dispatch(name, args)
     }
 }
+/// Resolves the recovery target for `name` using the exact same project routing
+/// that `McpSession::dispatch` uses, so an ignored `projectId` argument can
+/// never bypass a recovering key window.
+/// - `None`: tool never touches a recovering project (`list_projects`, Store reads,
+///   `create_project`, `manage_project(list|create)`).
+/// - `Some(Some(project_id))`: check whether `project_id` is recovering.
+/// - `Some(None)`: check whether the active target window itself is recovering.
+fn recovery_target<'a>(
+    name: &str,
+    args: &'a Value,
+    active_project: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    match name {
+        "list_projects" | "store_search" | "store_extension" | "store_source" | "create_project" => {
+            None
+        }
+        "open_project" => Some(args.get("projectId").and_then(Value::as_str)),
+        "manage_project" => match args.get("operation").and_then(Value::as_str) {
+            Some("list" | "create") => None,
+            _ => Some(
+                args.get("projectId")
+                    .and_then(Value::as_str)
+                    .or(active_project),
+            ),
+        },
+        // `start_session` and all session-bound tools ignore `args["projectId"]`:
+        // they route strictly to the pinned active project or active target window.
+        _ => Some(active_project),
+    }
+}
+
 /// UI open/close and session-changing MCP requests take the exclusive
 /// fence; inspection, capture, panel, and render tools take a shared fence
 /// so parallel agent calls and subagents never reject each other with
 /// "A project operation is in progress". `run_script` takes none itself:
 /// each of its calls is admitted here as a direct call is, so opening or
 /// closing a project waits for one call, never for the whole script.
-fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
+fn admit_for(
+    host: &Host,
+    name: &str,
+    args: &Value,
+    active_project: Option<&str>,
+    wait: bool,
+) -> Result<Option<Operation>> {
     const UNFENCED: [&str; 10] = [
         "run_script",
         "export_video",
@@ -199,6 +239,16 @@ fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
         "manage_project",
         "save_project",
     ];
+    let target = recovery_target(name, args, active_project);
+    let check_recovery = || -> Result<()> {
+        if let Some(project) = target
+            && let Some(err) = host.recovering_error_for(project)
+        {
+            return Err(err);
+        }
+        Ok(())
+    };
+    check_recovery()?;
     let acquire = || {
         if EXCLUSIVE.contains(&name) {
             let op = host.try_operation();
@@ -224,6 +274,7 @@ fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
             if host.closing.load(Ordering::Acquire) || host.is_awaiting_recovery() {
                 break;
             }
+            check_recovery()?;
             std::thread::sleep(std::time::Duration::from_millis(25));
             if let Some(op) = acquire() {
                 acquired = Some(op);
@@ -234,6 +285,9 @@ fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
     } else {
         Some(acquire().ok_or_else(|| host.fenced())?)
     };
+    // Re-check after acquiring the fence to close any TOCTOU window where the
+    // target project entered recovery while this caller waited for `Operation`.
+    check_recovery()?;
     if host.closing.load(Ordering::Acquire) {
         return Err(Error::conflict(
             "The app is closing. Finish or cancel the close first.",
@@ -256,11 +310,12 @@ impl ToolConnection for Connection {
             let _running = agent_scripts::script();
             let host = self.host.clone();
             return Ok(self.session.call_script_with(&args, |session, name, args| {
-                let _operation = admit(&host, name, true)?;
+                let _operation =
+                    admit_for(&host, name, &args, session.active_project(), true)?;
                 session.script_call(name, args)
             }));
         }
-        Ok(match self.admit(name, true) {
+        Ok(match self.admit(name, &args, true) {
             Ok(_operation) => self.session.call(name, args),
             Err(error) => pm_mcp::failure(error),
         })

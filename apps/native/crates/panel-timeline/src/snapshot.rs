@@ -92,6 +92,8 @@ pub struct Layer {
     /// Shy: left out of the timeline's rows while Hide Shy Layers is on.
     pub shy: bool,
     pub three_d: bool,
+    pub motion_blur: bool,
+    pub blend_mode: String,
     pub audio_muted: bool,
     pub collapsed: bool,
     pub group_collapsed: bool,
@@ -1021,6 +1023,10 @@ impl TimelineIndex {
                 || string(layer.get("type")).as_deref() == Some("camera")
                 || string(content.and_then(|d| d.get("definition")))
                     .is_some_and(|def| def.starts_with("scene3d.")),
+            motion_blur: boolean(layer.get("mblur")),
+            blend_mode: string(layer.get("blend"))
+                .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
+                .unwrap_or_else(|| "normal".to_owned()),
             audio_muted: boolean(layer.get("d").and_then(|n| n.get("audioMuted"))),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(

@@ -181,9 +181,14 @@ impl Options {
         authority: Authority,
     ) -> Result<transport::Handle, String> {
         process.args = self.argv(&authority)?;
+        let guard = authority.access != Access::Editor;
+        let mut client = claude::Client::new(run, authority, 0);
+        if guard {
+            client = client.with_guard_prompt(self.prompt.clone());
+        }
         Ok(transport::spawn(
             process,
-            transport::Machine::Claude(claude::Client::new(run, authority, 0)),
+            transport::Machine::Claude(client),
             vec![claude::user_message(&self.prompt, &self.image_paths)],
         ))
     }

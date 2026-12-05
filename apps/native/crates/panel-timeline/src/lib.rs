@@ -133,10 +133,12 @@ pub fn focused_group_for_published(published: &Published) -> Option<String> {
         .then(|| id.to_owned())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimelineChrome {
     pub hide_type_badges: bool,
     pub toolbar_density: ToolbarDensity,
+    pub columns: Option<Vec<String>>,
+    pub show_column_headers: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,9 +158,20 @@ impl TimelineChrome {
             Some(pm_model::Value::String(value)) if value == "comfortable" => ToolbarDensity::Comfortable,
             _ => ToolbarDensity::Normal,
         };
+        let columns = match field("columns") {
+            Some(pm_model::Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            _ => None,
+        };
         Self {
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),
             toolbar_density,
+            columns,
+            show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
         }
     }
 }

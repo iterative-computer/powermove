@@ -6212,7 +6212,9 @@ dependencies = [
  "icu_collator",
  "libc",
  "pm-agents",
+ "pm-builtins",
  "pm-captions",
+ "pm-design",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
@@ -6221,11 +6223,31 @@ dependencies = [
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
+ "pm-shell",
+ "pm-text",
  "png",
  "regex",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "pm-mcp-bench"
+version = "0.1.0"
+dependencies = [
+ "pm-agents",
+ "pm-builtins",
+ "pm-design",
+ "pm-kernel",
+ "pm-mcp",
+ "pm-model",
+ "pm-panel-agentpanel",
+ "pm-runtime-v8",
+ "pm-shell",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

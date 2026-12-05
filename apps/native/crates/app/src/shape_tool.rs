@@ -83,16 +83,23 @@ pub fn plan(published: &Published, shape: ShapeBox, time: f64, variant: &str) ->
     if shape.w() < 0.5 || shape.h() < 0.5 {
         return None;
     }
-    let (kind, name, label, radius) = match variant {
-        "rounded" => ("rect", "Rounded", "Draw rounded", 20.),
+    let defaults = pm_kernel::state::tool_defaults_from_ui(&published.ui_state).shape;
+    let active_variant = if variant.is_empty() {
+        defaults.variant.as_str()
+    } else {
+        variant
+    };
+    let (kind, name, label, radius) = match active_variant {
+        "rounded" => ("rect", "Rounded", "Draw rounded", defaults.corner_radius),
         "ellipse" => ("ellipse", "Ellipse", "Draw ellipse", 0.),
         "polygon" => ("polygon", "Polygon", "Draw polygon", 0.),
         "star" => ("star", "Star", "Draw star", 0.),
-        _ => ("rect", "Rect", "Draw rect", 0.),
+        "line" => ("line", "Line", "Draw line", 0.),
+        _ => ("rect", "Rect", "Draw rect", defaults.corner_radius),
     };
     // A selected layer takes the box as a mask (After Effects' Shape tools
     // over a selected layer); with none selected it is a new shape layer.
-    let mask = match variant {
+    let mask = match active_variant {
         "ellipse" => Some(MaskShape::Ellipse),
         "rect" | "rounded" | "" => Some(MaskShape::Rect),
         _ => None,
@@ -110,6 +117,31 @@ pub fn plan(published: &Published, shape: ShapeBox, time: f64, variant: &str) ->
     content.insert("w", Value::Number(shape.w()));
     content.insert("h", Value::Number(shape.h()));
     content.insert("radius", Value::Number(radius));
+    content.insert(
+        "color",
+        Value::from(if defaults.fill == "none" {
+            "#00000000"
+        } else {
+            defaults.fill.as_str()
+        }),
+    );
+    content.insert(
+        "strokeColor",
+        Value::from(if defaults.stroke == "none" {
+            "#00000000"
+        } else {
+            defaults.stroke.as_str()
+        }),
+    );
+    content.insert(
+        "stroke",
+        Value::Number(if defaults.stroke == "none" {
+            0.0
+        } else {
+            defaults.stroke_width
+        }),
+    );
+    content.insert("points", Value::Number(f64::from(defaults.sides)));
     let mut properties = Map::new();
     properties.insert("position.x", Value::Number((shape.x0 + shape.x1) / 2.));
     properties.insert("position.y", Value::Number((shape.y0 + shape.y1) / 2.));
@@ -195,4 +227,64 @@ fn mask_plan(
         commands,
         select: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_kernel::{KernelActor, KernelConfig, OpenSource, state::{StateOp, StateTransaction, UiState, merge_tool_defaults}};
+
+    #[test]
+    fn shape_tool_plan_consumes_ui_tool_defaults() {
+        let project = pm_model::json::parse(
+            r##"{"id":"P","compId":"C","name":"S","w":1920,"h":1080,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        let mut ui = UiState::default();
+        merge_tool_defaults(
+            &mut ui.tool,
+            "shape",
+            &pm_model::json::parse(
+                r##"{"variant":"polygon","fill":"#FF5500","stroke":"#00AAFF","strokeWidth":5.0,"cornerRadius":18.0,"sides":7}"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        kernel
+            .state_transaction(StateTransaction {
+                expected_revision: None,
+                ops: vec![StateOp::Ui {
+                    project: "P".into(),
+                    next: ui,
+                }],
+            })
+            .wait()
+            .unwrap()
+            .unwrap();
+        let published = kernel.published("P").unwrap();
+        let plan = plan(
+            &published,
+            ShapeBox {
+                x0: 10.,
+                y0: 20.,
+                x1: 110.,
+                y1: 120.,
+            },
+            0.,
+            "",
+        )
+        .unwrap();
+        let Command::Layer(LayerCommand::Add(add)) = &plan.commands[0] else {
+            panic!("expected AddLayer");
+        };
+        assert_eq!(add.content.get("shape").and_then(Value::as_str), Some("polygon"));
+        assert_eq!(add.content.get("color").and_then(Value::as_str), Some("#FF5500"));
+        assert_eq!(add.content.get("strokeColor").and_then(Value::as_str), Some("#00AAFF"));
+        assert_eq!(add.content.get("stroke").and_then(Value::as_f64), Some(5.0));
+        assert_eq!(add.content.get("points").and_then(Value::as_f64), Some(7.0));
+        actor.shutdown();
+    }
 }

@@ -254,7 +254,18 @@ impl Tools {
         input: &str,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
-        let input = parse(tool, input)?;
+        let mut input = parse(tool, input)?;
+        if tool == "look"
+            && matches!(
+                input.op,
+                "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor"
+            )
+        {
+            let mut next = input.args.as_object().cloned().unwrap_or_default();
+            next.entry("panelId").or_insert_with(|| json!(input.op));
+            input.args = Value::Object(next);
+            input.op = "panel";
+        }
         if !pm_agents::agent_surface::aero_lists(tool, input.op) {
             let ops = pm_agents::agent_surface::aero_ops(tool);
             if ops.is_empty() || ROUTES.iter().any(|(t, o, _)| *t == tool && *o == input.op) {
@@ -831,7 +842,16 @@ impl Tools {
     }
 
     fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
-        self.session.dispatch(route("look", op)?, args)
+        let backing = route("look", op)?;
+        if matches!(
+            op,
+            "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor"
+        ) {
+            let mut next = args.as_object().cloned().unwrap_or_default();
+            next.insert("panelId".into(), json!(op));
+            return self.session.dispatch(backing, &Value::Object(next));
+        }
+        self.session.dispatch(backing, args)
     }
 
     fn export(&mut self, op: &str, args: &Value) -> Result<Value> {
@@ -1642,6 +1662,41 @@ const TOPICS: &[(&str, &str, &str)] = &[
         "sample-effect",
         "Minimal gradient effect",
         include_str!("../../../js/compat/api-pack/samples/gradient-tint/index.ts"),
+    ),
+    (
+        "v4/ui.ts",
+        "v4 native UI runtime types and primitives",
+        include_str!("../../../js/v4/src/ui.ts"),
+    ),
+    (
+        "v4/hooks.ts",
+        "v4 React-like hook primitives for native extension panels",
+        include_str!("../../../js/v4/src/hooks.ts"),
+    ),
+    (
+        "v4/protocol.ts",
+        "v4 native panel RPC and surface protocol types",
+        include_str!("../../../js/v4/src/protocol.ts"),
+    ),
+    (
+        "v4/host-api.ts",
+        "v4 host API surface exposed to native extensions",
+        include_str!("../../../js/v4/src/host-api.ts"),
+    ),
+    (
+        "v4/schemas.ts",
+        "v4 schema validators for native extension manifests and controls",
+        include_str!("../../../js/v4/src/schemas.ts"),
+    ),
+    (
+        "v4/builtin.ts",
+        "v4 built-in surface slot & extension API bindings",
+        include_str!("../../../js/v4/src/builtin.ts"),
+    ),
+    (
+        "v4/effect-definition.ts",
+        "v4 typed shader & effect definition helpers",
+        include_str!("../../../js/v4/src/effect-definition.ts"),
     ),
 ];
 
@@ -2705,5 +2760,34 @@ mod tests {
             (&after["layers"], &after["dur"]),
             (&before["layers"], &before["dur"])
         );
+    }
+
+    #[test]
+    fn docs_list_and_read_include_all_seven_v4_ts_topics() {
+        let reg = crate::script::registry(&pm_kernel::state::StateSnapshot::seeded(), None);
+        let listed = docs(&reg, "list", &json!({})).unwrap();
+        let names: Vec<&str> = listed["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for topic in [
+            "v4/ui.ts",
+            "v4/hooks.ts",
+            "v4/protocol.ts",
+            "v4/host-api.ts",
+            "v4/schemas.ts",
+            "v4/builtin.ts",
+            "v4/effect-definition.ts",
+        ] {
+            assert!(names.contains(&topic), "missing topic {topic} in {names:?}");
+            let read = docs(&reg, "read", &json!({ "topic": topic })).unwrap();
+            assert_eq!(read["topic"], topic);
+            assert!(
+                !read["body"].as_str().unwrap_or_default().is_empty(),
+                "empty topic body for {topic}"
+            );
+        }
     }
 }

@@ -15,8 +15,8 @@ use pm_mcp::{
         WaveformRequest,
     },
     services::{
-        ExportChild, FrozenProject, Image, ImportedMedia, MediaImport, MediaImporter, MediaRequest,
-        ThreadArchive, VideoExportRequest,
+        ExportChild, FrozenProject, Image, ImportedMedia, McpServices, MediaImport, MediaImporter,
+        MediaRequest, ThreadArchive, VideoExportRequest,
     },
     transport::ToolConnection,
 };
@@ -224,7 +224,91 @@ pub(crate) fn connect_engine_with_executable(
     crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
+    automation.services = Some(jobs.clone());
     Ok(jobs)
+}
+
+/// Live GPUI bridge delegate for `pm_mcp::services::McpServices` when running inside the app.
+pub(crate) struct LiveBridgeServices;
+
+impl McpServices for LiveBridgeServices {
+    fn control_call(
+        &self,
+        project: Option<&str>,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.control_call(project, op, args))
+    }
+
+    fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn restore_ui_snapshot(
+        &self,
+        project: Option<&str>,
+        snapshot: &serde_json::Value,
+    ) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.restore_ui_snapshot(project, snapshot))
+    }
+}
+
+impl McpServices for EngineJobs {
+    fn control_call(
+        &self,
+        project: Option<&str>,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.control_call(project, op, args))
+    }
+
+    fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn restore_ui_snapshot(
+        &self,
+        project: Option<&str>,
+        snapshot: &serde_json::Value,
+    ) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.restore_ui_snapshot(project, snapshot))
+    }
+
+    fn extension_ready_health(
+        &self,
+        project: Option<&str>,
+        ids: &[String],
+    ) -> Option<Result<serde_json::Value>> {
+        let project_name = project?;
+        let published = self.kernel.published(project_name)?;
+        let _ = self.resources(&published, true, &|| false);
+        let live_diag = crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.extension_ready_health(Some(project_name), ids))
+            .and_then(std::result::Result::ok);
+        let roots = crate::extensions::roots(&self.profile);
+        let Ok(mut rows) = pm_compat_runner::host::extension_health(&roots, Duration::from_secs(10))
+        else {
+            return None;
+        };
+        if let Some(diag) = live_diag {
+            for row in &mut rows {
+                let id_matches = row
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| ids.iter().any(|target| target == id));
+                if id_matches {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("nativeDiagnostics".to_string(), diag.clone());
+                    }
+                }
+            }
+        }
+        Some(Ok(serde_json::Value::Array(rows)))
+    }
 }
 /// The Store's public read routes over the system HTTP stack, for
 /// `store_search`, `store_extension` and `store_source` (runs on MCP workers).

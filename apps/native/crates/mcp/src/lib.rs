@@ -12,6 +12,7 @@ mod vector_commands;
 pub mod coedit;
 pub mod color_measure;
 pub mod completion;
+pub mod control_plane;
 pub mod creative;
 pub mod cut_review;
 pub mod effect;
@@ -49,6 +50,7 @@ pub use automation::{
     ActorAutomation, Automation, AutomationEvent, CaptureRequest, EngineHook, ProjectView,
     SurfaceHook,
 };
+pub use services::McpServices;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use session::McpSession;
@@ -141,32 +143,26 @@ pub(crate) fn model(value: &Value) -> pm_model::Value {
 /// serde form; such a string reads as U+FFFD instead of stopping the worker.
 pub(crate) fn json_value(value: &pm_model::Value) -> Value {
     match value {
+        pm_model::Value::Null => Value::Null,
+        pm_model::Value::Bool(b) => Value::Bool(*b),
+        pm_model::Value::Number(n) if n.is_finite() => {
+            if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                Value::from(*n as i64)
+            } else {
+                serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
+            }
+        }
+        pm_model::Value::String(s) => match s.as_str() {
+            Some(text) => Value::String(text.to_owned()),
+            None => Value::String(s.to_string_lossy()),
+        },
         pm_model::Value::Array(items) => Value::Array(items.iter().map(json_value).collect()),
         pm_model::Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, value)| (key.to_string_lossy(), json_value(value)))
                 .collect(),
         ),
-        _ => serde_json::from_str(&pm_model::json::to_canonical_string(value))
-            .unwrap_or_else(|_| lossy_json(value)),
-    }
-}
-fn lossy_json(value: &pm_model::Value) -> Value {
-    use pm_model::Value as V;
-    match value {
-        V::Null => Value::Null,
-        V::Bool(b) => Value::Bool(*b),
-        V::Number(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => {
-            Value::from(*n as i64)
-        }
-        V::Number(n) => serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number),
-        V::String(s) => Value::String(s.to_string_lossy()),
-        V::Array(items) => Value::Array(items.iter().map(lossy_json).collect()),
-        V::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.to_string_lossy(), lossy_json(v)))
-                .collect(),
-        ),
+        _ => Value::Null,
     }
 }
 

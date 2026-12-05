@@ -21,6 +21,9 @@ type Seconds = number;
 /** A CSS hex colour, "#RRGGBB" or "#RRGGBBAA". */
 type Color = `#${string}`;
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+type JsonInput = string | number | boolean | null | undefined | readonly JsonInput[] | { readonly [key: string]: JsonInput };
+type JsonObjectInput = { readonly [key: string]: JsonInput };
+type ToolId = "toolSelect" | "toolHand" | "toolZoom" | "toolRotate" | "toolAnchor" | "toolShape" | "toolPen" | "toolText" | "toolRazor" | "toolSlice";
 /** Cubic-bezier handles [x1, y1, x2, y2], or a preset name. */
 type Ease = EasePreset | readonly [number, number, number, number];
 
@@ -84,10 +87,12 @@ declare namespace pm {
   function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
   /** A line on this call's progress channel while the script runs (the agent's client shows it); `done`/`total` count steps. */
   function progress(message: string, done?: number, total?: number): void;
-  /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
-  const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
-  /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
-  const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
+  /** Run a named change block as an atomic sub-transaction; errors roll back only changes inside the block. */
+  function change<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
+  /** Run a named change block with a reason as an atomic sub-transaction; errors roll back only changes inside the block. */
+  function change<T>(label: string, why: string, fn: () => Promise<T> | T): Promise<T>;
+  /** Live editor context: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. */
+  function context(): Promise<JsonObject>;
 
   /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
   namespace state {
@@ -292,6 +297,16 @@ declare namespace pm {
     function remove(clip: LayerId): Promise<void>;
     /** Split a video clip's audio onto its own audio layer; returns it. */
     function separateAudio(clip: LayerId): Promise<LayerId>;
+    /** Ripple delete (`layerIds` / `layerId`) or ripple trim (`layerId`, `edge`, `delta`), shifting downstream clips across target tracks. */
+    function ripple(options: { layerId?: LayerId; layerIds?: readonly LayerId[]; edge?: "in" | "out"; delta?: Seconds; tracks?: readonly { groupId?: string; track: number }[]; linked?: boolean }): Promise<JsonObject>;
+    /** Roll the edit point between two adjacent clips by `delta` seconds. */
+    function roll(options: { leftId: LayerId; rightId: LayerId; delta: Seconds; linked?: boolean }): Promise<JsonObject>;
+    /** Slide a clip between its neighbours by `delta` seconds, trimming adjacent bounds. */
+    function slide(options: { layerId: LayerId; previousId?: LayerId; nextId?: LayerId; delta: Seconds; linked?: boolean }): Promise<JsonObject>;
+    /** Link a video clip and an audio clip into an A/V edit pair. */
+    function link(options: { videoId: LayerId; audioId: LayerId; linkId?: string }): Promise<JsonObject>;
+    /** Remove the persistent A/V edit link from a clip or pair. */
+    function unlink(options: { layerId?: LayerId; layerIds?: readonly LayerId[] }): Promise<JsonObject>;
   }
 
   // #topic properties
@@ -469,8 +484,8 @@ declare namespace pm {
     function structure(asset: MediaId, options?: { fresh?: boolean }): Promise<ProgrammeStructure>;
     /** Not yet built: the per-project media index that background prep fills (probe, proxies, speech, speakers, shots, faces, takes). */
     const index: NotYetBuilt<"pm.media.index(asset?): per-facet prep status and ready data (w190 phase 1)">;
-    /** Not yet built: wait until prep facets are ready. */
-    const wait: NotYetBuilt<"pm.media.wait(facets, assets?, { timeout }) (w190 phase 1)">;
+    /** Wait until requested prep facets are ready for the specified (or all) media assets. */
+    function wait(facets: string | readonly string[], assets?: MediaId | readonly MediaId[], options?: { timeout?: number }): Promise<JsonObject>;
     /** Not yet built: move a file to the front of background prep. */
     const prioritize: NotYetBuilt<"pm.media.prioritize(asset) (w190 phase 1)">;
     /** Not yet built: repeated lines grouped as takes, with the clean read marked. */
@@ -568,10 +583,10 @@ declare namespace pm {
 
   // #topic exports
   namespace exports {
-    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written (its progress on the call's progress channel) and returns its path (ExportResult.path, in the project's export folder). `wait: false` returns the jobId at once, to export several reels side by side or keep editing. */
-    function video(options?: ExportVideoOpts): Promise<ExportResult>;
+    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written (its progress on the call's progress channel) and returns its path (ExportResult.path, in the project's export folder). `wait: false` (or `background: true`) returns the jobId at once, to export several reels side by side or keep editing. */
+    function video(options?: ExportVideoOpts & { background?: boolean }): Promise<ExportResult>;
     /** An export started with wait: false: running (with progress: frames, totalFrames, secondsRemaining) or done (with its path). A finished job is reported once. */
-    function status(jobId: string): Promise<ExportResult>;
+    function status(jobId?: string): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
   }
@@ -586,7 +601,15 @@ declare namespace pm {
   }
 
   // #topic extensions
+  interface ExtensionStaging {
+    workspace: string | null;
+    stagingDirectory: string | null;
+    apiPackDirectory: string | null;
+    artifactsDirectory: string | null;
+  }
   namespace extensions {
+    /** Active session paths ({ workspace, stagingDirectory, apiPackDirectory, artifactsDirectory }), without touching start_session. */
+    function staging(): Promise<ExtensionStaging>;
     /** Check a proposed effect definition with the real registration validator. */
     function validateEffect(definition: JsonObject): Promise<JsonObject>;
     /** Refresh a linked SVG group from its file. */
@@ -628,6 +651,16 @@ declare namespace pm {
     function workspace(): Promise<JsonObject>;
     function inspectWorkspace(args: ToolArgs["inspect_creative_workspace"]): Promise<JsonObject>;
     function inspectExtension(args: ToolArgs["inspect_creative_extension"]): Promise<JsonObject>;
+    /** Available inline panel extension slots (including inspector.section:* and dynamic panel slots). */
+    function slots(): Promise<JsonObject[]>;
+    /** All registered built-in and extension panels with dock/floating/replaced status. */
+    function listRegistered(): Promise<JsonObject[]>;
+    /** Replace a non-protected built-in panel with a custom extension panel id. */
+    function replace(builtinId: string, replacementId: string): Promise<JsonObject>;
+    /** Restore a replaced built-in panel. */
+    function restore(builtinId: string): Promise<JsonObject>;
+    /** Inspect a live non-protected panel's rendered UI node tree (DevTools discovery; Settings is protected). */
+    function inspectTree(panelId: string, opts?: { maxDepth?: number }): Promise<JsonObject>;
   }
 
   // #topic ui
@@ -636,6 +669,7 @@ declare namespace pm {
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
+    function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
     function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
@@ -657,6 +691,132 @@ declare namespace pm {
 
   /** Apply typed edit commands as one batch (one Undo step with the rest of the script); `composition` edits a composition that isn't open. */
   function edit(commands: readonly Command[], options?: { label?: string; composition?: CompositionId }): Promise<CommandResult[]>;
+
+  // #topic tools
+  namespace tools {
+    function get(): Promise<{ tool: string; variant: string | null; shapeVariant: string; defaults: JsonObject }>;
+    function set(tool: ToolId | (string & {}), options?: { variant?: string }): Promise<JsonObject>;
+    function list(): Promise<JsonObject>;
+    function getDefaults(tool?: "text" | "shape" | "pen"): Promise<JsonObject>;
+    function setDefaults(tool: "text" | "shape" | "pen", patch: JsonObjectInput): Promise<JsonObject>;
+  }
+
+  // #topic layout
+  namespace layout {
+    function get(): Promise<JsonObject>;
+    function set(spec: LayoutSpec | JsonObjectInput): Promise<JsonObject>;
+    function movePanel(id: string, target: string | { dock: string; index?: number }): Promise<JsonObject>;
+    function tabWith(id: string, targetId: string, index?: number): Promise<JsonObject>;
+    function setSizes(sizesByDock: { left?: number; right?: number; bottom?: number; top?: number }): Promise<JsonObject>;
+    function setSizes(dockId: string, sizes: readonly (number | null)[]): Promise<JsonObject>;
+    function collapse(id: string, collapsed: boolean): Promise<JsonObject>;
+    function maximize(id: string | null): Promise<JsonObject>;
+    function open(id: string): Promise<JsonObject>;
+    function close(id: string): Promise<JsonObject>;
+    function popout(id: string, rect?: { x: number; y: number; width: number; height: number }): Promise<{ id: string; x: number; y: number; width: number; height: number; visible: boolean }>;
+    function dockFloating(id: string, dockId?: string): Promise<JsonObject>;
+  }
+
+  // #topic workspace
+  const workspace: {
+    list(): Promise<JsonObject[]>;
+    get(id?: string): Promise<JsonObject>;
+    activate(id: string): Promise<JsonObject>;
+    create(spec: { name: string; layout?: LayoutSpec | JsonObjectInput }): Promise<string>;
+    update(id: string, patch: JsonObjectInput): Promise<JsonObject>;
+    rename(id: string, newName: string): Promise<JsonObject>;
+    duplicate(id: string, newName?: string): Promise<string>;
+    delete(id: string): Promise<JsonObject>;
+    reset(id?: string): Promise<JsonObject>;
+    exportJson(id?: string): Promise<string>;
+    importJson(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
+    export(id?: string): Promise<string>;
+    import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
+    applyPreset(id: string): Promise<JsonObject>;
+  };
+
+  // #topic theme
+  namespace theme {
+    function get(): Promise<JsonObject>;
+    function setMode(mode: "dark" | "light" | null): Promise<JsonObject>;
+    function patch(tokens: { [key: string]: string | number }, options?: { scheme?: "dark" | "light" }): Promise<JsonObject>;
+    function applyCss(css: string | null): Promise<JsonObject>;
+    function reset(keys?: readonly string[]): Promise<JsonObject>;
+  }
+
+  // #topic chrome
+  namespace chrome {
+    namespace toolbar {
+      function get(): Promise<ToolbarState>;
+      function set(patch: ToolbarPatch): Promise<ToolbarState>;
+    }
+    namespace panelHeaders {
+      function get(): Promise<JsonObject>;
+      function set(panelId: string, patch: { title?: string | null; icon?: string | null; badge?: string | null; hidden?: boolean }): Promise<JsonObject>;
+      function clear(panelId?: string): Promise<JsonObject>;
+    }
+    namespace statusBar {
+      function get(): Promise<JsonObject>;
+      function set(patch: { visible?: boolean; hideDefaults?: boolean; hideState?: boolean; hideDimensions?: boolean; hideWorkspace?: boolean; items?: readonly JsonInput[]; [key: string]: JsonInput }): Promise<JsonObject>;
+    }
+    namespace timeline {
+      function get(): Promise<JsonObject>;
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean }): Promise<JsonObject>;
+    }
+  }
+
+  // #topic keymap
+  namespace keymap {
+    function get(): Promise<JsonObject>;
+    function presets(): Promise<JsonObject[]>;
+    function setPreset(id: string): Promise<JsonObject>;
+    function bind(spec: { command: string; keys: string | readonly string[]; args?: readonly Json[] }): Promise<JsonObject>;
+    function unbind(spec: { command: string; keys: string | readonly string[] }): Promise<JsonObject>;
+    function conflicts(): Promise<JsonObject[]>;
+    function set(keymap: JsonObject): Promise<JsonObject>;
+  }
+
+  // #topic viewport
+  interface ViewportPatch { zoom?: number; pan?: readonly [number, number]; fit?: boolean; rulers?: boolean; grid?: boolean; guides?: boolean; safeAreas?: boolean; channels?: string; layerControls?: boolean; popout?: boolean; currentTime?: number }
+  interface ViewportState { zoom: number; pan: [number, number]; fit: boolean; rulers: boolean; grid: boolean; guides: boolean; safeAreas: boolean; channels: string; layerControls: boolean; popout: boolean; currentTime: number }
+  namespace viewport {
+    function get(): Promise<ViewportState>;
+    function set(patch: ViewportPatch): Promise<ViewportState>;
+  }
+
+  // #topic timelineUi
+  interface TimelineUiPatch { pps?: number; scrollTime?: number; scrollY?: number; layerColumn?: number; mode?: string; snapping?: boolean; shy?: boolean; graph?: boolean; disclosedLayers?: readonly string[]; columns?: readonly string[]; currentTime?: number; playing?: boolean }
+  interface TimelineUiState { pps: number; scrollTime: number; scrollY: number; layerColumn: number; mode: string; snapping: boolean; shy: boolean; graph: boolean; disclosedLayers: string[]; columns: string[]; currentTime: number; playing: boolean }
+  namespace timelineUi {
+    function get(): Promise<TimelineUiState>;
+    function set(patch: TimelineUiPatch): Promise<TimelineUiState>;
+  }
+
+  // #topic fonts
+  namespace fonts {
+    function list(): Promise<string[]>;
+    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<JsonObject>;
+  }
+
+  // #topic controls
+  /** Developer-level control styling, Liquid Glass material overrides, and sanctioned UI component mounting (Settings/system/auth protected). */
+  namespace controls {
+    function inventory(): Promise<ControlInventory>;
+    function get(target?: string): Promise<ControlStyleState>;
+    function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
+    function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
+    function preset(name: ControlPresetName): Promise<ControlStyleState>;
+    function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
+    function unmount(target: string): Promise<ControlStyleState>;
+    function reset(target?: string): Promise<ControlStyleState>;
+  }
+
+  // #topic agentTools
+  /** Discover and invoke extension-registered agent tools and commands (protected system/settings commands are rejected). */
+  namespace agentTools {
+    function list(): Promise<JsonObject[]>;
+    function call(name: string, args?: JsonInput): Promise<JsonObject>;
+  }
 }
 
 // #topic results
@@ -1310,7 +1470,233 @@ interface Transcript { text: string; words: Word[]; segments: { start: Seconds; 
 interface Marker { time: Seconds; name: string }
 /** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
 interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; /** burned-in captions read back from the written file (on-device text recognition at up to 6 cues): ok false means captions the project shows are missing from the file or cut off; each finding is blocking */ captions?: { ok: boolean; checked: number; seen: number; findings: { kind: "caption-missing" | "caption-cut-off"; rank: "blocking"; message: string; time: Seconds; expected: string; read: string }[] }; jobId?: string; /** what the file is: its codec ("H.264", "HEVC 10-bit", "ProRes …"), size (bytes, megabytes), length (seconds) and mean data rate (megabits a second) */ codec?: string; bytes?: number; megabytes?: number; seconds?: Seconds; bitrateMbps?: number; [key: string]: Json | undefined }
-interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
+type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "automatic";
+type ToolbarDisplayMode = "iconOnly" | "iconAndLabel" | "labelOnly" | "default";
+type ToolbarSpacerItem = "space" | "flexibleSpace" | { type: "space" | "flexibleSpace"; zone?: string; order?: number };
+type ToolbarCustomItem = ToolbarSpacerItem | { id: string; label?: string; command?: string; icon?: string; tooltip?: string; active?: boolean; badge?: string; zone?: string; order?: number; variant?: string; disabled?: boolean; [key: string]: JsonInput };
+interface ToolbarItemOverride {
+  label?: string | null;
+  icon?: string | null;
+  tooltip?: string | null;
+  badge?: string | null;
+  hidden?: boolean | null;
+}
+interface ToolbarPatch {
+  order?: readonly string[] | null;
+  hidden?: readonly string[] | null;
+  toolSegments?: readonly (ToolId | (string & {}))[] | null;
+  customItems?: readonly ToolbarCustomItem[] | null;
+  centered?: readonly string[] | null;
+  style?: ToolbarStyle | null;
+  displayMode?: ToolbarDisplayMode | null;
+  visible?: boolean | null;
+  hideExtensionItems?: boolean | null;
+  itemOverrides?: Record<string, ToolbarItemOverride | null> | null;
+  reset?: boolean;
+}
+interface ToolbarState {
+  order: string[] | null;
+  hidden: string[];
+  toolSegments: string[] | null;
+  customItems: ToolbarCustomItem[];
+  centered: string[] | null;
+  style: ToolbarStyle | null;
+  displayMode: ToolbarDisplayMode | null;
+  visible: boolean | null;
+  hideExtensionItems?: boolean;
+  itemOverrides?: Record<string, ToolbarItemOverride>;
+}
+// #layout-types
+interface LayoutSpec {
+  fullWidthBottom?: boolean;
+  horizontalDocks?: readonly string[];
+  direction?: "horizontal" | "vertical";
+  rowGroup?: string;
+  docks?: JsonInput;
+}
+// #end-layout-types
+// #controls-types
+/** Surface material for a UI control or Liquid Glass container (Settings, system chrome, and auth/consent/recovery UI are strictly protected). */
+type ControlMaterial = "auto" | "flat" | "solid" | "raised" | "glass" | "liquidGlass" | "tintedGlass" | "transparent";
+/** Geometry shape for a UI control or container. */
+type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
+/** Color accepted by control style fields (`#RGB`, `#RRGGBB`, `0xRRGGBB`, or 24-bit integer). */
+type ControlColor = Color | `0x${string}` | (string & {}) | number;
+/** Semantic style variant for controls and sanctioned components. */
+type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
+/** Named control-style presets. */
+type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "final-cut-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
+/** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
+interface ControlStylePatch {
+  material?: ControlMaterial | (string & {});
+  shape?: ControlShape | (string & {});
+  radius?: number;
+  fill?: ControlColor;
+  background?: ControlColor;
+  hoverFill?: ControlColor;
+  activeFill?: ControlColor;
+  selectedFill?: ControlColor;
+  disabledFill?: ControlColor;
+  textColor?: ControlColor;
+  activeTextColor?: ControlColor;
+  mutedTextColor?: ControlColor;
+  borderColor?: ControlColor;
+  borderWidth?: number;
+  accent?: ControlColor;
+  glassTint?: ControlColor;
+  glassOpacity?: number;
+  opacity?: number;
+  shadow?: boolean;
+  height?: number;
+  paddingX?: number;
+  paddingY?: number;
+  gap?: number;
+  fontSize?: number;
+  fontWeight?: number;
+  variant?: ControlVariant | (string & {});
+  hidden?: boolean;
+  disabled?: boolean;
+}
+/** Sanctioned component kinds for developer-authored UI replacement and mounting. */
+type UiComponentKind =
+  | "row"
+  | "column"
+  | "stack"
+  | "group"
+  | "card"
+  | "section"
+  | "divider"
+  | "spacer"
+  | "button"
+  | "iconButton"
+  | "segmented"
+  | "toggle"
+  | "switch"
+  | "checkbox"
+  | "slider"
+  | "input"
+  | "select"
+  | "menuButton"
+  | "tabBar"
+  | "label"
+  | "badge"
+  | "icon"
+  | "progress";
+/** How a sanctioned component tree mounts onto a host slot. */
+type UiMountMode = "replace" | "append" | "prepend";
+/** Option entry for `segmented`, `select`, `menuButton`, or `tabBar` components. */
+interface UiComponentOption {
+  id: string;
+  label: string;
+  icon?: string;
+  tooltip?: string;
+  command?: string;
+  shortcut?: string;
+  active?: boolean;
+}
+/** Recursive specification for a sanctioned UI component tree (depth <= 8, nodes <= 128). */
+interface UiComponentSpec {
+  id: string;
+  kind: UiComponentKind;
+  label?: string;
+  icon?: string;
+  tooltip?: string;
+  accessibilityLabel?: string;
+  command?: string;
+  commandArgs?: JsonInput;
+  stateKey?: string;
+  value?: JsonInput;
+  options?: readonly UiComponentOption[];
+  variant?: ControlVariant | (string & {});
+  style?: ControlStylePatch;
+  children?: readonly UiComponentSpec[];
+}
+/** Mounted component binding stored in the control registry. */
+interface UiComponentMount {
+  target: string;
+  mode: UiMountMode;
+  component: UiComponentSpec;
+}
+/** Truthful inventory entry for a real Powermove UI control or surface. */
+interface ControlInventoryEntry {
+  id: string;
+  backend: string;
+  class: string;
+  surface: string;
+  description: string;
+  supportsLiquidGlass: boolean;
+  supportsReplacement: boolean;
+}
+/** Explicit non-mutable protected surface entry reported by `pm.controls.inventory()`. */
+interface ProtectedSurfaceEntry {
+  target: string;
+  mutable: boolean;
+  reason: string;
+}
+/** Full catalog of stylable controls, protected surfaces, and valid namespaces. */
+interface ControlInventory {
+  controls: ControlInventoryEntry[];
+  protected: ProtectedSurfaceEntry[];
+  validClasses: string[];
+  validSurfaces: string[];
+  validPresets: string[];
+  validComponentKinds: string[];
+  validMountPrefixes: string[];
+}
+/** Concrete resolved style values after cascade inheritance and accessibility clamps. */
+interface ResolvedControlStyle {
+  hasOverride: boolean;
+  material: ControlMaterial;
+  shape: ControlShape;
+  radius: number;
+  fill: Color | null;
+  hoverFill: Color | null;
+  activeFill: Color | null;
+  selectedFill: Color | null;
+  disabledFill: Color | null;
+  textColor: Color | null;
+  activeTextColor: Color | null;
+  mutedTextColor: Color | null;
+  borderColor: Color | null;
+  borderWidth: number;
+  accent: Color | null;
+  glassTint: Color | null;
+  glassOpacity: number | null;
+  opacity: number;
+  shadow: boolean | null;
+  height: number | null;
+  paddingX: number | null;
+  paddingY: number | null;
+  gap: number | null;
+  fontSize: number | null;
+  fontWeight: number | null;
+  variant: string | null;
+  hidden: boolean;
+  disabled: boolean;
+  reduceMotion: boolean;
+  reduceTransparency: boolean;
+  increaseContrast: boolean;
+}
+/** Control style state for a single target or the whole control registry. */
+interface ControlStyleState {
+  target?: string;
+  protected?: boolean;
+  protectedReason?: string | null;
+  resolved?: ResolvedControlStyle;
+  override?: ControlStylePatch | null;
+  component?: UiComponentMount | null;
+  isEmpty?: boolean;
+  global?: ControlStylePatch;
+  classes?: Record<string, ControlStylePatch>;
+  surfaces?: Record<string, ControlStylePatch>;
+  controls?: Record<string, ControlStylePatch>;
+  components?: Record<string, UiComponentMount>;
+  preset?: string;
+  registry?: ControlStyleState;
+  removed?: boolean;
+}
+// #end-controls-types
+type AppCommand = { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] };
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
@@ -1340,7 +1726,7 @@ type DockId = "left" | "center" | "right" | "bottom";
 /** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
 /** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes; `extensions` (installed ids) makes it a studio that turns them on while it is active, only when the person asks for one. */
-interface WorkspaceLayout { name?: string; extensions?: string[]; workspace?: { id: string; name: string; extensions?: string[] }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+interface WorkspaceLayout { name?: string; extensions?: readonly string[]; workspace?: { id: string; name: string; extensions?: readonly string[] }; docks: readonly { id: DockId; size?: number | null; panels: readonly { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
 type Keys = string | readonly string[];
 interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
 /** A panel control by its label or ref, the value to fill or select, the key to press. */

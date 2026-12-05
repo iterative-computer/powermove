@@ -13,8 +13,31 @@ import {
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
+export type ModTabFilter = "all" | "mods" | "forks" | "extensions";
+
+export interface InterfaceModItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  kind: "chrome" | "rail" | "tabs" | "timeline" | "status" | "preset";
+  enabled: boolean;
+  preview?: Record<string, Json>;
+}
+
+export interface InterfaceModsSnapshot {
+  revision: number;
+  activeName: string;
+  activeSubtitle: string;
+  hasMods: boolean;
+  accent: string;
+  windowBg: string;
+  panelBg: string;
+  flatChrome: boolean;
+  mods: readonly InterfaceModItem[];
+}
 
 const capabilities: Record<ExtensionCategory, string[]> = {
+  "Built-in Forks": [],
   Effects: ["effects", "transitions"],
   Panels: ["panels"],
   Appearance: ["themes"],
@@ -53,6 +76,8 @@ export interface Extension {
   enabled: boolean;
   about: string;
   includes: string[];
+  isFork?: boolean;
+  replaces?: string[];
   shortcuts: string[];
   files: string[];
   variables: Row[];
@@ -128,6 +153,7 @@ export interface Publication {
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
+  interfaceMods?: InterfaceModsSnapshot | null;
   speech: readonly SpeechModel[];
   /** The Models group's quiet line (a profile on the old default model). */
   speechNote?: string | null;
@@ -145,6 +171,7 @@ export type Action =
   | { type: "extensions.retry" }
   | { type: "extension.finder"; id: string }
   | { type: "store.open" }
+  | { type: "mod.toggle"; id: string; enabled: boolean }
   | {
       type: "speech";
       id: string;
@@ -204,10 +231,11 @@ export class SettingsModel {
   searching = false;
   matches = emptyMatches();
   extensionFilter: ExtensionFilter = "all";
+  modTab: ModTabFilter = "all";
   extensionTypeOptions: readonly ExtensionType[] = extensionTypes;
   extensionCounts: Record<ExtensionFilter, number> = { all: 0, enabled: 0, off: 0, attention: 0 };
-  private readonly openExtensionGroups = new Set<ExtensionCategory>();
-  private readonly closedSearchGroups = new Set<ExtensionCategory>();
+  private readonly openExtensionGroups = new Set<string>();
+  private readonly closedSearchGroups = new Set<string>();
   readonly pending = new Set<string>();
   /** A row's latest choice while it is saving, shown in its place. */
   private readonly chosen = new Map<string, Json>();
@@ -311,7 +339,8 @@ export class SettingsModel {
   }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
+      ((this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
+        !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {
@@ -320,6 +349,21 @@ export class SettingsModel {
     } else {
       this.openExtensionGroups.delete(category);
       this.closedSearchGroups.add(category);
+    }
+    this.changed();
+  }
+  interfaceModsGroupOpen() {
+    return this.openExtensionGroups.has("Interface Mods") ||
+      ((this.searchingExtensions || this.modTab === "mods") &&
+        !this.closedSearchGroups.has("Interface Mods"));
+  }
+  setInterfaceModsGroupOpen(open: boolean) {
+    if (open) {
+      this.openExtensionGroups.add("Interface Mods");
+      this.closedSearchGroups.delete("Interface Mods");
+    } else {
+      this.openExtensionGroups.delete("Interface Mods");
+      this.closedSearchGroups.add("Interface Mods");
     }
     this.changed();
   }
@@ -476,6 +520,12 @@ export class SettingsModel {
     );
     this.changed();
   }
+  setModTab(tab: ModTabFilter) {
+    if (this.modTab === tab) return;
+    this.closedSearchGroups.clear();
+    this.modTab = tab;
+    this.changed();
+  }
   filterExtensions(query: string, type: ExtensionType = this.extensionType) {
     if (query === this.extensionQuery && type === this.extensionType) return;
     if (query.trim() !== this.extensionQuery.trim() || type !== this.extensionType)
@@ -502,6 +552,13 @@ export class SettingsModel {
           .includes(query)
       ) {
         matches.sections.add("project");
+        matches.count++;
+      }
+    }
+    for (const mod of this.publication.interfaceMods?.mods ?? []) {
+      const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
+      if (!query || text.includes(query)) {
+        matches.sections.add("extensions");
         matches.count++;
       }
     }

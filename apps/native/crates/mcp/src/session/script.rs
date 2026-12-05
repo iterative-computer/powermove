@@ -125,6 +125,9 @@ pub(crate) struct FrameStore {
     next: u64,
     total_bytes: usize,
     frames: std::collections::HashMap<String, (Value, usize, u64)>,
+    pub(crate) staging: Option<ScriptStaging>,
+    pub(crate) flushed_to_kernel: bool,
+    pub(crate) script_committed: bool,
 }
 impl FrameStore {
     pub(crate) fn clear(&mut self) {
@@ -261,6 +264,105 @@ pub(crate) fn check_script_command(name: &str, args: &Value) -> Result<()> {
     )))
 }
 
+fn cached_script_input_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| script::spec()["inputSchema"].clone())
+}
+
+fn validate_script_args(args: &Value) -> Result<()> {
+    let Some(obj) = args.as_object() else {
+        return catalog::validate_schema(cached_script_input_schema(), args);
+    };
+    for (k, v) in obj {
+        let ok = match k.as_str() {
+            "script" => v
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 65536),
+            "types" => v.as_array().is_some_and(|a| {
+                !a.is_empty()
+                    && a.len() <= 8
+                    && a.iter()
+                        .all(|x| x.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 80))
+            }),
+            "timeoutSeconds" => v
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0.0 && (1.0..=1800.0).contains(&n)),
+            "label" => v.as_str().is_some_and(|s| s.len() <= 80),
+            "keepPartial" => v.is_boolean(),
+            _ => false,
+        };
+        if !ok {
+            return catalog::validate_schema(cached_script_input_schema(), args);
+        }
+    }
+    Ok(())
+}
+
+struct CachedScriptBundle {
+    key: (usize, usize, Option<String>),
+    registries:
+        Arc<std::collections::BTreeMap<String, Vec<pm_kernel::state::Registration>>>,
+    extensions: Arc<std::collections::BTreeMap<String, pm_kernel::state::ExtensionEntry>>,
+    registry: script::Registry,
+    declarations: String,
+    library: String,
+}
+
+fn script_bundle(
+    state: &pm_kernel::state::StateSnapshot,
+    project: Option<&str>,
+) -> Arc<CachedScriptBundle> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<Arc<CachedScriptBundle>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let reg_ptr = Arc::as_ptr(&state.registries) as usize;
+    let ext_ptr = Arc::as_ptr(&state.extensions) as usize;
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.iter().find(|entry| {
+            entry.key.0 == reg_ptr
+                && entry.key.1 == ext_ptr
+                && entry.key.2.as_deref() == project
+                && Arc::ptr_eq(&entry.registries, &state.registries)
+                && Arc::ptr_eq(&entry.extensions, &state.extensions)
+        })
+    {
+        return Arc::clone(hit);
+    }
+    let registry = script::registry(state, project);
+    let declarations = script::declarations(&registry);
+    let library = script::library(&registry);
+    let bundle = Arc::new(CachedScriptBundle {
+        key: (reg_ptr, ext_ptr, project.map(str::to_owned)),
+        registries: Arc::clone(&state.registries),
+        extensions: Arc::clone(&state.extensions),
+        registry,
+        declarations,
+        library,
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&bundle));
+    }
+    bundle
+}
+
+fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
+    static API_TOOLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let base = API_TOOLS.get_or_init(script::api_tools);
+    let mut tools: Vec<String> = base.iter().filter(|t| allowed(t)).cloned().collect();
+    tools.push(SHOW.to_owned());
+    tools.push(STATE.to_owned());
+    tools.push(RESULT.to_owned());
+    tools.push(UI.to_owned());
+    tools.push(crate::control_plane::CONTROL.to_owned());
+    tools.push(SKILLS.to_owned());
+    tools.push(PROGRESS.to_owned());
+    tools.push(CARD.to_owned());
+    tools
+}
+
 impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
@@ -288,16 +390,24 @@ impl McpSession {
         }
         let asset = args["assetId"].as_str()?;
         let project = self.active.as_ref()?.project.clone()?;
-        let document = self.host.lock().ok()?.read_document(&project).ok()?;
-        let fingerprint = document["assets"][asset]["fingerprint"]
-            .as_str()?
-            .to_owned();
+        let view = self.host.lock().ok()?.original_view(&project).ok()?;
+        let asset_node = view.snapshot.root()?.get("assets")?.get(asset)?;
+        let fingerprint = match asset_node.get("fingerprint")?.kind() {
+            pm_model::NodeKind::String(s) => s.as_str()?.to_owned(),
+            _ => return None,
+        };
         let mut args = args.clone();
         args.as_object_mut()?.remove("_waitMs");
         // Who says what as corrected on the media (pm.media.assignSpeaker)
         // is part of a transcription's answer (w262: a kept read went on
         // naming the old speakers after every correction).
-        let assigned = if name == "transcribe_media" { document["assets"][asset]["speakers"].to_string() } else { String::new() };
+        let assigned = if name == "transcribe_media" {
+            asset_node
+                .get("speakers")
+                .map_or_else(|| Value::Null.to_string(), |n| crate::json_value(&n.to_value()).to_string())
+        } else {
+            String::new()
+        };
         Some(format!("{name}\n{fingerprint}\n{assigned}\n{args}"))
     }
 
@@ -500,6 +610,28 @@ impl McpSession {
         }
     }
 
+    /// `pm.extensions.staging()`: active session staging paths.
+    pub(crate) fn script_extensions_staging(&self) -> Result<Value> {
+        let session = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Error::invalid("No MCP session is active."))?;
+        let workspace = session.workspace.as_ref();
+        let staging = session
+            .stage
+            .as_ref()
+            .map(|stage| stage.staging.clone())
+            .or_else(|| workspace.map(|root| root.join("extensions")));
+        let api_pack = workspace.map(|root| root.join("api"));
+        let artifacts = workspace.map(|root| root.join("artifacts"));
+        Ok(json!({
+            "workspace": workspace,
+            "stagingDirectory": staging,
+            "apiPackDirectory": api_pack,
+            "artifactsDirectory": artifacts,
+        }))
+    }
+
     /// `pm.ui`'s reads no tool answers, and `present`.
     pub(crate) fn script_ui_call(&mut self, args: &Value) -> Result<Value> {
         match args["op"].as_str() {
@@ -680,6 +812,13 @@ impl McpSession {
         name: &str,
         args: &Value,
     ) -> Result<std::result::Result<Value, Option<String>>> {
+        if !matches!(
+            name,
+            STATE | RESULT | SKILLS | "apply_commands" | "get_project_state" | "get_timeline" | "list_media"
+        ) && self.script_frames.lock().unwrap().staging.is_some()
+        {
+            self.flush_script_staging(None)?;
+        }
         if name == SHOW {
             return self.script_show(args).map(Ok);
         }
@@ -692,10 +831,17 @@ impl McpSession {
         if name == UI {
             return self.script_ui_call(args).map(Ok);
         }
+        if name == crate::control_plane::CONTROL {
+            if args["op"].as_str() == Some("extensions.staging") {
+                return self.script_extensions_staging().map(Ok);
+            }
+            return self.script_control_call(args).map(Ok);
+        }
         if name == SKILLS {
+            let host_profile = self.host.lock().ok().map(|h| h.profile.clone());
             if matches!(args["op"].as_str(), Some("house" | "saveHouse")) {
                 let project = self.active.as_ref().and_then(|a| a.project.clone());
-                return script_house_call(args, project.as_deref()).map(Ok);
+                return script_house_call(args, project.as_deref(), host_profile.as_deref()).map(Ok);
             }
             return script_skills_call(args).map(Ok);
         }
@@ -898,17 +1044,21 @@ impl McpSession {
         if self.closed {
             return Err(Error::invalid("This MCP connection is closed."));
         }
-        catalog::validate_schema(&script::spec()["inputSchema"], args)?;
-        let registry = self.script_registry();
+        validate_script_args(args)?;
         if let Some(types) = args["types"].as_array() {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
+            let project = self.active.as_ref().and_then(|s| s.project.as_deref());
+            let bundle = match self.host.lock() {
+                Ok(host) => script_bundle(&host.state(), project),
+                Err(_) => script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
+            };
             // Every topic found is answered; one not found says so beside
             // the others (w261: one unknown name failed the whole read).
             let (mut out, mut missing) = (vec![], vec![]);
             for name in types.iter().filter_map(Value::as_str) {
-                match script::topic(&registry, name) {
+                match script::topic(&bundle.registry, name) {
                     Ok(text) => out.push(text),
                     Err(why) => missing.push(why),
                 }
@@ -922,6 +1072,9 @@ impl McpSession {
             .as_str()
             .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
             .to_owned();
+        if self.active.is_none() && self.agent_token.is_some() {
+            self.auto_start_agent_session()?;
+        }
         // Check the session is active BEFORE starting the type-check worker.
         let session = self
             .active
@@ -934,11 +1087,16 @@ impl McpSession {
         let deadline = Instant::now() + wall;
         // Build the Stop predicate BEFORE type-checking so Stop and
         // `timeoutSeconds` cancel the checker in flight (Sol #1).
-        let grants = self
-            .host
-            .lock()
-            .ok()
-            .and_then(|host| host.agent_grants.clone());
+        let (bundle, grants) = match self.host.lock() {
+            Ok(host) => (
+                script_bundle(&host.state(), project.as_deref()),
+                host.agent_grants.clone(),
+            ),
+            Err(_) => (
+                script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
+                None,
+            ),
+        };
         let token = self.agent_token.clone();
         let halt_for_stop = halt.clone();
         let stop_check: pm_runtime_v8::StopCheck = Arc::new(move || {
@@ -953,7 +1111,7 @@ impl McpSession {
         let wrapped = format!("async function __main() {{{source}\n}}");
         let started = Instant::now();
         let found = pm_runtime_v8::type_check_with(
-            &script::declarations(&registry),
+            &bundle.declarations,
             &wrapped,
             wall,
             Some(stop_check.clone()),
@@ -971,21 +1129,32 @@ impl McpSession {
             .to_owned();
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
-        let mut interface = None;
-        let start = match &project {
+        self.script_ui = None;
+        {
+            let mut frames = self.script_frames.lock().unwrap();
+            frames.clear();
+            frames.staging = None;
+            frames.flushed_to_kernel = false;
+            frames.script_committed = false;
+        }
+        let (start, seen_comp, interface) = match &project {
             Some(id) => {
                 let mut host = Automation::fenced(&self.host, document)?;
-                if self.agent_token.is_none() {
-                    interface = Some(host.view(id)?.selection.layers().to_vec());
-                }
                 let view = host.view(id)?;
-                Some((
+                let iface = (self.agent_token.is_none())
+                    .then(|| view.selection.layers().to_vec());
+                let start = (
                     host.history_mark(id, self.writer)?,
                     view.revision,
                     view.snapshot.clone(),
-                ))
+                );
+                let seen = match &self.seen_comp {
+                    Some(seen) => Some(seen.clone()),
+                    None => crate::views::open_composition(&*host, id).ok(),
+                };
+                (Some(start), seen, iface)
             }
-            None => None,
+            None => (None, self.seen_comp.clone(), None),
         };
         self.script_focus = self.active.as_ref().map(|active| FocusMark {
             focus: active.focus.clone(),
@@ -1001,22 +1170,13 @@ impl McpSession {
                 "The script ran past its time limit during type-checking.",
             ));
         }
-        // A first script compares with the composition open as it starts.
-        let seen_comp = match (&self.seen_comp, &project) {
-            (Some(seen), _) => Some(seen.clone()),
-            (None, Some(id)) => {
-                crate::views::open_composition(&*Automation::fenced(&self.host, document)?, id).ok()
-            }
-            (None, None) => None,
-        };
         self.script_deadline = Some(deadline);
         self.script_halt = halt;
-        self.script_frames.lock().unwrap().clear();
         Ok(Plan::Run(Box::new(Script {
             source,
             api: ScriptApi {
-                library: script::library(&registry),
-                tools: script::script_tools(allowed),
+                library: bundle.library.clone(),
+                tools: cached_script_tools(allowed),
             },
             checked_ms,
             label,
@@ -1135,11 +1295,56 @@ impl McpSession {
         self.script_deadline = None;
         self.script_halt = None;
         self.script_frames.lock().unwrap().clear();
+        let before_ui = self.script_ui.take();
+        self.control_plane.sub_transactions.clear();
         let mut changed = false;
         let mut rolled_back = false;
         let mut rollback_blocked = false;
         let mut grouping = Grouping::None;
         let failed = run.failure.is_some();
+        let ui_changed = before_ui
+            .as_ref()
+            .is_some_and(|before| *before != self.capture_ui_snapshot());
+        let mut settled_comp: Option<(String, String)> = None;
+        let (flushed_before_settle, has_staging) = {
+            let mut frames = self.script_frames.lock().unwrap();
+            let flushed = std::mem::take(&mut frames.flushed_to_kernel);
+            let has = frames.staging.is_some();
+            (flushed, has)
+        };
+        let mut single_flush = false;
+        let label = format!("Agent · {}", script.label);
+        if failed && !script.keep_partial && !flushed_before_settle {
+            if let Some(staging) = self.script_frames.lock().unwrap().staging.take() {
+                if !staging.commands.is_empty() {
+                    rolled_back = true;
+                    self.script_shown.clear();
+                }
+                if let Some(mark) = self.script_focus.take()
+                    && let Some(session) = self.active.as_mut()
+                {
+                    session.focus = mark.focus;
+                    session.focus_comp = mark.focus_comp;
+                    session.comp_focus = mark.comp_focus;
+                    session.known_layers = mark.known_layers;
+                }
+            }
+        } else if has_staging {
+            let staged_base = self
+                .script_frames
+                .lock()
+                .unwrap()
+                .staging
+                .as_ref()
+                .map(|s| s.base_revision);
+            let flushed_changed = self.flush_script_staging(Some(&label))?;
+            if flushed_changed
+                && !flushed_before_settle
+                && staged_base == script.start.as_ref().map(|(_, before, _)| *before)
+            {
+                single_flush = true;
+            }
+        }
         let mut unchanged_step = false;
         if let (Some(id), Some((mark, before, before_doc))) = (&script.project, script.start) {
             let mut host = Automation::fenced(&self.host, script.document)?;
@@ -1157,19 +1362,31 @@ impl McpSession {
                 unchanged_step = same == Some(true);
             }
             if changed {
-                let label = format!("Agent · {}", script.label);
-                // `None` when the mark left the history (it is full) or the
-                // person undid or is mid-drag; a step named "(cont.)" on top
-                // means another edit split the script's changes.
-                let squashed = host.squash_segments(id, &mark, &label).ok().flatten();
-                grouping = match (squashed, host.undo_label(id)?) {
-                    (None, _) => Grouping::None,
-                    (Some(_), Some(top)) if top == label => Grouping::One,
-                    (Some(_), Some(top)) if top == format!("{label} (cont.)") => Grouping::Split,
-                    (Some(_), _) => Grouping::Under,
-                };
-                drop(host);
+                if single_flush && !failed {
+                    grouping = Grouping::One;
+                } else {
+                    // Try O(1) contiguous squash first; fall back to segment-preserving
+                    // squash only when a foreign edit or drag interleaved.
+                    let squashed_fast = host.squash(id, &mark, &label).ok().flatten().is_some();
+                    grouping = if squashed_fast {
+                        Grouping::One
+                    } else if host
+                        .squash_segments(id, &mark, &label)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        match host.undo_label(id)? {
+                            Some(top) if top == label => Grouping::One,
+                            Some(top) if top == format!("{label} (cont.)") => Grouping::Split,
+                            _ => Grouping::Under,
+                        }
+                    } else {
+                        Grouping::None
+                    };
+                }
                 if failed && !script.keep_partial {
+                    drop(host);
                     if grouping == Grouping::One
                         && self
                             .undo_script_step(
@@ -1182,25 +1399,50 @@ impl McpSession {
                     {
                         changed = false;
                         rolled_back = true;
+                        self.script_shown.clear();
                     } else {
                         rollback_blocked = true;
                     }
-                } else if unchanged_step
-                    && grouping == Grouping::One
-                    && self
+                } else if unchanged_step && grouping == Grouping::One {
+                    drop(host);
+                    if self
                         .undo_unchanged_step(id, script.document, script.before_tx_changed)
                         .unwrap_or(false)
-                {
-                    changed = false;
-                } else if !script.had_transaction
-                    && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
-                {
-                    tx.label = script.label.clone();
+                    {
+                        changed = false;
+                    } else if !script.had_transaction
+                        && let Some(tx) =
+                            self.active.as_mut().and_then(|s| s.transaction.as_mut())
+                    {
+                        tx.label = script.label.clone();
+                    }
+                } else {
+                    settled_comp = crate::views::open_composition(&*host, id).ok();
+                    if !script.had_transaction
+                        && let Some(tx) =
+                            self.active.as_mut().and_then(|s| s.transaction.as_mut())
+                    {
+                        tx.label = script.label.clone();
+                    }
                 }
+            } else {
+                settled_comp = crate::views::open_composition(&*host, id).ok();
             }
         }
         if failed && !script.keep_partial && !changed {
             self.script_state = script.before_state;
+        }
+        if failed && !script.keep_partial && ui_changed {
+            if let Some(before) = before_ui {
+                if self.restore_ui_snapshot(&before).is_ok() {
+                    rolled_back = true;
+                } else {
+                    rollback_blocked = true;
+                }
+            }
+        }
+        if !failed && ui_changed {
+            changed = true;
         }
         let mut result = outcome(
             run,
@@ -1262,8 +1504,13 @@ impl McpSession {
         // The person opened another composition since the last read, or
         // while the script ran: the result says so, once.
         if let Some(id) = &script.project {
-            let host = Automation::fenced(&self.host, script.document)?;
-            let now = crate::views::open_composition(&*host, id)?;
+            let now = match settled_comp {
+                Some(now) => now,
+                None => {
+                    let host = Automation::fenced(&self.host, script.document)?;
+                    crate::views::open_composition(&*host, id)?
+                }
+            };
             if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
             {
                 result["compositionChanged"] = changed;
@@ -1315,6 +1562,7 @@ pub(crate) enum Plan {
 /// The agent's focus before a script (its private selection, per
 /// composition, the layers it has seen, and the editor's selection for a
 /// client without a run of its own), put back when the script rolls back.
+#[derive(Clone)]
 pub(crate) struct FocusMark {
     focus: Vec<String>,
     focus_comp: Option<String>,
@@ -3819,13 +4067,27 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
 
 /// `pm.presets.saved` / `pm.presets.save`: house styles kept in the
 /// profile, the open project's beside the person's.
-fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
+fn script_house_call(
+    args: &Value,
+    project: Option<&str>,
+    host_profile: Option<&std::path::Path>,
+) -> Result<Value> {
     use pm_agents::skills;
     let kind = args["kind"].as_str().unwrap_or("caption");
     match args["op"].as_str() {
         Some("house") => {
-            let user = skills::house(kind, None).map(|(s, _)| s);
-            let project_style = project.and_then(|p| skills::house(kind, Some(p))).filter(|(_, w)| *w == "project").map(|(s, _)| s);
+            let user = match host_profile {
+                Some(p) => skills::house_in(p, kind, None),
+                None => skills::house(kind, None),
+            }
+            .map(|(s, _)| s);
+            let project_style = project
+                .and_then(|id| match host_profile {
+                    Some(p) => skills::house_in(p, kind, Some(id)),
+                    None => skills::house(kind, Some(id)),
+                })
+                .filter(|(_, w)| *w == "project")
+                .map(|(s, _)| s);
             let uses = if project_style.is_some() { json!("project") } else if user.is_some() { json!("user") } else { Value::Null };
             Ok(json!({"kind": kind, "project": project_style, "user": user, "uses": uses}))
         }
@@ -3837,7 +4099,11 @@ fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
                 other => return Err(Error::invalid(format!("scope is \"project\" or \"user\", not \"{other}\"."))),
             };
             let style = args.get("style").filter(|s| !s.is_null());
-            skills::save_house(kind, project, style).map_err(|e| Error::invalid(e.to_string()))?;
+            match host_profile {
+                Some(p) => skills::save_house_in(p, kind, project, style),
+                None => skills::save_house(kind, project, style),
+            }
+            .map_err(|e| Error::invalid(e.to_string()))?;
             Ok(json!({"kind": kind, "scope": scope, "style": style.cloned().unwrap_or(Value::Null)}))
         }
         _ => Err(Error::invalid("pm.presets: use saved or save.")),

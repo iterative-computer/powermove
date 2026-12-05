@@ -2,6 +2,7 @@
 use crate::{
     Access, Effects, Event, RunResult,
     approvals::{Approvals, question_card},
+    continuation_guard::{self, ToolEffect, TurnGuardInput},
     protocol::{initialize, method_is, normalized_type},
     text,
 };
@@ -150,8 +151,11 @@ struct Turn {
     final_text: String,
     streamed: BTreeSet<String>,
     reply_streams: BTreeMap<String, ReplyStream>,
+    last_answer_item: Option<String>,
+    answer_ended: bool,
     unscoped: bool,
     question_messages: BTreeSet<String>,
+    asked_question_in_turn: bool,
     questions: BTreeMap<String, Value>,
     question_order: VecDeque<String>,
     queued: VecDeque<Value>,
@@ -159,6 +163,12 @@ struct Turn {
     reconnecting: bool,
     cancelled: bool,
     reported: bool,
+    auto_continuations: u8,
+    total_auto_continuations: u8,
+    wrote_in_turn: bool,
+    wrote_any_turn: bool,
+    delegated_in_turn: bool,
+    unverified_ui_mod: bool,
     deadline: u64,
 }
 /// A sandbox-escape request held for the user's decision.
@@ -237,8 +247,11 @@ impl Client {
                 final_text: String::new(),
                 streamed: BTreeSet::new(),
                 reply_streams: BTreeMap::new(),
+                last_answer_item: None,
+                answer_ended: false,
                 unscoped: false,
                 question_messages: BTreeSet::new(),
+                asked_question_in_turn: false,
                 questions: BTreeMap::new(),
                 question_order: VecDeque::new(),
                 queued: VecDeque::new(),
@@ -246,6 +259,12 @@ impl Client {
                 reconnecting: false,
                 cancelled: false,
                 reported: false,
+                auto_continuations: 0,
+                total_auto_continuations: 0,
+                wrote_in_turn: false,
+                wrote_any_turn: false,
+                delegated_in_turn: false,
+                unverified_ui_mod: false,
                 deadline: now.saturating_add(3_600_000),
             },
         );
@@ -287,8 +306,22 @@ impl Client {
         json!(input)
     }
     fn start_turn(&mut self, id: &str, now: u64, e: &mut Effects) {
+        let (prompt, images) = {
+            let t = &self.turns[id];
+            (t.run.prompt.clone(), t.run.image_paths.clone())
+        };
+        self.start_turn_with(id, &prompt, &images, now, e);
+    }
+    fn start_turn_with(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        images: &[String],
+        now: u64,
+        e: &mut Effects,
+    ) {
         let t = &self.turns[id];
-        let mut p = json!({"threadId":t.thread,"input":Self::input(&t.run.prompt,&t.run.image_paths),"cwd":t.run.cwd,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"}});
+        let mut p = json!({"threadId":t.thread,"input":Self::input(prompt, images),"cwd":t.run.cwd,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"}});
         if let Some(project) = &t.run.project {
             p["approvalPolicy"] = json!(project.approval_policy());
             p["approvalsReviewer"] = json!(project.reviewer());
@@ -323,6 +356,9 @@ impl Client {
         if t.cancelled {
             return Err("The Codex run was cancelled.".into());
         }
+        t.auto_continuations = 0;
+        t.asked_question_in_turn = false;
+        t.unverified_ui_mod = false;
         let input = Self::input(prompt, images);
         let mut e = Effects::default();
         if t.turn.is_none() {
@@ -577,7 +613,7 @@ impl Client {
             }
             return e;
         }
-        self.notification(&msg, &mut e);
+        self.notification(&msg, now, &mut e);
         e
     }
     fn find(&self, p: &Value) -> Option<String> {
@@ -668,7 +704,7 @@ impl Client {
             question_card(&item, title, &detail, &clip(&p["reason"], 600)),
         );
     }
-    fn notification(&mut self, msg: &Value, e: &mut Effects) {
+    fn notification(&mut self, msg: &Value, now: u64, e: &mut Effects) {
         let m = msg["method"].as_str().unwrap_or("");
         let p = &msg["params"];
         if method_is(m, "warning") {
@@ -771,9 +807,19 @@ impl Client {
             if let Some(delta) = p["delta"].as_str() {
                 let prose = t.reply_streams.entry(item.clone()).or_default().push(delta);
                 if !prose.is_empty() {
+                    if t.answer_ended
+                        || (!item.is_empty()
+                            && t.last_answer_item
+                                .as_ref()
+                                .is_some_and(|prev| !prev.is_empty() && prev != &item))
+                    {
+                        e.trace(&id, json!({"kind":"answer-end"}));
+                        t.answer_ended = false;
+                    }
                     if item.is_empty() {
                         t.unscoped = true;
                     } else {
+                        t.last_answer_item = Some(item.clone());
                         t.streamed.insert(item);
                     }
                     e.trace(&id, json!({"kind":"answer","text":prose}));
@@ -810,6 +856,7 @@ impl Client {
                 let questions = message_questions(&iid, &item["questions"]);
                 if !questions.is_empty() {
                     if t.question_messages.insert(iid.clone()) {
+                        t.asked_question_in_turn = true;
                         e.trace(&id,json!({"kind":"question","itemId":iid,"questions":questions,"transport":"message","blocking":false}));
                     }
                     return;
@@ -822,17 +869,88 @@ impl Client {
                     if !t.unscoped && !t.streamed.contains(&iid) {
                         let prose = crate::launch::reply_text(&text(item, "text"));
                         if !prose.is_empty() {
+                            if t.answer_ended
+                                || (!iid.is_empty()
+                                    && t.last_answer_item
+                                        .as_ref()
+                                        .is_some_and(|prev| !prev.is_empty() && prev != &iid))
+                            {
+                                e.trace(&id, json!({"kind":"answer-end"}));
+                            }
+                            if !iid.is_empty() {
+                                t.last_answer_item = Some(iid.clone());
+                            }
                             e.trace(&id, json!({"kind":"answer","text":prose}));
                         }
                     }
+                    t.answer_ended = true;
                 }
-            } else if let Some(trace) = tool_trace(item, method_is(m, "item/completed")) {
-                e.trace(&id, trace);
+            } else {
+                if method_is(m, "item/completed") {
+                    match continuation_guard::classify_codex_item(item) {
+                        ToolEffect::ReadOnly => {}
+                        ToolEffect::Write => {
+                            t.wrote_in_turn = true;
+                            t.wrote_any_turn = true;
+                        }
+                        ToolEffect::UiWrite => {
+                            t.wrote_in_turn = true;
+                            t.wrote_any_turn = true;
+                            t.unverified_ui_mod = true;
+                        }
+                        ToolEffect::CapturePanel => {
+                            t.unverified_ui_mod = false;
+                        }
+                        ToolEffect::Delegation => {
+                            t.delegated_in_turn = true;
+                        }
+                    }
+                }
+                if let Some(trace) = tool_trace(item, method_is(m, "item/completed")) {
+                    e.trace(&id, trace);
+                }
             }
             return;
         }
         if method_is(m, "turn/completed") {
             crate::stats::turn_completed(&id);
+            if p["turn"]["status"].as_str() == Some("completed") {
+                let brief = continuation_guard::user_brief(&t.run.prompt);
+                if let Some(cont) = continuation_guard::evaluate(&TurnGuardInput {
+                    enabled: t.run.project.is_some(),
+                    cancelled: t.cancelled,
+                    reported: t.reported,
+                    has_open_questions: !t.questions.is_empty()
+                        || !t.approvals.is_empty()
+                        || t.asked_question_in_turn,
+                    auto_continuations: t.auto_continuations,
+                    total_auto_continuations: t.total_auto_continuations,
+                    brief,
+                    reply: &t.final_text,
+                    wrote_in_turn: t.wrote_in_turn,
+                    wrote_any_turn: t.wrote_any_turn,
+                    delegated_in_turn: t.delegated_in_turn,
+                    unverified_ui_mod: t.unverified_ui_mod,
+                    use_aero_tools: false,
+                }) {
+                    t.auto_continuations += 1;
+                    t.total_auto_continuations += 1;
+                    t.wrote_in_turn = false;
+                    t.delegated_in_turn = false;
+                    t.asked_question_in_turn = false;
+                    t.turn = None;
+                    t.answer_ended =
+                        t.answer_ended || !t.streamed.is_empty() || t.last_answer_item.is_some();
+                    t.final_text.clear();
+                    t.streamed.clear();
+                    t.reply_streams.clear();
+                    t.last_answer_item = None;
+                    t.unscoped = false;
+                    e.progress(&id, cont.progress());
+                    self.start_turn_with(&id, cont.prompt(false), &[], now, e);
+                    return;
+                }
+            }
             let result = match p["turn"]["status"].as_str() {
                 Some("completed") => RunResult::success(
                     t.final_text.clone(),
@@ -1130,4 +1248,399 @@ fn a_failed_command_keeps_what_it_printed_and_its_exit_code() {
     let end = tool_trace(&silent, true).unwrap();
     assert_eq!(end["output"], "failed");
     assert_eq!(end["exitCode"], 2);
+}
+
+#[cfg(test)]
+#[test]
+fn distinct_agent_messages_emit_answer_end_boundary() {
+    let mut c = Client::default();
+    let _ = c.run(
+        Run {
+            id: "r1".into(),
+            cwd: "/tmp".into(),
+            prompt: "hi".into(),
+            model: None,
+            reasoning_effort: None,
+            schema: None,
+            image_paths: vec![],
+            config: empty_config(),
+            resume_thread: None,
+            project: None,
+        },
+        0,
+    );
+    let _ = c.receive(json!({"id": 1, "result": {}}), 1);
+    let _ = c.receive(json!({"id": 2, "result": {"thread": {"id": "t1"}}}), 2);
+    let _ = c.receive(json!({"id": 3, "result": {"turn": {"id": "u1"}}}), 3);
+    let first = c.receive(
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"m1","delta":"Applied the change."}}),
+        4,
+    );
+    assert!(matches!(
+        first.events.as_slice(),
+        [Event::Trace { value, .. }] if value == &json!({"kind":"answer","text":"Applied the change."})
+    ));
+    let _ = c.receive(
+        json!({"method":"item/completed","params":{"threadId":"t1","turnId":"u1","item":{"id":"m1","type":"agentMessage","text":"Applied the change."}}}),
+        5,
+    );
+    let second = c.receive(
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"m2","delta":"I'll check now."}}),
+        6,
+    );
+    let traces: Vec<Value> = second
+        .events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Trace { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        traces,
+        vec![
+            json!({"kind":"answer-end"}),
+            json!({"kind":"answer","text":"I'll check now."}),
+        ]
+    );
+}
+
+#[cfg(test)]
+mod continuation_guard_tests {
+    use super::*;
+
+    fn start_client(prompt: &str, project: Option<Project>) -> Client {
+        let mut c = Client::default();
+        let _ = c.run(
+            Run {
+                id: "r1".into(),
+                cwd: "/tmp".into(),
+                prompt: prompt.into(),
+                model: None,
+                reasoning_effort: None,
+                schema: None,
+                image_paths: vec![],
+                config: empty_config(),
+                resume_thread: None,
+                project,
+            },
+            0,
+        );
+        let _ = c.receive(json!({"id": 1, "result": {}}), 1);
+        let _ = c.receive(json!({"id": 2, "result": {"thread": {"id": "t1"}}}), 2);
+        let _ = c.receive(json!({"id": 3, "result": {"turn": {"id": "u1"}}}), 3);
+        c
+    }
+
+    fn project_access() -> Option<Project> {
+        Some(Project {
+            access: Access::Project,
+            supervised: false,
+        })
+    }
+
+    fn complete_turn(c: &mut Client, turn_id: &str, reply: &str, now: u64) -> Effects {
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": turn_id,
+                    "item": {"id": format!("msg-{turn_id}"), "type": "agentMessage", "text": reply}
+                }
+            }),
+            now,
+        );
+        c.receive(
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turn": {"id": turn_id, "status": "completed"}
+                }
+            }),
+            now + 1,
+        )
+    }
+
+    fn has_completed(e: &Effects) -> bool {
+        e.events.iter().any(|ev| matches!(ev, Event::Completed { .. }))
+    }
+
+    fn continuation_turn_start(e: &Effects) -> Option<(u64, String)> {
+        e.outgoing.iter().find_map(|msg| {
+            (msg["method"] == "turn/start").then(|| {
+                (
+                    msg["id"].as_u64().unwrap(),
+                    msg["params"]["input"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            })
+        })
+    }
+
+    #[test]
+    fn case_a_announced_plan_with_zero_writes_continues_and_caps_at_2() {
+        let mut c = start_client(
+            "INSTR\n\nUSER REQUEST\nMake the editor look like After Effects",
+            project_access(),
+        );
+        // Read-only inspection only -> still 0 writes.
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "call-1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__get_panel_layout",
+                        "status": "completed",
+                        "arguments": {}
+                    }
+                }
+            }),
+            4,
+        );
+
+        let e1 = complete_turn(
+            &mut c,
+            "u1",
+            "I'll apply the After Effects workspace preset and restyle the theme tokens.",
+            5,
+        );
+        assert!(!has_completed(&e1));
+        assert!(e1.events.iter().any(|ev| matches!(ev, Event::Progress { .. })));
+        let (rpc1, prompt1) = continuation_turn_start(&e1).expect("first continuation turn/start");
+        assert!(prompt1.contains("execute all requested edits now"));
+        let _ = c.receive(json!({"id": rpc1, "result": {"turn": {"id": "u2"}}}), 7);
+
+        let e2 = complete_turn(&mut c, "u2", "Here's the plan:\nStep 1: Update theme.", 8);
+        assert!(!has_completed(&e2));
+        let (rpc2, _) = continuation_turn_start(&e2).expect("second continuation turn/start");
+        let _ = c.receive(json!({"id": rpc2, "result": {"turn": {"id": "u3"}}}), 10);
+
+        // 3rd attempt hits MAX_AUTO_CONTINUATIONS = 2 and finishes normally.
+        let e3 = complete_turn(&mut c, "u3", "I'll do it next.", 11);
+        assert!(has_completed(&e3));
+        assert!(continuation_turn_start(&e3).is_none());
+    }
+
+    #[test]
+    fn case_a_does_not_fire_on_pure_question_or_host_verification_or_delegation_or_editor_access() {
+        // 1. Pure question
+        let mut q = start_client(
+            "INSTR\n\nUSER REQUEST\nWhat is currently in the timeline?",
+            project_access(),
+        );
+        let eq = complete_turn(&mut q, "u1", "I'll check the timeline first.", 4);
+        assert!(has_completed(&eq));
+
+        // 2. Host final verification follow-up
+        let mut hv = start_client(
+            "HOST FINAL VERIFICATION (automated check)\nCheck everything.",
+            project_access(),
+        );
+        let ehv = complete_turn(&mut hv, "u1", "I'll inspect the frames now.", 4);
+        assert!(has_completed(&ehv));
+
+        // 3. Delegation in turn
+        let mut del = start_client("Make the editor look like DaVinci Resolve", project_access());
+        let _ = del.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "d1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__delegate_task",
+                        "status": "completed",
+                        "arguments": {"task": "Inspect theme"}
+                    }
+                }
+            }),
+            4,
+        );
+        let edel = complete_turn(&mut del, "u1", "I'll wait for the subagent results.", 5);
+        assert!(has_completed(&edel));
+
+        // 4. Editor access (project == None)
+        let mut ed = start_client("Make the editor look like After Effects", None);
+        let eed = complete_turn(&mut ed, "u1", "I'll outline the steps to restyle it.", 4);
+        assert!(has_completed(&eed));
+    }
+
+    #[test]
+    fn case_b_unverified_ui_mod_continues_until_capture_panel() {
+        let mut c = start_client("Style the workspace like After Effects", project_access());
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "s1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__run_script",
+                        "status": "completed",
+                        "arguments": {"script": "await pm.theme.patch({ accent: '#3d7eff' });"},
+                        "result": {"content": [{"type": "text", "text": "{\"ok\":true,\"changed\":true}"}]}
+                    }
+                }
+            }),
+            4,
+        );
+        let e1 = complete_turn(&mut c, "u1", "Updated the accent color.", 5);
+        assert!(!has_completed(&e1));
+        let (rpc1, prompt1) = continuation_turn_start(&e1).expect("Case B continuation");
+        assert!(prompt1.contains("capture_panel"));
+        let _ = c.receive(json!({"id": rpc1, "result": {"turn": {"id": "u2"}}}), 7);
+
+        // Now visually verify via capture_panel("window")
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u2",
+                    "item": {
+                        "id": "cap1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__capture_panel",
+                        "status": "completed",
+                        "arguments": {"panelId": "window"}
+                    }
+                }
+            }),
+            8,
+        );
+        let e2 = complete_turn(&mut c, "u2", "Verified the live editor window.", 9);
+        assert!(has_completed(&e2));
+    }
+
+    #[test]
+    fn case_b_retriggers_if_ui_edited_again_after_capture_panel_and_caps_at_2() {
+        let mut c = start_client("Style the workspace", project_access());
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "uimod-1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__set_panel_layout",
+                        "status": "completed",
+                        "arguments": {"name": "Custom"}
+                    }
+                }
+            }),
+            4,
+        );
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "cap-1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__capture_panel",
+                        "status": "completed",
+                        "arguments": {"panelId": "window"}
+                    }
+                }
+            }),
+            5,
+        );
+        // Edit UI again AFTER capture_panel -> unverified_ui_mod becomes true again.
+        let _ = c.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "uimod-2",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__run_script",
+                        "status": "completed",
+                        "arguments": {"script": "await pm.chrome.toolbar.set({ height: 40 });"},
+                        "result": {"content": [{"type": "text", "text": "{\"ok\":true,\"changed\":true}"}]}
+                    }
+                }
+            }),
+            6,
+        );
+        let e1 = complete_turn(&mut c, "u1", "Adjusted toolbar.", 7);
+        assert!(!has_completed(&e1));
+        let (rpc1, _) = continuation_turn_start(&e1).expect("1st continuation");
+        let _ = c.receive(json!({"id": rpc1, "result": {"turn": {"id": "u2"}}}), 9);
+
+        let e2 = complete_turn(&mut c, "u2", "Still didn't capture.", 10);
+        assert!(!has_completed(&e2));
+        let (rpc2, _) = continuation_turn_start(&e2).expect("2nd continuation");
+        let _ = c.receive(json!({"id": rpc2, "result": {"turn": {"id": "u3"}}}), 12);
+
+        // 3rd completion is capped at MAX_AUTO_CONTINUATIONS = 2.
+        let e3 = complete_turn(&mut c, "u3", "Done.", 13);
+        assert!(has_completed(&e3));
+    }
+
+    #[test]
+    fn case_b_does_not_fire_on_composition_only_script_or_failed_ui_call() {
+        // Composition-only script -> Write, not UiWrite.
+        let mut comp = start_client("Add a title layer", project_access());
+        let _ = comp.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "s1",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__run_script",
+                        "status": "completed",
+                        "arguments": {"script": "await pm.layers.add({ type: 'text', text: 'Hi' });"},
+                        "result": {"content": [{"type": "text", "text": "{\"ok\":true,\"changed\":true}"}]}
+                    }
+                }
+            }),
+            4,
+        );
+        let ec = complete_turn(&mut comp, "u1", "Added the title layer.", 5);
+        assert!(has_completed(&ec));
+
+        // Failed UI call -> ReadOnly, does not trigger Case B (and with reply that doesn't announce plan, finishes).
+        let mut failed = start_client("Patch the theme", project_access());
+        let _ = failed.receive(
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "u1",
+                    "item": {
+                        "id": "s2",
+                        "type": "mcpToolCall",
+                        "tool": "mcp__powermove__run_script",
+                        "status": "failed",
+                        "arguments": {"script": "await pm.theme.patch({ accent: '#000' });"},
+                        "result": {"content": [{"type": "text", "text": "{\"ok\":false,\"changed\":false}"}], "isError": true}
+                    }
+                }
+            }),
+            4,
+        );
+        let ef = complete_turn(&mut failed, "u1", "Could not apply the theme patch.", 5);
+        assert!(has_completed(&ef));
+    }
 }

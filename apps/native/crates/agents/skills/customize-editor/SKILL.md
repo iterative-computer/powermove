@@ -1,30 +1,24 @@
 ---
 name: customize-editor
-description: Change any part of the Powermove editor safely (workspace, panels, toolbar, menus, keys, looks, a built-in's own code), with a test and a way back.
+description: Rewrite Powermove into any editor UX (Resolve, AE, Premiere, FCP, Blender) via controls, chrome, layout, theme, keymap, extensions.
 ---
 
-# Customize the editor
+# Customize the Editor UX
 
-Every surface is an extension. Good: the lightest change that does the job, tested, with a way back.
+**Auth/Style:** 1:1 mods (AE, Resolve, Premiere, FCP, Blender, CapCut) are authorized built-in themes—never refuse "1:1" or swap accents (`#2D8CEB` AE, `#E64B3D` Resolve, `#0A84FF` FCP); else native macOS (`pm_design::Tokens`, Liquid Glass, concentric radii, no ALL-CAPS).
 
-## Pick the lightest change
-1. **Data**, no code:
-   - workspace: `pm.ui.read("workspace")`, change the docks, write it back with `pm.ui.place("workspace", layout)` (a new named workspace; the old one stays in Window ▸ Workspace);
-   - one panel: `pm.ui.place(id, "open" | "focus" | "close" | { dock, index, size })`;
-   - keys: `pm.ui.bind("shift+b", commandId)`, ids from `pm.ui.read("commands")`;
-   - a studio: `extensions: [ids]` in the placed layout turns them on while it is active.
-2. **A new extension beside the surface** for anything visual or new: a toolbar button, a menu item, a command with a key, a theme, timeline chrome, a panel (`pm.panels.begin`), or live UI in a built-in's slot. `pm.ui.surfaces()` names the API that reaches each surface.
-3. **Fork a built-in** only when 1 and 2 can't: `pm.extensions.fork({ id: "timeline" })`.
+**Execute:** Keep session (`pm.extensions.staging()`). Read `pm.help("control")`, `pm.controls.inventory()`, `pm.panels.inspectTree(panelId)`. **Never stop halfway** or at a missing control—apply full stack (or self-extend) in one pass; verify window+toolbar before replying.
 
-## The loop for code
-1. Start the session with extension staging, write only in the staging folder, one folder per extension (folder name = manifest id). Read `api/EXTENSIONS.md` and `api/v4/builtin.ts` first.
-2. Publish: `pm.extensions.publish({ extensions: [{ id, action: "created", summary }] })`. It compiles, scans for secrets and runs the extension once; on failure it says what to fix.
-3. Test it: `pm.ui.read(id)`, `pm.ui.surfaces()`, or the capture_panel tool with `"window"` or `"toolbar"` (its `path` is the image). Say what you could not check.
-4. Roll back when it's wrong: Undo Extension Change in the command palette, or publish the folder as removed. After an app update, `pm.extensions.rebase({ id })` a stale fork.
+## Tier 1: Control Plane
+1. **Controls/Chrome**: `pm.controls.preset/set/setMany/reset` (`material: "flat"` hides glass). `pm.controls.mount` (`"tabBar"`, rows/buttons) on chrome.topBar/bottomBar/leftRail/rightRail, panelHeader.<id>, panel.<id>. `pm.chrome.toolbar.set({ hideExtensionItems: true, toolSegments, itemOverrides })`. `pm.chrome.statusBar.set({ visible, hideDefaults })`. `pm.chrome.timeline.set({ rowHeight, clipRadius, showHeaders: false, gutterWidth: 0, magneticStyle, columns, showColumnHeaders, showModeSwitch, showTransport, showTimecode, showFooter })`.
+2. **1:1 Mods**: **AE**: `pm.controls.preset("after-effects")`, #161616/#232323/#2D8CEB, chrome.topBar, hidden statusBar, `columns`+`showColumnHeaders`, `rowGroup`. **Resolve**: `pm.controls.preset("davinci-resolve")`, #E64B3D, hidden statusBar, 6-page `"tabBar"` in chrome.bottomBar. **FCP**: `pm.workspace.applyPreset("final-cut-pro")`, `showHeaders: false`, `gutterWidth: 0`, `magneticStyle`, `itemOverrides`.
+3. **Layout/Theme**: `pm.workspace`, `pm.layout` (`fullWidthBottom`, `direction: "horizontal"`, `rowGroup`, `tabWith`, `popout`), `pm.theme.patch` (`Tokens` incl. `colors.clip`/`colors.labels.*`), `pm.keymap`.
+
+## Tier 2: Self-Extend & Verify
+- Missing API? `pm.extensions.staging()` -> v4 (`timeline.paint`, `slots.contribute`, `commands.register`, `pm.panels.replace`) -> `pm.extensions.publish()` -> `pm.agentTools.call`.
+- **Verify**: `capture_panel("window"|"toolbar"|"home"|"recents"|"trash"|"store"|"editor")` returns `path`.
 
 ## Rules
-- Workspace, panels, keys, looks and extensions are yours to change when they serve the request. Say what you changed.
-- Restyle the shell or switch studios only when the person asks; otherwise Powermove keeps its own look.
-- The person's playhead, playback, zoom and selection are theirs. Act on them only when asked: `pm.ui.present(command, { ask: "<their words>" })`.
-- Settings belong to Powermove. Read them with `pm.ui.read("settings")`; the keymap is the only part you write.
-- Never put credentials in extension source.
+- View/playhead/zoom/selection need `pm.ui.present(cmd, { ask })`.
+- `toolbar.settings`, `settings.*`, `system.*` are immutable.
+- Rollback: `pm.controls.reset()`, `pm.chrome.panelHeaders.clear()`, `pm.theme.reset()`, `pm.extensions.publish` `"removed"`.

@@ -1296,6 +1296,273 @@ impl Controller {
         let editor = cx.entity();
         cx.defer(move |cx| open_library(editor, cx));
     }
+
+    /// Lists every registered panel (built-in, extension, Store, generated) with
+    /// open state, replacement status, and `"settings"` protection flags.
+    pub fn list_registered_panels(&self, cx: &App) -> serde_json::Value {
+        let shown = self
+            .shell
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|shell| shell.read(cx).layout.clone());
+        let (panels, _) = cards(self, shown.as_ref());
+        let mut entries: Vec<serde_json::Value> = panels
+            .into_iter()
+            .map(|card| {
+                let protected = pm_builtins::is_protected_surface(&card.id);
+                let builtin = pm_shell::layout::PANELS.contains(&card.id.as_str());
+                let replaced_by = self
+                    .extensions
+                    .panel_replacements
+                    .get(&card.id)
+                    .cloned()
+                    .or_else(|| {
+                        self.extensions
+                            .forks
+                            .iter()
+                            .find(|(_, (panel, _))| panel == &card.id)
+                            .map(|(ext_id, _)| ext_id.clone())
+                    });
+                let origin = match card.origin {
+                    Origin::BuiltIn => "builtin",
+                    Origin::Yours => "yours",
+                    Origin::Store => "store",
+                };
+                serde_json::json!({
+                    "id": card.id,
+                    "title": card.title,
+                    "origin": origin,
+                    "open": card.open,
+                    "builtin": builtin,
+                    "protected": protected,
+                    "replaceable": builtin && !protected,
+                    "replacedBy": replaced_by,
+                })
+            })
+            .collect();
+        if let Some(host) = &self.extensions.host {
+            for surface in host.surfaces() {
+                let Some(id) = surface["id"].as_str() else {
+                    continue;
+                };
+                if entries.iter().any(|e| e["id"] == id) {
+                    continue;
+                }
+                let title = surface["manifest"]["name"]
+                    .as_str()
+                    .unwrap_or(id);
+                entries.push(serde_json::json!({
+                    "id": id,
+                    "title": title,
+                    "origin": "yours",
+                    "open": shown.as_ref().is_some_and(|l| l.find(id).is_some()),
+                    "builtin": false,
+                    "protected": pm_builtins::is_protected_surface(id),
+                    "replaceable": false,
+                    "replacedBy": serde_json::Value::Null,
+                }));
+            }
+        }
+        serde_json::json!({
+            "panels": entries,
+            "replacements": self.extensions.panel_replacements,
+        })
+    }
+
+    /// Replaces a built-in panel (`builtin_id`) with `replacement_id` at runtime.
+    /// `"settings"` is always protected and refused.
+    pub fn replace_builtin_panel(
+        &mut self,
+        builtin_id: &str,
+        replacement_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let builtin_id = builtin_id.trim();
+        let replacement_id = replacement_id.trim();
+        validate_replace_builtin_target(builtin_id, replacement_id)?;
+
+        let v4_surface = self
+            .extensions
+            .host
+            .as_ref()
+            .and_then(|host| {
+                host.surfaces()
+                    .into_iter()
+                    .find(|s| s["id"].as_str() == Some(replacement_id))
+            });
+        let registered = v4_surface.is_some()
+            || cards(self, None)
+                .0
+                .iter()
+                .any(|card| card.id == replacement_id)
+            || self
+                .shell
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some_and(|shell| shell.read(cx).panels(cx).contains(replacement_id));
+        if !registered {
+            return Err(format!("Unknown replacement panel: {replacement_id}"));
+        }
+
+        if let Some(surface) = v4_surface
+            && pm_builtins::builtin_panel(builtin_id).is_some()
+            && let Some(runtime) = self.builtins.runtime.clone()
+        {
+            self.builtins.keep_surface(builtin_id);
+            let (target, fork, graph) = (
+                builtin_id.to_owned(),
+                replacement_id.to_owned(),
+                surface["graph"].clone(),
+            );
+            let ticket = cx
+                .background_executor()
+                .spawn(async move { runtime.replace(&target, &fork, &graph) });
+            self.await_panel(builtin_id.to_owned(), replacement_id.to_owned(), ticket, cx);
+            self.extensions
+                .panel_replacements
+                .insert(builtin_id.to_owned(), replacement_id.to_owned());
+            self.extensions.replaced_dock_tabs.remove(builtin_id);
+            cx.notify();
+            return Ok(serde_json::json!({
+                "replaced": true,
+                "mode": "runtime",
+                "builtinId": builtin_id,
+                "replacementId": replacement_id,
+            }));
+        }
+
+        if builtin_id != pm_shell::layout::VIEWER
+            && let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade)
+        {
+            let mut plane = editor.read(cx).control_plane();
+            let current_tab = self
+                .extensions
+                .replaced_dock_tabs
+                .get(builtin_id)
+                .map(String::as_str)
+                .unwrap_or(builtin_id);
+            let mut swapped = false;
+            for dock in &mut plane.layout.docks {
+                for group in &mut dock.groups {
+                    for tab in &mut group.tabs {
+                        if tab == current_tab {
+                            *tab = replacement_id.to_owned();
+                            swapped = true;
+                        }
+                    }
+                }
+            }
+            if !swapped && let Some(dock) = plane.layout.docks.iter_mut().find(|d| d.id != "center") {
+                dock.groups.push(pm_shell::layout::Group {
+                    tabs: vec![replacement_id.to_owned()],
+                    active: 0,
+                    size: None,
+                    collapsed: false,
+                });
+            }
+            editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx))?;
+            self.extensions
+                .replaced_dock_tabs
+                .insert(builtin_id.to_owned(), replacement_id.to_owned());
+        }
+        self.extensions
+            .panel_replacements
+            .insert(builtin_id.to_owned(), replacement_id.to_owned());
+        if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+        Ok(serde_json::json!({
+            "replaced": true,
+            "mode": if builtin_id == pm_shell::layout::VIEWER { "replacement" } else { "layout" },
+            "builtinId": builtin_id,
+            "replacementId": replacement_id,
+        }))
+    }
+
+    /// Restores a previously replaced built-in panel (`builtin_id`).
+    /// `"settings"` is always protected and refused.
+    pub fn restore_builtin_panel(
+        &mut self,
+        builtin_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let builtin_id = builtin_id.trim();
+        validate_restore_builtin_target(builtin_id)?;
+
+        let prior_replacement = self.extensions.panel_replacements.remove(builtin_id);
+        let dock_replacement = self.extensions.replaced_dock_tabs.remove(builtin_id);
+
+        if let Some(rep_id) = dock_replacement
+            && let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade)
+        {
+            let mut plane = editor.read(cx).control_plane();
+            for dock in &mut plane.layout.docks {
+                for group in &mut dock.groups {
+                    for tab in &mut group.tabs {
+                        if *tab == rep_id {
+                            *tab = builtin_id.to_owned();
+                        }
+                    }
+                }
+            }
+            editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx))?;
+        } else if pm_builtins::builtin_panel(builtin_id).is_some()
+            && let Some(runtime) = self.builtins.runtime.clone()
+        {
+            self.builtins.keep_surface(builtin_id);
+            let target = builtin_id.to_owned();
+            let ticket = cx
+                .background_executor()
+                .spawn(async move { runtime.restore(&target) });
+            let owner = prior_replacement
+                .clone()
+                .unwrap_or_else(|| builtin_id.to_owned());
+            self.await_panel(builtin_id.to_owned(), owner, ticket, cx);
+        }
+        if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+        Ok(serde_json::json!({
+            "restored": true,
+            "builtinId": builtin_id,
+            "previousReplacement": prior_replacement,
+        }))
+    }
+}
+
+fn validate_replace_builtin_target(builtin_id: &str, replacement_id: &str) -> Result<(), String> {
+    if pm_builtins::is_protected_surface(builtin_id) || builtin_id.eq_ignore_ascii_case("settings")
+    {
+        return Err("Settings cannot be replaced.".into());
+    }
+    if pm_builtins::is_protected_surface(replacement_id)
+        || replacement_id.eq_ignore_ascii_case("settings")
+    {
+        return Err("Settings cannot be used as a replacement panel.".into());
+    }
+    if !pm_shell::layout::PANELS.contains(&builtin_id) {
+        return Err(format!("Unknown built-in panel: {builtin_id}"));
+    }
+    if replacement_id.is_empty() || replacement_id == builtin_id {
+        return Err("Choose a valid replacement panel id distinct from the built-in panel.".into());
+    }
+    Ok(())
+}
+
+fn validate_restore_builtin_target(builtin_id: &str) -> Result<(), String> {
+    if pm_builtins::is_protected_surface(builtin_id) || builtin_id.eq_ignore_ascii_case("settings")
+    {
+        return Err("Settings cannot be replaced or restored.".into());
+    }
+    if !pm_shell::layout::PANELS.contains(&builtin_id) {
+        return Err(format!("Unknown built-in panel: {builtin_id}"));
+    }
+    Ok(())
 }
 fn open_library(editor: Entity<Controller>, cx: &mut App) {
     let me = editor.downgrade();
@@ -1499,6 +1766,28 @@ mod tests {
         assert_eq!(ids(None, ""), ["design", "grading"]);
         assert_eq!(ids(Some(false), ""), ["grading"]);
         assert_eq!(ids(Some(true), "grad"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn panel_library_replacement_protects_settings_and_validates_targets() {
+        for protected in ["settings", "Settings", "settings.general", "panel:settings.top"] {
+            assert!(
+                super::validate_replace_builtin_target(protected, "custom-panel").is_err(),
+                "{protected} must be refused"
+            );
+            assert!(
+                super::validate_replace_builtin_target("inspector", protected).is_err(),
+                "{protected} replacement must be refused"
+            );
+            assert!(
+                super::validate_restore_builtin_target(protected).is_err(),
+                "{protected} restore must be refused"
+            );
+        }
+        assert!(super::validate_replace_builtin_target("unknown", "custom").is_err());
+        assert!(super::validate_replace_builtin_target("inspector", "inspector").is_err());
+        assert!(super::validate_replace_builtin_target("inspector", "custom-inspector").is_ok());
+        assert!(super::validate_restore_builtin_target("inspector").is_ok());
     }
 }
 

@@ -763,6 +763,104 @@ fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
         .unwrap();
 }
 
+#[test]
+fn independent_window_stays_usable_while_another_window_awaits_recovery() {
+    let f = Fixture::new();
+    let session_b = f.host.current().expect("default project session");
+    // Window 1 holds a recovering project; Window 2 holds an independent open project.
+    let _rx1 = f.host.attach_window(1);
+    let _rx2 = f.host.attach_window(2);
+    f.host.bind_window(2, Some(session_b));
+    f.host.mark_window_recovering(
+        1,
+        Some("recovering-ae".into()),
+        "Effect + Logo Panel — Cut".into(),
+    );
+
+    // 1. When Window 1 (the recovering window) is active, default start_session
+    //    is refused — even if an ignored `projectId` is smuggled in args.
+    f.host.activate_window(1);
+    let mut c_a = f.connection();
+    let refused_active = c_a
+        .dispatch(
+            "start_session",
+            &json!({"prompt": "blocked", "projectId": "unrelated"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused_active.code, "revision_conflict");
+    assert!(
+        refused_active
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_active.message
+    );
+
+    // 2. Attempting to open or manage the recovering project explicitly is ALWAYS refused.
+    let refused_open = c_a
+        .dispatch("open_project", &json!({"projectId": "recovering-ae"}))
+        .unwrap_err();
+    assert_eq!(refused_open.code, "revision_conflict");
+    assert!(
+        refused_open
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_open.message
+    );
+    let refused_manage = c_a
+        .dispatch(
+            "manage_project",
+            &json!({"operation": "trash", "projectId": "recovering-ae"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused_manage.code, "revision_conflict");
+
+    // 3. Re-checking across fence acquisition catches a project entering recovery while waiting.
+    {
+        let held = f.host.try_operation().unwrap();
+        let host_clone = f.host.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            host_clone.mark_window_recovering(
+                1,
+                Some("entered-while-waiting".into()),
+                "Late Recovery".into(),
+            );
+            drop(held);
+        });
+        let err = super::admit_for(
+            &f.host,
+            "open_project",
+            &json!({"projectId": "entered-while-waiting"}),
+            None,
+            true,
+        )
+        .err()
+        .expect("must reject project that entered recovery during fence wait");
+        releaser.join().unwrap();
+        assert_eq!(err.code, "revision_conflict");
+        assert!(err.message.contains("Late Recovery"), "{}", err.message);
+        // Restore Window 1's original recovering project marker.
+        f.host.mark_window_recovering(
+            1,
+            Some("recovering-ae".into()),
+            "Effect + Logo Panel — Cut".into(),
+        );
+    }
+
+    // 4. Independent Window 2 (unrelated open project) starts a session and reads state cleanly.
+    f.host.activate_window(2);
+    let mut c_b = f.connection();
+    start(&mut c_b);
+    c_b.dispatch("get_project_state", &json!({"indexOnly": true}))
+        .unwrap();
+
+    // 5. Clearing Window 1's recovery restores normal behavior.
+    f.host.clear_window_recovering(1);
+    assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
+}
+
 #[::core::prelude::v1::test]
 fn only_agent_stills_draw_offline_cards() {
     use crate::mcp_services::Capture;
@@ -3293,5 +3391,653 @@ fn a_script_looks_at_a_portrait_hlg_composition() {
             "return (await pm.look.frames([1], {{ width: {width} }})).length;"
         ));
         assert_eq!(n, 1, "width {width}");
+    }
+}
+
+#[gpui::test]
+async fn wave3c_live_editor_control_plane_and_snapshot_rollback(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::px;
+    use pm_shell::control_plane::{PanelHeaderOverride, StatusBarOverride, ToolbarOverride};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(crate::v4_view_tests::tokens(), None, cx));
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    let initial_snapshot = editor.read_with(&vcx, |e, _| e.capture_ui_snapshot());
+    let mut plane = editor.read_with(&vcx, |e, _| e.control_plane());
+
+    plane.active_tool = "pen".into();
+    plane.theme.mode = Some("light".into());
+    plane.theme.custom_css = Some("/* wave3c */".into());
+    plane.chrome.toolbar = ToolbarOverride {
+        hidden: vec!["share".into()],
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        display_mode: Some("iconAndLabel".into()),
+        visible: Some(false),
+        ..Default::default()
+    };
+    plane.chrome.panel_headers.insert(
+        "timeline".into(),
+        PanelHeaderOverride {
+            title: Some("Custom Timeline".into()),
+            ..Default::default()
+        },
+    );
+    plane.chrome.status_bar = StatusBarOverride {
+        visible: Some(false),
+        ..Default::default()
+    };
+
+    editor.update(&mut vcx, |e, cx| {
+        e.apply_control_plane(&plane, cx).expect("apply live EditorControlPlane");
+    });
+
+    let mutated = editor.read_with(&vcx, |e, _| e.control_plane());
+    assert_eq!(mutated.active_tool, "pen");
+    assert_eq!(mutated.theme.mode.as_deref(), Some("light"));
+    assert_eq!(mutated.theme.custom_css.as_deref(), Some("/* wave3c */"));
+    assert_eq!(mutated.chrome.toolbar.hidden, vec!["share".to_string()]);
+    assert_eq!(mutated.chrome.toolbar.centered, Some(Vec::new()));
+    assert_eq!(
+        mutated.chrome.toolbar.style.as_deref(),
+        Some("unifiedCompact")
+    );
+    assert_eq!(
+        mutated.chrome.toolbar.display_mode.as_deref(),
+        Some("iconAndLabel")
+    );
+    assert_eq!(mutated.chrome.toolbar.visible, Some(false));
+    assert_eq!(
+        mutated
+            .chrome
+            .panel_headers
+            .get("timeline")
+            .and_then(|h| h.title.as_deref()),
+        Some("Custom Timeline")
+    );
+    assert_eq!(mutated.chrome.status_bar.visible, Some(false));
+
+    // Roll back atomically via Editor::restore_ui_snapshot
+    editor.update(&mut vcx, |e, cx| {
+        e.restore_ui_snapshot(&initial_snapshot, cx)
+            .expect("restore live Editor snapshot");
+    });
+    let restored_snapshot = editor.read_with(&vcx, |e, _| e.capture_ui_snapshot());
+    assert_eq!(restored_snapshot, initial_snapshot);
+}
+
+#[gpui::test]
+async fn wave3c_header_overrides_aliases_multitab_guard_and_status_items(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::px;
+    use pm_shell::control_plane::{FloatingPanelRect, PanelHeaderOverride, StatusBarOverride};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(crate::v4_view_tests::tokens(), None, cx));
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    let mut plane = editor.read_with(&vcx, |e, _| e.control_plane());
+    // 1. Make "assets" single-tab, then hide via "media" alias -> single-tab header collapses.
+    plane.layout.close_others("assets").unwrap();
+    plane.chrome.panel_headers.insert(
+        "media".into(),
+        PanelHeaderOverride {
+            title: Some("Bins".into()),
+            hidden: Some(true),
+            ..Default::default()
+        },
+    );
+    // 2. Multi-tab group ("timeline" tabbed with another panel) must NOT collapse header strip!
+    plane.layout.tab_with("easing", "timeline", None).unwrap();
+    plane.chrome.panel_headers.insert(
+        "timeline".into(),
+        PanelHeaderOverride {
+            hidden: Some(true),
+            ..Default::default()
+        },
+    );
+    // 3. Multiple label-only status bar items with empty command must not collide on element IDs.
+    plane.chrome.status_bar = StatusBarOverride {
+        visible: Some(true),
+        items: Some(vec![
+            serde_json::json!({ "id": "label-1", "side": "right", "text": "One" }),
+            serde_json::json!({ "id": "label-2", "side": "right", "text": "Two" }),
+        ]),
+        ..Default::default()
+    };
+    // 4. Floating panel with header override (title/icon/badge) renders cleanly.
+    plane.chrome.floating_panels.insert(
+        "notes".into(),
+        FloatingPanelRect {
+            x: 100.,
+            y: 100.,
+            width: 320.,
+            height: 240.,
+            visible: true,
+        },
+    );
+    plane.chrome.panel_headers.insert(
+        "notes".into(),
+        PanelHeaderOverride {
+            title: Some("Custom Notes".into()),
+            icon: Some("note.text".into()),
+            badge: Some("2".into()),
+            hidden: Some(false),
+        },
+    );
+
+    editor.update(&mut vcx, |e, cx| {
+        e.apply_control_plane(&plane, cx).expect("apply overrides");
+    });
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    editor.read_with(&vcx, |e, _| {
+        assert!(e.is_panel_header_hidden("assets"));
+        assert!(e.is_panel_header_hidden("media"));
+        assert!(
+            e.panel_header_rect("assets").is_none(),
+            "single-tab assets header should collapse via media alias"
+        );
+        assert!(
+            e.panel_header_rect("timeline").is_some(),
+            "multi-tab timeline header must NOT collapse when tabs.len() > 1"
+        );
+    });
+}
+
+#[gpui::test]
+async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
+    cx: &mut gpui::TestAppContext,
+) {
+    use pm_mcp::services::McpServices;
+
+    cx.executor().allow_parking();
+    // 1. LiveBridgeServices returns None when no bridge is serving, letting McpSession
+    // fall back cleanly to headless SessionControlPlane.
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+        .expect("connect engine installs EngineJobs MpcServices");
+    assert!(
+        crate::mcp_services::LiveBridgeServices
+            .control_call(Some("test"), "tools.get", &json!({}))
+            .is_none()
+    );
+    assert!(
+        crate::mcp_services::LiveBridgeServices
+            .capture_ui_snapshot(Some("test"))
+            .is_none()
+    );
+    let mut c = f.connection();
+    start(&mut c);
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    const fonts = await pm.fonts.list();
+                    const m = await pm.fonts.measure({ text: "Wave3C", size: 16 });
+                    await pm.tools.set("pen");
+                    const tool = await pm.tools.get();
+                    return { fontCount: fonts.length, width: m.width, tool };
+                "#
+            }),
+        )
+        .expect("headless fallback works through McpServices");
+    assert_eq!(ran["isError"], false, "{ran}");
+    let fallback_tools: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(fallback_tools["value"]["fontCount"].as_u64().unwrap() > 0);
+    assert!(fallback_tools["value"]["width"].as_f64().unwrap() > 0.0);
+    assert_eq!(fallback_tools["value"]["tool"]["tool"], "pen");
+
+    // 2. Isolated bridge channel serves requests and cleanly returns None when no window matches.
+    let (bridge, bridge_calls) = crate::panel_bridge::channel_isolated();
+    let windows = crate::panel_bridge::Shared::default();
+    cx.update(|cx| {
+        crate::panel_bridge::serve_isolated(bridge_calls, windows, cx);
+    });
+    cx.run_until_parked();
+    let worker = std::thread::spawn(move || {
+        assert!(
+            bridge
+                .control_call(Some("unmatched-project"), "tools.get", &json!({}))
+                .is_none()
+        );
+        assert!(bridge.capture_ui_snapshot(Some("unmatched-project")).is_none());
+        assert!(
+            bridge
+                .restore_ui_snapshot(Some("unmatched-project"), &json!({}))
+                .is_none()
+        );
+        assert!(
+            bridge
+                .extension_ready_health(Some("unmatched-project"), &[])
+                .is_none()
+        );
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "isolated bridge calls stalled on UI loop"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
+    use pm_mcp::services::McpServices;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct MockLiveUi {
+        tool: String,
+        shape_variant: String,
+        tool_defaults: Value,
+        layout_preset: String,
+        theme_mode: String,
+        theme_tokens: Value,
+        toolbar_hidden: bool,
+        panel_header_timeline: bool,
+        status_bar_visible: bool,
+        timeline_chrome: Value,
+        keymap_preset: String,
+        bindings: Value,
+        zoom: f64,
+        pan: [f64; 2],
+        channels: String,
+        pps: f64,
+        mode: String,
+        snapping: bool,
+        shy: bool,
+        graph: bool,
+        replaced_panels: std::collections::BTreeMap<String, String>,
+    }
+
+    struct MockServices {
+        state: Arc<Mutex<MockLiveUi>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        snapshots_captured: Arc<Mutex<usize>>,
+        restores: Arc<Mutex<usize>>,
+    }
+
+    impl McpServices for MockServices {
+        fn control_call(
+            &self,
+            _project: Option<&str>,
+            op: &str,
+            args: &Value,
+        ) -> Option<pm_mcp::Result<Value>> {
+            self.calls.lock().unwrap().push(op.to_string());
+            let mut s = self.state.lock().unwrap();
+            let res = match op {
+                "tools.get" => json!({
+                    "tool": s.tool,
+                    "shapeVariant": s.shape_variant,
+                    "defaults": s.tool_defaults,
+                }),
+                "tools.set" => {
+                    s.tool = args["tool"].as_str().unwrap_or("select").to_string();
+                    json!({ "tool": s.tool, "shapeVariant": s.shape_variant })
+                }
+                "tools.setDefaults" => {
+                    s.tool_defaults = args.clone();
+                    s.tool_defaults.clone()
+                }
+                "layout.get" => json!({ "preset": s.layout_preset }),
+                "layout.set" => {
+                    if let Some(id) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
+                        s.layout_preset = id.to_string();
+                    }
+                    json!({ "preset": s.layout_preset })
+                }
+                "layout.closePanel" => {
+                    let id = args["panelId"].as_str().unwrap_or_default();
+                    if id.eq_ignore_ascii_case("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings cannot be closed")));
+                    }
+                    json!({ "closed": id })
+                }
+                "workspace.list" => json!([{ "id": "editing", "name": "Editing" }]),
+                "workspace.get" => json!({ "id": s.layout_preset }),
+                "workspace.applyPreset" => {
+                    s.layout_preset = args["id"].as_str().unwrap_or("editing").to_string();
+                    json!({ "id": s.layout_preset })
+                }
+                "theme.get" => json!({ "mode": s.theme_mode, "tokens": s.theme_tokens }),
+                "theme.setMode" => {
+                    s.theme_mode = args["mode"].as_str().unwrap_or("dark").to_string();
+                    json!({ "mode": s.theme_mode, "tokens": s.theme_tokens })
+                }
+                "theme.patch" => {
+                    s.theme_tokens = args.get("tokens").cloned().unwrap_or_else(|| args.clone());
+                    json!({ "mode": s.theme_mode, "tokens": s.theme_tokens })
+                }
+                "chrome.toolbar.get" | "chrome.toolbar.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(arr) = p.get("hidden").and_then(Value::as_array) {
+                        s.toolbar_hidden = !arr.is_empty();
+                    } else if let Some(h) = p.get("hidden").and_then(Value::as_bool) {
+                        s.toolbar_hidden = h;
+                    }
+                    json!({ "hidden": s.toolbar_hidden })
+                }
+                "chrome.panelHeaders.get" | "chrome.panelHeaders.set" => {
+                    if args.get("panelId").and_then(Value::as_str) == Some("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings panel header cannot be changed")));
+                    }
+                    let vis = args
+                        .get("patch")
+                        .and_then(|p| p.get("hidden"))
+                        .and_then(Value::as_bool)
+                        .map(|h| !h)
+                        .or_else(|| args.get("visible").and_then(Value::as_bool));
+                    if let Some(v) = vis {
+                        s.panel_header_timeline = v;
+                    }
+                    json!({ "timeline": s.panel_header_timeline })
+                }
+                "chrome.statusBar.get" | "chrome.statusBar.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+                        s.status_bar_visible = v;
+                    }
+                    json!({ "visible": s.status_bar_visible })
+                }
+                "chrome.timeline.get" | "chrome.timeline.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if !p.as_object().is_some_and(|o| o.is_empty()) {
+                        s.timeline_chrome = p.clone();
+                    }
+                    s.timeline_chrome.clone()
+                }
+                "keymap.get" | "keymap.setPreset" => {
+                    if let Some(p) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
+                        s.keymap_preset = p.to_string();
+                    }
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.bind" => {
+                    s.bindings = args.clone();
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.unbind" => {
+                    s.bindings = json!({});
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.conflicts" => json!([]),
+                "viewport.get" | "viewport.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(z) = p.get("zoom").and_then(Value::as_f64) {
+                        s.zoom = z;
+                    }
+                    if let Some(ch) = p.get("channels").and_then(Value::as_str) {
+                        s.channels = ch.to_string();
+                    }
+                    json!({ "zoom": s.zoom, "pan": s.pan, "channels": s.channels })
+                }
+                "timelineUi.get" | "timelineUi.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(p_val) = p.get("pps").and_then(Value::as_f64) {
+                        s.pps = p_val;
+                    }
+                    if let Some(m) = p.get("mode").and_then(Value::as_str) {
+                        s.mode = m.to_string();
+                    }
+                    if let Some(v) = p.get("snapping").and_then(Value::as_bool) {
+                        s.snapping = v;
+                    }
+                    if let Some(v) = p.get("shy").and_then(Value::as_bool) {
+                        s.shy = v;
+                    }
+                    if let Some(v) = p.get("graph").and_then(Value::as_bool) {
+                        s.graph = v;
+                    }
+                    json!({
+                        "pps": s.pps, "mode": s.mode, "snapping": s.snapping, "shy": s.shy, "graph": s.graph
+                    })
+                }
+                "fonts.list" => json!(["Inter", "SF Pro"]),
+                "fonts.measure" => json!({ "width": 42.0, "height": 18.0 }),
+                "panels.slots" => json!([{ "id": "viewer", "kind": "builtin" }]),
+                "panels.listRegistered" => json!([{ "id": "custom.panel", "name": "Custom Panel" }]),
+                "panels.replace" => {
+                    let b = args["builtinId"].as_str().unwrap_or_default().to_string();
+                    if b.eq_ignore_ascii_case("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings cannot be replaced")));
+                    }
+                    let r = args["replacementId"].as_str().unwrap_or_default().to_string();
+                    s.replaced_panels.insert(b, r);
+                    json!({ "replaced": s.replaced_panels })
+                }
+                "panels.restore" => {
+                    let b = args["builtinId"].as_str().unwrap_or_default();
+                    s.replaced_panels.remove(b);
+                    json!({ "restored": b })
+                }
+                _ => return None,
+            };
+            Some(Ok(res))
+        }
+
+        fn capture_ui_snapshot(&self, _project: Option<&str>) -> Option<pm_mcp::Result<Value>> {
+            *self.snapshots_captured.lock().unwrap() += 1;
+            let s = self.state.lock().unwrap();
+            Some(Ok(json!({
+                "tool": s.tool,
+                "layoutPreset": s.layout_preset,
+                "themeMode": s.theme_mode,
+                "toolbarHidden": s.toolbar_hidden,
+                "zoom": s.zoom,
+                "channels": s.channels,
+                "pps": s.pps,
+                "mode": s.mode,
+                "keymapPreset": s.keymap_preset,
+            })))
+        }
+
+        fn restore_ui_snapshot(
+            &self,
+            _project: Option<&str>,
+            snapshot: &Value,
+        ) -> Option<pm_mcp::Result<()>> {
+            *self.restores.lock().unwrap() += 1;
+            let mut s = self.state.lock().unwrap();
+            s.tool = snapshot["tool"].as_str().unwrap_or("select").to_string();
+            s.layout_preset = snapshot["layoutPreset"].as_str().unwrap_or("editing").to_string();
+            s.theme_mode = snapshot["themeMode"].as_str().unwrap_or("dark").to_string();
+            s.toolbar_hidden = snapshot["toolbarHidden"].as_bool().unwrap_or(false);
+            s.zoom = snapshot["zoom"].as_f64().unwrap_or(1.0);
+            s.channels = snapshot["channels"].as_str().unwrap_or("rgba").to_string();
+            s.pps = snapshot["pps"].as_f64().unwrap_or(100.0);
+            s.mode = snapshot["mode"].as_str().unwrap_or("layers").to_string();
+            s.keymap_preset = snapshot["keymapPreset"].as_str().unwrap_or("default").to_string();
+            Some(Ok(()))
+        }
+    }
+
+    let state = Arc::new(Mutex::new(MockLiveUi {
+        tool: "select".into(),
+        layout_preset: "editing".into(),
+        theme_mode: "dark".into(),
+        zoom: 1.0,
+        channels: "rgba".into(),
+        pps: 100.0,
+        mode: "layers".into(),
+        keymap_preset: "default".into(),
+        ..Default::default()
+    }));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let snapshots_captured = Arc::new(Mutex::new(0usize));
+    let restores = Arc::new(Mutex::new(0usize));
+
+    let f = Fixture::new();
+    {
+        let mut auto = f.tools.automation.lock().unwrap();
+        auto.services = Some(Arc::new(MockServices {
+            state: state.clone(),
+            calls: calls.clone(),
+            snapshots_captured: snapshots_captured.clone(),
+            restores: restores.clone(),
+        }));
+    }
+    let mut c = f.connection();
+    start(&mut c);
+
+    // 1. Mutate every pm.* control domain inside run_script
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r##"
+                await pm.tools.set("pen");
+                await pm.tools.setDefaults("shape", { cornerRadius: 12 });
+                await pm.layout.set({ preset: "color" });
+                await pm.workspace.applyPreset("animation");
+                await pm.theme.setMode("light");
+                await pm.theme.patch({ accent: "#33aaee" });
+                await pm.chrome.toolbar.set({ hidden: ["share"] });
+                await pm.chrome.panelHeaders.set("timeline", { hidden: true });
+                await pm.chrome.statusBar.set({ visible: false });
+                await pm.chrome.timeline.set({ rowHeight: 32, clipRadius: 6 });
+                await pm.keymap.setPreset("ae");
+                await pm.keymap.bind({ command: "play", keys: "k" });
+                await pm.viewport.set({ zoom: 2.5, channels: "alpha" });
+                await pm.timelineUi.set({ pps: 180, mode: "tracks", snapping: true, shy: true, graph: true });
+                await pm.fonts.list();
+                await pm.fonts.measure({ text: "Hi", size: 14 });
+                await pm.panels.slots();
+                await pm.panels.listRegistered();
+                await pm.panels.replace("inspector", "custom.panel");
+            "##
+            }),
+        )
+        .expect("all 10 control domains execute through live McpServices");
+    assert_eq!(ran["isError"], false, "{ran}");
+
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "pen");
+        assert_eq!(s.layout_preset, "animation");
+        assert_eq!(s.theme_mode, "light");
+        assert!(s.toolbar_hidden);
+        assert_eq!(s.zoom, 2.5);
+        assert_eq!(s.channels, "alpha");
+        assert_eq!(s.pps, 180.0);
+        assert_eq!(s.mode, "tracks");
+        assert_eq!(s.replaced_panels.get("inspector").map(String::as_str), Some("custom.panel"));
+    }
+
+    // 2. Throw inside run_script after mutating live UI -> automatic atomic snapshot rollback
+    let err = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    await pm.tools.set("text");
+                    await pm.theme.setMode("dark");
+                    await pm.viewport.set({ zoom: 4.0, channels: "red" });
+                    throw new Error("boom");
+                "#
+            }),
+        )
+        .unwrap();
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(err["content"][0]["text"].as_str().unwrap_or_default().contains("boom"), "{err}");
+    assert!(*snapshots_captured.lock().unwrap() >= 1);
+    assert!(*restores.lock().unwrap() >= 1);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "pen", "failed script must roll back live tool");
+        assert_eq!(s.theme_mode, "light", "failed script must roll back live theme");
+        assert_eq!(s.zoom, 2.5, "failed script must roll back live viewport zoom");
+        assert_eq!(s.channels, "alpha", "failed script must roll back live viewport channels");
+    }
+
+    // 3. Settings protection propagates directly from live McpServices
+    let settings_err = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"await pm.panels.replace("settings", "custom.panel");"#
+            }),
+        )
+        .unwrap();
+    assert_eq!(settings_err["isError"], true, "{settings_err}");
+    assert!(settings_err["content"][0]["text"].as_str().unwrap_or_default().contains("settings"), "{settings_err}");
+
+    // 4. Nested pm.change(...) that throws triggers change.rollback -> restores UI snapshot atomically
+    let restores_before_subtx = *restores.lock().unwrap();
+    let nested_ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    await pm.tools.set("hand");
+                    let caught = false;
+                    try {
+                        await pm.change("UI SubTx", async () => {
+                            await pm.tools.set("zoom");
+                            await pm.theme.setMode("dark");
+                            await pm.viewport.set({ zoom: 8.0, channels: "blue" });
+                            throw new Error("inner abort");
+                        });
+                    } catch (e) {
+                        caught = String(e).includes("inner abort");
+                    }
+                    return { caught, toolAfter: (await pm.tools.get()).tool };
+                "#
+            }),
+        )
+        .unwrap();
+    assert_eq!(nested_ran["isError"], false, "{nested_ran}");
+    let nested_val: Value = serde_json::from_str(nested_ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nested_val["value"]["caught"], true);
+    assert_eq!(nested_val["value"]["toolAfter"], "hand");
+    assert!(*restores.lock().unwrap() > restores_before_subtx);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "hand", "outer tool change stays intact after inner pm.change rollback");
+        assert_eq!(s.theme_mode, "light", "inner pm.change rollback restores theme");
+        assert_eq!(s.zoom, 2.5, "inner pm.change rollback restores viewport zoom");
+        assert_eq!(s.channels, "alpha", "inner pm.change rollback restores viewport channels");
+    }
+
+    // Ensure every major op routed to MpcServices::control_call
+    let seen = calls.lock().unwrap();
+    for expected in [
+        "tools.set",
+        "tools.setDefaults",
+        "layout.set",
+        "workspace.applyPreset",
+        "theme.setMode",
+        "theme.patch",
+        "chrome.toolbar.set",
+        "chrome.panelHeaders.set",
+        "chrome.statusBar.set",
+        "chrome.timeline.set",
+        "keymap.setPreset",
+        "keymap.bind",
+        "viewport.set",
+        "timelineUi.set",
+        "fonts.list",
+        "fonts.measure",
+        "panels.slots",
+        "panels.listRegistered",
+        "panels.replace",
+    ] {
+        assert!(seen.iter().any(|op| op == expected), "missing routed op: {expected}");
     }
 }

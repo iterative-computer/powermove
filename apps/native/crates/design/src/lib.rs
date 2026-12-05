@@ -11,6 +11,7 @@
 //! [`Elevation`]); motion is springs ([`motion`]); the timeline's strips are a
 //! drawn material ([`Strip`]).
 pub mod color;
+pub mod control_style;
 pub mod corner;
 pub mod dots;
 pub mod look;
@@ -19,12 +20,22 @@ mod recipe;
 pub mod settings;
 pub mod sketch;
 mod strip;
+pub mod theme_override;
 pub use color::mix;
 use color::oklch;
+pub use control_style::{
+    ControlInventory, ControlInventoryEntry, ControlMaterial, ControlShape, ControlStyle,
+    ControlStyleRegistry, MAX_COMPONENT_DEPTH, MAX_COMPONENT_NODES, ProtectedSurfaceEntry,
+    ResolvedControlStyle, UiComponentKind, UiComponentMount, UiComponentOption, UiComponentSpec,
+    UiMountMode, VALID_CONTROL_CLASSES, VALID_CONTROL_PRESETS, VALID_CONTROL_STYLE_KEYS,
+    VALID_CONTROL_SURFACES, VALID_CONTROL_VARIANTS, VALID_MOUNT_PREFIXES, format_hex_color,
+    is_protected_command, is_protected_ui_target, parse_hex_color,
+};
 pub use recipe::{Elevation, Shadow, Text, TextStyle};
 use serde::{Deserialize, Serialize};
 pub use settings::{Ink, PickerPalette, Settings, TextSize, TilePalette, Welcome, css, with_alpha};
 pub use strip::{GLOW_REACH, GRID_FADE, Playhead, Strip, StripState, TrimGrip};
+pub use theme_override::{ThemeOverride, TokenSchemaEntry};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scheme {
     Light,
@@ -728,6 +739,8 @@ pub struct Tokens {
     pub ink: Ink,
     /// The welcome window and the sign-in sheet ([`Welcome`]).
     pub welcome: Welcome,
+    #[serde(skip)]
+    viewer_patched: bool,
     /// The theme's control recipes, resolved for these tokens' scope
     /// ([`look`]). Not a token: never serialized, stock by default.
     #[serde(skip)]
@@ -904,37 +917,67 @@ pub const CODE_FONT: &str = "Menlo";
 pub struct PatchError(pub String);
 
 macro_rules! patchable {
-    ($($group:ident . $field:ident : $kind:ident),* $(,)?) => {
-        /// Every field a theme may patch, as `group.field`. The JS theme pipeline's
-        /// `native` targets must be a subset of this list (see `tests/spec.rs`).
-        pub const PATCHABLE: &[&str] = &[$(concat!(stringify!($group), ".", stringify!($field))),*];
+    ($($($seg:ident).+ : $kind:ident),* $(,)?) => {
+        /// Every field a theme may patch, as `group.field` (or `group.sub.field`). The JS
+        /// theme pipeline's `native` targets must be a subset of this list (see `tests/spec.rs`).
+        pub const PATCHABLE: &[&str] = &[$(patchable!(@key $($seg).+)),*];
         /// Current value of a patchable field (`"metrics.gap"` → 6), as the theme
         /// pipeline's `environment.nativeTokens` expects. `None` for other names.
         pub fn field(&self, name: &str) -> Option<f64> {
-            match name {
-                $(concat!(stringify!($group), ".", stringify!($field)) => Some(self.$group.$field as f64),)*
+            match Self::canonical_token_name(name) {
+                $(patchable!(@key $($seg).+) => Some(patchable!(@get self, $($seg).+) as f64),)*
                 _ => None,
             }
         }
         fn set_field(&mut self, name: &str, value: f64) -> Result<(), PatchError> {
-            match name {
-                $(concat!(stringify!($group), ".", stringify!($field)) => {
-                    patchable!(@set self.$group.$field, $kind, value, name)
+            if name == "colors.clip" {
+                patchable!(@assign self.colors.labels.blue, color, value, name)?;
+                self.colors.labels.gray = self.colors.labels.blue;
+                return Ok(());
+            }
+            match Self::canonical_token_name(name) {
+                $(patchable!(@key $($seg).+) => {
+                    patchable!(@set self, $($seg).+, $kind, value, name)
                 })*
                 _ => Err(PatchError(format!("unknown token {name}"))),
             }
         }
     };
-    (@set $target:expr, color, $value:ident, $name:ident) => {{
+    (@key $a:ident . $b:ident) => {
+        concat!(stringify!($a), ".", stringify!($b))
+    };
+    (@key $a:ident . $b:ident . $c:ident) => {
+        concat!(stringify!($a), ".", stringify!($b), ".", stringify!($c))
+    };
+    (@get $this:ident, $a:ident . $b:ident) => {
+        $this.$a.$b
+    };
+    (@get $this:ident, $a:ident . $b:ident . $c:ident) => {
+        $this.$a.$b.$c
+    };
+    (@set $this:ident, $a:ident . $b:ident, $kind:ident, $value:ident, $name:ident) => {
+        patchable!(@assign $this.$a.$b, $kind, $value, $name)
+    };
+    (@set $this:ident, $a:ident . $b:ident . $c:ident, $kind:ident, $value:ident, $name:ident) => {
+        patchable!(@assign $this.$a.$b.$c, $kind, $value, $name)
+    };
+    (@assign $target:expr, color, $value:ident, $name:ident) => {{
         if !((0. ..=16_777_215.).contains(&$value) && $value.fract() == 0.) {
             return Err(PatchError(format!("{} needs an opaque 0xRRGGBB colour", $name)));
         }
         $target = $value as u32;
         Ok(())
     }};
-    (@set $target:expr, size, $value:ident, $name:ident) => {{
+    (@assign $target:expr, size, $value:ident, $name:ident) => {{
         if !($value.is_finite() && $value >= 0.) {
             return Err(PatchError(format!("{} needs a finite, non-negative size", $name)));
+        }
+        $target = $value as f32;
+        Ok(())
+    }};
+    (@assign $target:expr, alpha, $value:ident, $name:ident) => {{
+        if !($value.is_finite() && (0. ..=1.).contains(&$value)) {
+            return Err(PatchError(format!("{} needs a finite opacity in 0..=1", $name)));
         }
         $target = $value as f32;
         Ok(())
@@ -945,11 +988,15 @@ impl Tokens {
     /// the window ground, as the viewer's own header bar shows it, so the
     /// canvas sits inside its panel instead of in a darker hole.
     pub fn viewer_surround(&self) -> u32 {
-        color::mix(
-            self.colors.window,
-            self.colors.panel,
-            self.translucency.panel,
-        )
+        if self.viewer_patched || self.colors.viewer != Colors::of(self.scheme).viewer {
+            self.colors.viewer
+        } else {
+            color::mix(
+                self.colors.window,
+                self.colors.panel,
+                self.translucency.panel,
+            )
+        }
     }
     /// The glow around the viewer's picture while an agent edits it.
     pub fn agent_glow(&self) -> AgentGlow {
@@ -1304,6 +1351,7 @@ impl Tokens {
                     },
                 }
             },
+            viewer_patched: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();
@@ -1371,6 +1419,27 @@ impl Tokens {
             Scheme::Light => (0.08, 0.12, 0.16),
         };
     }
+    /// Resolves friendly clip-colour aliases to their canonical patchable token name.
+    pub fn canonical_token_name(name: &str) -> &str {
+        match name {
+            "colors.clip" | "colors.clip_video" | "colors.clipVideo" => "colors.labels.blue",
+            "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
+            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.violet",
+            other => other,
+        }
+    }
+    /// Expands a friendly clip-colour alias into every canonical patchable token it targets.
+    pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
+        match name {
+            "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.blue"],
+            "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
+            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
+                &["colors.labels.violet"]
+            }
+            _ => &[],
+        }
+    }
     patchable! {
         colors.window: color, colors.panel: color, colors.panel_secondary: color,
         colors.viewer: color, colors.field: color, colors.floating: color,
@@ -1381,6 +1450,9 @@ impl Tokens {
         colors.accent_text: color, colors.accent_wash: color, colors.verified: color,
         colors.danger: color,
         colors.warning: color, colors.success: color,
+        colors.labels.blue: color, colors.labels.violet: color, colors.labels.orange: color,
+        colors.labels.red: color, colors.labels.yellow: color, colors.labels.green: color,
+        colors.labels.teal: color, colors.labels.gray: color,
         metrics.gap: size, metrics.inset: size, metrics.panel_radius: size,
         metrics.control_radius: size, metrics.inner_radius: size, metrics.header: size,
         metrics.tab: size, metrics.pill_radius: size, metrics.pill_inset: size,
@@ -1388,6 +1460,12 @@ impl Tokens {
         metrics.agent_attachment: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
         metrics.value_column: size, metrics.border: size, metrics.track_row: size,
+        metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
+        metrics.sidebar: size,
+        radius.base: size, radius.xs: size, radius.sm: size,
+        radius.md: size, radius.lg: size, radius.xl: size,
+        space.hair: size, space.xs: size, space.sm: size, space.md: size,
+        space.lg: size, space.xl: size, space.xxl: size, space.section: size,
         typography.minimum: size, typography.body: size, typography.label: size,
         typography.title: size, typography.reading: size, typography.heading: size,
         typography.display: size,
@@ -1396,6 +1474,20 @@ impl Tokens {
         metrics.kind_badge: size,
         metrics.thumbnail_min: size,
         metrics.status_dot: size,
+        translucency.window: alpha,
+        translucency.panel: alpha,
+        translucency.hover: alpha,
+        translucency.selected: alpha,
+        translucency.pressed: alpha,
+        translucency.edge: alpha,
+        translucency.faint: alpha,
+        metrics.dock_gap: size,
+        metrics.status: size,
+        metrics.ruler: size,
+        metrics.playhead: size,
+        metrics.clip_radius: size,
+        colors.viewer_guide: color,
+        colors.viewer_grid: color,
     }
     /// Apply a translated theme's `nativePatch` (field name → number). Fields are
     /// applied in order; accessibility overrides are re-applied afterwards, so a
@@ -1405,11 +1497,21 @@ impl Tokens {
         patch: impl IntoIterator<Item = (&'a str, f64)>,
     ) -> Result<(), PatchError> {
         let mut next = self.clone();
+        let mut has_dock_gap = false;
         for (name, value) in patch {
             next.set_field(name, value)?;
+            if name == "metrics.dock_gap" {
+                has_dock_gap = true;
+            }
             // v1 themes have one gap (`--gap`): it spaces the docks too.
-            if name == "metrics.gap" {
+            if name == "metrics.gap" && !has_dock_gap {
                 next.metrics.dock_gap = next.metrics.gap;
+            }
+            if name == "colors.window" {
+                next.translucency.ground = next.colors.window;
+            }
+            if name == "colors.viewer" {
+                next.viewer_patched = true;
             }
         }
         next.enforce_accessibility();

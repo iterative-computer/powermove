@@ -345,7 +345,9 @@ pub async fn dispatch(
                 "solo" => client.model.switch(&id, LayerSwitch::Solo)?,
                 "shy" => client.model.switch(&id, LayerSwitch::Shy)?,
                 "threeD" => client.model.switch(&id, LayerSwitch::ThreeD)?,
-                "mute" => client.model.mute(&id, context.time)?,
+                "mute" | "audio" => client.model.mute(&id, context.time)?,
+                "motionBlur" => client.model.toggle_motion_blur(&id, context.time)?,
+                "blendMode" => client.model.cycle_blend_mode(&id, context.time)?,
                 _ => return Err(Error::InvalidIntent("switch")),
             }
         }
@@ -756,9 +758,14 @@ pub fn project_window(
                         "shy": layer.shy,
                         "threeD": layer.three_d,
                         "canBe3D": layer.can_be_3d(),
+                        "motionBlur": layer.motion_blur,
+                        "blendMode": layer.blend_mode,
+                        "audioMuted": layer.audio_muted,
+                        "hasAudio": matches!(layer.kind.as_str(), "audio" | "video" | "precomp"),
                         "expanded": model.layer_expanded(id),
                         "from": layer.from,
                         "duration": layer.duration,
+                        "fps": model.index.fps,
                     });
                     if layer.effectively_locked {
                         value["lockRow"] = json!(
@@ -1040,6 +1047,12 @@ fn frame_facts(
     });
     if model.chrome.hide_type_badges {
         frame["showTypeBadges"] = json!(false);
+    }
+    if let Some(columns) = &model.chrome.columns {
+        frame["columns"] = json!(columns);
+    }
+    if model.chrome.show_column_headers {
+        frame["showColumnHeaders"] = json!(true);
     }
     match model.chrome.toolbar_density {
         crate::ToolbarDensity::Normal => {}

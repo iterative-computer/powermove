@@ -1,0 +1,2894 @@
+//! Full programmatic UI control plane for Powermove's shell, layout,
+//! workspaces, panel headers, toolbar, status bar, theme overrides, and keymap.
+//! Every mutation is validated and transactional via [`UiSnapshot`].
+use crate::{
+    keymap::{self, Clash, Keymap},
+    layout::{Dock, DropTarget, Group, Layout, PANELS, Panels, VIEWER},
+    theme, workspace,
+};
+use pm_design::{
+    Accessibility, ControlInventory, ControlStyle, ControlStyleRegistry, Scheme, ThemeOverride,
+    TokenSchemaEntry, Tokens, UiComponentSpec, UiMountMode, is_protected_command,
+    is_protected_ui_target,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Programmatic override for a panel's tab/header title, icon, badge, or visibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelHeaderOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// Valid `ToolbarOverride::style` values mapped to `NSWindowToolbarStyle`.
+pub const VALID_TOOLBAR_STYLES: &[&str] = &[
+    "unified",
+    "unifiedCompact",
+    "expanded",
+    "preference",
+    "automatic",
+];
+
+/// Valid `ToolbarOverride::display_mode` values mapped to `NSToolbarDisplayMode`.
+pub const VALID_TOOLBAR_DISPLAY_MODES: &[&str] = &[
+    "iconOnly",
+    "iconAndLabel",
+    "labelOnly",
+    "default",
+];
+
+/// Valid canonical tool segment IDs supported by `ToolbarOverride::tool_segments`.
+pub const VALID_TOOL_SEGMENTS: &[&str] = &[
+    "toolSelect",
+    "toolAnchor",
+    "toolShape",
+    "toolPen",
+    "toolText",
+    "toolHand",
+    "toolZoom",
+    "toolRotate",
+];
+
+fn normalize_tool_segment(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "select" | "toolselect" => Ok("toolSelect".into()),
+        "anchor" | "toolanchor" => Ok("toolAnchor".into()),
+        "shape" | "toolshape" => Ok("toolShape".into()),
+        "pen" | "toolpen" => Ok("toolPen".into()),
+        "text" | "tooltext" => Ok("toolText".into()),
+        "hand" | "toolhand" => Ok("toolHand".into()),
+        "zoom" | "toolzoom" => Ok("toolZoom".into()),
+        "rotate" | "toolrotate" => Ok("toolRotate".into()),
+        _ => Err(format!(
+            "Unknown tool segment {raw:?}; valid tools: {}",
+            VALID_TOOL_SEGMENTS.join(", ")
+        )),
+    }
+}
+
+/// Per-item appearance override for a built-in native toolbar button
+/// (e.g. turning `"export"` into Final Cut Pro's Share button with icon
+/// `"square.and.arrow.up"` and empty/custom label).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolbarItemOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// Programmatic override for the window toolbar.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolbarOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "toolSegments")]
+    pub tool_segments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "customItems")]
+    pub custom_items: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "displayMode")]
+    pub display_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hideExtensionItems"
+    )]
+    pub hide_extension_items: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        alias = "itemOverrides",
+        alias = "items",
+        alias = "mods"
+    )]
+    pub item_overrides: BTreeMap<String, ToolbarItemOverride>,
+}
+
+fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| format!("Toolbar {field} must be an array of strings or null"))?;
+    arr.iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("Toolbar {field} entries must be strings"))
+        })
+        .collect()
+}
+
+fn validate_chrome_item(item: &Value, context: &str) -> Result<(), String> {
+    if let Some(raw) = item.as_str() {
+        if let Some(reason) = is_protected_ui_target(raw).or_else(|| is_protected_command(raw)) {
+            return Err(format!("{context} {raw:?} is rejected: {reason}"));
+        }
+        return Ok(());
+    }
+    if let Some(obj) = item.as_object() {
+        for key in ["id", "target", "panel", "route"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && let Some(reason) = is_protected_ui_target(val)
+            {
+                return Err(format!(
+                    "{context} {key}={val:?} is rejected: {reason}"
+                ));
+            }
+        }
+        for key in ["command", "action", "cmd"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && let Some(reason) =
+                    is_protected_command(val).or_else(|| is_protected_ui_target(val))
+            {
+                return Err(format!(
+                    "{context} {key}={val:?} is rejected: {reason}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_toolbar_custom_item(item: &Value) -> Result<(), String> {
+    validate_chrome_item(item, "Toolbar custom item")
+}
+
+impl ToolbarOverride {
+    /// Returns `true` when no toolbar override fields are set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Validates toolbar override fields against supported AppKit options and
+    /// `"settings"` / protected surface exclusions.
+    pub fn validate(&self) -> Result<(), String> {
+        for id in &self.hidden {
+            if id.eq_ignore_ascii_case("settings") {
+                return Err("settings toolbar item is protected and cannot be hidden".into());
+            }
+            if let Some(reason) = is_protected_ui_target(id) {
+                return Err(format!("Toolbar item {id:?} cannot be hidden: {reason}"));
+            }
+        }
+        if let Some(segments) = &self.tool_segments {
+            for seg in segments {
+                normalize_tool_segment(seg)?;
+            }
+        }
+        if let Some(centered) = &self.centered {
+            for id in centered {
+                if id.eq_ignore_ascii_case("settings") || is_protected_ui_target(id).is_some() {
+                    return Err(format!(
+                        "Toolbar item {id:?} is protected and cannot be moved"
+                    ));
+                }
+            }
+        }
+        for item in &self.custom_items {
+            validate_toolbar_custom_item(item)?;
+        }
+        for target in self.item_overrides.keys() {
+            if target.eq_ignore_ascii_case("settings") || is_protected_ui_target(target).is_some() {
+                return Err(format!(
+                    "Toolbar item {target:?} is protected and cannot be modified"
+                ));
+            }
+        }
+        if let Some(style) = self.style.as_deref()
+            && !VALID_TOOLBAR_STYLES.contains(&style)
+        {
+            return Err(format!(
+                "Invalid toolbar style {style:?}; valid options: {}",
+                VALID_TOOLBAR_STYLES.join(", ")
+            ));
+        }
+        if let Some(display_mode) = self.display_mode.as_deref()
+            && !VALID_TOOLBAR_DISPLAY_MODES.contains(&display_mode)
+        {
+            return Err(format!(
+                "Invalid toolbar displayMode {display_mode:?}; valid options: {}",
+                VALID_TOOLBAR_DISPLAY_MODES.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Merges a partial JSON patch into `self` transactionally and validates it.
+    pub fn apply_patch(&mut self, patch: &Value) -> Result<(), String> {
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| "Toolbar patch must be a JSON object".to_owned())?;
+        let mut next = self.clone();
+        if let Some(v) = obj.get("order") {
+            next.order = if v.is_null() {
+                None
+            } else {
+                Some(parse_string_list(v, "order")?)
+            };
+        }
+        if let Some(v) = obj.get("hidden") {
+            next.hidden = if v.is_null() {
+                Vec::new()
+            } else {
+                parse_string_list(v, "hidden")?
+            };
+        }
+        if let Some(v) = obj
+            .get("toolSegments")
+            .or_else(|| obj.get("tool_segments"))
+        {
+            next.tool_segments = if v.is_null() {
+                None
+            } else {
+                let raw = parse_string_list(v, "toolSegments")?;
+                let normalized = raw
+                    .iter()
+                    .map(|s| normalize_tool_segment(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(normalized)
+            };
+        }
+        if let Some(v) = obj
+            .get("customItems")
+            .or_else(|| obj.get("custom_items"))
+        {
+            next.custom_items = if v.is_null() {
+                Vec::new()
+            } else {
+                v.as_array()
+                    .cloned()
+                    .ok_or_else(|| "Toolbar customItems must be an array or null".to_owned())?
+            };
+        }
+        if let Some(v) = obj.get("centered") {
+            next.centered = if v.is_null() {
+                None
+            } else {
+                Some(parse_string_list(v, "centered")?)
+            };
+        }
+        if let Some(v) = obj.get("style") {
+            next.style = if v.is_null() {
+                None
+            } else {
+                Some(
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Toolbar style must be a string or null".to_owned())?,
+                )
+            };
+        }
+        if let Some(v) = obj
+            .get("displayMode")
+            .or_else(|| obj.get("display_mode"))
+        {
+            next.display_mode = if v.is_null() {
+                None
+            } else {
+                Some(
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Toolbar displayMode must be a string or null".to_owned())?,
+                )
+            };
+        }
+        if let Some(v) = obj.get("visible") {
+            next.visible = if v.is_null() {
+                None
+            } else {
+                Some(
+                    v.as_bool()
+                        .ok_or_else(|| "Toolbar visible must be a boolean or null".to_owned())?,
+                )
+            };
+        }
+        if let Some(v) = obj
+            .get("hideExtensionItems")
+            .or_else(|| obj.get("hide_extension_items"))
+        {
+            next.hide_extension_items = if v.is_null() {
+                None
+            } else {
+                Some(v.as_bool().ok_or_else(|| {
+                    "Toolbar hideExtensionItems must be a boolean or null".to_owned()
+                })?)
+            };
+        }
+        if let Some(v) = obj
+            .get("itemOverrides")
+            .or_else(|| obj.get("item_overrides"))
+            .or_else(|| obj.get("items"))
+            .or_else(|| obj.get("mods"))
+        {
+            if v.is_null() {
+                next.item_overrides.clear();
+            } else if let Some(map) = v.as_object() {
+                for (target, raw) in map {
+                    if raw.is_null() {
+                        next.item_overrides.remove(target);
+                        continue;
+                    }
+                    let item_obj = raw.as_object().ok_or_else(|| {
+                        format!("Toolbar itemOverrides[{target:?}] must be an object or null")
+                    })?;
+                    let mut entry = next
+                        .item_overrides
+                        .get(target)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(val) = item_obj.get("label") {
+                        entry.label = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("icon") {
+                        entry.icon = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("tooltip") {
+                        entry.tooltip = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("badge") {
+                        entry.badge = if val.is_null() {
+                            None
+                        } else {
+                            val.as_str().map(str::to_owned)
+                        };
+                    }
+                    if let Some(val) = item_obj.get("hidden") {
+                        entry.hidden = if val.is_null() {
+                            None
+                        } else {
+                            val.as_bool()
+                        };
+                    }
+                    next.item_overrides.insert(target.clone(), entry);
+                }
+            } else {
+                return Err("Toolbar itemOverrides must be an object or null".to_owned());
+            }
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Serializes the toolbar state in the camelCase shape expected by MCP & panel bridge.
+    pub fn to_camel_json(&self) -> Value {
+        json!({
+            "order": self.order,
+            "hidden": self.hidden,
+            "toolSegments": self.tool_segments,
+            "customItems": self.custom_items,
+            "centered": self.centered,
+            "style": self.style,
+            "displayMode": self.display_mode,
+            "visible": self.visible,
+            "hideExtensionItems": self.hide_extension_items,
+            "itemOverrides": self.item_overrides,
+        })
+    }
+}
+
+/// Programmatic override for the status bar.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatusBarOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, alias = "hideDefaults", skip_serializing_if = "Option::is_none")]
+    pub hide_defaults: Option<bool>,
+    #[serde(default, alias = "hideState", skip_serializing_if = "Option::is_none")]
+    pub hide_state: Option<bool>,
+    #[serde(default, alias = "hideDimensions", skip_serializing_if = "Option::is_none")]
+    pub hide_dimensions: Option<bool>,
+    #[serde(default, alias = "hideWorkspace", skip_serializing_if = "Option::is_none")]
+    pub hide_workspace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Value>>,
+}
+
+impl StatusBarOverride {
+    /// Applies a camelCase or snake_case JSON patch to this status bar override.
+    pub fn apply_patch(&mut self, p: &Value) {
+        if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+            self.visible = Some(v);
+        }
+        if let Some(v) = p
+            .get("hideDefaults")
+            .or_else(|| p.get("hide_defaults"))
+            .and_then(Value::as_bool)
+        {
+            self.hide_defaults = Some(v);
+        }
+        if let Some(v) = p
+            .get("hideState")
+            .or_else(|| p.get("hide_state"))
+            .and_then(Value::as_bool)
+        {
+            self.hide_state = Some(v);
+        }
+        if let Some(v) = p
+            .get("hideDimensions")
+            .or_else(|| p.get("hide_dimensions"))
+            .and_then(Value::as_bool)
+        {
+            self.hide_dimensions = Some(v);
+        }
+        if let Some(v) = p
+            .get("hideWorkspace")
+            .or_else(|| p.get("hide_workspace"))
+            .and_then(Value::as_bool)
+        {
+            self.hide_workspace = Some(v);
+        }
+        if let Some(items) = p.get("items").and_then(Value::as_array) {
+            self.items = Some(items.clone());
+        } else if p.get("id").is_some() || p.get("text").is_some() {
+            let mut list = self.items.clone().unwrap_or_default();
+            let item_id = p["id"].as_str().unwrap_or("agent").to_owned();
+            list.retain(|x| x["id"].as_str() != Some(item_id.as_str()));
+            let mut item = p.clone();
+            if item.get("id").is_none() {
+                item["id"] = json!(item_id);
+            }
+            list.push(item);
+            self.items = Some(list);
+        }
+    }
+
+    /// Serializes the status bar override in the camelCase shape expected by MCP & panel bridge.
+    pub fn to_camel_json(&self) -> Value {
+        json!({
+            "visible": self.visible,
+            "hideDefaults": self.hide_defaults.unwrap_or(false),
+            "hideState": self.hide_state.unwrap_or(self.hide_defaults.unwrap_or(false)),
+            "hideDimensions": self.hide_dimensions.unwrap_or(self.hide_defaults.unwrap_or(false)),
+            "hideWorkspace": self.hide_workspace.unwrap_or(self.hide_defaults.unwrap_or(false)),
+            "items": self.items.as_deref().unwrap_or(&[]),
+        })
+    }
+}
+
+/// Programmatic override for timeline chrome sizing and per-section visibility.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TimelineChromeOverride {
+    #[serde(default, alias = "rowHeight", skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<f64>,
+    #[serde(default, alias = "clipRadius", skip_serializing_if = "Option::is_none")]
+    pub clip_radius: Option<f64>,
+    #[serde(default, alias = "gutterWidth", skip_serializing_if = "Option::is_none")]
+    pub gutter_width: Option<f64>,
+    #[serde(default, alias = "rulerHeight", skip_serializing_if = "Option::is_none")]
+    pub ruler_height: Option<f64>,
+    #[serde(default, alias = "keyframeSize", skip_serializing_if = "Option::is_none")]
+    pub keyframe_size: Option<f64>,
+    #[serde(default, alias = "showTransport", skip_serializing_if = "Option::is_none")]
+    pub show_transport: Option<bool>,
+    #[serde(default, alias = "showTimecode", skip_serializing_if = "Option::is_none")]
+    pub show_timecode: Option<bool>,
+    #[serde(default, alias = "showZoomSlider", skip_serializing_if = "Option::is_none")]
+    pub show_zoom_slider: Option<bool>,
+    #[serde(default, alias = "showFooter", skip_serializing_if = "Option::is_none")]
+    pub show_footer: Option<bool>,
+    #[serde(default, alias = "showGraphToggle", skip_serializing_if = "Option::is_none")]
+    pub show_graph_toggle: Option<bool>,
+    #[serde(default, alias = "showModeSwitch", skip_serializing_if = "Option::is_none")]
+    pub show_mode_switch: Option<bool>,
+    #[serde(default, alias = "showCompTabs", skip_serializing_if = "Option::is_none")]
+    pub show_comp_tabs: Option<bool>,
+    #[serde(default, alias = "showEmptyPrompt", skip_serializing_if = "Option::is_none")]
+    pub show_empty_prompt: Option<bool>,
+    /// Ordered list of inline layer columns to display in the timeline outline
+    /// (e.g. `["visibility","audio","solo","lock","shy","threeD","blendMode","parent","inOut","duration","label"]`).
+    /// `None` uses Powermove's default switch set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    #[serde(default, alias = "showColumnHeaders", skip_serializing_if = "Option::is_none")]
+    pub show_column_headers: Option<bool>,
+    /// Show or hide the left track/layer header column (`false` collapses it to
+    /// 0 px, as in Final Cut Pro's magnetic timeline).
+    #[serde(
+        default,
+        alias = "showHeaders",
+        alias = "showTrackHeaders",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub show_headers: Option<bool>,
+    /// Optional Final Cut Pro magnetic-timeline visual mode (primary storyline
+    /// emphasis with clean connected-clip lanes and zero track headers by default).
+    #[serde(
+        default,
+        alias = "magneticStyle",
+        alias = "magnetic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub magnetic_style: Option<bool>,
+}
+
+pub const TIMELINE_COLUMNS: [&str; 12] = [
+    "visibility",
+    "audio",
+    "solo",
+    "lock",
+    "shy",
+    "motionBlur",
+    "threeD",
+    "parent",
+    "blendMode",
+    "inOut",
+    "duration",
+    "label",
+];
+
+fn normalize_timeline_column(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "visibility" | "video" | "eye" | "on" => Some("visibility"),
+        "audio" | "mute" | "speaker" => Some("audio"),
+        "solo" => Some("solo"),
+        "lock" | "locked" => Some("lock"),
+        "shy" => Some("shy"),
+        "motionblur" | "motion_blur" | "mblur" => Some("motionBlur"),
+        "threed" | "3d" | "three_d" => Some("threeD"),
+        "parent" | "parentlink" | "parent_link" => Some("parent"),
+        "blendmode" | "blend" | "mode" | "blend_mode" => Some("blendMode"),
+        "inout" | "in_out" | "in" | "out" => Some("inOut"),
+        "duration" | "dur" => Some("duration"),
+        "label" | "color" | "labelcolor" => Some("label"),
+        _ => None,
+    }
+}
+
+impl TimelineChromeOverride {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply_patch(&mut self, p: &Value) {
+        let num = |a: &str, b: &str, low: f64, high: f64| {
+            p.get(a)
+                .or_else(|| p.get(b))
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(low, high))
+        };
+        let flag = |a: &str, b: &str| p.get(a).or_else(|| p.get(b)).and_then(Value::as_bool);
+        if let Some(n) = num("rowHeight", "row_height", 16.0, 120.0) {
+            self.row_height = Some(n);
+        }
+        if let Some(n) = num("clipRadius", "clip_radius", 0.0, 24.0) {
+            self.clip_radius = Some(n);
+        }
+        if let Some(n) = num("gutterWidth", "gutter_width", 0.0, 600.0) {
+            self.gutter_width = Some(n);
+            if n <= 0.5 {
+                self.show_headers = Some(false);
+            } else if self.show_headers == Some(false) {
+                self.show_headers = Some(true);
+            }
+        }
+        if let Some(n) = num("rulerHeight", "ruler_height", 16.0, 64.0) {
+            self.ruler_height = Some(n);
+        }
+        if let Some(n) = num("keyframeSize", "keyframe_size", 4.0, 24.0) {
+            self.keyframe_size = Some(n);
+        }
+        if let Some(b) = flag("showTransport", "show_transport") {
+            self.show_transport = Some(b);
+        }
+        if let Some(b) = flag("showTimecode", "show_timecode") {
+            self.show_timecode = Some(b);
+        }
+        if let Some(b) = flag("showZoomSlider", "show_zoom_slider") {
+            self.show_zoom_slider = Some(b);
+        }
+        if let Some(b) = flag("showFooter", "show_footer") {
+            self.show_footer = Some(b);
+        }
+        if let Some(b) = flag("showGraphToggle", "show_graph_toggle") {
+            self.show_graph_toggle = Some(b);
+        }
+        if let Some(b) = flag("showModeSwitch", "show_mode_switch") {
+            self.show_mode_switch = Some(b);
+        }
+        if let Some(b) = flag("showCompTabs", "show_comp_tabs") {
+            self.show_comp_tabs = Some(b);
+        }
+        if let Some(b) = flag("showEmptyPrompt", "show_empty_prompt") {
+            self.show_empty_prompt = Some(b);
+        }
+        if let Some(val) = p.get("columns") {
+            if val.is_null() {
+                self.columns = None;
+            } else if let Some(arr) = val.as_array() {
+                let mut cols = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str().and_then(normalize_timeline_column)
+                        && !cols.iter().any(|c| c == s)
+                    {
+                        cols.push(s.to_owned());
+                    }
+                }
+                self.columns = Some(cols);
+            }
+        }
+        if let Some(b) = flag("showColumnHeaders", "show_column_headers") {
+            self.show_column_headers = Some(b);
+        }
+        if let Some(b) = p
+            .get("showHeaders")
+            .or_else(|| p.get("show_headers"))
+            .or_else(|| p.get("showTrackHeaders"))
+            .or_else(|| p.get("show_track_headers"))
+            .and_then(Value::as_bool)
+        {
+            self.show_headers = Some(b);
+            if !b {
+                self.gutter_width = Some(0.0);
+            } else if self.gutter_width.is_some_and(|w| w <= 0.5) {
+                self.gutter_width = None;
+            }
+        }
+        if let Some(b) = p
+            .get("magneticStyle")
+            .or_else(|| p.get("magnetic_style"))
+            .or_else(|| p.get("magnetic"))
+            .and_then(Value::as_bool)
+        {
+            self.magnetic_style = Some(b);
+        }
+    }
+
+    pub fn to_camel_json(&self) -> Value {
+        let effective_gutter = if self.show_headers == Some(false) {
+            0.0
+        } else {
+            self.gutter_width.unwrap_or(220.0)
+        };
+        json!({
+            "rowHeight": self.row_height.unwrap_or(28.0),
+            "clipRadius": self.clip_radius.unwrap_or(4.0),
+            "gutterWidth": effective_gutter,
+            "rulerHeight": self.ruler_height.unwrap_or(24.0),
+            "keyframeSize": self.keyframe_size.unwrap_or(8.0),
+            "showTransport": self.show_transport.unwrap_or(true),
+            "showTimecode": self.show_timecode.unwrap_or(true),
+            "showZoomSlider": self.show_zoom_slider.unwrap_or(true),
+            "showFooter": self.show_footer.unwrap_or(true),
+            "showGraphToggle": self.show_graph_toggle.unwrap_or(true),
+            "showModeSwitch": self.show_mode_switch.unwrap_or(true),
+            "showCompTabs": self.show_comp_tabs.unwrap_or(true),
+            "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
+            "columns": self.columns,
+            "showColumnHeaders": self.show_column_headers.unwrap_or(false),
+            "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
+            "magneticStyle": self.magnetic_style.unwrap_or(false),
+        })
+    }
+}
+
+/// Geometry and visibility for a popped-out floating panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingPanelRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+/// Serializable chrome customization state for headers, toolbar, status bar,
+/// timeline chrome, and floating panels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditorChromeState {
+    #[serde(default, alias = "panelHeaders", skip_serializing_if = "BTreeMap::is_empty")]
+    pub panel_headers: BTreeMap<String, PanelHeaderOverride>,
+    #[serde(default)]
+    pub toolbar: ToolbarOverride,
+    #[serde(default, alias = "statusBar")]
+    pub status_bar: StatusBarOverride,
+    #[serde(default, skip_serializing_if = "TimelineChromeOverride::is_empty")]
+    pub timeline: TimelineChromeOverride,
+    #[serde(default, alias = "floatingPanels", skip_serializing_if = "BTreeMap::is_empty")]
+    pub floating_panels: BTreeMap<String, FloatingPanelRect>,
+}
+
+impl EditorChromeState {
+    /// Validates all chrome overrides and rejects protected settings, system,
+    /// and security targets.
+    pub fn validate(&self) -> Result<(), String> {
+        for panel_id in self.panel_headers.keys() {
+            let id = panel_id.trim();
+            if id.is_empty() {
+                return Err("Panel header override id cannot be empty".into());
+            }
+            if id.eq_ignore_ascii_case("settings") || is_protected_ui_target(id).is_some() {
+                return Err(format!("Panel header {id:?} is protected"));
+            }
+        }
+        self.toolbar.validate()?;
+        if let Some(items) = &self.status_bar.items {
+            for item in items {
+                validate_chrome_item(item, "Status bar item")?;
+            }
+        }
+        for (panel_id, rect) in &self.floating_panels {
+            validate_floating_target(panel_id, rect)?;
+        }
+        Ok(())
+    }
+
+    /// Sets or merges a panel header override. `"settings"` is always protected.
+    pub fn set_panel_header(
+        &mut self,
+        panel_id: &str,
+        patch: PanelHeaderOverride,
+    ) -> Result<(), String> {
+        let id = panel_id.trim();
+        if id.is_empty() {
+            return Err("Panel id cannot be empty".into());
+        }
+        if id.eq_ignore_ascii_case("settings") || is_protected_ui_target(id).is_some() {
+            return Err("settings panel header is protected".into());
+        }
+        self.panel_headers.insert(id.to_owned(), patch);
+        Ok(())
+    }
+
+    /// Clears a single panel header override or all overrides when `None`.
+    pub fn clear_panel_header(&mut self, panel_id: Option<&str>) {
+        match panel_id {
+            Some(id) => {
+                self.panel_headers.remove(id);
+            }
+            None => self.panel_headers.clear(),
+        }
+    }
+
+    /// Applies a toolbar override. `"settings"` can never be hidden.
+    pub fn set_toolbar(&mut self, mut override_: ToolbarOverride) -> Result<(), String> {
+        override_.validate()?;
+        override_
+            .hidden
+            .retain(|id| !id.eq_ignore_ascii_case("settings"));
+        self.toolbar = override_;
+        Ok(())
+    }
+
+    /// Applies a status bar override.
+    pub fn set_status_bar(&mut self, override_: StatusBarOverride) {
+        self.status_bar = override_;
+    }
+
+    /// Applies a timeline chrome override.
+    pub fn set_timeline(&mut self, override_: TimelineChromeOverride) {
+        self.timeline = override_;
+    }
+}
+
+/// Summary metadata returned by [`EditorControlPlane::list_workspaces`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub active: bool,
+    pub scope: String,
+}
+
+/// Complete programmatic state of the Powermove editor shell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditorControlPlane {
+    pub layout: Layout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_panel: Option<String>,
+    pub active_tool: String,
+    pub active_shape_variant: String,
+    #[serde(default)]
+    pub chrome: EditorChromeState,
+    #[serde(default)]
+    pub theme: ThemeOverride,
+    #[serde(default)]
+    pub keymap: Keymap,
+    #[serde(default)]
+    pub workspaces: Vec<Value>,
+    pub active_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_trash: Vec<String>,
+    #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
+    pub controls: ControlStyleRegistry,
+}
+
+impl Default for EditorControlPlane {
+    fn default() -> Self {
+        let workspaces = workspace::seeded(&[]);
+        let active_workspace_id = workspace::FALLBACK.to_owned();
+        let layout = workspace::preset(&active_workspace_id)
+            .map(|r| workspace::layout(&r))
+            .unwrap_or_else(|| Layout::preset(workspace::FALLBACK));
+        Self {
+            layout,
+            maximized_panel: None,
+            active_tool: "toolSelect".into(),
+            active_shape_variant: "rect".into(),
+            chrome: EditorChromeState::default(),
+            theme: ThemeOverride::default(),
+            keymap: Keymap::default(),
+            workspaces,
+            active_workspace_id,
+            workspace_trash: Vec::new(),
+            controls: ControlStyleRegistry::default(),
+        }
+    }
+}
+
+/// Atomic snapshot of all UI state (layout, chrome, theme, keymap, controls,
+/// tools, workspaces) for script transaction rollback and Undo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub control_plane: EditorControlPlane,
+    pub theme_dark_patch: Vec<(String, f64)>,
+    pub theme_light_patch: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
+    pub controls: ControlStyleRegistry,
+}
+
+thread_local! {
+    static CONTROL_PLANE: RefCell<EditorControlPlane> = RefCell::new(EditorControlPlane::default());
+}
+
+/// Returns a clone of the thread-local [`EditorControlPlane`].
+pub fn current() -> EditorControlPlane {
+    CONTROL_PLANE.with(|c| c.borrow().clone())
+}
+
+/// Replaces the thread-local [`EditorControlPlane`] and syncs thread-local
+/// `theme` and `keymap` state atomically.
+pub fn replace_current(plane: EditorControlPlane) -> Result<(), String> {
+    plane.layout.validate().map_err(|e| e.to_string())?;
+    plane.chrome.toolbar.validate()?;
+    plane.controls.validate()?;
+    theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
+    keymap::set_active_keymap(plane.keymap.clone())?;
+    CONTROL_PLANE.with(|c| *c.borrow_mut() = plane);
+    Ok(())
+}
+
+/// Mutates the thread-local [`EditorControlPlane`] atomically; rolls back on error.
+pub fn update_current<T>(
+    f: impl FnOnce(&mut EditorControlPlane) -> Result<T, String>,
+) -> Result<T, String> {
+    let before = capture_ui_snapshot();
+    let mut next = before.control_plane.clone();
+    match f(&mut next) {
+        Ok(out) => {
+            if let Err(err) = replace_current(next) {
+                let _ = restore_ui_snapshot(&before);
+                return Err(err);
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            let _ = restore_ui_snapshot(&before);
+            Err(err)
+        }
+    }
+}
+
+/// Captures a transactional [`UiSnapshot`] of the current thread-local UI state.
+pub fn capture_ui_snapshot() -> UiSnapshot {
+    CONTROL_PLANE.with(|c| c.borrow().capture_ui_snapshot())
+}
+
+/// Restores a previously captured [`UiSnapshot`] atomically.
+pub fn restore_ui_snapshot(snapshot: &UiSnapshot) -> Result<(), String> {
+    CONTROL_PLANE.with(|c| c.borrow_mut().restore_ui_snapshot(snapshot))
+}
+
+impl EditorControlPlane {
+    /// Captures a full atomic UI snapshot (layout, chrome, theme, keymap, controls,
+    /// tools, workspaces).
+    pub fn capture_ui_snapshot(&self) -> UiSnapshot {
+        let theme_dark_patch = self.theme.to_patch(Scheme::Dark).unwrap_or_default();
+        let theme_light_patch = self.theme.to_patch(Scheme::Light).unwrap_or_default();
+        UiSnapshot {
+            control_plane: self.clone(),
+            theme_dark_patch,
+            theme_light_patch,
+            controls: self.controls.clone(),
+        }
+    }
+
+    /// Restores a [`UiSnapshot`] atomically, including theme, keymap, and control
+    /// style / component mount state.
+    pub fn restore_ui_snapshot(&mut self, snapshot: &UiSnapshot) -> Result<(), String> {
+        snapshot
+            .control_plane
+            .layout
+            .validate()
+            .map_err(|e| e.to_string())?;
+        snapshot.control_plane.chrome.toolbar.validate()?;
+        snapshot.control_plane.controls.validate()?;
+        snapshot.controls.validate()?;
+        theme::set_override(snapshot.control_plane.theme.clone()).map_err(|e| e.0)?;
+        theme::set_schemes(
+            snapshot.theme_dark_patch.clone(),
+            snapshot.theme_light_patch.clone(),
+        )
+        .map_err(|e| e.0)?;
+        keymap::set_active_keymap(snapshot.control_plane.keymap.clone())?;
+        let restored_controls = if !snapshot.controls.is_empty() {
+            snapshot.controls.clone()
+        } else {
+            snapshot.control_plane.controls.clone()
+        };
+        *self = snapshot.control_plane.clone();
+        self.controls = restored_controls;
+        Ok(())
+    }
+
+    /// Exports the full layout spec plus floating panels and maximized state.
+    pub fn layout_spec(&self) -> Value {
+        let mut spec = self.layout.to_full_spec();
+        if let Some(obj) = spec.as_object_mut() {
+            obj.insert(
+                "floating_panels".into(),
+                serde_json::to_value(&self.chrome.floating_panels).unwrap_or(json!({})),
+            );
+            obj.insert(
+                "maximized_panel".into(),
+                serde_json::to_value(&self.maximized_panel).unwrap_or(Value::Null),
+            );
+        }
+        spec
+    }
+
+    /// Applies a full or partial layout spec atomically, syncing the active workspace record.
+    pub fn apply_layout_spec(&mut self, spec: &Value) -> Result<(), String> {
+        let snap = self.capture_ui_snapshot();
+        let mut next_layout = self.layout.clone();
+        next_layout.apply_full_spec(spec)?;
+        if let Some(fp) = spec
+            .get("floating_panels")
+            .or_else(|| spec.get("floatingPanels"))
+        {
+            let parsed: BTreeMap<String, FloatingPanelRect> = serde_json::from_value(fp.clone())
+                .map_err(|e| format!("Invalid floating_panels: {e}"))?;
+            for (id, rect) in &parsed {
+                validate_floating_target(id, rect)?;
+            }
+            self.chrome.floating_panels = parsed;
+        }
+        if let Some(max_val) = spec
+            .get("maximized_panel")
+            .or_else(|| spec.get("maximizedPanel"))
+        {
+            self.maximized_panel = if max_val.is_null() {
+                None
+            } else {
+                let p = max_val
+                    .as_str()
+                    .ok_or_else(|| "maximized_panel must be a string or null".to_owned())?;
+                if next_layout.find(p).is_none() {
+                    return Err(format!("Cannot maximize panel not in layout: {p}"));
+                }
+                Some(p.to_owned())
+            };
+        }
+        self.layout = next_layout;
+        self.active_workspace_id = self.layout.workspace.clone();
+        self.sync_active_record();
+        if let Err(e) = self.layout.validate() {
+            let _ = self.restore_ui_snapshot(&snap);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Pops out `panel_id` from its dock into a floating panel at `rect`.
+    /// `"viewer"` and `"settings"` are protected.
+    pub fn popout_panel(
+        &mut self,
+        panel_id: &str,
+        rect: FloatingPanelRect,
+    ) -> Result<FloatingPanelRect, String> {
+        validate_floating_target(panel_id, &rect)?;
+        let mut next_layout = self.layout.clone();
+        if next_layout.find(panel_id).is_some() {
+            next_layout
+                .close_panel(panel_id)
+                .map_err(|e| e.to_string())?;
+        } else if !PANELS.contains(&panel_id)
+            && !self.chrome.floating_panels.contains_key(panel_id)
+        {
+            return Err(format!("Unknown panel: {panel_id}"));
+        }
+        let stored = FloatingPanelRect {
+            visible: true,
+            ..rect
+        };
+        self.layout = next_layout;
+        if self.maximized_panel.as_deref() == Some(panel_id) {
+            self.maximized_panel = None;
+        }
+        self.chrome
+            .floating_panels
+            .insert(panel_id.to_owned(), stored.clone());
+        self.sync_active_record();
+        Ok(stored)
+    }
+
+    /// Docks a floating (or closed/existing) panel into `dock_id` (`"left"`, `"right"`,
+    /// `"bottom"`, `"top"`).
+    pub fn dock_floating(&mut self, panel_id: &str, dock_id: &str) -> Result<(), String> {
+        if panel_id.eq_ignore_ascii_case("settings") {
+            return Err("settings panel is protected".into());
+        }
+        if !matches!(dock_id, "left" | "right" | "bottom" | "top") {
+            return Err(format!("Unknown dock: {dock_id}"));
+        }
+        let was_floating = self.chrome.floating_panels.remove(panel_id);
+        let mut next_layout = self.layout.clone();
+        if next_layout.find(panel_id).is_some() {
+            let edge = match dock_id {
+                "left" => crate::layout::Edge::Left,
+                "right" => crate::layout::Edge::Right,
+                "top" => crate::layout::Edge::Top,
+                _ => crate::layout::Edge::Bottom,
+            };
+            next_layout
+                .move_panel_to(panel_id, DropTarget::Edge(edge))
+                .map_err(|e| e.to_string())?;
+        } else {
+            if was_floating.is_none() && !PANELS.contains(&panel_id) {
+                return Err(format!("Panel is not floating or known: {panel_id}"));
+            }
+            let panels = Panels::default();
+            if PANELS.contains(&panel_id) {
+                next_layout
+                    .show_panel(panel_id, &panels)
+                    .map_err(|e| e.to_string())?;
+                let edge = match dock_id {
+                    "left" => crate::layout::Edge::Left,
+                    "right" => crate::layout::Edge::Right,
+                    "top" => crate::layout::Edge::Top,
+                    _ => crate::layout::Edge::Bottom,
+                };
+                next_layout
+                    .move_panel_to(panel_id, DropTarget::Edge(edge))
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let group = Group {
+                    tabs: vec![panel_id.to_owned()],
+                    active: 0,
+                    size: None,
+                    collapsed: false,
+                };
+                if let Some(d) = next_layout.docks.iter_mut().find(|d| d.id == dock_id) {
+                    d.groups.push(group);
+                    d.collapsed = false;
+                } else {
+                    next_layout.docks.push(Dock {
+                        id: dock_id.to_owned(),
+                        size: Some(pm_design::workspace::DEFAULT_RIGHT),
+                        groups: vec![group],
+                        collapsed: false,
+                    });
+                }
+                next_layout.validate().map_err(|e| e.to_string())?;
+            }
+        }
+        self.layout = next_layout;
+        self.sync_active_record();
+        Ok(())
+    }
+
+    /// Maximizes `panel` (or restores normal layout when `None`).
+    pub fn maximize_panel(&mut self, panel: Option<&str>) -> Result<(), String> {
+        if let Some(id) = panel
+            && self.layout.find(id).is_none()
+        {
+            return Err(format!("Panel {id} is not open in any dock"));
+        }
+        self.maximized_panel = panel.map(str::to_owned);
+        Ok(())
+    }
+
+    // --- Workspace CRUD + JSON Export/Import ---
+
+    /// Lists all available workspaces with summary flags.
+    pub fn list_workspaces(&self) -> Vec<WorkspaceSummary> {
+        self.workspaces
+            .iter()
+            .filter(|r| workspace::usable(r))
+            .map(|r| {
+                let id = workspace::record_id(r).unwrap_or_default().to_owned();
+                WorkspaceSummary {
+                    active: id == self.active_workspace_id,
+                    id,
+                    name: workspace::record_name(r).to_owned(),
+                    builtin: workspace::is_builtin(r),
+                    scope: r
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .unwrap_or("global")
+                        .to_owned(),
+                }
+            })
+            .collect()
+    }
+
+    /// Gets a workspace record by `id`, falling back to built-in and named presets.
+    pub fn get_workspace(&self, id: &str) -> Option<Value> {
+        self.workspaces
+            .iter()
+            .find(|r| workspace::record_id(r) == Some(id))
+            .cloned()
+            .or_else(|| workspace::preset(id))
+            .or_else(|| workspace::named_preset_record(id))
+    }
+
+    /// Activates workspace `id` (or built-in preset if not yet stored).
+    pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
+        let record = self
+            .get_workspace(id)
+            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        if !workspace::usable(&record) {
+            return Err(format!("Workspace {id} has no usable docks"));
+        }
+        let resolved_id = workspace::record_id(&record).unwrap_or(id);
+        if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
+            let bundle: crate::interface_mod::PersistedInterfaceMod =
+                serde_json::from_value(mod_val.clone())
+                    .map_err(|e| format!("Invalid interfaceMod: {e}"))?;
+            bundle.validate()?;
+            let snap = self.capture_ui_snapshot();
+            if let Err(err) = self.apply_interface_mod_bundle(&bundle) {
+                let _ = self.restore_ui_snapshot(&snap);
+                return Err(err);
+            }
+            if self.chrome.floating_panels.is_empty() {
+                self.chrome.floating_panels = workspace::floating_panels(&record);
+            }
+        } else {
+            let snap = self.capture_ui_snapshot();
+            let reset_result = (|| -> Result<(), String> {
+                if matches!(
+                    resolved_id,
+                    "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
+                ) {
+                    let (theme_preset, controls, headers, toolbar, timeline) =
+                        preset_chrome_and_styles(resolved_id)?;
+                    theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
+                    self.theme = theme_preset;
+                    self.controls = controls;
+                    self.chrome.panel_headers = headers;
+                    self.chrome.set_toolbar(toolbar)?;
+                    self.chrome.status_bar = StatusBarOverride::default();
+                    self.chrome.timeline = timeline;
+                    self.chrome.floating_panels = workspace::floating_panels(&record);
+                } else {
+                    theme::set_override(ThemeOverride::default()).map_err(|e| e.0)?;
+                    self.theme = ThemeOverride::default();
+                    self.controls = ControlStyleRegistry::default();
+                    self.chrome = EditorChromeState {
+                        floating_panels: workspace::floating_panels(&record),
+                        ..EditorChromeState::default()
+                    };
+                }
+                Ok(())
+            })();
+            if let Err(err) = reset_result {
+                let _ = self.restore_ui_snapshot(&snap);
+                return Err(err);
+            }
+        }
+        self.upsert_record(record.clone());
+        self.layout = workspace::layout(&record);
+        self.active_workspace_id = resolved_id.to_owned();
+        self.maximized_panel = None;
+        Ok(record)
+    }
+
+    fn apply_interface_mod_bundle(
+        &mut self,
+        bundle: &crate::interface_mod::PersistedInterfaceMod,
+    ) -> Result<(), String> {
+        bundle.validate()?;
+        if let Some(theme_override) = &bundle.theme {
+            theme::set_override(theme_override.clone()).map_err(|e| e.0)?;
+            self.theme = theme_override.clone();
+        }
+        if let Some(km_val) = &bundle.keymap {
+            let km = keymap::import_json(km_val)?;
+            self.keymap = km;
+        }
+        self.chrome = bundle.chrome.clone();
+        self.controls = bundle.controls.clone();
+        Ok(())
+    }
+
+    /// Creates a new workspace record (optionally with `layout`), stores it,
+    /// and returns the created record.
+    pub fn create_workspace(
+        &mut self,
+        name: &str,
+        layout: Option<Layout>,
+    ) -> Result<Value, String> {
+        let validated_name = crate::layout::layout_name(name).map_err(|e| e.to_string())?;
+        let taken: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|r| workspace::record_name(r).to_owned())
+            .collect();
+        let unique_name = workspace::free_name(&validated_name, &taken);
+        let id = workspace::new_id();
+        let mut l = layout.unwrap_or_else(|| self.layout.clone());
+        l.workspace = id.clone();
+        l.validate().map_err(|e| e.to_string())?;
+        let base = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "name": unique_name,
+            "builtin": false,
+            "scope": "global",
+            "projectId": Value::Null,
+            "layout": {"docks": []},
+        });
+        let mut record = workspace::write(&l, &base);
+        workspace::write_floating_panels(&mut record, &self.chrome.floating_panels);
+        self.upsert_record(record.clone());
+        Ok(record)
+    }
+
+    /// Updates an existing workspace record's `name` or `layout` fields.
+    pub fn update_workspace(&mut self, id: &str, patch: &Value) -> Result<Value, String> {
+        let mut record = self
+            .get_workspace(id)
+            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        if let Some(name) = patch.get("name").and_then(Value::as_str) {
+            let valid = crate::layout::layout_name(name).map_err(|e| e.to_string())?;
+            record["name"] = json!(valid);
+        }
+        if patch.get("layout").is_some() {
+            let mut l = workspace::layout(&record);
+            l.apply_full_spec(&patch["layout"])?;
+            record = workspace::write(&l, &record);
+        }
+        if !workspace::usable(&record) {
+            return Err("Updated workspace has no usable docks".into());
+        }
+        self.upsert_record(record.clone());
+        if self.active_workspace_id == id {
+            self.layout = workspace::layout(&record);
+        }
+        Ok(record)
+    }
+
+    /// Renames workspace `id` to `new_name`.
+    pub fn rename_workspace(&mut self, id: &str, new_name: &str) -> Result<Value, String> {
+        let valid = crate::layout::layout_name(new_name).map_err(|e| e.to_string())?;
+        let mut record = self
+            .get_workspace(id)
+            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        record["name"] = json!(valid);
+        self.upsert_record(record.clone());
+        Ok(record)
+    }
+
+    /// Duplicates workspace `id` (optionally named `new_name`).
+    pub fn duplicate_workspace(
+        &mut self,
+        id: &str,
+        new_name: Option<&str>,
+    ) -> Result<Value, String> {
+        let src = self
+            .get_workspace(id)
+            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        let taken: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|r| workspace::record_name(r).to_owned())
+            .collect();
+        let wanted = match new_name {
+            Some(n) => crate::layout::layout_name(n).map_err(|e| e.to_string())?,
+            None => workspace::save_name(workspace::record_name(&src), &taken),
+        };
+        let unique = workspace::free_name(&wanted, &taken);
+        let new_id = workspace::new_id();
+        let mut copy = src;
+        copy["id"] = json!(new_id);
+        copy["name"] = json!(unique);
+        copy["builtin"] = json!(false);
+        copy["scope"] = json!("global");
+        copy["projectId"] = Value::Null;
+        self.upsert_record(copy.clone());
+        Ok(copy)
+    }
+
+    /// Deletes a non-built-in workspace `id`. Built-in presets are protected.
+    pub fn delete_workspace(&mut self, id: &str) -> Result<(), String> {
+        let record = self
+            .get_workspace(id)
+            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        if workspace::is_builtin(&record) {
+            return Err("Built-in workspaces cannot be deleted".into());
+        }
+        self.workspaces
+            .retain(|r| workspace::record_id(r) != Some(id));
+        if !self.workspace_trash.iter().any(|t| t == id) {
+            self.workspace_trash.push(id.to_owned());
+        }
+        if self.active_workspace_id == id {
+            let _ = self.activate_workspace(workspace::FALLBACK);
+        }
+        Ok(())
+    }
+
+    /// Resets workspace `id` to its shipped built-in definition (or fallback).
+    pub fn reset_workspace(&mut self, id: &str) -> Result<Value, String> {
+        let shipped = workspace::preset(id)
+            .or_else(|| workspace::named_preset_record(id))
+            .ok_or_else(|| format!("Workspace {id} is not a built-in preset"))?;
+        self.upsert_record(shipped.clone());
+        if self.active_workspace_id == id {
+            self.layout = workspace::layout(&shipped);
+            self.chrome.floating_panels.clear();
+            self.maximized_panel = None;
+        }
+        Ok(shipped)
+    }
+
+    /// Exports workspace `id` (or the active workspace when `None`) as JSON.
+    /// Exporting the active workspace embeds `"interfaceMod"` (`version`,
+    /// `theme`, `chrome`, `controls`, `keymap`) alongside layout & floating panels.
+    pub fn export_workspace_json(&self, id: Option<&str>) -> Result<Value, String> {
+        let target = id.unwrap_or(&self.active_workspace_id);
+        let record = self
+            .get_workspace(target)
+            .or_else(|| workspace::preset(target))
+            .or_else(|| workspace::named_preset_record(target))
+            .ok_or_else(|| format!("Unknown workspace: {target}"))?;
+        if target == self.active_workspace_id {
+            let mut out = workspace::write(&self.layout, &record);
+            workspace::write_floating_panels(&mut out, &self.chrome.floating_panels);
+            let bundle = crate::interface_mod::PersistedInterfaceMod::for_export(self);
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "interfaceMod".into(),
+                    serde_json::to_value(&bundle).map_err(|e| e.to_string())?,
+                );
+            }
+            Ok(out)
+        } else {
+            Ok(record)
+        }
+    }
+
+    /// Imports a workspace definition JSON, optionally activating it immediately.
+    /// Remains backwards-compatible with legacy layout-only workspace JSON; when
+    /// `"interfaceMod"` is present, validates and preserves it on the record and
+    /// applies its `theme`, `chrome`, `controls`, and `keymap` on activation.
+    pub fn import_workspace_json(
+        &mut self,
+        value: &Value,
+        activate: bool,
+    ) -> Result<Value, String> {
+        let text = value.to_string();
+        let mut parsed = workspace::check_definition(&text)?;
+        if let Some(mod_val) = parsed.get("interfaceMod").filter(|v| !v.is_null()) {
+            let bundle: crate::interface_mod::PersistedInterfaceMod =
+                serde_json::from_value(mod_val.clone())
+                    .map_err(|e| format!("Invalid interfaceMod: {e}"))?;
+            bundle.validate()?;
+            parsed["interfaceMod"] = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
+        }
+        let raw_id = workspace::record_id(&parsed).map(str::to_owned);
+        let id = match raw_id {
+            Some(id) if !workspace::preset(&id).is_some_and(|_| workspace::is_builtin(&parsed)) => {
+                id
+            }
+            _ => workspace::new_id(),
+        };
+        parsed["id"] = json!(id);
+        parsed["builtin"] = json!(false);
+        if parsed.get("name").and_then(Value::as_str).is_none() {
+            parsed["name"] = json!("Imported Workspace");
+        }
+        let layout = workspace::layout(&parsed);
+        layout.validate().map_err(|e| e.to_string())?;
+        let written = workspace::write(&layout, &parsed);
+        self.upsert_record(written.clone());
+        if activate {
+            self.activate_workspace(&id)?;
+        }
+        Ok(written)
+    }
+
+    /// Atomically applies a complete named editor preset (`"after-effects"`,
+    /// `"premiere-pro"`, `"davinci-resolve"`, `"powermove"`): layout (with
+    /// `full_width_bottom: true` for AE/Resolve), theme tokens, keymap preset,
+    /// panel header titles, and toolbar order!
+    pub fn apply_named_preset(&mut self, preset_id: &str) -> Result<(), String> {
+        let preset_id = match preset_id {
+            "fcp" | "fcpx" => "final-cut-pro",
+            other => other,
+        };
+        let snap = self.capture_ui_snapshot();
+        let result = (|| -> Result<(), String> {
+            let layout = match preset_id {
+                "after-effects" => Layout::after_effects_preset(),
+                "premiere-pro" => Layout::premiere_pro_preset(),
+                "davinci-resolve" => Layout::davinci_resolve_preset(),
+                "final-cut-pro" => Layout::final_cut_pro_preset(),
+                "powermove" | "default" => Layout::preset(workspace::FALLBACK),
+                other => return Err(format!("Unknown editor preset: {other}")),
+            };
+            layout.validate().map_err(|e| e.to_string())?;
+            let (theme_preset, next_controls, headers, toolbar, timeline) =
+                preset_chrome_and_styles(preset_id)?;
+            theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
+            let km = keymap::apply_preset(preset_id)?;
+
+            self.layout = layout;
+            self.maximized_panel = None;
+            self.theme = theme_preset;
+            self.keymap = km;
+            self.controls = next_controls;
+            self.chrome.panel_headers = headers;
+            self.chrome.set_toolbar(toolbar)?;
+            self.chrome.status_bar = StatusBarOverride::default();
+            self.chrome.timeline = timeline;
+            self.chrome.floating_panels.clear();
+            self.active_workspace_id = self.layout.workspace.clone();
+            if let Some(record) = workspace::named_preset_record(preset_id) {
+                self.upsert_record(record);
+            }
+            self.sync_active_record();
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = self.restore_ui_snapshot(&snap);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    // --- Theme Control ---
+
+    pub fn set_theme_mode(&mut self, mode: Option<&str>) -> Result<(), String> {
+        let mut next = self.theme.clone();
+        next.set_mode(mode).map_err(|e| e.0)?;
+        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        self.theme = next;
+        Ok(())
+    }
+
+    pub fn patch_theme_tokens<K, V>(
+        &mut self,
+        scheme: Option<Scheme>,
+        entries: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<(), String>
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut next = self.theme.clone();
+        next.patch_tokens(scheme, entries).map_err(|e| e.0)?;
+        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        self.theme = next;
+        Ok(())
+    }
+
+    pub fn patch_theme_numeric<'a>(
+        &mut self,
+        scheme: Option<Scheme>,
+        entries: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> Result<(), String> {
+        let mut next = self.theme.clone();
+        next.patch_numeric(scheme, entries).map_err(|e| e.0)?;
+        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        self.theme = next;
+        Ok(())
+    }
+
+    pub fn set_theme_custom_css(&mut self, css: Option<String>) {
+        self.theme.set_custom_css(css);
+        let _ = theme::set_override(self.theme.clone());
+    }
+
+    pub fn reset_theme(&mut self, keys: Option<&[String]>) {
+        self.theme.reset_tokens(keys);
+        let _ = theme::set_override(self.theme.clone());
+    }
+
+    pub fn theme_schema(
+        &self,
+        scheme: Scheme,
+        accessibility: Accessibility,
+    ) -> Result<Vec<TokenSchemaEntry>, String> {
+        self.theme.schema(scheme, accessibility).map_err(|e| e.0)
+    }
+
+    // --- Keymap Control ---
+
+    pub fn apply_keymap_preset(&mut self, id: &str) -> Result<Keymap, String> {
+        let km = keymap::apply_preset(id)?;
+        self.keymap = km.clone();
+        Ok(km)
+    }
+
+    pub fn bind_key(
+        &mut self,
+        command: &str,
+        keys: &[String],
+        args: Vec<Value>,
+    ) -> Result<Keymap, String> {
+        keymap::set_active_keymap(self.keymap.clone())?;
+        let km = keymap::bind(command, keys, args)?;
+        self.keymap = km.clone();
+        Ok(km)
+    }
+
+    pub fn unbind_key(&mut self, command: &str, keys: &[String]) -> Result<Keymap, String> {
+        keymap::set_active_keymap(self.keymap.clone())?;
+        let km = keymap::unbind(command, keys)?;
+        self.keymap = km.clone();
+        Ok(km)
+    }
+
+    pub fn keymap_conflicts(&self) -> Vec<Clash> {
+        keymap::conflicts(&keymap::effective(&self.keymap))
+    }
+
+    pub fn export_keymap_json(&self) -> Value {
+        keymap::to_value(&self.keymap)
+    }
+
+    pub fn import_keymap_json(&mut self, value: &Value) -> Result<Keymap, String> {
+        let km = keymap::import_json(value)?;
+        self.keymap = km.clone();
+        Ok(km)
+    }
+
+    // --- Control Styling, Liquid Glass & Component Authorship ---
+
+    /// Returns the full truthful inventory of stylable controls, protected
+    /// surfaces, and valid target/component namespaces.
+    pub fn controls_inventory(&self) -> Value {
+        serde_json::to_value(ControlInventory::catalog()).unwrap_or(Value::Null)
+    }
+
+    /// Returns either the full [`ControlStyleRegistry`] state (`None`) or the
+    /// resolved style, raw override, protection status, and mounted component
+    /// for a specific `target` (`Some`).
+    pub fn controls_get(&self, target: Option<&str>) -> Value {
+        match target {
+            None => json!({
+                "isEmpty": self.controls.is_empty(),
+                "global": self.controls.global,
+                "classes": self.controls.classes,
+                "surfaces": self.controls.surfaces,
+                "controls": self.controls.controls,
+                "components": self.controls.components,
+            }),
+            Some(raw_target) => {
+                let target = raw_target.trim();
+                let protected_reason = is_protected_ui_target(target);
+                let scheme = self.theme.effective_scheme(Scheme::Dark);
+                let tokens = self
+                    .theme
+                    .resolve(scheme, Accessibility::default())
+                    .unwrap_or_else(|_| Tokens::new(scheme, Accessibility::default()));
+                let (class, surface, id) = infer_target_triple(target);
+                let resolved = self.controls.resolve(&tokens, &class, &surface, &id);
+                let raw_override = if target == "global" {
+                    (!self.controls.global.is_empty()).then_some(&self.controls.global)
+                } else if let Some(cls) = target.strip_prefix("class:") {
+                    self.controls.classes.get(cls)
+                } else if let Some(surf) = target.strip_prefix("surface:") {
+                    self.controls.surfaces.get(surf)
+                } else {
+                    self.controls.controls.get(target)
+                };
+                let component = self.controls.components.get(target);
+                json!({
+                    "target": target,
+                    "protected": protected_reason.is_some(),
+                    "protectedReason": protected_reason,
+                    "resolved": resolved,
+                    "override": raw_override,
+                    "component": component,
+                })
+            }
+        }
+    }
+
+    /// Validates and applies a partial [`ControlStyle`] JSON patch onto `target`.
+    pub fn controls_set(&mut self, target: &str, style: &Value) -> Result<Value, String> {
+        if let Some(reason) = is_protected_ui_target(target) {
+            return Err(reason.to_owned());
+        }
+        let parsed = ControlStyle::from_json_value(style)?;
+        let mut next = self.controls.clone();
+        next.set(target, parsed)?;
+        self.controls = next;
+        Ok(self.controls_get(Some(target)))
+    }
+
+    /// Atomically validates and applies a JSON object map of `{ target: stylePatch }`.
+    pub fn controls_set_many(&mut self, map: &Value) -> Result<Value, String> {
+        let obj = map
+            .as_object()
+            .ok_or_else(|| "controls.setMany requires a JSON object mapping target -> style".to_owned())?;
+        let mut entries = BTreeMap::new();
+        for (target, style_val) in obj {
+            if let Some(reason) = is_protected_ui_target(target) {
+                return Err(reason.to_owned());
+            }
+            let parsed = ControlStyle::from_json_value(style_val)?;
+            entries.insert(target.clone(), parsed);
+        }
+        self.controls.set_many(&entries)?;
+        Ok(self.controls_get(None))
+    }
+
+    /// Applies a control style preset (`"default"`, `"after-effects"`,
+    /// `"flat-square"`, `"liquid-glass"`, `"davinci-resolve"`, `"premiere-pro"`,
+    /// `"blender"`, or `"capcut"`).
+    pub fn controls_preset(&mut self, name: &str) -> Result<Value, String> {
+        self.controls.apply_preset(name)?;
+        Ok(json!({
+            "preset": name,
+            "registry": self.controls_get(None),
+        }))
+    }
+
+    /// Validates and mounts a sanctioned [`UiComponentSpec`] JSON tree onto `target`.
+    pub fn controls_mount(
+        &mut self,
+        target: &str,
+        spec: &Value,
+        mode: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(reason) = is_protected_ui_target(target) {
+            return Err(reason.to_owned());
+        }
+        let mount_mode = match mode {
+            Some(m) => UiMountMode::parse(m)?,
+            None => UiMountMode::default(),
+        };
+        let parsed_spec: UiComponentSpec = serde_json::from_value(spec.clone())
+            .map_err(|e| format!("Invalid UiComponentSpec: {e}"))?;
+        let mut next = self.controls.clone();
+        next.mount(target, mount_mode, parsed_spec)?;
+        self.controls = next;
+        Ok(self.controls_get(Some(target)))
+    }
+
+    /// Unmounts any component bound to `target`.
+    pub fn controls_unmount(&mut self, target: &str) -> Result<Value, String> {
+        let removed = self.controls.unmount(target)?;
+        Ok(json!({
+            "target": target.trim(),
+            "removed": removed,
+        }))
+    }
+
+    /// Resets a specific control style / mount target (`Some`) or all control
+    /// overrides (`None`).
+    pub fn controls_reset(&mut self, target: Option<&str>) -> Result<Value, String> {
+        self.controls.reset(target)?;
+        Ok(self.controls_get(target))
+    }
+
+    fn upsert_record(&mut self, record: Value) {
+        let id = workspace::record_id(&record).map(str::to_owned);
+        if let Some(id) = id {
+            self.workspace_trash.retain(|t| t != &id);
+            if let Some(slot) = self
+                .workspaces
+                .iter_mut()
+                .find(|r| workspace::record_id(r) == Some(id.as_str()))
+            {
+                *slot = record;
+            } else {
+                self.workspaces.push(record);
+            }
+        }
+    }
+
+    fn sync_active_record(&mut self) {
+        let id = self.active_workspace_id.clone();
+        let base = self
+            .get_workspace(&id)
+            .or_else(|| workspace::named_preset_record(&id))
+            .unwrap_or_else(|| {
+                json!({
+                    "schemaVersion": 1,
+                    "id": id,
+                    "name": id,
+                    "builtin": false,
+                    "scope": "global",
+                    "projectId": Value::Null,
+                    "layout": {"docks": []},
+                })
+            });
+        let mut updated = workspace::write(&self.layout, &base);
+        workspace::write_floating_panels(&mut updated, &self.chrome.floating_panels);
+        self.upsert_record(updated);
+    }
+}
+
+fn infer_target_triple(target: &str) -> (String, String, String) {
+    if target == "global" {
+        return (String::new(), String::new(), String::new());
+    }
+    if let Some(cls) = target.strip_prefix("class:") {
+        return (cls.to_owned(), String::new(), String::new());
+    }
+    if let Some(surf) = target.strip_prefix("surface:") {
+        return (String::new(), surf.to_owned(), String::new());
+    }
+    let catalog = ControlInventory::catalog();
+    if let Some(entry) = catalog.controls.iter().find(|c| c.id == target) {
+        return (entry.class.clone(), entry.surface.clone(), entry.id.clone());
+    }
+    let surface = if target.starts_with("toolbar.") {
+        "toolbar"
+    } else if target.starts_with("statusBar.") {
+        "statusBar"
+    } else if target.starts_with("panelHeader.") {
+        "panelHeader"
+    } else if target.starts_with("floating.") {
+        "floating"
+    } else if target.starts_with("webkit.") {
+        "webkit"
+    } else if target.starts_with("timeline:") {
+        "timeline"
+    } else if target.starts_with("chrome.") {
+        "panel"
+    } else {
+        ""
+    };
+    (String::new(), surface.to_owned(), target.to_owned())
+}
+
+fn validate_floating_target(panel_id: &str, rect: &FloatingPanelRect) -> Result<(), String> {
+    if panel_id.trim().is_empty() {
+        return Err("Floating panel id cannot be empty".into());
+    }
+    if panel_id == VIEWER {
+        return Err("The viewer cannot be popped out into a floating window".into());
+    }
+    if panel_id.eq_ignore_ascii_case("settings") || is_protected_ui_target(panel_id).is_some() {
+        return Err("settings panel is protected".into());
+    }
+    if !(rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.width > 0.
+        && rect.height.is_finite()
+        && rect.height > 0.)
+    {
+        return Err("Floating panel rect needs finite coordinates and positive dimensions".into());
+    }
+    Ok(())
+}
+
+fn preset_chrome_and_styles(
+    preset_id: &str,
+) -> Result<
+    (
+        ThemeOverride,
+        ControlStyleRegistry,
+        BTreeMap<String, PanelHeaderOverride>,
+        ToolbarOverride,
+        TimelineChromeOverride,
+    ),
+    String,
+> {
+    let preset_id = match preset_id {
+        "fcp" | "fcpx" => "final-cut-pro",
+        other => other,
+    };
+    let (headers, toolbar, timeline, control_preset) = match preset_id {
+        "after-effects" => (
+            after_effects_headers(),
+            after_effects_toolbar(),
+            TimelineChromeOverride::default(),
+            "after-effects",
+        ),
+        "premiere-pro" => (
+            premiere_pro_headers(),
+            premiere_pro_toolbar(),
+            TimelineChromeOverride::default(),
+            "premiere-pro",
+        ),
+        "davinci-resolve" => (
+            davinci_resolve_headers(),
+            davinci_resolve_toolbar(),
+            TimelineChromeOverride::default(),
+            "davinci-resolve",
+        ),
+        "final-cut-pro" => (
+            final_cut_pro_headers(),
+            final_cut_pro_toolbar(),
+            final_cut_pro_timeline(),
+            "final-cut-pro",
+        ),
+        "powermove" | "default" => (
+            BTreeMap::new(),
+            ToolbarOverride {
+                hide_extension_items: Some(true),
+                ..ToolbarOverride::default()
+            },
+            TimelineChromeOverride::default(),
+            "default",
+        ),
+        other => return Err(format!("Unknown editor preset: {other}")),
+    };
+    let theme_preset = ThemeOverride::preset(preset_id)
+        .ok_or_else(|| format!("Unknown theme preset: {preset_id}"))?;
+    let mut next_controls = ControlStyleRegistry::default();
+    next_controls.apply_preset(control_preset)?;
+    next_controls.clear_components();
+    Ok((theme_preset, next_controls, headers, toolbar, timeline))
+}
+
+fn header_title(title: &str) -> PanelHeaderOverride {
+    PanelHeaderOverride {
+        title: Some(title.to_owned()),
+        icon: None,
+        badge: None,
+        hidden: None,
+    }
+}
+
+fn after_effects_headers() -> BTreeMap<String, PanelHeaderOverride> {
+    BTreeMap::from([
+        ("assets".into(), header_title("Project")),
+        ("media".into(), header_title("Project")),
+        ("layer-effects".into(), header_title("Effect Controls")),
+        ("viewer".into(), header_title("Composition")),
+        ("timeline".into(), header_title("Timeline")),
+        ("inspector".into(), header_title("Properties / Info")),
+        ("fxbrowser".into(), header_title("Effects & Presets")),
+        ("easing".into(), header_title("Graph Editor")),
+        ("agent".into(), header_title("Agent")),
+    ])
+}
+
+fn after_effects_toolbar() -> ToolbarOverride {
+    ToolbarOverride {
+        order: Some(vec![
+            "tools".into(),
+            "add".into(),
+            "title".into(),
+            "flexibleSpace".into(),
+            "agent".into(),
+            "export".into(),
+            "panelLibrary".into(),
+            "settings".into(),
+        ]),
+        hidden: Vec::new(),
+        tool_segments: Some(vec![
+            "select".into(),
+            "anchor".into(),
+            "shape".into(),
+            "pen".into(),
+            "text".into(),
+        ]),
+        custom_items: Vec::new(),
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        display_mode: None,
+        visible: None,
+        hide_extension_items: Some(true),
+        ..ToolbarOverride::default()
+    }
+}
+
+fn premiere_pro_headers() -> BTreeMap<String, PanelHeaderOverride> {
+    BTreeMap::from([
+        ("assets".into(), header_title("Project")),
+        ("viewer".into(), header_title("Program")),
+        ("timeline".into(), header_title("Timeline")),
+        ("fxbrowser".into(), header_title("Effects")),
+        ("inspector".into(), header_title("Effect Controls")),
+        ("color".into(), header_title("Lumetri Color")),
+    ])
+}
+
+fn premiere_pro_toolbar() -> ToolbarOverride {
+    ToolbarOverride {
+        order: Some(vec![
+            "title".into(),
+            "tools".into(),
+            "add".into(),
+            "export".into(),
+            "panelLibrary".into(),
+            "settings".into(),
+        ]),
+        hide_extension_items: Some(true),
+        ..ToolbarOverride::default()
+    }
+}
+
+fn davinci_resolve_headers() -> BTreeMap<String, PanelHeaderOverride> {
+    BTreeMap::from([
+        ("assets".into(), header_title("Media Pool")),
+        ("viewer".into(), header_title("Viewer")),
+        ("timeline".into(), header_title("Timeline")),
+        ("inspector".into(), header_title("Inspector")),
+        ("fxbrowser".into(), header_title("Effects")),
+        ("color".into(), header_title("Color")),
+        ("scopes".into(), header_title("Scopes")),
+    ])
+}
+
+fn davinci_resolve_toolbar() -> ToolbarOverride {
+    ToolbarOverride {
+        order: Some(vec![
+            "title".into(),
+            "tools".into(),
+            "add".into(),
+            "flexibleSpace".into(),
+            "agent".into(),
+            "export".into(),
+            "panelLibrary".into(),
+            "settings".into(),
+        ]),
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        ..ToolbarOverride::default()
+    }
+}
+
+fn final_cut_pro_headers() -> BTreeMap<String, PanelHeaderOverride> {
+    BTreeMap::from([
+        ("assets".into(), header_title("Libraries")),
+        (
+            "viewer".into(),
+            PanelHeaderOverride {
+                hidden: Some(true),
+                ..PanelHeaderOverride::default()
+            },
+        ),
+        (
+            "timeline".into(),
+            PanelHeaderOverride {
+                hidden: Some(true),
+                ..PanelHeaderOverride::default()
+            },
+        ),
+        ("inspector".into(), header_title("Inspector")),
+    ])
+}
+
+fn final_cut_pro_toolbar() -> ToolbarOverride {
+    ToolbarOverride {
+        order: Some(vec![
+            "title".into(),
+            "flexibleSpace".into(),
+            "agent".into(),
+            "export".into(),
+            "panelLibrary".into(),
+            "settings".into(),
+        ]),
+        hidden: vec!["tools".into(), "add".into()],
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        hide_extension_items: Some(true),
+        item_overrides: BTreeMap::from([(
+            "export".into(),
+            ToolbarItemOverride {
+                label: Some(String::new()),
+                icon: Some("square.and.arrow.up".into()),
+                tooltip: Some("Share".into()),
+                badge: None,
+                hidden: None,
+            },
+        )]),
+        ..ToolbarOverride::default()
+    }
+}
+
+fn final_cut_pro_timeline() -> TimelineChromeOverride {
+    TimelineChromeOverride {
+        gutter_width: Some(0.0),
+        show_headers: Some(false),
+        show_mode_switch: Some(false),
+        show_timecode: Some(false),
+        show_transport: Some(false),
+        show_comp_tabs: Some(false),
+        magnetic_style: Some(true),
+        ..TimelineChromeOverride::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_named_preset_after_effects_and_atomic_snapshot_restore() {
+        let mut plane = EditorControlPlane::default();
+        let before = plane.capture_ui_snapshot();
+        assert!(!plane.layout.full_width_bottom);
+
+        plane.apply_named_preset("after-effects").unwrap();
+        assert!(plane.layout.full_width_bottom);
+        assert_eq!(plane.active_workspace_id, "after-effects");
+        assert_eq!(plane.keymap.preset, "after-effects");
+        assert_eq!(
+            plane.chrome.panel_headers["assets"].title.as_deref(),
+            Some("Project")
+        );
+        assert_eq!(
+            plane.chrome.panel_headers["viewer"].title.as_deref(),
+            Some("Composition")
+        );
+        assert_eq!(
+            plane
+                .chrome
+                .toolbar
+                .order
+                .as_ref()
+                .and_then(|o| o.first())
+                .map(String::as_str),
+            Some("tools")
+        );
+        let ae_tokens = plane
+            .theme
+            .resolve(pm_design::Scheme::Dark, pm_design::Accessibility::default())
+            .unwrap();
+        assert_eq!(ae_tokens.colors.window, 0x1D1D1D);
+        assert_eq!(ae_tokens.colors.panel, 0x232323);
+        assert_eq!(ae_tokens.colors.accent, 0x2D8CEB);
+        assert_eq!(ae_tokens.colors.separator, 0x383838);
+
+        // Failed preset leaves valid state untouched.
+        assert!(plane.apply_named_preset("does-not-exist").is_err());
+        assert_eq!(plane.active_workspace_id, "after-effects");
+
+        // Snapshot restore reverts layout, theme, chrome, and keymap atomically.
+        plane.restore_ui_snapshot(&before).unwrap();
+        assert!(!plane.layout.full_width_bottom);
+        assert_ne!(plane.active_workspace_id, "after-effects");
+        assert!(plane.chrome.panel_headers.is_empty());
+        assert_ne!(
+            plane
+                .theme
+                .resolve(pm_design::Scheme::Dark, pm_design::Accessibility::default())
+                .unwrap()
+                .colors
+                .window,
+            0x1D1D1D
+        );
+    }
+
+    #[test]
+    fn workspace_crud_floating_panels_and_settings_protection() {
+        let mut plane = EditorControlPlane::default();
+        let created = plane.create_workspace("Custom AE", None).unwrap();
+        let custom_id = workspace::record_id(&created).unwrap().to_owned();
+        plane.activate_workspace(&custom_id).unwrap();
+        assert_eq!(plane.active_workspace_id, custom_id);
+
+        plane.rename_workspace(&custom_id, "Renamed AE").unwrap();
+        let dup = plane
+            .duplicate_workspace(&custom_id, Some("Dup AE"))
+            .unwrap();
+        let dup_id = workspace::record_id(&dup).unwrap().to_owned();
+
+        // Pop out inspector and verify export/import round-trip.
+        plane
+            .popout_panel(
+                "inspector",
+                FloatingPanelRect {
+                    x: 40.,
+                    y: 80.,
+                    width: 340.,
+                    height: 520.,
+                    visible: true,
+                },
+            )
+            .unwrap();
+        assert!(plane.chrome.floating_panels.contains_key("inspector"));
+        assert!(plane.layout.find("inspector").is_none());
+
+        let mut exported = plane.export_workspace_json(Some(&custom_id)).unwrap();
+        exported.as_object_mut().unwrap().remove("id");
+        exported["name"] = json!("Imported AE");
+        let imported = plane.import_workspace_json(&exported, false).unwrap();
+        let imported_id = workspace::record_id(&imported).unwrap().to_owned();
+        assert_ne!(imported_id, custom_id);
+
+        plane.dock_floating("inspector", "right").unwrap();
+        assert!(!plane.chrome.floating_panels.contains_key("inspector"));
+        assert!(plane.layout.find("inspector").is_some());
+
+        // Builtins and settings cannot be deleted / hidden / popped out.
+        assert!(plane.delete_workspace("editing").is_err());
+        assert!(
+            plane
+                .popout_panel(
+                    VIEWER,
+                    FloatingPanelRect {
+                        x: 0.,
+                        y: 0.,
+                        width: 400.,
+                        height: 300.,
+                        visible: true,
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .set_panel_header("settings", PanelHeaderOverride::default())
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .set_toolbar(ToolbarOverride {
+                    hidden: vec!["settings".into()],
+                    ..ToolbarOverride::default()
+                })
+                .is_err()
+        );
+
+        plane.delete_workspace(&dup_id).unwrap();
+        plane.delete_workspace(&imported_id).unwrap();
+        plane.delete_workspace(&custom_id).unwrap();
+        assert!(
+            plane
+                .list_workspaces()
+                .iter()
+                .any(|w| w.id == plane.active_workspace_id && w.active)
+        );
+    }
+
+    #[test]
+    fn toolbar_override_validation_patch_ae_preset_and_snapshot_rollback() {
+        let mut plane = EditorControlPlane::default();
+        let before = plane.capture_ui_snapshot();
+
+        plane.apply_named_preset("after-effects").unwrap();
+        assert_eq!(plane.chrome.toolbar.centered, Some(Vec::new()));
+        assert_eq!(
+            plane.chrome.toolbar.style.as_deref(),
+            Some("unifiedCompact")
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .order
+                .as_deref()
+                .is_some_and(|o| o.iter().any(|item| item == "flexibleSpace")),
+            "AE toolbar keeps agent/export/settings trailing right via flexibleSpace"
+        );
+
+        // Unknown style / displayMode rejected with clear error listing valid options.
+        let bad_style = plane
+            .chrome
+            .toolbar
+            .apply_patch(&json!({ "style": "floatingRibbon" }))
+            .unwrap_err();
+        assert!(bad_style.contains("unifiedCompact"), "{bad_style}");
+        assert!(bad_style.contains("automatic"), "{bad_style}");
+
+        let bad_mode = plane
+            .chrome
+            .toolbar
+            .apply_patch(&json!({ "displayMode": "emojiOnly" }))
+            .unwrap_err();
+        assert!(bad_mode.contains("iconOnly"), "{bad_mode}");
+        assert!(bad_mode.contains("iconAndLabel"), "{bad_mode}");
+
+        // Patching all new fields and spacers round-trips cleanly.
+        plane
+            .chrome
+            .toolbar
+            .apply_patch(&json!({
+                "order": ["tools", "space", "add", "flexibleSpace", "title", "settings"],
+                "centered": ["title"],
+                "style": "expanded",
+                "displayMode": "iconAndLabel",
+                "visible": false,
+                "customItems": [
+                    "space",
+                    { "type": "flexibleSpace", "zone": "trailing", "order": 1 },
+                    { "id": "custom-btn", "label": "Run" }
+                ]
+            }))
+            .unwrap();
+        let camel = plane.chrome.toolbar.to_camel_json();
+        assert_eq!(camel["centered"], json!(["title"]));
+        assert_eq!(camel["style"], json!("expanded"));
+        assert_eq!(camel["displayMode"], json!("iconAndLabel"));
+        assert_eq!(camel["visible"], json!(false));
+        assert_eq!(camel["customItems"].as_array().unwrap().len(), 3);
+
+        // Clearing fields back to None via null works.
+        plane
+            .chrome
+            .toolbar
+            .apply_patch(&json!({
+                "centered": null,
+                "style": null,
+                "displayMode": null,
+                "visible": null
+            }))
+            .unwrap();
+        assert_eq!(plane.chrome.toolbar.centered, None);
+        assert_eq!(plane.chrome.toolbar.style, None);
+        assert_eq!(plane.chrome.toolbar.display_mode, None);
+        assert_eq!(plane.chrome.toolbar.visible, None);
+
+        // Snapshot restore reverts toolbar state atomically.
+        plane.restore_ui_snapshot(&before).unwrap();
+        assert_eq!(plane.chrome.toolbar, ToolbarOverride::default());
+    }
+
+    #[test]
+    fn controls_styling_presets_mounts_and_snapshot_rollback() {
+        let mut plane = EditorControlPlane::default();
+        assert!(plane.controls.is_empty());
+        let before = plane.capture_ui_snapshot();
+
+        // Inventory exposes real backends and protected entries.
+        let inv = plane.controls_inventory();
+        assert!(inv["controls"].as_array().unwrap().len() >= 50);
+        assert!(inv["protected"].as_array().unwrap().len() >= 10);
+
+        // Style toolbar.tools flat/square + glass.popover solid + class:button + surface:inspector.
+        let tools_res = plane
+            .controls_set(
+                "toolbar.tools",
+                &json!({
+                    "material": "flat",
+                    "shape": "square",
+                    "radius": 2.0,
+                    "fill": "#232323",
+                    "selectedFill": "#2D8CEB",
+                    "borderColor": "#383838",
+                    "borderWidth": 1.0,
+                    "shadow": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(tools_res["resolved"]["hasOverride"], json!(true));
+        assert_eq!(tools_res["resolved"]["material"], json!("flat"));
+        assert_eq!(tools_res["resolved"]["shape"], json!("square"));
+        assert_eq!(tools_res["resolved"]["radius"], json!(2.0));
+        assert_eq!(tools_res["resolved"]["fill"], json!("#232323"));
+
+        plane
+            .controls_set_many(&json!({
+                "glass.popover": { "material": "solid", "fill": "#1F1F1F" },
+                "class:button": { "hoverFill": "#2F2F2F" },
+                "surface:inspector": { "paddingX": 8.0 }
+            }))
+            .unwrap();
+
+        // Mount sanctioned component tree on toolbar.ext.
+        let mounted = plane
+            .controls_mount(
+                "toolbar.ext",
+                &json!({
+                    "id": "custom.renderGroup",
+                    "kind": "row",
+                    "children": [
+                        {
+                            "id": "custom.quickRender",
+                            "kind": "button",
+                            "label": "Quick Render",
+                            "command": "export.quick",
+                            "stateKey": "export.running"
+                        }
+                    ]
+                }),
+                Some("replace"),
+            )
+            .unwrap();
+        assert_eq!(mounted["component"]["target"], json!("toolbar.ext"));
+        assert_eq!(mounted["component"]["mode"], json!("replace"));
+
+        // Preset switching works.
+        plane.controls_preset("after-effects").unwrap();
+        let ae_tools = plane.controls_get(Some("toolbar.tools"));
+        assert_eq!(ae_tools["resolved"]["material"], json!("flat"));
+        assert_eq!(ae_tools["resolved"]["shape"], json!("square"));
+        assert_eq!(ae_tools["resolved"]["fill"], json!("#232323"));
+
+        // Toolbar.* glob in AE preset NEVER touches toolbar.settings.
+        let settings_state = plane.controls_get(Some("toolbar.settings"));
+        assert_eq!(settings_state["protected"], json!(true));
+        assert_eq!(settings_state["resolved"]["hasOverride"], json!(false));
+
+        plane.controls_preset("liquid-glass").unwrap();
+        let glass_pop = plane.controls_get(Some("glass.popover"));
+        assert_eq!(glass_pop["resolved"]["material"], json!("liquidGlass"));
+        assert_eq!(glass_pop["resolved"]["shape"], json!("capsule"));
+
+        // Unmount & targeted reset.
+        let unmounted = plane.controls_unmount("toolbar.ext").unwrap();
+        assert_eq!(unmounted["removed"], json!(true));
+        plane.controls_reset(Some("glass.*")).unwrap();
+        plane.controls_reset(None).unwrap();
+        assert!(plane.controls.is_empty());
+
+        // Re-mutate and verify UiSnapshot restores both controls and component mounts atomically.
+        plane
+            .controls_set("toolbar.tools", &json!({ "material": "flat", "radius": 2.0 }))
+            .unwrap();
+        plane
+            .controls_mount(
+                "statusBar.custom",
+                &json!({ "id": "sb.badge", "kind": "badge", "label": "PRO" }),
+                None,
+            )
+            .unwrap();
+        assert!(!plane.controls.is_empty());
+
+        plane.restore_ui_snapshot(&before).unwrap();
+        assert!(plane.controls.is_empty());
+        assert!(plane.controls_get(None)["isEmpty"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn controls_and_toolbar_reject_settings_system_and_security_mutations() {
+        let mut plane = EditorControlPlane::default();
+        plane
+            .controls_set("toolbar.tools", &json!({ "material": "flat" }))
+            .unwrap();
+        let snap = plane.capture_ui_snapshot();
+
+        // All protected targets rejected on controls_set / controls_mount / controls_unmount / controls_reset.
+        for target in [
+            "settings",
+            "toolbar.settings",
+            "settings.general",
+            "settings:account",
+            "panel:settings",
+            "route.settings",
+            "menu.settings",
+            "system.trafficLights",
+            "system.menuBar",
+            "system.menubar",
+            "auth.signIn",
+            "security.consent",
+            "security.approval",
+            "security.recovery",
+        ] {
+            assert!(
+                plane
+                    .controls_set(target, &json!({ "material": "flat", "hidden": true }))
+                    .is_err(),
+                "controls_set({target}) must fail"
+            );
+            assert!(
+                plane
+                    .controls_mount(
+                        target,
+                        &json!({ "id": "hijack", "kind": "button", "label": "X" }),
+                        None,
+                    )
+                    .is_err(),
+                "controls_mount({target}) must fail"
+            );
+            assert!(
+                plane.controls_unmount(target).is_err(),
+                "controls_unmount({target}) must fail"
+            );
+            assert!(
+                plane.controls_reset(Some(target)).is_err(),
+                "controls_reset({target}) must fail"
+            );
+        }
+
+        // Batch containing a protected target fails atomically without modifying existing styles.
+        assert!(
+            plane
+                .controls_set_many(&json!({
+                    "toolbar.export": { "fill": "#2D8CEB" },
+                    "toolbar.settings": { "hidden": true }
+                }))
+                .is_err()
+        );
+        assert!(
+            plane.controls.controls.get("toolbar.export").is_none(),
+            "failed batch must not apply partial mutations"
+        );
+
+        // Mounting a component targeting openSettings / app.settings / settings.open fails.
+        for cmd in ["openSettings", "settings.open", "app.settings"] {
+            assert!(
+                plane
+                    .controls_mount(
+                        "toolbar.ext",
+                        &json!({
+                            "id": "btn.bad",
+                            "kind": "button",
+                            "label": "Prefs",
+                            "command": cmd
+                        }),
+                        None,
+                    )
+                    .is_err(),
+                "command {cmd} must be rejected"
+            );
+        }
+
+        // ToolbarOverride rejects Settings in hidden, centered, and custom_items.
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({ "centered": ["settings"] }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({
+                    "customItems": [{ "id": "hijack", "label": "S", "command": "openSettings" }]
+                }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .apply_patch(&json!({
+                    "customItems": [{ "id": "toolbar.settings", "label": "S" }]
+                }))
+                .is_err()
+        );
+
+        // Invalid styles fail cleanly.
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "fill": "notacolor" }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "radius": 999.0 }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "opacity": 0.01 }))
+                .is_err()
+        );
+        assert!(
+            plane
+                .controls_set("toolbar.tools", &json!({ "unknownField": 123 }))
+                .is_err()
+        );
+
+        assert_eq!(plane.capture_ui_snapshot(), snap);
+    }
+
+    #[test]
+    fn davinci_resolve_and_premiere_presets_set_flat_controls_workspace_label_and_clean_cmd_alt_k() {
+        let mut plane = EditorControlPlane::default();
+
+        // Start from Edit workspace, then switch to DaVinci Resolve.
+        plane.activate_workspace("edit").unwrap();
+        assert_eq!(plane.active_workspace_id, "edit");
+
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        assert_eq!(plane.active_workspace_id, "davinci-resolve");
+        assert!(plane.layout.full_width_bottom);
+        assert_eq!(plane.keymap.preset, "davinci-resolve");
+        assert_eq!(plane.chrome.toolbar.style.as_deref(), Some("unifiedCompact"));
+        assert_eq!(plane.chrome.toolbar.centered, Some(Vec::new()));
+
+        let list = plane.list_workspaces();
+        let active_ws = list
+            .iter()
+            .find(|w| w.id == "davinci-resolve")
+            .expect("davinci-resolve must appear in workspace list");
+        assert!(active_ws.active);
+        assert_eq!(active_ws.name, "DaVinci Resolve");
+        assert!(active_ws.builtin);
+        assert!(
+            list.iter().filter(|w| w.active).count() == 1,
+            "exactly one workspace must be active: {list:?}"
+        );
+
+        let mode = plane.controls_get(Some("timeline:mode"));
+        assert_eq!(mode["resolved"]["hasOverride"], json!(true));
+        assert_eq!(mode["resolved"]["variant"], json!("underline"));
+        assert_eq!(mode["resolved"]["accent"], json!("#E05252"));
+        assert_eq!(mode["resolved"]["fill"], json!("#18181B"));
+        assert_eq!(mode["resolved"]["selectedFill"], json!("#26262C"));
+
+        let tools = plane.controls_get(Some("toolbar.tools"));
+        assert_eq!(tools["resolved"]["material"], json!("flat"));
+        assert_eq!(tools["resolved"]["shape"], json!("square"));
+        assert_eq!(tools["resolved"]["fill"], json!("#1F1F23"));
+
+        // Premiere Pro preset also applies flat controls and proper workspace name.
+        plane.apply_named_preset("premiere-pro").unwrap();
+        assert_eq!(plane.active_workspace_id, "premiere-pro");
+        let pr_ws = plane
+            .list_workspaces()
+            .into_iter()
+            .find(|w| w.id == "premiere-pro")
+            .expect("premiere-pro in workspace list");
+        assert!(pr_ws.active);
+        assert_eq!(pr_ws.name, "Premiere Pro");
+        let pr_tools = plane.controls_get(Some("toolbar.tools"));
+        assert_eq!(pr_tools["resolved"]["material"], json!("flat"));
+        assert_eq!(pr_tools["resolved"]["fill"], json!("#202020"));
+
+        // cmd+alt+k has a single command in the effective keymap table across all 4 presets.
+        for preset in [
+            "after-effects",
+            "premiere-pro",
+            "final-cut-pro",
+            "davinci-resolve",
+        ] {
+            let table = keymap::effective(&Keymap {
+                preset: preset.into(),
+                bindings: Vec::new(),
+            });
+            let cmd_alt_k: Vec<_> = table
+                .iter()
+                .filter(|b| b.chord == "cmd+alt+k")
+                .map(|b| b.command.as_str())
+                .collect();
+            assert_eq!(cmd_alt_k.len(), 1, "{preset}: cmd+alt+k={cmd_alt_k:?}");
+            if preset != "after-effects" {
+                let comp_keys: Vec<_> = table
+                    .iter()
+                    .filter(|b| b.command == "compositionSettings")
+                    .map(|b| b.chord.as_str())
+                    .collect();
+                assert_eq!(
+                    comp_keys,
+                    ["cmd+alt+shift+k", "ctrl+alt+k"],
+                    "{preset}: compositionSettings"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_export_import_bundle_round_trip_legacy_compat_and_protection() {
+        let mut plane = EditorControlPlane::default();
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        plane
+            .patch_theme_tokens(Some(Scheme::Dark), [("colors.accent", "#E05252")])
+            .unwrap();
+        plane.set_theme_custom_css(Some("/* portable */".into()));
+        plane
+            .chrome
+            .set_panel_header(
+                "inspector",
+                PanelHeaderOverride {
+                    title: Some("Portable Inspector".into()),
+                    icon: None,
+                    badge: Some("MOD".into()),
+                    hidden: None,
+                },
+            )
+            .unwrap();
+        plane
+            .controls_mount(
+                "chrome.topBar",
+                &json!({ "id": "portable.top", "kind": "badge", "label": "MOD" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane
+            .bind_key("play", &["p".into()], Vec::new())
+            .unwrap();
+
+        let mut exported = plane.export_workspace_json(None).unwrap();
+        assert_eq!(exported["interfaceMod"]["version"], json!(1));
+        assert!(exported["interfaceMod"]["theme"].is_object());
+        assert!(exported["interfaceMod"]["chrome"].is_object());
+        assert!(exported["interfaceMod"]["controls"].is_object());
+        assert!(exported["interfaceMod"]["keymap"].is_object());
+
+        let expected_theme = plane.theme.clone();
+        let expected_chrome = plane.chrome.clone();
+        let expected_controls = plane.controls.clone();
+        let expected_keymap = plane.keymap.clone();
+
+        // Reset back to stock Powermove.
+        plane.apply_named_preset("powermove").unwrap();
+        plane.controls_reset(None).unwrap();
+        plane.reset_theme(None);
+        assert_eq!(plane.active_workspace_id, workspace::FALLBACK);
+        assert!(plane.controls.is_empty());
+        assert!(plane.chrome.panel_headers.is_empty());
+
+        // Import as a new workspace (strip id so a fresh id is generated) and activate.
+        exported.as_object_mut().unwrap().remove("id");
+        exported["name"] = json!("Portable Resolve Mod");
+        let imported = plane.import_workspace_json(&exported, true).unwrap();
+        let imported_id = workspace::record_id(&imported).unwrap().to_owned();
+        assert_eq!(plane.active_workspace_id, imported_id);
+        assert!(imported["interfaceMod"].is_object());
+        assert_eq!(plane.theme, expected_theme);
+        assert_eq!(plane.chrome, expected_chrome);
+        assert_eq!(plane.controls, expected_controls);
+        assert_eq!(plane.keymap, expected_keymap);
+
+        // Legacy layout-only JSON (no `interfaceMod` key) still imports and activates cleanly.
+        let legacy = json!({
+            "name": "Legacy Layout Only",
+            "layout": {
+                "docks": [
+                    { "id": "center", "flex": true, "panels": [{ "id": "viewer", "flex": true }] },
+                    { "id": "bottom", "size": 240, "panels": [{ "id": "timeline", "flex": true }] }
+                ]
+            }
+        });
+        let legacy_imported = plane.import_workspace_json(&legacy, true).unwrap();
+        assert!(legacy_imported.get("interfaceMod").is_none());
+        assert_eq!(
+            plane.active_workspace_id,
+            workspace::record_id(&legacy_imported).unwrap()
+        );
+
+        // Forbidden protected targets inside interfaceMod are rejected atomically.
+        let snap = plane.capture_ui_snapshot();
+        for forbidden_target in [
+            "settings.general",
+            "system.trafficLights",
+            "system.menuBar",
+            "toolbar.settings",
+        ] {
+            let bad = json!({
+                "name": "Malicious Mod",
+                "layout": legacy["layout"],
+                "interfaceMod": {
+                    "version": 1,
+                    "controls": {
+                        "controls": {
+                            (forbidden_target): { "hidden": true }
+                        }
+                    }
+                }
+            });
+            assert!(
+                plane.import_workspace_json(&bad, true).is_err(),
+                "must reject protected target {forbidden_target}"
+            );
+        }
+        assert_eq!(plane.capture_ui_snapshot(), snap);
+    }
+
+    #[test]
+    fn resolve_to_after_effects_preset_switch_isolates_mounts_chrome_and_presets() {
+        let mut plane = EditorControlPlane::default();
+
+        // Start in DaVinci Resolve with mounted rails, custom status bar, and timeline chrome.
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, None);
+        assert!(plane.get_workspace("davinci-resolve").is_some());
+        assert!(plane.export_workspace_json(Some("davinci-resolve")).is_ok());
+
+        plane
+            .controls_mount(
+                "chrome.bottomBar",
+                &json!({ "id": "resolve.pages", "kind": "label", "label": "Pages" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane
+            .controls_mount(
+                "toolbar.ext",
+                &json!({ "id": "resolve.quickExport", "kind": "button", "label": "Quick Export" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane
+            .controls_mount(
+                "panel.custom",
+                &json!({ "id": "resolve.panel", "kind": "label", "label": "Custom" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane.chrome.status_bar.apply_patch(&json!({
+            "visible": false,
+            "hideDefaults": true,
+            "items": [{ "id": "resolve.badge", "text": "RESOLVE" }]
+        }));
+        plane.chrome.timeline.apply_patch(&json!({
+            "rowHeight": 42.0,
+            "showTransport": false
+        }));
+
+        // Switch to After Effects: zero stale mounts, reset status_bar & timeline, hide extension items.
+        plane.apply_named_preset("after-effects").unwrap();
+        assert!(
+            plane.controls.components.is_empty(),
+            "stale mounts leaked into AE: {:?}",
+            plane.controls.components.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(plane.chrome.status_bar, StatusBarOverride::default());
+        assert_eq!(plane.chrome.timeline, TimelineChromeOverride::default());
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+        assert!(plane.get_workspace("after-effects").is_some());
+        assert!(plane.export_workspace_json(None).is_ok());
+        assert!(plane.export_workspace_json(Some("after-effects")).is_ok());
+
+        // Switching to a built-in workspace with no interfaceMod resets stale theme, controls, and chrome.
+        plane.apply_named_preset("davinci-resolve").unwrap();
+        plane
+            .controls_mount(
+                "chrome.bottomBar",
+                &json!({ "id": "resolve.pages", "kind": "label", "label": "Pages" }),
+                Some("replace"),
+            )
+            .unwrap();
+        plane.activate_workspace("design").unwrap();
+        assert_eq!(plane.active_workspace_id, "design");
+        assert_eq!(plane.theme, ThemeOverride::default());
+        assert!(plane.controls.is_empty());
+        assert!(plane.chrome.panel_headers.is_empty());
+        assert_eq!(plane.chrome.toolbar, ToolbarOverride::default());
+        assert_eq!(plane.chrome.status_bar, StatusBarOverride::default());
+
+        // Switching back to stock Powermove clears components and hides stale global extension items.
+        plane.apply_named_preset("powermove").unwrap();
+        assert!(plane.controls.components.is_empty());
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+    }
+
+    #[test]
+    fn tool_segments_patch_normalizes_all_8_tools_and_rejects_unknown() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({
+            "toolSegments": ["select", "anchor", "shape", "pen", "text", "hand", "zoom", "rotate"]
+        }))
+        .unwrap();
+        assert_eq!(
+            tb.tool_segments.as_deref(),
+            Some(
+                &[
+                    "toolSelect".to_owned(),
+                    "toolAnchor".to_owned(),
+                    "toolShape".to_owned(),
+                    "toolPen".to_owned(),
+                    "toolText".to_owned(),
+                    "toolHand".to_owned(),
+                    "toolZoom".to_owned(),
+                    "toolRotate".to_owned(),
+                ][..]
+            )
+        );
+
+        let err = tb
+            .apply_patch(&json!({ "toolSegments": ["select", "laserPointer"] }))
+            .unwrap_err();
+        for expected in VALID_TOOL_SEGMENTS {
+            assert!(
+                err.contains(expected),
+                "error {err:?} should list {expected}"
+            );
+        }
+
+        tb.apply_patch(&json!({ "hideExtensionItems": true })).unwrap();
+        assert_eq!(tb.hide_extension_items, Some(true));
+        assert_eq!(tb.to_camel_json()["hideExtensionItems"], json!(true));
+    }
+
+    #[test]
+    fn final_cut_pro_preset_headerless_timeline_and_toolbar_item_overrides() {
+        let mut plane = EditorControlPlane::default();
+        plane.apply_named_preset("fcp").unwrap();
+        assert_eq!(plane.active_workspace_id, "final-cut-pro");
+        assert!(plane.layout.full_width_bottom);
+        assert_eq!(plane.chrome.timeline.show_headers, Some(false));
+        assert_eq!(plane.chrome.timeline.gutter_width, Some(0.0));
+        assert_eq!(plane.chrome.timeline.show_mode_switch, Some(false));
+        assert_eq!(plane.chrome.timeline.show_timecode, Some(false));
+        assert_eq!(plane.chrome.timeline.magnetic_style, Some(true));
+        assert_eq!(plane.chrome.timeline.to_camel_json()["gutterWidth"], json!(0.0));
+        assert_eq!(plane.chrome.timeline.to_camel_json()["showHeaders"], json!(false));
+        assert_eq!(
+            plane.chrome.toolbar.item_overrides["export"].icon.as_deref(),
+            Some("square.and.arrow.up")
+        );
+        assert_eq!(
+            plane.chrome.panel_headers["assets"].title.as_deref(),
+            Some("Libraries")
+        );
+        assert_eq!(plane.chrome.panel_headers["viewer"].hidden, Some(true));
+        assert_eq!(plane.chrome.panel_headers["timeline"].hidden, Some(true));
+        assert_eq!(plane.chrome.toolbar.hide_extension_items, Some(true));
+
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_patch(&json!({ "gutterWidth": 0 }));
+        assert_eq!(tl.gutter_width, Some(0.0));
+        assert_eq!(tl.show_headers, Some(false));
+        tl.apply_patch(&json!({ "showHeaders": true, "gutterWidth": 64 }));
+        assert_eq!(tl.gutter_width, Some(64.0));
+        assert_eq!(tl.show_headers, Some(true));
+
+        let mut tb = ToolbarOverride::default();
+        assert!(
+            tb.apply_patch(&json!({
+                "itemOverrides": { "settings": { "label": "Nope" } }
+            }))
+            .is_err()
+        );
+        tb.apply_patch(&json!({
+            "itemOverrides": { "export": { "label": "", "icon": "square.and.arrow.up", "tooltip": "Share" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            tb.item_overrides["export"].tooltip.as_deref(),
+            Some("Share")
+        );
+    }
+}

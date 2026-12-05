@@ -318,7 +318,11 @@ pub struct Extensions {
     native_epoch: Arc<()>,
     native_seen: bool,
     /// Forks drawing a built-in panel in its place: id to (panel, source).
-    forks: BTreeMap<String, (String, String)>,
+    pub(crate) forks: BTreeMap<String, (String, String)>,
+    /// Programmatic panel replacements (`builtin_id -> replacement_id`) from `pm.panels.replace`.
+    pub(crate) panel_replacements: BTreeMap<String, String>,
+    /// Programmatic dock-tab swaps (`builtin_id -> replacement_id`) when replacing non-v4 panels.
+    pub(crate) replaced_dock_tabs: BTreeMap<String, String>,
     /// Surface ids this window has mounted, and whether the first scan is done:
     /// a panel published while the window is open is shown, not left in a menu.
     mounted_once: BTreeSet<String>,
@@ -363,6 +367,8 @@ pub struct Extensions {
     /// `(compat_revision, native_effects_revision, native_loading)` last
     /// pinned, so `drain_builtins` skips redundant JSON cloning on every wake.
     native_effects_key: Option<(u64, u64, usize)>,
+    /// Live control style overrides propagated into WebKit compat stylesheets.
+    pub(crate) control_styles: Rc<RefCell<pm_design::ControlStyleRegistry>>,
 }
 impl Default for Extensions {
     fn default() -> Self {
@@ -433,7 +439,10 @@ impl Default for Extensions {
             native_loading: 0,
             native_epoch: Arc::new(()),
             native_seen: false,
+            control_styles: Rc::default(),
             forks: BTreeMap::new(),
+            panel_replacements: BTreeMap::new(),
+            replaced_dock_tabs: BTreeMap::new(),
             mounted_once: BTreeSet::new(),
             booted: false,
             pending_busy: None,
@@ -470,6 +479,8 @@ impl Extensions {
     pub(crate) fn panel_runtime_changed(&mut self) {
         self.surfaces.clear();
         self.forks.clear();
+        self.panel_replacements.clear();
+        self.replaced_dock_tabs.clear();
         self.v4_seen = u64::MAX;
         self.v4_themes_seen = u64::MAX;
         self.v4_toolbar_seen = u64::MAX;
@@ -1607,6 +1618,9 @@ impl Controller {
             .collect();
         for (id, panel) in unforked {
             self.extensions.forks.remove(&id);
+            if self.extensions.panel_replacements.contains_key(&panel) {
+                continue;
+            }
             // A rebuilt fork takes its panel straight back below.
             let refork = wanted.iter().any(|s| {
                 s["id"] == id.as_str()
@@ -1632,6 +1646,9 @@ impl Controller {
             }
             let hash = source(&surface).unwrap_or_default();
             if let Some(panel) = crate::extension_authoring::replaced_panel(&surface["manifest"]) {
+                if self.extensions.panel_replacements.contains_key(panel) {
+                    continue;
+                }
                 if let Some((other, _)) =
                     self.extensions.forks.iter().find(|(_, (p, _))| p == panel)
                 {
@@ -1679,7 +1696,7 @@ impl Controller {
         }
     }
     /// The panel shows once its first commit is accepted; a failure says whose.
-    fn await_panel(
+    pub(crate) fn await_panel(
         &mut self,
         panel: String,
         source: String,
@@ -2258,13 +2275,20 @@ impl Controller {
         }
         if cmd.name == "workspaceSetLayout" {
             let layout = cmd.args.first().cloned().unwrap_or(Value::Null);
-            let owner = cx.entity();
+            let shell = self.shell.clone();
+            let owner = cx.entity().downgrade();
             cx.defer(move |cx| {
-                owner.update(cx, |this, cx| {
-                    if let Err(error) = this.set_extension_workspace_layout(&layout, cx) {
-                        this.note(error.to_string(), cx);
+                let result = match shell.and_then(|s| s.upgrade()) {
+                    Some(editor) => {
+                        Self::apply_extension_workspace_layout(editor, &layout, cx)
                     }
-                })
+                    None => Err(anyhow::anyhow!("No editor workspace is open.")),
+                };
+                if let Err(error) = result
+                    && let Some(owner) = owner.upgrade()
+                {
+                    owner.update(cx, |this, cx| this.note(error.to_string(), cx));
+                }
             });
             return true;
         }
@@ -2610,10 +2634,9 @@ impl Controller {
             self.host.borrow().select_tool(command);
             if let Some(runtime) = &self.builtins.runtime {
                 runtime.set_active_tool(Some((panel, id)));
-                runtime.emit_event("tool", &json!({"tool": self.tool}));
             }
             self.sync_extension_tool_buttons();
-            cx.notify();
+            self.sync_tool_state_to_ui(cx);
         }
     }
 
@@ -2638,19 +2661,18 @@ impl Controller {
         self.host.borrow_mut().set_extension_toolbar(&items);
     }
 
-    pub(crate) fn set_extension_workspace_layout(
-        &mut self,
+    /// Applies an extension workspace layout directly against `Editor` without
+    /// holding a `Controller` entity lease, so `Editor::panels(cx)` can read
+    /// `Bridge::contributed_panels` without triggering a GPUI double-lease panic.
+    pub(crate) fn apply_extension_workspace_layout(
+        editor: Entity<pm_shell::view::Editor>,
         value: &Value,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) -> anyhow::Result<()> {
-        let editor = self
-            .shell
-            .as_ref()
-            .and_then(|editor| editor.upgrade())
-            .ok_or_else(|| anyhow::anyhow!("No editor workspace is open."))?;
-        let state = editor.read(cx);
-        let (docks, name) =
-            crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?;
+        let (docks, name) = {
+            let state = editor.read(cx);
+            crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?
+        };
         editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, vec![], cx))?;
         Ok(())
     }
@@ -3014,6 +3036,32 @@ impl Controller {
                 .into_any_element(),
         )
     }
+    /// Syncs `pm_shell::theme::current_override().custom_css` into all live
+    /// WebKit extension pages and their panel renderers.
+    pub(crate) fn sync_extension_custom_css(&self) {
+        let custom_css = pm_shell::theme::current_override().custom_css;
+        for page in self.extensions.views.borrow().values() {
+            page.borrow_mut().set_custom_css(custom_css.as_deref());
+        }
+    }
+    /// Syncs `ControlStyleRegistry` overrides and resolved theme tokens into
+    /// all live WebKit extension pages and their panel renderers.
+    pub(crate) fn sync_extension_control_styles(
+        &self,
+        controls: &pm_design::ControlStyleRegistry,
+    ) {
+        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        let tokens = self.host.borrow().tokens.clone();
+        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, controls);
+        let custom_css = pm_shell::theme::current_override().custom_css;
+        for page in self.extensions.views.borrow().values() {
+            let mut page = page.borrow_mut();
+            page.update_renderer_style(&css, tokens.scheme);
+            page.set_custom_css(custom_css.as_deref());
+        }
+    }
     /// The trusted realm's document, or a Store extension's own.
     fn ensure_page(&mut self, id: &str, cx: &mut Context<Self>) {
         let key = self
@@ -3207,8 +3255,16 @@ impl Controller {
                     .map(|p| (p.snapshot.doc_id, p.snapshot.revision)),
             );
         }
-        let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+        let controls = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            .unwrap_or_else(|| self.extensions.control_styles.borrow().clone());
+        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
+        host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());
         let _ = host.add_fonts(&self.extensions.faces);
         drop(page_span);
         let page = Rc::new(RefCell::new(host));
@@ -3229,13 +3285,29 @@ impl Controller {
         )));
         let themed_fill = fill.clone();
         let themed_views = self.extensions.views.clone();
+        let themed_controls = self.extensions.control_styles.clone();
         shell.native_style = Some(Rc::new(move |tokens, look| {
             themed_fill.set(pm_compat_host::native_style::panel_backing(tokens));
-            let light = look.tokens(pm_design::Scheme::Light, tokens.accessibility);
-            let dark = look.tokens(pm_design::Scheme::Dark, tokens.accessibility);
-            let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+            let light = pm_shell::theme::effective_tokens_for_look(
+                look,
+                pm_design::Scheme::Light,
+                tokens.accessibility,
+            );
+            let dark = pm_shell::theme::effective_tokens_for_look(
+                look,
+                pm_design::Scheme::Dark,
+                tokens.accessibility,
+            );
+            let css = pm_compat_host::native_style::stylesheet_with_controls(
+                &light,
+                &dark,
+                &themed_controls.borrow(),
+            );
+            let custom_css = pm_shell::theme::current_override().custom_css;
             for page in themed_views.borrow().values() {
-                page.borrow_mut().update_renderer_style(&css, tokens.scheme);
+                let mut page = page.borrow_mut();
+                page.update_renderer_style(&css, tokens.scheme);
+                page.set_custom_css(custom_css.as_deref());
             }
         }));
         // A body stops short of its panel's sides and bottom (the shell's

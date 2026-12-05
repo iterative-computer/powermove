@@ -267,6 +267,14 @@
    "keys": [
     "cmd+alt+k"
    ]
+  },
+  {
+   "command": "compositionSettings",
+   "args": [],
+   "keys": [
+    "cmd+alt+shift+k",
+    "ctrl+alt+k"
+   ]
   }
  ]
 }

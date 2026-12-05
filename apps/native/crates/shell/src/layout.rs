@@ -139,6 +139,38 @@ pub struct Layout {
     pub version: u32,
     pub workspace: String,
     pub docks: Vec<Dock>,
+    /// When true, the `"bottom"` dock spans the full window width (`bounds.w`),
+    /// running under `"right"` too (After Effects timeline geometry), while
+    /// `"right"` stops above `"bottom"` just like `"left"` and `"center"`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_width_bottom: bool,
+    /// Docks whose groups lay out horizontally side-by-side instead of
+    /// stacking vertically (e.g. `"bottom"` for `Timeline | Mixer` or
+    /// `"center"` for `Viewer | Scopes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub horizontal_docks: Vec<String>,
+    /// Nested horizontal split bands inside vertical docks: maps a group's
+    /// first panel id -> band key. Consecutive groups in the same vertical
+    /// dock with the same band key share one horizontal row (e.g. After
+    /// Effects' `Info | Audio` side-by-side in the right dock).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_groups: BTreeMap<String, String>,
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: crate::workspace::FALLBACK.into(),
+            docks: Vec::new(),
+            full_width_bottom: false,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Placement {
@@ -243,11 +275,590 @@ fn dock(id: &str, size: Option<f32>, groups: Vec<Group>) -> Dock {
 impl Layout {
     /// A built-in workspace's layout (the design one for any other id).
     pub fn preset(id: &str) -> Self {
+        match id {
+            "after-effects" => return Self::after_effects_preset(),
+            "premiere-pro" => return Self::premiere_pro_preset(),
+            "davinci-resolve" => return Self::davinci_resolve_preset(),
+            "powermove" => return Self::preset(crate::workspace::FALLBACK),
+            _ => {}
+        }
         crate::workspace::layout(
             &crate::workspace::preset(id)
                 .or_else(|| crate::workspace::preset(crate::workspace::FALLBACK))
                 .unwrap_or_default(),
         )
+    }
+
+    /// Authentic Adobe After Effects workspace geometry:
+    /// - Full-width bottom timeline spanning under the right dock (`full_width_bottom: true`)
+    /// - Left column with Project (`assets`) tabbed with Effect Controls (`layer-effects`)
+    /// - Center Composition viewer (`viewer`)
+    /// - Right column with stacked Properties (`inspector`), Effects & Presets + Easing (`fxbrowser` + `easing`), and Agent (`agent`)
+    pub fn after_effects_preset() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: "after-effects".into(),
+            full_width_bottom: true,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+            docks: vec![
+                dock(
+                    "left",
+                    Some(280.),
+                    vec![group(&["assets", "layer-effects"], None)],
+                ),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock(
+                    "right",
+                    Some(320.),
+                    vec![
+                        group(&["inspector"], None),
+                        group(&["fxbrowser", "easing"], Some(260.)),
+                        group(&["agent"], Some(280.)),
+                    ],
+                ),
+                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
+            ],
+        }
+    }
+
+    /// Adobe Premiere Pro workspace geometry.
+    pub fn premiere_pro_preset() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: "premiere-pro".into(),
+            full_width_bottom: false,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+            docks: vec![
+                dock(
+                    "left",
+                    Some(260.),
+                    vec![group(&["assets", "fxbrowser"], None)],
+                ),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock("bottom", Some(320.), vec![group(&["timeline"], None)]),
+                dock(
+                    "right",
+                    Some(300.),
+                    vec![group(&["inspector", "layer-effects", "color"], None)],
+                ),
+            ],
+        }
+    }
+
+    /// DaVinci Resolve workspace geometry.
+    pub fn davinci_resolve_preset() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: "davinci-resolve".into(),
+            full_width_bottom: true,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+            docks: vec![
+                dock(
+                    "left",
+                    Some(260.),
+                    vec![group(&["assets", "fxbrowser"], None)],
+                ),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock(
+                    "right",
+                    Some(320.),
+                    vec![
+                        group(&["inspector", "color"], None),
+                        group(&["scopes"], Some(220.)),
+                    ],
+                ),
+                dock("bottom", Some(280.), vec![group(&["timeline"], None)]),
+            ],
+        }
+    }
+
+    /// Final Cut Pro preset layout: Browser/Libraries on the left, Viewer in
+    /// the center, full-height Inspector on the right, and a full-width
+    /// magnetic-style Timeline across the bottom.
+    pub fn final_cut_pro_preset() -> Self {
+        Self {
+            flex_bases: BTreeMap::new(),
+            version: 1,
+            workspace: "final-cut-pro".into(),
+            full_width_bottom: true,
+            horizontal_docks: Vec::new(),
+            row_groups: BTreeMap::new(),
+            docks: vec![
+                dock(
+                    "left",
+                    Some(310.),
+                    vec![group(&["assets"], None)],
+                ),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock(
+                    "right",
+                    Some(320.),
+                    vec![group(&["inspector"], None)],
+                ),
+                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
+            ],
+        }
+    }
+
+    /// Exports the complete layout tree as JSON, preserving all docks,
+    /// groups (`tabs`, `active`, `size`, `collapsed`), `flex_bases`,
+    /// `full_width_bottom`, and `workspace`.
+    pub fn to_full_spec(&self) -> serde_json::Value {
+        let docks: Vec<serde_json::Value> = self
+            .docks
+            .iter()
+            .map(|d| {
+                let groups: Vec<serde_json::Value> = d
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        let mut obj = serde_json::json!({
+                            "tabs": g.tabs,
+                            "active": g.active,
+                            "size": g.size,
+                            "collapsed": g.collapsed,
+                        });
+                        if let Some(first) = g.tabs.first()
+                            && let Some(rg) = self.row_groups.get(first)
+                        {
+                            obj["rowGroup"] = serde_json::json!(rg);
+                        }
+                        obj
+                    })
+                    .collect();
+                let mut dock_json = serde_json::json!({
+                    "id": d.id,
+                    "size": d.size,
+                    "collapsed": d.collapsed,
+                    "groups": groups,
+                });
+                if self.horizontal_docks.iter().any(|h| h == &d.id) {
+                    dock_json["direction"] = serde_json::json!("horizontal");
+                }
+                dock_json
+            })
+            .collect();
+        let mut spec = serde_json::json!({
+            "version": self.version,
+            "workspace": self.workspace,
+            "full_width_bottom": self.full_width_bottom,
+            "flex_bases": self.flex_bases,
+            "docks": docks,
+        });
+        if !self.horizontal_docks.is_empty() {
+            spec["horizontalDocks"] = serde_json::json!(self.horizontal_docks);
+        }
+        if !self.row_groups.is_empty() {
+            spec["rowGroups"] = serde_json::json!(self.row_groups);
+        }
+        spec
+    }
+
+    /// Atomically applies a full or partial layout spec JSON onto `self`.
+    /// Accepts both `groups` and v1 `panels` dock formats, as well as both
+    /// `full_width_bottom` and `fullWidthBottom` / `bottom_spans_right`.
+    pub fn apply_full_spec(&mut self, spec: &serde_json::Value) -> Result<(), String> {
+        let obj = spec
+            .as_object()
+            .ok_or_else(|| "Layout spec must be a JSON object".to_owned())?;
+        let mut next = self.clone();
+        if let Some(version) = obj.get("version") {
+            let v = version
+                .as_u64()
+                .ok_or_else(|| "Layout version must be an integer".to_owned())?;
+            if v != 1 {
+                return Err(format!("Unsupported shell layout version: {v}"));
+            }
+            next.version = 1;
+        }
+        if let Some(ws) = obj.get("workspace") {
+            if let Some(s) = ws.as_str() {
+                if !s.trim().is_empty() {
+                    next.workspace = s.trim().to_owned();
+                }
+            } else if let Some(s) = ws.get("id").and_then(serde_json::Value::as_str)
+                && !s.trim().is_empty()
+            {
+                next.workspace = s.trim().to_owned();
+            } else {
+                return Err("Layout workspace must be a string or { id }".to_owned());
+            }
+        }
+        if let Some(fwb) = obj
+            .get("full_width_bottom")
+            .or_else(|| obj.get("fullWidthBottom"))
+            .or_else(|| obj.get("bottom_spans_right"))
+        {
+            next.full_width_bottom = fwb
+                .as_bool()
+                .ok_or_else(|| "full_width_bottom must be a boolean".to_owned())?;
+        }
+        if let Some(bases) = obj.get("flex_bases").or_else(|| obj.get("flexBases")) {
+            let map = bases
+                .as_object()
+                .ok_or_else(|| "flex_bases must be an object".to_owned())?;
+            let mut next_bases = BTreeMap::new();
+            for (k, v) in map {
+                let n = v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.)
+                    .ok_or_else(|| format!("Invalid flex_bases value for {k}"))?;
+                next_bases.insert(k.clone(), n as f32);
+            }
+            next.flex_bases = next_bases;
+        }
+        if let Some(hd) = obj
+            .get("horizontalDocks")
+            .or_else(|| obj.get("horizontal_docks"))
+            .and_then(serde_json::Value::as_array)
+        {
+            next.horizontal_docks = hd
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect();
+        }
+        if let Some(rg) = obj
+            .get("rowGroups")
+            .or_else(|| obj.get("row_groups"))
+            .and_then(serde_json::Value::as_object)
+        {
+            next.row_groups = rg
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (k.clone(), s.to_owned()))
+                })
+                .collect();
+        }
+        if let Some(docks_val) = obj.get("docks") {
+            let arr = docks_val
+                .as_array()
+                .ok_or_else(|| "docks must be an array".to_owned())?;
+            let mut parsed_docks = Vec::with_capacity(arr.len());
+            for dock_val in arr {
+                let dock_obj = dock_val
+                    .as_object()
+                    .ok_or_else(|| "Each dock must be an object".to_owned())?;
+                let id = dock_obj
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Dock missing id".to_owned())?
+                    .to_owned();
+                if let Some(dir) = dock_obj.get("direction").and_then(serde_json::Value::as_str) {
+                    if dir.eq_ignore_ascii_case("horizontal") {
+                        if !next.horizontal_docks.iter().any(|h| h == &id) {
+                            next.horizontal_docks.push(id.clone());
+                        }
+                    } else if dir.eq_ignore_ascii_case("vertical") {
+                        next.horizontal_docks.retain(|h| h != &id);
+                    }
+                }
+                let size = match dock_obj.get("size") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => {
+                        let n = v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n >= 0.)
+                            .ok_or_else(|| format!("Invalid size for dock {id}"))?;
+                        Some(n as f32)
+                    }
+                };
+                let collapsed = dock_obj
+                    .get("collapsed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let groups = if let Some(groups_val) = dock_obj.get("groups") {
+                    let g_arr = groups_val
+                        .as_array()
+                        .ok_or_else(|| format!("groups in dock {id} must be an array"))?;
+                    let mut parsed_groups = Vec::with_capacity(g_arr.len());
+                    for g_val in g_arr {
+                        let g_obj = g_val
+                            .as_object()
+                            .ok_or_else(|| format!("Group in dock {id} must be an object"))?;
+                        let tabs_arr = g_obj
+                            .get("tabs")
+                            .and_then(serde_json::Value::as_array)
+                            .ok_or_else(|| format!("Group in dock {id} missing tabs"))?;
+                        let mut tabs = Vec::with_capacity(tabs_arr.len());
+                        for t_val in tabs_arr {
+                            let tab_id = t_val
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| format!("Invalid tab id in dock {id}"))?;
+                            if tab_id.eq_ignore_ascii_case("settings") {
+                                return Err("settings panel is protected and cannot be docked".into());
+                            }
+                            tabs.push(tab_id.to_owned());
+                        }
+                        if tabs.is_empty() {
+                            return Err(format!("Group in dock {id} cannot have empty tabs"));
+                        }
+                        if tabs.iter().any(|t| t == VIEWER) && tabs.len() > 1 {
+                            return Err("Viewer cannot share a tab group".into());
+                        }
+                        let active = g_obj
+                            .get("active")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        if active >= tabs.len() {
+                            return Err(format!("Active tab index {active} out of range in dock {id}"));
+                        }
+                        let g_size = match g_obj.get("size") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(v) => {
+                                let n = v
+                                    .as_f64()
+                                    .filter(|n| n.is_finite() && *n > 0.)
+                                    .ok_or_else(|| format!("Invalid group size in dock {id}"))?;
+                                Some(n as f32)
+                            }
+                        };
+                        let g_collapsed = g_obj
+                            .get("collapsed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                            && !tabs.iter().any(|t| t == VIEWER);
+                        if let Some(first) = tabs.first()
+                            && let Some(rg) = g_obj
+                                .get("rowGroup")
+                                .or_else(|| g_obj.get("row_group"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            next.row_groups.insert(first.clone(), rg.to_owned());
+                        }
+                        parsed_groups.push(Group {
+                            tabs,
+                            active,
+                            size: g_size,
+                            collapsed: g_collapsed,
+                        });
+                    }
+                    parsed_groups
+                } else if let Some(panels_val) = dock_obj.get("panels") {
+                    let p_arr = panels_val
+                        .as_array()
+                        .ok_or_else(|| format!("panels in dock {id} must be an array"))?;
+                    let mut parsed_groups: Vec<Group> = Vec::new();
+                    for p_val in p_arr {
+                        let (pid, p_obj) = match p_val {
+                            serde_json::Value::String(s) => (s.trim(), None),
+                            serde_json::Value::Object(o) => (
+                                o.get("id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .trim(),
+                                Some(o),
+                            ),
+                            _ => continue,
+                        };
+                        if pid.is_empty() {
+                            continue;
+                        }
+                        if pid.eq_ignore_ascii_case("settings") {
+                            return Err("settings panel is protected and cannot be docked".into());
+                        }
+                        let flag =
+                            |k: &str| p_obj.is_some_and(|o| o.get(k) == Some(&serde_json::Value::Bool(true)));
+                        let p_size = if flag("flex") {
+                            None
+                        } else {
+                            p_obj
+                                .and_then(|o| o.get("size"))
+                                .and_then(serde_json::Value::as_f64)
+                                .filter(|n| n.is_finite() && *n > 0.)
+                                .map(|n| n as f32)
+                        };
+                        match parsed_groups.last_mut() {
+                            Some(g) if flag("tabbed") && stacks(pid) && g.tabs.iter().all(|t| stacks(t)) => {
+                                g.tabs.push(pid.to_owned());
+                                if flag("active") {
+                                    g.active = g.tabs.len() - 1;
+                                    g.collapsed = flag("collapsed") && pid != VIEWER;
+                                }
+                            }
+                            _ => parsed_groups.push(Group {
+                                tabs: vec![pid.to_owned()],
+                                active: 0,
+                                size: p_size,
+                                collapsed: flag("collapsed") && pid != VIEWER,
+                            }),
+                        }
+                    }
+                    parsed_groups
+                } else {
+                    Vec::new()
+                };
+                if collapsed && groups.iter().any(|g| g.tabs.iter().any(|t| t == VIEWER)) {
+                    return Err("The viewer's dock cannot be collapsed".into());
+                }
+                parsed_docks.push(Dock {
+                    id,
+                    size,
+                    groups,
+                    collapsed,
+                });
+            }
+            next.docks = parsed_docks;
+        }
+        next.validate().map_err(|e| e.to_string())?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Tabs `panel` into `target`'s stack (at optional tab `index`) and activates it.
+    /// If `panel` is not yet in the layout, opens it in `target`'s stack.
+    pub fn tab_with(
+        &mut self,
+        panel: &str,
+        target: &str,
+        index: Option<usize>,
+    ) -> Result<(), String> {
+        if panel.eq_ignore_ascii_case("settings") || target.eq_ignore_ascii_case("settings") {
+            return Err("settings panel is protected".into());
+        }
+        if !stacks(panel) || !stacks(target) {
+            return Err("Viewer cannot join a tab stack".into());
+        }
+        let (td, tg, _) = self
+            .find(target)
+            .ok_or_else(|| format!("Unknown target panel: {target}"))?;
+        let idx = index.unwrap_or(usize::MAX);
+        if self.find(panel).is_some() {
+            self.move_panel_to(
+                panel,
+                DropTarget::Tab {
+                    dock: td,
+                    group: tg,
+                    index: idx,
+                },
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            let mut next = self.clone();
+            let g = &mut next.docks[td].groups[tg];
+            let at = idx.min(g.tabs.len());
+            g.tabs.insert(at, panel.to_owned());
+            g.active = at;
+            g.collapsed = false;
+            next.docks[td].collapsed = false;
+            next.commit(self).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Sets `dock_id`'s size (`None` = flexible). Atomic: validates before committing.
+    pub fn set_dock_size(&mut self, dock_id: &str, size: Option<f32>) -> Result<(), String> {
+        if let Some(s) = size
+            && !(s.is_finite() && s > 0.)
+        {
+            return Err("Dock size must be finite and positive".into());
+        }
+        let mut next = self.clone();
+        let d = next
+            .docks
+            .iter_mut()
+            .find(|d| d.id == dock_id)
+            .ok_or_else(|| format!("Unknown dock: {dock_id}"))?;
+        d.size = size;
+        next.validate().map_err(|e| e.to_string())?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Sets every group's height/size inside `dock_id` (`None` = flexible).
+    pub fn set_group_sizes(
+        &mut self,
+        dock_id: &str,
+        sizes: &[Option<f32>],
+    ) -> Result<(), String> {
+        for s in sizes.iter().flatten() {
+            if !(s.is_finite() && *s > 0.) {
+                return Err("Group size must be finite and positive".into());
+            }
+        }
+        let mut next = self.clone();
+        let d = next
+            .docks
+            .iter_mut()
+            .find(|d| d.id == dock_id)
+            .ok_or_else(|| format!("Unknown dock: {dock_id}"))?;
+        if d.groups.len() != sizes.len() {
+            return Err(format!(
+                "Dock {dock_id} has {} groups, got {} sizes",
+                d.groups.len(),
+                sizes.len()
+            ));
+        }
+        for (g, &size) in d.groups.iter_mut().zip(sizes) {
+            g.size = size;
+            if size.is_some()
+                && let Some(first) = g.tabs.first()
+            {
+                next.flex_bases.remove(first);
+            }
+        }
+        next.validate().map_err(|e| e.to_string())?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Collapses or expands a panel's group (or an entire dock if `panel` matches
+    /// a dock id). Viewer cannot be collapsed.
+    pub fn set_panel_collapsed(&mut self, panel: &str, collapsed: bool) -> Result<(), String> {
+        if let Some((di, gi, _)) = self.find(panel) {
+            if collapsed && self.docks[di].groups[gi].tabs.iter().any(|t| t == VIEWER) {
+                return Err("The viewer cannot be collapsed".into());
+            }
+            self.docks[di].groups[gi].collapsed = collapsed;
+            if !collapsed {
+                self.docks[di].collapsed = false;
+            }
+            return Ok(());
+        }
+        self.set_dock_collapsed(panel, collapsed)
+    }
+
+    /// Collapses or expands a dock by `dock_id`. The viewer's dock cannot collapse.
+    pub fn set_dock_collapsed(&mut self, dock_id: &str, collapsed: bool) -> Result<(), String> {
+        let di = self
+            .docks
+            .iter()
+            .position(|d| d.id == dock_id)
+            .ok_or_else(|| format!("Unknown panel or dock: {dock_id}"))?;
+        if collapsed
+            && self.docks[di]
+                .groups
+                .iter()
+                .any(|g| g.tabs.iter().any(|t| t == VIEWER))
+        {
+            return Err("The viewer's dock cannot be collapsed".into());
+        }
+        self.docks[di].collapsed = collapsed;
+        Ok(())
+    }
+
+    /// Activates `panel` within its tab group and expands its dock/group.
+    pub fn set_active_tab(&mut self, panel: &str) -> Result<(), String> {
+        let (di, gi, ti) = self
+            .find(panel)
+            .ok_or_else(|| format!("Unknown panel: {panel}"))?;
+        self.docks[di].groups[gi].active = ti;
+        self.docks[di].groups[gi].collapsed = false;
+        self.docks[di].collapsed = false;
+        Ok(())
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -474,24 +1085,34 @@ impl Layout {
             );
             x += w + gap;
         }
+        let (right_y, right_h) = if self.full_width_bottom && bottom.is_some() {
+            (bounds.y, upper)
+        } else {
+            (bounds.y, bounds.h)
+        };
         if let Some((i, _)) = right {
             rects.insert(
                 i,
                 Rect {
                     x: bounds.x + bounds.w - rw,
-                    y: bounds.y,
+                    y: right_y,
                     w: rw,
-                    h: bounds.h,
+                    h: right_h,
                 },
             );
         }
+        let bottom_w = if self.full_width_bottom {
+            bounds.w
+        } else {
+            row
+        };
         if let Some((i, _)) = bottom {
             rects.insert(
                 i,
                 Rect {
                     x: bounds.x,
                     y: bounds.y + upper + bg,
-                    w: row,
+                    w: bottom_w,
                     h: bh,
                 },
             );
@@ -515,47 +1136,161 @@ impl Layout {
         {
             let rect = rects[&di];
             let n = d.groups.len();
-            let space = (rect.h - gap * (n - 1) as f32).max(0.);
-            let heights = if natural.is_some() && matches!(d.id.as_str(), "left" | "right") {
-                out.side_docks.insert(di, rect);
-                side_group_heights(
-                    &d.groups,
-                    rect.h,
-                    bounds.h + t.metrics.toolbar + t.metrics.status + t.metrics.dock_gap,
-                    t,
-                    natural.unwrap(),
-                    &self.flex_bases,
-                )
-            } else {
-                group_heights(&d.groups, space, t)
-            };
-            let mut y = rect.y;
-            for (gi, _) in d.groups.iter().enumerate() {
-                let h = heights[gi];
-                out.panels.push(Placement {
-                    dock: di,
-                    group: gi,
-                    rect: Rect {
-                        x: rect.x,
-                        y,
-                        w: rect.w,
-                        h,
-                    },
-                });
-                y += h;
-                if gi + 1 < n {
-                    out.dividers.push(Divider {
+            if self.horizontal_docks.iter().any(|h| h == &d.id) && n > 1 {
+                // Horizontal split dock: groups sit side-by-side across `rect.w`.
+                let space = (rect.w - gap * (n - 1) as f32).max(0.);
+                let widths = group_heights(&d.groups, space, t);
+                let mut gx = rect.x;
+                for (gi, _) in d.groups.iter().enumerate() {
+                    let gw = widths[gi];
+                    out.panels.push(Placement {
                         dock: di,
-                        group: Some(gi),
-                        horizontal: true,
+                        group: gi,
                         rect: Rect {
-                            x: rect.x,
-                            y,
-                            w: rect.w,
-                            h: gap,
+                            x: gx,
+                            y: rect.y,
+                            w: gw,
+                            h: rect.h,
                         },
                     });
-                    y += gap;
+                    gx += gw;
+                    if gi + 1 < n {
+                        out.dividers.push(Divider {
+                            dock: di,
+                            group: Some(gi),
+                            horizontal: false,
+                            rect: Rect {
+                                x: gx,
+                                y: rect.y,
+                                w: gap,
+                                h: rect.h,
+                            },
+                        });
+                        gx += gap;
+                    }
+                }
+            } else {
+                // Group consecutive groups sharing the same `row_groups` band into
+                // side-by-side horizontal rows inside this vertical dock.
+                let mut bands: Vec<Vec<usize>> = Vec::new();
+                for (gi, g) in d.groups.iter().enumerate() {
+                    let key = g.tabs.first().and_then(|first| self.row_groups.get(first));
+                    let join = key.is_some()
+                        && bands.last().is_some_and(|band| {
+                            band.first()
+                                .and_then(|&first_gi| d.groups[first_gi].tabs.first())
+                                .and_then(|first| self.row_groups.get(first))
+                                == key
+                        });
+                    if join {
+                        bands.last_mut().unwrap().push(gi);
+                    } else {
+                        bands.push(vec![gi]);
+                    }
+                }
+                let has_nested_rows = bands.iter().any(|b| b.len() > 1);
+                if has_nested_rows {
+                    let rep_groups: Vec<Group> = bands
+                        .iter()
+                        .map(|band| d.groups[band[0]].clone())
+                        .collect();
+                    let band_count = bands.len();
+                    let space = (rect.h - gap * (band_count - 1) as f32).max(0.);
+                    let band_heights = group_heights(&rep_groups, space, t);
+                    let mut y = rect.y;
+                    for (bi, band) in bands.iter().enumerate() {
+                        let bh = band_heights[bi];
+                        let cols = band.len();
+                        let col_space = (rect.w - gap * (cols - 1) as f32).max(0.);
+                        let col_w = col_space / cols as f32;
+                        let mut gx = rect.x;
+                        for (ci, &gi) in band.iter().enumerate() {
+                            out.panels.push(Placement {
+                                dock: di,
+                                group: gi,
+                                rect: Rect {
+                                    x: gx,
+                                    y,
+                                    w: col_w,
+                                    h: bh,
+                                },
+                            });
+                            gx += col_w;
+                            if ci + 1 < cols {
+                                out.dividers.push(Divider {
+                                    dock: di,
+                                    group: Some(gi),
+                                    horizontal: false,
+                                    rect: Rect {
+                                        x: gx,
+                                        y,
+                                        w: gap,
+                                        h: bh,
+                                    },
+                                });
+                                gx += gap;
+                            }
+                        }
+                        y += bh;
+                        if bi + 1 < band_count {
+                            out.dividers.push(Divider {
+                                dock: di,
+                                group: Some(*band.last().unwrap()),
+                                horizontal: true,
+                                rect: Rect {
+                                    x: rect.x,
+                                    y,
+                                    w: rect.w,
+                                    h: gap,
+                                },
+                            });
+                            y += gap;
+                        }
+                    }
+                } else {
+                    let space = (rect.h - gap * (n - 1) as f32).max(0.);
+                    let heights = if natural.is_some() && matches!(d.id.as_str(), "left" | "right") {
+                        out.side_docks.insert(di, rect);
+                        side_group_heights(
+                            &d.groups,
+                            rect.h,
+                            bounds.h + t.metrics.toolbar + t.metrics.status + t.metrics.dock_gap,
+                            t,
+                            natural.unwrap(),
+                            &self.flex_bases,
+                        )
+                    } else {
+                        group_heights(&d.groups, space, t)
+                    };
+                    let mut y = rect.y;
+                    for (gi, _) in d.groups.iter().enumerate() {
+                        let h = heights[gi];
+                        out.panels.push(Placement {
+                            dock: di,
+                            group: gi,
+                            rect: Rect {
+                                x: rect.x,
+                                y,
+                                w: rect.w,
+                                h,
+                            },
+                        });
+                        y += h;
+                        if gi + 1 < n {
+                            out.dividers.push(Divider {
+                                dock: di,
+                                group: Some(gi),
+                                horizontal: true,
+                                rect: Rect {
+                                    x: rect.x,
+                                    y,
+                                    w: rect.w,
+                                    h: gap,
+                                },
+                            });
+                            y += gap;
+                        }
+                    }
                 }
             }
             // Columns before the fluid one resize from their trailing edge,
@@ -700,10 +1435,9 @@ impl Layout {
             let Some(j) = geometry.next_group(divider.dock, i) else {
                 return;
             };
-            let (Some(a), Some(b)) = (height(divider.dock, i), height(divider.dock, j)) else {
+            if height(divider.dock, i).is_none() || height(divider.dock, j).is_none() {
                 return;
-            };
-            let total = a + b;
+            }
             let side = natural.is_some()
                 && matches!(self.docks[divider.dock].id.as_str(), "left" | "right");
             let groups = &self.docks[divider.dock].groups;
@@ -715,29 +1449,68 @@ impl Layout {
                     group_least(g, t)
                 }
             };
-            let (least_a, least_b) = (least(&groups[i]), least(&groups[j]));
-            let upper = if total >= least_a + least_b {
-                (a + delta).clamp(least_a, total - least_b)
+            // The column's shown groups, top to bottom, at their shown heights.
+            let shown: Vec<usize> = (0..groups.len())
+                .filter(|&g| height(divider.dock, g).is_some())
+                .collect();
+            let mut heights: BTreeMap<usize, f32> = shown
+                .iter()
+                .map(|&g| (g, height(divider.dock, g).unwrap_or(0.)))
+                .collect();
+            // Dragging pushes: the neighbour gives until it reaches its
+            // floor, then the next panel beyond it gives, and so on to the
+            // column's end. Collapsed panels are passed over, not squeezed.
+            // The panel on the near side of the splitter takes all of it.
+            let (givers, taker): (Vec<usize>, usize) = if delta >= 0. {
+                (shown.iter().copied().filter(|&g| g >= j).collect(), i)
             } else {
-                a
+                (shown.iter().rev().copied().filter(|&g| g <= i).collect(), j)
             };
+            let mut need = delta.abs();
+            let mut taken = 0.;
+            for g in givers {
+                if need <= 0. {
+                    break;
+                }
+                let group = &groups[g];
+                if group.collapsed {
+                    continue;
+                }
+                let h = heights[&g];
+                let give = (h - least(group)).max(0.).min(need);
+                if give > 0. {
+                    heights.insert(g, h - give);
+                    need -= give;
+                    taken += give;
+                }
+            }
+            *heights.get_mut(&taker).unwrap() += taken;
+            let changed: Vec<usize> = shown
+                .iter()
+                .copied()
+                .filter(|g| heights[g] != height(divider.dock, *g).unwrap_or(0.))
+                .collect();
             let d = &mut self.docks[divider.dock];
             if side {
                 // Freeze every open fluid group's displayed share before
-                // changing the pair, so spare space is not redistributed.
+                // changing the column, so spare space is not redistributed.
                 for (index, group) in d.groups.iter().enumerate() {
                     if !group.collapsed
                         && group.size.is_none()
-                        && (!is_properties(group.active()) || index == i || index == j)
+                        && (!is_properties(group.active())
+                            || index == i
+                            || index == j
+                            || changed.contains(&index))
                         && let Some(displayed) = height(divider.dock, index)
                     {
                         self.flex_bases.insert(group.tabs[0].clone(), displayed);
                     }
                 }
                 // A side stack can exceed its viewport. Record the requested
-                // adjacent heights; never turn a fixed neighbour into a fluid
-                // filler, or it would shrink as soon as this splitter moves.
-                for (index, height) in [(i, upper), (j, total - upper)] {
+                // heights; never turn a fixed panel into a fluid filler, or
+                // it would shrink as soon as this splitter moves.
+                for index in changed {
+                    let height = heights[&index];
                     let group = &mut d.groups[index];
                     if group.size.is_none() {
                         self.flex_bases.insert(group.tabs[0].clone(), height);
@@ -762,12 +1535,10 @@ impl Layout {
                 })
                 .unwrap_or(j);
             for (gi, g) in d.groups.iter_mut().enumerate() {
-                if let Some(h) = height(divider.dock, gi) {
-                    g.size = Some(h);
+                if let Some(h) = heights.get(&gi) {
+                    g.size = Some(*h);
                 }
             }
-            d.groups[i].size = Some(upper);
-            d.groups[j].size = Some(total - upper);
             d.groups[flexible].size = None;
             return;
         }
@@ -950,8 +1721,12 @@ impl Layout {
             ));
         }
         if shown("bottom").is_none() {
-            // The bottom dock runs under every column but the right one.
-            let end = right.map_or(bounds.x + bounds.w, |r| r.x - gap);
+            // The bottom dock runs under every column, or stops before right unless full_width_bottom.
+            let end = if self.full_width_bottom {
+                bounds.x + bounds.w
+            } else {
+                right.map_or(bounds.x + bounds.w, |r| r.x - gap)
+            };
             let h = m.edge_strip_bottom.min(bounds.h);
             docks.push((
                 Some(Edge::Bottom),
@@ -3069,13 +3844,16 @@ mod build_slot_tests {
             version: 1,
             workspace: "test".into(),
             docks: vec![],
+            full_width_bottom: false,
+            horizontal_docks: vec![],
+            row_groups: Default::default(),
         };
         let used = reserve_build(&mut l, "build", &serde_json::json!({"dock":"left"}), 280.);
         assert_eq!(used["dock"], "left"); assert_eq!(l.docks[0].groups[0].size, Some(280.));
         remove_build(&mut l,"build"); assert!(l.docks[0].groups.is_empty());
     }
     #[test] fn invalid_falls_back_and_tabs_keep_height() {
-        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![] };
+        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default() };
         assert_eq!(reserve_build(&mut l,"one",&serde_json::json!({"beside":"missing"}),250.)["fallback"], true);
         reserve_build(&mut l,"two",&serde_json::json!({"tab_in":"one"}),500.);
         assert_eq!(l.docks[0].groups.len(),1); assert_eq!(l.docks[0].groups[0].size,Some(250.));
@@ -3090,6 +3868,9 @@ mod build_slot_tests {
             version: 1,
             workspace: "test".into(),
             docks: vec![],
+            full_width_bottom: false,
+            horizontal_docks: vec![],
+            row_groups: Default::default(),
         };
         reserve_build(
             &mut l,
@@ -3238,5 +4019,118 @@ mod tab_track_tests {
                 assert_eq!(track.widths, [72., 72., 72., 72., 80.]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod control_plane_layout_tests {
+    use super::*;
+
+    #[test]
+    fn after_effects_preset_gives_full_width_bottom_timeline_and_stops_right_above_bottom() {
+        let layout = Layout::after_effects_preset();
+        assert!(layout.full_width_bottom);
+        assert_eq!(layout.workspace, "after-effects");
+        let tokens = pm_design::Tokens::new(
+            pm_design::Scheme::Dark,
+            pm_design::Accessibility::default(),
+        );
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            w: 1440.,
+            h: 900.,
+        };
+        let geom = layout.geometry(viewport, &tokens);
+        let bottom_idx = layout.docks.iter().position(|d| d.id == "bottom").unwrap();
+        let right_idx = layout.docks.iter().position(|d| d.id == "right").unwrap();
+        let timeline_place = geom.panels.iter().find(|p| p.dock == bottom_idx).unwrap();
+        assert_eq!(timeline_place.rect.x, 0.);
+        assert_eq!(timeline_place.rect.w, 1440.0);
+
+        let right_top = geom
+            .panels
+            .iter()
+            .filter(|p| p.dock == right_idx)
+            .map(|p| p.rect.y)
+            .fold(f32::INFINITY, f32::min);
+        let right_bottom = geom
+            .panels
+            .iter()
+            .filter(|p| p.dock == right_idx)
+            .map(|p| p.rect.y + p.rect.h)
+            .fold(0.0_f32, f32::max);
+        assert_eq!(right_top, 0.);
+        assert!(
+            right_bottom < timeline_place.rect.y,
+            "right dock bottom ({right_bottom}) must stop above timeline top ({})",
+            timeline_place.rect.y
+        );
+    }
+
+    #[test]
+    fn legacy_layout_keeps_bottom_inside_columns_when_full_width_bottom_is_false() {
+        let mut layout = Layout::preset("editing");
+        assert!(!layout.full_width_bottom);
+        layout.full_width_bottom = false;
+        let tokens = pm_design::Tokens::new(
+            pm_design::Scheme::Dark,
+            pm_design::Accessibility::default(),
+        );
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            w: 1440.,
+            h: 900.,
+        };
+        let geom = layout.geometry(viewport, &tokens);
+        let bottom_idx = layout.docks.iter().position(|d| d.id == "bottom").unwrap();
+        let right_idx = layout.docks.iter().position(|d| d.id == "right").unwrap();
+        let timeline_place = geom.panels.iter().find(|p| p.dock == bottom_idx).unwrap();
+        let right_place = geom.panels.iter().find(|p| p.dock == right_idx).unwrap();
+        assert!(timeline_place.rect.w < 1440.0);
+        assert!(right_place.rect.h > timeline_place.rect.y);
+    }
+
+    #[test]
+    fn full_spec_round_trip_and_mutations_preserve_tabs_sizes_collapse_and_protect_viewer_and_settings() {
+        let mut layout = Layout::preset("editing");
+        layout.tab_with("inspector", "fxbrowser", None).unwrap();
+        layout.set_active_tab("fxbrowser").unwrap();
+        layout.set_dock_size("right", Some(360.)).unwrap();
+        layout.set_group_sizes("right", &[Some(240.0)]).unwrap();
+        layout.set_panel_collapsed("assets", true).unwrap();
+        assert!(layout.set_panel_collapsed(VIEWER, true).is_err());
+
+        let spec = layout.to_full_spec();
+        let mut restored = Layout::preset("design");
+        restored.apply_full_spec(&spec).unwrap();
+        assert_eq!(restored, layout);
+
+        // Protected settings panel & missing viewer are rejected atomically.
+        let before = restored.clone();
+        let mut bad_settings = spec.clone();
+        bad_settings["docks"][0]["groups"][0]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("settings"));
+        assert!(restored.apply_full_spec(&bad_settings).is_err());
+        assert_eq!(restored, before);
+
+        let mut no_viewer = serde_json::json!({
+            "workspace": "broken",
+            "full_width_bottom": true,
+            "docks": [
+                {"id": "bottom", "size": 240.0, "groups": [{"tabs": ["timeline"], "active": 0}]}
+            ]
+        });
+        assert!(restored.apply_full_spec(&no_viewer).is_err());
+        assert_eq!(restored, before);
+        no_viewer["docks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":"center","groups":[{"tabs":["viewer"],"active":0}]}));
+        assert!(restored.apply_full_spec(&no_viewer).is_ok());
+        assert!(restored.full_width_bottom);
     }
 }

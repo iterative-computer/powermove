@@ -9,11 +9,17 @@
     noEmit: true,
     noLib: true,
     skipLibCheck: true,
+    skipDefaultLibCheck: true,
+    noResolve: true,
     allowUnreachableCode: true,
     noFallthroughCasesInSwitch: false,
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.None,
     types: [],
+  };
+  const SF_OPTS = {
+    languageVersion: ts.ScriptTarget.ES2022,
+    jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
   };
   const LIB = "lib.es2022.d.ts";
   const DECLS = "pm.d.ts";
@@ -24,7 +30,7 @@
   const source = (name, text) => {
     const known = files.get(name);
     if (known && known.text === text) return known.file;
-    const file = ts.createSourceFile(name, text, ts.ScriptTarget.ES2022, true);
+    const file = ts.createSourceFile(name, text, SF_OPTS, true, ts.ScriptKind.TS);
     files.set(name, { text, file });
     return file;
   };
@@ -39,6 +45,7 @@
     getCanonicalFileName: (name) => name,
     useCaseSensitiveFileNames: () => true,
     getNewLine: () => "\n",
+    jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
   };
 
   // The deepest node that starts at `pos` and ends within `end`.
@@ -127,17 +134,18 @@
     return "";
   };
 
-  // Checks `script` (already wrapped by the host) against `decls`. Returns
-  // [{line, column, code, message}] with 1-based lines and columns of the
-  // wrapped text.
-  globalThis.__lib = (text) => void source(LIB, text);
-  globalThis.__check = (decls, script) => {
-    source(DECLS, decls);
+  // Checks `script` (already wrapped by the host) against cached `decls`.
+  // Returns [{line, column, code, message}] with 1-based lines and columns of
+  // the wrapped text.
+  const runCheck = (script) => {
     const file = source(SCRIPT, script);
     const program = ts.createProgram({ rootNames: [LIB, DECLS, SCRIPT], options: OPTIONS, host, oldProgram: previous });
     previous = program;
+    const syn = program.getSyntacticDiagnostics(file);
+    const sem = program.getSemanticDiagnostics(file);
+    if (syn.length === 0 && sem.length === 0) return "[]";
     const checker = program.getTypeChecker();
-    const found = [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)];
+    const found = syn.length === 0 ? sem : sem.length === 0 ? syn : [...syn, ...sem];
     return JSON.stringify(found.slice(0, 20).map((d) => {
       const at = d.start === undefined ? { line: 0, character: 0 } : file.getLineAndCharacterOfPosition(d.start);
       return {
@@ -147,6 +155,27 @@
         message: ts.flattenDiagnosticMessageText(d.messageText, "\n") + hint(checker, file, d),
       };
     }));
+  };
+  globalThis.__lib = (text) => void source(LIB, text);
+  globalThis.__check = (decls, script) => {
+    if (decls !== null && decls !== undefined) source(DECLS, decls);
+    return runCheck(script);
+  };
+  globalThis.__checkScript = (script) => runCheck(script);
+  globalThis.__warm = () => {
+    source(DECLS, `
+      type LayerId = string & { readonly __kind: "layer" };
+      type EffectId = "colorCurves" | "blur";
+      interface EffectParams { colorCurves: { amount?: number; mode?: 0 | 1 }; blur: { amount?: number } }
+      declare namespace pm {
+        namespace layers { function add(kind: "solid", opts?: { name?: string; duration?: number }): Promise<LayerId>; function first(): Promise<LayerId>; }
+        namespace effects { function add<E extends EffectId>(layer: LayerId, effect: E, params?: EffectParams[E]): Promise<{ id: string }>; }
+      }
+    `);
+    for (let i = 0; i < 25; i++) {
+      runCheck(`async function __main() { const l = await pm.layers.add("solid", { name: "w${i}", duration: 1 }); await pm.effects.add(l, "colorCurves", { amount: ${i}, mode: 0 }); return l;\n}`);
+    }
+    return "ok";
   };
   // Every declaration error in `decls` itself (tests keep the API clean).
   globalThis.__checkDeclarations = (decls) => {

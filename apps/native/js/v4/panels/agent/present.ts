@@ -1352,6 +1352,7 @@ export type Block =
   | { kind: "quote"; runs: Run[] }
   | { kind: "code"; text: string }
   | { kind: "rule" }
+  | { kind: "image"; alt: string; path: string; remote: boolean }
   | { kind: "table"; headers: Run[][]; rows: Run[][][] };
 
 function normalizeLinkDest(raw: string): string | null {
@@ -1475,12 +1476,138 @@ function scanMarkdownLink(
   return null;
 }
 
+export type MarkdownImageMatch = {
+  start: number;
+  end: number;
+  alt: string;
+  path: string;
+  remote: boolean;
+};
+
+const IMAGE_PATH_EXT = /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i;
+
+function normalizeImageDest(raw: string): { path: string; remote: boolean } | null {
+  let dest = raw.trim();
+  if (!dest) return null;
+  if (dest.startsWith("<") && dest.endsWith(">")) {
+    dest = dest.slice(1, -1).trim();
+  } else {
+    // Strip optional markdown title `"..."` or `'...'` at the end.
+    dest = dest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+  }
+  if (!dest) return null;
+  if (/^https?:\/\//i.test(dest)) {
+    return { path: dest, remote: true };
+  }
+  if (/^file:\/\//i.test(dest)) {
+    let local = dest.slice("file://".length);
+    try {
+      local = decodeURIComponent(local);
+    } catch {
+      // keep raw path if percent-encoding is malformed
+    }
+    return local ? { path: local, remote: false } : null;
+  }
+  if (
+    dest.startsWith("/") ||
+    dest.startsWith("~/") ||
+    IMAGE_PATH_EXT.test(dest)
+  ) {
+    return { path: dest, remote: false };
+  }
+  return null;
+}
+
+/** Finds `![alt](dest)` tokens, supporting macOS paths with spaces (e.g. `Application Support`)
+ * and balanced parentheses in filenames. */
+export function findMarkdownImages(text: string): MarkdownImageMatch[] {
+  const out: MarkdownImageMatch[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const bang = text.indexOf("![", i);
+    if (bang < 0) break;
+    const closeBracket = text.indexOf("]", bang + 2);
+    if (closeBracket < 0 || text[closeBracket + 1] !== "(") {
+      i = bang + 2;
+      continue;
+    }
+    const alt = text.slice(bang + 2, closeBracket);
+    if (alt.includes("\n")) {
+      i = bang + 2;
+      continue;
+    }
+    let j = closeBracket + 2;
+    let depth = 1;
+    let inAngle = text[j] === "<";
+    let closeParen = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "\n") break;
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeParen = j;
+          break;
+        }
+      }
+      j++;
+    }
+    if (closeParen < 0) {
+      i = closeBracket + 2;
+      continue;
+    }
+    const rawDest = text.slice(closeBracket + 2, closeParen);
+    const parsed = normalizeImageDest(rawDest);
+    if (parsed) {
+      out.push({
+        start: bang,
+        end: closeParen + 1,
+        alt: alt.trim(),
+        path: parsed.path,
+        remote: parsed.remote,
+      });
+      i = closeParen + 1;
+    } else {
+      i = closeBracket + 2;
+    }
+  }
+  return out;
+}
+
+function imageBaseName(path: string): string {
+  const clean = path.split(/[?#]/)[0] ?? path;
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? path;
+}
+
 /** Inline emphasis, code and links as styled runs; no markup is executed. */
 export function inline(
   text: string,
   refs?: ReadonlyMap<string, string>,
   allowLinks = true,
 ): Run[] {
+  const images = findMarkdownImages(text);
+  if (images.length > 0) {
+    const runs: Run[] = [];
+    let cursor = 0;
+    for (const img of images) {
+      if (img.start > cursor) {
+        runs.push(...inline(text.slice(cursor, img.start), refs, allowLinks));
+      }
+      const label = img.alt || imageBaseName(img.path) || "Image";
+      if (img.remote && allowLinks) runs.push({ t: label, a: true, href: img.path });
+      else runs.push({ t: label, c: true });
+      cursor = img.end;
+    }
+    if (cursor < text.length) {
+      runs.push(...inline(text.slice(cursor), refs, allowLinks));
+    }
+    return runs;
+  }
   const runs: Run[] = [];
   const push = (run: Run) => {
     if (!run.t) return;
@@ -1581,7 +1708,27 @@ export function markdown(source: string): Block[] {
   const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {
-    if (para.length) blocks.push({ kind: "p", runs: runInline(para.join(" ")) });
+    if (!para.length) return;
+    const joined = para.join(" ");
+    const images = findMarkdownImages(joined);
+    if (!images.length) {
+      blocks.push({ kind: "p", runs: runInline(joined) });
+    } else {
+      let cursor = 0;
+      for (const img of images) {
+        const before = joined.slice(cursor, img.start).trim();
+        if (before) blocks.push({ kind: "p", runs: runInline(before) });
+        blocks.push({
+          kind: "image",
+          alt: img.alt,
+          path: img.path,
+          remote: img.remote,
+        });
+        cursor = img.end;
+      }
+      const after = joined.slice(cursor).trim();
+      if (after) blocks.push({ kind: "p", runs: runInline(after) });
+    }
     para = [];
   };
   for (let i = 0; i < lines.length; i++) {

@@ -2408,17 +2408,24 @@ impl Owner {
                     // next launch's first publication.
                     let stopped = !FIRST_ENTRIES.load(Ordering::Acquire)
                         && previous.is_some_and(|e| e.stopped_this_run());
-                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":record["manifest"]["author"],
-                    "health":record["health"],"trust":record["trust"],"contributes":record["manifest"]["contributes"]});
-                    if stopped {
-                        summary["stopped"] = json!(true);
-                    }
-                    if let Some(folder) = self.folders.get(id) {
-                        summary["folder"] = json!(folder.to_string_lossy());
-                        if let Some(project) = discovery::project_origin(folder) {
-                            summary["provenance"] = json!(format!("From project {project}"));
-                        }
-                    }
+                    let mut contributes: Vec<String> = record["manifest"]["contributes"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let replaces: Vec<String> = record["manifest"]["replaces"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let is_surface = record["surface"] == true
+                        || record["manifest"]["apiVersion"].as_u64() >= Some(4);
                     // What it provides: its live registrations, else what it
                     // provided when it last ran (it is off, or failing).
                     let provides: Vec<String> = provided.get(id).cloned().unwrap_or_else(|| {
@@ -2429,6 +2436,37 @@ impl Owner {
                             .map(|ids| ids.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect())
                             .unwrap_or_default()
                     });
+                    if contributes.is_empty() {
+                        if !provides.is_empty() {
+                            contributes.push("effects".to_owned());
+                        } else if !replaces.is_empty() {
+                            contributes.push("panels".to_owned());
+                        } else if is_surface {
+                            let entry = record["manifest"]["entry"].as_str().unwrap_or("");
+                            if entry.ends_with(".tsx") || entry.ends_with(".jsx") {
+                                contributes.push("panels".to_owned());
+                            } else {
+                                contributes.push("commands".to_owned());
+                            }
+                        }
+                    }
+                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":record["manifest"]["author"],
+                    "health":record["health"],"trust":record["trust"],"contributes":contributes});
+                    if !replaces.is_empty() {
+                        summary["replaces"] = json!(replaces);
+                    }
+                    if is_surface {
+                        summary["surface"] = json!(true);
+                    }
+                    if stopped {
+                        summary["stopped"] = json!(true);
+                    }
+                    if let Some(folder) = self.folders.get(id) {
+                        summary["folder"] = json!(folder.to_string_lossy());
+                        if let Some(project) = discovery::project_origin(folder) {
+                            summary["provenance"] = json!(format!("From project {project}"));
+                        }
+                    }
                     if !provides.is_empty() {
                         summary["provides"] = json!(provides);
                         kept.insert(id.to_owned(), provides);

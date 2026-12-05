@@ -425,6 +425,7 @@ const CitationContext = createContext<{
   jump?: Citation & { nonce: number };
   reveal: (q: Citation) => void;
 } | null>(null);
+const ProseSendContext = createContext<Send | null>(null);
 function QuoteSource({
   id,
   text,
@@ -765,6 +766,79 @@ function ProseBlock({
           </text>
         </div>
       );
+    case "image": {
+      const send = useContext(ProseSendContext);
+      const basename =
+        b.path
+          .split(/[?#]/)[0]
+          ?.split(/[\\/]/)
+          .filter(Boolean)
+          .at(-1) ?? b.path;
+      const caption = b.alt || basename || "Image";
+      const previewRadius = t("metrics.inner_radius");
+      return (
+        <div
+          role="group"
+          label={caption}
+          style={{ ...card, gap: t("metrics.gap") }}
+        >
+          {!b.remote && (
+            <div
+              style={{
+                alignSelf: "stretch",
+                height: t("metrics.thumbnail_min"),
+                position: "relative",
+                overflow: "hidden",
+                borderRadius: previewRadius,
+                background: t("colors.fill"),
+                borderWidth: t("metrics.border"),
+                borderColor: t("colors.hairline"),
+              }}
+            >
+              <img
+                resource={`local-image:${b.path}`}
+                alt={caption}
+                metadata={{ pmKit: { presence: true } }}
+                style={{
+                  position: "absolute",
+                  inset: "fill",
+                  borderRadius: previewRadius,
+                }}
+              />
+            </div>
+          )}
+          <div
+            style={{
+              ...row,
+              justifyContent: "space-between",
+              gap: t("metrics.text_padding"),
+            }}
+          >
+            <text style={{ ...strong, ...shrink, flexGrow: 1 }}>{caption}</text>
+            {send && (
+              <div style={{ ...row, gap: t("metrics.gap"), flexShrink: 0 }}>
+                <UI.PushButton
+                  style={cardControl}
+                  label={b.remote ? "Open in Browser" : "Open"}
+                  onClick={() =>
+                    send({ type: "openMedia", path: b.path, reveal: false })
+                  }
+                />
+                {!b.remote && (
+                  <UI.PushButton
+                    style={cardControl}
+                    label="Show in Finder"
+                    onClick={() =>
+                      send({ type: "openMedia", path: b.path, reveal: true })
+                    }
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
     case "table":
       return (
         <div
@@ -1979,7 +2053,18 @@ function ReplyCards({
           </div>
         );
       })}
-      {media.map((item, index) => {
+      {media
+        .filter((item) => {
+          const it = obj(item);
+          const p = str(it.path);
+          const isTempCapture =
+            str(it.kind) === "image" &&
+            (p.startsWith("/tmp/") ||
+              p.startsWith("/private/tmp/") ||
+              p.includes("/captures/capture_"));
+          return !isTempCapture;
+        })
+        .map((item, index) => {
         const it = obj(item);
         const path = str(it.path);
         const remote = it.remote === true;
@@ -1988,16 +2073,22 @@ function ReplyCards({
             key={path || index}
             role="group"
             label={str(it.name)}
-            style={{ ...card, gap: t("metrics.gap") }}
+            style={{
+              ...card,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: t("metrics.gap"),
+            }}
           >
-            <div style={{ ...column, ...shrink }}>
+            <div style={{ ...column, ...shrink, flexGrow: 1 }}>
               <text style={{ ...strong, ...shrink }}>{str(it.name)}</text>
               <text style={faint}>
                 {(MEDIA_KIND[str(it.kind)] ?? "File") +
                   (remote ? " on the web" : "")}
               </text>
             </div>
-            <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <div style={{ ...row, gap: t("metrics.text_padding"), flexShrink: 0 }}>
               <UI.PushButton
                 id={`${m.rowId}-media-${index}`}
                 style={cardControl}
@@ -4836,9 +4927,11 @@ export function AgentView({
     </div>
   );
   return (
-    <CitationContext.Provider value={citationContext}>
-      {content}
-    </CitationContext.Provider>
+    <ProseSendContext.Provider value={send}>
+      <CitationContext.Provider value={citationContext}>
+        {content}
+      </CitationContext.Provider>
+    </ProseSendContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

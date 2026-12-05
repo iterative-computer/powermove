@@ -617,3 +617,55 @@ describe("Review Cuts groups", () => {
     expect(cutSummary("retake", [cut("c", "retake", 0, 1)])).toBe("Removed 1 restart · 1.0 s");
   });
 });
+
+describe("markdown images", () => {
+  test("parses local image paths with unescaped macOS spaces into image blocks", () => {
+    const blocks = markdown(
+      "Before\n\n![Resolve-style editor](/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png)\n\nAfter",
+    );
+    expect(blocks).toEqual([
+      { kind: "p", runs: [{ t: "Before" }] },
+      {
+        kind: "image",
+        alt: "Resolve-style editor",
+        path: "/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png",
+        remote: false,
+      },
+      { kind: "p", runs: [{ t: "After" }] },
+    ]);
+  });
+
+  test("handles file:// URLs, angle brackets, balanced parens, and remote images", () => {
+    const blocks = markdown(
+      "![Frame 1](file:///Users/chike/Application%20Support/shot%20(1).png)\n\n![Remote](https://example.test/a.png \"cap\")",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "image",
+        alt: "Frame 1",
+        path: "/Users/chike/Application Support/shot (1).png",
+        remote: false,
+      },
+      {
+        kind: "image",
+        alt: "Remote",
+        path: "https://example.test/a.png",
+        remote: true,
+      },
+    ]);
+  });
+
+  test("inline strips raw markdown image syntax inside list items", () => {
+    const blocks = markdown(
+      "- ![Resolve shot](/Users/chike/Library/Application Support/shot.png)",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "li",
+        marker: "•",
+        depth: 0,
+        runs: [{ t: "Resolve shot", c: true }],
+      },
+    ]);
+  });
+});

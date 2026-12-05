@@ -6,6 +6,380 @@ use crate::{
 use pm_model::json::{Value, parse};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TextToolDefaults {
+    pub font: String,
+    pub weight: f64,
+    pub size: f64,
+    pub color: String,
+    pub italic: bool,
+    pub align: String,
+    pub tracking: f64,
+    pub leading: f64,
+}
+impl Default for TextToolDefaults {
+    fn default() -> Self {
+        Self {
+            font: "SF Pro Display".into(),
+            weight: 600.0,
+            size: 128.0,
+            color: "#F2F2F2".into(),
+            italic: false,
+            align: "left".into(),
+            tracking: -2.0,
+            leading: 1.1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShapeToolDefaults {
+    pub variant: String,
+    pub fill: String,
+    pub stroke: String,
+    pub stroke_width: f64,
+    pub corner_radius: f64,
+    pub sides: u32,
+}
+impl Default for ShapeToolDefaults {
+    fn default() -> Self {
+        Self {
+            variant: "rect".into(),
+            fill: "#4F8EF7".into(),
+            stroke: "#FFFFFF".into(),
+            stroke_width: 0.0,
+            corner_radius: 12.0,
+            sides: 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PenToolDefaults {
+    pub stroke: String,
+    pub stroke_width: f64,
+    pub fill: String,
+    pub closed: bool,
+}
+impl Default for PenToolDefaults {
+    fn default() -> Self {
+        Self {
+            stroke: "#F2F2F2".into(),
+            stroke_width: 4.0,
+            fill: "none".into(),
+            closed: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolDefaults {
+    pub text: TextToolDefaults,
+    pub shape: ShapeToolDefaults,
+    pub pen: PenToolDefaults,
+}
+
+fn text_defaults_value(d: &TextToolDefaults) -> Value {
+    let mut m = pm_model::json::Map::new();
+    m.insert("font", Value::from(d.font.as_str()));
+    m.insert("weight", Value::Number(d.weight));
+    m.insert("size", Value::Number(d.size));
+    m.insert("color", Value::from(d.color.as_str()));
+    m.insert("italic", Value::Bool(d.italic));
+    m.insert("align", Value::from(d.align.as_str()));
+    m.insert("tracking", Value::Number(d.tracking));
+    m.insert("leading", Value::Number(d.leading));
+    Value::Object(m)
+}
+
+fn shape_defaults_value(d: &ShapeToolDefaults) -> Value {
+    let mut m = pm_model::json::Map::new();
+    m.insert("variant", Value::from(d.variant.as_str()));
+    m.insert("fill", Value::from(d.fill.as_str()));
+    m.insert("stroke", Value::from(d.stroke.as_str()));
+    m.insert("strokeWidth", Value::Number(d.stroke_width));
+    m.insert("cornerRadius", Value::Number(d.corner_radius));
+    m.insert("sides", Value::Number(f64::from(d.sides)));
+    Value::Object(m)
+}
+
+fn pen_defaults_value(d: &PenToolDefaults) -> Value {
+    let mut m = pm_model::json::Map::new();
+    m.insert("stroke", Value::from(d.stroke.as_str()));
+    m.insert("strokeWidth", Value::Number(d.stroke_width));
+    m.insert("fill", Value::from(d.fill.as_str()));
+    m.insert("closed", Value::Bool(d.closed));
+    Value::Object(m)
+}
+
+fn defaults_value(d: &ToolDefaults) -> Value {
+    let mut m = pm_model::json::Map::new();
+    m.insert("text", text_defaults_value(&d.text));
+    m.insert("shape", shape_defaults_value(&d.shape));
+    m.insert("pen", pen_defaults_value(&d.pen));
+    Value::Object(m)
+}
+
+/// Canonical initial `UiState.tool` value with active tool, shape variant, and pre-placement defaults.
+pub fn default_tool_state() -> Value {
+    let mut m = pm_model::json::Map::new();
+    m.insert("tool", Value::from("select"));
+    m.insert("toolShape", Value::from("rect"));
+    m.insert("defaults", defaults_value(&ToolDefaults::default()));
+    Value::Object(m)
+}
+
+fn canonical_tool_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "text" | "toolText" => Some("text"),
+        "shape" | "toolShape" => Some("shape"),
+        "pen" | "toolPen" => Some("pen"),
+        _ => None,
+    }
+}
+
+fn valid_shape_variant(v: &str) -> bool {
+    matches!(v, "rect" | "rounded" | "ellipse" | "polygon" | "star" | "line")
+}
+
+/// Reads typed `ToolDefaults` from a `UiState::tool` value, filling missing fields with defaults.
+pub fn tool_defaults_from_value(tool: &Value) -> ToolDefaults {
+    let mut out = ToolDefaults::default();
+    if let Some(shape) = tool.get("toolShape").and_then(Value::as_str)
+        && valid_shape_variant(shape)
+    {
+        out.shape.variant = shape.to_owned();
+    }
+    let Some(defaults) = tool.get("defaults").and_then(Value::as_object) else {
+        return out;
+    };
+    if let Some(text) = defaults.get("text").and_then(Value::as_object) {
+        if let Some(s) = text.get("font").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.text.font = s.to_owned();
+        }
+        if let Some(n) = text.get("weight").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) {
+            out.text.weight = n;
+        }
+        if let Some(n) = text.get("size").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) {
+            out.text.size = n;
+        }
+        if let Some(s) = text.get("color").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.text.color = s.to_owned();
+        }
+        if let Some(b) = text.get("italic").and_then(Value::as_bool) {
+            out.text.italic = b;
+        }
+        if let Some(s) = text.get("align").and_then(Value::as_str).filter(|s| matches!(*s, "left" | "center" | "right")) {
+            out.text.align = s.to_owned();
+        }
+        if let Some(n) = text.get("tracking").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+            out.text.tracking = n;
+        }
+        if let Some(n) = text.get("leading").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) {
+            out.text.leading = n;
+        }
+    }
+    if let Some(shape) = defaults.get("shape").and_then(Value::as_object) {
+        if let Some(s) = shape.get("variant").and_then(Value::as_str).filter(|s| valid_shape_variant(s)) {
+            out.shape.variant = s.to_owned();
+        }
+        if let Some(s) = shape.get("fill").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.shape.fill = s.to_owned();
+        }
+        if let Some(s) = shape.get("stroke").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.shape.stroke = s.to_owned();
+        }
+        if let Some(n) = shape.get("strokeWidth").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0) {
+            out.shape.stroke_width = n;
+        }
+        if let Some(n) = shape.get("cornerRadius").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0) {
+            out.shape.corner_radius = n;
+        }
+        if let Some(n) = shape.get("sides").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 3.0) {
+            out.shape.sides = n.round() as u32;
+        }
+    }
+    if let Some(pen) = defaults.get("pen").and_then(Value::as_object) {
+        if let Some(s) = pen.get("stroke").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.pen.stroke = s.to_owned();
+        }
+        if let Some(n) = pen.get("strokeWidth").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0) {
+            out.pen.stroke_width = n;
+        }
+        if let Some(s) = pen.get("fill").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.pen.fill = s.to_owned();
+        }
+        if let Some(b) = pen.get("closed").and_then(Value::as_bool) {
+            out.pen.closed = b;
+        }
+    }
+    out
+}
+
+/// Reads typed `ToolDefaults` from a `UiState`, falling back to canonical defaults for missing fields.
+pub fn tool_defaults_from_ui(ui: &UiState) -> ToolDefaults {
+    tool_defaults_from_value(&ui.tool)
+}
+
+/// Merges a partial defaults patch into `UiState::tool` for `tool_kind` (`"text"`, `"shape"`, or `"pen"`),
+/// validating types and bounds and returning the updated defaults section `Value`.
+pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> Result<Value, String> {
+    let kind = canonical_tool_kind(tool_kind)
+        .ok_or_else(|| format!("Unknown tool defaults kind: {tool_kind}"))?;
+    let patch_map = patch
+        .as_object()
+        .ok_or_else(|| "Tool defaults patch must be an object".to_owned())?;
+    if tool.as_object().is_none() {
+        *tool = default_tool_state();
+    }
+    let mut defaults = tool_defaults_from_value(tool);
+    let non_empty_str = |key: &str, v: &Value| -> Result<String, String> {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("Invalid {kind} tool default '{key}': expected non-empty string"))
+    };
+    let finite_num = |key: &str, v: &Value| -> Result<f64, String> {
+        v.as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("Invalid {kind} tool default '{key}': expected finite number"))
+    };
+    match kind {
+        "text" => {
+            for (k, v) in patch_map.iter() {
+                let key = k.as_str().unwrap_or("");
+                match key {
+                    "font" => defaults.text.font = non_empty_str(key, v)?,
+                    "weight" => {
+                        let n = finite_num(key, v)?;
+                        if n <= 0.0 || n > 1000.0 {
+                            return Err("Text weight must be between 1 and 1000".into());
+                        }
+                        defaults.text.weight = n;
+                    }
+                    "size" => {
+                        let n = finite_num(key, v)?;
+                        if n <= 0.0 {
+                            return Err("Text size must be positive".into());
+                        }
+                        defaults.text.size = n;
+                    }
+                    "color" => defaults.text.color = non_empty_str(key, v)?,
+                    "italic" => {
+                        defaults.text.italic = v
+                            .as_bool()
+                            .ok_or_else(|| "Invalid text tool default 'italic': expected boolean".to_owned())?;
+                    }
+                    "align" => {
+                        let s = non_empty_str(key, v)?;
+                        if !matches!(s.as_str(), "left" | "center" | "right") {
+                            return Err(format!("Invalid text alignment: {s}"));
+                        }
+                        defaults.text.align = s;
+                    }
+                    "tracking" => defaults.text.tracking = finite_num(key, v)?,
+                    "leading" => {
+                        let n = finite_num(key, v)?;
+                        if n <= 0.0 {
+                            return Err("Text leading must be positive".into());
+                        }
+                        defaults.text.leading = n;
+                    }
+                    other => return Err(format!("Unknown text tool default field: {other}")),
+                }
+            }
+        }
+        "shape" => {
+            for (k, v) in patch_map.iter() {
+                let key = k.as_str().unwrap_or("");
+                match key {
+                    "variant" => {
+                        let s = non_empty_str(key, v)?;
+                        if !valid_shape_variant(&s) {
+                            return Err(format!("Invalid shape variant: {s}"));
+                        }
+                        defaults.shape.variant = s;
+                    }
+                    "fill" => defaults.shape.fill = non_empty_str(key, v)?,
+                    "stroke" => defaults.shape.stroke = non_empty_str(key, v)?,
+                    "strokeWidth" => {
+                        let n = finite_num(key, v)?;
+                        if n < 0.0 {
+                            return Err("Shape strokeWidth must be non-negative".into());
+                        }
+                        defaults.shape.stroke_width = n;
+                    }
+                    "cornerRadius" => {
+                        let n = finite_num(key, v)?;
+                        if n < 0.0 {
+                            return Err("Shape cornerRadius must be non-negative".into());
+                        }
+                        defaults.shape.corner_radius = n;
+                    }
+                    "sides" => {
+                        let n = finite_num(key, v)?;
+                        if n < 3.0 || n > 1000.0 || n.fract() != 0.0 {
+                            return Err("Shape sides must be an integer >= 3".into());
+                        }
+                        defaults.shape.sides = n as u32;
+                    }
+                    other => return Err(format!("Unknown shape tool default field: {other}")),
+                }
+            }
+        }
+        "pen" => {
+            for (k, v) in patch_map.iter() {
+                let key = k.as_str().unwrap_or("");
+                match key {
+                    "stroke" => defaults.pen.stroke = non_empty_str(key, v)?,
+                    "strokeWidth" => {
+                        let n = finite_num(key, v)?;
+                        if n < 0.0 {
+                            return Err("Pen strokeWidth must be non-negative".into());
+                        }
+                        defaults.pen.stroke_width = n;
+                    }
+                    "fill" => defaults.pen.fill = non_empty_str(key, v)?,
+                    "closed" => {
+                        defaults.pen.closed = v
+                            .as_bool()
+                            .ok_or_else(|| "Invalid pen tool default 'closed': expected boolean".to_owned())?;
+                    }
+                    other => return Err(format!("Unknown pen tool default field: {other}")),
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    let obj = tool.as_object_mut().expect("validated tool object");
+    if obj.get("tool").and_then(Value::as_str).is_none() {
+        obj.insert("tool", Value::from("select"));
+    }
+    if kind == "shape" && patch_map.get("variant").is_some()
+        && matches!(
+            defaults.shape.variant.as_str(),
+            "rect" | "rounded" | "ellipse" | "polygon" | "star"
+        )
+    {
+        obj.insert("toolShape", Value::from(defaults.shape.variant.as_str()));
+    } else if obj.get("toolShape").and_then(Value::as_str).is_none() {
+        obj.insert("toolShape", Value::from(defaults.shape.variant.as_str()));
+    }
+    obj.insert("defaults", defaults_value(&defaults));
+    let section = match kind {
+        "text" => text_defaults_value(&defaults.text),
+        "shape" => shape_defaults_value(&defaults.shape),
+        "pen" => pen_defaults_value(&defaults.pen),
+        _ => unreachable!(),
+    };
+    Ok(section)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub tool: Value,
@@ -17,7 +391,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
-    tool: parse(r#"{"tool":"select","toolShape":"rect"}"#).unwrap(),
+    tool: default_tool_state(),
     timeline: parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap(),
     viewer: parse(r#"{"pan":[0,0],"zoom":1,"fit":true,"shown":0,"showControls":true,"activePath":null,"textSelection":null,"canvasTextEditing":null,"preview":null}"#).unwrap(),
     transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Value::Object(Default::default()),
@@ -816,7 +1190,18 @@ impl UiState {
             ui.timeline = timeline.clone();
         }
         if let Some(tool) = ui.session.get("tool").filter(|v| v.as_object().is_some()) {
-            ui.tool = tool.clone();
+            let mut normalized = tool.clone();
+            let defaults = tool_defaults_from_value(&normalized);
+            if let Some(obj) = normalized.as_object_mut() {
+                if obj.get("tool").and_then(Value::as_str).is_none() {
+                    obj.insert("tool", Value::from("select"));
+                }
+                if obj.get("toolShape").and_then(Value::as_str).is_none() {
+                    obj.insert("toolShape", Value::from(defaults.shape.variant.as_str()));
+                }
+                obj.insert("defaults", defaults_value(&defaults));
+            }
+            ui.tool = normalized;
         }
         if let Some(viewer) = ui.session.get("view").filter(|v| v.as_object().is_some()) {
             ui.viewer = viewer.clone();
@@ -1055,5 +1440,87 @@ mod extension_switch_tests {
         // Built from a snapshot another write has since replaced: refused whole.
         let stale = switch_studio(&state, &studio, &[]).unwrap();
         assert_eq!(off.stage(stale).unwrap_err(), STATE_CHANGED);
+    }
+}
+
+#[cfg(test)]
+mod tool_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn default_ui_state_includes_backward_compatible_tool_and_defaults() {
+        let ui = UiState::default();
+        assert_eq!(ui.tool.get("tool").and_then(Value::as_str), Some("select"));
+        assert_eq!(ui.tool.get("toolShape").and_then(Value::as_str), Some("rect"));
+        let defaults = tool_defaults_from_ui(&ui);
+        assert_eq!(defaults, ToolDefaults::default());
+        assert_eq!(defaults.text.font, "SF Pro Display");
+        assert_eq!(defaults.text.weight, 600.0);
+        assert_eq!(defaults.text.size, 128.0);
+        assert_eq!(defaults.text.color, "#F2F2F2");
+        assert!(!defaults.text.italic);
+        assert_eq!(defaults.text.align, "left");
+        assert_eq!(defaults.text.tracking, -2.0);
+        assert_eq!(defaults.text.leading, 1.1);
+        assert_eq!(defaults.shape.variant, "rect");
+        assert_eq!(defaults.shape.fill, "#4F8EF7");
+        assert_eq!(defaults.shape.stroke, "#FFFFFF");
+        assert_eq!(defaults.shape.stroke_width, 0.0);
+        assert_eq!(defaults.shape.corner_radius, 12.0);
+        assert_eq!(defaults.shape.sides, 5);
+        assert_eq!(defaults.pen.stroke, "#F2F2F2");
+        assert_eq!(defaults.pen.stroke_width, 4.0);
+        assert_eq!(defaults.pen.fill, "none");
+        assert!(!defaults.pen.closed);
+    }
+
+    #[test]
+    fn merge_tool_defaults_validates_and_syncs_tool_shape() {
+        let mut ui = UiState::default();
+        let text_patch = parse(r##"{"font":"Inter","weight":700,"size":96,"color":"#112233","italic":true,"align":"center","tracking":1.5,"leading":1.4}"##).unwrap();
+        let updated = merge_tool_defaults(&mut ui.tool, "text", &text_patch).unwrap();
+        assert_eq!(updated.get("font").and_then(Value::as_str), Some("Inter"));
+        assert_eq!(tool_defaults_from_ui(&ui).text, TextToolDefaults {
+            font: "Inter".into(),
+            weight: 700.0,
+            size: 96.0,
+            color: "#112233".into(),
+            italic: true,
+            align: "center".into(),
+            tracking: 1.5,
+            leading: 1.4,
+        });
+
+        let shape_patch = parse(r##"{"variant":"star","fill":"#FF0000","stroke":"#00FF00","strokeWidth":3.5,"cornerRadius":8,"sides":7}"##).unwrap();
+        merge_tool_defaults(&mut ui.tool, "toolShape", &shape_patch).unwrap();
+        assert_eq!(ui.tool.get("toolShape").and_then(Value::as_str), Some("star"));
+        assert_eq!(tool_defaults_from_ui(&ui).shape.sides, 7);
+
+        let pen_patch = parse(r##"{"stroke":"#AABBCC","strokeWidth":2.5,"fill":"#123456","closed":true}"##).unwrap();
+        merge_tool_defaults(&mut ui.tool, "pen", &pen_patch).unwrap();
+        let pen = tool_defaults_from_ui(&ui).pen;
+        assert_eq!(pen, PenToolDefaults {
+            stroke: "#AABBCC".into(),
+            stroke_width: 2.5,
+            fill: "#123456".into(),
+            closed: true,
+        });
+
+        assert!(merge_tool_defaults(&mut ui.tool, "unknown", &pen_patch).is_err());
+        assert!(merge_tool_defaults(&mut ui.tool, "text", &parse(r#"{"size":0}"#).unwrap()).is_err());
+        assert!(merge_tool_defaults(&mut ui.tool, "text", &parse(r#"{"align":"justify"}"#).unwrap()).is_err());
+        assert!(merge_tool_defaults(&mut ui.tool, "shape", &parse(r#"{"sides":2}"#).unwrap()).is_err());
+        assert!(merge_tool_defaults(&mut ui.tool, "pen", &parse(r#"{"strokeWidth":-1}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_session_tool_state_is_normalized_with_defaults() {
+        let session = parse(r#"{"tool":{"tool":"pen","toolShape":"ellipse"}}"#).unwrap();
+        let ui = UiState::from_session(session);
+        assert_eq!(ui.tool.get("tool").and_then(Value::as_str), Some("pen"));
+        assert_eq!(ui.tool.get("toolShape").and_then(Value::as_str), Some("ellipse"));
+        let defaults = tool_defaults_from_ui(&ui);
+        assert_eq!(defaults.shape.variant, "ellipse");
+        assert_eq!(defaults.text.font, "SF Pro Display");
     }
 }

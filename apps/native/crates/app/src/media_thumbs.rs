@@ -198,10 +198,57 @@ pub fn register(key: &str, path: PathBuf) {
     }
 }
 pub fn resolve(key: &str) -> Option<PathBuf> {
+    if let Some(raw_path) = key.strip_prefix("local-image:") {
+        return resolve_local_image(raw_path);
+    }
     registry().lock().ok()?.get(key).cloned().or_else(|| {
         let root = agent_cache_root().lock().ok()?.clone()?;
         agent_cached_file(&root, key)
     })
+}
+
+/// Resolves an inline markdown image path for the Agent panel (`local-image:<path>`),
+/// allowing only existing image files inside the Powermove profile or temp directories.
+fn resolve_local_image(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    ) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    let mut allowed_roots = Vec::new();
+    if let Some(cache) = agent_cache_root().lock().ok().and_then(|g| g.clone()) {
+        if let Ok(c) = std::fs::canonicalize(&cache) {
+            allowed_roots.push(c);
+        }
+        // `agent_cache` is typically `<profile>/caches/agent-attachments`; walk up to `<profile>`.
+        if let Some(profile) = cache.parent().and_then(Path::parent)
+            && let Ok(c) = std::fs::canonicalize(profile)
+        {
+            allowed_roots.push(c);
+        }
+    }
+    if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+        allowed_roots.push(tmp);
+    }
+    if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        Some(canonical)
+    } else {
+        None
+    }
 }
 /// Drops a key [`register`] made (its picture is gone).
 pub fn forget(key: &str) {

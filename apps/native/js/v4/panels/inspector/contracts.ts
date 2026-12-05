@@ -1,6 +1,35 @@
 import type { EditCommand, HostOperation, HostQuery } from "../../src/host-api";
 import type { Json } from "../../src/protocol";
 import type { HostRows, Option, SegmentOption } from "../../src/components";
+import type {
+  InspectorSectionSlotId,
+  PenToolDefaults,
+  ShapeToolDefaults,
+  TextToolDefaults,
+  ToolDefaults,
+  ToolKind,
+  ToolState,
+} from "../../src/builtin";
+
+export type {
+  InspectorSectionSlotId,
+  PenToolDefaults,
+  ShapeToolDefaults,
+  TextToolDefaults,
+  ToolDefaults,
+  ToolKind,
+  ToolState,
+};
+
+export interface InspectorSectionSlot {
+  slot: InspectorSectionSlotId;
+  id: string;
+  owner?: string;
+  title?: string;
+  collapsed?: boolean;
+  rows?: Row[];
+  text?: string;
+}
 
 /** Read-only presentation, supplied by pm-panel-inspector's application adapter.
  * No writable document, layer collection or 60k-selection expansion belongs here.
@@ -214,6 +243,7 @@ export interface InspectorSnapshot {
   /** Already ordered, applicable rows only. Mixed state computed by the model
    * for visible properties, never by walking selected layers in the view. */
   sections: Section[];
+  sectionSlots?: InspectorSectionSlot[];
   vectorPicker?: AnimatorAddItem[];
   playing: boolean;
   time: number;

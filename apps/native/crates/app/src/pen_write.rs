@@ -87,6 +87,100 @@ pub(super) fn default_stroke() -> VectorStylePatch {
     }
 }
 
+pub(super) fn stroke_from_defaults(
+    defaults: &pm_kernel::state::PenToolDefaults,
+) -> VectorStylePatch {
+    let has_stroke = defaults.stroke != "none" && !defaults.stroke.is_empty();
+    let has_fill = defaults.fill != "none" && !defaults.fill.is_empty();
+    VectorStylePatch {
+        stroke_style: Some(VectorStroke {
+            cap: Some(Prop::Static("round".into())),
+            join: Some(Prop::Static("round".into())),
+            ..VectorStroke::default()
+        }),
+        stroke_width: Some(if has_stroke {
+            defaults.stroke_width
+        } else {
+            0.0
+        }),
+        stroke_paint: has_stroke.then(|| VectorPaint {
+            kind: Some(VectorPaintKind::Solid),
+            color: Some(Prop::Static(defaults.stroke.as_str().into())),
+            ..VectorPaint::default()
+        }),
+        fill_enabled: Some(has_fill),
+        fill_paint: has_fill.then(|| VectorPaint {
+            kind: Some(VectorPaintKind::Solid),
+            color: Some(Prop::Static(defaults.fill.as_str().into())),
+            ..VectorPaint::default()
+        }),
+        ..VectorStylePatch::default()
+    }
+}
+
+pub(super) fn apply_pen_defaults(
+    published: &pm_kernel::Published,
+    commands: &mut Vec<Command>,
+    allow_close: bool,
+) {
+    let defaults = pm_kernel::state::tool_defaults_from_ui(&published.ui_state).pen;
+    let has_new_path = commands.iter().any(|c| {
+        matches!(
+            c,
+            Command::Mask(pm_kernel::commands::masks::MaskCommand::AddPath { .. })
+        )
+    });
+    if has_new_path {
+        for cmd in commands.iter_mut() {
+            if let Command::Vector(VectorCommand::SetStyle { patch, .. }) = cmd {
+                *patch = stroke_from_defaults(&defaults);
+            }
+        }
+    }
+    if allow_close && defaults.closed {
+        let mut target: Option<(String, String, usize, f64, usize)> = None;
+        let mut already_closed = false;
+        for cmd in commands.iter() {
+            if let Command::Vector(VectorCommand::EditPath {
+                layer_id,
+                path_id,
+                time,
+                edit,
+            }) = cmd
+            {
+                match edit {
+                    PathEdit::Append { contour, .. } => {
+                        let entry = target.get_or_insert_with(|| {
+                            (layer_id.clone(), path_id.clone(), *contour, *time, 0)
+                        });
+                        if entry.0 == *layer_id && entry.1 == *path_id && entry.2 == *contour {
+                            entry.4 += 1;
+                        }
+                    }
+                    PathEdit::SetClosed { closed: true, .. } => {
+                        already_closed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !already_closed
+            && let Some((layer_id, path_id, contour, time, count)) = target
+            && count >= 2
+        {
+            commands.push(path_edit(
+                &layer_id,
+                &path_id,
+                time,
+                PathEdit::SetClosed {
+                    contour,
+                    closed: true,
+                },
+            ));
+        }
+    }
+}
+
 fn constant_prop<T: Codec>(prop: Option<Prop<T>>) -> Option<Prop<T>> {
     match prop? {
         Prop::Static(value) => Some(Prop::Static(value)),
@@ -182,8 +276,15 @@ pub(in crate::gizmo) struct PointHistory {
 pub(in crate::gizmo) async fn write_vector(
     kernel: &KernelHandle,
     project: &str,
-    edit: VectorWrite,
+    mut edit: VectorWrite,
 ) -> (Result<Ack, String>, Option<PointHistory>) {
+    if let Some(published) = kernel.published(project) {
+        apply_pen_defaults(
+            &published,
+            &mut edit.commands,
+            !matches!(edit.history, VectorHistory::DrawPoint),
+        );
+    }
     let request = |call| kernel.call(project, Request::new(Caller::native(), call));
     let squash = match &edit.history {
         VectorHistory::DrawPoint => request(Call::History(HistoryCall::Mark))
@@ -279,5 +380,36 @@ mod tests {
         let round = Some(Prop::Static("round".into()));
         assert_eq!(style.cap, round);
         assert_eq!(style.join, round);
+    }
+
+    #[test]
+    fn stroke_from_defaults_applies_pen_tool_defaults() {
+        let mut defaults = pm_kernel::state::PenToolDefaults::default();
+        defaults.stroke = "#112233".into();
+        defaults.stroke_width = 9.5;
+        defaults.fill = "#AABBCC".into();
+        defaults.closed = true;
+        let patch = super::stroke_from_defaults(&defaults);
+        assert_eq!(patch.stroke_width, Some(9.5));
+        assert_eq!(patch.fill_enabled, Some(true));
+        assert_eq!(
+            patch.stroke_paint.unwrap().color,
+            Some(Prop::Static("#112233".into()))
+        );
+        assert_eq!(
+            patch.fill_paint.unwrap().color,
+            Some(Prop::Static("#AABBCC".into()))
+        );
+
+        let none_fill = pm_kernel::state::PenToolDefaults {
+            fill: "none".into(),
+            stroke: "none".into(),
+            ..defaults
+        };
+        let patch = super::stroke_from_defaults(&none_fill);
+        assert_eq!(patch.stroke_width, Some(0.0));
+        assert_eq!(patch.fill_enabled, Some(false));
+        assert!(patch.stroke_paint.is_none());
+        assert!(patch.fill_paint.is_none());
     }
 }

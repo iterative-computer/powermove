@@ -967,6 +967,7 @@ impl SettingsChrome {
         page.setDrawsBackground(false);
         page.setHasVerticalScroller(true);
         page.setAutohidesScrollers(true);
+        page.setScrollerStyle(NSScrollerStyle::Overlay);
         page.setTranslatesAutoresizingMaskIntoConstraints(false);
         content.addSubview(&page);
         // The page's header: its tile and name on the traffic lights' line,

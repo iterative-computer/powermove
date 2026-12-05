@@ -521,11 +521,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
                         // Through an open ghost's room, as the tracks draw.
                         let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
-                        let viewer_bar=v.builtins.viewer_place;
+                        let viewer_header_hidden = v.builtins.hidden_panel_headers.contains("viewer")
+                            || pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods, "viewer");
+                        let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
                         // With a timeline on screen its head shows the time: the viewer shows none.
-                        let viewer_header_hidden=pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods,"viewer");
                         let _:()=msg_send![&*viewer_time,setHidden:!viewer_readout_shown(viewer_bar.is_some(),viewer_header_hidden,playing,geometry.is_some()||v.timeline_shown==Some(true))];
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
@@ -534,15 +535,21 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             measured=Some((host.tokens.typography.timecode,timecode_slot(&host.tokens)));
                         }
                         let slot=&measured.as_ref().unwrap().1;
-                        let timecode = geometry.and_then(|(r, _)| {
-                            v.builtins.views.get("timeline")?.read(cx)
-                                .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
-                        });
+                        let timecode = if column <= 0.5 {
+                            None
+                        } else {
+                            geometry.and_then(|(r, _)| {
+                                v.builtins.views.get("timeline")?.read(cx)
+                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
+                            })
+                        };
                         let _:()=msg_send![&*layers.timecode,setHidden:timecode.is_none()];
                         if let Some(bounds) = timecode {
+                            let left = (f32::from(bounds.center().x) - slot.w / 2.)
+                                .max(f32::from(bounds.left()));
                             let top = f32::from(bounds.center().y) - slot.h / 2.;
                             let _:()=msg_send![&*layers.timecode,setFrame:NSRect::new(
-                                NSPoint::new(f32::from(bounds.left()) as f64,height-(top+slot.h) as f64),
+                                NSPoint::new(left as f64,height-(top+slot.h) as f64),
                                 NSSize::new(slot.w as f64,slot.h as f64))];
                         }
                         if let Some(b)=viewer_bar {

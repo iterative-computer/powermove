@@ -557,7 +557,7 @@ impl ProjectLibrary {
         })
         .detach();
     }
-    fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
+    pub(crate) fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
         let mut query = self.controller.query.clone();
         query.section = section;
         self.persist("projectsSection", section.key());

@@ -74,6 +74,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     "inspector:effects",
   );
   await controller.start();
+  await session.startToolSubscription();
   let mounted: Mounted;
   try {
     mounted = await mountInspector(session, transport, {

@@ -189,6 +189,7 @@ pub fn preset(id: &str) -> Option<Value> {
             ],
         ),
         "focus" => record("focus", "Focus", "normal", "#FF6B1A", vec![viewer()]),
+        "after-effects" | "premiere-pro" | "davinci-resolve" => return named_preset_record(id),
         _ => return None,
     };
     match id {
@@ -347,6 +348,66 @@ pub(crate) fn write_dismissed_panels(record: &mut Value, dismissed: &BTreeSet<St
     }
 }
 
+/// Floating panel rectangles saved in a workspace record (`floatingPanels`).
+pub(crate) fn floating_panels(
+    record: &Value,
+) -> std::collections::BTreeMap<String, crate::control_plane::FloatingPanelRect> {
+    record
+        .get("floatingPanels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn write_floating_panels(
+    record: &mut Value,
+    floating: &std::collections::BTreeMap<String, crate::control_plane::FloatingPanelRect>,
+) {
+    if let Some(record) = record.as_object_mut() {
+        if floating.is_empty() {
+            record.remove("floatingPanels");
+        } else {
+            record.insert("floatingPanels".into(), serde_json::json!(floating));
+        }
+    }
+}
+
+/// Returns a full workspace record for a named editor preset (`"powermove"`,
+/// `"after-effects"`, `"premiere-pro"`, `"davinci-resolve"`), or `None`.
+pub fn named_preset_record(id: &str) -> Option<Value> {
+    match id {
+        "powermove" | "default" => preset(FALLBACK),
+        "after-effects" => {
+            let l = Layout::after_effects_preset();
+            let base = record("after-effects", "After Effects", "compact", "#2D8CEB", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "premiere-pro" => {
+            let l = Layout::premiere_pro_preset();
+            let base = record("premiere-pro", "Premiere Pro", "compact", "#3D82E0", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "davinci-resolve" => {
+            let l = Layout::davinci_resolve_preset();
+            let base = record("davinci-resolve", "DaVinci Resolve", "compact", "#E05252", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "final-cut-pro" | "fcp" | "fcpx" => {
+            let l = Layout::final_cut_pro_preset();
+            let base = record("final-cut-pro", "Final Cut Pro", "compact", "#0A84FF", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        _ => preset(id),
+    }
+}
+
 /// The window layout `record` describes. Never fails: v1's normalisation
 /// rules apply (retired and duplicate panels dropped, the viewer always
 /// present), and a record without docks shows the viewer alone. Panels no one
@@ -480,11 +541,43 @@ pub fn layout(record: &Value) -> Layout {
             d.collapsed = false;
         }
     }
+    let full_width_bottom = record
+        .pointer("/layout/fullWidthBottom")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            record
+                .pointer("/layout/full_width_bottom")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let horizontal_docks = record
+        .pointer("/layout/horizontalDocks")
+        .or_else(|| record.pointer("/layout/horizontal_docks"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let row_groups = record
+        .pointer("/layout/rowGroups")
+        .or_else(|| record.pointer("/layout/row_groups"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
     Layout {
         flex_bases,
         version: 1,
         workspace: record_id(record).unwrap_or(FALLBACK).to_owned(),
         docks,
+        full_width_bottom,
+        horizontal_docks,
+        row_groups,
     }
 }
 
@@ -615,6 +708,24 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
     l.insert("docks".into(), docks.into());
+    if layout.full_width_bottom {
+        l.insert("fullWidthBottom".into(), true.into());
+    } else {
+        l.remove("fullWidthBottom");
+        l.remove("full_width_bottom");
+    }
+    if !layout.horizontal_docks.is_empty() {
+        l.insert("horizontalDocks".into(), json!(layout.horizontal_docks));
+    } else {
+        l.remove("horizontalDocks");
+        l.remove("horizontal_docks");
+    }
+    if !layout.row_groups.is_empty() {
+        l.insert("rowGroups".into(), json!(layout.row_groups));
+    } else {
+        l.remove("rowGroups");
+        l.remove("row_groups");
+    }
     out.insert("layout".into(), Value::Object(l));
     Value::Object(out)
 }
@@ -1139,5 +1250,32 @@ mod workspace_restore_tests {
         first.current = Some("design".into());
         assert_eq!(first.active(None), inherited);
         assert_eq!(record_id(&second.active(None)), Some("edit"));
+    }
+
+    #[test]
+    fn named_editor_presets_resolve_and_appear_when_stored() {
+        for (id, expected_name) in [
+            ("after-effects", "After Effects"),
+            ("premiere-pro", "Premiere Pro"),
+            ("davinci-resolve", "DaVinci Resolve"),
+        ] {
+            let rec = preset(id).expect("named preset record");
+            assert_eq!(record_id(&rec), Some(id));
+            assert_eq!(record_name(&rec), expected_name);
+            assert!(usable(&rec));
+            let store = Store {
+                records: seeded(std::slice::from_ref(&rec)),
+                current: Some(id.into()),
+                ..Default::default()
+            };
+            assert!(
+                store
+                    .offered()
+                    .iter()
+                    .any(|r| record_id(r) == Some(id) && record_name(r) == expected_name),
+                "{id} missing from offered()"
+            );
+            assert_eq!(record_name(&store.active(Some(id))), expected_name);
+        }
     }
 }

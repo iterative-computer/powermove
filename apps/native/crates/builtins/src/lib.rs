@@ -4331,10 +4331,33 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
-    for key in ["showLayerNumbers", "showTypeBadges"] {
+    for key in ["showLayerNumbers", "showTypeBadges", "showColumnHeaders"] {
         if let Some(v) = input[key].as_bool() {
             out.insert(key.into(), json!(v));
         }
+    }
+    if let Some(arr) = input["columns"].as_array() {
+        let allowed = [
+            "visibility",
+            "audio",
+            "solo",
+            "lock",
+            "shy",
+            "motionBlur",
+            "threeD",
+            "parent",
+            "blendMode",
+            "inOut",
+            "duration",
+            "label",
+        ];
+        let cols: Vec<Value> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| allowed.contains(s))
+            .map(|s| json!(s))
+            .collect();
+        out.insert("columns".into(), Value::Array(cols));
     }
     for (key, allowed) in [
         ("toolbarDensity", &["compact", "normal", "comfortable"][..]),

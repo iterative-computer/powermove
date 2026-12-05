@@ -87,6 +87,13 @@ export interface LayerRow extends RowBase {
   canBe3D?: boolean;
   /** Shy: no row while Hide Shy Layers is on. */
   shy?: boolean;
+  motionBlur?: boolean;
+  blendMode?: string;
+  audioMuted?: boolean;
+  hasAudio?: boolean;
+  from?: number;
+  duration?: number;
+  fps?: number;
   transformable: boolean;
   parent: { name: string; set: boolean };
   nameEditor?: TextLease;
@@ -144,6 +151,8 @@ export interface TimelineFrame {
   focused?: boolean;
   mode: Mode;
   showTypeBadges?: boolean;
+  columns?: string[];
+  showColumnHeaders?: boolean;
   toolbarDensity?: "compact" | "comfortable";
   view: View;
   playing: boolean;
@@ -206,6 +215,8 @@ export type Intent =
         | "solo"
         | "shy"
         | "threeD"
+        | "motionBlur"
+        | "blendMode"
         | "parent"
         | "mute";
     }

@@ -813,6 +813,27 @@ fn main() -> Result<()> {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);
+                if let Some(section) = std::env::var_os("PM_NATIVE_OPEN_SETTINGS")
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                {
+                    let weak = entity.downgrade();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1200))
+                            .await;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if let Some(c) = weak.upgrade() {
+                                c.update(cx, |v, cx| {
+                                    v.builtins.settings_page = Some(section);
+                                    v.show_builtin("settings", window, cx);
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 Rc::new(session::Bridge(entity))
             }
         }),
