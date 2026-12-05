@@ -16,7 +16,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSArray, NSData, NSEdgeInsets, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSSize, NSString, NSURL,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use pm_builtins::Publication;
 use pm_shell::native_control::{ControlSpec, FormControl, Kind};
@@ -658,40 +658,118 @@ impl Pile {
     }
 }
 
+pub(super) struct CardStyle {
+    radius: std::cell::Cell<f64>,
+    filled: std::cell::Cell<bool>,
+    bordered: std::cell::Cell<bool>,
+}
+
+define_class!(
+    /// Settings card container: draws its own rounded surface and 1-device-pixel
+    /// inset hairline border so all four sides and corners render uniformly
+    /// (avoiding AppKit `NSBox`'s 9-slice 0.5pt top/left edge dropout).
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMSettingsCard"]
+    #[ivars = CardStyle]
+    pub(super) struct SettingsCard;
+
+    impl SettingsCard {
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool { true }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _: NSRect) {
+            let style = self.ivars();
+            if !style.filled.get() {
+                return;
+            }
+            let bounds = self.bounds();
+            if bounds.size.width <= 0. || bounds.size.height <= 0. {
+                return;
+            }
+            let radius = style.radius.get();
+            let fill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                bounds, radius, radius,
+            );
+            pm_shell::settings_window::form_background(true).setFill();
+            fill.fill();
+
+            if style.bordered.get() {
+                let scale = self
+                    .window()
+                    .map(|w| w.backingScaleFactor())
+                    .filter(|s| *s >= 1.)
+                    .unwrap_or(2.);
+                let stroke = (1. / scale).max(0.5);
+                let half = stroke / 2.;
+                let rect = NSRect::new(
+                    NSPoint::new(bounds.origin.x + half, bounds.origin.y + half),
+                    NSSize::new(
+                        (bounds.size.width - stroke).max(0.),
+                        (bounds.size.height - stroke).max(0.),
+                    ),
+                );
+                let inner_r = (radius - half).max(0.);
+                let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect, inner_r, inner_r,
+                );
+                border.setLineWidth(stroke);
+                NSColor::separatorColor().setStroke();
+                border.stroke();
+            }
+        }
+    }
+);
+
+impl SettingsCard {
+    pub(super) fn new(mtm: objc2::MainThreadMarker, radius: f64) -> Retained<Self> {
+        let view: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(CardStyle {
+                    radius: std::cell::Cell::new(radius),
+                    filled: std::cell::Cell::new(true),
+                    bordered: std::cell::Cell::new(true),
+                })),
+                init
+            ]
+        };
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+        view
+    }
+
+    pub(super) fn set_chrome(&self, filled: bool, bordered: bool) {
+        self.ivars().filled.set(filled);
+        self.ivars().bordered.set(bordered);
+        self.setNeedsDisplay(true);
+    }
+}
+
 struct Group {
-    box_view: Retained<NSBox>,
+    box_view: Retained<SettingsCard>,
     rows: Pile,
     separators: Vec<Retained<NSView>>,
 }
 
 impl Group {
     fn new(mtm: objc2::MainThreadMarker) -> Self {
-        let box_view = NSBox::new(mtm);
-        box_view.setBoxType(NSBoxType::Custom);
-        box_view.setTitlePosition(NSTitlePosition::NoTitle);
-        // A hairline edge keeps the card crisp on either ground.
-        box_view.setBorderWidth(0.5);
-        box_view.setBorderColor(&NSColor::separatorColor());
-        box_view.setCornerRadius(group_radius());
-        box_view.setFillColor(&pm_shell::settings_window::form_background(true));
-        box_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let box_view = SettingsCard::new(mtm, group_radius());
         let rows = Pile::new(mtm, false, 0., 0., 0.);
-        let content = box_view.contentView().expect("NSBox has a content view");
-        box_view.setContentViewMargins(NSSize::ZERO);
-        content.addSubview(&rows.stack);
+        box_view.addSubview(&rows.stack);
         constraints(&[
             rows.stack
                 .leadingAnchor()
-                .constraintEqualToAnchor(&content.leadingAnchor()),
+                .constraintEqualToAnchor(&box_view.leadingAnchor()),
             rows.stack
                 .trailingAnchor()
-                .constraintEqualToAnchor(&content.trailingAnchor()),
+                .constraintEqualToAnchor(&box_view.trailingAnchor()),
             rows.stack
                 .topAnchor()
-                .constraintEqualToAnchor(&content.topAnchor()),
+                .constraintEqualToAnchor(&box_view.topAnchor()),
             rows.stack
                 .bottomAnchor()
-                .constraintEqualToAnchor(&content.bottomAnchor()),
+                .constraintEqualToAnchor(&box_view.bottomAnchor()),
         ]);
         Self {
             box_view,
@@ -905,8 +983,7 @@ impl VirtualList {
         let document = Pile::new(mtm, false, 0., 0., 0.);
         set_document(&scroll, &document.stack);
         let rows = Group::new(mtm);
-        rows.box_view.setFillColor(&NSColor::clearColor());
-        rows.box_view.setBorderWidth(0.);
+        rows.box_view.set_chrome(false, false);
         let before = NSView::new(mtm);
         let after = NSView::new(mtm);
         for view in [&before, &after] {
