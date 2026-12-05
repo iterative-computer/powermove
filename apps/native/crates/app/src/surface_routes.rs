@@ -204,13 +204,6 @@ impl Controller {
                     });
                 }
             }
-            "modCustomize" => {
-                crate::first_run_stage::open_interface_setup(
-                    self.shell.clone(),
-                    cx.entity().downgrade(),
-                    cx,
-                );
-            }
             "cloudSignIn" => {
                 let window = self.account_window(cx);
                 crate::cloud::open_sign_in(window, cx)

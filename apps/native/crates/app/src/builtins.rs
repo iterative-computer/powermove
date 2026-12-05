@@ -485,6 +485,9 @@ pub struct Host {
     pub(crate) timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
     /// Cached copy of `Editor::interface_mods_fact()` synced from the shell for Settings.
     pub(crate) interface_mods: Value,
+    /// Cached copy of `Editor::hidden_panel_headers()` synced from the shell so render-time
+    /// panel mounting never re-entrantly reads `Editor` while it is already being updated.
+    pub(crate) hidden_panel_headers: std::collections::BTreeSet<String>,
 }
 fn media_stamp(published: &pm_kernel::Published) -> pm_panel_media::Stamp {
     pm_panel_media::Stamp {
@@ -1080,15 +1083,7 @@ impl Controller {
             .map(|s| s.effective_quality)
             .filter(|q| *q > 0.)
             .unwrap_or(1.);
-        let interface_mods = if !self.builtins.interface_mods.is_null() {
-            self.builtins.interface_mods.clone()
-        } else {
-            self.shell
-                .as_ref()
-                .and_then(|s| s.upgrade())
-                .map(|s| s.read(cx).interface_mods_fact())
-                .unwrap_or(Value::Null)
-        };
+        let interface_mods = self.builtins.interface_mods.clone();
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "svgChanged": self.svg_changed_on_disk(),
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
@@ -2451,17 +2446,13 @@ impl Controller {
             .and_then(|(slot, _)| self.panel_builds.get(slot))
             .or_else(|| self.panel_builds.get(id))
             .cloned();
-        let header_hidden = self
-            .shell
-            .as_ref()
-            .and_then(|s| s.upgrade())
-            .is_some_and(|e| e.read(cx).is_panel_header_hidden(id));
+        let header_hidden = self.builtins.hidden_panel_headers.contains(id);
         view.update(cx, |v, cx| {
             v.attach(window, cx);
             if *v.tokens() != t || v.controls() != &controls {
                 v.retheme_with_controls(t.clone(), controls.clone(), cx);
             }
-            v.set_header_hidden(header_hidden, cx);
+            v.set_header_hidden_in(header_hidden, window, cx);
             v.set_panel_build(build, cx);
         });
         if id == "timeline" {
@@ -6047,15 +6038,11 @@ impl Controller {
         }
         for (id, view) in &self.builtins.views {
             let (view_tokens, view_controls) = if id == "timeline" {
-                (view.read(cx).tokens().clone(), &timeline_controls)
+                (tokens.clone(), &timeline_controls)
             } else {
                 (tokens.clone(), controls)
             };
-            let hidden = self
-                .shell
-                .as_ref()
-                .and_then(|s| s.upgrade())
-                .is_some_and(|e| e.read(cx).is_panel_header_hidden(id));
+            let hidden = self.builtins.hidden_panel_headers.contains(id);
             view.update(cx, |v, cx| {
                 if *v.tokens() != view_tokens || v.controls() != view_controls {
                     v.retheme_with_controls(view_tokens, view_controls.clone(), cx);
@@ -6078,10 +6065,12 @@ impl Controller {
         next_controls: pm_design::ControlStyleRegistry,
         next_timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
         next_interface_mods: Value,
+        next_hidden_panel_headers: std::collections::BTreeSet<String>,
         cx: &mut Context<Self>,
     ) {
         self.builtins.timeline_chrome = next_timeline_chrome;
         self.builtins.interface_mods = next_interface_mods;
+        self.builtins.hidden_panel_headers = next_hidden_panel_headers;
         self.host.borrow_mut().tokens = next_tokens.clone();
         self.sync_extension_control_styles(&next_controls);
         self.sync_surface_control_styles(&next_tokens, &next_controls, cx);
@@ -6094,20 +6083,27 @@ impl Controller {
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let (next_tokens, next_controls, next_timeline_chrome, next_interface_mods) =
-            shell.read_with(cx, |editor, _| {
-                (
-                    editor.tokens.clone(),
-                    editor.controls.clone(),
-                    editor.chrome.timeline.clone(),
-                    editor.interface_mods_fact(),
-                )
-            });
+        let (
+            next_tokens,
+            next_controls,
+            next_timeline_chrome,
+            next_interface_mods,
+            next_hidden_panel_headers,
+        ) = shell.read_with(cx, |editor, _| {
+            (
+                editor.tokens.clone(),
+                editor.controls.clone(),
+                editor.chrome.timeline.clone(),
+                editor.interface_mods_fact(),
+                editor.hidden_panel_headers(),
+            )
+        });
         self.sync_hydrated_shell(
             next_tokens,
             next_controls,
             next_timeline_chrome,
             next_interface_mods,
+            next_hidden_panel_headers,
             cx,
         );
     }

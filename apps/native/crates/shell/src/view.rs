@@ -607,6 +607,7 @@ impl Editor {
             }
             _ => return Err(format!("Unknown interface mod {id:?}")),
         }
+        self.sync_hidden_panel_headers_from_chrome();
         self.rebuild_tokens();
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
@@ -624,6 +625,7 @@ impl Editor {
         self.studio_name = None;
         self.chrome = crate::control_plane::EditorChromeState::default();
         self.chrome.toolbar.hide_extension_items = Some(true);
+        self.hidden_panel_headers.clear();
         self.controls = pm_design::ControlStyleRegistry::default();
         self.prune_mounted_component_state();
         let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
@@ -656,11 +658,14 @@ impl Editor {
         } else {
             let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
-        if let Some(km_val) = bundle.keymap {
+        let keymap_table = if let Some(km_val) = bundle.keymap {
             let km = crate::keymap::parse(&km_val)?;
-            crate::keymap::set_active_keymap(km)?;
-        }
+            Some(crate::keymap::set_active_keymap(km)?)
+        } else {
+            crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok()
+        };
         self.chrome = bundle.chrome;
+        self.sync_hidden_panel_headers_from_chrome();
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
@@ -670,6 +675,9 @@ impl Editor {
         self.rebuild_tokens();
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
+            if let Some(table) = keymap_table {
+                h.set_keymap(table);
+            }
             h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
         }
@@ -936,6 +944,7 @@ impl Editor {
         self.maximized_panel = plane.maximized_panel.clone();
         self.tool = plane.active_tool.clone();
         self.chrome = plane.chrome.clone();
+        self.sync_hidden_panel_headers_from_chrome();
         self.controls = plane.controls.clone();
         self.prune_mounted_component_state();
         self.rebuild_tokens();
@@ -1030,8 +1039,10 @@ impl Editor {
     }
 
     /// Atomically applies a named editor preset (`"after-effects"`, `"premiere-pro"`,
-    /// `"davinci-resolve"`, `"powermove"`).
+    /// `"davinci-resolve"`, `"final-cut-pro"`, `"powermove"`).
     pub fn apply_named_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.suspended_mods.clear();
+        self.studio_name = None;
         let mut plane = self.control_plane();
         plane.apply_named_preset(preset_id)?;
         self.apply_control_plane(&plane, cx)
@@ -1045,6 +1056,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.chrome.set_panel_header(panel_id, patch)?;
+        self.sync_hidden_panel_headers_from_chrome();
         self.persist_interface_mod();
         cx.notify();
         Ok(())
@@ -1656,6 +1668,29 @@ impl Editor {
     /// Whether `id`'s header is currently marked hidden in `hidden_panel_headers`.
     pub fn is_panel_header_hidden(&self, id: &str) -> bool {
         self.hidden_panel_headers.contains(id)
+    }
+    /// Snapshot of currently hidden panel headers for out-of-band sync to built-in views.
+    pub fn hidden_panel_headers(&self) -> std::collections::BTreeSet<String> {
+        self.hidden_panel_headers.iter().cloned().collect()
+    }
+    fn sync_hidden_panel_headers_from_chrome(&mut self) {
+        let mut hidden = std::collections::HashSet::new();
+        for (id, over) in &self.chrome.panel_headers {
+            if over.hidden == Some(true) {
+                hidden.insert(id.clone());
+                if let Some(alias) = panel_header_alias(id)
+                    && self
+                        .chrome
+                        .panel_headers
+                        .get(alias)
+                        .and_then(|p| p.hidden)
+                        != Some(false)
+                {
+                    hidden.insert(alias.to_owned());
+                }
+            }
+        }
+        self.hidden_panel_headers = hidden;
     }
     fn dock_visible(&self, id: &str) -> bool {
         self.layout.docks.iter().any(|d| {

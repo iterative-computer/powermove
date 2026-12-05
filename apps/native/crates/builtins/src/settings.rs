@@ -813,7 +813,7 @@ impl Backend {
         // switch was refused as stale.)
         if matches!(
             action["type"].as_str(),
-            Some("mod.toggle" | "mod.switch" | "mod.reset" | "mod.customize")
+            Some("mod.toggle" | "mod.switch" | "mod.reset")
         ) {
             return Ok(true);
         }
@@ -1282,12 +1282,6 @@ impl Backend {
                 self.native
                     .platform
                     .push(("command".into(), json!({"name": "modReset", "args": []})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("mod.customize") => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "modCustomize", "args": []})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("speech") => {

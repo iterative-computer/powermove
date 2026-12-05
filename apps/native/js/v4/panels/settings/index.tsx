@@ -822,23 +822,20 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
       !q ||
       `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
   );
-  const installedExts = model.extensions;
-  const forkExts = installedExts.filter(
-    (e) => e.isFork || e.type === "Built-in Forks",
+  const visibleCategories = model.categories;
+  const showInterfaceModsList = interfaceMods.length > 0;
+  const knownPreset = modState.presets.some(
+    (p) => p.id === (modState.activePreset ?? "default"),
   );
-  const regularExts = installedExts.filter(
-    (e) => !e.isFork && e.type !== "Built-in Forks",
-  );
-  const totalTabCount =
-    modState.mods.length + forkExts.length + regularExts.length;
-  const visibleCategories = model.categories.filter((category) => {
-    if (model.modTab === "mods") return false;
-    if (model.modTab === "forks") return category === "Built-in Forks";
-    if (model.modTab === "extensions") return category !== "Built-in Forks";
-    return true;
-  });
-  const showInterfaceModsList =
-    (model.modTab === "all" || model.modTab === "mods") && interfaceMods.length > 0;
+  const selectedPresetValue = knownPreset
+    ? (modState.activePreset ?? "default")
+    : "custom";
+  const presetOptions = knownPreset
+    ? modState.presets.map((p) => ({ v: p.id, label: p.label }))
+    : [
+        { v: "custom", label: modState.activeName },
+        ...modState.presets.map((p) => ({ v: p.id, label: p.label })),
+      ];
   const openStore = (
     <Button
       label="Browse Store"
@@ -855,64 +852,44 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
-      {/* Active Interface Studio Banner */}
-      <div
-        id="settings.mods.banner"
-        role="group"
-        label={modState.activeName}
-        metadata={{
-          settingsLayout: "modBanner",
-          activeName: modState.activeName,
-          activeSubtitle: modState.activeSubtitle,
-          accent: modState.accent,
-          windowBg: modState.windowBg,
-          panelBg: modState.panelBg,
-          flatChrome: modState.flatChrome,
-        }}
-      >
-        <UI.PopUpButton
-          id="settings.mods.switch"
-          binding="settings.mods.switch"
-          label="Preset"
-          value={modState.activePreset ?? "default"}
-          options={modState.presets.map((p) => ({ v: p.id, label: p.label }))}
-          disabled={!model.services}
-          onChange={(event) => {
-            const preset = String(event.value ?? "");
-            if (preset) {
-              void model.perform({ type: "mod.switch", preset });
-            }
-          }}
-        />
-        <Button
-          label="Customize…"
-          disabled={!model.services}
-          onClick={() => {
-            void model.perform({ type: "mod.customize" });
-          }}
-        />
-        <Button
-          label="Reset"
-          disabled={!model.services || !modState.hasMods}
-          onClick={() => {
-            void model.perform({ type: "mod.reset" });
-          }}
-        />
-      </div>
-      {/* Filter tabs + search */}
+      {/* Interface Mods preset selector */}
+      <Group label="Interface Mods">
+        <div
+          id="settings.mods.selector"
+          role="group"
+          label="Interface Mod"
+          metadata={{ settingsLayout: "row" }}
+        >
+          <RowCopy title="Interface Mod" detail={modState.activeSubtitle} />
+          <div metadata={{ settingsLayout: "line" }}>
+            <UI.PopUpButton
+              id="settings.mods.switch"
+              binding="settings.mods.switch"
+              label="Interface Mod"
+              value={selectedPresetValue}
+              options={presetOptions}
+              disabled={!model.services}
+              onChange={(event) => {
+                const preset = String(event.value ?? "");
+                if (preset && preset !== "custom") {
+                  void model.perform({ type: "mod.switch", preset });
+                }
+              }}
+            />
+            {modState.hasMods ? (
+              <Button
+                label="Reset"
+                disabled={!model.services}
+                onClick={() => {
+                  void model.perform({ type: "mod.reset" });
+                }}
+              />
+            ) : null}
+          </div>
+        </div>
+      </Group>
+      {/* Search */}
       <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          id="settings.mods.tabs"
-          label="Mods & extensions filter"
-          value={model.modTab}
-          options={[
-            { id: "all", label: `All ${totalTabCount}` },
-            { id: "mods", label: `Mods ${modState.mods.length}` },
-            { id: "forks", label: `Forks ${forkExts.length}` },
-            { id: "extensions", label: `Extensions ${regularExts.length}` },
-          ]}
-          onChange={(id) => model.setModTab(id as "all" | "mods" | "forks" | "extensions")}
-        />
         <UI.TextField
           label="Filter mods & extensions"
           binding={bindings.extensionSearch}

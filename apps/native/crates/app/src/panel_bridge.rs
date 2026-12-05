@@ -2829,18 +2829,26 @@ fn sync_editor_to_controller(
     editor: &Entity<Editor>,
     cx: &mut App,
 ) {
-    let (next_tokens, next_controls, next_timeline_chrome, next_interface_mods) = {
+    let (
+        next_tokens,
+        next_controls,
+        next_timeline_chrome,
+        next_interface_mods,
+        next_hidden_panel_headers,
+    ) = {
         let e = editor.read(cx);
         (
             e.tokens.clone(),
             e.controls.clone(),
             e.chrome.timeline.clone(),
             e.interface_mods_fact(),
+            e.hidden_panel_headers(),
         )
     };
     c.update(cx, |c, cx| {
         c.builtins.timeline_chrome = next_timeline_chrome;
         c.builtins.interface_mods = next_interface_mods;
+        c.builtins.hidden_panel_headers = next_hidden_panel_headers;
         c.host.borrow_mut().tokens = next_tokens.clone();
         c.sync_extension_control_styles(&next_controls);
         c.sync_surface_control_styles(&next_tokens, &next_controls, cx);

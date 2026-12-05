@@ -672,16 +672,25 @@ impl pm_shell::integration::Integration for Bridge {
             let (Some(shell), Some(controller)) = (shell.upgrade(), controller.upgrade()) else {
                 return;
             };
-            let (tokens, controls, timeline_chrome, interface_mods) = shell.read_with(cx, |editor, _| {
-                (
-                    editor.tokens.clone(),
-                    editor.controls.clone(),
-                    editor.chrome.timeline.clone(),
-                    editor.interface_mods_fact(),
-                )
-            });
+            let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+                shell.read_with(cx, |editor, _| {
+                    (
+                        editor.tokens.clone(),
+                        editor.controls.clone(),
+                        editor.chrome.timeline.clone(),
+                        editor.interface_mods_fact(),
+                        editor.hidden_panel_headers(),
+                    )
+                });
             controller.update(cx, |c, cx| {
-                c.sync_hydrated_shell(tokens, controls, timeline_chrome, interface_mods, cx)
+                c.sync_hydrated_shell(
+                    tokens,
+                    controls,
+                    timeline_chrome,
+                    interface_mods,
+                    hidden_panel_headers,
+                    cx,
+                )
             });
         });
     }
@@ -5776,6 +5785,16 @@ impl Controller {
                         let _ = shell.update(cx, |e, cx| {
                             if preset == "default" || preset == "powermove" {
                                 e.reset_interface_mods(cx)
+                            } else if matches!(
+                                preset.as_str(),
+                                "after-effects"
+                                    | "premiere-pro"
+                                    | "davinci-resolve"
+                                    | "final-cut-pro"
+                                    | "fcp"
+                                    | "fcpx"
+                            ) {
+                                e.apply_named_preset(&preset, cx)
                             } else {
                                 let (bundle, ws) = pm_shell::interface_mod::build_onboarding_blend(
                                     &[preset.clone()],

@@ -1159,6 +1159,21 @@ impl SurfaceView {
             });
         });
     }
+    pub fn set_header_hidden_in(
+        &mut self,
+        hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.header_hidden == hidden {
+            return;
+        }
+        self.header_hidden = hidden;
+        cx.defer_in(window, |v, window, cx| {
+            v.reconcile(window, cx);
+            cx.notify();
+        });
+    }
 
     /// Live UI DevTools tree inspection for agents (`pm.panels.inspectTree`).
     /// Never exposes the protected Settings surface.
@@ -1211,7 +1226,7 @@ impl SurfaceView {
                 Vec::new()
             };
             json!({
-                "nodeId": id.0,
+                "nodeId": id,
                 "id": prop_id,
                 "type": raw.map(|n| n.r#type.as_str()),
                 "component": nv.component.map(|c| format!("{c:?}")),
@@ -1223,12 +1238,12 @@ impl SurfaceView {
                 "children": children,
             })
         }
-        let root_id = self.prepared.root;
+        let root_id: Option<Id> = self.prepared.node(0).map(|_| 0);
         json!({
             "panel": self.publication.panel,
             "headerHidden": self.header_hidden,
-            "headerNodeId": self.prepared.header.map(|h| h.0),
-            "rootNodeId": root_id.map(|r| r.0),
+            "headerNodeId": self.prepared.header,
+            "rootNodeId": root_id,
             "nodeCount": self.prepared.nodes.len(),
             "nativeControlCount": self.controls.len(),
             "tree": root_id.map(|r| walk(self, surface, &anchors, r, 0, limit)),

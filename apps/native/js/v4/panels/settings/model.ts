@@ -176,7 +176,6 @@ export type Action =
   | { type: "mod.toggle"; id: string; enabled: boolean }
   | { type: "mod.switch"; preset: string }
   | { type: "mod.reset" }
-  | { type: "mod.customize" }
   | {
       type: "speech";
       id: string;

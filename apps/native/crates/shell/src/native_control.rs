@@ -3019,6 +3019,9 @@ impl NativeControl {
             clear_flat_layer(view);
             view.setHidden(false);
             view.setAlphaValue(1.0);
+            if let Control::Segmented(v) = &self.control {
+                v.set_flat_style(None);
+            }
             if let Some(base) = baseline {
                 match &self.control {
                     Control::Button(v) => {

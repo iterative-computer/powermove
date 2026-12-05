@@ -683,7 +683,6 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             vec![
                 Item::command("Powermove Help", "help", ""),
                 Item::command("Contact Support…", "contactSupport", ""),
-                Item::command("Customize Interface…", "modCustomize", ""),
                 Item::command("Replay Intro", "welcomeIntro", ""),
             ],
         ),

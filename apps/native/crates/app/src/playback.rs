@@ -509,21 +509,13 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
                         // Through an open ghost's room, as the tracks draw.
                         let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
-                        let viewer_header_hidden = v
-                            .shell
-                            .as_ref()
-                            .and_then(|s| s.upgrade())
-                            .map_or_else(
-                                || {
-                                    v.extensions
-                                        .v4_header_mods
-                                        .iter()
-                                        .rfind(|m| m.panel_id == "viewer")
-                                        .and_then(|m| m.hidden)
-                                        == Some(true)
-                                },
-                                |s| s.read(cx).is_panel_header_hidden("viewer"),
-                            );
+                        let viewer_header_hidden = v.builtins.hidden_panel_headers.contains("viewer")
+                            || v.extensions
+                                .v4_header_mods
+                                .iter()
+                                .rfind(|m| m.panel_id == "viewer")
+                                .and_then(|m| m.hidden)
+                                == Some(true);
                         let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];

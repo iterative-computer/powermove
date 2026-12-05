@@ -5707,11 +5707,19 @@ fn apply_toolbar_controls_on_delegate(
             let class = if name == "add" { "menuButton" } else { "button" };
             let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
             let mut item = item;
-            if matches!(name.as_str(), "add" | "tasks") {
-                let is_menu_item = item
-                    .downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                    .is_some();
-                if is_menu_item {
+            if matches!(name.as_str(), "add" | "tasks" | "export") {
+                let is_stock_item = if name == "export" {
+                    !delegate
+                        .ivars()
+                        .flat_menu_items
+                        .borrow()
+                        .get(&name)
+                        .is_some_and(|fi| std::ptr::eq(&*item, &**fi))
+                } else {
+                    item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                        .is_some()
+                };
+                if is_stock_item {
                     delegate
                         .ivars()
                         .stock_menu_items
@@ -5732,7 +5740,7 @@ fn apply_toolbar_controls_on_delegate(
                             })
                             .clone()
                     };
-                    if is_menu_item || !std::ptr::eq(&*item, &*flat_item) {
+                    if is_stock_item || !std::ptr::eq(&*item, &*flat_item) {
                         flat_item.setLabel(&item.label());
                         flat_item.setTitle(&item.title());
                         flat_item.setToolTip(item.toolTip().as_deref());
@@ -5741,7 +5749,7 @@ fn apply_toolbar_controls_on_delegate(
                         swap_toolbar_item_in_place(toolbar, delegate, &name, &flat_item);
                         item = flat_item;
                     }
-                } else if !is_menu_item {
+                } else if !is_stock_item {
                     let stock_item = delegate
                         .ivars()
                         .stock_menu_items
@@ -5825,11 +5833,15 @@ fn apply_toolbar_controls_on_delegate(
                     item.setBordered(false);
                 }
                 item.setStyle(b.style);
-                item.setBackgroundTintColor(b.background_tint_color.as_deref());
-                if name == "export" && export_activity.is_none() {
-                    item.setTitle(&b.title);
-                    item.setImage(b.image.as_deref());
-                    item.setToolTip(b.tooltip.as_deref());
+                if name == "export" {
+                    item.setBackgroundTintColor(Some(&native_color(tokens.colors.accent)));
+                    if export_activity.is_none() {
+                        item.setTitle(&b.title);
+                        item.setImage(b.image.as_deref());
+                        item.setToolTip(b.tooltip.as_deref());
+                    }
+                } else {
+                    item.setBackgroundTintColor(b.background_tint_color.as_deref());
                 }
             }
             if resolved.hidden {
