@@ -724,7 +724,9 @@ impl Editor {
         } else {
             preset_id
         };
-        if let Some(mut rec) = crate::workspace::preset(target_id) {
+        if let Some(mut rec) = crate::workspace::preset(target_id)
+            .or_else(|| crate::workspace::named_preset_record(target_id))
+        {
             if !self.chrome.timeline.is_empty() {
                 rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
             }
@@ -12557,6 +12559,19 @@ mod chrome_rail_tests {
 
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
+
+                // 4. Onboarding's named preset must write the whole workspace,
+                // not just the shell's theme and controls.
+                let before = v.control_plane();
+                let (bundle, preset) = crate::interface_mod::build_onboarding_blend(
+                    &["after-effects".into()], "");
+                v.apply_persisted_interface_mod(bundle, Some(&preset), cx).unwrap();
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "after-effects");
+                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
+                    before.active_workspace_id);
+                assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");
             })
             .unwrap();
     }

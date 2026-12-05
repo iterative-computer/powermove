@@ -2871,6 +2871,8 @@ mod tests {
         assert_eq!(plane.chrome.timeline.magnetic_style, Some(true));
         assert_eq!(plane.chrome.timeline.to_camel_json()["gutterWidth"], json!(0.0));
         assert_eq!(plane.chrome.timeline.to_camel_json()["showHeaders"], json!(false));
+        let record = plane.get_workspace("final-cut-pro").unwrap();
+        assert_eq!(record["chrome"]["timeline"], plane.chrome.timeline.to_camel_json());
         assert_eq!(
             plane.chrome.toolbar.item_overrides["export"].icon.as_deref(),
             Some("square.and.arrow.up")

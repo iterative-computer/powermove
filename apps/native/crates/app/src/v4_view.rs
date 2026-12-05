@@ -2244,10 +2244,15 @@ impl SurfaceView {
             .get("metadata")
             .and_then(|m| m.get("composerSending"))
             .and_then(Value::as_str);
+        let composer = node
+            .props
+            .get("metadata")
+            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
+        let field_bare = interface_field_bare(
+            view.bare, node.r#type == "textarea" && composer, view.control_style.as_ref());
         if let Some(field) = self.fields.get(&id) {
             let mut tokens = self.table.tokens.clone();
             let mut ink = Self::ink(view);
-            let mut bare_override = None;
             if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
                 tokens.metrics.control_radius = cs.radius;
                 tokens.metrics.inner_radius = cs.radius;
@@ -2258,9 +2263,6 @@ impl SurfaceView {
                     tokens.metrics.gap = px_val;
                 }
                 ink = cs.text_color.or(ink);
-                if cs.fill.is_some() {
-                    bare_override = Some(true);
-                }
             }
             // A value the panel's host set (`metadata.hostValue`) replaces
             // the text even mid-edit; nothing else does.
@@ -2273,9 +2275,9 @@ impl SurfaceView {
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
-                if let Some(bare) = bare_override {
-                    f.set_bare(bare);
-                }
+                // The field is reused after a retheme. Reset the bare
+                // flag too when the enclosing custom fill disappears.
+                f.set_bare(field_bare);
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -2297,10 +2299,6 @@ impl SurfaceView {
             .get("label")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let composer = node
-            .props
-            .get("metadata")
-            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
         // A form's field (Settings, `metadata.form`): AppKit's bordered field
         // shown at all times; a number one may carry a stepper.
         let meta = node.props.get("metadata");
@@ -2321,7 +2319,6 @@ impl SurfaceView {
         };
         let mut tokens = self.table.tokens.clone();
         let mut ink = Self::ink(view);
-        let mut field_bare = kind == TextKind::Composer || view.bare;
         if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
             tokens.metrics.control_radius = cs.radius;
             tokens.metrics.inner_radius = cs.radius;
@@ -2332,9 +2329,6 @@ impl SurfaceView {
                 tokens.metrics.gap = px_val;
             }
             ink = cs.text_color.or(ink);
-            if cs.fill.is_some() {
-                field_bare = true;
-            }
         }
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
@@ -8257,6 +8251,25 @@ fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &s
                     .strip_suffix('*')
                     .is_some_and(|prefix| id.starts_with(prefix))
         })
+}
+
+fn interface_field_bare(
+    bare: bool, composer: bool, style: Option<&pm_design::ResolvedControlStyle>,
+) -> bool {
+    bare || composer || style.is_some_and(|cs| cs.has_override && cs.fill.is_some())
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_field_fill_does_not_stick_after_reset() {
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let mut style = pm_design::ResolvedControlStyle::unmodified(&tokens);
+    style.has_override = true;
+    style.fill = Some(0x222222);
+    assert!(interface_field_bare(false, false, Some(&style)));
+    assert!(!interface_field_bare(false, false, None));
+    assert!(interface_field_bare(true, false, None));
+    assert!(interface_field_bare(false, true, None));
 }
 
 fn resolve_native_control_style(

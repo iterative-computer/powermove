@@ -3882,15 +3882,14 @@ fn dispatch_workspace_control(
         "workspace.applyPreset" => {
             let preset_id = req_str_any(args, &["id", "presetId", "preset"])?;
             let mut plane = editor_plane_with_controller(c, editor, cx);
-            let mut changed_keymap = false;
-            if plane.apply_named_preset(&preset_id).is_ok() {
-                changed_keymap = true;
-            } else {
+            let previous_keymap = plane.keymap.clone();
+            if plane.apply_named_preset(&preset_id).is_err() {
                 plane
                     .activate_workspace(&preset_id)
                     .map_err(Error::invalid)?;
             }
             let km = plane.keymap.clone();
+            let changed_keymap = km != previous_keymap;
             editor
                 .update(cx, |e, cx| e.apply_control_plane(&plane, cx))
                 .map_err(Error::invalid)?;
@@ -4105,12 +4104,22 @@ fn write_kernel_workspace_record(
     let Some(project) = c.session.as_ref().map(|s| s.project.clone()) else { return Ok(()); };
     let kernel = c.kernel.clone();
     let next = json_to_model(record)?;
-    cx.spawn(async move |_this, _cx| {
+    let marker = c.shell.as_ref().and_then(WeakEntity::upgrade)
+        .map(|e| e.read(cx).interface_baseline.clone());
+    cx.spawn(async move |this, cx| {
         for _ in 0..8 {
             let Some(Ok(ack)) = kernel.call(&project, Request::new(Caller::native(),
                 pm_kernel::WorkspaceCall::Get)).await else { return; };
             let pm_kernel::Reply::Workspace(expected) = ack.reply else { return; };
             if expected == next { return; }
+            // This is a foreground async continuation, not a panel render.
+            // Do not let a late CAS undo the owner's newer switch.
+            let still_current = this.update(cx, |ctrl, cx| {
+                ctrl.session.as_ref().is_some_and(|s| s.project == project)
+                    && ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
+                        .map(|e| e.read(cx).interface_baseline.clone()) == marker
+            }).unwrap_or(false);
+            if !still_current { return; }
             let Some(Ok(ack)) = kernel.call(&project, Request::new(Caller::native(),
                 pm_kernel::WorkspaceCall::Replace { expected, next: next.clone() })).await else { return; };
             if matches!(ack.reply, pm_kernel::Reply::Workspace(now) if now == next) { return; }
@@ -5659,6 +5668,9 @@ struct InterfaceAppState {
     layer_column: Option<f64>,
     /// For old mods only: built-in forks and locally agent-created UI extensions.
     legacy_interfaces: std::collections::BTreeSet<String>,
+    /// Registered extension panel ids; stock reset parks them without
+    /// disabling the extensions or letting host re-registration dock them.
+    registered_extension_panels: std::collections::BTreeSet<String>,
 }
 
 fn interface_extension(ctrl: &Controller, id: &str) -> bool {
@@ -5766,6 +5778,18 @@ fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> Int
         .map(|ui| model_to_json(&ui.timeline)).unwrap_or_default();
     let stored_columns = stored_timeline.get("columns").cloned()
         .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok());
+    let mut registered_extension_panels: std::collections::BTreeSet<String> = ctrl.extensions.contributed
+        .iter().map(|(id, _)| id.clone()).collect();
+    registered_extension_panels.extend(state.registries.get("panels").into_iter().flatten().map(|entry| entry.id.clone()));
+    if let Some(host) = &ctrl.extensions.host {
+        host.read_records(|records| {
+            for record in records.filter(|r| r["surface"] == true && r["enabled"] == true) {
+                if let Some(id) = record["id"].as_str() {
+                    registered_extension_panels.insert(id.to_owned());
+                }
+            }
+        });
+    }
     InterfaceAppState {
         panel_replacements: ctrl.extensions.panel_replacements.clone(),
         keymap_setting: setting("keymap"),
@@ -5779,6 +5803,7 @@ fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> Int
         legacy_interfaces: interface_extensions.iter()
             .filter(|id| legacy_interface_extension(ctrl, id, live_owners.contains(*id))).cloned().collect(),
         interface_extensions,
+        registered_extension_panels,
         workspace_record: read_kernel_workspace(ctrl).filter(pm_shell::workspace::usable),
         layer_column: stored_timeline["nativeLayerColumn"].as_f64(),
         workspace_settings: ["workspaces", "workspaceTrash", "workspace", "defaultWorkspace"]
@@ -5824,7 +5849,22 @@ fn legacy_stock_state(
 ) -> (pm_shell::interface_mod::InterfaceBaseline, InterfaceAppState) {
     let mut plane = pm_shell::control_plane::EditorControlPlane::default();
     plane.chrome.toolbar.hide_extension_items = Some(true);
-    let record = pm_shell::workspace::preset(pm_shell::workspace::FALLBACK).expect("stock workspace");
+    let mut record = pm_shell::workspace::preset(pm_shell::workspace::FALLBACK).expect("stock workspace");
+    // A saved workspace may have deliberately closed extension panels. If
+    // we discard that metadata, the host's re-registration after disabling
+    // a fork auto-docks them (for example Anchor Point) into the stock layout.
+    // Park every non-stock panel, but keep its extension installed and enabled;
+    // the person can still explicitly open it from the panel library.
+    let stock_panels = plane.layout.open_panels();
+    let mut dismissed = app.registered_extension_panels.clone();
+    dismissed.extend(current.plane.layout.open_panels().into_iter().map(str::to_owned));
+    dismissed.extend(app.workspace_record.as_ref().and_then(|r| r["dismissedPanels"].as_array())
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+    dismissed.retain(|id| !stock_panels.contains(&id.as_str())
+        && !pm_builtins::is_protected_surface(id));
+    if !dismissed.is_empty() {
+        record["dismissedPanels"] = json!(dismissed);
+    }
     // Keep unrelated saved workspaces (and their trash); reset only the
     // default record and which workspace this window/new projects use.
     plane.workspaces = current.plane.workspaces.clone();
@@ -6073,7 +6113,7 @@ pub(crate) fn toggle_interface_mod_live(
 ) -> Result<()> {
     if id != "mod.studio" {
         let preset = id.starts_with("mod.preset.");
-        if preset && !enabled && editor.read(cx).interface_baseline.is_some() {
+        if preset && !enabled {
             return toggle_interface_mod_live(c, editor, "mod.studio", false, cx);
         }
         if preset && enabled {
@@ -6116,7 +6156,9 @@ pub(crate) fn toggle_interface_mod_live(
         let ids: Vec<String> = serde_json::from_value(saved["extensions"].clone()).unwrap_or_default();
         (target, app, ids, None, Some(current.clone()))
     } else {
-        if baseline.is_none() && suspended.as_ref().is_some_and(|saved| saved.get("state").is_some()) {
+        let full_suspended = baseline.is_none()
+            && suspended.as_ref().is_some_and(|saved| saved.get("state").is_some());
+        if full_suspended && fact["hasMods"] != true {
             return Ok(());
         }
         // Re-enable the legacy shell bundle in the *saved* snapshot so an
@@ -6133,6 +6175,9 @@ pub(crate) fn toggle_interface_mod_live(
             current.studio_name = bundle.studio_name;
         }
         let (target, app, ids, saved) = suspend_interface_state(&current, &current_app, baseline, &fact);
+        // If an earlier Off saved a complete mod but leaked some chrome,
+        // finish recovering it without overwriting the saved customization.
+        let saved = if full_suspended { suspended.unwrap_or(saved) } else { saved };
         (target, app, ids, Some(saved), None)
     };
 
@@ -6166,6 +6211,16 @@ pub(crate) fn toggle_interface_mod_live(
     };
     plane.active_tool = tool;
     plane.active_shape_variant = shape;
+    if current.plane.layout.find("agent").is_some() && plane.layout.find("agent").is_none() {
+        c.update(cx, |ctrl, cx| {
+            // A mod changed the workspace, not the user's Agent visibility
+            // choice. Don't open a popover when the old dock disappears.
+            ctrl.builtins.agent_docked = false;
+            ctrl.builtins.agent_parked = false;
+            ctrl.builtins.agent_shown = false;
+            ctrl.sync_agent_button(cx);
+        });
+    }
     editor.update(cx, |e, cx| {
         e.apply_control_plane(&plane, cx)?;
         e.studio_name = target.studio_name;
@@ -6563,6 +6618,7 @@ mod interface_mod_revert_tests {
             layer_column: Some(600.),
             columns: Some(vec!["solo".into()]),
             legacy_interfaces: ["timeline-fork","look"].map(str::to_owned).into(),
+            registered_extension_panels: ["anchor-point", "timeline"].map(str::to_owned).into(),
             enabled_extensions: ["old-viewer","effect","timeline-fork","look"].map(str::to_owned).into(),
             interface_extensions: ["old-viewer","timeline-fork","look"].map(str::to_owned).into(),
             ..Default::default()
@@ -6612,8 +6668,12 @@ mod interface_mod_revert_tests {
         assert!(legacy_app.panel_replacements.is_empty());
         assert_eq!(legacy.plane.active_workspace_id, pm_shell::workspace::FALLBACK);
         assert_eq!(legacy.plane.layout, stock_plane.layout);
-        assert_eq!(legacy_app.workspace_record, pm_shell::workspace::preset(pm_shell::workspace::FALLBACK));
+        assert_eq!(workspace_appearance(&legacy_app.workspace_record),
+            workspace_appearance(&pm_shell::workspace::preset(pm_shell::workspace::FALLBACK)));
         assert_eq!(legacy_app.workspace_record.as_ref().unwrap()["density"], "normal");
+        let dismissed = legacy_app.workspace_record.as_ref().unwrap()["dismissedPanels"].as_array().unwrap();
+        assert!(dismissed.contains(&json!("anchor-point")));
+        assert!(!dismissed.contains(&json!("timeline")));
         assert!(legacy_app.columns.is_none() && legacy_app.layer_column.is_none());
         assert_eq!(legacy_app.keymap_setting, None);
         assert_eq!(legacy_app.active_look, Some(json!("default")));
