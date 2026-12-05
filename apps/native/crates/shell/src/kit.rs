@@ -17,6 +17,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use pm_design::{
     Elevation, Text, Tokens,
+    look::{Host, Slot},
     motion::{Animated, Preset},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
@@ -491,11 +492,11 @@ impl Kit {
     /// A checkbox (16 pt, 4 pt corner) or, with `round`, a radio button. On
     /// is a fill in the check's ink with the mark in the panel colour; off
     /// is a wash and a ring of the same ink. The ink is the look's
-    /// (`controls.checkbox.ink`), `text` in the stock look.
+    /// checkbox family (`checkbox.ink`), `text` in the stock look.
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let c = &t.colors;
-        let check = t.look.styles.checkbox.ink(on, c.text);
+        let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
         let d = div()
             .id(id)
@@ -577,6 +578,7 @@ impl Kit {
             )
     }
     /// A disclosure chevron for a section or tree row.
+    /// Its ink is the look's disclosure family, `muted` in the stock look.
     pub fn disclosure(&self, open: bool) -> AnyElement {
         self.symbol(
             if open {
@@ -586,15 +588,17 @@ impl Kit {
             },
             self.t.metrics.symbol_inline - 2.,
             Weight::Semibold,
-            self.t.colors.muted,
+            self.t.look_ink(Slot::DisclosureInk, Host::Kit).rgb,
         )
     }
     /// A list or tree row: quiet text, a neutral fill when selected, no
-    /// divider, glyph tile or count unless the caller's data needs one.
+    /// divider, glyph tile or count unless the caller's data needs one. The
+    /// selection fill is the look's row family (`row.selected.fill`).
     pub fn row(&self, id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let (c, m) = (&t.colors, &t.metrics);
         let k = key(&id);
+        let fill = t.look_ink(Slot::RowSelectedFill, Host::Kit);
         let d = div()
             .id(id)
             .flex()
@@ -610,7 +614,7 @@ impl Kit {
             .text_role(t, Text::Body)
             .text_color(rgb(if selected { c.text } else { c.secondary }))
             .aria_selected(selected)
-            .when(selected, |d| d.bg(ink(c.text, t.translucency.selected)));
+            .when(selected, |d| d.bg(ink(fill.rgb, fill.alpha)));
         if selected {
             d
         } else {
@@ -936,22 +940,24 @@ impl Kit {
             )
             .child(div().flex_none().child(control))
     }
-    /// A determinate bar (`Some(0–1)`) or an indeterminate pulse.
+    /// A determinate bar (`Some(0–1)`) or an indeterminate pulse. Track and
+    /// fill are the look's progress family (`progress.track`, `.fill`).
     pub fn progress(&self, value: Option<f32>) -> Div {
-        let c = &self.t.colors;
+        let (t, c) = (&self.t, &self.t.colors);
+        let (track_ink, fill) = (t.look_ink(Slot::ProgressTrack, Host::Kit), t.look_ink(Slot::ProgressFill, Host::Kit));
         let track = div()
             .w_full()
             .h(px(4.))
             .rounded_full()
             .overflow_hidden()
-            .bg(ink(c.text, 0.12));
+            .bg(ink(track_ink.rgb, track_ink.alpha));
         match value {
             Some(value) => track.child(
                 div()
                     .h_full()
                     .w(relative(value.clamp(0., 1.)))
                     .rounded_full()
-                    .bg(rgb(c.accent)),
+                    .bg(ink(fill.rgb, fill.alpha)),
             ),
             None => track.child(
                 div().size_full().bg(ink(c.text, 0.5)).with_animation(

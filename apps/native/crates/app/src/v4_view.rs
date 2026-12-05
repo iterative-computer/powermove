@@ -4,6 +4,7 @@
 use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
+use pm_design::look::{Host, Slot};
 use pm_engine_service::audio::GainPreview;
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use pm_surface::{
@@ -6867,7 +6868,7 @@ impl SurfaceView {
             );
         }
         match &node.kit {
-            // The drawn check (no AppKit slot): the look's checkbox ink,
+            // The drawn check (no AppKit slot): the look's checkbox family,
             // `secondary` in the stock look; the mark is cut out of the box.
             Kit::Check(on) => {
                 element = element.child(pm_shell::symbol::symbol(
@@ -6878,7 +6879,7 @@ impl SurfaceView {
                     },
                     t.metrics.symbol_panel,
                     pm_shell::symbol::Weight::Regular,
-                    t.look.styles.checkbox.ink(*on, t.colors.secondary),
+                    t.look_ink(Slot::checkbox_ink(*on), Host::V4).rgb,
                     window,
                 ));
             }
@@ -6923,8 +6924,8 @@ impl SurfaceView {
             Kit::QueueProgress { value, ring } => {
                 if *ring {
                     let value = *value;
-                    let accent = t.colors.accent;
-                    let track = t.colors.field;
+                    let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                    let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
                     let stroke = t.metrics.export_job_progress_height;
                     let side = t.metrics.symbol_panel;
                     element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
@@ -6941,19 +6942,21 @@ impl SurfaceView {
                         }
                     }).size(px(side)).flex_none());
                 } else {
+                    let (track, fill) = (t.look_ink(Slot::ProgressTrack, Host::V4).rgb, t.look_ink(Slot::ProgressFill, Host::V4).rgb);
                     element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(t.colors.field))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent))));
+                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(track))
+                        .child(div().h_full().w(relative(*value)).bg(rgb(fill))));
                 }
             }
+            // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
                 let track = div()
                     .h(px(t.metrics.inner_radius))
                     .w_full()
                     .rounded(px(t.metrics.inner_radius / 2.))
                     .overflow_hidden()
-                    .bg(rgb(t.colors.field))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent)));
+                    .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
+                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
                 element = element.child(track);
             }
             Kit::Gizmo {
@@ -7014,7 +7017,7 @@ impl SurfaceView {
                             },
                             t.metrics.symbol_inline,
                             pm_shell::symbol::Weight::Regular,
-                            t.colors.muted,
+                            t.look_ink(Slot::DisclosureInk, Host::V4).rgb,
                             window,
                         )),
                 );

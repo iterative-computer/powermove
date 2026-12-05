@@ -2376,17 +2376,30 @@ impl Controller {
     /// the effective control values in the window and in every scope a
     /// recipe names, and diagnostics.
     pub(crate) fn themes_read(&self, tokens: &pm_design::Tokens, cx: &mut App) -> Value {
-        use pm_design::look::{Recipes, ScopeId, select::Effective};
+        use pm_design::look::{Host, Recipes, ScopeId, Slot, Tint, select::Effective};
         let recipes = tokens.look.recipes();
-        let hex = |c: u32| format!("#{c:06x}");
+        let hex = |c: Tint| {
+            if c.alpha >= 1. {
+                format!("#{:06x}", c.rgb)
+            } else {
+                format!("#{:06x}{:02x}", c.rgb, (c.alpha.max(0.) * 255.).round() as u32)
+            }
+        };
+        // Every family's paints as each host draws them here, by the path a
+        // theme writes (`checkbox.on.ink`), and the recipe as written.
         let effective = |t: &pm_design::Tokens, scope: Option<&ScopeId>| {
-            let c = t.look.styles.checkbox;
-            let state = |on: bool| {
-                json!({"kit": hex(c.ink(on, t.colors.text)), "v4": hex(c.ink(on, t.colors.secondary)),
-                    "source": if c.styled(on) { "recipe" } else { "stock" }})
-            };
-            json!({"checkbox": {"ink": state(false), "on": {"ink": state(true)}},
-                "recipe": recipes.recipe_json(scope)})
+            let mut out = json!({"recipe": recipes.recipe_json(scope)});
+            for slot in Slot::ALL {
+                let (family, state, field) = slot.parts();
+                let value = json!({"kit": hex(t.look_ink(slot, Host::Kit)), "v4": hex(t.look_ink(slot, Host::V4)),
+                    "source": if t.look.styles.get(slot).is_some() { "recipe" } else { "stock" }});
+                let at = &mut out[family];
+                match state {
+                    Some(state) => at[state][field] = value,
+                    None => at[field] = value,
+                }
+            }
+            out
         };
         let scopes: serde_json::Map<String, Value> = recipes
             .scopes()
@@ -2424,7 +2437,7 @@ impl Controller {
             "controls": effective(tokens, None),
             "scopes": scopes,
             "diagnostics": diagnostics,
-            "hosts": "kit: the GPUI kit checkbox (Audio Fixes); v4: V4's drawn check (a panel with no AppKit slot). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark.",
+            "hosts": "kit: the GPUI kit (Kit::check, progress, disclosure, row; Audio Fixes, Tasks, Home); v4: V4's drawn kit (checks in a panel with no AppKit slot, progress rows, disclosure chevrons, selected rows). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark.",
             "rules": "The person's choice (palette Theme: …, View ▸ Reset Look to Powermove; look.choose / look.reset) stands over themes.activate. themes.activate acts once per extension source, while the person has not chosen. A v1–3 theme shows only when nothing is selected. A selected theme that is gone shows the base until it comes back. Undo Extension Change restores folders, never the selection.",
         })
     }

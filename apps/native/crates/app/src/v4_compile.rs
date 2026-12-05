@@ -1,7 +1,10 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
-use pm_design::Tokens;
+use pm_design::{
+    Tokens,
+    look::{Host, Slot},
+};
 use pm_surface::{
     Id, Node, Surface,
     kit::{Component, Decoration, Panel},
@@ -1008,8 +1011,9 @@ fn compile(
     }
     let selected = node.props.get("aria-selected") == Some(&Value::Bool(true))
         || node.props.get("state").and_then(|s| s.get("selected")) == Some(&Value::Bool(true));
+    // The selection fill is the look's row family (`row.selected.fill`).
     if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
-        compiled.sheet = compiled.sheet.bg(rgb(t.colors.selected_fill));
+        compiled.sheet = compiled.sheet.bg(rgb(t.look_ink(Slot::RowSelectedFill, Host::V4).rgb));
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
     let disabled = node.props.get("disabled") == Some(&Value::Bool(true));

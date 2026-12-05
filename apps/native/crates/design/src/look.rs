@@ -3,11 +3,15 @@
 //! that draws the control. There is no other registry or file: the recipes
 //! live in the theme, the theme lives in its extension's source.
 //!
-//! Slice 1 (`ui-customization.md` §11) holds one shared field, the
-//! checkbox's ink: the checked box and the unchecked box's outline. The GPUI
-//! kit (`Kit::check`) and V4's drawn check read it through [`Checkbox::ink`],
-//! each keeping its own stock paint when no recipe sets it, so the stock look
-//! stays pixel-identical on both.
+//! **Families** (slice 4, `ui-customization.md` §11): a family is a control
+//! both hosts draw, the GPUI kit (`Kit::check`, `Kit::progress`, …) and V4's
+//! drawn kit, with one mapping from each host's names to it ([`FAMILIES`]).
+//! A family's paints are its [`Slot`]s, and each slot holds the stock paint
+//! of both hosts ([`Slot::stock`]), so the default lives here once and each
+//! host draws `Tokens::look_ink(slot, host)`: the recipe's paint where one
+//! applies, else that host's stock, value for value what it drew before.
+//! The families: `checkbox` (`ink`, `on.ink`), `progress` (`track`, `fill`),
+//! `disclosure` (`ink`) and `row` (`selected.fill`).
 //!
 //! **Precedence.** A look is layers: the window-wide recipe, then its
 //! `panel:<id>` scope. Each layer is resolved for the active state first
@@ -16,8 +20,10 @@
 //! merge followed by one state fold would show the root's `on.ink` instead
 //! (Sol's counterexample, `tests` below).
 //!
-//! **Floors.** A recipe paint under 3:1 against the panel (the non-text
-//! floor) is not drawn: the host's stock paint stays and the read reports why.
+//! **Floors.** A recipe paint under its floor is not drawn: the host's stock
+//! paint stays and the read reports why. A control paint keeps 3:1 against
+//! the panel (non-text), a selection fill keeps 4.5:1 for the text on it,
+//! and a progress track has none (the fill carries the floor).
 //!
 //! **Scope ids** (slice 2, [`ScopeId`]): a surface (`timeline`, `inspector`,
 //! …) or `panel:<id>`. A panel draws with the root, then its surface's scope,
@@ -106,6 +112,8 @@ impl ScopeId {
 }
 /// The non-text contrast floor a control paint keeps against its ground.
 pub const NON_TEXT_FLOOR: f32 = 3.;
+/// The text contrast floor: ordinary text against what it is drawn on.
+pub const TEXT_FLOOR: f32 = 4.5;
 
 /// A colour a recipe names: a literal or a colour token, resolved against
 /// the window's tokens when they are built.
@@ -156,23 +164,175 @@ impl Paint {
     }
 }
 
-/// One layer's checkbox recipe: `ink`, and `on.ink` for the checked state.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct CheckboxLayer {
-    ink: Option<Paint>,
-    on: Option<Paint>,
+/// A host that draws a family: the GPUI kit (`pm_shell::kit::Kit`) or the
+/// V4 renderer (`v4_view`'s drawn kit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    Kit,
+    V4,
 }
-impl CheckboxLayer {
-    /// This layer's paint in a state: the state's own field, else the base.
-    fn state(&self, on: bool) -> Option<&Paint> {
-        if on { self.on.as_ref().or(self.ink.as_ref()) } else { self.ink.as_ref() }
+
+/// What a recipe paint must stand against to be drawn (§0.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Floor {
+    /// None: a track or ground under the affordance that carries the floor.
+    None,
+    /// 3:1 against `colors.panel`, the non-text floor.
+    Panel,
+    /// `colors.text` drawn on it keeps 4.5:1, the text floor.
+    Text,
+}
+
+/// One paint a family draws, in one state: what a recipe can set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Slot {
+    /// The checkbox's box ink unchecked: the outline and its wash.
+    CheckboxInk,
+    /// The checkbox's box ink checked: the filled box.
+    CheckboxOnInk,
+    /// A determinate progress bar's track.
+    ProgressTrack,
+    /// A determinate progress bar's travelled part.
+    ProgressFill,
+    /// A disclosure chevron.
+    DisclosureInk,
+    /// A list row's selection fill.
+    RowSelectedFill,
+}
+struct SlotSpec {
+    family: &'static str,
+    /// The state the paint is for (`on`, `selected`), or the rest state.
+    state: Option<&'static str>,
+    field: &'static str,
+    floor: Floor,
+}
+impl Slot {
+    pub const ALL: [Slot; 6] = [
+        Slot::CheckboxInk,
+        Slot::CheckboxOnInk,
+        Slot::ProgressTrack,
+        Slot::ProgressFill,
+        Slot::DisclosureInk,
+        Slot::RowSelectedFill,
+    ];
+    fn spec(self) -> SlotSpec {
+        let s = |family, state, field, floor| SlotSpec { family, state, field, floor };
+        match self {
+            Slot::CheckboxInk => s("checkbox", None, "ink", Floor::Panel),
+            Slot::CheckboxOnInk => s("checkbox", Some("on"), "ink", Floor::Panel),
+            Slot::ProgressTrack => s("progress", None, "track", Floor::None),
+            Slot::ProgressFill => s("progress", None, "fill", Floor::Panel),
+            Slot::DisclosureInk => s("disclosure", None, "ink", Floor::Panel),
+            Slot::RowSelectedFill => s("row", Some("selected"), "fill", Floor::Text),
+        }
+    }
+    /// The checkbox ink checked or not.
+    pub fn checkbox_ink(on: bool) -> Slot {
+        if on { Slot::CheckboxOnInk } else { Slot::CheckboxInk }
+    }
+    /// Family, state (`None` at rest) and field: `("checkbox", Some("on"), "ink")`.
+    pub fn parts(self) -> (&'static str, Option<&'static str>, &'static str) {
+        let s = self.spec();
+        (s.family, s.state, s.field)
+    }
+    /// The path a theme writes: `checkbox.on.ink`.
+    pub fn path(self) -> String {
+        let s = self.spec();
+        match s.state {
+            Some(state) => format!("{}.{state}.{}", s.family, s.field),
+            None => format!("{}.{}", s.family, s.field),
+        }
+    }
+    /// What `host` draws when no recipe sets this paint: the shared family's
+    /// stock, value for value what each host drew before looks.
+    pub fn stock(self, host: Host, t: &Tokens) -> Tint {
+        let c = &t.colors;
+        let solid = Tint::solid;
+        match (self, host) {
+            (Slot::CheckboxInk | Slot::CheckboxOnInk, Host::Kit) => solid(c.text),
+            (Slot::CheckboxInk | Slot::CheckboxOnInk, Host::V4) => solid(c.secondary),
+            (Slot::ProgressTrack, Host::Kit) => Tint { rgb: c.text, alpha: PROGRESS_TRACK_ALPHA },
+            (Slot::ProgressTrack, Host::V4) => solid(c.field),
+            (Slot::ProgressFill, _) => solid(c.accent),
+            (Slot::DisclosureInk, _) => solid(c.muted),
+            (Slot::RowSelectedFill, Host::Kit) => Tint { rgb: c.text, alpha: t.translucency.selected },
+            (Slot::RowSelectedFill, Host::V4) => solid(c.selected_fill),
+        }
+    }
+}
+/// The kit's progress track: the text ink at this alpha.
+const PROGRESS_TRACK_ALPHA: f32 = 0.12;
+
+/// A paint as a host draws it: a colour at an alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tint {
+    pub rgb: u32,
+    pub alpha: f32,
+}
+impl Tint {
+    pub fn solid(rgb: u32) -> Self {
+        Tint { rgb, alpha: 1. }
     }
 }
 
-/// One layer of a look: the controls it restyles.
+/// A control family both hosts draw, and the names each host knows it by:
+/// the one mapping from V4 components (`data-pm-component`) and GPUI kit
+/// calls to the shared recipe.
+pub struct Family {
+    pub name: &'static str,
+    /// V4 kit components drawn as this family.
+    pub v4: &'static [&'static str],
+    /// GPUI kit calls (`Kit::<name>`) drawn as this family.
+    pub kit: &'static [&'static str],
+}
+/// Every family a recipe reaches. A family's fields and states are its
+/// [`Slot`]s.
+pub const FAMILIES: [Family; 4] = [
+    // V4 `toggle` draws as a checkbox (panels/README.md §5.5).
+    Family { name: "checkbox", v4: &["checkbox", "toggle"], kit: &["check"] },
+    Family { name: "progress", v4: &["progress-row"], kit: &["progress"] },
+    Family { name: "disclosure", v4: &["disclosure-button"], kit: &["disclosure"] },
+    Family { name: "row", v4: &["list-item", "tree-item"], kit: &["row"] },
+];
+/// The family a V4 component draws as.
+pub fn family_of_v4(component: &str) -> Option<&'static Family> {
+    FAMILIES.iter().find(|f| f.v4.contains(&component))
+}
+/// The family a GPUI kit call draws as.
+pub fn family_of_kit(call: &str) -> Option<&'static Family> {
+    FAMILIES.iter().find(|f| f.kit.contains(&call))
+}
+fn family_names() -> String {
+    FAMILIES.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+}
+/// The fields a family takes in a state (`None`: at rest).
+fn fields(family: &str, state: Option<&str>) -> Vec<&'static str> {
+    Slot::ALL
+        .iter()
+        .map(|s| s.spec())
+        .filter(|s| s.family == family && s.state == state)
+        .map(|s| s.field)
+        .collect()
+}
+/// The states a family takes.
+fn states(family: &str) -> Vec<&'static str> {
+    let mut out: Vec<_> = Slot::ALL
+        .iter()
+        .map(|s| s.spec())
+        .filter(|s| s.family == family)
+        .filter_map(|s| s.state)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// A paint's key in a layer: family, state, field.
+type Key = (&'static str, Option<&'static str>, &'static str);
+
+/// One layer of a look: the paints it sets, by family, state and field.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Layer {
-    checkbox: CheckboxLayer,
+    paints: BTreeMap<Key, Paint>,
 }
 impl Layer {
     fn parse(controls: &Value, at: &str) -> Result<Self, String> {
@@ -182,37 +342,71 @@ impl Layer {
         let mut layer = Layer::default();
         for (kind, recipe) in controls {
             let at = format!("{at}.{kind}");
-            match kind.as_str() {
-                "checkbox" => layer.checkbox = checkbox(recipe, &at)?,
-                _ => return Err(format!("{at}: unknown control. Recipes reach: checkbox.")),
-            }
+            let Some(family) = FAMILIES.iter().find(|f| f.name == kind) else {
+                return Err(format!("{at}: unknown control. Recipes reach: {}.", family_names()));
+            };
+            layer.family(family.name, recipe, &at)?;
         }
         Ok(layer)
     }
-}
-fn checkbox(recipe: &Value, at: &str) -> Result<CheckboxLayer, String> {
-    let fields = recipe
-        .as_object()
-        .ok_or_else(|| format!("{at} needs an object such as {{ ink: \"#ff3b30\" }}."))?;
-    let mut out = CheckboxLayer::default();
-    for (field, value) in fields {
-        match field.as_str() {
-            "ink" => out.ink = Some(Paint::parse(value, &format!("{at}.ink"))?),
-            "on" => {
-                let state = value
-                    .as_object()
-                    .ok_or_else(|| format!("{at}.on needs an object such as {{ ink: \"#ff3b30\" }}."))?;
-                for (field, value) in state {
-                    match field.as_str() {
-                        "ink" => out.on = Some(Paint::parse(value, &format!("{at}.on.ink"))?),
-                        _ => return Err(format!("{at}.on.{field}: unknown field. A checkbox state sets: ink.")),
-                    }
+    fn family(&mut self, family: &'static str, recipe: &Value, at: &str) -> Result<(), String> {
+        let (base, states) = (fields(family, None), states(family));
+        let fields_obj = recipe.as_object().ok_or_else(|| {
+            format!("{at} needs an object such as {{ {}: \"#ff3b30\" }}.", base.first().or(states.first()).unwrap_or(&"ink"))
+        })?;
+        let sets = || base.iter().chain(&states).copied().collect::<Vec<_>>().join(", ");
+        for (field, value) in fields_obj {
+            if let Some(&name) = base.iter().find(|f| *f == field) {
+                self.paints.insert((family, None, name), Paint::parse(value, &format!("{at}.{name}"))?);
+            } else if let Some(&state) = states.iter().find(|s| *s == field) {
+                let in_state = fields(family, Some(state));
+                let obj = value.as_object().ok_or_else(|| {
+                    format!("{at}.{state} needs an object such as {{ {}: \"#ff3b30\" }}.", in_state[0])
+                })?;
+                for (field, value) in obj {
+                    let Some(&name) = in_state.iter().find(|f| *f == field) else {
+                        return Err(format!(
+                            "{at}.{state}.{field}: unknown field. A {family} state sets: {}.",
+                            in_state.join(", ")
+                        ));
+                    };
+                    self.paints
+                        .insert((family, Some(state), name), Paint::parse(value, &format!("{at}.{state}.{name}"))?);
+                }
+            } else {
+                return Err(format!("{at}.{field}: unknown field. A {family} recipe sets: {}.", sets()));
+            }
+        }
+        Ok(())
+    }
+    /// This layer's paint for a slot: the state's own field, else the
+    /// family's field at rest.
+    fn get(&self, slot: Slot) -> Option<&Paint> {
+        let s = slot.spec();
+        s.state
+            .and_then(|state| self.paints.get(&(s.family, Some(state), s.field)))
+            .or_else(|| self.paints.get(&(s.family, None, s.field)))
+    }
+    fn json(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for (&(family, state, field), paint) in &self.paints {
+            let Value::Object(f) = out.entry(family).or_insert_with(|| Value::Object(Default::default())) else {
+                unreachable!()
+            };
+            match state {
+                None => {
+                    f.insert(field.into(), paint.json());
+                }
+                Some(state) => {
+                    let Value::Object(s) = f.entry(state).or_insert_with(|| Value::Object(Default::default())) else {
+                        unreachable!()
+                    };
+                    s.insert(field.into(), paint.json());
                 }
             }
-            _ => return Err(format!("{at}.{field}: unknown field. A checkbox recipe sets: ink, on.")),
         }
+        Value::Object(out)
     }
-    Ok(out)
 }
 
 /// A theme's recipes, validated: the window-wide layer and its `panel:<id>`
@@ -286,85 +480,68 @@ impl Recipes {
                 .filter_map(|s| self.scopes.get(&s)),
         )
     }
-    /// The winning paint for a state: each layer resolved for the state, then
-    /// the later layer wins.
-    fn checkbox_paint(&self, panel: Option<&str>, on: bool) -> Option<&Paint> {
-        self.layers(panel).filter_map(|l| l.checkbox.state(on)).last()
+    /// The winning paint for a slot: each layer resolved for the slot's
+    /// state, then the later layer wins.
+    fn paint(&self, panel: Option<&str>, slot: Slot) -> Option<&Paint> {
+        self.layers(panel).filter_map(|l| l.get(slot)).last()
+    }
+    /// Why a resolved paint is not drawn: the floor it misses, if any.
+    fn below_floor(slot: Slot, c: u32, t: &Tokens) -> Option<String> {
+        let (ratio, floor, against) = match slot.spec().floor {
+            Floor::None => return None,
+            Floor::Panel => (color::contrast(c, t.colors.panel), NON_TEXT_FLOOR, "the panel"),
+            Floor::Text => (color::contrast(t.colors.text, c), TEXT_FLOOR, "the text on it"),
+        };
+        (ratio < floor).then(|| {
+            let ground = if slot.spec().floor == Floor::Panel { t.colors.panel } else { t.colors.text };
+            format!(
+                "{} {} is {ratio:.2}:1 against {against} ({}); it keeps {floor}:1, so the stock paint draws.",
+                slot.path(),
+                hex(c),
+                hex(ground)
+            )
+        })
     }
     /// What the hosts draw in `panel`, token paints resolved against `t`
-    /// and paints under the floor left to the host's stock.
+    /// and paints under their floor left to the host's stock.
     pub fn resolve(&self, panel: Option<&str>, t: &Tokens) -> Styles {
-        let ink = |on| {
-            self.checkbox_paint(panel, on)
+        let mut out = Styles::default();
+        for slot in Slot::ALL {
+            out.paints[slot as usize] = self
+                .paint(panel, slot)
                 .map(|p| p.resolve(t))
-                .filter(|&c| color::contrast(c, t.colors.panel) >= NON_TEXT_FLOOR)
-        };
-        Styles {
-            checkbox: Checkbox {
-                ink: [ink(false), ink(true)],
-            },
-        }
-    }
-    /// Why a recipe paint in `panel` is not drawn (the contrast floor).
-    pub fn diagnostics(&self, panel: Option<&str>, t: &Tokens) -> Vec<String> {
-        let mut out = Vec::new();
-        for (on, state) in [(false, "ink"), (true, "on.ink")] {
-            if let Some(paint) = self.checkbox_paint(panel, on) {
-                let c = paint.resolve(t);
-                let ratio = color::contrast(c, t.colors.panel);
-                if ratio < NON_TEXT_FLOOR {
-                    out.push(format!(
-                        "checkbox.{state} {} is {ratio:.2}:1 against the panel ({}); a control keeps {NON_TEXT_FLOOR}:1, so the stock ink draws.",
-                        hex(c),
-                        hex(t.colors.panel)
-                    ));
-                }
-            }
+                .filter(|&c| Self::below_floor(slot, c, t).is_none());
         }
         out
+    }
+    /// Why a recipe paint in `panel` is not drawn (its contrast floor).
+    pub fn diagnostics(&self, panel: Option<&str>, t: &Tokens) -> Vec<String> {
+        Slot::ALL
+            .into_iter()
+            .filter_map(|slot| Self::below_floor(slot, self.paint(panel, slot)?.resolve(t), t))
+            .collect()
     }
     /// The recipe as the theme gave it, for the read topic: the root, or
     /// one scope's own layer.
     pub fn recipe_json(&self, scope: Option<&ScopeId>) -> Value {
-        let Some(layer) = (match scope {
-            None => Some(&self.root),
-            Some(s) => self.scopes.get(s),
-        }) else {
-            return Value::Null;
-        };
-        let c = &layer.checkbox;
-        let mut checkbox = serde_json::Map::new();
-        if let Some(ink) = &c.ink {
-            checkbox.insert("ink".into(), ink.json());
+        match scope {
+            None => self.root.json(),
+            Some(s) => self.scopes.get(s).map_or(Value::Null, Layer::json),
         }
-        if let Some(on) = &c.on {
-            checkbox.insert("on".into(), serde_json::json!({ "ink": on.json() }));
-        }
-        serde_json::json!({ "checkbox": checkbox })
     }
 }
 
-/// The checkbox as a host draws it: the ink unchecked and checked, `None`
-/// where no recipe applies (the host keeps its stock paint).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Checkbox {
-    ink: [Option<u32>; 2],
-}
-impl Checkbox {
-    /// The ink in a state, or the host's `stock` ink.
-    pub fn ink(&self, on: bool, stock: u32) -> u32 {
-        self.ink[usize::from(on)].unwrap_or(stock)
-    }
-    /// Whether a recipe paints the state.
-    pub fn styled(&self, on: bool) -> bool {
-        self.ink[usize::from(on)].is_some()
-    }
-}
-
-/// Every resolved recipe field for one scope.
+/// Every resolved recipe paint for one scope, by [`Slot`]: `None` where no
+/// recipe applies (the host draws its stock).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Styles {
-    pub checkbox: Checkbox,
+    paints: [Option<u32>; Slot::ALL.len()],
+}
+impl Styles {
+    /// The recipe's paint for a slot, if one applies.
+    pub fn get(&self, slot: Slot) -> Option<u32> {
+        self.paints[slot as usize]
+    }
 }
 
 /// The look a set of tokens draws with: the theme's recipes and what they
@@ -394,6 +571,11 @@ impl Look {
 }
 
 impl Tokens {
+    /// What `host` draws for `slot` with these tokens: the look's paint
+    /// where a recipe applies, else the host's stock.
+    pub fn look_ink(&self, slot: Slot, host: Host) -> Tint {
+        self.look.styles.get(slot).map_or_else(|| slot.stock(host, self), Tint::solid)
+    }
     /// These tokens with `recipes` as their look, window-wide. Call after
     /// every patch: token paints resolve against these values.
     pub fn with_recipes(mut self, recipes: Arc<Recipes>) -> Self {
@@ -451,8 +633,12 @@ mod tests {
     fn dark() -> Tokens {
         Tokens::new(Scheme::Dark, Accessibility::default())
     }
-    fn styles(theme: Value, panel: Option<&str>) -> Checkbox {
-        Recipes::parse(&theme).unwrap().resolve(panel, &dark()).checkbox
+    fn styles(theme: Value, panel: Option<&str>) -> Styles {
+        Recipes::parse(&theme).unwrap().resolve(panel, &dark())
+    }
+    /// The checkbox's (unchecked, checked) recipe ink.
+    fn check(s: Styles) -> (Option<u32>, Option<u32>) {
+        (s.get(Slot::CheckboxInk), s.get(Slot::CheckboxOnInk))
     }
 
     /// The precedence table: (theme, panel asked for, unchecked, checked).
@@ -488,9 +674,7 @@ mod tests {
                 json!({"controls":{"checkbox":{"ink":"colors.accent"}}}), None, Some(dark().colors.accent), Some(dark().colors.accent)),
         ];
         for (name, theme, panel, off, on) in table {
-            let c = styles(theme, panel);
-            let got = (c.styled(false).then(|| c.ink(false, 0)), c.styled(true).then(|| c.ink(true, 0)));
-            assert_eq!(got, (off, on), "{name}");
+            assert_eq!(check(styles(theme, panel)), (off, on), "{name}");
         }
     }
 
@@ -498,8 +682,10 @@ mod tests {
     fn stock_keeps_each_hosts_own_paint() {
         let t = dark();
         assert_eq!(t.look, Look::default());
-        let c = t.panel("inspector").look.styles.checkbox;
-        assert_eq!((c.ink(false, 7), c.ink(true, 9)), (7, 9));
+        let p = t.panel("inspector");
+        assert_eq!(p.look.styles, Styles::default());
+        assert_eq!(p.look_ink(Slot::CheckboxOnInk, Host::Kit), Tint::solid(t.colors.text));
+        assert_eq!(p.look_ink(Slot::CheckboxOnInk, Host::V4), Tint::solid(t.colors.secondary));
         // An empty recipe is the stock look, equal tokens included.
         let empty = dark().with_recipes(Arc::new(Recipes::parse(&json!({"controls":{}})).unwrap()));
         assert_eq!(empty, t);
@@ -524,7 +710,7 @@ mod tests {
         let near = color::mix(t.colors.panel, 0xffffff, 0.04);
         let theme = json!({"controls":{"checkbox":{"ink":format!("#{near:06x}")}}});
         let r = Recipes::parse(&theme).unwrap();
-        assert!(!r.resolve(None, &t).checkbox.styled(false));
+        assert_eq!(r.resolve(None, &t).get(Slot::CheckboxInk), None);
         let d = r.diagnostics(None, &t);
         assert_eq!(d.len(), 2, "{d:?}");
         assert!(d[0].contains("3:1"), "{d:?}");
@@ -583,9 +769,7 @@ mod tests {
             ("the inspector: no inspector scope, not the generic panel one", Some("inspector"), Some(RED), Some(RED)),
         ];
         for (name, panel, off, on) in table {
-            let c = styles(theme.clone(), panel);
-            let got = (c.styled(false).then(|| c.ink(false, 0)), c.styled(true).then(|| c.ink(true, 0)));
-            assert_eq!(got, (off, on), "{name}");
+            assert_eq!(check(styles(theme.clone(), panel)), (off, on), "{name}");
         }
         for key in ["timeline", "inspector", "panel", "agentPanel", "viewer", "panel:x"] {
             assert_eq!(ScopeId::parse(key).unwrap().key(), key);
@@ -612,5 +796,116 @@ mod tests {
         assert_eq!(t.panel("mixer").colors, dark().colors);
         let bad: Scoped = [("timeline".to_owned(), vec![("colors.nope".to_owned(), 1.)])].into();
         assert!(dark().with_scoped(Arc::new(bad)).is_err());
+    }
+
+    /// Slice 4: every family's paints, as a theme writes them, resolve per
+    /// slot; a family's recipe leaves the other families stock.
+    #[test]
+    fn families_resolve_per_slot() {
+        let theme = json!({"controls":{
+            "progress":{"track":"#0a84ff","fill":"#ff3b30"},
+            "disclosure":{"ink":"#30d158"},
+            "row":{"selected":{"fill":"#0a3d91"}}}});
+        let s = styles(theme, None);
+        assert_eq!(s.get(Slot::ProgressTrack), Some(BLUE));
+        assert_eq!(s.get(Slot::ProgressFill), Some(RED));
+        assert_eq!(s.get(Slot::DisclosureInk), Some(GREEN));
+        assert_eq!(s.get(Slot::RowSelectedFill), Some(0x0a3d91));
+        assert_eq!(check(s), (None, None), "the checkbox stays stock");
+        // One family in a panel scope: that panel only, later wins per slot.
+        let theme = json!({"controls":{"progress":{"fill":"#ff3b30"}},
+            "scopes":{"panel:inspector":{"controls":{"progress":{"track":"#0a84ff"}}},
+                      "panel:mixer":{"controls":{"progress":{"fill":"#30d158"}}}}});
+        let inspector = styles(theme.clone(), Some("inspector"));
+        assert_eq!((inspector.get(Slot::ProgressTrack), inspector.get(Slot::ProgressFill)), (Some(BLUE), Some(RED)));
+        let mixer = styles(theme, Some("mixer"));
+        assert_eq!((mixer.get(Slot::ProgressTrack), mixer.get(Slot::ProgressFill)), (None, Some(GREEN)));
+        let theme = json!({"controls":{"row":{"selected":{"fill":"#0a3d91"}},"progress":{"fill":"#ff3b30"}}});
+        assert_eq!(
+            Recipes::parse(&theme).unwrap().recipe_json(None),
+            json!({"progress":{"fill":"#ff3b30"},"row":{"selected":{"fill":"#0a3d91"}}})
+        );
+    }
+
+    /// The shared stock: what each host drew before looks, value for value
+    /// (the kit's progress track and selected row are text ink at an alpha;
+    /// V4's are solid tokens). `look_ink` draws it where no recipe applies.
+    #[test]
+    fn each_host_keeps_its_stock_per_slot() {
+        for t in [dark(), Tokens::new(Scheme::Light, Accessibility::default())] {
+            let c = &t.colors;
+            let table = [
+                (Slot::CheckboxInk, Tint::solid(c.text), Tint::solid(c.secondary)),
+                (Slot::CheckboxOnInk, Tint::solid(c.text), Tint::solid(c.secondary)),
+                (Slot::ProgressTrack, Tint { rgb: c.text, alpha: 0.12 }, Tint::solid(c.field)),
+                (Slot::ProgressFill, Tint::solid(c.accent), Tint::solid(c.accent)),
+                (Slot::DisclosureInk, Tint::solid(c.muted), Tint::solid(c.muted)),
+                (Slot::RowSelectedFill, Tint { rgb: c.text, alpha: t.translucency.selected }, Tint::solid(c.selected_fill)),
+            ];
+            assert_eq!(table.len(), Slot::ALL.len());
+            for (slot, kit, v4) in table {
+                assert_eq!(t.look_ink(slot, Host::Kit), kit, "{slot:?}");
+                assert_eq!(t.look_ink(slot, Host::V4), v4, "{slot:?}");
+            }
+            let red = t.clone().with_recipes(Arc::new(Recipes::parse(&json!({"controls":{"progress":{"track":"#ff3b30"}}})).unwrap()));
+            assert_eq!(red.look_ink(Slot::ProgressTrack, Host::Kit), Tint::solid(RED), "a recipe paint is solid");
+        }
+    }
+
+    /// The alias and role mapping: every family is named once, with at
+    /// least one slot and a name in each host.
+    #[test]
+    fn every_family_maps_both_hosts() {
+        for f in &FAMILIES {
+            assert!(!f.v4.is_empty() && !f.kit.is_empty(), "{}", f.name);
+            assert!(Slot::ALL.iter().any(|s| s.spec().family == f.name), "{}", f.name);
+            for v in f.v4 {
+                assert_eq!(family_of_v4(v).map(|g| g.name), Some(f.name));
+            }
+            for k in f.kit {
+                assert_eq!(family_of_kit(k).map(|g| g.name), Some(f.name));
+            }
+        }
+        for slot in Slot::ALL {
+            assert!(FAMILIES.iter().any(|f| f.name == slot.spec().family), "{slot:?}");
+        }
+        assert_eq!(family_of_v4("toggle").map(|f| f.name), Some("checkbox"));
+        assert!(family_of_v4("push-button").is_none());
+    }
+
+    /// Floors per slot: a selection fill keeps 4.5:1 for the text on it, a
+    /// control paint 3:1 against the panel, and a track has no floor.
+    #[test]
+    fn floors_per_slot() {
+        let t = dark();
+        let near_text = color::mix(t.colors.text, t.colors.panel, 0.1);
+        let near_panel = color::mix(t.colors.panel, 0xffffff, 0.04);
+        let theme = json!({"controls":{
+            "row":{"selected":{"fill":format!("#{near_text:06x}")}},
+            "progress":{"track":format!("#{near_panel:06x}"),"fill":format!("#{near_panel:06x}")}}});
+        let r = Recipes::parse(&theme).unwrap();
+        let s = r.resolve(None, &t);
+        assert_eq!(s.get(Slot::RowSelectedFill), None, "text on the fill would not read");
+        assert_eq!(s.get(Slot::ProgressFill), None, "the fill must stand off the panel");
+        assert_eq!(s.get(Slot::ProgressTrack), Some(near_panel), "a track carries no floor");
+        let d = r.diagnostics(None, &t);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(d.iter().any(|m| m.starts_with("row.selected.fill") && m.contains("4.5:1")), "{d:?}");
+        assert!(d.iter().any(|m| m.starts_with("progress.fill") && m.contains("3:1")), "{d:?}");
+    }
+
+    #[test]
+    fn family_recipes_refuse_what_they_do_not_take() {
+        for (theme, says) in [
+            (json!({"controls":{"progress":{"ink":"#ff0000"}}}), "A progress recipe sets: track, fill"),
+            (json!({"controls":{"row":{"fill":"#ff0000"}}}), "A row recipe sets: selected"),
+            (json!({"controls":{"row":{"selected":{"ink":"#ff0000"}}}}), "A row state sets: fill"),
+            (json!({"controls":{"disclosure":{"on":{"ink":"#ff0000"}}}}), "A disclosure recipe sets: ink"),
+            (json!({"controls":{"slider":{}}}), "Recipes reach: checkbox, progress, disclosure, row"),
+            (json!({"controls":{"progress":"#ff0000"}}), "needs an object"),
+        ] {
+            let error = Recipes::parse(&theme).unwrap_err();
+            assert!(error.contains(says), "{theme}: {error}");
+        }
     }
 }
