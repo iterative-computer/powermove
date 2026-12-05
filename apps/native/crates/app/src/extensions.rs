@@ -2385,7 +2385,9 @@ impl Controller {
                 json!({"kit": hex(c.ink(on, t.colors.text)), "v4": hex(c.ink(on, t.colors.secondary)),
                     "source": if c.styled(on) { "recipe" } else { "stock" }})
             };
+            let fill = t.look.styles.slider.fill;
             json!({"checkbox": {"ink": state(false), "on": {"ink": state(true)}},
+                "slider": {"native": {"fill": {"appkit": fill.map(hex), "source": if fill.is_some() { "recipe" } else { "stock" }}}},
                 "materials": t.look.styles.materials.json(t),
                 "recipe": recipes.recipe_json(scope)})
         };
@@ -2425,7 +2427,7 @@ impl Controller {
             "controls": effective(tokens, None),
             "scopes": scopes,
             "diagnostics": diagnostics,
-            "hosts": "kit: the GPUI kit checkbox (Audio Fixes); v4: V4's drawn check (a panel with no AppKit slot). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark.",
+            "hosts": "kit: the GPUI kit checkbox (Audio Fixes); v4: V4's drawn check (a panel with no AppKit slot). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark. appkit: a V4 slider in a window is an NSSlider; its fill is trackFillColor, null for the system's own.",
             "rules": "The person's choice (palette Theme: …, View ▸ Reset Look to Powermove; look.choose / look.reset) stands over themes.activate. themes.activate acts once per extension source, while the person has not chosen. A v1–3 theme shows only when nothing is selected. A selected theme that is gone shows the base until it comes back. Undo Extension Change restores folders, never the selection.",
         })
     }

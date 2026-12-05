@@ -19,6 +19,12 @@
 //! **Floors.** A recipe paint under 3:1 against the panel (the non-text
 //! floor) is not drawn: the host's stock paint stays and the read reports why.
 //!
+//! **Native knobs** (slice 3): where the stock UI hosts a real AppKit
+//! control, a recipe sets only that class's public knobs, under `native`.
+//! The first is the slider's track fill (`controls.slider.native.fill` →
+//! `NSSlider.trackFillColor`); with no recipe the host sets nothing and the
+//! system draws its own fill.
+//!
 //! **Scope ids** (slice 2, [`ScopeId`]): a surface (`timeline`, `inspector`,
 //! …) or `panel:<id>`. A panel draws with the root, then its surface's scope,
 //! then its own. The panel id is the one the panel docks under: a fork of a
@@ -170,17 +176,26 @@ impl CheckboxLayer {
     }
 }
 
+/// One layer's slider recipe: the AppKit slider's public knobs (`native`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SliderLayer {
+    /// `native.fill`: the track's filled part (`trackFillColor`).
+    fill: Option<Paint>,
+}
+
 /// One layer of a look: the controls it restyles and its materials.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Layer {
     checkbox: CheckboxLayer,
+    slider: SliderLayer,
     materials: materials::Layer,
 }
 impl Layer {
     /// A layer's `controls` and `materials` (a theme's root, or one scope).
     fn parse_fields(&mut self, controls: Option<&Value>, mats: Option<&Value>, at: &str) -> Result<(), String> {
         if let Some(controls) = controls.filter(|c| !c.is_null()) {
-            self.checkbox = Layer::parse(controls, &format!("{at}controls"))?.checkbox;
+            let parsed = Layer::parse(controls, &format!("{at}controls"))?;
+            (self.checkbox, self.slider) = (parsed.checkbox, parsed.slider);
         }
         if let Some(mats) = mats.filter(|m| !m.is_null()) {
             self.materials = materials::Layer::parse(mats, &format!("{at}materials"))?;
@@ -196,7 +211,8 @@ impl Layer {
             let at = format!("{at}.{kind}");
             match kind.as_str() {
                 "checkbox" => layer.checkbox = checkbox(recipe, &at)?,
-                _ => return Err(format!("{at}: unknown control. Recipes reach: checkbox.")),
+                "slider" => layer.slider = slider(recipe, &at)?,
+                _ => return Err(format!("{at}: unknown control. Recipes reach: checkbox, slider.")),
             }
         }
         Ok(layer)
@@ -222,6 +238,41 @@ fn checkbox(recipe: &Value, at: &str) -> Result<CheckboxLayer, String> {
                 }
             }
             _ => return Err(format!("{at}.{field}: unknown field. A checkbox recipe sets: ink, on.")),
+        }
+    }
+    Ok(out)
+}
+
+/// A slider is the system's `NSSlider`: a recipe sets its public knobs under
+/// `native`, and nothing else (the knob and the track's shape are the
+/// system's).
+fn slider(recipe: &Value, at: &str) -> Result<SliderLayer, String> {
+    let fields = recipe
+        .as_object()
+        .ok_or_else(|| format!("{at} needs an object such as {{ native: {{ fill: \"#ff3b30\" }} }}."))?;
+    let mut out = SliderLayer::default();
+    for (field, value) in fields {
+        match field.as_str() {
+            "native" => {
+                let knobs = value
+                    .as_object()
+                    .ok_or_else(|| format!("{at}.native needs an object such as {{ fill: \"#ff3b30\" }}."))?;
+                for (knob, value) in knobs {
+                    match knob.as_str() {
+                        "fill" => out.fill = Some(Paint::parse(value, &format!("{at}.native.fill"))?),
+                        _ => {
+                            return Err(format!(
+                                "{at}.native.{knob}: unknown knob. An NSSlider's look sets: fill (its track fill)."
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{at}.{field}: unknown field. A slider is the system's NSSlider: set its knobs under native (native.fill)."
+                ));
+            }
         }
     }
     Ok(out)
@@ -303,6 +354,10 @@ impl Recipes {
     fn checkbox_paint(&self, panel: Option<&str>, on: bool) -> Option<&Paint> {
         self.layers(panel).filter_map(|l| l.checkbox.state(on)).last()
     }
+    /// The winning track fill: the later layer that sets one.
+    fn slider_paint(&self, panel: Option<&str>) -> Option<&Paint> {
+        self.layers(panel).filter_map(|l| l.slider.fill.as_ref()).last()
+    }
     /// What the hosts draw in `panel`, token paints resolved against `t`
     /// and paints under the floor left to the host's stock.
     pub fn resolve(&self, panel: Option<&str>, t: &Tokens) -> Styles {
@@ -311,10 +366,15 @@ impl Recipes {
                 .map(|p| p.resolve(t))
                 .filter(|&c| color::contrast(c, t.colors.panel) >= NON_TEXT_FLOOR)
         };
+        let fill = self
+            .slider_paint(panel)
+            .map(|p| p.resolve(t))
+            .filter(|&c| color::contrast(c, t.colors.panel) >= NON_TEXT_FLOOR);
         Styles {
             checkbox: Checkbox {
                 ink: [ink(false), ink(true)],
             },
+            slider: Slider { fill },
             materials: materials::resolve(&self.materials(panel), t),
         }
     }
@@ -332,6 +392,17 @@ impl Recipes {
                         hex(t.colors.panel)
                     ));
                 }
+            }
+        }
+        if let Some(paint) = self.slider_paint(panel) {
+            let c = paint.resolve(t);
+            let ratio = color::contrast(c, t.colors.panel);
+            if ratio < NON_TEXT_FLOOR {
+                out.push(format!(
+                    "slider.native.fill {} is {ratio:.2}:1 against the panel ({}); a control keeps {NON_TEXT_FLOOR}:1, so the system fill draws.",
+                    hex(c),
+                    hex(t.colors.panel)
+                ));
             }
         }
         out.extend(materials::diagnostics(&self.materials(panel), t));
@@ -355,6 +426,9 @@ impl Recipes {
             checkbox.insert("on".into(), serde_json::json!({ "ink": on.json() }));
         }
         let mut out = serde_json::json!({ "checkbox": checkbox });
+        if let Some(fill) = &layer.slider.fill {
+            out["slider"] = serde_json::json!({ "native": { "fill": fill.json() } });
+        }
         let materials = layer.materials.json();
         if materials.as_object().is_some_and(|m| !m.is_empty()) {
             out["materials"] = materials;
@@ -380,10 +454,19 @@ impl Checkbox {
     }
 }
 
+/// The AppKit slider's knobs as a recipe resolves them: `None` where no
+/// recipe applies, and the host leaves the knob unset (the system's own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Slider {
+    /// `trackFillColor`.
+    pub fill: Option<u32>,
+}
+
 /// Every resolved recipe field for one scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Styles {
     pub checkbox: Checkbox,
+    pub slider: Slider,
     pub materials: materials::Materials,
 }
 
@@ -554,7 +637,11 @@ mod tests {
     #[test]
     fn invalid_recipes_are_refused_with_the_valid_names() {
         for (theme, says) in [
-            (json!({"controls":{"switch":{"ink":"#ff0000"}}}), "Recipes reach: checkbox"),
+            (json!({"controls":{"switch":{"ink":"#ff0000"}}}), "Recipes reach: checkbox, slider"),
+            (json!({"controls":{"slider":{"fill":"#ff0000"}}}), "set its knobs under native"),
+            (json!({"controls":{"slider":{"native":{"knob":"#ff0000"}}}}), "sets: fill"),
+            (json!({"controls":{"slider":{"native":{"fill":"red"}}}}), "colors.accent"),
+            (json!({"controls":{"slider":{"native":"#ff0000"}}}), "native needs an object"),
             (json!({"controls":{"checkbox":{"fill":"#ff0000"}}}), "sets: ink, on"),
             (json!({"controls":{"checkbox":{"ink":"red"}}}), "colors.accent"),
             (json!({"controls":{"checkbox":{"ink":"#ff00"}}}), "not a \"#rrggbb\""),
@@ -584,6 +671,41 @@ mod tests {
         assert_eq!(r.recipe_json(Some(&panel("inspector"))), json!({"checkbox":{"ink":"#0a84ff"}}));
         assert_eq!(r.recipe_json(Some(&panel("mixer"))), Value::Null);
         assert_eq!(r.scopes().map(ScopeId::key).collect::<Vec<_>>(), ["panel:inspector"]);
+    }
+
+    /// Slice 3: the slider's native track fill. Unset is the system's
+    /// own fill (the host sets nothing); the later layer wins; a token
+    /// resolves in the panel; a paint under the floor stays the system's.
+    #[test]
+    fn the_slider_track_fill_resolves_per_scope() {
+        let fill = |theme: Value, panel: Option<&str>| Recipes::parse(&theme).unwrap().resolve(panel, &dark()).slider.fill;
+        let root = json!({"controls":{"slider":{"native":{"fill":"#ff3b30"}}}});
+        let scoped = json!({"controls":{"slider":{"native":{"fill":"#ff3b30"}}},
+            "scopes":{"panel:com.example.meter":{"controls":{"slider":{"native":{"fill":"#0a84ff"}}}}}});
+        let table: Vec<(&str, Value, Option<&str>, Option<u32>)> = vec![
+            ("stock: the system's fill", json!({}), Some("mixer"), None),
+            ("a checkbox recipe leaves the slider alone", json!({"controls":{"checkbox":{"ink":"#ff3b30"}}}), Some("mixer"), None),
+            ("root reaches every panel", root.clone(), Some("mixer"), Some(RED)),
+            ("a panel scope beats the root there", scoped.clone(), Some("com.example.meter"), Some(BLUE)),
+            ("and stays out of another panel", scoped.clone(), Some("mixer"), Some(RED)),
+            ("the generic surface scope", json!({"scopes":{"panel":{"controls":{"slider":{"native":{"fill":"#30d158"}}}}}}), Some("mixer"), Some(GREEN)),
+            ("a token paint", json!({"controls":{"slider":{"native":{"fill":"colors.accent"}}}}), None, Some(dark().colors.accent)),
+        ];
+        for (name, theme, panel, want) in table {
+            assert_eq!(fill(theme, panel), want, "{name}");
+        }
+        let r = Recipes::parse(&scoped).unwrap();
+        assert_eq!(r.recipe_json(None)["slider"], json!({"native":{"fill":"#ff3b30"}}));
+        assert!(r.recipe_json(None)["checkbox"].as_object().unwrap().is_empty());
+        let near = color::mix(dark().colors.panel, 0xffffff, 0.04);
+        let faint = Recipes::parse(&json!({"controls":{"slider":{"native":{"fill":format!("#{near:06x}")}}}})).unwrap();
+        assert_eq!(faint.resolve(None, &dark()).slider.fill, None);
+        let d = faint.diagnostics(None, &dark());
+        assert!(d.len() == 1 && d[0].starts_with("slider.native.fill"), "{d:?}");
+        // A recipe-only change to the fill rethemes (tokens compare unequal).
+        let a = dark().with_recipes(Arc::new(Recipes::parse(&root).unwrap()));
+        assert_eq!(a.colors, dark().colors);
+        assert_ne!(a, dark());
     }
 
     /// Scope ids (slice 2): root, then the panel's surface, then the panel.

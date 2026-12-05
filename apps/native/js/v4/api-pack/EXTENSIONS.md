@@ -197,13 +197,15 @@ the extension's contributions when its realm closes.
   are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
   `"#rrggbb"` or numbers. `controls` restyles controls: today
   `controls: { checkbox: { ink, on: { ink } } }` (the checked box and the
-  unchecked outline; `"#rrggbb"` or a colour token). `scopes` restyles a
+  unchecked outline; `"#rrggbb"` or a colour token) and
+  `controls: { slider: { native: { fill } } }` (the system slider's track
+  fill; a native control takes only its public knobs, under `native`). `scopes` restyles a
   surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
   other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
   fork keeps the built-in's id). A panel draws with the window's recipe, then
   its surface's, then its own, state by state. An invalid recipe throws and
   the publish is refused; a paint under 3:1 against the panel draws the stock
-  ink. AppKit checkboxes keep the system's mark. `materials` sets drawn
+  ink (or the system's fill). AppKit checkboxes keep the system's mark. `materials` sets drawn
   surfaces, window-wide or in a scope: `playhead: { color, width, head }`
   (the timeline's line and pin, paused and playing; the pin is also what a
   press in the ruler grabs; a colour under 3:1 draws the stock one),
