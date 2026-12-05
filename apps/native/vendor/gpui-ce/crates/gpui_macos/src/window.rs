@@ -4251,7 +4251,12 @@ unsafe extern "C" fn display_layer(this: &Objc2Object, _: Sel, _: ObjcId) {
         lock.release_display_link_for_sync_present();
         let request = lock.next_frame_request();
         drop(lock);
-        callback(request);
+        {
+            // Inside CA's commit: hosted views join and leave the window
+            // after it (P-NO-HIERARCHY-IN-DISPLAY, GitHub #272).
+            let _pass = crate::hierarchy::DisplayPass::enter();
+            callback(request);
+        }
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);

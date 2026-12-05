@@ -1,7 +1,7 @@
 //! AppKit control slots staged with the same frame transaction and AX ordering
 //! as native text. A slot owns no callbacks, model, focus policy or persistence.
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSResponder, NSView, NSWindowOrderingMode};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSResponder, NSView};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use std::{
     cell::{Cell, RefCell},
@@ -65,11 +65,7 @@ impl State {
     /// detail view of a split view hosting GPUI's view (P-EMBED).
     fn attach(&self) {
         if let Some(content) = unsafe { self.gpui.superview() } {
-            content.addSubview_positioned_relativeTo(
-                &self.wrapper,
-                NSWindowOrderingMode::Above,
-                Some(&self.gpui),
-            );
+            crate::hierarchy::add(&content, &self.wrapper, Some(&self.gpui));
         }
     }
     /// Where the last complete paint put this control, if it staged it.
@@ -263,7 +259,7 @@ impl NativeControlSlot {
 }
 impl Drop for NativeControlSlot {
     fn drop(&mut self) {
-        self.state.wrapper.removeFromSuperview();
+        crate::hierarchy::remove(&self.state.wrapper);
         let key = Retained::as_ptr(&self.state.gpui) as usize;
         crate::composition::clear_parents(&[crate::composition::AccessibilityItem::Native(
             self.state.control.clone(),
