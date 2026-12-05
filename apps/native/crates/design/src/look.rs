@@ -18,14 +18,92 @@
 //!
 //! **Floors.** A recipe paint under 3:1 against the panel (the non-text
 //! floor) is not drawn: the host's stock paint stays and the read reports why.
+//!
+//! **Scope ids** (slice 2, [`ScopeId`]): a surface (`timeline`, `inspector`,
+//! …) or `panel:<id>`. A panel draws with the root, then its surface's scope,
+//! then its own. The panel id is the one the panel docks under: a fork of a
+//! built-in keeps the built-in's id (`panel:timeline`), an extension's panel
+//! its own, and content an extension slots into a panel takes that panel's
+//! scope, never one of its own.
 use crate::{Tokens, color};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+
+pub mod select;
 
 /// A scope key's prefix: `panel:<id>`, a built-in or extension panel id.
 pub const PANEL_SCOPE: &str = "panel:";
 /// Scopes one theme may name.
 const MAX_SCOPES: usize = 16;
+/// Every surface scope id, stable across releases: `pm_design::Surface` in
+/// camelCase, with `InspectorRow` as `inspector`.
+pub const SURFACE_SCOPES: [&str; 16] = [
+    "toolbar", "statusBar", "sidebar", "menu", "palette", "sheet", "popover", "viewer",
+    "viewerOverlay", "timeline", "inspector", "list", "panel", "agentPanel", "composer",
+    "floatingBar",
+];
+/// The surface scopes a recipe reaches today: the ones a docked panel draws
+/// on ([`surface_of`]). The rest are refused until a renderer reads them.
+pub const REACHABLE_SURFACES: [&str; 5] = ["timeline", "viewer", "inspector", "agentPanel", "panel"];
+/// The surface a docked panel draws on.
+pub fn surface_of(panel: &str) -> &'static str {
+    match panel {
+        "timeline" => "timeline",
+        "viewer" => "viewer",
+        "inspector" => "inspector",
+        "agent" => "agentPanel",
+        _ => "panel",
+    }
+}
+
+/// A scope: a surface or one panel.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeId {
+    Surface(&'static str),
+    Panel(String),
+}
+impl ScopeId {
+    /// `"timeline"` or `"panel:<id>"`, refused with the valid forms.
+    pub fn parse(key: &str) -> Result<Self, String> {
+        if let Some(id) = key.strip_prefix(PANEL_SCOPE) {
+            return (1..=128)
+                .contains(&id.len())
+                .then(|| ScopeId::Panel(id.to_owned()))
+                .ok_or_else(|| format!("scopes.{key}: a panel scope is \"panel:<id>\", a panel id from pm.ui.surfaces()."));
+        }
+        SURFACE_SCOPES
+            .iter()
+            .find(|s| **s == key)
+            .map(|s| ScopeId::Surface(s))
+            .ok_or_else(|| {
+                format!(
+                    "scopes.{key}: a scope is a surface ({}) or \"panel:<id>\", a panel id from pm.ui.surfaces().",
+                    REACHABLE_SURFACES.join(", ")
+                )
+            })
+    }
+    /// The scopes panel `id` draws with, outermost first.
+    pub fn chain(panel: &str) -> [ScopeId; 2] {
+        [ScopeId::Surface(surface_of(panel)), ScopeId::Panel(panel.to_owned())]
+    }
+    /// The key as a theme writes it.
+    pub fn key(&self) -> String {
+        match self {
+            ScopeId::Surface(s) => (*s).to_owned(),
+            ScopeId::Panel(id) => format!("{PANEL_SCOPE}{id}"),
+        }
+    }
+    /// A panel that draws in this scope (a surface's own panel, or any
+    /// panel for `panel`), for reading a scope's effective values.
+    fn sample_panel(&self) -> &str {
+        match self {
+            ScopeId::Panel(id) => id,
+            ScopeId::Surface("agentPanel") => "agent",
+            ScopeId::Surface("panel") => "",
+            ScopeId::Surface(s) => s,
+        }
+    }
+}
 /// The non-text contrast floor a control paint keeps against its ground.
 pub const NON_TEXT_FLOOR: f32 = 3.;
 
@@ -142,7 +220,7 @@ fn checkbox(recipe: &Value, at: &str) -> Result<CheckboxLayer, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recipes {
     root: Layer,
-    panels: BTreeMap<String, Layer>,
+    scopes: BTreeMap<ScopeId, Layer>,
 }
 impl Recipes {
     /// The `controls` and `scopes` of a `themes.register` input. Anything
@@ -158,17 +236,20 @@ impl Recipes {
         };
         let scopes = scopes
             .as_object()
-            .ok_or("scopes needs an object keyed by \"panel:<id>\".")?;
+            .ok_or("scopes needs an object keyed by a surface or \"panel:<id>\".")?;
         if scopes.len() > MAX_SCOPES {
             return Err(format!("scopes: at most {MAX_SCOPES} scopes per theme."));
         }
         for (key, scope) in scopes {
-            let panel = key
-                .strip_prefix(PANEL_SCOPE)
-                .filter(|id| (1..=128).contains(&id.len()))
-                .ok_or_else(|| {
-                    format!("scopes.{key}: a scope is \"panel:<id>\", a panel id from pm.ui.surfaces().")
-                })?;
+            let id = ScopeId::parse(key)?;
+            if let ScopeId::Surface(s) = id
+                && !REACHABLE_SURFACES.contains(&s)
+            {
+                return Err(format!(
+                    "scopes.{key}: no recipe reaches the {s} surface yet. Surface scopes: {}.",
+                    REACHABLE_SURFACES.join(", ")
+                ));
+            }
             let fields = scope
                 .as_object()
                 .ok_or_else(|| format!("scopes.{key} needs an object such as {{ controls: {{ … }} }}."))?;
@@ -179,20 +260,31 @@ impl Recipes {
                     _ => return Err(format!("scopes.{key}.{field}: unknown field. A scope sets: controls.")),
                 }
             }
-            out.panels.insert(panel.to_owned(), layer);
+            out.scopes.insert(id, layer);
         }
         Ok(out)
     }
     pub fn is_empty(&self) -> bool {
         *self == Recipes::default()
     }
-    /// The panels some scope names.
-    pub fn panels(&self) -> impl Iterator<Item = &str> {
-        self.panels.keys().map(String::as_str)
+    /// The scopes this look names.
+    pub fn scopes(&self) -> impl Iterator<Item = &ScopeId> {
+        self.scopes.keys()
     }
-    /// The layers that apply in `panel` (window-wide when `None`), earliest first.
+    /// The panel to read a scope's effective values in.
+    pub fn sample_panel(scope: &ScopeId) -> &str {
+        scope.sample_panel()
+    }
+    /// The layers that apply in `panel` (window-wide when `None`), earliest
+    /// first: the root, the panel's surface, the panel.
     fn layers(&self, panel: Option<&str>) -> impl Iterator<Item = &Layer> {
-        std::iter::once(&self.root).chain(panel.and_then(|p| self.panels.get(p)))
+        std::iter::once(&self.root).chain(
+            panel
+                .map(ScopeId::chain)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| self.scopes.get(&s)),
+        )
     }
     /// The winning paint for a state: each layer resolved for the state, then
     /// the later layer wins.
@@ -231,11 +323,12 @@ impl Recipes {
         }
         out
     }
-    /// The recipe as the theme gave it, for the read topic.
-    pub fn recipe_json(&self, panel: Option<&str>) -> Value {
-        let Some(layer) = (match panel {
+    /// The recipe as the theme gave it, for the read topic: the root, or
+    /// one scope's own layer.
+    pub fn recipe_json(&self, scope: Option<&ScopeId>) -> Value {
+        let Some(layer) = (match scope {
             None => Some(&self.root),
-            Some(p) => self.panels.get(p),
+            Some(s) => self.scopes.get(s),
         }) else {
             return Value::Null;
         };
@@ -281,9 +374,15 @@ pub struct Styles {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
     recipes: Arc<Recipes>,
+    /// Token values one panel draws with over the window's, set as given
+    /// (nothing derives from them): the legacy importer's v1 timeline
+    /// surface (`panel:timeline`), in this scheme.
+    scoped: Arc<BTreeMap<String, Vec<(String, f64)>>>,
     panel: Option<Arc<str>>,
     pub styles: Styles,
 }
+/// Per panel id, token values over the window's ([`Tokens::with_scoped`]).
+pub type Scoped = BTreeMap<String, Vec<(String, f64)>>;
 impl Look {
     pub fn recipes(&self) -> &Recipes {
         &self.recipes
@@ -299,15 +398,36 @@ impl Tokens {
     /// every patch: token paints resolve against these values.
     pub fn with_recipes(mut self, recipes: Arc<Recipes>) -> Self {
         let styles = recipes.resolve(None, &self);
-        self.look = Look { recipes, panel: None, styles };
+        self.look = Look { recipes, scoped: self.look.scoped.clone(), panel: None, styles };
         self
     }
-    /// These tokens as panel `id` draws with them: its scope over the
-    /// window-wide recipe. Cheap when no recipe names anything.
+    /// These tokens with per-panel token values ([`Look`]'s `scoped`),
+    /// each checked as a patch value. A value pm-design refuses is refused
+    /// here, and the tokens stay as they were.
+    pub fn with_scoped(mut self, scoped: Arc<Scoped>) -> Result<Self, crate::PatchError> {
+        for values in scoped.values() {
+            let mut probe = self.clone();
+            for (name, value) in values {
+                probe.set_field(name, *value)?;
+            }
+        }
+        self.look.scoped = scoped;
+        Ok(self)
+    }
+    /// These tokens as panel `id` draws with them: its scoped token values,
+    /// then its surface's and its own recipe scopes over the window-wide
+    /// recipe, token paints resolved in the panel. Cheap when nothing names
+    /// the panel.
     pub fn panel(&self, id: &str) -> Tokens {
         let mut t = self.clone();
+        if let Some(values) = self.look.scoped.get(id) {
+            for (name, value) in values {
+                // `with_scoped` checked every value.
+                let _ = t.set_field(name, *value);
+            }
+        }
         if !self.look.recipes.is_empty() {
-            t.look.styles = self.look.recipes.resolve(Some(id), self);
+            t.look.styles = self.look.recipes.resolve(Some(id), &t);
             t.look.panel = Some(id.into());
         }
         t
@@ -420,7 +540,9 @@ mod tests {
             (json!({"controls":{"checkbox":{"ink":"#ff00"}}}), "not a \"#rrggbb\""),
             (json!({"controls":{"checkbox":{"ink":"colors.nonsense"}}}), "not a colour token"),
             (json!({"controls":{"checkbox":{"on":{"fill":"#ff0000"}}}}), "state sets: ink"),
-            (json!({"scopes":{"timeline":{"controls":{}}}}), "\"panel:<id>\""),
+            (json!({"scopes":{"timelines":{"controls":{}}}}), "\"panel:<id>\""),
+            (json!({"scopes":{"panel:":{"controls":{}}}}), "panel scope is"),
+            (json!({"scopes":{"toolbar":{"controls":{}}}}), "no recipe reaches the toolbar surface"),
             (json!({"scopes":{"panel:inspector":{"tokens":{}}}}), "scope sets: controls"),
             (json!({"controls":[]}), "object of control recipes"),
         ] {
@@ -437,9 +559,58 @@ mod tests {
     fn the_read_names_the_recipe_as_written() {
         let r = Recipes::parse(&json!({"controls":{"checkbox":{"ink":"colors.accent","on":{"ink":"#FF3B30"}}},
             "scopes":{"panel:inspector":{"controls":{"checkbox":{"ink":"#0a84ff"}}}}})).unwrap();
+        let panel = |id: &str| ScopeId::Panel(id.into());
         assert_eq!(r.recipe_json(None), json!({"checkbox":{"ink":"colors.accent","on":{"ink":"#ff3b30"}}}));
-        assert_eq!(r.recipe_json(Some("inspector")), json!({"checkbox":{"ink":"#0a84ff"}}));
-        assert_eq!(r.recipe_json(Some("mixer")), Value::Null);
-        assert_eq!(r.panels().collect::<Vec<_>>(), ["inspector"]);
+        assert_eq!(r.recipe_json(Some(&panel("inspector"))), json!({"checkbox":{"ink":"#0a84ff"}}));
+        assert_eq!(r.recipe_json(Some(&panel("mixer"))), Value::Null);
+        assert_eq!(r.scopes().map(ScopeId::key).collect::<Vec<_>>(), ["panel:inspector"]);
+    }
+
+    /// Scope ids (slice 2): root, then the panel's surface, then the panel.
+    /// A fork docks under the built-in's id, so it takes the built-in's
+    /// scopes; slotted content takes its host panel's.
+    #[test]
+    fn scope_ids_chain_surface_then_panel() {
+        let theme = json!({"controls":{"checkbox":{"ink":"#ff3b30"}},
+            "scopes":{"timeline":{"controls":{"checkbox":{"ink":"#0a84ff"}}},
+                      "panel":{"controls":{"checkbox":{"on":{"ink":"#30d158"}}}},
+                      "panel:timeline":{"controls":{"checkbox":{"on":{"ink":"#30d158"}}}}}});
+        let table: Vec<(&str, Option<&str>, Option<u32>, Option<u32>)> = vec![
+            ("window", None, Some(RED), Some(RED)),
+            ("the timeline's surface, then its panel scope", Some("timeline"), Some(BLUE), Some(GREEN)),
+            ("a docked panel on the generic surface", Some("mixer"), Some(RED), Some(GREEN)),
+            ("an extension's own panel id", Some("com.example.meter"), Some(RED), Some(GREEN)),
+            ("the inspector: no inspector scope, not the generic panel one", Some("inspector"), Some(RED), Some(RED)),
+        ];
+        for (name, panel, off, on) in table {
+            let c = styles(theme.clone(), panel);
+            let got = (c.styled(false).then(|| c.ink(false, 0)), c.styled(true).then(|| c.ink(true, 0)));
+            assert_eq!(got, (off, on), "{name}");
+        }
+        for key in ["timeline", "inspector", "panel", "agentPanel", "viewer", "panel:x"] {
+            assert_eq!(ScopeId::parse(key).unwrap().key(), key);
+        }
+        for key in SURFACE_SCOPES {
+            assert_eq!(ScopeId::parse(key).unwrap(), ScopeId::Surface(key), "every surface id parses");
+        }
+        assert_eq!(ScopeId::chain("timeline"), [ScopeId::Surface("timeline"), ScopeId::Panel("timeline".into())]);
+        assert_eq!(Recipes::sample_panel(&ScopeId::Surface("agentPanel")), "agent");
+    }
+
+    /// Scoped token values (the v1 timeline surface) apply to their panel
+    /// only, as set (nothing derives from them), before recipes resolve.
+    #[test]
+    fn scoped_values_reach_their_panel_only() {
+        let scoped: Scoped = [("timeline".to_owned(), vec![("colors.panel".to_owned(), 0x102030 as f64)])].into();
+        let t = dark().with_scoped(Arc::new(scoped)).unwrap();
+        assert_eq!(t.colors.panel, dark().colors.panel);
+        let timeline = t.panel("timeline");
+        assert_eq!(timeline.colors.panel, 0x102030);
+        let mut expected = dark();
+        expected.colors.panel = 0x102030;
+        assert_eq!(timeline.colors, expected.colors, "set as given");
+        assert_eq!(t.panel("mixer").colors, dark().colors);
+        let bad: Scoped = [("timeline".to_owned(), vec![("colors.nope".to_owned(), 1.)])].into();
+        assert!(dark().with_scoped(Arc::new(bad)).is_err());
     }
 }
