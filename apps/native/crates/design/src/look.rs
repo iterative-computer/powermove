@@ -42,6 +42,7 @@ use crate::{Tokens, color};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod materials;
 pub mod select;
 
 /// A scope key's prefix: `panel:<id>`, a built-in or extension panel id.
@@ -360,12 +361,24 @@ fn states(family: &str) -> Vec<&'static str> {
 /// A paint's key in a layer: family, state, field.
 type Key = (&'static str, Option<&'static str>, &'static str);
 
-/// One layer of a look: the paints it sets, by family, state and field.
+/// One layer of a look: the paints it sets, by family, state and field, and
+/// its materials.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Layer {
     paints: BTreeMap<Key, Paint>,
+    materials: materials::Layer,
 }
 impl Layer {
+    /// A layer's `controls` and `materials` (a theme's root, or one scope).
+    fn parse_fields(&mut self, controls: Option<&Value>, mats: Option<&Value>, at: &str) -> Result<(), String> {
+        if let Some(controls) = controls.filter(|c| !c.is_null()) {
+            self.paints = Layer::parse(controls, &format!("{at}controls"))?.paints;
+        }
+        if let Some(mats) = mats.filter(|m| !m.is_null()) {
+            self.materials = materials::Layer::parse(mats, &format!("{at}materials"))?;
+        }
+        Ok(())
+    }
     fn parse(controls: &Value, at: &str) -> Result<Self, String> {
         let controls = controls
             .as_object()
@@ -440,6 +453,10 @@ impl Layer {
                 }
             }
         }
+        let materials = self.materials.json();
+        if materials.as_object().is_some_and(|m| !m.is_empty()) {
+            out.insert("materials".into(), materials);
+        }
         Value::Object(out)
     }
 }
@@ -457,9 +474,7 @@ impl Recipes {
     /// never registers (publish refuses it before anything goes live).
     pub fn parse(theme: &Value) -> Result<Self, String> {
         let mut out = Recipes::default();
-        if let Some(controls) = theme.get("controls").filter(|c| !c.is_null()) {
-            out.root = Layer::parse(controls, "controls")?;
-        }
+        out.root.parse_fields(theme.get("controls"), theme.get("materials"), "")?;
         let Some(scopes) = theme.get("scopes").filter(|s| !s.is_null()) else {
             return Ok(out);
         };
@@ -482,13 +497,11 @@ impl Recipes {
             let fields = scope
                 .as_object()
                 .ok_or_else(|| format!("scopes.{key} needs an object such as {{ controls: {{ … }} }}."))?;
-            let mut layer = Layer::default();
-            for (field, value) in fields {
-                match field.as_str() {
-                    "controls" => layer = Layer::parse(value, &format!("scopes.{key}.controls"))?,
-                    _ => return Err(format!("scopes.{key}.{field}: unknown field. A scope sets: controls.")),
-                }
+            if let Some(field) = fields.keys().find(|f| !matches!(f.as_str(), "controls" | "materials")) {
+                return Err(format!("scopes.{key}.{field}: unknown field. A scope sets: controls, materials."));
             }
+            let mut layer = Layer::default();
+            layer.parse_fields(fields.get("controls"), fields.get("materials"), &format!("scopes.{key}."))?;
             out.scopes.insert(id, layer);
         }
         Ok(out)
@@ -514,6 +527,10 @@ impl Recipes {
                 .flatten()
                 .filter_map(|s| self.scopes.get(&s)),
         )
+    }
+    /// The materials layers that apply in `panel`, earliest first.
+    fn materials(&self, panel: Option<&str>) -> Vec<&materials::Layer> {
+        self.layers(panel).map(|l| &l.materials).collect()
     }
     /// The winning paint for a slot: each layer resolved for the slot's
     /// state, then the later layer wins.
@@ -548,14 +565,18 @@ impl Recipes {
                 .map(|p| p.resolve(t))
                 .filter(|&c| Self::below_floor(slot, c, t).is_none());
         }
+        out.materials = materials::resolve(&self.materials(panel), t);
         out
     }
-    /// Why a recipe paint in `panel` is not drawn (its contrast floor).
+    /// Why a recipe paint in `panel` is not drawn (its contrast floor), and
+    /// the materials' diagnostics.
     pub fn diagnostics(&self, panel: Option<&str>, t: &Tokens) -> Vec<String> {
-        Slot::ALL
+        let mut out: Vec<String> = Slot::ALL
             .into_iter()
             .filter_map(|slot| Self::below_floor(slot, self.paint(panel, slot)?.resolve(t), t))
-            .collect()
+            .collect();
+        out.extend(materials::diagnostics(&self.materials(panel), t));
+        out
     }
     /// The recipe as the theme gave it, for the read topic: the root, or
     /// one scope's own layer.
@@ -572,6 +593,8 @@ impl Recipes {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Styles {
     paints: [Option<u32>; Slot::ALL.len()],
+    /// The drawn surfaces' parameters (`materials`).
+    pub materials: materials::Materials,
 }
 impl Styles {
     /// The recipe's paint for a slot, if one applies.
@@ -783,7 +806,7 @@ mod tests {
             (json!({"scopes":{"timelines":{"controls":{}}}}), "\"panel:<id>\""),
             (json!({"scopes":{"panel:":{"controls":{}}}}), "panel scope is"),
             (json!({"scopes":{"toolbar":{"controls":{}}}}), "no recipe reaches the toolbar surface"),
-            (json!({"scopes":{"panel:inspector":{"tokens":{}}}}), "scope sets: controls"),
+            (json!({"scopes":{"panel:inspector":{"tokens":{}}}}), "scope sets: controls, materials"),
             (json!({"controls":[]}), "object of control recipes"),
         ] {
             let error = Recipes::parse(&theme).unwrap_err();

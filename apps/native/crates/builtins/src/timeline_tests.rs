@@ -351,11 +351,11 @@ fn layer_numbers_follow_the_workspace_chrome() {
         export const view = () => jsx('text', { children: 'Numbers off' });",
     );
     finish(panels.mount_extension("numbers-off", &graph, None).unwrap());
-    chrome_when(&actor, |c| c["timeline"]["showLayerNumbers"] == false);
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["showLayerNumbers"] == false);
     republish(&panels);
     numbered(&panels, false);
     panels.unmount_extension("numbers-off");
-    chrome_when(&actor, |c| c["timeline"].get("showLayerNumbers").is_none());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"].get("showLayerNumbers").is_none());
     republish(&panels);
     numbered(&panels, true);
     panels.close();

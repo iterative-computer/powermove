@@ -2388,7 +2388,7 @@ impl Controller {
         // Every family's paints as each host draws them here, by the path a
         // theme writes (`checkbox.on.ink`), and the recipe as written.
         let effective = |t: &pm_design::Tokens, scope: Option<&ScopeId>| {
-            let mut out = json!({"recipe": recipes.recipe_json(scope)});
+            let mut out = json!({"materials": t.look.styles.materials.json(t), "recipe": recipes.recipe_json(scope)});
             for slot in Slot::ALL {
                 let (family, state, field) = slot.parts();
                 let recipe = t.look.styles.get(slot);

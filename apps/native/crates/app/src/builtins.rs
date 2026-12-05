@@ -380,6 +380,9 @@ pub struct Host {
     /// Where the shell last placed the timeline panel, and its header height;
     /// `None` while it isn't drawn. The native playhead and timecode follow it.
     pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
+    /// The tokens the timeline draws with (its scopes and chrome over the
+    /// window's): the playing head reads them as the paused one does.
+    pub timeline_tokens: Option<pm_design::Tokens>,
     /// The viewer panel's rect (its bar is the top `metrics.header`), for the
     /// bar's native timecode layer while playing.
     pub viewer_place: Option<pm_shell::layout::Rect>,
@@ -2315,7 +2318,9 @@ impl Controller {
         if id == "timeline"
             && let Some(p) = &self.published
         {
-            t = timeline_chrome(t, &p.workspace);
+            // The stored workspace with the extensions' `timeline.chrome`
+            // over it: one decode for both.
+            t = timeline_chrome(t, &runtime.timeline_published(p.clone()).workspace);
         }
         if let Some(publication) = self.builtins.pending.remove(id) {
             let (tokens, natives) = (t.clone(), self.builtins.natives.clone());
@@ -2374,6 +2379,7 @@ impl Controller {
         if id == "timeline" {
             let restored = self.builtins.natives.outline.set_native_only(false);
             if let Some(timeline) = self.builtins.timeline.clone() {
+                self.builtins.timeline_tokens = Some(t.clone());
                 timeline.update(cx, |timeline, cx| {
                     timeline.set_tokens(t.clone(), cx);
                     if restored {
@@ -2385,6 +2391,7 @@ impl Controller {
         }
         if id == "viewer" {
             self.builtins.viewer_place = Some(bounds);
+            self.follow_guide_look(&t);
             let body_h = (bounds.h - t.metrics.header).max(1.);
             // With Studio 3D views the main viewer is the first pane.
             let split = self.host.borrow().viewer_split.get();
@@ -5914,9 +5921,11 @@ fn painter_answer(text: &str) -> Option<Value> {
     }
 }
 
-/// v1–3's timeline chrome (`workspace.chrome.timeline`, which extensions set
-/// through `workspace.mutate`) as the timeline's metrics, within v1's ranges:
-/// row height, layer column (gutter) width, ruler height and keyframe size.
+/// The timeline chrome (`workspace.chrome.timeline`, which v1–3 extensions
+/// set through `workspace.mutate`, with v4 `timeline.chrome` contributions
+/// shown over it by `Builtins::timeline_published`) as the timeline's
+/// metrics, within v1's ranges: row height, layer column (gutter) width,
+/// ruler height and keyframe size.
 pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) -> pm_design::Tokens {
     let chrome = workspace
         .get("chrome")

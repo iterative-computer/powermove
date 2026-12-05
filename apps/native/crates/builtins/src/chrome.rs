@@ -1,111 +1,139 @@
-//! v4 `timeline.chrome` edits to the workspace's `chrome.timeline` (v1–3's
-//! `workspace.chrome.timeline`). Edits apply in order on one worker thread, so
-//! none is lost and the main thread never waits on the kernel: each batch reads
-//! the kernel's current workspace, changes only the fields it names and writes
-//! it back. Each field keeps a stack of owners: an extension leaving puts back
-//! the next owner's value, or what was there before any extension, unless
-//! someone else changed the field since.
-use pm_kernel::{Caller, KernelHandle, Reply, Request, WorkspaceCall};
+//! v4 `timeline.chrome`: a reversible adapter over the workspace's stored
+//! `chrome.timeline` (v1–3's `workspace.chrome.timeline`). Each extension's
+//! calls are an owner-scoped contribution held here, in the window, and
+//! never written into the workspace: the workspace keeps what the person (or
+//! a v1–3 extension, through `workspace.mutate`) saved, and an extension's
+//! values show over it while that extension runs. Leaving (unload, a failed
+//! generation, a closed window) drops them, so nothing has to be put back.
+//!
+//! Readers see the effective workspace ([`Contributions::published`]): the
+//! stored one with the contributions over it, decoded by the one path that
+//! decodes stored workspace defaults (the timeline's metrics, layer numbers,
+//! type badges, toolbar density and surface order), legacy ranges, the
+//! 224-point gutter sentinel and the 5-point clip radius cap included.
+//!
+//! Per field the latest call wins; a contribution leaving shows the one
+//! under it, then the stored value. Partial calls add to what that owner set.
+use pm_kernel::Published;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 
-#[derive(Clone)]
-pub(crate) enum ChromeEdit {
-    /// Fields from `timeline_patch` an extension's generation set.
-    Set {
-        panel: String,
-        generation: u64,
-        patch: Value,
-    },
-    /// The extension (one generation of it, or all) left.
-    Forget {
-        panel: String,
-        generation: Option<u64>,
-    },
-}
-
-/// Per field (`timeline.rowHeight`, `timelineSurfaceOrder`): the value before
-/// any extension set it (`Null`: absent), then each owner's value in order.
-#[derive(Default, Clone)]
-pub(crate) struct ChromeStacks(BTreeMap<String, (Value, Vec<Owner>)>);
 /// An extension's panel, its generation and the value it set.
 type Owner = (String, u64, Value);
 
-impl ChromeStacks {
-    /// Applies `edit` to `workspace`; true when it changed.
-    pub(crate) fn apply(&mut self, workspace: &mut Value, edit: ChromeEdit) -> bool {
-        match edit {
-            ChromeEdit::Set {
-                panel,
-                generation,
-                patch,
-            } => {
-                let mut changed = false;
-                for (key, value) in patch.as_object().into_iter().flatten() {
-                    let mut fields = vec![format!("timeline.{key}")];
-                    // `surfaceOrder` also sets the sibling field v1–3 read.
-                    if key == "surfaceOrder" {
-                        fields.push("timelineSurfaceOrder".into());
-                    }
-                    for field in fields {
-                        let (_, owners) = self
-                            .0
-                            .entry(field.clone())
-                            .or_insert_with(|| (read(workspace, &field), vec![]));
-                        owners.retain(|(p, _, _)| *p != panel);
-                        owners.push((panel.clone(), generation, value.clone()));
-                        changed |= write(workspace, &field, value.clone());
-                    }
-                }
-                changed
+#[derive(Default)]
+struct State {
+    /// Moves on every change.
+    revision: u64,
+    /// Per field (`timeline.rowHeight`, `timelineSurfaceOrder`): its owners,
+    /// latest last.
+    fields: BTreeMap<String, Vec<Owner>>,
+    /// The last effective publication, by its source and revision.
+    cache: Option<(Arc<Published>, u64, Arc<Published>)>,
+}
+
+/// The window's `timeline.chrome` contributions.
+#[derive(Default)]
+pub struct Contributions(Mutex<State>);
+
+impl Contributions {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Fields from `timeline_patch` an extension's generation set; true when
+    /// what shows changed.
+    pub(crate) fn set(&self, panel: &str, generation: u64, patch: &Value) -> bool {
+        let mut state = self.state();
+        let before = state.fields.clone();
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            let mut fields = vec![format!("timeline.{key}")];
+            // `surfaceOrder` also sets the sibling field v1–3 read.
+            if key == "surfaceOrder" {
+                fields.push("timelineSurfaceOrder".into());
             }
-            ChromeEdit::Forget { panel, generation } => {
-                let leaving = |p: &str, g: u64| p == panel && generation.is_none_or(|n| n == g);
-                let mut changed = false;
-                self.0.retain(|field, (base, owners)| {
-                    let top = owners
-                        .last()
-                        .filter(|(p, g, _)| leaving(p, *g))
-                        .map(|(_, _, v)| v.clone());
-                    owners.retain(|(p, g, _)| !leaving(p, *g));
-                    // Only the shown value is put back, and only if nobody
-                    // changed the field after this extension set it.
-                    if let Some(top) = top
-                        && same(&read(workspace, field), &top)
-                    {
-                        let next = owners.last().map_or(base.clone(), |(_, _, v)| v.clone());
-                        changed |= write(workspace, field, next);
-                    }
-                    !owners.is_empty()
-                });
-                changed
+            for field in fields {
+                let owners = state.fields.entry(field).or_default();
+                owners.retain(|(p, _, _)| p != panel);
+                owners.push((panel.into(), generation, value.clone()));
             }
         }
+        let changed = state.fields != before;
+        state.revision += u64::from(changed);
+        changed
+    }
+    /// The extension (one generation of it, or all) left; true when what
+    /// shows changed.
+    pub(crate) fn forget(&self, panel: &str, generation: Option<u64>) -> bool {
+        let mut state = self.state();
+        let before = state.fields.len();
+        let mut changed = false;
+        state.fields.retain(|_, owners| {
+            let top = owners.last().cloned();
+            owners.retain(|(p, g, _)| !(p == panel && generation.is_none_or(|n| n == *g)));
+            changed |= owners.last() != top.as_ref();
+            !owners.is_empty()
+        });
+        changed |= state.fields.len() != before;
+        state.revision += u64::from(changed);
+        changed
+    }
+    /// What shows, per field, over the stored workspace.
+    fn shown(state: &State) -> impl Iterator<Item = (&str, &Value)> {
+        state
+            .fields
+            .iter()
+            .filter_map(|(field, owners)| Some((field.as_str(), &owners.last()?.2)))
+    }
+    /// `workspace` with the contributions over its `chrome`.
+    #[cfg(test)]
+    fn effective(&self, workspace: &pm_model::Value) -> pm_model::Value {
+        let state = self.state();
+        overlay(workspace, Self::shown(&state))
+    }
+    /// The publication readers see: `p` itself with no contribution, else a
+    /// copy whose workspace carries them (one copy per publication and
+    /// change, so readers comparing publications by identity stay cheap).
+    pub(crate) fn published(&self, p: Arc<Published>) -> Arc<Published> {
+        let mut state = self.state();
+        if state.fields.is_empty() {
+            return p;
+        }
+        if let Some((source, revision, out)) = &state.cache
+            && Arc::ptr_eq(source, &p)
+            && *revision == state.revision
+        {
+            return out.clone();
+        }
+        let mut out = (*p).clone();
+        out.workspace = overlay(&p.workspace, Self::shown(&state));
+        let out = Arc::new(out);
+        state.cache = Some((p, state.revision, out.clone()));
+        out
+    }
+    /// The fields each owner shows, for tests and the read path.
+    #[cfg(test)]
+    fn chrome(&self) -> Value {
+        let state = self.state();
+        let mut w = json!({});
+        for (field, value) in Self::shown(&state) {
+            write(&mut w, field, value.clone());
+        }
+        w["chrome"].clone()
     }
 }
 
-/// Equal as the workspace stores them: `340` and `340.0` are one number.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(a), Some(b)) => a == b,
-        _ => a == b,
+fn overlay<'a>(workspace: &pm_model::Value, shown: impl Iterator<Item = (&'a str, &'a Value)>) -> pm_model::Value {
+    let mut w = serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(workspace))
+        .unwrap_or(Value::Null);
+    for (field, value) in shown {
+        write(&mut w, field, value.clone());
     }
+    pm_model::json::parse(&w.to_string()).unwrap_or_else(|_| workspace.clone())
 }
 
-fn read(workspace: &Value, field: &str) -> Value {
-    let chrome = &workspace["chrome"];
-    match field.strip_prefix("timeline.") {
-        Some(key) => chrome["timeline"][key].clone(),
-        None => chrome[field].clone(),
-    }
-}
-
-/// Sets (or, with `Null`, removes) `field`; true when it changed.
-fn write(workspace: &mut Value, field: &str, value: Value) -> bool {
-    if same(&read(workspace, field), &value) {
-        return false;
-    }
+/// Sets `field` (`timeline.<key>` or a `chrome` sibling) in `workspace`.
+fn write(workspace: &mut Value, field: &str, value: Value) {
     if !workspace.is_object() {
         *workspace = json!({});
     }
@@ -121,311 +149,71 @@ fn write(workspace: &mut Value, field: &str, value: Value) -> bool {
         }
         None => (&mut workspace["chrome"], field),
     };
-    let map = parent.as_object_mut().expect("made an object above");
-    if value.is_null() {
-        map.remove(key);
-    } else {
-        map.insert(key.into(), value);
-    }
-    true
+    parent
+        .as_object_mut()
+        .expect("made an object above")
+        .insert(key.into(), value);
 }
-
-/// The worker that applies chrome edits for one window's project. It ends when
-/// the window's broker (the only sender) goes.
-pub(crate) fn spawn_writer(kernel: KernelHandle, project: String) -> Sender<ChromeEdit> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("pm-timeline-chrome".into())
-        .spawn(move || run(kernel, project, rx))
-        .expect("chrome writer thread");
-    tx
-}
-
-fn run(kernel: KernelHandle, project: String, rx: Receiver<ChromeEdit>) {
-    let call = |call: WorkspaceCall| -> Option<pm_model::Value> {
-        let ack = kernel
-            .call(&project, Request::new(Caller::native(), call))
-            .wait()?
-            .ok()?;
-        match ack.reply {
-            Reply::Workspace(w) => Some(w),
-            _ => None,
-        }
-    };
-    drive(&rx, &call);
-}
-
-/// Applies edits as they come: everything queued goes in one batch. A batch
-/// that kept losing its swap to other writers stays queued, with later edits
-/// joined to it, and is tried again shortly; each turn is bounded.
-fn drive(rx: &Receiver<ChromeEdit>, call: &dyn Fn(WorkspaceCall) -> Option<pm_model::Value>) {
-    let mut stacks = ChromeStacks::default();
-    let mut pending: Vec<ChromeEdit> = Vec::new();
-    loop {
-        let next = if pending.is_empty() {
-            match rx.recv() {
-                Ok(edit) => Some(edit),
-                Err(_) => return,
-            }
-        } else {
-            match rx.recv_timeout(RETRY) {
-                Ok(edit) => Some(edit),
-                Err(RecvTimeoutError::Timeout) => None,
-                // The window is closing with the batch unwritten: a few
-                // last tries while its project may still be open.
-                Err(RecvTimeoutError::Disconnected) => {
-                    for _ in 0..CLOSING_TURNS {
-                        if write_batch(&mut stacks, &pending, call) != Written::Lost {
-                            return;
-                        }
-                        std::thread::sleep(RETRY);
-                    }
-                    return;
-                }
-            }
-        };
-        pending.extend(next);
-        pending.extend(rx.try_iter());
-        if write_batch(&mut stacks, &pending, call) != Written::Lost {
-            pending.clear();
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Written {
-    /// Swapped in, or nothing to change.
-    Done,
-    /// The kernel couldn't answer (the project closed): nothing to keep.
-    Gone,
-    /// Another writer won every swap this turn: try again.
-    Lost,
-}
-
-/// Reads the workspace, applies `edits` and swaps the result in. Another
-/// writer (a v1–3 extension, the person, an agent) can land between the read
-/// and the write: the swap then changes nothing, and the batch applies again
-/// to what they left, up to `MAX_SWAPS` times a turn.
-fn write_batch(
-    stacks: &mut ChromeStacks,
-    edits: &[ChromeEdit],
-    call: &dyn Fn(WorkspaceCall) -> Option<pm_model::Value>,
-) -> Written {
-    let Some(mut current) = call(WorkspaceCall::Get) else {
-        return Written::Gone;
-    };
-    for _ in 0..MAX_SWAPS {
-        let Ok(mut workspace) =
-            serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&current))
-        else {
-            return Written::Gone;
-        };
-        let before = stacks.clone();
-        let mut changed = false;
-        for edit in edits {
-            changed |= stacks.apply(&mut workspace, edit.clone());
-        }
-        if !changed {
-            return Written::Done;
-        }
-        let Ok(next) = pm_model::json::parse(&workspace.to_string()) else {
-            *stacks = before;
-            return Written::Gone;
-        };
-        match call(WorkspaceCall::Replace {
-            expected: current,
-            next: next.clone(),
-        }) {
-            Some(now) if now == next => return Written::Done,
-            Some(now) => {
-                *stacks = before;
-                current = now;
-            }
-            None => {
-                *stacks = before;
-                return Written::Gone;
-            }
-        }
-    }
-    Written::Lost
-}
-/// Turns a closing window's worker still gives a lost batch.
-const CLOSING_TURNS: usize = 8;
-/// How soon a lost batch is tried again.
-const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
-/// A batch that keeps losing to other writers gives up after this many tries.
-const MAX_SWAPS: usize = 8;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn set(panel: &str, patch: Value) -> ChromeEdit {
-        ChromeEdit::Set {
-            panel: panel.into(),
-            generation: 1,
-            patch,
-        }
+    fn parse(v: Value) -> pm_model::Value {
+        pm_model::json::parse(&v.to_string()).unwrap()
     }
-    fn forget(panel: &str) -> ChromeEdit {
-        ChromeEdit::Forget {
-            panel: panel.into(),
-            generation: None,
-        }
-    }
-    #[test]
-    fn a_writer_between_the_read_and_the_write_is_kept() {
-        use std::cell::{Cell, RefCell};
-        let parse = |v: Value| pm_model::json::parse(&v.to_string()).unwrap();
-        let store = RefCell::new(parse(json!({"chrome":{"timeline":{"rowHeight":26}}})));
-        let raced = Cell::new(false);
-        let call = |call: WorkspaceCall| -> Option<pm_model::Value> {
-            let mut w = store.borrow_mut();
-            match call {
-                WorkspaceCall::Get => {}
-                WorkspaceCall::Replace { expected, next } => {
-                    // The first swap loses: a v1–3 extension wrote just
-                    // after the read.
-                    if !raced.replace(true) {
-                        *w = parse(
-                            json!({"chrome":{"timeline":{"rowHeight":26}},"docks":{"left":300}}),
-                        );
-                    }
-                    if *w == expected {
-                        *w = next;
-                    }
-                }
-                WorkspaceCall::Mutate { .. } => unreachable!(),
-            }
-            Some(w.clone())
-        };
-        let mut stacks = ChromeStacks::default();
-        write_batch(&mut stacks, &[set("a", json!({"gutterWidth":340}))], &call);
-        let now: Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&*store.borrow())).unwrap();
-        assert_eq!(
-            now,
-            json!({"chrome":{"timeline":{"rowHeight":26,"gutterWidth":340}},"docks":{"left":300}})
-        );
-        // The stacks counted the edit once: leaving puts back the original.
-        write_batch(&mut stacks, &[forget("a")], &call);
-        let now: Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&*store.borrow())).unwrap();
-        assert_eq!(
-            now,
-            json!({"chrome":{"timeline":{"rowHeight":26}},"docks":{"left":300}})
-        );
-    }
-    #[test]
-    fn a_batch_that_loses_every_swap_is_kept_and_lands_later() {
-        use std::cell::{Cell, RefCell};
-        let parse = |v: Value| pm_model::json::parse(&v.to_string()).unwrap();
-        let store = RefCell::new(parse(json!({"chrome":{"timeline":{"rowHeight":26}}})));
-        // Another writer wins the first 20 swaps (more than one turn's worth).
-        let losses = Cell::new(20);
-        let call = |call: WorkspaceCall| -> Option<pm_model::Value> {
-            let mut w = store.borrow_mut();
-            if let WorkspaceCall::Replace { expected, next } = call {
-                if losses.get() > 0 {
-                    losses.set(losses.get() - 1);
-                    let n = 20 - losses.get();
-                    *w = parse(json!({"chrome":{"timeline":{"rowHeight":26}},"other":n}));
-                } else if *w == expected {
-                    *w = next;
-                }
-            }
-            Some(w.clone())
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(set("a", json!({"gutterWidth":340}))).unwrap();
-        tx.send(forget("a")).unwrap();
-        tx.send(set("b", json!({"rowHeight":30}))).unwrap();
-        drop(tx);
-        drive(&rx, &call);
-        let now: Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&*store.borrow())).unwrap();
-        // Every edit landed (the Forget included) and the other writer's
-        // last value is kept.
-        assert_eq!(
-            now,
-            json!({"chrome":{"timeline":{"rowHeight":30}},"other":20})
-        );
+    fn wire(v: &pm_model::Value) -> Value {
+        serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap()
     }
     #[test]
     fn owners_stack_per_field_and_leave_in_any_order() {
-        let mut stacks = ChromeStacks::default();
-        let mut w = json!({"chrome":{"timeline":{"rowHeight":26}}});
-        // Patches carry floats; the kernel hands back integers.
-        stacks.apply(&mut w, set("a", json!({"rowHeight":40.0})));
-        w["chrome"]["timeline"]["rowHeight"] = json!(40);
-        stacks.apply(&mut w, set("b", json!({"gutterWidth":340,"rowHeight":30})));
+        let c = Contributions::default();
+        let stored = parse(json!({"chrome":{"timeline":{"rowHeight":26}},"docks":{"left":300}}));
+        assert!(c.set("a", 1, &json!({"rowHeight":40})));
+        assert!(c.set("b", 1, &json!({"gutterWidth":340,"rowHeight":30})));
         assert_eq!(
-            w["chrome"]["timeline"],
-            json!({"rowHeight":30,"gutterWidth":340})
+            wire(&c.effective(&stored)),
+            json!({"chrome":{"timeline":{"rowHeight":30,"gutterWidth":340}},"docks":{"left":300}})
         );
-        // A leaving under B keeps B's values; B leaving puts back the original,
-        // not A's removed row height.
-        stacks.apply(&mut w, forget("a"));
-        assert_eq!(
-            w["chrome"]["timeline"],
-            json!({"rowHeight":30,"gutterWidth":340})
-        );
-        stacks.apply(&mut w, forget("b"));
-        assert_eq!(w["chrome"]["timeline"], json!({"rowHeight":26}));
+        // A leaving under B keeps B's values; B leaving shows the stored
+        // value again, not A's.
+        c.forget("a", None);
+        assert_eq!(c.chrome(), json!({"timeline":{"rowHeight":30,"gutterWidth":340}}));
+        c.forget("b", None);
+        assert_eq!(wire(&c.effective(&stored)), wire(&stored));
         // On top, leaving shows the owner below.
-        stacks.apply(&mut w, set("a", json!({"rowHeight":40})));
-        stacks.apply(&mut w, set("b", json!({"rowHeight":30})));
-        stacks.apply(&mut w, forget("b"));
-        assert_eq!(w["chrome"]["timeline"]["rowHeight"], 40);
-        stacks.apply(&mut w, forget("a"));
-        assert_eq!(w["chrome"]["timeline"]["rowHeight"], 26);
-        assert!(stacks.0.is_empty());
+        c.set("a", 1, &json!({"rowHeight":40}));
+        c.set("b", 1, &json!({"rowHeight":30}));
+        c.forget("b", None);
+        assert_eq!(c.chrome()["timeline"]["rowHeight"], 40);
+        c.forget("a", None);
+        assert!(c.state().fields.is_empty());
     }
     #[test]
-    fn surface_order_puts_back_its_sibling_and_later_edits_are_kept() {
-        let mut stacks = ChromeStacks::default();
-        let mut w = json!({"chrome":{"timelineSurfaceOrder":"normal"},"other":1});
-        stacks.apply(
-            &mut w,
-            set("a", json!({"surfaceOrder":"reversed","keyframeSize":7.5})),
-        );
-        assert_eq!(w["chrome"]["timelineSurfaceOrder"], "reversed");
-        assert_eq!(w["chrome"]["timeline"]["surfaceOrder"], "reversed");
-        // Someone else changed the key size after A: A leaving keeps it.
-        w["chrome"]["timeline"]["keyframeSize"] = json!(10);
-        stacks.apply(&mut w, forget("a"));
-        assert_eq!(
-            w,
-            json!({"chrome":{"timelineSurfaceOrder":"normal","timeline":{"keyframeSize":10}},"other":1})
-        );
+    fn the_stored_workspace_is_never_written() {
+        let c = Contributions::default();
+        let stored = parse(json!({"chrome":{"timelineSurfaceOrder":"normal"}}));
+        c.set("a", 1, &json!({"surfaceOrder":"reversed","keyframeSize":7.5}));
+        let shown = wire(&c.effective(&stored));
+        assert_eq!(shown["chrome"]["timelineSurfaceOrder"], "reversed");
+        assert_eq!(shown["chrome"]["timeline"]["surfaceOrder"], "reversed");
+        // The person changes the stored key size meanwhile: it is theirs,
+        // and A's value shows over it only while A runs.
+        let stored = parse(json!({"chrome":{"timelineSurfaceOrder":"normal","timeline":{"keyframeSize":10}}}));
+        assert_eq!(wire(&c.effective(&stored))["chrome"]["timeline"]["keyframeSize"], 7.5);
+        c.forget("a", None);
+        assert_eq!(wire(&c.effective(&stored)), wire(&stored));
     }
     #[test]
-    fn a_failed_generation_leaves_without_taking_the_next_one() {
-        let mut stacks = ChromeStacks::default();
-        let mut w = json!(null);
-        stacks.apply(&mut w, set("a", json!({"rowHeight":40})));
-        stacks.apply(
-            &mut w,
-            ChromeEdit::Set {
-                panel: "a".into(),
-                generation: 2,
-                patch: json!({"rowHeight":44}),
-            },
-        );
-        stacks.apply(
-            &mut w,
-            ChromeEdit::Forget {
-                panel: "a".into(),
-                generation: Some(1),
-            },
-        );
-        assert_eq!(w["chrome"]["timeline"]["rowHeight"], 44);
-        stacks.apply(
-            &mut w,
-            ChromeEdit::Forget {
-                panel: "a".into(),
-                generation: Some(2),
-            },
-        );
-        assert_eq!(w["chrome"], json!({"timeline":{}}));
+    fn partial_calls_add_up_and_a_failed_generation_leaves_alone() {
+        let c = Contributions::default();
+        c.set("a", 1, &json!({"rowHeight":40}));
+        c.set("a", 1, &json!({"gutterWidth":300}));
+        assert_eq!(c.chrome(), json!({"timeline":{"rowHeight":40,"gutterWidth":300}}));
+        c.set("a", 2, &json!({"rowHeight":44}));
+        c.forget("a", Some(1));
+        assert_eq!(c.chrome(), json!({"timeline":{"rowHeight":44}}));
+        assert!(c.forget("a", Some(2)));
+        assert!(!c.forget("a", None), "nothing left to change");
+        assert!(!c.set("b", 1, &json!({})), "an empty call changes nothing");
     }
 }

@@ -248,6 +248,7 @@ type ThemeEntry = {
   title: string;
   tokens: Record<string, string | number>;
   controls?: unknown;
+  materials?: unknown;
   scopes?: unknown;
 };
 const themes = new Map<string, ThemeEntry>();
@@ -258,7 +259,7 @@ const publishThemes = () =>
   );
 const themeApi: Themes = {
   register(theme) {
-    const { id, title, tokens = {}, controls, scopes } = theme ?? ({} as never);
+    const { id, title, tokens = {}, controls, materials, scopes } = theme ?? ({} as never);
     if (typeof id !== "string" || !id || typeof title !== "string" || !title)
       throw new Error("A theme needs an id and a title");
     if (!tokens || typeof tokens !== "object" || Array.isArray(tokens))
@@ -267,6 +268,7 @@ const themeApi: Themes = {
     // the whole registration if one is invalid.
     const entry: ThemeEntry = { title, tokens: { ...tokens } };
     if (controls !== undefined) entry.controls = JSON.parse(JSON.stringify(controls));
+    if (materials !== undefined) entry.materials = JSON.parse(JSON.stringify(materials));
     if (scopes !== undefined) entry.scopes = JSON.parse(JSON.stringify(scopes));
     const previous = themes.get(id);
     themes.set(id, entry);

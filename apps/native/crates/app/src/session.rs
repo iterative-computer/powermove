@@ -333,6 +333,8 @@ pub struct Controller {
     pub notes: crate::notes_panel::State,
     pub safe_areas: bool,
     pub guides: bool,
+    /// The viewer scope's `materials.guides` both viewers draw with.
+    pub guide_look: pm_design::look::materials::Guides,
     /// What the viewer shows of the picture (display only).
     pub channels: pm_engine_service::Channels,
     /// The imported-model part a viewer double-click focused, `(layer,
@@ -1743,6 +1745,7 @@ impl Controller {
             notes: Default::default(),
             safe_areas: false,
             guides: false,
+            guide_look: Default::default(),
             channels: Default::default(),
             part_focus: None,
             rulers: false,

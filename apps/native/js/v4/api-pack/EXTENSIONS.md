@@ -209,7 +209,12 @@ the extension's contributions when its realm closes.
   the publish is refused. A paint under its floor draws the stock paint: 3:1
   against the panel for a control, 4.5:1 for the text on a selected row, none
   for a progress track; an unset or refused native knob is the system's own.
-  AppKit checkboxes keep the system's mark.
+  AppKit checkboxes keep the system's mark. `materials` sets drawn
+  surfaces, window-wide or in a scope: `playhead: { color, width, head }`
+  (the timeline's line and pin, paused and playing; the pin is also what a
+  press in the ruler grabs; a colour under 3:1 draws the stock one),
+  `strip: { radius }` (clip and layer strip corners) and
+  `guides: { color, safe }` (thirds and safe areas in both viewers).
   `themes.activate(id)` is a request: it shows the theme unless the person
   has chosen a look (the palette's Theme: …, View ▸ Reset Look to
   Powermove), and it acts once per published source, so asking again on
@@ -219,7 +224,9 @@ the extension's contributions when its realm closes.
   selection, what the window shows, the effective values per scope and
   diagnostics.
   Use `timeline.chrome({ rowHeight, gutterWidth, rulerHeight, keyframeSize, clipRadius, surfaceOrder })`
-  to adjust timeline appearance and `timeline.paint((clips) => shapes)` to
+  to adjust timeline appearance (it lasts while your extension runs and is
+  never saved into the workspace; the workspace's own values show again
+  when it stops) and `timeline.paint((clips) => shapes)` to
   draw clip decorations.
 
 The v4 broker accepts and discovers these contributions. A contribution
