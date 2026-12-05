@@ -86,7 +86,15 @@ pub(crate) fn on_the_persons_view(command: &str) -> bool {
 }
 /// App commands an in-app agent runs on its own: the parts of the app it
 /// owns outright (the keymap, as Settings › Shortcuts writes it).
-pub(crate) const AGENT_UI_COMMANDS: &[&str] = &["shortcuts"];
+pub(crate) const AGENT_UI_COMMANDS: &[&str] = &[
+    "shortcuts",
+    // The look and extension lifecycle (looks slice 2): the person's own
+    // controls, run for them on request; they touch no project.
+    "look.reset",
+    "look.choose",
+    "extension.undo",
+    "extension.setEnabled",
+];
 /// Where a session's `pm.state` is kept between sessions: its project and
 /// the in-app agent run it belongs to (none for an external client).
 fn state_key(project: &str, run: Option<&str>) -> String {

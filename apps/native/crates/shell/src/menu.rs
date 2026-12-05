@@ -636,6 +636,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 r_args("2D / 3D", "studio.view", json!(["look", "toggle"])),
                 Item::command("3D", "view3d", ""),
                 sep(),
+                // Suppresses every extension look, under any look (§5).
+                Item::command("Reset Look to Powermove", "look.reset", ""),
+                sep(),
                 Item::command("Show/Hide Sidebar", "toggleSidebar", ""),
                 Item::command("Show/Hide Inspector", "toggleInspector", ""),
                 sep(),

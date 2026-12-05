@@ -70,6 +70,10 @@ pub const SCRIPT_ALLOWED_COMMANDS: &[&str] = &[
     "footage.interpret",
     "color.importCdlFile",
     "color.exportCdlFile",
+    "look.reset",
+    "look.choose",
+    "extension.undo",
+    "extension.setEnabled",
 ];
 
 /// What each script-runnable command does, for a host with no window.
@@ -85,6 +89,10 @@ const SCRIPT_COMMAND_LABELS: &[(&str, &str, &str)] = &[
     ("footage.interpret", "Interpret Footage", "File"),
     ("color.importCdlFile", "Import CDL", "Color"),
     ("color.exportCdlFile", "Export CDL", "Color"),
+    ("look.reset", "Reset Look to Powermove", "View"),
+    ("look.choose", "Choose the Look", "View"),
+    ("extension.undo", "Undo Extension Change", "Extensions"),
+    ("extension.setEnabled", "Turn an Extension Off or On", "Extensions"),
 ];
 
 /// `list_commands` on a host with no window: the commands a script runs

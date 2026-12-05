@@ -533,16 +533,16 @@ pub(crate) fn show_page(page: &'static str, cx: &mut App) {
 #[::core::prelude::v1::test]
 fn settings_use_base_tokens_with_an_extension_theme_active() {
     use pm_design::{Accessibility, Scheme, Tokens};
-    pm_shell::theme::set(vec![("colors.accent".into(), 0x123456 as f64)]).unwrap();
+    let patch = vec![("colors.accent".into(), 0x123456 as f64)];
+    let look = pm_shell::theme::Look::new(patch.clone(), patch, Default::default()).unwrap();
     let accessibility = Accessibility {
         reduce_motion: true,
         ..Default::default()
     };
     for scheme in [Scheme::Dark, Scheme::Light] {
         let base = Tokens::new(scheme, accessibility);
-        let themed = pm_shell::theme::tokens(scheme, accessibility);
+        let themed = look.tokens(scheme, accessibility);
         assert_ne!(themed.colors.accent, base.colors.accent);
         assert_eq!(base_tokens(&themed), base);
     }
-    pm_shell::theme::clear();
 }

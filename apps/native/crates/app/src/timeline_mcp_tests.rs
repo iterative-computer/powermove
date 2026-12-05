@@ -565,7 +565,7 @@ fn stage_saved_workspace(cx: &mut TestAppContext, rig: Rig, saved: Value) -> Sta
     let published = rig.kernel.published(PROJECT).unwrap();
     let shell_tokens = tokens();
     let timeline_tokens =
-        crate::builtins::timeline_chrome(shell_tokens.clone(), &published.workspace, &Value::Null);
+        crate::builtins::timeline_chrome(shell_tokens.clone(), &published.workspace);
     let natives = Natives::default();
     let recorder = Rc::new(Recorder::default());
     recorder.runtime.replace(Some(rig.runtime.clone()));

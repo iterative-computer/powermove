@@ -2309,18 +2309,13 @@ impl Controller {
                 .then(|| self.native_timeline_body(bounds, cx))
                 .flatten();
         };
-        // The panel's own look: its `panel:<id>` scope over the window's.
+        // The panel's own look: its scopes (and a v1–3 theme's timeline
+        // surface) over the window's.
         let mut t = self.host.borrow().tokens.panel(id);
         if id == "timeline"
             && let Some(p) = &self.published
         {
-            let scheme = if t.scheme == pm_design::Scheme::Dark {
-                "dark"
-            } else {
-                "light"
-            };
-            let surface = self.extensions.v1_timeline[scheme].clone();
-            t = timeline_chrome(t, &p.workspace, &surface);
+            t = timeline_chrome(t, &p.workspace);
         }
         if let Some(publication) = self.builtins.pending.remove(id) {
             let (tokens, natives) = (t.clone(), self.builtins.natives.clone());
@@ -5922,29 +5917,7 @@ fn painter_answer(text: &str) -> Option<Value> {
 /// v1–3's timeline chrome (`workspace.chrome.timeline`, which extensions set
 /// through `workspace.mutate`) as the timeline's metrics, within v1's ranges:
 /// row height, layer column (gutter) width, ruler height and keyframe size.
-pub fn timeline_chrome(
-    mut t: pm_design::Tokens,
-    workspace: &pm_model::Value,
-    surface: &Value,
-) -> pm_design::Tokens {
-    // The theme's timeline surface (track, gutter, accent, text, line).
-    let colour = |key: &str| {
-        surface[key]
-            .as_u64()
-            .filter(|c| *c <= 0xFF_FFFF)
-            .map(|c| c as u32)
-    };
-    for (target, key) in [
-        (&mut t.colors.panel, "track"),
-        (&mut t.colors.panel_secondary, "gutter"),
-        (&mut t.colors.accent, "accent"),
-        (&mut t.colors.text, "text"),
-        (&mut t.colors.separator, "line"),
-    ] {
-        if let Some(c) = colour(key) {
-            *target = c;
-        }
-    }
+pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) -> pm_design::Tokens {
     let chrome = workspace
         .get("chrome")
         .and_then(|c| c.get("timeline"))

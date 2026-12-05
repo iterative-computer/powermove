@@ -5212,7 +5212,11 @@ pub struct Host {
     pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
     staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     /// Keeps web panels in sync with resolved appearance and accessibility.
-    pub native_style: Option<Rc<dyn Fn(&Tokens)>>,
+    /// Restyles the window's WebKit pages: the window's tokens and look
+    /// (both appearances come from the look).
+    pub native_style: Option<Rc<dyn Fn(&Tokens, &crate::theme::Look)>>,
+    /// The look the window shows (`Editor::apply_look`).
+    pub look: crate::theme::Look,
     /// Reports whether `native_present` has pending geometry/visibility work.
     pub native_pending: Option<Rc<dyn Fn() -> bool>>,
     /// Runs inside the composition transaction, with the window size.
@@ -5448,6 +5452,7 @@ impl Host {
             native_panel_fades: Rc::default(),
             staged_native_panels: RefCell::default(),
             native_style: None,
+            look: Default::default(),
             native_pending: None,
             native_present: None,
             native_accessibility: vec![],
@@ -7609,7 +7614,7 @@ impl Host {
     }
     pub fn update_tokens(&mut self, t: Tokens) {
         if let Some(update) = &self.native_style {
-            update(&t);
+            update(&t, &self.look);
         }
         appearance(&self.window, &t);
         ground(&self.window, &self.backdrop, &t);

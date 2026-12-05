@@ -476,9 +476,12 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
         }
         // `pm.ui.read("themes")`: this window's resolved look.
         "get_panel_state" if panel == "themes" => target.with(cx, |c, editor, _, cx| {
-            let e = editor.read(cx);
-            let mut read = c.read(cx).themes_read(&e.tokens);
-            read["window"] = json!({"id": e.window_id});
+            let (tokens, id) = {
+                let e = editor.read(cx);
+                (e.tokens.clone(), e.window_id)
+            };
+            let mut read = c.update(cx, |v, cx| v.themes_read(&tokens, cx));
+            read["window"] = json!({"id": id});
             Ok(read)
         }),
         // The scopes' numbers, counted on request: an agent judging a grade

@@ -288,7 +288,7 @@ fn workspace(cx: &mut TestAppContext) -> Result<Workspace, String> {
     let p = published(&rig.kernel);
     let shell_tokens = tokens();
     let timeline_tokens =
-        crate::builtins::timeline_chrome(shell_tokens.clone(), &p.workspace, &Value::Null);
+        crate::builtins::timeline_chrome(shell_tokens.clone(), &p.workspace);
     let natives = Natives::default();
     let recorder = Rc::new(Recorder::default());
     recorder.runtime.replace(Some(rig.runtime.clone()));

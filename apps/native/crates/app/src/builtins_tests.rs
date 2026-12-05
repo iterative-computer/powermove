@@ -165,7 +165,7 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
         r#"{"chrome":{"timeline":{"rowHeight":30,"gutterWidth":900,"rulerHeight":28,"keyframeSize":7.5,"clipRadius":9},"timelineSurfaceOrder":"normal"}}"#,
     )
     .unwrap();
-    let t = crate::builtins::timeline_chrome(base.clone(), &workspace, &serde_json::Value::Null);
+    let t = crate::builtins::timeline_chrome(base.clone(), &workspace);
     assert_eq!(t.metrics.track_row, 30.);
     assert_eq!(t.metrics.layer_column, 640., "v1's range");
     assert_eq!(
@@ -183,24 +183,32 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
             r#"{{"chrome":{{"timeline":{{"gutterWidth":{w}}}}}}}"#
         ))
         .unwrap();
-        crate::builtins::timeline_chrome(base.clone(), &ws, &serde_json::Value::Null)
+        crate::builtins::timeline_chrome(base.clone(), &ws)
             .metrics
             .layer_column
     };
     assert_eq!(gutter(224.), base.metrics.layer_column);
     assert_eq!(gutter(300.), 300.);
     let clips = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipRadius":2.5}}}"#).unwrap();
-    let t2 = crate::builtins::timeline_chrome(base.clone(), &clips, &serde_json::Value::Null);
+    let t2 = crate::builtins::timeline_chrome(base.clone(), &clips);
     assert_eq!(t2.metrics.clip_radius, 2.5);
-    let surface = serde_json::json!({"track":0x202020,"gutter":0x101010,"accent":0x123456});
-    let t = crate::builtins::timeline_chrome(base.clone(), &workspace, &surface);
+    // A v1–3 theme's timeline surface is the timeline panel's own values
+    // (`Look::from_compat`), under the workspace chrome.
+    let surface: pm_design::look::Scoped = [(
+        "timeline".to_owned(),
+        vec![("colors.panel".to_owned(), 0x202020 as f64), ("colors.panel_secondary".to_owned(), 0x101010 as f64),
+            ("colors.accent".to_owned(), 0x123456 as f64)],
+    )]
+    .into();
+    let themed = base.clone().with_scoped(std::sync::Arc::new(surface)).unwrap().panel("timeline");
+    let t = crate::builtins::timeline_chrome(themed.clone(), &workspace);
     assert_eq!(
         (t.colors.panel, t.colors.panel_secondary, t.colors.accent),
         (0x202020, 0x101010, 0x123456)
     );
     let reversed =
         pm_model::json::parse(r#"{"chrome":{"timelineSurfaceOrder":"reversed"}}"#).unwrap();
-    let t = crate::builtins::timeline_chrome(base.clone(), &reversed, &surface);
+    let t = crate::builtins::timeline_chrome(themed, &reversed);
     assert_eq!(
         (t.colors.panel, t.colors.panel_secondary),
         (0x101010, 0x202020)

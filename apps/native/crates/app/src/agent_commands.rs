@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// Commands only the agent runs (a person has the same through a key, a
 /// toggle or a sheet): id, label, menu, and its arguments.
-pub const AGENT: [(&str, &str, &str, &str); 10] = [
+pub const AGENT: [(&str, &str, &str, &str); 13] = [
     ("transport.play", "Play", "Playback", ""),
     ("transport.pause", "Pause", "Playback", ""),
     (
@@ -60,6 +60,24 @@ pub const AGENT: [(&str, &str, &str, &str); 10] = [
         "Export the Selected Layer's Color Wheels as a CDL",
         "Color",
         "[path of a new .cc or .cdl]",
+    ),
+    (
+        "look.choose",
+        "Choose the Look (as the person, when they ask)",
+        "View",
+        "[key from pm.ui.read(\"themes\").themes, or \"powermove\"]",
+    ),
+    (
+        "extension.undo",
+        "Undo Extension Change",
+        "Extensions",
+        "",
+    ),
+    (
+        "extension.setEnabled",
+        "Turn an Extension Off or On",
+        "Extensions",
+        "[extension id, on]",
     ),
 ];
 

@@ -84,6 +84,9 @@ pub struct Editor {
     pub layout: Layout,
     agent_build_slots: HashMap<String, (serde_json::Value, f32)>,
     pub tokens: Tokens,
+    /// The look this window shows (`Editor::apply_look`); its tokens are
+    /// rebuilt from it on every appearance or accessibility change.
+    pub look: crate::theme::Look,
     pub host: Option<Rc<RefCell<Host>>>,
     geometry: Geometry,
     dock_scroll: HashMap<String, f32>,
@@ -284,6 +287,7 @@ impl Editor {
             integration: None,
             layout,
             tokens,
+            look: crate::theme::app_look(),
             host,
             geometry: Geometry::default(),
             dock_scroll: HashMap::new(),
@@ -442,7 +446,7 @@ impl Editor {
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
-            let tokens = crate::theme::tokens(
+            let tokens = self.look.tokens(
                 match window.appearance() {
                     WindowAppearance::Dark | WindowAppearance::VibrantDark => {
                         pm_design::Scheme::Dark
@@ -476,30 +480,23 @@ impl Editor {
                 .set_document_metadata(title, subtitle, edited, path);
         }
     }
-    /// Applies a theme's `nativePatch` (`Tokens::apply_patch`) to every editor
-    /// window; it is re-applied on appearance and accessibility changes.
-    pub fn apply_theme(&mut self, patch: crate::theme::Patch, cx: &mut Context<Self>) {
-        self.apply_themes(patch.clone(), patch, Default::default(), cx);
-    }
-    /// A theme with its own dark and light patches and its control recipes
-    /// (`theme::set_look`).
-    pub fn apply_themes(
-        &mut self,
-        dark: crate::theme::Patch,
-        light: crate::theme::Patch,
-        recipes: std::sync::Arc<pm_design::look::Recipes>,
-        cx: &mut Context<Self>,
-    ) {
-        match crate::theme::set_look(dark, light, recipes) {
-            Ok(()) => self.rebuild_tokens(),
-            Err(e) => self.status = format!("The theme could not be applied: {}", e.0),
+    /// Shows `look` in this window (the app resolved its selection), in
+    /// both appearances. The same look again rebuilds nothing.
+    pub fn apply_look(&mut self, look: crate::theme::Look, cx: &mut Context<Self>) {
+        crate::theme::set_app_look(&look);
+        if look == self.look {
+            return;
         }
+        self.look = look;
+        self.rebuild_tokens();
         cx.notify();
     }
     fn rebuild_tokens(&mut self) {
-        self.tokens = crate::theme::tokens(self.tokens.scheme, crate::native::settings());
+        self.tokens = self.look.tokens(self.tokens.scheme, crate::native::settings());
         if let Some(h) = &self.host {
-            h.borrow_mut().update_tokens(self.tokens.clone());
+            let mut h = h.borrow_mut();
+            h.look = self.look.clone();
+            h.update_tokens(self.tokens.clone());
         }
     }
     pub fn bind_project(&mut self, project: String) {
@@ -1854,23 +1851,6 @@ impl Editor {
             "shellTabShown" => {}
             // AppKit may move the full-screen toolbar without a window resize.
             "shellFullscreenChanged" => {}
-            // A theme from the theme pipeline: args[0] is its JSON output.
-            "shellTheme" => {
-                let json = cmd.args.first().map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                });
-                match json.as_deref().map(crate::theme::parse) {
-                    Some(Ok(patch)) => self.apply_theme(patch, cx),
-                    Some(Err(e)) => {
-                        self.status = format!("The theme could not be applied: {}", e.0)
-                    }
-                    None => {
-                        crate::theme::clear();
-                        self.rebuild_tokens();
-                    }
-                }
-            }
             "layout:define" => self.define_workspace(&cmd.args),
             "settings" => crate::open_settings(cx),
             "newWindow" => crate::open_editor(cx),
