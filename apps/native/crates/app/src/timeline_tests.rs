@@ -6173,9 +6173,8 @@ fn overlap_timeline_time_follows_the_transport(cx: &mut TestAppContext) {
 }
 
 /// The native clock follows the transport's effective visibility within one
-/// generation: hidden (by its own style or the host hiding the header) it
-/// keeps no stale bounds, shown again it follows the transport, and with
-/// the transport removed there is no clock.
+/// generation: hidden, it keeps no stale bounds; shown again, it follows the
+/// transport; with the transport removed there is no clock.
 #[gpui::test]
 fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut TestAppContext) {
     use pm_builtins::Publication;
@@ -6216,16 +6215,20 @@ fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut T
     assert_eq!(clock(&mut stage), None, "hidden transport keeps no clock");
     publish(&mut stage, restyle(None));
     assert_eq!(clock(&mut stage), Some(shown), "shown again, at the transport");
-    // An extension hides the header the transport is in: the host draws none.
+    // An extension hides the panel's header (its composition tabs): the
+    // header's nodes count as hidden, the transport row is the body's.
     let header = |stage: &mut Stage, hidden| {
         let view = stage.view.clone();
         stage.vcx.update(|window, cx| view.update(cx, |v, cx| v.set_header_hidden(hidden, window, cx)));
         frame(stage);
+        let tabs = stage.view.read_with(&stage.vcx, |v, _| {
+            let id = v.prepared.semantics["timeline:tabs"];
+            (v.node_shown(id), v.node_shown(transport))
+        });
+        (tabs, clock(stage))
     };
-    header(&mut stage, true);
-    assert_eq!(clock(&mut stage), None, "a hidden header keeps no clock");
-    header(&mut stage, false);
-    assert_eq!(clock(&mut stage), Some(shown), "the header shown again");
+    assert_eq!(header(&mut stage, true), ((false, true), Some(shown)), "hidden header");
+    assert_eq!(header(&mut stage, false), ((true, true), Some(shown)), "header shown again");
     publish(&mut stage, Op::Remove { id: transport });
     assert_eq!(clock(&mut stage), None, "a removed transport keeps no clock");
 }

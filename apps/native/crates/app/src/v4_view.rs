@@ -2610,6 +2610,11 @@ impl SurfaceView {
             .find(|k| k.starts_with(prefix))
             .cloned()
     }
+    /// Whether node `id` and its ancestors are shown (the host's header too).
+    #[cfg(test)]
+    pub fn node_shown(&self, id: Id) -> bool {
+        !self.hidden.contains(&id)
+    }
     pub fn has_header(&self) -> bool {
         self.prepared.header.is_some()
     }
