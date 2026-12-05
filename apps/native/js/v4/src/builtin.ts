@@ -722,8 +722,18 @@ export interface Themes {
     title: string;
     tokens?: Record<string, string | number>;
     controls?: LookControls;
-    scopes?: Record<`panel:${string}`, { controls?: LookControls }>;
+    scopes?: Record<
+      | `panel:${string}`
+      | "timeline"
+      | "viewer"
+      | "inspector"
+      | "agentPanel"
+      | "panel",
+      { controls?: LookControls }
+    >;
   }): () => void;
+  /** Asks to show this extension's theme, unless the person has chosen a
+   * look; acts once per published source. `null` withdraws your request. */
   activate(id: string | null): void;
 }
 

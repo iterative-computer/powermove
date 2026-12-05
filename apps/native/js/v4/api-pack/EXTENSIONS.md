@@ -197,12 +197,21 @@ the extension's contributions when its realm closes.
   are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
   `"#rrggbb"` or numbers. `controls` restyles controls: today
   `controls: { checkbox: { ink, on: { ink } } }` (the checked box and the
-  unchecked outline; `"#rrggbb"` or a colour token). `scopes: { "panel:<id>":
-  { controls } }` restyles one panel; its fields beat the window's there,
-  state by state. An invalid recipe throws and the publish is refused; a
-  paint under 3:1 against the panel draws the stock ink. AppKit checkboxes
-  keep the system's mark. `pm.ui.read("themes")` returns the active theme,
-  the effective values per scope and diagnostics.
+  unchecked outline; `"#rrggbb"` or a colour token). `scopes` restyles a
+  surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
+  other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
+  fork keeps the built-in's id). A panel draws with the window's recipe, then
+  its surface's, then its own, state by state. An invalid recipe throws and
+  the publish is refused; a paint under 3:1 against the panel draws the stock
+  ink. AppKit checkboxes keep the system's mark.
+  `themes.activate(id)` is a request: it shows the theme unless the person
+  has chosen a look (the palette's Theme: …, View ▸ Reset Look to
+  Powermove), and it acts once per published source, so asking again on
+  every load changes nothing. The choice is saved and survives a restart.
+  `themes.activate(null)` withdraws only your own request. A v1–3 theme
+  shows only while nothing is selected. `pm.ui.read("themes")` returns the
+  selection, what the window shows, the effective values per scope and
+  diagnostics.
   Use `timeline.chrome({ rowHeight, gutterWidth, rulerHeight, keyframeSize, clipRadius, surfaceOrder })`
   to adjust timeline appearance and `timeline.paint((clips) => shapes)` to
   draw clip decorations.
