@@ -3184,18 +3184,20 @@ impl TimelineSurface {
             cx.notify();
         }
     }
+    /// The editor hears the drop once this surface's update ends: placing
+    /// the media reads the timeline (its Tracks run), and a read inside the
+    /// drop listener panicked into AppKit's mouse-up and aborted the app.
     fn drop_media(&mut self, what: Dropped, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.media_over = None;
         let (at, index, _, _, target_track) = self.media_slot(position);
-        self.delegate.drop_media(
-            MediaDrop {
-                at,
-                index,
-                target_track,
-                what,
-            },
-            cx,
-        );
+        let drop = MediaDrop {
+            at,
+            index,
+            target_track,
+            what,
+        };
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.drop_media(drop, cx));
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {

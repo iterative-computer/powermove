@@ -48,6 +48,9 @@ pub(crate) struct Recorder {
     pub effect_drops: RefCell<Vec<crate::timeline_surface::EffectDrop>>,
     /// Finder files and Project items dropped on the timeline.
     pub media_drops: RefCell<Vec<crate::timeline_surface::MediaDrop>>,
+    /// The surface, read on each drop as the editor reads it (its Tracks
+    /// run): a drop must reach the editor outside the surface's update.
+    pub surface: RefCell<Option<gpui::WeakEntity<TimelineSurface>>>,
 }
 pub(crate) struct Recording(pub Rc<Recorder>);
 impl Delegate for Recording {
@@ -112,7 +115,10 @@ impl Delegate for Recording {
     fn view_moved(&self, _: &mut App) {
         self.0.moved.set(self.0.moved.get() + 1);
     }
-    fn drop_media(&self, drop: crate::timeline_surface::MediaDrop, _: &mut App) {
+    fn drop_media(&self, drop: crate::timeline_surface::MediaDrop, cx: &mut App) {
+        if let Some(surface) = self.0.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
+            let _ = surface.read(cx).model();
+        }
         self.0.media_drops.borrow_mut().push(drop);
     }
     fn drop_effect(&self, drop: crate::timeline_surface::EffectDrop, _: &mut App) {
@@ -256,6 +262,7 @@ fn stage_opened(cx: &mut TestAppContext, rig: Rig, docked: bool) -> Stage {
         surface.set_outline_runtime(&rig.runtime);
         surface
     });
+    *recorder.surface.borrow_mut() = Some(surface.downgrade());
     natives
         .views
         .borrow_mut()
@@ -4124,6 +4131,33 @@ fn finder_files_dropped_on_the_tracks_reach_the_timeline(cx: &mut TestAppContext
         "{drops:?}"
     );
 }
+/// A Project panel item dragged onto the timeline and released (Preview
+/// 2.0.13 aborted here): the editor reads the timeline while it places the
+/// item (its Tracks run), so the drop must reach it outside the surface's
+/// own update ("cannot read TimelineSurface while it is already being
+/// updated" unwound into AppKit's mouse-up and aborted the app).
+#[gpui::test]
+fn a_project_item_dropped_on_the_timeline_reaches_the_editor(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let at = s.at(1, 1.0);
+    s.vcx.update(|_, cx| {
+        let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+        let view = cx.new(|_| drag.clone());
+        cx.start_drag(gpui::AnyDrag::new(drag, view));
+    });
+    s.vcx
+        .simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let drops = s.recorder.media_drops.borrow().clone();
+    assert_eq!(drops.len(), 1, "{drops:?}");
+    assert!(
+        matches!(drops[0].what, crate::timeline_surface::Dropped::ProjectItems),
+        "{drops:?}"
+    );
+}
 /// Cmd-Tab (the window stops being active) without moving the pointer
 /// clears the skimmer: the viewer returns to the playhead and Space plays
 /// from the playhead, not from a stale skimmer (review).
@@ -5758,7 +5792,19 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        // The locked layer it skipped shows the locked-layer popup (b21771b87
+        // replaced the "Locked layers were skipped." report with it).
+        if all {
+            assert!(
+                s.recorder.effects.borrow().iter().any(|e| matches!(
+                    e,
+                    HostEffect::LockedStrip { layer, message: Some(m), .. }
+                        if layer == "c" && m.contains("locked")
+                )),
+                "{:?}",
+                s.recorder.effects.borrow()
+            );
+        }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();
