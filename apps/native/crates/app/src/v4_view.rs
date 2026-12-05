@@ -1789,7 +1789,12 @@ impl SurfaceView {
                 Some((options, _, _)) => options.clone(),
                 None => control_options(kind, node),
             };
-            control.update(cx, |v, cx| v.update(&value, &options, view.disabled, cx));
+            let styles = self.table.tokens.look.styles;
+            control.update(cx, |v, cx| {
+                v.update(&value, &options, view.disabled, cx);
+                // A look change (a retheme) reaches the AppKit knobs.
+                v.apply_look(&styles);
+            });
             // A filter the panel's host applied shows even mid-typing.
             if let Some(revision) = node
                 .props
