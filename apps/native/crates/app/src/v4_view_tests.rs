@@ -150,7 +150,7 @@ pub(crate) fn bounds(vcx: &mut VisualTestContext, name: &str) -> Bounds<Pixels> 
     vcx.debug_bounds(Box::leak(name.to_owned().into_boxed_str()))
         .unwrap_or_else(|| panic!("{name} was not painted"))
 }
-fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> Vec<Op> {
+pub(crate) fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> Vec<Op> {
     vec![
         Op::Create {
             id,
@@ -183,7 +183,7 @@ fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> 
     ]
 }
 /// Host-only publication: exercises delivery without a panel's JS opinion.
-fn synthetic(_: &Rig, ops: Vec<Op>) -> Publication {
+pub(crate) fn synthetic(_: &Rig, ops: Vec<Op>) -> Publication {
     let mut surface = Surface::default();
     surface
         .apply(Commit {

@@ -632,6 +632,77 @@ fn capture_track_disclosure() {
 }
 
 /// The panel on solid `colors.panel`, as Reduce Transparency shows it.
+/// Looks slice 1, the V4 host: the drawn check (a panel with no AppKit slot)
+/// paints the look's checkbox ink, the stock look and an empty recipe paint
+/// the same pixels as main, another panel's scope paints nothing here, and a
+/// recipe-only change (tokens otherwise equal) paints again. Both
+/// appearances. `PM_LOOK_CAPTURE=<dir>` keeps the pictures.
+#[test]
+fn a_checkbox_recipe_reaches_the_drawn_v4_check() {
+    use crate::v4_view_tests::{node_ops, synthetic};
+    use pm_design::look::Recipes;
+    use serde_json::json;
+    let dir = std::env::var("PM_LOOK_CAPTURE").ok();
+    let r = rig("inspector", 1);
+    let _ = publication(&r);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":160,"height":48,"display":"flex","flexDirection":"row","gap":12,"padding":12}}), &[]);
+    ops.extend(node_ops(2, 1, "button", json!({"id":"on","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":true,"label":"On","value":true}), &[]));
+    ops.extend(node_ops(3, 1, "button", json!({"id":"off","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":false,"label":"Off","value":false}), &[]));
+    let mut first = synthetic(&r, ops);
+    first.panel = "inspector".into();
+    let look = |theme: serde_json::Value| Arc::new(Recipes::parse(&theme).unwrap());
+    let shot = |tokens: Tokens| -> image::RgbaImage {
+        let runtime = r.runtime.clone();
+        let first = first.clone();
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load).with_automatic_optical_sizing()),
+            Arc::new(()),
+            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        );
+        let fill = tokens.colors.panel;
+        let window = cx
+            .open_window(size(px(160.), px(48.)), |window, cx| {
+                let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens, Natives::default(), window, cx));
+                cx.new(|_| Frame { view, fill, timecode: None })
+            })
+            .unwrap();
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let has = |image: &image::RgbaImage, f: &dyn Fn(u8, u8, u8) -> bool| image.pixels().any(|p| f(p[0], p[1], p[2]));
+    for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
+        objc2::rc::autoreleasepool(|_| {
+            let stock = Tokens::new(scheme, Accessibility::default());
+            let with = |theme| stock.clone().with_recipes(look(theme)).panel("inspector");
+            let base = shot(stock.panel("inspector"));
+            let empty = shot(with(json!({"controls":{}})));
+            let red = shot(with(json!({"controls":{"checkbox":{"ink":"#ff3b30"}}})));
+            let elsewhere = shot(with(json!({"scopes":{"panel:mixer":{"controls":{"checkbox":{"ink":"#ff3b30"}}}}})));
+            let blue = shot(with(json!({"controls":{"checkbox":{"ink":"#ff3b30"}},
+                "scopes":{"panel:inspector":{"controls":{"checkbox":{"ink":"#0a84ff"}}}}})));
+            if let Some(dir) = &dir {
+                std::fs::create_dir_all(dir).unwrap();
+                for (n, i) in [("stock", &base), ("red", &red), ("elsewhere", &elsewhere), ("scoped-blue", &blue)] {
+                    i.save(format!("{dir}/v4-check-{n}-{name}.png")).unwrap();
+                }
+            }
+            let redish = |r: u8, g: u8, b: u8| r > 200 && g < 110 && b < 110;
+            let blueish = |r: u8, g: u8, b: u8| b > 200 && r < 80 && g > 90;
+            assert!(!has(&base, &redish) && !has(&base, &blueish), "{name}: stock draws no recipe ink");
+            assert_eq!(base.as_raw(), empty.as_raw(), "{name}: an empty recipe is stock, pixel for pixel");
+            assert_eq!(base.as_raw(), elsewhere.as_raw(), "{name}: another panel's scope paints nothing here");
+            assert!(has(&red, &redish), "{name}: the window-wide ink reaches the drawn check");
+            assert!(has(&blue, &blueish) && !has(&blue, &redish), "{name}: the panel's scope beats the window's");
+            // Only the checks change.
+            let changed = base.pixels().zip(red.pixels()).filter(|(a, b)| a != b).count();
+            assert!(changed > 0 && changed < (base.width() * base.height() / 3) as usize, "{name}: {changed} pixels changed");
+        });
+    }
+}
+
 struct Frame {
     view: gpui::Entity<SurfaceView>,
     fill: u32,
