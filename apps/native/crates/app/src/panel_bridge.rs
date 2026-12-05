@@ -474,6 +474,13 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
                     "layout":live_layout(editor, cx)}))
             })
         }
+        // `pm.ui.read("themes")`: this window's resolved look.
+        "get_panel_state" if panel == "themes" => target.with(cx, |c, editor, _, cx| {
+            let e = editor.read(cx);
+            let mut read = c.read(cx).themes_read(&e.tokens);
+            read["window"] = json!({"id": e.window_id});
+            Ok(read)
+        }),
         // The scopes' numbers, counted on request: an agent judging a grade
         // does not depend on which panels a person has open.
         "get_panel_state" if panel == "scopes" => {

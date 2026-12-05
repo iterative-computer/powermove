@@ -1953,7 +1953,8 @@ impl Builtins {
     /// Every extension command in this window when they changed since `seen`:
     /// `(revision, [{panel, id, title, key}])`.
     /// Themes v4 extensions offer, when they changed since `seen`: each
-    /// `{panel, id, title, tokens}`.
+    /// `{panel, id, title, tokens}`, with `controls` and `scopes` when the
+    /// theme carries control recipes.
     pub fn themes_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         let themes = self.broker.themes.shared();
         (themes.0 != seen).then(|| {
@@ -3712,6 +3713,17 @@ impl EngineProxy for Broker {
                 });
                 if !valid {
                     return Err(Error::Invalid("themes need an id, a title and tokens"));
+                }
+                // Control recipes (`controls`, `scopes`) are validated here, for
+                // every load path: a bad recipe refuses the registration, so
+                // the publish check refuses the extension before it goes live.
+                for theme in input.as_array().into_iter().flatten() {
+                    if let Err(error) = pm_design::look::Recipes::parse(theme) {
+                        return Err(Error::Host(format!(
+                            "Theme {}: {error}",
+                            theme["id"].as_str().unwrap_or_default()
+                        )));
+                    }
                 }
                 let mut themes = self.themes.shared();
                 themes.0 += 1;

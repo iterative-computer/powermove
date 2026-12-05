@@ -193,7 +193,16 @@ the extension's contributions when its realm closes.
   draws over the composition. `frame` contains `x`, `y`, `width`, `height`,
   and `scale`. Set `interactive` to receive pointer events.
 - **Themes and timeline**. Use `themes.register({ id, title, tokens })` to
-  register a theme and `themes.activate(id | null)` to select it.
+  register a theme and `themes.activate(id | null)` to select it. Token keys
+  are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
+  `"#rrggbb"` or numbers. `controls` restyles controls: today
+  `controls: { checkbox: { ink, on: { ink } } }` (the checked box and the
+  unchecked outline; `"#rrggbb"` or a colour token). `scopes: { "panel:<id>":
+  { controls } }` restyles one panel; its fields beat the window's there,
+  state by state. An invalid recipe throws and the publish is refused; a
+  paint under 3:1 against the panel draws the stock ink. AppKit checkboxes
+  keep the system's mark. `pm.ui.read("themes")` returns the active theme,
+  the effective values per scope and diagnostics.
   Use `timeline.chrome({ rowHeight, gutterWidth, rulerHeight, keyframeSize, clipRadius, surfaceOrder })`
   to adjust timeline appearance and `timeline.paint((clips) => shapes)` to
   draw clip decorations.

@@ -834,7 +834,8 @@ fn render(
     window: &mut Window,
     cx: &mut Context<Controller>,
 ) -> AnyElement {
-    let t = v.host.borrow().tokens.clone();
+    // The panel's own look: its `panel:mixer` scope over the window's.
+    let t = v.host.borrow().tokens.panel("mixer");
     v.mixer.painted = Some(Instant::now());
     v.mixer.drawn = v
         .published

@@ -422,7 +422,7 @@
     menus: "menuBar.contribute(menu, items), menus.contribute(location, ctx => items) for panel, layer, timeline, viewer, assets, inspector, effects, home, toolbar and statusBar context menus",
     toolbar: "toolbar.contribute({ id, label, icon, zone, onClick }) adds a button; toolbar.modify(target, patch) restyles title|tools|add|tasks|agent|export|panelLibrary; toolbar.contributeAddItem adds to +; slots toolbar.leading|center|trailing",
     statusBar: "statusBar.contribute({ id, side, text, onClick }), statusBar.modify(state|offline|dimensions|workspace, patch), slots statusBar.left|center|right",
-    themes: "themes.register({ id, title, tokens }) and themes.activate(id) restyle the whole window (tokens are the --pm-* custom properties); timeline.chrome for timeline geometry",
+    themes: "themes.register({ id, title, tokens, controls, scopes }) and themes.activate(id) restyle the whole window: tokens are pm-design field names (\"colors.accent\": \"#rrggbb\", \"metrics.gap\": 8); controls.checkbox.ink (and on.ink) restyles drawn checkboxes; scopes[\"panel:<id>\"].controls restyles one panel. pm.ui.read(\"themes\") returns effective values and diagnostics; timeline.chrome for timeline geometry",
     settings: "none: Settings is reserved for Powermove",
     extensions: "pm.extensions.fork / rebase / publish, pm.extensions.store.*",
   };
@@ -9779,11 +9779,18 @@
             case "commands":
             case "menus": return { commands: uiCommands(call).map((c) => ({ id: c.command, title: c.label ?? c.command, menu: c.menu ?? "", keys: c.keys ?? [], enabled: c.enabled !== false, checked: !!c.checked, args: c.args ?? [] })), extend: UI_EXTEND[id] };
             case "settings": return { settings: uiCall({ op: "settings" }), note: "Settings is the person's; the keymap is its writable part (pm.ui.bind). Credentials are left out." };
-            case "toolbar":
-            case "statusBar":
             case "themes": {
+              // The selected window's look: the active theme, effective control
+              // values per scope (window and each panel:<id> a recipe names)
+              // and why a recipe paint is not drawn.
               const settings = uiCall({ op: "settings" });
-              return { surface: id, extend: UI_EXTEND[id], ...(id === "themes" ? { themeMode: settings.themeMode ?? null } : {}),
+              const look = await call("get_panel_state", { panelId: "themes" });
+              return { surface: id, extend: UI_EXTEND[id], themeMode: settings.themeMode ?? null, ...look,
+                note: "Themes live in the extensions that register them: edit their source in the staging folder and publish_extensions; Undo Extension Change reverts." };
+            }
+            case "toolbar":
+            case "statusBar": {
+              return { surface: id, extend: UI_EXTEND[id],
                 note: "Contributions live in the extensions that add them: list them with pm.ui.read(\"extensions\") and edit their source in the staging folder." };
             }
             case "extensions": return { installed: call("store_library", {}), forkable: UI_FORKS, note: "Fork a built-in with pm.extensions.fork({ id }), edit it in the staging folder, publish with pm.extensions.publish; delete the folder and publish it as removed to roll back." };

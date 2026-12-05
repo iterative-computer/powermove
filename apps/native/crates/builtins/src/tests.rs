@@ -3373,6 +3373,68 @@ fn an_extension_offers_a_theme_the_window_can_apply() {
     panels.close();
     actor.shutdown();
 }
+/// A theme's control recipes ride with it to the window; an invalid one
+/// refuses the registration (the publish check's activation fails) and
+/// leaves what was registered as it was.
+#[test]
+fn a_theme_carries_control_recipes_and_an_invalid_one_registers_nothing() {
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = |recipe: &str| {
+        json!({
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": format!("import {{ jsx }} from 'powermove/jsx-runtime';
+                    export function activate({{ themes }}) {{
+                        themes.register({{ id: 'ink', title: 'Ink', {recipe} }});
+                        themes.activate('ink');
+                    }}
+                    export function view() {{ return jsx('text', {{ children: 'Themed' }}); }}")
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+            }
+        })
+    };
+    finish(
+        panels
+            .mount_extension(
+                "synthetic-look",
+                &graph("controls: { checkbox: { ink: '#ff3b30' } }, scopes: { 'panel:inspector': { controls: { checkbox: { on: { ink: 'colors.accent' } } } } }"),
+                None,
+            )
+            .unwrap(),
+    );
+    assert!(panels.take_errors().is_empty());
+    let (revision, list) = panels.themes_since(0).expect("registered");
+    assert_eq!(
+        list,
+        vec![json!({"panel":"synthetic-look","id":"ink","title":"Ink","tokens":{},
+            "controls":{"checkbox":{"ink":"#ff3b30"}},
+            "scopes":{"panel:inspector":{"controls":{"checkbox":{"on":{"ink":"colors.accent"}}}}}})]
+    );
+    let bad = panels.mount_extension("synthetic-bad", &graph("controls: { checkbox: { fill: '#ff3b30' } }"), None);
+    let failed = match bad {
+        Err(error) => error.to_string(),
+        Ok(ticket) => {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let result = loop {
+                if let Some(result) = ticket.try_take() {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "v4 ticket timed out");
+                thread::sleep(Duration::from_millis(1));
+            };
+            result.err().map(|e| e.to_string()).unwrap_or_else(|| panels.take_errors().join("\n"))
+        }
+    };
+    assert!(failed.contains("checkbox.fill"), "{failed}");
+    // Nothing of the bad theme registered; the good one is untouched.
+    assert!(panels.themes_since(revision).map_or(true, |(_, l)| l.len() == 1 && l[0]["id"] == "ink"));
+    panels.close();
+    actor.shutdown();
+}
 #[test]
 fn an_extension_adds_items_to_a_panel_context_menu() {
     let actor = actor();

@@ -489,10 +489,13 @@ impl Kit {
         )
     }
     /// A checkbox (16 pt, 4 pt corner) or, with `round`, a radio button. On
-    /// is a `text` ink fill with the mark in the panel colour.
+    /// is a fill in the check's ink with the mark in the panel colour; off
+    /// is a wash and a ring of the same ink. The ink is the look's
+    /// (`controls.checkbox.ink`), `text` in the stock look.
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let c = &t.colors;
+        let check = t.look.styles.checkbox.ink(on, c.text);
         let size = 16.;
         let d = div()
             .id(id)
@@ -509,7 +512,7 @@ impl Kit {
             })
             .aria_toggled(if on { Toggled::True } else { Toggled::False });
         let d = if on {
-            d.bg(rgb(c.text)).child(if round {
+            d.bg(rgb(check)).child(if round {
                 div()
                     .size(px(6.))
                     .rounded_full()
@@ -519,9 +522,9 @@ impl Kit {
                 self.symbol("checkmark", 10., Weight::Semibold, c.panel)
             })
         } else {
-            d.bg(ink(c.text, t.translucency.hover))
+            d.bg(ink(check, t.translucency.hover))
                 .shadow(vec![BoxShadow {
-                    color: ink(c.text, 0.28).into(),
+                    color: ink(check, 0.28).into(),
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(0.5),

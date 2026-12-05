@@ -6867,6 +6867,8 @@ impl SurfaceView {
             );
         }
         match &node.kit {
+            // The drawn check (no AppKit slot): the look's checkbox ink,
+            // `secondary` in the stock look; the mark is cut out of the box.
             Kit::Check(on) => {
                 element = element.child(pm_shell::symbol::symbol(
                     if *on {
@@ -6876,7 +6878,7 @@ impl SurfaceView {
                     },
                     t.metrics.symbol_panel,
                     pm_shell::symbol::Weight::Regular,
-                    t.colors.secondary,
+                    t.look.styles.checkbox.ink(*on, t.colors.secondary),
                     window,
                 ));
             }

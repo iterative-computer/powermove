@@ -154,8 +154,13 @@ thread_local! {
 }
 /// A document, its revision and a resource generation.
 type AwaitKey = (u64, u64, u64);
-/// A theme's patches for dark and for light windows.
-type Patches = (pm_shell::theme::Patch, pm_shell::theme::Patch);
+/// A theme's patches for dark and for light windows, and its control
+/// recipes (`pm_design::look`; none for a v1–3 theme).
+type Patches = (
+    pm_shell::theme::Patch,
+    pm_shell::theme::Patch,
+    std::sync::Arc<pm_design::look::Recipes>,
+);
 /// Page messages enter here on AppKit's main thread, so this only enqueues.
 struct PageEvents {
     host: Arc<Mutex<Option<std::sync::mpsc::Sender<Value>>>>,
@@ -1920,7 +1925,9 @@ impl Controller {
         } else {
             &theme["dark"]
         };
-        match theme_patch(&theme["dark"]).and_then(|dark| Ok((dark, theme_patch(light)?))) {
+        match theme_patch(&theme["dark"])
+            .and_then(|dark| Ok((dark, theme_patch(light)?, Default::default())))
+        {
             Ok(patches) => {
                 V1_THEME.with(|t| *t.borrow_mut() = Some((key, patches.clone())));
                 ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
@@ -2176,16 +2183,16 @@ impl Controller {
         }
         if let Some(target) = cmd.name.strip_prefix(V4_THEME) {
             let chosen = (target != "default").then(|| target.to_owned());
-            let tokens = chosen.as_deref().and_then(|key| self.v4_theme(key));
-            match (chosen, tokens) {
+            let theme = chosen.as_deref().and_then(|key| self.v4_theme(key));
+            match (chosen, theme) {
                 (None, _) => {
                     ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
                     apply_theme(base_look(), cx);
                 }
-                (Some(key), Some(tokens)) => match theme_patch(&tokens) {
-                    Ok(patch) => {
+                (Some(key), Some(theme)) => match v4_patches(&theme) {
+                    Ok(patches) => {
                         ACTIVE_THEME.with(|a| *a.borrow_mut() = Some(key));
-                        apply_theme((patch.clone(), patch), cx);
+                        apply_theme(patches, cx);
                     }
                     Err(message) => self.errors.borrow_mut().tell("Theme", &message),
                 },
@@ -2350,7 +2357,51 @@ impl Controller {
                     t["id"].as_str().unwrap_or_default()
                 ) == key
             })
-            .map(|t| t["tokens"].clone())
+            .cloned()
+    }
+    /// `pm.ui.read("themes")` for the window drawing with `tokens`: the
+    /// active theme, the registered ones, the effective control values in
+    /// the window and in every panel a recipe scopes, and diagnostics.
+    pub(crate) fn themes_read(&self, tokens: &pm_design::Tokens) -> Value {
+        let recipes = tokens.look.recipes();
+        let hex = |c: u32| format!("#{c:06x}");
+        let effective = |t: &pm_design::Tokens, panel: Option<&str>| {
+            let c = t.look.styles.checkbox;
+            let state = |on: bool| {
+                json!({"kit": hex(c.ink(on, t.colors.text)), "v4": hex(c.ink(on, t.colors.secondary)),
+                    "source": if c.styled(on) { "recipe" } else { "stock" }})
+            };
+            json!({"checkbox": {"ink": state(false), "on": {"ink": state(true)}},
+                "recipe": recipes.recipe_json(panel)})
+        };
+        let scopes: serde_json::Map<String, Value> = recipes
+            .panels()
+            .map(|p| (format!("{}{p}", pm_design::look::PANEL_SCOPE), effective(&tokens.panel(p), Some(p))))
+            .collect();
+        let diagnostics: Vec<Value> = std::iter::once(None)
+            .chain(recipes.panels().map(Some))
+            .flat_map(|p| {
+                recipes.diagnostics(p, tokens).into_iter().map(move |d| {
+                    json!({"scope": p.map_or("window".to_owned(), |p| format!("panel:{p}")), "message": d})
+                })
+            })
+            .collect();
+        let active = active_v4_theme();
+        json!({
+            "panelId": "themes",
+            "appearance": if tokens.scheme == pm_design::Scheme::Dark { "dark" } else { "light" },
+            "active": active,
+            "themes": self.extensions.v4_themes.iter().map(|t| json!({
+                "extension": t["panel"], "id": t["id"], "title": t["title"],
+                "key": format!("{}:{}", t["panel"].as_str().unwrap_or_default(), t["id"].as_str().unwrap_or_default()),
+                "controls": t.get("controls").cloned().unwrap_or(Value::Null),
+                "scopes": t.get("scopes").cloned().unwrap_or(Value::Null),
+            })).collect::<Vec<_>>(),
+            "controls": effective(tokens, None),
+            "scopes": scopes,
+            "diagnostics": diagnostics,
+            "hosts": "kit: the GPUI kit checkbox (Audio Fixes); v4: V4's drawn check (a panel with no AppKit slot). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark.",
+        })
     }
     /// Themes v4 extensions offer go into the palette ("Theme: <title>"). The
     /// chosen one follows its extension: a reload restyles, a removal resets.
@@ -2404,8 +2455,8 @@ impl Controller {
             }
         }
         if let Some(active) = ACTIVE_THEME.with(|a| a.borrow().clone()) {
-            match self.v4_theme(&active).map(|tokens| theme_patch(&tokens)) {
-                Some(Ok(patch)) => apply_theme((patch.clone(), patch), cx),
+            match self.v4_theme(&active).map(|theme| v4_patches(&theme)) {
+                Some(Ok(patches)) => apply_theme(patches, cx),
                 Some(Err(message)) => self.errors.borrow_mut().tell("Theme", &message),
                 None => {
                     ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
@@ -3659,16 +3710,29 @@ fn theme_patch(tokens: &Value) -> Result<pm_shell::theme::Patch, String> {
         })
         .collect()
 }
-/// Restyles every window with a dark and a light patch (empty: the built-in
-/// look), after the current update so each window's editor updates in turn.
-fn apply_theme((dark, light): Patches, cx: &mut App) {
+/// A v4 theme as the shell applies it: its tokens for both appearances and
+/// its control recipes. The broker validated the recipes at registration.
+fn v4_patches(theme: &Value) -> Result<Patches, String> {
+    let patch = theme_patch(&theme["tokens"])?;
+    let recipes = pm_design::look::Recipes::parse(theme)?;
+    Ok((patch.clone(), patch, std::sync::Arc::new(recipes)))
+}
+/// The v4 theme the person chose (`panel:id`), if any.
+pub(crate) fn active_v4_theme() -> Option<String> {
+    ACTIVE_THEME.with(|a| a.borrow().clone())
+}
+/// Restyles every window with a dark and a light patch and the recipes
+/// (empty: the built-in look), after the current update so each window's
+/// editor updates in turn. Panels whose tokens changed (a recipe-only change
+/// included) retheme on their next draw.
+fn apply_theme((dark, light, recipes): Patches, cx: &mut App) {
     cx.defer(move |cx| {
         for window in cx.windows() {
             let Some(editor) = window.downcast::<pm_shell::view::Editor>() else {
                 continue;
             };
-            let (dark, light) = (dark.clone(), light.clone());
-            let _ = editor.update(cx, |e, _, cx| e.apply_themes(dark, light, cx));
+            let (dark, light, recipes) = (dark.clone(), light.clone(), recipes.clone());
+            let _ = editor.update(cx, |e, _, cx| e.apply_themes(dark, light, recipes, cx));
         }
     });
 }

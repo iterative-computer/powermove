@@ -704,11 +704,25 @@ export type MenuContribution =
       submenu?: MenuContribution[];
     };
 
+/** A colour in a control recipe: `"#rrggbb"` or a colour token (`"colors.accent"`). */
+export type LookPaint = `#${string}` | `colors.${string}`;
+/** Control recipes a theme restyles. Slice 1 reaches the checkbox's ink: the
+ * checked box and the unchecked box's outline, in the GPUI kit and V4's drawn
+ * check alike (an AppKit checkbox keeps the system's mark). */
+export interface LookControls {
+  checkbox?: { ink?: LookPaint; on?: { ink?: LookPaint } };
+}
 export interface Themes {
+  /** Registers a theme. `controls` restyle controls window-wide and
+   * `scopes["panel:<id>"].controls` inside one panel; a scope's field beats
+   * the window's in that panel, state by state. An invalid recipe throws and
+   * nothing registers. */
   register(theme: {
     id: string;
     title: string;
-    tokens: Record<string, string | number>;
+    tokens?: Record<string, string | number>;
+    controls?: LookControls;
+    scopes?: Record<`panel:${string}`, { controls?: LookControls }>;
   }): () => void;
   activate(id: string | null): void;
 }

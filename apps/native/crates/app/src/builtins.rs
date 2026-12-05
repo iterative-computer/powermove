@@ -2309,7 +2309,8 @@ impl Controller {
                 .then(|| self.native_timeline_body(bounds, cx))
                 .flatten();
         };
-        let mut t = self.host.borrow().tokens.clone();
+        // The panel's own look: its `panel:<id>` scope over the window's.
+        let mut t = self.host.borrow().tokens.panel(id);
         if id == "timeline"
             && let Some(p) = &self.published
         {
