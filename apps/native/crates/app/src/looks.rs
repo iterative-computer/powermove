@@ -73,3 +73,67 @@ pub(crate) fn update(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_kernel::{KernelActor, KernelConfig};
+
+    /// Waits for the kernel to hold `key` as `want` (writes are queued).
+    fn settled(kernel: &KernelHandle, key: &str, want: Option<Value>) {
+        for _ in 0..200 {
+            if setting(kernel, key) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{key} never became {want:?}: {:?}", setting(kernel, key));
+    }
+    /// A relaunch reads the selection from the settings again.
+    fn relaunch(cx: &mut App) {
+        cx.remove_global::<Looks>();
+    }
+
+    /// The selection is the app preference: written through to
+    /// `activeTheme`/`themeRequests` on every change and read back after a
+    /// relaunch, where the extension asking again (same source) changes
+    /// nothing, a person's Reset included.
+    #[gpui::test]
+    fn the_selection_is_saved_and_read_back_after_a_relaunch(cx: &mut gpui::TestAppContext) {
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        cx.update(|cx| {
+            assert_eq!(selection(&kernel, cx), Selection::default());
+            update(&kernel, cx, |s| s.request("looks-ink", Some("ink"), "h1"));
+        });
+        settled(&kernel, ACTIVE, Some(Value::from("looks-ink:ink")));
+        cx.update(|cx| {
+            relaunch(cx);
+            let mut s = selection(&kernel, cx);
+            assert_eq!(s.theme.as_deref(), Some("looks-ink:ink"));
+            assert!(!s.request("looks-ink", Some("ink"), "h1"), "launch asks again: no change");
+            update(&kernel, cx, |s| {
+                s.choose(None);
+                true
+            });
+        });
+        settled(&kernel, ACTIVE, Some(Value::from("powermove")));
+        cx.update(|cx| {
+            relaunch(cx);
+            assert!(selection(&kernel, cx).is_reset());
+            update(&kernel, cx, |s| s.request("looks-ink", Some("ink"), "h1"));
+            assert!(selection(&kernel, cx).is_reset(), "the person's Reset stands");
+            update(&kernel, cx, |s| {
+                s.choose(Some("looks-ink:ink"));
+                true
+            });
+        });
+        settled(&kernel, ACTIVE, Some(Value::from("looks-ink:ink")));
+        settled(
+            &kernel,
+            REQUESTS,
+            Some(serde_json::json!({"by":"person","seen":{"looks-ink":"ink@h1"}})),
+        );
+        actor.shutdown();
+    }
+}
