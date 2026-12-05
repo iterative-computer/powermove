@@ -1124,28 +1124,21 @@ impl SurfaceView {
             );
         }
         self.received = Some(publication.clone());
-        let table = self
-            .compile_wanted
-            .as_ref()
-            .map(|(_, table)| table)
-            .or_else(|| {
-                self.outline_waiting
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .or_else(|| {
-                self.parked
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .unwrap_or(&self.table)
-            .clone();
+        let table = self.desired_table().clone();
         self.compile(publication, table, cx);
     }
+    fn desired_table(&self) -> &Arc<TokenTable> {
+        self.compile_wanted
+            .as_ref()
+            .map(|(_, table)| table)
+            .or_else(|| self.outline_waiting.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .or_else(|| self.parked.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .unwrap_or(&self.table)
+    }
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
-        let controls = self.table.controls.clone();
+        let controls = self.desired_table().controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
     }
     pub fn set_header_hidden_deferred(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -1250,6 +1243,13 @@ impl SurfaceView {
         controls: pm_design::ControlStyleRegistry,
         cx: &mut Context<Self>,
     ) {
+        // A panel can render every frame while its new look is compiling.
+        // Don't supersede that ticket with identical requests: the old
+        // installed outline otherwise stays visible indefinitely.
+        let wanted = self.desired_table();
+        if wanted.tokens == tokens && wanted.controls == controls {
+            return;
+        }
         self.apply_control_styles_to_live_controls(&controls, &tokens, cx);
         let table = Arc::new(TokenTable::with_controls(tokens, controls));
         // The newest tree handed over, wherever it is: its compile is
@@ -8596,6 +8596,25 @@ fn host_rows_source(node: &pm_surface::Node) -> Option<Value> {
 mod tests {
     use super::file_drop;
     use serde_json::json;
+
+    #[gpui::test]
+    fn interface_retheme_does_not_restart_identical_pending_compile(cx: &mut gpui::TestAppContext) {
+        use crate::v4_view_tests::{rig, publication, window};
+        let rig = rig("inspector", 1);
+        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        view.update(&mut vcx, |v, cx| {
+            let mut tokens = v.tokens().clone();
+            tokens.metrics.control_radius += 1.;
+            let controls = v.controls().clone();
+            v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            let ticket = v.latest;
+            for _ in 0..16 {
+                v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            }
+            assert_eq!(v.latest, ticket);
+            assert_eq!(v.desired_table().tokens, tokens);
+        });
+    }
 
     #[gpui::test]
     fn queue_busy_range_is_marked_sent_only_after_ack(cx: &mut gpui::TestAppContext) {
