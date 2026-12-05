@@ -1901,6 +1901,8 @@ pub struct NativeControl {
     width: f32,
     height: f32,
     inline: bool,
+    /// A borderless caption uses secondary ink even after a style reset.
+    quiet: bool,
     /// The least width of a pop-up in a row (`value_column`): it is never
     /// narrower, and wider when its widest row needs it.
     least: f32,
@@ -2430,6 +2432,7 @@ impl NativeControl {
             symbol,
             glass,
             inline,
+            quiet,
             well,
             tint,
             ..
@@ -2495,6 +2498,7 @@ impl NativeControl {
             width,
             height,
             inline,
+            quiet,
             least: if matches!(kind, Kind::Popup | Kind::PopupTrigger) && !inline {
                 t.metrics.value_column
             } else {
@@ -3074,7 +3078,9 @@ impl NativeControl {
                         {
                             v.setBorderShape(shape);
                         }
-                        v.setContentTintColor(None);
+                        v.setContentTintColor(
+                            (self.inline && self.quiet).then(NSColor::secondaryLabelColor).as_deref(),
+                        );
                     }
                     Control::Segmented(v) => {
                         v.set_flat_style(None);
@@ -3191,9 +3197,11 @@ impl NativeControl {
                         v.setBordered(base.bordered);
                     }
                 }
-                if let Some(rgb) = resolved.text_color {
-                    v.setContentTintColor(Some(&srgb(rgb)));
-                }
+                v.setContentTintColor(
+                    resolved.text_color.map(srgb)
+                        .or_else(|| (self.inline && self.quiet).then(NSColor::secondaryLabelColor))
+                        .as_deref(),
+                );
             }
             Control::Segmented(v) => {
                 clear_flat_layer(v);
