@@ -771,6 +771,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |v, _| {
                     v.font_broker = Some(font_broker);
                     v.job_overrides = job_overrides.clone();
+                    v.bridge_windows = Some(bridge_windows.clone());
                 });
                 render_frames::serve_background(&engine, job_overrides.clone());
                 panel_bridge::register(&bridge_windows, &entity, window.window_handle());

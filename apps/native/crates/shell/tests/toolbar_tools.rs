@@ -73,6 +73,7 @@ fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {
     assert!(!probe.add_is_flat_replacement);
     assert!(probe.add_item_bordered);
     assert!(probe.add_menu_item_count > 0);
+    assert!(probe.add_is_menu_only, "the reset Add item must not become a split button");
     assert!(probe.export_item_bordered);
     assert!(probe.settings_present);
     assert!(probe.settings_item_bordered);

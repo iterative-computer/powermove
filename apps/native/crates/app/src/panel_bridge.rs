@@ -688,8 +688,24 @@ async fn handle(
             let command = args["command"].as_str().unwrap_or_default().to_owned();
             let run_args = args["args"].as_array().cloned().unwrap_or_default();
             let revision = target.with(cx, |c, editor, window, cx| {
-                crate::agent_commands::check(&command, &c.read(cx).unavailable_commands())
-                    .map_err(Error::invalid)?;
+                // Visual regression tests drive the exact Settings command
+                // through the shell, not a second implementation of the switch.
+                let test_toggle = cfg!(debug_assertions)
+                    && std::env::var_os("PM_TEST_INTERFACE_MOD").is_some()
+                    && command == "modToggle";
+                if !test_toggle {
+                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands())
+                        .map_err(Error::invalid)?;
+                }
+                if command == crate::extensions::SET_ENABLED
+                    && run_args.get(1).and_then(Value::as_bool) == Some(true)
+                    && run_args.first().and_then(Value::as_str).is_some_and(|id| {
+                        interface_extension(c.read(cx), id)
+                    })
+                    || matches!(command.as_str(), "look.choose" | "look.reset")
+                {
+                    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+                }
                 let revision = c.read(cx).published.as_ref().map(|p| p.revision());
                 // As its menu row or palette row runs it: through the shell.
                 editor.update(cx, |e, cx| {
@@ -834,9 +850,11 @@ async fn handle(
                 } else {
                     "Saved as a new studio and shown in this window: its extensions are on while it is active. Choosing another workspace in Window ▸ Workspace turns off the ones it turned on."
                 };
+                c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
                 let (id, name) = editor
                     .update(cx, |e, cx| e.save_agent_layout(&name, docks, studio, cx))
                     .map_err(|e| Error::invalid(e.to_string()))?;
+                c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
                 Ok(json!({"workspaceId":id,"name":name,"historyId":null,"note":note,
                     "layout":live_layout(editor, cx)}))
             })
@@ -2723,13 +2741,32 @@ async fn handle_control(
     cx: &mut AsyncApp,
 ) -> Option<Result<Value>> {
     let target = target_opt(windows, call.project.as_deref(), cx).or_else(|| {
-        (call.project.is_none() && op.starts_with("controls."))
+        (call.project.is_none() && (op.starts_with("controls.") || op.starts_with("interfaceMod.")))
             .then(|| first_live_target(windows, cx))
             .flatten()
     })?;
     let mutating = is_mutating_control_op(op);
     let result = match op {
-        "timelineUi.set" => handle_timeline_ui_set(call, &target, windows, args, cx).await,
+        "timelineUi.set" => {
+            // The column list is interface appearance; zoom, scroll, mode and
+            // transport are the person's working state and do not open a mod.
+            let tracks_columns = args.get("patch").unwrap_or(args).get("columns")
+                .is_some_and(Value::is_array);
+            if tracks_columns {
+                let _ = target.with(cx, |c, _, _, cx| {
+                    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+                    Ok(())
+                });
+            }
+            let result = handle_timeline_ui_set(call, &target, windows, args, cx).await;
+            if tracks_columns {
+                let _ = target.with(cx, |c, _, _, cx| {
+                    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+                    Ok(())
+                });
+            }
+            result
+        },
         "panels.replace" | "panels.restore" => {
             let res = target.with(cx, |c, editor, _, cx| {
                 dispatch_control_sync(windows, c, editor, op, args, cx)
@@ -3009,7 +3046,56 @@ fn persist_keymap_sync(
     });
 }
 
+/// Only actions that modify the interface itself open a mod transaction.
+pub(crate) fn is_interface_mutation(op: &str) -> bool {
+    let op = op.strip_prefix("ext.").unwrap_or(op);
+    ["layout.", "workspace.", "theme.", "chrome.", "keymap.", "panels.", "controls."]
+        .iter().any(|prefix| op.starts_with(prefix))
+        && is_mutating_control_op(op)
+        && !matches!(op, "workspace.runCommand" | "workspace.notify" | "workspace.setTool" | "workspace.getLayout" | "keymap.getState")
+}
+
 fn dispatch_control_sync(
+    windows: &Shared,
+    c: &Entity<Controller>,
+    editor: &Entity<Editor>,
+    op: &str,
+    args: &Value,
+    cx: &mut App,
+) -> Result<Value> {
+    let tracks_mod = is_interface_mutation(op) || op == "interfaceMod.begin";
+    let fresh = tracks_mod && editor.read(cx).interface_baseline.is_none();
+    if tracks_mod {
+        c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+    }
+    let result = match op {
+        "interfaceMod.begin" => Ok(json!({"fresh": fresh})),
+        "interfaceMod.refresh" => Ok(Value::Null),
+        _ => dispatch_control_sync_inner(windows, c, editor, op, args, cx),
+    };
+    if fresh && result.is_err() {
+        editor.update(cx, |editor, cx| {
+            editor.interface_baseline = None;
+            editor.persist_interface_mod();
+            cx.notify();
+        });
+    }
+    if tracks_mod || op == "interfaceMod.refresh" {
+        c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    }
+    if op == "interfaceMod.refresh" && args["discardIfUnchanged"] == true {
+        editor.update(cx, |e, cx| {
+            if e.interface_baseline.is_some() && e.interface_mods_fact()["hasMods"] == false {
+                e.interface_baseline = None;
+                e.persist_interface_mod();
+                cx.notify();
+            }
+        });
+    }
+    result
+}
+
+fn dispatch_control_sync_inner(
     windows: &Shared,
     c: &Entity<Controller>,
     editor: &Entity<Editor>,
@@ -5532,6 +5618,366 @@ struct LiveUiSnapshot {
     keymap_setting: Option<Value>,
 }
 
+/// The app-owned part of an interface snapshot. Deliberately does not contain
+/// project editing state (playhead, selection, viewer, tool, timeline scroll).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct InterfaceAppState {
+    panel_replacements: BTreeMap<String, String>,
+    keymap_setting: Option<Value>,
+    timeline_chrome: Option<Value>,
+    active_look: Option<Value>,
+    look_requests: Option<Value>,
+    columns: Option<Vec<String>>,
+    extra_timeline_chrome: Option<Value>,
+    enabled_extensions: std::collections::BTreeSet<String>,
+    interface_extensions: std::collections::BTreeSet<String>,
+    workspace_settings: BTreeMap<String, Option<Value>>,
+}
+
+fn interface_extension(ctrl: &Controller, id: &str) -> bool {
+    if !pm_mcp::extensions::extension_id(id) { return false; }
+    let state = ctrl.kernel.state();
+    let record = state.extensions.get(id).and_then(|e| e.source.get("hostRecord"))
+        .map(model_to_json);
+    if record.as_ref().is_some_and(pm_mcp::extensions::is_interface_manifest) {
+        return true;
+    }
+    // A freshly promoted extension may not yet have published its host record.
+    crate::extensions::roots(&ctrl.profile).iter().rev().any(|root| {
+        let path = root.join(id).join("manifest.json");
+        std::fs::read(path).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|manifest| pm_mcp::extensions::is_interface_manifest(&manifest))
+    })
+}
+
+fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> InterfaceAppState {
+    let state = ctrl.kernel.state();
+    let setting = |key: &str| state.settings.get(key).map(model_to_json);
+    let enabled_extensions: std::collections::BTreeSet<_> = state.extensions.iter()
+        .filter(|(_, entry)| entry.enabled && entry.installed)
+        .map(|(id, _)| id.clone()).collect();
+    let interface_extensions = enabled_extensions.iter()
+        .filter(|id| interface_extension(ctrl, id))
+        .cloned().collect();
+    let extra = ctrl.bridge_windows.as_ref().and_then(|windows|
+        windows.borrow().extra_ui.get(&cx.entity_id()).cloned()
+    ).unwrap_or_default();
+    let (active_look, look_requests) = crate::looks::selection(&ctrl.kernel, cx).to_settings();
+    let stored_columns = ctrl.session.as_ref().and_then(|session| state.ui.get(&session.project))
+        .map(|ui| model_to_json(&ui.timeline))
+        .and_then(|timeline| timeline.get("columns").cloned())
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok());
+    InterfaceAppState {
+        panel_replacements: ctrl.extensions.panel_replacements.clone(),
+        keymap_setting: setting("keymap"),
+        timeline_chrome: read_kernel_workspace(ctrl)
+            .and_then(|ws| ws.get("chrome")?.get("timeline").cloned()),
+        active_look,
+        look_requests,
+        columns: extra.columns.or(stored_columns),
+        extra_timeline_chrome: extra.timeline_chrome,
+        enabled_extensions,
+        interface_extensions,
+        workspace_settings: ["workspaces", "workspaceTrash", "workspace", "defaultWorkspace"]
+            .into_iter().map(|key| (key.to_owned(), setting(key))).collect(),
+    }
+}
+
+impl InterfaceAppState {
+    // Only interface extensions that were not already on belong to this mod.
+    fn added_interfaces(&self, before: &Self) -> Vec<String> {
+        self.interface_extensions.difference(&before.enabled_extensions).cloned().collect()
+    }
+
+    fn changes_since(&self, before: &Self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.panel_replacements != before.panel_replacements { parts.push("panels".into()); }
+        if self.active_look != before.active_look { parts.push("looks".into()); }
+        if !self.added_interfaces(before).is_empty() { parts.push("extensions / forks".into()); }
+        if self.columns != before.columns { parts.push("timeline columns".into()); }
+        parts
+    }
+}
+
+fn capture_interface_mod(
+    ctrl: &Controller, editor: &Entity<Editor>, cx: &mut Context<Controller>,
+) -> pm_shell::interface_mod::InterfaceBaseline {
+    let app = capture_interface_app(ctrl, cx);
+    let e = editor.read(cx);
+    pm_shell::interface_mod::InterfaceBaseline::new(
+        e.control_plane(), serde_json::to_value(app).expect("interface snapshot serializes"),
+        e.studio_name.clone(),
+    )
+}
+
+pub(crate) fn begin_interface_mod(ctrl: &mut Controller, cx: &mut Context<Controller>) {
+    let Some(editor) = ctrl.shell.as_ref().and_then(WeakEntity::upgrade) else { return; };
+    if editor.read(cx).interface_baseline.is_some() { return; }
+    let baseline = capture_interface_mod(ctrl, &editor, cx);
+    editor.update(cx, |e, cx| {
+        e.interface_baseline = Some(baseline);
+        e.persist_interface_mod();
+        cx.notify();
+    });
+}
+
+/// Recompute the app-side card on host publications, including fork-only mods.
+pub(crate) fn refresh_interface_mod(ctrl: &mut Controller, cx: &mut Context<Controller>) {
+    let Some(editor) = ctrl.shell.as_ref().and_then(WeakEntity::upgrade) else { return; };
+    let baseline = editor.read(cx).interface_baseline.clone();
+    let changes = baseline.and_then(|b| serde_json::from_value::<InterfaceAppState>(b.app).ok())
+        .map(|before| capture_interface_app(ctrl, cx).changes_since(&before))
+        .unwrap_or_default();
+    let fact = editor.update(cx, |e, cx| {
+        if e.interface_app_changes != changes {
+            e.interface_app_changes = changes;
+            e.persist_interface_mod();
+            cx.notify();
+        }
+        e.interface_mods_fact()
+    });
+    if ctrl.builtins.interface_mods != fact {
+        ctrl.builtins.interface_mods = fact;
+        cx.notify();
+    }
+}
+
+fn interface_restore_transaction(
+    state: &pm_kernel::state::StateSnapshot,
+    target: &InterfaceAppState,
+    current: &InterfaceAppState,
+    switch_ids: &[String],
+    enabled: bool,
+) -> Result<StateTransaction> {
+    let mut ops = Vec::new();
+    let setting = |key: &str, value: &Option<Value>| -> Result<StateOp> {
+        Ok(StateOp::Setting { key: key.into(), value: value.as_ref().map(json_to_model).transpose()? })
+    };
+    ops.push(setting("keymap", &target.keymap_setting)?);
+    ops.push(setting(crate::looks::ACTIVE, &target.active_look)?);
+    ops.push(setting(crate::looks::REQUESTS, &target.look_requests)?);
+    for (key, value) in &target.workspace_settings {
+        if current.workspace_settings.get(key) != Some(value) {
+            ops.push(setting(key, value)?);
+        }
+    }
+    for id in switch_ids {
+        if let Some(tx) = pm_kernel::state::switch_extension(state, id, enabled) {
+            ops.extend(tx.ops);
+        }
+    }
+    Ok(StateTransaction { ops, ..Default::default() })
+}
+
+fn finish_interface_restore(
+    ctrl: &mut Controller,
+    target: &InterfaceAppState,
+    current: &InterfaceAppState,
+    switch_ids: &[String],
+    enabled: bool,
+    cx: &mut Context<Controller>,
+) -> Result<()> {
+    let tx = interface_restore_transaction(&ctrl.kernel.state(), target, current, switch_ids, enabled)?;
+    let pending = ctrl.kernel.state_transaction(tx);
+    let selection = pm_design::look::select::Selection::from_settings(
+        target.active_look.as_ref(), target.look_requests.as_ref(),
+    );
+    crate::looks::restore(selection, cx);
+    write_kernel_timeline_chrome(ctrl, &target.timeline_chrome.clone().unwrap_or(Value::Null), cx)?;
+    if let Some(windows) = &ctrl.bridge_windows {
+        let mut windows = windows.borrow_mut();
+        let extra = windows.extra_ui.entry(cx.entity_id()).or_default();
+        extra.columns = target.columns.clone();
+        extra.timeline_chrome = target.extra_timeline_chrome.clone();
+    }
+    // Restore a registered replacement now; newly enabled extension realms may
+    // need a moment to register their panel again. Retry only while this toggle
+    // is still the current one.
+    let mut missing = Vec::new();
+    for (id, replacement) in &target.panel_replacements {
+        if ctrl.extensions.panel_replacements.get(id) != Some(replacement)
+            && ctrl.replace_builtin_panel(id, replacement, cx).is_err()
+        {
+            missing.push((id.clone(), replacement.clone()));
+        }
+    }
+    let marker = ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
+        .map(|e| e.read(cx).interface_baseline.clone());
+    cx.spawn(async move |this, cx| {
+        if let Some(Err(error)) = pending.await {
+            let _ = this.update(cx, |ctrl, cx| {
+                ctrl.message = format!("Could not save interface mod switch: {error}");
+                cx.notify();
+            });
+            return;
+        }
+        for attempt in 0..80 {
+            let Ok(done) = this.update(cx, |ctrl, cx| {
+                if ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
+                    .map(|e| e.read(cx).interface_baseline.clone()) != marker {
+                    return true;
+                }
+                missing.retain(|(id, replacement)| ctrl.replace_builtin_panel(id, replacement, cx).is_err());
+                ctrl.sync_keymap();
+                refresh_interface_mod(ctrl, cx);
+                ctrl.update_builtins(cx);
+                if attempt == 79 && !missing.is_empty() {
+                    ctrl.message = format!("Could not restore interface panels: {}",
+                        missing.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>().join(", "));
+                    cx.notify();
+                }
+                missing.is_empty()
+            }) else { return; };
+            if done || attempt == 79 { break; }
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        }
+    }).detach();
+    Ok(())
+}
+
+/// Compute the complete reversible payload before touching the running UI.
+fn suspend_interface_state(
+    current: &pm_shell::interface_mod::InterfaceBaseline,
+    current_app: &InterfaceAppState,
+    baseline: Option<pm_shell::interface_mod::InterfaceBaseline>,
+    fact: &Value,
+) -> (pm_shell::interface_mod::InterfaceBaseline, InterfaceAppState, Vec<String>, Value) {
+    let (target, app) = match baseline {
+        Some(target) => {
+            let app = serde_json::from_value(target.app.clone()).unwrap_or_else(|_| {
+                // Shell-only onboarding snapshots have no app payload.
+                let mut app = current_app.clone();
+                app.keymap_setting = Some(pm_shell::keymap::to_value(&target.plane.keymap));
+                app.timeline_chrome = (!target.plane.chrome.timeline.is_empty())
+                    .then(|| target.plane.chrome.timeline.to_camel_json());
+                app
+            });
+            (target, app)
+        }
+        None => {
+            // Legacy mods had no baseline. Keep the previous stock reset,
+            // but also clear the durable shortcuts/chrome and replacements.
+            let mut plane = current.plane.clone();
+            let stock = pm_shell::control_plane::EditorControlPlane::default();
+            plane.theme = stock.theme;
+            plane.chrome = stock.chrome;
+            plane.chrome.toolbar.hide_extension_items = Some(true);
+            plane.controls = stock.controls;
+            plane.keymap = stock.keymap;
+            let mut app = current_app.clone();
+            app.keymap_setting = None;
+            app.timeline_chrome = None;
+            app.extra_timeline_chrome = None;
+            app.panel_replacements.clear();
+            (pm_shell::interface_mod::InterfaceBaseline::new(plane, Value::Null, None), app)
+        }
+    };
+    let ids = current_app.added_interfaces(&app);
+    let saved = json!({"name": fact["activeName"], "subtitle": fact["activeSubtitle"],
+        "state": current, "extensions": ids});
+    (target, app, ids, saved)
+}
+
+/// Settings' studio switch restores both shell and app state in one operation.
+pub(crate) fn toggle_interface_mod_live(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, enabled: bool, cx: &mut App,
+) -> Result<()> {
+    if id != "mod.studio" {
+        let preset = id.starts_with("mod.preset.");
+        if preset && !enabled && editor.read(cx).interface_baseline.is_some() {
+            return toggle_interface_mod_live(c, editor, "mod.studio", false, cx);
+        }
+        if preset && enabled {
+            c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+        }
+        editor.update(cx, |e, cx| e.toggle_interface_mod(id, enabled, cx)).map_err(Error::invalid)?;
+        if preset {
+            let keymap = editor.read(cx).control_plane().keymap;
+            persist_keymap_sync(c, &keymap, cx);
+        }
+        c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
+        return Ok(());
+    }
+    let current = c.update(cx, |ctrl, cx| capture_interface_mod(ctrl, editor, cx));
+    let current_app: InterfaceAppState = serde_json::from_value(current.app.clone())
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    let (baseline, suspended, fact) = {
+        let e = editor.read(cx);
+        (e.interface_baseline.clone(), e.suspended_mods.get(id).cloned(), e.interface_mods_fact())
+    };
+    let (target, target_app, extensions, saved, next_baseline) = if enabled {
+        let Some(saved) = suspended else { return Ok(()); };
+        if saved.get("state").is_none() {
+            // Files written before full snapshots were introduced.
+            c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+            editor.update(cx, |e, cx| e.toggle_interface_mod(id, true, cx)).map_err(Error::invalid)?;
+            let keymap = editor.read(cx).control_plane().keymap;
+            persist_keymap_sync(c, &keymap, cx);
+            c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
+            return Ok(());
+        }
+        let target: pm_shell::interface_mod::InterfaceBaseline =
+            serde_json::from_value(saved["state"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
+        let app: InterfaceAppState = serde_json::from_value(target.app.clone())
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        let ids: Vec<String> = serde_json::from_value(saved["extensions"].clone()).unwrap_or_default();
+        (target, app, ids, None, Some(current.clone()))
+    } else {
+        if baseline.is_none() && suspended.is_some() { return Ok(()); }
+        let (target, app, ids, saved) = suspend_interface_state(&current, &current_app, baseline, &fact);
+        (target, app, ids, Some(saved), None)
+    };
+
+    pm_shell::interface_mod::PersistedInterfaceMod::from_control_plane(&target.plane)
+        .validate().map_err(Error::invalid)?;
+    target.plane.layout.validate().map_err(|err| Error::invalid(err.to_string()))?;
+
+    // Remove replacements before restoring layout: a dock replacement may
+    // itself edit the layout when restored.
+    c.update(cx, |ctrl, cx| {
+        for (id, replacement) in &current_app.panel_replacements {
+            if target_app.panel_replacements.get(id) != Some(replacement) {
+                ctrl.restore_builtin_panel(id, cx).map_err(Error::invalid)?;
+            }
+        }
+        Ok::<(), Error>(())
+    })?;
+    let mut plane = target.plane.clone();
+    let (tool, shape) = {
+        let ctrl = c.read(cx);
+        (ctrl.tool.clone(), ctrl.shape_variant.clone())
+    };
+    plane.active_tool = tool;
+    plane.active_shape_variant = shape;
+    editor.update(cx, |e, cx| {
+        e.apply_control_plane(&plane, cx)?;
+        e.studio_name = target.studio_name;
+        e.interface_baseline = next_baseline;
+        e.interface_app_changes = if enabled { target_app.changes_since(&current_app) } else { Vec::new() };
+        match saved {
+            Some(saved) => { e.suspended_mods.insert(id.into(), saved); }
+            None => { e.suspended_mods.remove(id); }
+        }
+        e.persist_interface_mod();
+        cx.notify();
+        Ok::<(), String>(())
+    }).map_err(Error::invalid)?;
+    c.update(cx, |ctrl, cx| {
+        finish_interface_restore(ctrl, &target_app, &current_app, &extensions, enabled, cx)
+    })?;
+    if target_app.columns != current_app.columns {
+        // Merge only the appearance field; leave every working-state field
+        // in kernel UI state exactly as it is now.
+        write_timeline_ui_to_kernel(c, |patch| {
+            patch.insert("columns".into(), json!(target_app.columns));
+        }, cx)?;
+    }
+    sync_editor_to_controller(c, editor, cx);
+    Ok(())
+}
+
 fn capture_live_snapshot(
     windows: &Shared,
     c: &Entity<Controller>,
@@ -5676,6 +6122,7 @@ fn restore_live_snapshot(
             }
             let _ = this.update(cx, |c, cx| {
                 c.sync_keymap();
+                refresh_interface_mod(c, cx);
                 c.update_builtins(cx);
                 cx.notify();
             });
@@ -5789,6 +6236,17 @@ fn restore_live_snapshot(
     });
     sync_editor_to_controller(c, editor, cx);
 
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    editor.update(cx, |e, cx| {
+        if e.interface_baseline.is_some()
+            && e.interface_mods_fact()["hasMods"] == false
+        {
+            e.interface_baseline = None;
+            e.persist_interface_mod();
+            cx.notify();
+        }
+    });
+
     // Restore live playhead / playback if changed.
     let current_time = read_live_playhead_time(windows, c, cx);
     if (current_time - snap.timeline.current_time).abs() > 1e-6 {
@@ -5798,6 +6256,145 @@ fn restore_live_snapshot(
         set_live_playing(windows, c, snap.timeline.playing, cx);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interface_mod_revert_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn ownership_excludes_preexisting_and_non_interface_extensions() {
+        let before = InterfaceAppState {
+            enabled_extensions: ["preexisting-ui", "old-effect"].map(str::to_owned).into(),
+            interface_extensions: ["preexisting-ui"].map(str::to_owned).into(),
+            ..Default::default()
+        };
+        let after = InterfaceAppState {
+            enabled_extensions: ["preexisting-ui", "old-effect", "new-effect", "timeline-fork", "look"].map(str::to_owned).into(),
+            interface_extensions: ["preexisting-ui", "timeline-fork", "look"].map(str::to_owned).into(),
+            ..Default::default()
+        };
+        assert_eq!(after.added_interfaces(&before), vec!["look", "timeline-fork"]);
+        assert_eq!(after.changes_since(&before), vec!["extensions / forks"]);
+        assert!(before.changes_since(&before).is_empty());
+        assert!(pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["timeline"]})));
+        assert!(pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["toolbar"]})));
+        assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["old-effect"],"contributes":["effects"]})));
+        assert!(pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["themes"]})));
+        assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["effects","transitions","layers","media"]})));
+    }
+
+    #[::core::prelude::v1::test]
+    fn app_snapshot_preserves_replacements_look_keymap_and_chrome() {
+        let app = InterfaceAppState {
+            panel_replacements: BTreeMap::from([("timeline".into(),"other".into())]),
+            active_look: Some(json!("custom:look")),
+            look_requests: Some(json!({"by":"person","seen":{}})),
+            keymap_setting: Some(json!({"preset":"after-effects","bindings":[]})),
+            timeline_chrome: Some(json!({"rowHeight":42})),
+            extra_timeline_chrome: Some(json!({"rowHeight":42})),
+            columns: Some(vec!["label".into()]),
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&app).unwrap();
+        assert_eq!(serde_json::from_value::<InterfaceAppState>(saved.clone()).unwrap(), app);
+        assert_eq!(app.changes_since(&InterfaceAppState::default()), vec!["panels", "looks", "timeline columns"]);
+        for excluded in ["tool", "viewport", "playhead", "current_time", "playing", "selection", "scroll_time"] {
+            assert!(saved.get(excluded).is_none(), "{excluded} is editing state");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn off_on_and_legacy_restore_contract() {
+        use pm_kernel::{KernelActor, KernelConfig};
+        use pm_shell::interface_mod::InterfaceBaseline;
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let stock_plane = pm_shell::control_plane::EditorControlPlane::default();
+        let baseline_app = InterfaceAppState {
+            keymap_setting: Some(json!({"preset":"powermove","bindings":[]})),
+            panel_replacements: BTreeMap::from([("viewer".into(), "old-viewer".into())]),
+            enabled_extensions: ["old-viewer","effect"].map(str::to_owned).into(),
+            interface_extensions: ["old-viewer"].map(str::to_owned).into(),
+            ..Default::default()
+        };
+        let baseline = InterfaceBaseline::new(stock_plane.clone(), json!(baseline_app), None);
+        let mut modified_plane = stock_plane.clone();
+        modified_plane.apply_named_preset("after-effects").unwrap();
+        modified_plane.apply_keymap_preset("premiere-pro").unwrap();
+        modified_plane.chrome.status_bar.visible = Some(false);
+        modified_plane.chrome.timeline.row_height = Some(40.0);
+        let modified_app = InterfaceAppState {
+            keymap_setting: Some(pm_shell::keymap::to_value(&modified_plane.keymap)),
+            panel_replacements: BTreeMap::from([("timeline".into(), "custom-timeline".into())]),
+            active_look: Some(json!("look:my-look")),
+            look_requests: Some(json!({"by":"person","seen":{}})),
+            timeline_chrome: Some(json!({"rowHeight":40})),
+            enabled_extensions: ["old-viewer","effect","timeline-fork","look"].map(str::to_owned).into(),
+            interface_extensions: ["old-viewer","timeline-fork","look"].map(str::to_owned).into(),
+            ..Default::default()
+        };
+        let current = InterfaceBaseline::new(modified_plane.clone(), json!(modified_app), Some("Test Studio".into()));
+        let (target, target_app, ids, saved) = suspend_interface_state(
+            &current, &modified_app, Some(baseline.clone()), &json!({"activeName":"Test Studio"})
+        );
+        assert_eq!(target, baseline);
+        assert_eq!(target_app, baseline_app);
+        assert_eq!(ids, vec!["look","timeline-fork"]);
+        let saved_state: InterfaceBaseline = serde_json::from_value(saved["state"].clone()).unwrap();
+        let saved_app: InterfaceAppState = serde_json::from_value(saved_state.app.clone()).unwrap();
+        assert_eq!(saved_state, current);
+        assert_eq!(saved_app, modified_app);
+
+        let ops = modified_app.enabled_extensions.iter().map(|id| {
+            StateOp::Extension(pm_kernel::state::ExtensionEntry {
+                id: id.clone(), installed: true, enabled: true,
+                version: "1.0.0".into(), source: json_to_model(&json!({})).unwrap(),
+            })
+        }).collect();
+        kernel.state_transaction(StateTransaction { ops, ..Default::default() }).wait().unwrap().unwrap();
+        let tx = interface_restore_transaction(&kernel.state(), &target_app, &modified_app, &ids, false).unwrap();
+        kernel.state_transaction(tx).wait().unwrap().unwrap();
+        let state = kernel.state();
+        assert_eq!(state.settings.get("keymap").map(model_to_json), baseline_app.keymap_setting);
+        assert_eq!(state.settings.get(crate::looks::ACTIVE).map(model_to_json), baseline_app.active_look);
+        assert_eq!(state.settings.get(crate::looks::REQUESTS).map(model_to_json), baseline_app.look_requests);
+        for id in ["look","timeline-fork"] { assert!(!state.extensions[id].enabled); }
+        for id in ["old-viewer","effect"] { assert!(state.extensions[id].enabled); }
+        let tx = interface_restore_transaction(&state, &saved_app, &target_app, &ids, true).unwrap();
+        kernel.state_transaction(tx).wait().unwrap().unwrap();
+        let state = kernel.state();
+        assert_eq!(state.settings.get("keymap").map(model_to_json), modified_app.keymap_setting);
+        assert_eq!(state.settings.get(crate::looks::ACTIVE).map(model_to_json), modified_app.active_look);
+        assert_eq!(state.settings.get(crate::looks::REQUESTS).map(model_to_json), modified_app.look_requests);
+        for id in ["look","timeline-fork","old-viewer","effect"] { assert!(state.extensions[id].enabled); }
+
+        let (legacy, legacy_app, ids, _) = suspend_interface_state(&current, &modified_app, None, &json!({}));
+        assert_eq!(legacy.plane.theme, stock_plane.theme);
+        assert_eq!(legacy.plane.keymap, stock_plane.keymap);
+        assert!(legacy.plane.controls.is_empty());
+        assert!(legacy.plane.chrome.timeline.is_empty());
+        assert!(legacy_app.keymap_setting.is_none());
+        assert!(legacy_app.timeline_chrome.is_none());
+        assert!(legacy_app.panel_replacements.is_empty());
+        assert!(ids.is_empty(), "cannot claim an old mod's unknown extensions");
+        let tx = interface_restore_transaction(&state, &legacy_app, &modified_app, &[], false).unwrap();
+        kernel.state_transaction(tx).wait().unwrap().unwrap();
+        assert!(kernel.state().settings.get("keymap").is_none());
+        actor.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn tracks_interface_changes_but_not_editing_or_readonly_ops() {
+        for op in ["layout.movePanel", "workspace.import", "theme.patch", "chrome.statusBar.set",
+            "keymap.bind", "panels.replace", "controls.mount", "ext.theme.patch"] {
+            assert!(is_interface_mutation(op), "{op}");
+        }
+        for op in ["theme.get", "layout.get", "keymap.conflicts", "workspace.exportJson",
+            "tools.set", "viewport.set", "timelineUi.set", "panels.inspectTree"] {
+            assert!(!is_interface_mutation(op), "{op}");
+        }
+    }
 }
 
 #[cfg(test)]

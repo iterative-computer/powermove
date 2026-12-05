@@ -371,6 +371,25 @@ fn now_iso() -> String {
 
 // ---- stage -------------------------------------------------------------------
 
+/// Interface mods own only interface-contributing extensions, not creative
+/// effects/transitions/layers/media-only packages.
+pub fn is_interface_manifest(manifest: &Value) -> bool {
+    manifest["replaces"].as_array().is_some_and(|ids| ids.iter().any(|id| {
+        id.as_str().is_some_and(|id| {
+            !pm_builtins::is_protected_surface(id)
+                && (pm_builtins::builtin_panel(id).is_some()
+                    || matches!(id, "toolbar" | "status-bar" | "panel-header" | "menu-bar" | "timeline-chrome"))
+        })
+    }))
+        || manifest["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| {
+            matches!(kind.as_str(), Some(
+                "themes" | "looks" | "toolbar" | "status" | "statusBar" | "menus"
+                | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"
+                | "commands" | "panels" | "inspector"
+            ))
+        }))
+}
+
 /// A run's private copy of the user's extensions and the hashes it started from.
 #[derive(Clone, Debug)]
 pub struct Stage {

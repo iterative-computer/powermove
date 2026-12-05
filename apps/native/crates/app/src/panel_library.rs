@@ -1569,7 +1569,7 @@ impl Controller {
             && pm_builtins::builtin_panel(builtin_id).is_some()
             && let Some(runtime) = self.builtins.runtime.clone()
         {
-            self.builtins.keep_surface(builtin_id);
+            self.builtins.forget_surface(builtin_id);
             let (target, fork, graph) = (
                 builtin_id.to_owned(),
                 replacement_id.to_owned(),
@@ -1613,7 +1613,11 @@ impl Controller {
                     }
                 }
             }
-            if !swapped && let Some(dock) = plane.layout.docks.iter_mut().find(|d| d.id != "center") {
+            // A suspended mod restores its saved layout before the panel
+            // mapping. That layout already contains the replacement tab.
+            if !swapped && plane.layout.find(replacement_id).is_none()
+                && let Some(dock) = plane.layout.docks.iter_mut().find(|d| d.id != "center")
+            {
                 dock.groups.push(pm_shell::layout::Group {
                     tabs: vec![replacement_id.to_owned()],
                     active: 0,
@@ -1674,7 +1678,7 @@ impl Controller {
         } else if pm_builtins::builtin_panel(builtin_id).is_some()
             && let Some(runtime) = self.builtins.runtime.clone()
         {
-            self.builtins.keep_surface(builtin_id);
+            self.builtins.forget_surface(builtin_id);
             let target = builtin_id.to_owned();
             let ticket = cx
                 .background_executor()

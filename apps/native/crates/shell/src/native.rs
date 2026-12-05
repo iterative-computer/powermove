@@ -5275,6 +5275,7 @@ pub struct ToolbarControlProbe {
     pub tools_has_tooltips_and_ax: bool,
     pub add_is_flat_replacement: bool,
     pub add_menu_item_count: usize,
+    pub add_is_menu_only: bool,
     pub add_item_bordered: bool,
     pub export_item_bordered: bool,
     pub settings_item_bordered: bool,
@@ -5395,6 +5396,8 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> Too
         tools_has_tooltips_and_ax,
         add_is_flat_replacement,
         add_menu_item_count,
+        add_is_menu_only: add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some()
+            && add_item.action().is_none(),
         add_item_bordered: add_item.isBordered(),
         export_item_bordered: export_item.isBordered(),
         settings_item_bordered: settings_item.as_ref().is_some_and(|i| i.isBordered()),
@@ -5933,7 +5936,16 @@ fn apply_toolbar_controls_on_delegate(
                         item.setView(None);
                     }
                     item.setBordered(true);
-                    if let Some(tag) = TOOLBAR.iter().position(|n| *n == name.as_str()) {
+                    // The stock Add and Tasks items are menu-only. Giving
+                    // NSMenuToolbarItem a separate action turns the compact
+                    // control into a split button, so even resetting styles
+                    // used to leave a visually different native toolbar.
+                    if item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some() {
+                        unsafe {
+                            item.setAction(None);
+                            item.setTarget(None);
+                        }
+                    } else if let Some(tag) = TOOLBAR.iter().position(|n| *n == name.as_str()) {
                         unsafe {
                             item.setTarget(Some(target));
                             item.setAction(Some(sel!(act:)));

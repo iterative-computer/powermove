@@ -4650,6 +4650,7 @@ impl Controller {
                             .cloned()
                             .unwrap_or_default();
                         if name == "workspaceSetLayout" {
+                            crate::panel_bridge::begin_interface_mod(self, cx);
                             let shell = self.shell.clone();
                             let layout = args.first().cloned().unwrap_or(Value::Null);
                             let runtime = runtime.clone();
@@ -4908,7 +4909,15 @@ impl Controller {
                     continue;
                 }
                 op if is_control_plane_ext_op(op) => {
-                    self.handle_control_plane_ext_request(op, &request.input, cx)
+                    let tracks_mod = crate::panel_bridge::is_interface_mutation(op);
+                    if tracks_mod {
+                        crate::panel_bridge::begin_interface_mod(self, cx);
+                    }
+                    let result = self.handle_control_plane_ext_request(op, &request.input, cx);
+                    if tracks_mod {
+                        crate::panel_bridge::refresh_interface_mod(self, cx);
+                    }
+                    result
                 }
                 _ => Err(format!("Native service unavailable: {}", request.operation)),
             };

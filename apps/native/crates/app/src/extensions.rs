@@ -1098,10 +1098,22 @@ impl Controller {
             self.extensions.seen = revision;
             if publication.contributions.is_some() {
                 self.apply_contributions(&publication, cx);
+            } else if publication.settled && !self.extensions.compat_choices.is_empty() {
+                // The final extension went away. None is not a reason to
+                // keep its old menus, shortcuts, panels or compat look.
+                let mut empty = publication.clone();
+                empty.contributions = Some(Arc::new(json!({})));
+                self.apply_contributions(&empty, cx);
             } else {
                 // No extension to run, or none has published yet.
                 self.pin_definitions(&publication);
             }
+            let controller = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Some(controller) = controller.upgrade() {
+                    controller.update(cx, |ctrl, cx| crate::panel_bridge::refresh_interface_mod(ctrl, cx));
+                }
+            });
         }
         // A panel-open request can arrive with the publication registering
         // it. Install the catalog first so the shell never sees Unknown panel.
@@ -1628,7 +1640,10 @@ impl Controller {
                         == Some(panel.as_str())
             });
             if !refork {
-                self.builtins.keep_surface(&panel);
+                // A deactivated fork's tree must not remain visible while
+                // the shipped realm starts. Its generation cannot publish
+                // again and the ordinary panel mounts a fresh view.
+                self.builtins.forget_surface(&panel);
                 let (runtime, built_in) = (runtime.clone(), panel.clone());
                 let ticket = cx
                     .background_executor()
@@ -1659,7 +1674,10 @@ impl Controller {
                 self.extensions
                     .forks
                     .insert(id.clone(), (panel.into(), hash));
-                self.builtins.keep_surface(panel);
+                // A fresh fork is a new surface generation, just like its
+                // removal. Keeping the old compiled stock tree here left it
+                // on screen after re-enabling the fork.
+                self.builtins.forget_surface(panel);
                 let (runtime, fork, graph) =
                     (runtime.clone(), id.clone(), surface["graph"].clone());
                 let ticket = cx
@@ -1723,7 +1741,10 @@ impl Controller {
                         if let Some(build) = v.panel_builds.get_mut(&panel) {
                             build.published([0], true);
                         }
-                        v.surface_ready(panel, generation)
+                        v.surface_ready(panel, generation);
+                        // The first commit may precede the restored realm's
+                        // live facts. Publish after it becomes the owner.
+                        v.update_builtins(cx);
                     }
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
@@ -1909,7 +1930,9 @@ impl Controller {
         shell.set_contributed_bindings(OWNER, bindings);
         drop(shell);
         self.pin_definitions(publication);
-        self.apply_v1_theme(&value["nativeTheme"], cx);
+        if publication.settled || !value["nativeTheme"].is_null() {
+            self.apply_v1_theme(&value["nativeTheme"], cx);
+        }
         self.update_builtins(cx);
         cx.notify();
     }
@@ -1918,6 +1941,10 @@ impl Controller {
     /// Another publication of the same translation changes nothing.
     fn apply_v1_theme(&mut self, theme: &Value, cx: &mut Context<Self>) {
         if theme.is_null() {
+            if self.extensions.compat_look.1.take().is_some() {
+                self.extensions.compat_look.0.clear();
+                self.resolve_look(cx);
+            }
             return;
         }
         let key = theme.to_string();
@@ -2274,6 +2301,7 @@ impl Controller {
             }
         }
         if cmd.name == "workspaceSetLayout" {
+            crate::panel_bridge::begin_interface_mod(self, cx);
             let layout = cmd.args.first().cloned().unwrap_or(Value::Null);
             let shell = self.shell.clone();
             let owner = cx.entity().downgrade();
@@ -2284,10 +2312,11 @@ impl Controller {
                     }
                     None => Err(anyhow::anyhow!("No editor workspace is open.")),
                 };
-                if let Err(error) = result
-                    && let Some(owner) = owner.upgrade()
-                {
-                    owner.update(cx, |this, cx| this.note(error.to_string(), cx));
+                if let Some(owner) = owner.upgrade() {
+                    owner.update(cx, |this, cx| match result {
+                        Ok(()) => crate::panel_bridge::refresh_interface_mod(this, cx),
+                        Err(error) => this.note(error.to_string(), cx),
+                    });
                 }
             });
             return true;

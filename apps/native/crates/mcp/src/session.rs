@@ -3261,8 +3261,36 @@ fn publish(
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
     let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    // Capture the window before promotion can make a new fork or look live.
+    // Headless services have no window and simply return None.
+    let interface_change = declared.iter().filter(|change| change["action"] != "removed")
+        .filter_map(|change| change["id"].as_str())
+        .filter(|id| crate::extensions::extension_id(id))
+        .any(|id| std::fs::read(stage.staging.join(id).join("manifest.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|manifest| crate::extensions::is_interface_manifest(&manifest)
+                || manifest.get("contributes").is_none()));
+    let interface_services = if interface_change {
+        receipts.lock().ok().and_then(|host| host.services.clone())
+    } else { None };
+    let interface_project = session.project.clone();
+    let mut fresh_interface_baseline = false;
+    if let Some(services) = &interface_services {
+        if let Some(result) = services.control_call(interface_project.as_deref(), "interfaceMod.begin", &json!({})) {
+            fresh_interface_baseline = result?["fresh"] == true;
+        }
+    }
     crate::extensions::record_publication(extensions, &declared, None, agent);
-    let record = crate::extensions::publish(extensions, stage, &declared)?;
+    let record = match crate::extensions::publish(extensions, stage, &declared) {
+        Ok(record) => record,
+        Err(error) => {
+            if let Some(services) = &interface_services {
+                let _ = services.control_call(interface_project.as_deref(), "interfaceMod.refresh",
+                    &json!({"discardIfUnchanged":fresh_interface_baseline}));
+            }
+            return Err(error);
+        }
+    };
     if let Some(record) = &record {
         crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
     }
@@ -3331,6 +3359,10 @@ fn publish(
                 out["health"] = json!(health);
             }
         }
+    }
+    if let Some(services) = interface_services {
+        let _ = services.control_call(interface_project.as_deref(), "interfaceMod.refresh",
+            &json!({"discardIfUnchanged":fresh_interface_baseline}));
     }
     Ok(out)
 }

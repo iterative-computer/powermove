@@ -43,6 +43,49 @@ pub struct PersistedInterfaceMod {
     /// Optional friendly studio name (e.g. "My Resolve × AE Studio").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio_name: Option<String>,
+    /// Per-window state from before the first interface change. The app owns
+    /// the opaque non-shell portion (kernel and extension state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<InterfaceBaseline>,
+}
+
+/// Only interface state, never the person's editing tool or viewer/playhead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InterfaceBaseline {
+    pub plane: EditorControlPlane,
+    #[serde(default)]
+    pub app: Value,
+    #[serde(default)]
+    pub studio_name: Option<String>,
+}
+
+impl InterfaceBaseline {
+    pub fn new(mut plane: EditorControlPlane, app: Value, studio_name: Option<String>) -> Self {
+        // These fields belong to the editing session, not the interface mod.
+        plane.active_tool = "toolSelect".into();
+        plane.active_shape_variant = "rect".into();
+        Self { plane, app, studio_name }
+    }
+
+    pub fn shell_changes(&self, plane: &EditorControlPlane) -> Vec<&'static str> {
+        let before = &self.plane;
+        let mut parts = Vec::new();
+        if before.theme != plane.theme { parts.push("theme"); }
+        if before.chrome.toolbar != plane.chrome.toolbar { parts.push("toolbar"); }
+        if before.chrome.status_bar != plane.chrome.status_bar { parts.push("status bar"); }
+        if before.chrome.panel_headers != plane.chrome.panel_headers { parts.push("panel headers"); }
+        if before.chrome.timeline != plane.chrome.timeline { parts.push("timeline"); }
+        if before.controls != plane.controls { parts.push("controls"); }
+        if before.keymap != plane.keymap { parts.push("shortcuts"); }
+        if before.layout != plane.layout || before.maximized_panel != plane.maximized_panel
+            || before.chrome.floating_panels != plane.chrome.floating_panels
+            || before.active_workspace_id != plane.active_workspace_id
+            || before.workspaces != plane.workspaces || before.workspace_trash != plane.workspace_trash
+        {
+            parts.push("layout");
+        }
+        parts
+    }
 }
 
 impl Default for PersistedInterfaceMod {
@@ -55,6 +98,7 @@ impl Default for PersistedInterfaceMod {
             keymap: None,
             suspended_mods: BTreeMap::new(),
             studio_name: None,
+            baseline: None,
         }
     }
 }
@@ -79,6 +123,7 @@ impl PersistedInterfaceMod {
             keymap,
             suspended_mods: BTreeMap::new(),
             studio_name: None,
+            baseline: None,
         }
     }
 
@@ -93,6 +138,7 @@ impl PersistedInterfaceMod {
             keymap: Some(keymap::to_value(&plane.keymap)),
             suspended_mods: BTreeMap::new(),
             studio_name: None,
+            baseline: None,
         }
     }
 
@@ -119,6 +165,10 @@ impl PersistedInterfaceMod {
         }
         self.chrome.validate()?;
         self.controls.validate()?;
+        if let Some(baseline) = &self.baseline {
+            baseline.plane.layout.validate().map_err(|err| err.to_string())?;
+            Self::from_control_plane(&baseline.plane).validate()?;
+        }
         if let Some(km_val) = &self.keymap {
             keymap::parse(km_val)?;
         }
@@ -247,6 +297,20 @@ pub fn build_interface_mods_fact(
     suspended: &BTreeMap<String, Value>,
     revision: u64,
 ) -> Value {
+    build_interface_mods_fact_with_baseline(plane, tokens, workspace_name, studio_name, suspended, revision, None, &[])
+}
+
+/// App-aware variant: a layout-only or extension-only mod is also switchable.
+pub fn build_interface_mods_fact_with_baseline(
+    plane: &EditorControlPlane,
+    tokens: &pm_design::Tokens,
+    workspace_name: &str,
+    studio_name: Option<&str>,
+    suspended: &BTreeMap<String, Value>,
+    revision: u64,
+    baseline: Option<&InterfaceBaseline>,
+    app_changes: &[String],
+) -> Value {
     let hex = |c: u32| format!("#{:06X}", c & 0x00FF_FFFF);
     let accent = hex(tokens.colors.accent);
     let window_bg = hex(tokens.colors.window);
@@ -267,8 +331,13 @@ pub fn build_interface_mods_fact(
     let has_status_bar = plane.chrome.status_bar != crate::control_plane::StatusBarOverride::default();
     let has_headers = !plane.chrome.panel_headers.is_empty();
     let flat_chrome_active = has_theme || has_toolbar || has_controls;
-    let studio_active =
-        flat_chrome_active || has_timeline || has_status_bar || has_headers;
+    let has_shortcuts = plane.keymap != Keymap::default();
+    let studio_active = if let Some(baseline) = baseline {
+        !baseline.shell_changes(plane).is_empty() || !app_changes.is_empty()
+    } else {
+        !suspended.contains_key("mod.studio")
+            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_shortcuts)
+    };
 
     let active_name = infer_studio_name(
         studio_name,
@@ -300,6 +369,15 @@ pub fn build_interface_mods_fact(
     }
     if has_headers {
         parts.push("panel headers");
+    }
+    if has_shortcuts { parts.push("shortcuts"); }
+    if let Some(baseline) = baseline {
+        parts = baseline.shell_changes(plane);
+        for part in app_changes {
+            if !parts.contains(&part.as_str()) {
+                parts.push(part.as_str());
+            }
+        }
     }
     let summary = if parts.is_empty() {
         "Default Powermove appearance".to_owned()
@@ -584,6 +662,7 @@ pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfa
         keymap,
         suspended_mods: BTreeMap::new(),
         studio_name: Some(studio_name),
+        baseline: None,
     };
     (bundle, workspace_preset.into())
 }
@@ -772,6 +851,55 @@ mod tests {
         assert!(PersistedInterfaceMod::load(&forbidden_system).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interface_baseline_layout_and_fork_only_cards_and_round_trip() {
+        let stock = EditorControlPlane::default();
+        let before = InterfaceBaseline::new(stock.clone(), json!({"enabled_extensions":["effect"]}), None);
+        let tokens = pm_design::Tokens::new(Scheme::Dark, pm_design::Accessibility::default());
+        let suspended = BTreeMap::new();
+        let fact = |plane: &EditorControlPlane, changes: &[String]| build_interface_mods_fact_with_baseline(
+            plane, &tokens, "Design", None, &suspended, 1, Some(&before), changes,
+        );
+        assert_eq!(fact(&stock, &[])["hasMods"], false);
+        let mut edited = stock.clone();
+        edited.layout.full_width_bottom = !stock.layout.full_width_bottom;
+        assert_eq!(fact(&edited, &[])["mods"][0]["id"], "mod.studio");
+        assert_eq!(fact(&edited, &[])["activeSubtitle"], "Layout");
+        let forks = vec!["extensions / forks".into()];
+        assert_eq!(fact(&stock, &forks)["mods"][0]["enabled"], true);
+        edited = stock.clone();
+        edited.active_tool = "toolPen".into();
+        edited.active_shape_variant = "ellipse".into();
+        assert_eq!(fact(&edited, &[])["hasMods"], false, "editing state is not a mod");
+
+        let bundle = PersistedInterfaceMod { baseline: Some(before), ..Default::default() };
+        let serialized = serde_json::to_value(&bundle).unwrap();
+        assert_eq!(serde_json::from_value::<PersistedInterfaceMod>(serialized).unwrap(), bundle);
+        assert!(serde_json::from_value::<PersistedInterfaceMod>(json!({})).unwrap().baseline.is_none());
+    }
+
+    #[test]
+    fn interface_baseline_summary_tracks_every_shell_surface() {
+        let stock = EditorControlPlane::default();
+        let before = InterfaceBaseline::new(stock.clone(), Value::Null, None);
+        let mut modified = stock.clone();
+        modified.apply_named_preset("after-effects").unwrap();
+        modified.apply_keymap_preset("premiere-pro").unwrap();
+        modified.chrome.status_bar.visible = Some(false);
+        modified.chrome.panel_headers.insert("timeline".into(), crate::control_plane::PanelHeaderOverride {
+            title: Some("Custom Timeline".into()), ..Default::default()
+        });
+        modified.chrome.timeline.row_height = Some(42.0);
+        assert!(before.shell_changes(&modified).contains(&"layout"));
+        assert!(before.shell_changes(&modified).contains(&"shortcuts"));
+        assert!(before.shell_changes(&modified).contains(&"theme"));
+        assert!(before.shell_changes(&modified).contains(&"toolbar"));
+        assert!(before.shell_changes(&modified).contains(&"status bar"));
+        assert!(before.shell_changes(&modified).contains(&"panel headers"));
+        assert!(before.shell_changes(&modified).contains(&"timeline"));
+        assert!(before.shell_changes(&stock).is_empty());
     }
 
     #[test]

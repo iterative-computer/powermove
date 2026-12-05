@@ -808,7 +808,26 @@ const END_ROOM: f64 = 48.;
 /// The room a fitted view leaves after the composition's end (v1
 /// `frameView`), so the last strips' ends stand clear of the row scroller.
 const FIT_ROOM: f64 = 40.;
+
+/// A view fitted to the entire composition follows its available width.
+/// A person who zoomed or scrolled away from Fit keeps their working view.
+fn fitted_pps(width: f64, column: f64, duration: f64) -> Option<f64> {
+    (width > 0. && duration > 0.).then(|| {
+        (((width - column).max(1.) - FIT_ROOM).max(1.) / duration).clamp(PPS.0, PPS.1)
+    })
+}
+
+fn follows_time_fit(pps: f64, scroll: f64, width: f64, column: f64, duration: f64) -> bool {
+    scroll.abs() < 1e-9
+        && fitted_pps(width, column, duration).is_some_and(|fit| (fit - pps).abs() < 1e-6)
+}
+
 impl TimelineSurface {
+    fn follows_time_fit(&self) -> bool {
+        follows_time_fit(self.view.pps, self.view.scroll_time,
+            f32::from(self.bounds.size.width) as f64, self.view.layer_column, self.model.index.duration)
+    }
+
     pub fn new(
         kernel: KernelHandle,
         project: String,
@@ -1211,11 +1230,16 @@ impl TimelineSurface {
             let follows = new <= 0.5
                 || (self.view.layer_column <= 0.5 && new > 0.5)
                 || ((self.view.layer_column - old).abs() < 0.5 && old != new);
+            let fitted = self.follows_time_fit();
             self.tokens = tokens;
             if follows && (self.view.layer_column - new).abs() >= 0.5 {
                 self.view.layer_column = new;
                 self.outline.column.set(new as f32);
-                self.changed(false, cx);
+                if fitted {
+                    self.fit_time(cx);
+                } else {
+                    self.changed(false, cx);
+                }
             }
             self.frame = None;
             self.rebuild_presentation(cx);
@@ -1526,10 +1550,10 @@ impl TimelineSurface {
     }
 
     pub fn fit_time(&mut self, cx: &mut Context<Self>) {
-        let width = (f32::from(self.bounds.size.width) as f64 - self.view.layer_column).max(1.);
-        if self.model.index.duration > 0. {
-            self.view.pps =
-                ((width - FIT_ROOM).max(1.) / self.model.index.duration).clamp(PPS.0, PPS.1);
+        if let Some(pps) = fitted_pps(f32::from(self.bounds.size.width) as f64,
+            self.view.layer_column, self.model.index.duration)
+        {
+            self.view.pps = pps;
             self.view.scroll_time = 0.;
             self.changed(true, cx);
         }
@@ -2637,9 +2661,13 @@ impl TimelineSurface {
     ) -> Option<Arc<Frame>> {
         let mut moved = self.bounds != bounds;
         if moved {
+            // A mod can resize the dock (or change its gutter) while the
+            // timeline has never been zoomed. Follow Fit, not a stale number
+            // of pixels per second from the mod's width.
+            let refit = self.bounds.size.width != bounds.size.width && self.follows_time_fit();
             self.bounds = bounds;
             self.frame = None;
-            if !self.fitted && self.model.index.duration > 0. {
+            if (!self.fitted || refit) && self.model.index.duration > 0. {
                 self.fit_time(cx);
             }
             self.clamp_scroll();
@@ -11281,6 +11309,19 @@ mod cull_tests {
             covered,
             decorative: false,
         }
+    }
+
+    #[test]
+    fn interface_resize_refits_only_a_fitted_timeline() {
+        use super::{fitted_pps, follows_time_fit};
+        let stock = fitted_pps(1116., 320., 12.).unwrap();
+        let modified = fitted_pps(1046., 330., 12.).unwrap();
+        assert_eq!(stock, 63.);
+        assert!((modified - 56.333333333333336).abs() < 1e-9);
+        assert!(follows_time_fit(stock, 0., 1116., 320., 12.));
+        assert!(follows_time_fit(modified, 0., 1046., 330., 12.));
+        assert!(!follows_time_fit(150., 0., 1046., 330., 12.), "manual zoom");
+        assert!(!follows_time_fit(modified, 2., 1046., 330., 12.), "manual scroll");
     }
 
     #[test]

@@ -190,6 +190,7 @@ thread_local! {
 pub struct Controller {
     pub builtins: crate::builtins::Host,
     pub extensions: crate::extensions::Extensions,
+    pub(crate) bridge_windows: Option<crate::panel_bridge::Shared>,
     pub(crate) project_extension_scope: Option<(u64, pm_compat_runner::host::ProjectScope)>,
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
@@ -1732,6 +1733,7 @@ impl Controller {
         Self {
             builtins,
             extensions,
+            bridge_windows: None,
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
@@ -5797,9 +5799,13 @@ impl Controller {
                 {
                     let controller = cx.entity().downgrade();
                     cx.defer(move |cx| {
-                        let _ = shell.update(cx, |e, cx| e.toggle_interface_mod(&id, enabled, cx));
                         if let Some(c) = controller.upgrade() {
-                            c.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
+                            if let Err(error) = crate::panel_bridge::toggle_interface_mod_live(&c, &shell, &id, enabled, cx) {
+                                c.update(cx, |ctrl, cx| {
+                                    ctrl.message = format!("Couldn't switch interface mod: {error}");
+                                    cx.notify();
+                                });
+                            }
                         }
                     });
                 }

@@ -205,6 +205,9 @@ pub struct Editor {
     pub controls: pm_design::ControlStyleRegistry,
     pub suspended_mods: std::collections::BTreeMap<String, serde_json::Value>,
     pub studio_name: Option<String>,
+    pub interface_baseline: Option<crate::interface_mod::InterfaceBaseline>,
+    /// Derived app-side difference labels, not an additional source of truth.
+    pub interface_app_changes: Vec<String>,
     interface_mod_revision: std::cell::Cell<u64>,
     component_cmd_tx: Option<async_channel::Sender<Command>>,
     component_notify_tx: Option<async_channel::Sender<bool>>,
@@ -372,6 +375,8 @@ impl Editor {
             controls: Default::default(),
             suspended_mods: Default::default(),
             studio_name: None,
+            interface_baseline: None,
+            interface_app_changes: Vec::new(),
             interface_mod_revision: std::cell::Cell::new(1),
             component_cmd_tx: None,
             component_notify_tx: None,
@@ -401,8 +406,10 @@ impl Editor {
             let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
         self.chrome = persisted.chrome;
+        self.sync_hidden_panel_headers_from_chrome();
         self.controls = persisted.controls;
         self.suspended_mods = persisted.suspended_mods;
+        self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
         self.prune_mounted_component_state();
         if let Some(km_val) = persisted.keymap {
@@ -437,6 +444,7 @@ impl Editor {
             crate::interface_mod::PersistedInterfaceMod::from_control_plane(&self.control_plane());
         bundle.suspended_mods = self.suspended_mods.clone();
         bundle.studio_name = self.studio_name.clone();
+        bundle.baseline = self.interface_baseline.clone();
         if let Err(err) = bundle.save_atomic(&mod_path) {
             eprintln!("Warning: could not persist interface-mod.json: {err}");
         }
@@ -446,13 +454,15 @@ impl Editor {
     pub fn interface_mods_fact(&self) -> serde_json::Value {
         let plane = self.control_plane();
         let workspace_name = workspace::record_name(&self.record);
-        crate::interface_mod::build_interface_mods_fact(
+        crate::interface_mod::build_interface_mods_fact_with_baseline(
             &plane,
             &self.tokens,
             workspace_name,
             self.studio_name.as_deref(),
             &self.suspended_mods,
             self.interface_mod_revision.get(),
+            self.interface_baseline.as_ref(),
+            &self.interface_app_changes,
         )
     }
 
@@ -502,6 +512,9 @@ impl Editor {
                     let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
                     self.chrome = crate::control_plane::EditorChromeState::default();
                     self.chrome.toolbar.hide_extension_items = Some(true);
+                    self.sync_hidden_panel_headers_from_chrome();
+                    self.chrome_rail_sizes.borrow_mut().clear();
+                    self.chrome_rail_rects.clear();
                     self.controls = pm_design::ControlStyleRegistry::default();
                     self.studio_name = None;
                     self.prune_mounted_component_state();
@@ -629,6 +642,8 @@ impl Editor {
     /// Resets all active and suspended interface mods back to stock Powermove.
     pub fn reset_interface_mods(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.suspended_mods.clear();
+        self.interface_baseline = None;
+        self.interface_app_changes.clear();
         self.studio_name = None;
         self.chrome = crate::control_plane::EditorChromeState::default();
         self.chrome.toolbar.hide_extension_items = Some(true);
@@ -662,6 +677,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
+        if self.interface_baseline.is_none() {
+            self.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
+                self.control_plane(), serde_json::Value::Null, self.studio_name.clone(),
+            ));
+        }
         if let Some(theme) = bundle.theme {
             crate::theme::set_override(theme).map_err(|e| e.0)?;
         } else {
