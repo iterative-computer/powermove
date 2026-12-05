@@ -94,9 +94,11 @@ impl Playhead {
             shown: vec![],
         }
     }
-    /// Colours follow the tokens (a theme or appearance change).
+    /// Colours and the pin follow the timeline's tokens (a theme, a look's
+    /// `materials.playhead` or an appearance change), as the paused head.
     pub fn style(&self, t: &pm_design::Tokens, scale: f64) {
         let p = t.playhead();
+        self.head.setPath(Some(&*pin_path(p.head as f64)));
         let accent = colour(p.color, 1.);
         let panel = colour(p.halo.0, 1.);
         unsafe {
@@ -115,8 +117,9 @@ impl Playhead {
         let array = NSArray::from_slice(&colours);
         unsafe { self.trail.setColors(Some(&array)) };
     }
-    /// Place the line (`line` pt wide, `tall` pt from `bottom` up, at `x` in
-    /// the parent) and the trail over the tracks below the ruler, right of
+    /// Place the line (`tall` pt from `bottom` up, at `x` in the parent) and
+    /// its pin where the paused timeline draws them ([`pm_design::Playhead::geometry`]
+    /// in the timeline's tokens `t`, flipped to the parent's y-up), and the trail over the tracks below the ruler, right of
     /// `tracks_left`. The trail's speed is `travel`, the head's time in points
     /// (seconds × zoom), as v1: scrolling the view is not the head moving.
     #[allow(clippy::too_many_arguments)]
@@ -126,26 +129,17 @@ impl Playhead {
         travel: f64,
         tracks_left: f64,
         bottom: f64,
-        line: f64,
         tall: f64,
         ruler: f64,
         moving: bool,
         t: &pm_design::Tokens,
     ) {
-        // As the paused timeline: the pin's point rests `head_foot` above
-        // the foot of the ruler and the line starts just inside the pin.
-        let p = t.playhead();
-        let (d, foot) = (p.head as f64, p.head_foot as f64);
-        let above = (ruler - foot - 1.).clamp(0., tall);
-        let line_tall = tall - above;
+        let (line, pin) = flipped(&t.playhead(), x, bottom, ruler, tall);
         unsafe {
             let _: () = objc2::msg_send![&*self.line, setFrame: NSRect::new(
-                NSPoint::new(x - line / 2., bottom), NSSize::new(line, line_tall))];
+                NSPoint::new(line[0], line[1]), NSSize::new(line[2], line[3]))];
         }
-        self.head.setFrame(NSRect::new(
-            NSPoint::new((line - d) / 2., line_tall - 1.),
-            NSSize::new(d, d),
-        ));
+        self.head.setFrame(NSRect::new(NSPoint::new(pin[0], pin[1]), NSSize::new(pin[2], pin[3])));
         let width = if moving && !t.accessibility.reduce_motion {
             self.spring.step(travel, Instant::now())
         } else {
@@ -410,6 +404,15 @@ impl Drop for Skimmer {
 }
 /// v1's playhead pin, `d` pt square in a y-up layer: a flat top, straight
 /// sides down to its shoulders, then a point at the bottom centre.
+/// The playing head's frames from the paused geometry: the line in the
+/// parent (y up, its foot at `bottom`) and the pin in the line's own
+/// coordinates, as `(x, y, w, h)`.
+pub(crate) fn flipped(p: &pm_design::Playhead, x: f64, bottom: f64, ruler: f64, tall: f64) -> ([f64; 4], [f64; 4]) {
+    let ([px, py, pw, ph], [lx, ly, lw, lh]) = p.geometry(x, ruler, tall);
+    let line = [lx, bottom + (tall - (ly + lh)), lw, lh];
+    let pin = [px - lx, (ly + lh) - (py + ph), pw, ph];
+    (line, pin)
+}
 fn pin_path(d: f64) -> impl std::ops::Deref<Target = CGMutablePath> {
     let path = CGMutablePath::new();
     let shoulder = d * (5. / 11.);
@@ -449,5 +452,29 @@ mod tests {
             assert!(width >= 0.);
         }
         assert_eq!(width, 0.);
+    }
+
+    /// Paused/playing parity (looks slice 5): the playing head's CALayer
+    /// frames, flipped back to the timeline's top-down space, are exactly
+    /// the paused head's pin and line, stock and under a look's playhead.
+    #[test]
+    fn the_playing_head_places_the_paused_geometry() {
+        let stock = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+        let recipes = pm_design::look::Recipes::parse(
+            &serde_json::json!({"materials":{"playhead":{"width":3,"head":17}}}),
+        )
+        .unwrap();
+        let looked = stock.clone().with_recipes(std::sync::Arc::new(recipes));
+        for t in [stock, looked] {
+            let p = t.playhead();
+            let (x, bottom, ruler, tall) = (240.5, 30., t.metrics.ruler as f64, 180.);
+            let (line, pin) = flipped(&p, x, bottom, ruler, tall);
+            let (paused_pin, paused_line) = p.geometry(x, ruler, tall);
+            // y up from `bottom` back to y down from the top of `tall`.
+            let line_top = tall - (line[1] - bottom) - line[3];
+            assert_eq!([line[0], line_top, line[2], line[3]], paused_line);
+            let pin_top = line_top + line[3] - pin[1] - pin[3];
+            assert_eq!([line[0] + pin[0], pin_top, pin[2], pin[3]], paused_pin);
+        }
     }
 }

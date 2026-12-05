@@ -10,7 +10,7 @@ fn main() {
     let object = out.join("modelio.o");
     let library = out.join("libpm_scene3d_modelio.a");
     let target = env::var("TARGET").unwrap();
-    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into());
+    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "26.0".into());
     let status = Command::new("xcrun")
         .args([
             "--sdk",

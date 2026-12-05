@@ -235,6 +235,7 @@ impl Backend {
             self.kernel
                 .published(&self.identity.project)
                 .filter(|p| Some(p.snapshot.doc_id) == self.document)
+                .map(|p| self.native.timeline_chrome.published(p))
         }
     }
     pub(crate) fn sync(&mut self) -> Result<(), String> {

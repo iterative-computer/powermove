@@ -3513,6 +3513,7 @@ async fn wave3c_header_overrides_aliases_multitab_guard_and_status_items(
             serde_json::json!({ "id": "label-1", "side": "right", "text": "One" }),
             serde_json::json!({ "id": "label-2", "side": "right", "text": "Two" }),
         ]),
+        ..Default::default()
     };
     // 4. Floating panel with header override (title/icon/badge) renders cleanly.
     plane.chrome.floating_panels.insert(

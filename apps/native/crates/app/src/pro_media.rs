@@ -74,6 +74,20 @@ pub struct Preferences {
     /// as v1 did; off, they land in the Project panel only, as After Effects
     /// and Premiere import.
     pub import_to_timeline: bool,
+    /// Settings › Media › Media Not the Frame Size: how a placed picture
+    /// whose size differs from the composition lands.
+    pub frame_fit: FrameFitChoice,
+}
+
+/// Settings › Media › Media Not the Frame Size's choices: fitted (the whole
+/// picture, centred), filling the frame (centred), or at its own size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FrameFitChoice {
+    #[default]
+    Fit,
+    Fill,
+    None,
 }
 
 impl Default for Preferences {
@@ -89,6 +103,7 @@ impl Default for Preferences {
             background_delay_s: 5,
             still_duration_s: 0,
             import_to_timeline: true,
+            frame_fit: FrameFitChoice::Fit,
         }
     }
 }
@@ -187,6 +202,17 @@ impl Preferences {
                     .collect(),
             ),
             (
+                "media.frameFit",
+                "Media Not the Frame Size",
+                "How a picture whose size differs from the composition lands when it's placed.",
+                serde_json::json!(self.frame_fit),
+                vec![
+                    (serde_json::json!("fit"), "Fit to Frame"),
+                    (serde_json::json!("fill"), "Fill Frame"),
+                    (serde_json::json!("none"), "Keep Its Size"),
+                ],
+            ),
+            (
                 "media.cacheLimit",
                 "Media Cache Limit",
                 "Old copies and previews go first when the cache reaches this size.",
@@ -251,6 +277,19 @@ impl Preferences {
         (self.still_duration_s > 0).then(|| f64::from(self.still_duration_s))
     }
 
+    /// How placed media lands: its still duration and its fit in the frame.
+    pub fn placing(&self) -> pm_builtins::media_import::Placing {
+        use pm_kernel::commands::transform::FrameFit;
+        pm_builtins::media_import::Placing {
+            still: self.still(),
+            fit: match self.frame_fit {
+                FrameFitChoice::Fit => Some(FrameFit::Fit),
+                FrameFitChoice::Fill => Some(FrameFit::Fill),
+                FrameFitChoice::None => None,
+            },
+        }
+    }
+
     /// What the render cache's background rendering does.
     pub fn background(&self) -> pm_engine_service::render_cache::Background {
         pm_engine_service::render_cache::Background {
@@ -294,6 +333,9 @@ impl Preferences {
             }
             "media.importToTimeline" => {
                 self.import_to_timeline = value.as_bool().ok_or("Invalid setting value")?;
+            }
+            "media.frameFit" => {
+                self.frame_fit = serde_json::from_value(value.clone()).map_err(bad)?;
             }
             "media.stillDuration" => {
                 let seconds: u32 = serde_json::from_value(value.clone()).map_err(bad)?;

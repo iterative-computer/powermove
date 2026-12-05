@@ -244,25 +244,41 @@ const commandApi: Commands = {
   },
 };
 
-const themes = new Map<
-  string,
-  { title: string; tokens: Record<string, string | number> }
->();
+type ThemeEntry = {
+  title: string;
+  tokens: Record<string, string | number>;
+  controls?: unknown;
+  materials?: unknown;
+  scopes?: unknown;
+};
+const themes = new Map<string, ThemeEntry>();
 const publishThemes = () =>
   native(
     "themes.set",
-    [...themes].map(([id, t]) => ({ id, title: t.title, tokens: t.tokens })),
+    [...themes].map(([id, t]) => ({ id, ...t })),
   );
 const themeApi: Themes = {
   register(theme) {
-    const { id, title, tokens } = theme ?? ({} as never);
+    const { id, title, tokens = {}, controls, materials, scopes } = theme ?? ({} as never);
     if (typeof id !== "string" || !id || typeof title !== "string" || !title)
       throw new Error("A theme needs an id and a title");
     if (!tokens || typeof tokens !== "object" || Array.isArray(tokens))
       throw new Error("A theme needs a tokens object");
-    const entry = { title, tokens: { ...tokens } };
+    // The native side validates the recipes (pm_design::look) and refuses
+    // the whole registration if one is invalid.
+    const entry: ThemeEntry = { title, tokens: { ...tokens } };
+    if (controls !== undefined) entry.controls = JSON.parse(JSON.stringify(controls));
+    if (materials !== undefined) entry.materials = JSON.parse(JSON.stringify(materials));
+    if (scopes !== undefined) entry.scopes = JSON.parse(JSON.stringify(scopes));
+    const previous = themes.get(id);
     themes.set(id, entry);
-    publishThemes();
+    try {
+      publishThemes();
+    } catch (error) {
+      if (previous) themes.set(id, previous);
+      else themes.delete(id);
+      throw error;
+    }
     return () => {
       if (themes.get(id) === entry) {
         themes.delete(id);

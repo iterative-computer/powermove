@@ -228,6 +228,17 @@ pub fn seeded(stored: &[Value]) -> Vec<Value> {
     }
     out
 }
+/// The extensions a studio workspace turns on while it is active (none for
+/// an ordinary workspace or a built-in).
+pub fn extensions(record: &Value) -> Vec<String> {
+    record
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect()
+}
 pub fn record_id(record: &Value) -> Option<&str> {
     record
         .get("id")

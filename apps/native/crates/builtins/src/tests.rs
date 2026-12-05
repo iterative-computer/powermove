@@ -3373,6 +3373,68 @@ fn an_extension_offers_a_theme_the_window_can_apply() {
     panels.close();
     actor.shutdown();
 }
+/// A theme's control recipes ride with it to the window; an invalid one
+/// refuses the registration (the publish check's activation fails) and
+/// leaves what was registered as it was.
+#[test]
+fn a_theme_carries_control_recipes_and_an_invalid_one_registers_nothing() {
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = |recipe: &str| {
+        json!({
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": format!("import {{ jsx }} from 'powermove/jsx-runtime';
+                    export function activate({{ themes }}) {{
+                        themes.register({{ id: 'ink', title: 'Ink', {recipe} }});
+                        themes.activate('ink');
+                    }}
+                    export function view() {{ return jsx('text', {{ children: 'Themed' }}); }}")
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+            }
+        })
+    };
+    finish(
+        panels
+            .mount_extension(
+                "synthetic-look",
+                &graph("controls: { checkbox: { ink: '#ff3b30' } }, scopes: { 'panel:inspector': { controls: { checkbox: { on: { ink: 'colors.accent' } } } } }"),
+                None,
+            )
+            .unwrap(),
+    );
+    assert!(panels.take_errors().is_empty());
+    let (revision, list) = panels.themes_since(0).expect("registered");
+    assert_eq!(
+        list,
+        vec![json!({"panel":"synthetic-look","id":"ink","title":"Ink","tokens":{},
+            "controls":{"checkbox":{"ink":"#ff3b30"}},
+            "scopes":{"panel:inspector":{"controls":{"checkbox":{"on":{"ink":"colors.accent"}}}}}})]
+    );
+    let bad = panels.mount_extension("synthetic-bad", &graph("controls: { checkbox: { fill: '#ff3b30' } }"), None);
+    let failed = match bad {
+        Err(error) => error.to_string(),
+        Ok(ticket) => {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let result = loop {
+                if let Some(result) = ticket.try_take() {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "v4 ticket timed out");
+                thread::sleep(Duration::from_millis(1));
+            };
+            result.err().map(|e| e.to_string()).unwrap_or_else(|| panels.take_errors().join("\n"))
+        }
+    };
+    assert!(failed.contains("checkbox.fill"), "{failed}");
+    // Nothing of the bad theme registered; the good one is untouched.
+    assert!(panels.themes_since(revision).map_or(true, |(_, l)| l.len() == 1 && l[0]["id"] == "ink"));
+    panels.close();
+    actor.shutdown();
+}
 #[test]
 fn an_extension_adds_items_to_a_panel_context_menu() {
     let actor = actor();
@@ -3575,12 +3637,15 @@ fn graph_of(index: &str) -> Value {
     })
 }
 /// The project's published `chrome` once `done` holds for it.
-fn chrome_when(actor: &KernelActor, done: impl Fn(&Value) -> bool) -> Value {
+/// The stored workspace's `chrome` (`panels: None`) or the one the window's
+/// panels read, with `timeline.chrome` contributions over it.
+fn chrome_when(actor: &KernelActor, panels: Option<&Builtins>, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let chrome = actor
             .handle()
             .published("synthetic")
+            .map(|p| panels.map_or(p.clone(), |b| b.timeline_published(p)))
             .and_then(|p| {
                 serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&p.workspace))
                     .ok()
@@ -3615,7 +3680,7 @@ fn overlay_text(panels: &Builtins, overlay: &str, want: &str) {
     }
 }
 #[test]
-fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
+fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspace() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     // Three edits in a row: none replaces another. Main stores layer
@@ -3633,25 +3698,29 @@ fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
         export const view = () => jsx('text', { children: 'B' });",
     );
     finish(panels.mount_extension("chrome-a", &a, None).unwrap());
-    chrome_when(&actor, |c| {
+    let shown = Some(&panels);
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":40,"gutterWidth":340,"showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
     });
     finish(panels.mount_extension("chrome-b", &b, None).unwrap());
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":30,"gutterWidth":340,"surfaceOrder":"reversed","showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
             && c["timelineSurfaceOrder"] == "reversed"
     });
-    // A leaving under B: B's row height stays; A's gutter goes back.
+    // The stored workspace holds none of it: the adapter writes nothing.
+    let stored = chrome_when(&actor, None, |_| true);
+    assert!(stored["timeline"].is_null() && stored["timelineSurfaceOrder"].is_null(), "{stored}");
+    // A leaving under B: B's row height stays; A's gutter goes.
     panels.unmount_extension("chrome-a");
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"] == json!({"rowHeight":30,"surfaceOrder":"reversed"})
     });
-    // B leaving puts back the original, sibling field included.
+    // B leaving shows the stored workspace, sibling field included.
     panels.unmount_extension("chrome-b");
-    chrome_when(&actor, |c| {
-        c["timeline"] == json!({}) && c.get("timelineSurfaceOrder").is_none()
+    chrome_when(&actor, shown, |c| {
+        c["timeline"].is_null() && c.get("timelineSurfaceOrder").is_none()
     });
     panels.close();
     actor.shutdown();
@@ -3673,7 +3742,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
     );
     finish(panels.mount_extension("failing", &graph, None).unwrap());
     overlay_text(&panels, "failing@viewer", "Shown");
-    chrome_when(&actor, |c| c["timeline"]["rowHeight"] == 44);
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["rowHeight"] == 44);
     assert_ne!(panels.painters_revision(), 0);
     // Over the isolate's external-memory quota: the generation fails.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -3686,7 +3755,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(failed.is_err(), "{failed:?}");
-    chrome_when(&actor, |c| c["timeline"].get("rowHeight").is_none());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"].get("rowHeight").is_none());
     assert!(
         panels
             .take_cleared_overlays()

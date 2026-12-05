@@ -14,6 +14,7 @@ pub mod color;
 pub mod control_style;
 pub mod corner;
 pub mod dots;
+pub mod look;
 pub mod motion;
 mod recipe;
 pub mod settings;
@@ -740,6 +741,10 @@ pub struct Tokens {
     pub welcome: Welcome,
     #[serde(skip)]
     viewer_patched: bool,
+    /// The theme's control recipes, resolved for these tokens' scope
+    /// ([`look`]). Not a token: never serialized, stock by default.
+    #[serde(skip)]
+    pub look: look::Look,
 }
 /// Layer colours, dark then light: the body of a kind badge and the hue a
 /// strip takes. Text on them is `text`.
@@ -1296,6 +1301,7 @@ impl Tokens {
             text_size: TextSize::new(),
             ink: Ink::new(),
             welcome: Welcome::new(),
+            look: Default::default(),
             translucency: {
                 // Two surface tones per appearance. Chrome (the title bar
                 // band, the sidebar's glass and the ground around the

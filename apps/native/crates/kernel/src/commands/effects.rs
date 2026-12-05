@@ -223,11 +223,90 @@ impl EffectCommand {
     }
 }
 
-/// The layer, refusing types without effects
+/// Audio effects (`audio.*` types, `pm_fx_defs::audio`) live in a layer's
+/// `audioFx` chain; every other effect in `fx`.
+pub const AUDIO_FX: &str = "audioFx";
+
+/// The chain an effect type belongs to.
+pub fn chain_for_type(effect_type: &str) -> &'static str {
+    if effect_type.starts_with("audio.") {
+        AUDIO_FX
+    } else {
+        "fx"
+    }
+}
+
+/// `add_effect` of an audio effect (`pm_fx_defs::audio`): its definition,
+/// `parameters` over the defaults, and `inputs` (a compressor's
+/// `sidechain`). Properties' Add Audio Effect and the Audio panel's quick
+/// fixes add effects this way, as `pm.audio.effects.add` does.
+pub fn add_audio_effect(
+    layer_id: &str,
+    effect_type: &str,
+    parameters: Map,
+    inputs: Option<Value>,
+) -> Option<AddEffect> {
+    let def = pm_fx_defs::audio::definition_of(effect_type)?;
+    let params = def
+        .params
+        .iter()
+        .map(|p| ParamDefinition {
+            key: p.k.clone(),
+            kind: p.kind.clone().unwrap_or_else(|| "number".into()),
+            default: pm_model::json::parse(&p.def.to_string()).unwrap_or(Value::Null),
+            min: p.min.as_ref().and_then(serde_json::Number::as_f64),
+            max: p.max.as_ref().and_then(serde_json::Number::as_f64),
+            reference: p.is_reference(),
+        })
+        .collect();
+    Some(AddEffect {
+        layer_id: layer_id.into(),
+        effect_id: super::new_id("f"),
+        definition: EffectDefinition {
+            effect_type: def.id.clone(),
+            version: 1,
+            label: def.label.clone(),
+            params,
+            source_processing: false,
+            backdrop: false,
+        },
+        parameters,
+        inputs,
+        open: true,
+        enabled: true,
+        enabled_animation: None,
+        index: None,
+    })
+}
+
+/// Layers that sound: audio, a video's soundtrack, a precomposition's mix.
+fn has_audio_effects(layer_type: &str) -> bool {
+    matches!(layer_type, "audio" | "video" | "precomp")
+}
+
+/// The chain holding an effect (by id or type): `fx` first, then `audioFx`.
+fn chain_of(layer: &Value, effect: &str) -> &'static str {
+    if find_effect_in(layer, "fx", effect).is_none() && find_effect_in(layer, AUDIO_FX, effect).is_some() {
+        AUDIO_FX
+    } else {
+        "fx"
+    }
+}
+
+/// The layer, refusing types without effects of `chain`
 /// (`<Type> layers do not support visual effects`).
-fn effect_layer(cx: &Cx<'_>, layer_id: &str) -> Result<(LayerLoc, Value), CommandError> {
+fn effect_layer_for(cx: &Cx<'_>, layer_id: &str, chain: &str) -> Result<(LayerLoc, Value), CommandError> {
     let (loc, layer) = cx.layer_mut_checked(layer_id)?;
     let t = values::text(&layer, "type").unwrap_or_default();
+    if chain == AUDIO_FX {
+        if !has_audio_effects(t) {
+            return Err(CommandError::Invalid(format!(
+                "{} layers do not support audio effects",
+                capitalized(t)
+            )));
+        }
+        return Ok((loc, layer));
+    }
     if !layers::has_effects(t) {
         return Err(CommandError::Invalid(format!(
             "{} layers do not support visual effects",
@@ -244,21 +323,21 @@ fn capitalized(t: &str) -> String {
         .unwrap_or_default()
 }
 
-fn fx_list(layer: &mut Value) -> &mut Vec<Value> {
+fn fx_list<'a>(layer: &'a mut Value, chain: &str) -> &'a mut Vec<Value> {
     let m = values::obj(layer);
-    if m.get("fx").and_then(Value::as_array).is_none() {
-        m.insert("fx", Value::Array(Vec::new()));
+    if m.get(chain).and_then(Value::as_array).is_none() {
+        m.insert(chain, Value::Array(Vec::new()));
     }
-    m.get_mut("fx").and_then(Value::as_array_mut).expect("made")
+    m.get_mut(chain).and_then(Value::as_array_mut).expect("made")
 }
 
-fn fx_at(layer: &Value, i: usize) -> Option<&Value> {
-    layer.get("fx")?.as_array()?.get(i)
+fn fx_at<'a>(layer: &'a Value, chain: &str, i: usize) -> Option<&'a Value> {
+    layer.get(chain)?.as_array()?.get(i)
 }
 
 /// `layer.fx.find(item => item.id === effect || item.type === effect)`.
-fn find_effect(layer: &Value, effect: &str) -> Option<usize> {
-    layer.get("fx")?.as_array()?.iter().position(|e| {
+fn find_effect_in(layer: &Value, chain: &str, effect: &str) -> Option<usize> {
+    layer.get(chain)?.as_array()?.iter().position(|e| {
         values::text(e, "id") == Some(effect) || values::text(e, "type") == Some(effect)
     })
 }
@@ -410,7 +489,8 @@ fn make_effect(id: &str, def: &EffectDefinition) -> Value {
 
 /// `addEffect(command)`.
 fn add_effect(cx: &mut Cx<'_>, c: &AddEffect) -> Result<(), CommandError> {
-    let (loc, mut layer) = effect_layer(cx, &c.layer_id)?;
+    let chain = chain_for_type(&c.definition.effect_type);
+    let (loc, mut layer) = effect_layer_for(cx, &c.layer_id, chain)?;
     layers::safe_patch(&c.parameters, "effect parameters")?;
     let fps = cx.fps(loc.comp_id.as_deref());
     let from = values::num(&layer, "from").unwrap_or(0.0);
@@ -486,16 +566,18 @@ fn add_effect(cx: &mut Cx<'_>, c: &AddEffect) -> Result<(), CommandError> {
             existing.insert(k.clone(), v.clone());
         }
     }
-    if find_effect(&layer, &c.effect_id)
-        .and_then(|i| fx_at(&layer, i))
-        .is_some_and(|e| values::text(e, "id") == Some(c.effect_id.as_str()))
-    {
+    // Ids are unique across both chains: keys address `<id>.<param>`.
+    if ["fx", AUDIO_FX].into_iter().any(|ch| {
+        find_effect_in(&layer, ch, &c.effect_id)
+            .and_then(|i| fx_at(&layer, ch, i))
+            .is_some_and(|e| values::text(e, "id") == Some(c.effect_id.as_str()))
+    }) {
         return Err(CommandError::Invalid(format!(
             "Effect id already exists: {}",
             c.effect_id
         )));
     }
-    let list = fx_list(&mut layer);
+    let list = fx_list(&mut layer, chain);
     let at = c.index.unwrap_or(list.len()).min(list.len());
     list.insert(at, fx);
     cx.put_layer(&loc, layer)
@@ -503,8 +585,12 @@ fn add_effect(cx: &mut Cx<'_>, c: &AddEffect) -> Result<(), CommandError> {
 
 /// `removeEffect(command)`: by id, or every effect of a type.
 fn remove_effect(cx: &mut Cx<'_>, layer_id: &str, effect: &str) -> Result<(), CommandError> {
-    let (loc, mut layer) = effect_layer(cx, layer_id)?;
-    let list = fx_list(&mut layer);
+    let chain = {
+        let (_, layer) = cx.layer_mut_checked(layer_id)?;
+        chain_of(&layer, effect)
+    };
+    let (loc, mut layer) = effect_layer_for(cx, layer_id, chain)?;
+    let list = fx_list(&mut layer, chain);
     let before = list.len();
     list.retain(|e| {
         values::text(e, "id") != Some(effect) && values::text(e, "type") != Some(effect)
@@ -522,17 +608,21 @@ fn set_effect(
     effect: &str,
     patch: &EffectPatch,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer) = effect_layer(cx, layer_id)?;
-    let index = find_effect(&layer, effect)
+    let chain = {
+        let (_, layer) = cx.layer_mut_checked(layer_id)?;
+        chain_of(&layer, effect)
+    };
+    let (loc, mut layer) = effect_layer_for(cx, layer_id, chain)?;
+    let index = find_effect_in(&layer, chain, effect)
         .ok_or_else(|| CommandError::EffectNotFound(effect.to_owned()))?;
-    let id = fx_at(&layer, index)
+    let id = fx_at(&layer, chain, index)
         .and_then(|e| values::text(e, "id"))
         .unwrap_or_default()
         .to_owned();
     if let Some(inputs) = &patch.inputs {
         // The definition is the registry's; the shape is checked here.
         let checked = check_inputs(inputs, None)?;
-        let fx = &mut fx_list(&mut layer)[index];
+        let fx = &mut fx_list(&mut layer, chain)[index];
         let m = values::obj(fx);
         if m.get("inputs").and_then(Value::as_object).is_none() {
             m.insert("inputs", Value::Object(Map::new()));
@@ -546,10 +636,10 @@ fn set_effect(
         }
     }
     if let Some(open) = patch.open {
-        values::obj(&mut fx_list(&mut layer)[index]).insert("open", Value::Bool(open));
+        values::obj(&mut fx_list(&mut layer, chain)[index]).insert("open", Value::Bool(open));
     }
     if let Some(i) = patch.index {
-        let list = fx_list(&mut layer);
+        let list = fx_list(&mut layer, chain);
         let to = i.min(list.len().saturating_sub(1));
         if to != index {
             let e = list.remove(index);
@@ -558,7 +648,7 @@ fn set_effect(
     }
     let enabled = patch.enabled;
     let animated = layer
-        .get("fx")
+        .get(chain)
         .and_then(Value::as_array)
         .and_then(|l| {
             l.iter()
@@ -567,7 +657,7 @@ fn set_effect(
         .and_then(|e| e.get("on"))
         .is_some_and(values::is_property);
     if let Some(on) = enabled.filter(|_| !animated) {
-        let list = fx_list(&mut layer);
+        let list = fx_list(&mut layer, chain);
         if let Some(e) = list
             .iter_mut()
             .find(|e| values::text(e, "id") == Some(id.as_str()))
@@ -597,9 +687,16 @@ fn duplicate(
             "new_ids must pair with effect_ids".into(),
         ));
     }
-    let (loc, mut layer) = effect_layer(cx, layer_id)?;
+    let chain = match effect_ids.first() {
+        Some(first) => {
+            let (_, layer) = cx.layer_mut_checked(layer_id)?;
+            chain_of(&layer, first)
+        }
+        None => "fx",
+    };
+    let (loc, mut layer) = effect_layer_for(cx, layer_id, chain)?;
     for (id, new) in effect_ids.iter().zip(new_ids) {
-        let list = fx_list(&mut layer);
+        let list = fx_list(&mut layer, chain);
         let index = list
             .iter()
             .position(|e| values::text(e, "id") == Some(id.as_str()))

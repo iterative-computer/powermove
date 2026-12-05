@@ -376,8 +376,9 @@ struct Broker {
     /// Realms with a clip painter (`timeline.paint`), and a revision that
     /// moves whenever one arrives or leaves.
     painters: Mutex<(u64, std::collections::BTreeSet<String>)>,
-    /// The `timeline.chrome` writer (`chrome.rs`), started on first use.
-    chrome: Mutex<Option<std::sync::mpsc::Sender<chrome::ChromeEdit>>>,
+    /// The window's `timeline.chrome` contributions (`chrome.rs`): shown over
+    /// the stored workspace, never written into it.
+    chrome: Arc<chrome::Contributions>,
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
@@ -1590,10 +1591,11 @@ impl Builtins {
         // Speech model downloads publish Settings › Transcription again, and
         // the Export sheet's encoder checks the sheet.
         crate::wakers::watch(&wake);
-        let (agent, carried) = match carry.map(AgentCarry::adopt) {
+        let (agent, carried): (Arc<agent_host::AgentLink>, _) = match carry.map(AgentCarry::adopt) {
             Some((link, state)) => (link, Some(state)),
             None => Default::default(),
         };
+        agent.set_wake(wake.clone());
         let broker = Arc::new(Broker {
             extensions: Default::default(),
             project: project.into(),
@@ -1952,7 +1954,8 @@ impl Builtins {
     /// Every extension command in this window when they changed since `seen`:
     /// `(revision, [{panel, id, title, key}])`.
     /// Themes v4 extensions offer, when they changed since `seen`: each
-    /// `{panel, id, title, tokens}`.
+    /// `{panel, id, title, tokens}`, with `controls` and `scopes` when the
+    /// theme carries control recipes.
     pub fn themes_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         let themes = self.broker.themes.shared();
         (themes.0 != seen).then(|| {
@@ -2375,6 +2378,12 @@ impl Builtins {
         let view = self.broker.timeline_view.shared().clone();
         models::pin_speed_request(view, &published, &mut request)?;
         Ok(request)
+    }
+    /// `p` as the window's panels read it: the extensions' `timeline.chrome`
+    /// over the stored workspace (`chrome.rs`). The same publication when no
+    /// extension sets any.
+    pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
+        self.broker.chrome.published(p)
     }
     pub fn update_facts(&self, facts: Value) {
         *self.broker.facts.shared() = facts.clone();
@@ -3297,6 +3306,7 @@ impl EngineProxy for Broker {
             };
             backend_value.native.agent_link = self.agent.clone();
             backend_value.native.timeline_view = self.timeline_view.clone();
+            backend_value.native.timeline_chrome = self.chrome.clone();
             backend_value.native.timeline_outline = self.timeline_outline.clone();
             if let Some(model) = backend_value.model.as_mut() {
                 model.clipboard = self.effect_clipboard.shared().clone();
@@ -3712,6 +3722,17 @@ impl EngineProxy for Broker {
                 if !valid {
                     return Err(Error::Invalid("themes need an id, a title and tokens"));
                 }
+                // Control recipes (`controls`, `scopes`) are validated here, for
+                // every load path: a bad recipe refuses the registration, so
+                // the publish check refuses the extension before it goes live.
+                for theme in input.as_array().into_iter().flatten() {
+                    if let Err(error) = pm_design::look::Recipes::parse(theme) {
+                        return Err(Error::Host(format!(
+                            "Theme {}: {error}",
+                            theme["id"].as_str().unwrap_or_default()
+                        )));
+                    }
+                }
                 let mut themes = self.themes.shared();
                 themes.0 += 1;
                 themes.1.insert(panel.into(), input.clone());
@@ -3838,11 +3859,9 @@ impl EngineProxy for Broker {
                         "timeline chrome needs at least one known field",
                     ));
                 }
-                self.chrome_edit(chrome::ChromeEdit::Set {
-                    panel: panel.into(),
-                    generation: generation.number,
-                    patch,
-                });
+                if self.chrome.set(panel, generation.number, &patch) {
+                    (self.wake)();
+                }
                 Ok(Value::Null)
             }
             "timeline.painted" => {
@@ -4050,6 +4069,7 @@ fn inspector_platform<'a>(panel: &str, request: &'a Value) -> Result<(&'a str, V
             Some("animator-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("animator-add-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("vector-menu") => return Ok(("contextMenu", input["items"].clone())),
+            Some("audio-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("row-menu") => {
                 let items = input["items"]
                     .as_array()
@@ -4153,21 +4173,11 @@ impl Broker {
     fn all_entries(&self) -> Vec<Arc<Mutex<Entry>>> {
         self.entries.shared().values().cloned().collect()
     }
-    /// Queues a `timeline.chrome` edit for this window's chrome writer.
-    fn chrome_edit(&self, edit: chrome::ChromeEdit) {
-        let mut writer = self.chrome.shared();
-        let tx = writer
-            .get_or_insert_with(|| chrome::spawn_writer(self.kernel.clone(), self.project.clone()));
-        let _ = tx.send(edit);
-    }
-    /// An extension (or one failed generation of it) leaving puts back the
-    /// timeline chrome it set.
+    /// An extension (or one failed generation of it) leaving takes its
+    /// timeline chrome with it.
     fn forget_timeline(&self, panel: &str, generation: Option<u64>) {
-        if self.chrome.shared().is_some() {
-            self.chrome_edit(chrome::ChromeEdit::Forget {
-                panel: panel.into(),
-                generation,
-            });
+        if self.chrome.forget(panel, generation) {
+            (self.wake)();
         }
     }
     fn forget_painter(&self, panel: &str) {

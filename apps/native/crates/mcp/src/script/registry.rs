@@ -11,6 +11,30 @@ use std::fmt::Write;
 /// One line on what each built-in effect or transition does. An extension's
 /// own `description` (or its label) is used for anything else.
 const DESCRIPTIONS: &[(&str, &str)] = &[
+    (
+        "audio.voice",
+        "Voice enhance: speech isolated from noise and room by the on-device model (rendered once per clip, cached), blended in by amount; dereverb trims the room.",
+    ),
+    (
+        "audio.eq",
+        "Parametric EQ: high pass, low shelf, four bells, high shelf, low pass; each section has its own switch.",
+    ),
+    (
+        "audio.compressor",
+        "Compressor; a sidechain layer ducks this sound under it.",
+    ),
+    ("audio.gate", "Noise gate: closes below the threshold, down by range."),
+    ("audio.expander", "Gentle downward expander: lowers noise between words."),
+    ("audio.deesser", "De-esser: tames sibilance above its frequency."),
+    ("audio.limiter", "Look-ahead peak limiter holding the ceiling."),
+    ("audio.dehum", "De-hum: notches 50 or 60 Hz mains hum and its harmonics."),
+    ("audio.deplosive", "De-plosive: tames low pops from p and b."),
+    ("audio.declick", "De-click: repairs short clicks and mouth noise."),
+    ("audio.reverb", "Room reverb."),
+    (
+        "audio.channel",
+        "Channels: mono, swap, one side, pan, or pick one channel of the media.",
+    ),
     ("blur", "Gaussian blur; amount in px."),
     ("motionblurDir", "Directional blur along an angle."),
     ("sharpen", "Sharpen edges."),
@@ -296,6 +320,34 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
         "/** Every installed transition. pm.transitions.list() describes them. */\ntype TransitionId = {};",
         union(transitions.iter().map(|(id, _, _)| id.as_str()))
     );
+    // Audio effects (pm.audio.effects): their own registry and types.
+    let audio = entries(state, pm_kernel::state::AUDIO_EFFECTS, project);
+    let _ = writeln!(
+        d,
+        "/** Every audio effect. pm.audio.effects.list() describes them. */\ntype AudioEffectId = {};",
+        union(audio.iter().map(|(id, _, _)| id.as_str()))
+    );
+    let mut audio_rows = vec![];
+    let _ = writeln!(
+        d,
+        "/** Each audio effect's parameters: label · unit · range · default. */\ninterface AudioEffectParams {{"
+    );
+    for (id, def, extension) in &audio {
+        let (ts, rows) = params(def, "  ");
+        let description = describe(id, def);
+        let group = def["audioGroup"].as_str().unwrap_or("Audio");
+        let _ = writeln!(
+            d,
+            "  /** {} ({}): {} */\n  {}: {ts};",
+            doc(def["label"].as_str().unwrap_or(id)),
+            doc(group),
+            doc(&description),
+            quote(id)
+        );
+        audio_rows.push(json!({"id": id, "label": def["label"].as_str().unwrap_or(id), "category": group,
+            "description": description, "extension": extension, "params": rows}));
+    }
+    let _ = writeln!(d, "}}");
     let mut transition_rows = vec![];
     let _ = writeln!(d, "interface TransitionParams {{");
     for (id, def, extension) in &transitions {
@@ -339,7 +391,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     paths.dedup();
     let _ = writeln!(
         d,
-        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on clips, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
+        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on audio clips, c.audioGain on a video clip's sound, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
         union(paths.iter().copied())
     );
     let catalog = crate::catalog::catalog();
@@ -376,7 +428,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     }));
     Registry {
         declarations: d,
-        data: json!({"effects": effect_rows, "transitions": transition_rows, "presets": presets,
+        data: json!({"effects": effect_rows, "audioEffects": audio_rows, "transitions": transition_rows, "presets": presets,
             "properties": paths, "layerTypes": layer_types,
             "captionStyleKeys": caption_styles()["default"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
             "compositionTools": crate::catalog::COMPOSITION_TOOLS}),
@@ -395,7 +447,6 @@ const NOT_ANIMATABLE: &[&str] = &[
     "c.points",
     "c.shape",
     "c.version",
-    "c.text",
     "c.font",
     "c.embeddedAudio",
 ];
@@ -441,6 +492,9 @@ fn caption_style() -> String {
             });
         let _ = writeln!(out, "  /** default {value} */\n  {key}?: {ty};");
     }
+    out.push_str(
+        "  /** Blur of a soft dark shadow under the words, px; default 0 (none). captions.place and generate add one where the picture behind is too light or busy for the text. */\n  shadow?: number;\n  /** Opacity of a dark plate behind the block, percent; default 0 (none). Added where even a shadow would not make the text readable. */\n  backplate?: number;\n",
+    );
     out.push('}');
     out
 }

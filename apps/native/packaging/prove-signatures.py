@@ -41,7 +41,7 @@ def synthetic(root):
     source = root / "synthetic.c"
     source.write_text("int main(void) { return 0; }\n")
     binary = root / "fixture"
-    run(["xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=14.0", source, "-o", binary])
+    run(["xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=26.0", source, "-o", binary])
     apps = []
     checks = {}
     for name, identifier, version in [("old", "com.powermove.signature-proof", "1.0.0"), ("new", "com.powermove.signature-proof", "2.0.0"), ("wrong", "com.powermove.signature-proof.wrong", "2.0.0")]:
@@ -54,9 +54,9 @@ def synthetic(root):
         shutil.copy2(binary, contents / "MacOS/Powermove")
         shutil.copy2(binary, contents / "MacOS/pm-store-helper")
         shutil.copy2(binary, contents / "Helpers/proof-helper")
-        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier, "CFBundleExecutable": "Powermove", "CFBundlePackageType": "APPL", "CFBundleVersion": version, "CFBundleShortVersionString": version, "LSMinimumSystemVersion": "14.0"}))
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier, "CFBundleExecutable": "Powermove", "CFBundlePackageType": "APPL", "CFBundleVersion": version, "CFBundleShortVersionString": version, "LSMinimumSystemVersion": "26.0"}))
         catalog = package.NATIVE / "bundle/Assets.xcassets"
-        run(["xcrun", "actool", "--compile", resources, "--platform", "macosx", "--minimum-deployment-target", "14.0", "--accent-color", "AccentColor", "--output-partial-info-plist", resources / "asset-info.plist", catalog])
+        run(["xcrun", "actool", "--compile", resources, "--platform", "macosx", "--minimum-deployment-target", "26.0", "--accent-color", "AccentColor", "--output-partial-info-plist", resources / "asset-info.plist", catalog])
         package.sign(app, adhoc_proof=True)
         checks[name + "_nested_signature"] = require(app, 'identifier "' + identifier + '"')
         apps.append(app)

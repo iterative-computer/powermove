@@ -172,6 +172,12 @@ pub struct VoicePlan {
     /// path: the engine follows them (decision AUDIO-4); every other voice
     /// plays today's model (`crate::today`).
     pub retimed: bool,
+    /// A nested clip's own `audioFx`, run on the voice (a top-level clip's
+    /// run on its strip, [`MixGraph::strip_fx`]).
+    pub fx: Option<Arc<crate::fx::ChainPlan>>,
+    /// The channel of the clip's media its Channels effect picks (0-based):
+    /// every output channel plays it.
+    pub pick: Option<usize>,
 }
 
 /// One evaluation of a voice at a master time.
@@ -271,6 +277,12 @@ pub struct MixGraph {
     pub limit: Option<f64>,
     /// Media that could not be opened: (layer name, asset, reason).
     pub problems: Vec<(String, String, String)>,
+    /// Each strip's layer's `audioFx` chain, by strip ([`crate::fx`]).
+    pub strip_fx: Vec<Option<Arc<crate::fx::ChainPlan>>>,
+    /// Each strip's layer, as an index into the open composition's layers.
+    pub strip_layers: Vec<Option<usize>>,
+    /// The master bus chain: the open composition's `audioFx`.
+    pub master_fx: Option<Arc<crate::fx::ChainPlan>>,
 }
 
 /// `finite(value, fallback)`: `Number(value)` when finite.
@@ -346,6 +358,8 @@ struct Walk<'a, 'd> {
     comp_slots: HashMap<String, usize>,
     voices: Vec<VoicePlan>,
     problems: Vec<(String, String, String)>,
+    /// The project rate (effect latencies are counted in its samples).
+    rate: u32,
 }
 
 #[derive(Clone)]
@@ -746,7 +760,18 @@ impl<'d> Walk<'_, 'd> {
             map_key,
             conversions,
             retimed,
+            fx: None,
+            pick: None,
         };
+        // The clip's own effects: a nested clip's run on its voice.
+        if let Some(chain) =
+            crate::fx::ChainPlan::from_node(node::member(Some(layer), "audioFx"), self.rate)
+        {
+            plan.pick = chain.source_channel();
+            if plan.levels.len() > 1 {
+                plan.fx = Some(Arc::new(chain));
+            }
+        }
         if !plan.animated {
             // Every input is static: evaluate once, inside the window.
             let _ = comp;
@@ -843,6 +868,7 @@ pub fn audible(doc: &Document, comp_id: &str, ev: &mut Evaluator) -> Result<bool
         comp_slots: HashMap::new(),
         voices: vec![],
         problems: vec![],
+        rate: 48_000,
     };
     walk.slot(comp_id);
     let start = PathState {
@@ -887,6 +913,7 @@ impl MixGraph {
             comp_slots: HashMap::new(),
             voices: vec![],
             problems: vec![],
+            rate: crate::mixer::project_sample_rate(doc),
         };
         walk.slot(comp_id);
         let start = PathState {
@@ -905,6 +932,26 @@ impl MixGraph {
                 strips.push(v.strip.clone());
             }
         }
+        let rate = walk.rate;
+        let layers = open.layers();
+        let strip_layers: Vec<Option<usize>> = strips
+            .iter()
+            .map(|id| {
+                layers.iter().position(|l| {
+                    node::string(node::member(Some(l), "id")).is_some_and(|s| s.to_string_lossy() == *id)
+                })
+            })
+            .collect();
+        let strip_fx = strip_layers
+            .iter()
+            .map(|l| {
+                l.and_then(|i| {
+                    crate::fx::ChainPlan::from_node(node::member(Some(&layers[i]), "audioFx"), rate)
+                })
+                .map(Arc::new)
+            })
+            .collect();
+        let master_fx = crate::fx::ChainPlan::from_node(open.member("audioFx"), rate).map(Arc::new);
         Ok(MixGraph {
             comp_id: comp_id.to_owned(),
             comps: walk.comps,
@@ -913,6 +960,9 @@ impl MixGraph {
             master,
             limit,
             problems: walk.problems,
+            strip_fx,
+            strip_layers,
+            master_fx,
         })
     }
 

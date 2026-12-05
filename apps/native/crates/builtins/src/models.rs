@@ -33,6 +33,9 @@ type TimelineJob = Pin<
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
+    /// The window's `timeline.chrome` contributions, shown over the stored
+    /// workspace in every publication this panel reads.
+    pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -182,6 +185,7 @@ impl Models {
             properties: Properties::default(),
             timeline: None,
             timeline_view: Default::default(),
+            timeline_chrome: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),

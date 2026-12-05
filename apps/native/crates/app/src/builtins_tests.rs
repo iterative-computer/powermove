@@ -165,7 +165,7 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
         r#"{"chrome":{"timeline":{"rowHeight":30,"gutterWidth":900,"rulerHeight":28,"keyframeSize":7.5,"clipRadius":9},"timelineSurfaceOrder":"normal"}}"#,
     )
     .unwrap();
-    let t = crate::builtins::timeline_chrome(base.clone(), &workspace, &serde_json::Value::Null);
+    let t = crate::builtins::timeline_chrome(base.clone(), &workspace);
     assert_eq!(t.metrics.track_row, 30.);
     assert_eq!(t.metrics.layer_column, 640., "v1's range");
     assert_eq!(
@@ -183,28 +183,86 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
             r#"{{"chrome":{{"timeline":{{"gutterWidth":{w}}}}}}}"#
         ))
         .unwrap();
-        crate::builtins::timeline_chrome(base.clone(), &ws, &serde_json::Value::Null)
+        crate::builtins::timeline_chrome(base.clone(), &ws)
             .metrics
             .layer_column
     };
     assert_eq!(gutter(224.), base.metrics.layer_column);
     assert_eq!(gutter(300.), 300.);
     let clips = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipRadius":2.5}}}"#).unwrap();
-    let t2 = crate::builtins::timeline_chrome(base.clone(), &clips, &serde_json::Value::Null);
+    let t2 = crate::builtins::timeline_chrome(base.clone(), &clips);
     assert_eq!(t2.metrics.clip_radius, 2.5);
-    let surface = serde_json::json!({"track":0x202020,"gutter":0x101010,"accent":0x123456});
-    let t = crate::builtins::timeline_chrome(base.clone(), &workspace, &surface);
+    // A v1–3 theme's timeline surface is the timeline panel's own values
+    // (`Look::from_compat`), under the workspace chrome.
+    let surface: pm_design::look::Scoped = [(
+        "timeline".to_owned(),
+        vec![("colors.panel".to_owned(), 0x202020 as f64), ("colors.panel_secondary".to_owned(), 0x101010 as f64),
+            ("colors.accent".to_owned(), 0x123456 as f64)],
+    )]
+    .into();
+    let themed = base.clone().with_scoped(std::sync::Arc::new(surface)).unwrap().panel("timeline");
+    let t = crate::builtins::timeline_chrome(themed.clone(), &workspace);
     assert_eq!(
         (t.colors.panel, t.colors.panel_secondary, t.colors.accent),
         (0x202020, 0x101010, 0x123456)
     );
     let reversed =
         pm_model::json::parse(r#"{"chrome":{"timelineSurfaceOrder":"reversed"}}"#).unwrap();
-    let t = crate::builtins::timeline_chrome(base.clone(), &reversed, &surface);
+    let t = crate::builtins::timeline_chrome(themed, &reversed);
     assert_eq!(
         (t.colors.panel, t.colors.panel_secondary),
         (0x101010, 0x202020)
     );
+}
+
+/// Looks slice 5: `timeline.chrome` is a reversible adapter. An
+/// extension's call shows over the stored workspace through the same decode
+/// as stored values (legacy clamps, the 224-point gutter sentinel, the
+/// 5-point clip cap, the reversed surface order), is never written into the
+/// workspace, and leaves with the extension.
+#[test]
+fn timeline_chrome_contributions_decode_like_the_stored_workspace() {
+    use pm_design::{Accessibility, Scheme, Tokens};
+    use serde_json::json;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(
+        r##"{"id":"chrome","name":"Chrome","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    kernel.open("chrome", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let runtime = Builtins::new(kernel.clone(), "chrome", || {}).unwrap();
+    let source = "export function activate({ timeline }) { timeline.chrome({ rowHeight: 40.4, gutterWidth: 224, clipRadius: 9, rulerHeight: 99, surfaceOrder: 'reversed' }); }";
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    let base = Tokens::new(Scheme::Dark, Accessibility::default());
+    let stored = || kernel.published("chrome").unwrap();
+    let shown = || crate::builtins::timeline_chrome(base.clone(), &runtime.timeline_published(stored()).workspace);
+    settle(runtime.mount_extension("chrome-ext", &graph, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shown().metrics.track_row != 40. {
+        assert!(Instant::now() < deadline, "the contribution never showed: {:?}", runtime.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    }
+    let t = shown();
+    let legacy = pm_model::json::parse(
+        r#"{"chrome":{"timeline":{"rowHeight":40,"gutterWidth":224,"clipRadius":9,"rulerHeight":42,"surfaceOrder":"reversed"},"timelineSurfaceOrder":"reversed"}}"#,
+    )
+    .unwrap();
+    assert_eq!(t, crate::builtins::timeline_chrome(base.clone(), &legacy), "one decode for both");
+    assert_eq!((t.metrics.layer_column, t.metrics.clip_radius, t.metrics.ruler), (base.metrics.layer_column, 5., 42.));
+    assert_eq!((t.colors.panel, t.colors.panel_secondary), (base.colors.panel_secondary, base.colors.panel));
+    let at_rest = crate::builtins::timeline_chrome(base.clone(), &stored().workspace);
+    assert_ne!(at_rest.metrics.track_row, 40., "nothing reached the stored workspace");
+    runtime.unmount_extension("chrome-ext");
+    while shown() != at_rest {
+        assert!(Instant::now() < deadline, "the contribution never left");
+        thread::sleep(Duration::from_millis(5));
+    }
+    runtime.close();
+    actor.shutdown();
 }
 
 #[test]

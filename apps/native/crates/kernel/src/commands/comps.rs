@@ -49,6 +49,10 @@ pub struct CompPatch {
     /// −24–0): the mix's last stage holds peaks under it, so a loudness
     /// target is reachable. `Some(None)` turns it off.
     pub audio_limit: Option<Option<f64>>,
+    /// The master bus effect chain (`audioFx`), replaced whole: audio
+    /// effect entries (`{id, type: "audio.*", on, p}`) with unique ids, in
+    /// processing order. An empty array clears it.
+    pub audio_fx: Option<Value>,
     /// HDR working light (`color.mode`). Turning it on moves the project to
     /// 32-bit float, where BT.2020 colours survive Rec.709 working primaries.
     pub hdr: Option<bool>,
@@ -485,6 +489,16 @@ fn set_composition(cx: &mut Cx<'_>, p: &CompPatch) -> Result<(), CommandError> {
         )?,
         Some(None) if cx.lookup(&at("audioLimit")).is_some() => cx.remove(at("audioLimit"))?,
         _ => {}
+    }
+    if let Some(chain) = &p.audio_fx {
+        check_master_chain(chain)?;
+        if chain.as_array().is_some_and(|a| a.is_empty()) {
+            if cx.lookup(&at("audioFx")).is_some() {
+                cx.remove(at("audioFx"))?;
+            }
+        } else {
+            cx.set(at("audioFx"), chain.clone())?;
+        }
     }
     if let Some((start, end)) = p.work_area {
         let dur = cx.duration(None);
@@ -1168,4 +1182,27 @@ fn delete(cx: &mut Cx<'_>, comp_id: &str, fallback: Option<&str>) -> Result<(), 
         layers::write_layers(cx, Some(c), next)?;
     }
     cx.remove(vec!["comps".into(), comp_id.into()])
+}
+
+/// A master chain: an array of audio effect entries with unique ids.
+fn check_master_chain(chain: &Value) -> Result<(), CommandError> {
+    let invalid = |m: String| Err(CommandError::Invalid(m));
+    let Some(entries) = chain.as_array() else {
+        return invalid("audioFx must be an array of audio effects".into());
+    };
+    let mut ids = std::collections::HashSet::new();
+    for e in entries {
+        let id = e.get("id").and_then(Value::as_str).unwrap_or_default();
+        let ty = e.get("type").and_then(Value::as_str).unwrap_or_default();
+        if id.is_empty() || !ids.insert(id.to_owned()) {
+            return invalid(format!("audioFx effect ids must be unique and not empty: {id:?}"));
+        }
+        if super::effects::chain_for_type(ty) != super::effects::AUDIO_FX {
+            return invalid(format!("The master bus takes audio effects (audio.*), not {ty:?}"));
+        }
+        if e.get("p").is_some_and(|p| p.as_object().is_none()) {
+            return invalid(format!("audioFx effect {id}: p must be an object"));
+        }
+    }
+    Ok(())
 }

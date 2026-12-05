@@ -12,6 +12,18 @@ pub(crate) const TOOLBAR_TARGETS: [&str; 7] = [
     "export",
     "panelLibrary",
 ];
+/// The tools the toolbar's Tools item can show, in `toolbar.modify("tools",
+/// { segments })`; stock shows the first five.
+pub(crate) const TOOL_SEGMENTS: [&str; 8] = [
+    "toolSelect",
+    "toolAnchor",
+    "toolShape",
+    "toolPen",
+    "toolText",
+    "toolHand",
+    "toolZoom",
+    "toolRotate",
+];
 const TOOLBAR_ZONES: [&str; 4] = ["leading", "center", "after-add", "trailing"];
 const STATUS_BAR_TARGETS: [&str; 4] = ["state", "offline", "dimensions", "workspace"];
 const STATUS_BAR_SIDES: [&str; 3] = ["left", "center", "right"];
@@ -167,6 +179,7 @@ pub(crate) fn surfaces() -> Value {
         .collect();
     json!({
         "toolbarTargets": TOOLBAR_TARGETS,
+        "toolSegments": TOOL_SEGMENTS,
         "toolbarZones": TOOLBAR_ZONES,
         "statusBarTargets": STATUS_BAR_TARGETS,
         "statusBarSides": STATUS_BAR_SIDES,
@@ -217,6 +230,16 @@ impl Contributions {
     }
 }
 
+/// One to eight distinct tools from [`TOOL_SEGMENTS`].
+fn tool_segments(value: &Value) -> bool {
+    value.as_array().is_some_and(|list| {
+        (1..=TOOL_SEGMENTS.len()).contains(&list.len())
+            && list.iter().enumerate().all(|(i, tool)| {
+                tool.as_str().is_some_and(|t| TOOL_SEGMENTS.contains(&t)) && !list[..i].contains(tool)
+            })
+    })
+}
+
 pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
     let (limit, error) = match operation {
         "toolbar.set" => (
@@ -263,10 +286,12 @@ pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
                     && optional(item, "menu", |v| valid_menu(v, 0))
             }
             "toolbar.modify.set" => {
+                let tools = target(item, "target")? == "tools";
                 TOOLBAR_TARGETS.contains(&target(item, "target")?)
                     && strings(item, &["label", "icon", "tooltip", "badge"])
                     && optional(item, "hidden", Value::is_boolean)
                     && optional(item, "order", integer)
+                    && optional(item, "segments", |v| tools && tool_segments(v))
             }
             "toolbar.addMenu.set" => {
                 short_text(&item["id"])
@@ -361,7 +386,6 @@ fn valid_menu(value: &Value, depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn inspector_section_slots_are_validated_and_advertised() {
         for slot in INSPECTOR_SECTION_SLOTS {
@@ -381,5 +405,18 @@ mod tests {
             assert!(advertised.contains(&json!(slot)));
         }
         assert!(advertised.contains(&json!("inspector.section:<sectionId>")));
+    }
+
+    #[test]
+    fn the_tools_patch_takes_one_to_eight_known_tools_once_each() {
+        let patch = |segments: Value| json!([{ "target": "tools", "segments": segments }]);
+        let ok = |input: Value| validate("toolbar.modify.set", &input).is_ok();
+        assert!(ok(patch(json!(["toolHand", "toolSelect", "toolZoom"]))));
+        assert!(ok(patch(json!(TOOL_SEGMENTS))));
+        assert!(!ok(patch(json!([]))), "no tools");
+        assert!(!ok(patch(json!(["toolSelect", "toolSelect"]))), "a tool twice");
+        assert!(!ok(patch(json!(["toolBend"]))), "not a toolbar tool");
+        assert!(!ok(json!([{ "target": "export", "segments": ["toolHand"] }])), "only tools has segments");
+        assert_eq!(surfaces()["toolSegments"], json!(TOOL_SEGMENTS));
     }
 }

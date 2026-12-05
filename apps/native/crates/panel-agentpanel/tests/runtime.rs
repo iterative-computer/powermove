@@ -1587,3 +1587,35 @@ fn the_live_step_is_the_call_in_flight_or_a_finished_sentence() {
     progress(&mut panel, 9, "Connection interrupted. Reconnecting…");
     assert_eq!(step(&panel), "Connection interrupted. Reconnecting…");
 }
+
+#[test]
+fn the_live_step_is_never_a_line_without_words() {
+    let (_store, mut panel, _first) = setup();
+    let mut sequence = 0;
+    let mut send = |panel: &mut Panel, update: pm_panel_agentpanel::model::Update| {
+        sequence += 1;
+        panel.receive("t", "run", sequence, update, 20).unwrap();
+    };
+    use pm_panel_agentpanel::model::Update::{Progress, Trace};
+    let step = |panel: &Panel| panel.session("t").unwrap().live_step();
+    // A thought that is only dots, then a whole sentence after them.
+    send(&mut panel, Trace(json!({"kind":"thought","text":"... "})));
+    assert_eq!(step(&panel), "");
+    send(&mut panel, Trace(json!({"kind":"thought","text":"Cutting the four pauses. Then"})));
+    assert_eq!(step(&panel), "Cutting the four pauses.");
+    // The thought moves on: its newest whole sentence is the step.
+    send(&mut panel, Trace(json!({"kind":"thought","text":" checking the gaps... Then"})));
+    assert_eq!(step(&panel), "Then checking the gaps...");
+    // A progress line with no word in it never stands as the step.
+    send(&mut panel, Progress("…".into()));
+    assert_eq!(step(&panel), "Then checking the gaps...");
+    // A tool whose label and detail say nothing falls through too.
+    send(&mut panel, Trace(json!({"kind":"tool-start","itemId":"x","toolName":"t","label":"…"})));
+    assert_eq!(step(&panel), "Then checking the gaps...");
+    send(&mut panel, Trace(json!({"kind":"tool-end","itemId":"x","isError":false})));
+    // A thought that opens with a bold heading names its step.
+    send(&mut panel, Trace(json!({"kind":"tool-start","itemId":"y","toolName":"bash","label":"Run","detail":"ls"})));
+    send(&mut panel, Trace(json!({"kind":"tool-end","itemId":"y","isError":false})));
+    send(&mut panel, Trace(json!({"kind":"thought","text":"**Reading the transcript**\n\nI will look for"})));
+    assert_eq!(step(&panel), "Reading the transcript");
+}

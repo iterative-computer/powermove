@@ -196,68 +196,89 @@ fn one_workspace_vocabulary_in_menus_and_errors() {
     }
 }
 
-#[test]
-fn theme_patch_applies_on_every_token_build_and_keeps_contrast_floors() {
-    let patch =
-        theme::parse(r#"{"nativePatch":{"colors.accent":1193046,"metrics.gap":4}}"#).unwrap();
-    assert_eq!(patch.len(), 2);
-    assert_eq!(
-        theme::parse(r#"{"colors.accent":1193046}"#).unwrap().len(),
-        1
-    );
-    assert!(theme::parse(r#"{"nativePatch":{"colors.accent":"orange"}}"#).is_err());
-    assert!(theme::parse("[1]").is_err());
-    theme::set(patch).unwrap();
-    for scheme in [Scheme::Light, Scheme::Dark] {
-        let t = theme::tokens(scheme, Accessibility::default());
-        assert_eq!(t.colors.accent, 0x123456);
-        assert_eq!(t.metrics.gap, 4.);
+/// Tokens as data (the look rides beside them, unserialized): equal values
+/// draw equal pixels.
+fn values(t: &Tokens) -> serde_json::Value {
+    serde_json::to_value(t).unwrap()
+}
+/// The reference a legacy theme drew with before slice 2: the patch on
+/// fresh tokens (`Tokens::apply_patch`), the v1 timeline surface set over
+/// the timeline panel's tokens as given (the retired `timeline_chrome`
+/// surface step).
+fn legacy(scheme: Scheme, a: Accessibility, patch: &[(&str, f64)], surface: &[(&str, u32)]) -> (Tokens, Tokens) {
+    let mut t = Tokens::new(scheme, a);
+    t.apply_patch(patch.iter().copied()).unwrap();
+    let mut timeline = t.clone();
+    for (key, c) in surface {
+        let field = match *key {
+            "track" => &mut timeline.colors.panel,
+            "gutter" => &mut timeline.colors.panel_secondary,
+            "accent" => &mut timeline.colors.accent,
+            "text" => &mut timeline.colors.text,
+            "line" => &mut timeline.colors.separator,
+            _ => unreachable!(),
+        };
+        *field = *c;
     }
-    // Increase Contrast is re-applied after the theme.
-    let hc = Accessibility {
-        increase_contrast: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        theme::tokens(Scheme::Dark, hc).metrics.border,
-        Tokens::new(Scheme::Dark, hc).metrics.border
-    );
-    // A rejected patch leaves the current theme in place.
-    assert!(theme::set(vec![("colors.nope".into(), 1.)]).is_err());
-    assert_eq!(
-        theme::tokens(Scheme::Dark, Accessibility::default())
-            .colors
-            .accent,
-        0x123456
-    );
-    // environment.nativeTokens lists every patchable field with its value.
-    let t = theme::tokens(Scheme::Dark, Accessibility::default());
-    let env = theme::native_tokens(&t);
-    assert_eq!(env.len(), Tokens::PATCHABLE.len());
-    assert_eq!(env["metrics.gap"], serde_json::json!(4.0));
-    // A v1–3 theme has a patch per appearance: switching needs no new theme.
-    theme::set_schemes(
-        vec![("colors.accent".into(), 0x111111 as f64)],
-        vec![("colors.accent".into(), 0xeeeeee as f64)],
-    )
-    .unwrap();
-    assert_eq!(
-        theme::tokens(Scheme::Dark, Accessibility::default())
-            .colors
-            .accent,
-        0x111111
-    );
-    assert_eq!(
-        theme::tokens(Scheme::Light, Accessibility::default())
-            .colors
-            .accent,
-        0xeeeeee
-    );
-    theme::clear();
-    assert_eq!(
-        theme::tokens(Scheme::Dark, Accessibility::default()),
-        tokens()
-    );
+    (t, timeline)
+}
+
+/// Legacy theme fixtures (slice 2): every kind of theme that drew before the
+/// one theme path draws the same token values through it, in both
+/// appearances and with Increase Contrast, so their pixels are unchanged.
+#[test]
+fn legacy_theme_fixtures_draw_as_before() {
+    let hc = Accessibility { increase_contrast: true, ..Default::default() };
+    let both = [Accessibility::default(), hc];
+    // A v4 theme: a hex colour and a number; `--gap` spaces the docks too.
+    let v4 = theme::Look::from_v4(&serde_json::json!({"id":"t","title":"T",
+        "tokens":{"colors.accent":"#123456","metrics.gap":4}})).unwrap();
+    for scheme in [Scheme::Dark, Scheme::Light] {
+        for a in both {
+            let (want, _) = legacy(scheme, a, &[("colors.accent", 0x123456 as f64), ("metrics.gap", 4.)], &[]);
+            let got = v4.tokens(scheme, a);
+            assert_eq!(values(&got), values(&want), "v4 numeric+hex {scheme:?} {a:?}");
+            assert_eq!(got.metrics.dock_gap, 4., "gap-to-dock coupling");
+            assert_eq!(values(&got.panel("timeline")), values(&want), "no timeline surface");
+        }
+    }
+    assert_eq!(v4.tokens(Scheme::Dark, hc).metrics.border, Tokens::new(Scheme::Dark, hc).metrics.border, "floors re-applied");
+    // A v1 theme with a palette per appearance; one with only dark uses it for both.
+    let dual = theme::Look::from_compat(&serde_json::json!({"id":"d",
+        "dark":{"colors.accent":0x111111},"light":{"colors.accent":0xeeeeee}})).unwrap();
+    assert_eq!(dual.tokens(Scheme::Dark, Default::default()).colors.accent, 0x111111);
+    assert_eq!(dual.tokens(Scheme::Light, Default::default()).colors.accent, 0xeeeeee);
+    let dark_only = theme::Look::from_compat(&serde_json::json!({"id":"d","dark":{"colors.accent":0x111111}})).unwrap();
+    assert_eq!(dark_only.tokens(Scheme::Light, Default::default()).colors.accent, 0x111111);
+    // A v1 CSS theme, as the compat realm translated it: dual palettes, the
+    // timeline surface per appearance, author rules folded in by the translator.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/v1-css-theme.json")).unwrap();
+    let css = theme::Look::from_compat(&fixture).unwrap();
+    for (scheme, name) in [(Scheme::Dark, "dark"), (Scheme::Light, "light")] {
+        let patch: Vec<(&str, f64)> = fixture[name].as_object().unwrap().iter()
+            .map(|(k, v)| (k.as_str(), v.as_f64().unwrap())).collect();
+        let surface: Vec<(&str, u32)> = fixture["timeline"][name].as_object().unwrap().iter()
+            .map(|(k, v)| (k.as_str(), v.as_u64().unwrap() as u32)).collect();
+        for a in both {
+            let (window, timeline) = legacy(scheme, a, &patch, &surface);
+            let got = css.tokens(scheme, a);
+            assert_eq!(values(&got), values(&window), "css window {name} {a:?}");
+            assert_eq!(values(&got.panel("timeline")), values(&timeline), "css timeline {name} {a:?}");
+            assert_eq!(values(&got.panel("inspector")), values(&window), "the surface is the timeline's only");
+        }
+    }
+    // Refusals change nothing: unknown tokens, bad values.
+    assert!(theme::Look::from_v4(&serde_json::json!({"tokens":{"colors.nope":"#000000"}})).is_err());
+    assert!(theme::Look::from_v4(&serde_json::json!({"tokens":{"colors.accent":"orange"}})).is_err());
+    assert!(theme::Look::from_compat(&serde_json::json!({"dark":{"colors.accent":-1}})).is_err());
+    // The built-in look is the stock tokens, exactly.
+    assert_eq!(theme::Look::default().tokens(Scheme::Dark, Accessibility::default()), tokens());
+    // Windows that are not editors draw with the look an editor applied last.
+    theme::set_app_look(&v4);
+    assert_eq!(theme::tokens(Scheme::Dark, Default::default()).colors.accent, 0x123456);
+    theme::set_app_look(&theme::Look::default());
+    assert_eq!(theme::tokens(Scheme::Dark, Accessibility::default()), tokens());
 }
 
 #[test]

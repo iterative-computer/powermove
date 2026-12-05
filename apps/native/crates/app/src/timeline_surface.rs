@@ -646,6 +646,8 @@ pub struct TimelineSurface {
     last_pointer_activity: std::time::Instant,
     pointer_timeout: Option<Task<()>>,
     snap_guide: Option<f64>,
+    /// Alignment ticks given: one each time a drag catches a target.
+    snap_ticks: u32,
     /// The graph on screen; its value range may be held (`steady_graph`).
     graph: Option<Arc<Graph>>,
     /// The latest graph over its own fitted range, for Fit Selected Curves.
@@ -799,7 +801,7 @@ const SIDEWAYS: f64 = 2.;
 /// The fewest letters of a clip's name worth showing before its ellipsis.
 const NAME_LEAST: usize = 3;
 /// The points a label too long for its room fades out over.
-const NAME_FADE: f32 = 20.;
+pub(crate) const NAME_FADE: f32 = 20.;
 const PPS: (f64, f64) = (4., 4000.);
 /// How far past the timeline's end the view may run, in points.
 const END_ROOM: f64 = 48.;
@@ -883,6 +885,7 @@ impl TimelineSurface {
             seen_reveal_serial: 0,
             outline_runtime: std::sync::Weak::new(),
             snap_guide: None,
+            snap_ticks: 0,
             graph: None,
             graph_fitted: None,
             graph_view: None,
@@ -1303,7 +1306,26 @@ impl TimelineSurface {
         });
         self.pump(cx);
     }
-    /// Menu checkmarks: the timeline shows tracks, and clips snap in them.
+    /// A drag's snap guide moved to `guide`: the system's alignment tick
+    /// when it catches a target, once, never again while it stays caught.
+    /// Whether a playhead scrub snaps to clip edges, markers and keys: the
+    /// magnet (View ▸ Timeline Snapping), inverted by Shift, as clips do.
+    fn scrub_snaps(&self, shift: bool) -> bool {
+        !self.model.track_snap_disabled != shift
+    }
+    fn catch_snap(&mut self, guide: Option<f64>) {
+        if guide.is_some() && guide != self.snap_guide {
+            self.snap_ticks += 1;
+            #[cfg(not(test))]
+            crate::gizmo::snap::haptic();
+        }
+        self.snap_guide = guide;
+    }
+    #[cfg(test)]
+    pub(crate) fn snap_ticks(&self) -> (u32, Option<f64>) {
+        (self.snap_ticks, self.snap_guide)
+    }
+    /// Menu checkmarks: the timeline shows tracks, and clips snap (the magnet).
     pub fn toggles(&self) -> (bool, bool) {
         (
             self.model.mode == TimelineMode::Tracks,
@@ -2161,9 +2183,10 @@ impl TimelineSurface {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let shown_index = built.as_ref().map_or(&client.model.index, |b| &b.model.index);
-                s.snap_guide = client
+                let guide = client
                     .active_drag()
                     .and_then(|d| d.snap_target_in(shown_index));
+                s.catch_snap(guide);
                 // A canceled in-flight sample must not put the preview back.
                 let canceled = s.queue.iter().any(|job| matches!(job, Job::Finish(false)));
                 let keys = keys.filter(|_| !canceled && s.current_composition(&client.model));
@@ -3222,18 +3245,20 @@ impl TimelineSurface {
             cx.notify();
         }
     }
+    /// The editor hears the drop once this surface's update ends: placing
+    /// the media reads the timeline (its Tracks run), and a read inside the
+    /// drop listener panicked into AppKit's mouse-up and aborted the app.
     fn drop_media(&mut self, what: Dropped, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.media_over = None;
         let (at, index, _, _, target_track) = self.media_slot(position);
-        self.delegate.drop_media(
-            MediaDrop {
-                at,
-                index,
-                target_track,
-                what,
-            },
-            cx,
-        );
+        let drop = MediaDrop {
+            at,
+            index,
+            target_track,
+            what,
+        };
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.drop_media(drop, cx));
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
@@ -3343,8 +3368,7 @@ impl TimelineSurface {
             return false;
         }
         let playhead_x = self.x_of(self.delegate.time(cx));
-        let reach = self.tokens.playhead().head as f64 / 2. + 2.;
-        (x - playhead_x).abs() <= reach
+        (x - playhead_x).abs() <= self.tokens.playhead().reach()
     }
     /// A draggable marker under `(x, y)` in the ruler (panel space). When the
     /// playhead is there, moving the playhead takes priority.
@@ -3653,7 +3677,7 @@ impl TimelineSurface {
             let time = self.time_at(x).clamp(0., self.model.index.duration);
             if let Ok(mut scrub) = Scrub::begin(self.model.index.clone(), time)
                 && let Ok(HostEffect::Seek(time)) =
-                    scrub.update(time, event.modifiers.shift, self.snap_radius())
+                    scrub.update(time, self.scrub_snaps(event.modifiers.shift), self.snap_radius())
             {
                 let time = frame_time(&self.model, time);
                 let before = self.delegate.time(cx);
@@ -5014,6 +5038,7 @@ impl TimelineSurface {
             _ => {}
         }
         let time_at = self.time_mapper();
+        let snaps = self.scrub_snaps(event.modifiers.shift);
         match &mut self.gesture {
             Gesture::Dragging {
                 origin,
@@ -5241,7 +5266,7 @@ impl TimelineSurface {
                 // land in one frame, and each seek is the viewer's command,
                 // the app's tick and the extensions' time.
                 if let Ok(HostEffect::Seek(time)) =
-                    scrub.update(time, event.modifiers.shift, radius)
+                    scrub.update(time, snaps, radius)
                     && frame_time(&self.model, time) != *sought
                 {
                     *sought = frame_time(&self.model, time);
@@ -8089,8 +8114,9 @@ impl Render for TimelineSurface {
             })
             .on_modifiers_changed(cx.listener(|s, event: &ModifiersChangedEvent, _, cx| {
                 let radius = s.snap_radius();
+                let snaps = s.scrub_snaps(event.modifiers.shift);
                 if let Gesture::Scrub { scrub, .. } = &mut s.gesture {
-                    if let Ok(HostEffect::Seek(time)) = scrub.modifiers(event.modifiers.shift, radius) {
+                    if let Ok(HostEffect::Seek(time)) = scrub.modifiers(snaps, radius) {
                         s.delegate.seek(frame_time(&s.model, time), cx);
                     }
                     cx.notify();

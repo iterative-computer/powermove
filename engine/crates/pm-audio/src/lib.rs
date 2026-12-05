@@ -22,12 +22,15 @@
 //!
 //! See docs/rust-engine.md section 16 and docs/engine/pm-audio.md.
 
+pub mod align;
+pub mod beats;
 pub mod chromium;
 pub mod clock;
 pub mod conform;
 pub mod device;
 pub mod device_policy;
 pub mod error;
+pub mod fx;
 pub mod graph;
 pub mod kernel;
 pub mod layout;

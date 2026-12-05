@@ -2114,7 +2114,7 @@ impl Scene {
                 }
             }
             RowContent::Track { clips } => {
-                // Continuous Video / Audio horizon divider (Premiere / Resolve).
+                // One continuous line between the Video and Audio areas.
                 if i > 0 && row.id == "[\"track\",\"Audio\",0]" {
                     let (edge, alpha) = t.line();
                     let mut divider = Op::new(
@@ -3313,24 +3313,11 @@ impl Frame {
         // pm-design `playhead` (v1's): a hairline under a pin whose point
         // rests on the foot of the ruler; it passes over everything.
         let p = t.playhead();
-        let (line, d) = (p.line as f64, p.head as f64);
-        let top = (t.metrics.ruler as f64 - p.head_foot as f64 - d).max(0.);
-        let mut head = Op::new(
-            "playhead-head",
-            "ph-head",
-            Rect::new(x - d / 2., top, d, d),
-            p.color,
-        );
+        let ([hx, hy, hw, hh], [lx, ly, lw, lh]) = p.geometry(x, t.metrics.ruler as f64, v.height);
+        let mut head = Op::new("playhead-head", "ph-head", Rect::new(hx, hy, hw, hh), p.color);
         head.detail = json!({"pin":true});
-        // The line starts inside the pin, just above its point.
-        let from = top + d - 1.;
         Ok(vec![
-            Op::new(
-                "playhead-line",
-                "rect",
-                Rect::new(x - line / 2., from, line, (v.height - from).max(0.)),
-                p.color,
-            ),
+            Op::new("playhead-line", "rect", Rect::new(lx, ly, lw, lh), p.color),
             head,
         ])
     }

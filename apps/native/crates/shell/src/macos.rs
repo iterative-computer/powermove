@@ -60,10 +60,6 @@ fn launch(
     drop_directory: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     native::install_identity();
-    let theme_error = theme::load_from_env();
-    if let Some(e) = &theme_error {
-        eprintln!("{e}");
-    }
     let platform = gpui_macos::MacPlatform::new_with_metal_device(false, device.clone());
     let platform = match drop_directory {
         Some(path) => platform.with_drop_directory(path),

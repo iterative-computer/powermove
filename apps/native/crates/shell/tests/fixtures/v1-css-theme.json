@@ -1,0 +1,11 @@
+{
+  "id": "fixture.css",
+  "note": "nativeTheme as the compat realm publishes it (js/compat/src/native-theme.ts) for a v1 CSS theme: tokens --accent #d0743c, --gap 8px, --tx #e8e2d8; css ':root { --bg-panel: #23201d; } [data-theme=light] { --accent: #a0522d; }'; scheme auto. Patches and timeline inputs are the translator's output (js/themes), rgb() converted as nativeTheme does.",
+  "dark": { "colors.text": 15262424, "colors.accent": 13661244, "metrics.gap": 8 },
+  "light": { "colors.panel": 2301981, "colors.text": 15262424, "colors.accent": 13661244, "metrics.gap": 8 },
+  "timeline": {
+    "dark": { "track": 1841431, "gutter": 1381137, "accent": 13661244, "text": 15262424, "line": 16119284 },
+    "light": { "track": 2301981, "gutter": 16119287, "accent": 13661244, "text": 15262424, "line": 1316380 }
+  },
+  "blockers": []
+}

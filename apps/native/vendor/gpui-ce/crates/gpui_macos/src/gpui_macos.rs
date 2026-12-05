@@ -28,6 +28,7 @@ use wgpu_renderer as renderer;
 
 pub mod child_window;
 pub mod composition;
+pub mod hierarchy;
 mod composition_accessibility;
 mod composition_accessibility_order;
 pub mod native_text;

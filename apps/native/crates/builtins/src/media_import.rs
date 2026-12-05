@@ -5,6 +5,7 @@ use crate::{
     Builtins, RetainedAsset,
     svg_import::{self, ImportedSvg, SvgMode},
 };
+use pm_kernel::commands::transform::FrameFit;
 use pm_kernel::{
     Caller, Command, KernelError, LayerCommand, Published, Reply, Request, SelectionCall,
     TransactionError, media_archive::Archive,
@@ -346,6 +347,9 @@ pub struct ImportRequest {
     /// How long a placed still lasts (Settings › Media › Still Duration;
     /// `None`: until the composition ends).
     pub still: Option<f64>,
+    /// How media whose size differs from the composition lands (Settings ›
+    /// Media › Media Not the Frame Size; `None`: at its own size).
+    pub fit: Option<FrameFit>,
     /// The Tracks timeline: placed files lie end to end from `place_at`
     /// instead of on top of each other ([`TrackRun`]).
     pub track_run: Option<TrackRun>,
@@ -380,6 +384,19 @@ impl ImportProgress {
 pub struct PlacedAs {
     pub name: String,
     pub fit: Option<(f64, f64)>,
+}
+/// How placed media lands: how long a still lasts (`None`: to the
+/// composition's end) and how a picture whose size differs from the
+/// composition is placed in its frame (`None`: at its own size, centred).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placing {
+    pub still: Option<f64>,
+    pub fit: Option<FrameFit>,
+}
+impl From<Option<f64>> for Placing {
+    fn from(still: Option<f64>) -> Self {
+        Self { still, fit: None }
+    }
 }
 /// File ▸ Import Image Sequence…'s choice, with the line its progress reads from.
 #[derive(Debug, Default)]
@@ -947,7 +964,8 @@ impl Builtins {
                 None => fresh.push(path),
             }
         }
-        let (place_at, place_index, still) = (request.place_at, request.place_index, request.still);
+        let (place_at, place_index) = (request.place_at, request.place_index);
+        let still = Placing { still: request.still, fit: request.fit };
         let run = request.track_run.clone();
         let svg = request.svg;
         let mut outcome = if fresh.is_empty() {
@@ -1047,7 +1065,7 @@ impl Builtins {
         assets: &[String],
         at: f64,
         index: Option<usize>,
-        still: Option<f64>,
+        still: Placing,
         run: Option<&TrackRun>,
         svg: SvgPlacement,
         svg_sources: &std::collections::HashMap<String, PathBuf>,
@@ -1395,7 +1413,7 @@ impl Builtins {
                         at,
                         request.place_index,
                         request.placed_as.as_ref(),
-                        request.still,
+                        Placing { still: request.still, fit: request.fit },
                         request.track_run.as_ref(),
                         request.svg,
                     )
@@ -1487,7 +1505,7 @@ pub fn place_items(
     compositions: &[String],
     at: f64,
     index: Option<usize>,
-    still: Option<f64>,
+    still: impl Into<Placing>,
 ) -> Result<(Vec<String>, Vec<Command>), String> {
     let (layers, commands, _) = place_items_with_svg(
         published,
@@ -1507,7 +1525,7 @@ pub fn place_items_with_svg(
     compositions: &[String],
     at: f64,
     index: Option<usize>,
-    still: Option<f64>,
+    still: impl Into<Placing>,
     svg: SvgPlacement,
 ) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
     place_items_in_tracks(published, assets, compositions, at, index, still, None, svg)
@@ -1520,7 +1538,7 @@ pub fn place_items_in_tracks(
     compositions: &[String],
     at: f64,
     index: Option<usize>,
-    still: Option<f64>,
+    still: impl Into<Placing>,
     run: Option<&TrackRun>,
     svg: SvgPlacement,
 ) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
@@ -1540,7 +1558,7 @@ pub fn place_items_in_tracks(
         at,
         index,
         None,
-        still,
+        still.into(),
         run,
         svg,
     )
@@ -1650,7 +1668,7 @@ pub fn comp_from_asset(
         0.,
         None,
         None,
-        None,
+        Placing::default(),
         None,
         SvgPlacement {
             center: field("w").zip(field("h")).map(|(w, h)| (w / 2., h / 2.)),
@@ -1844,7 +1862,7 @@ fn placement(
     at: f64,
     index: Option<usize>,
     placed_as: Option<&PlacedAs>,
-    still: Option<f64>,
+    placing: Placing,
     run: Option<&TrackRun>,
     svg: SvgPlacement,
 ) -> Option<(Vec<String>, Vec<Command>, Vec<ImportedSvg>)> {
@@ -1871,7 +1889,7 @@ fn placement(
             .get("dur")
             .and_then(Value::as_f64)
             .filter(|n| *n > 0.)
-            .unwrap_or_else(|| still.unwrap_or_else(|| (dur - from).max(1. / fps)))
+            .unwrap_or_else(|| placing.still.unwrap_or_else(|| (dur - from).max(1. / fps)))
     };
     let audio = |asset: &Value| asset.get("kind").and_then(Value::as_str) == Some("audio");
     // In the Tracks timeline (`run`), one after another from `at`, each
@@ -2035,6 +2053,24 @@ fn placement(
         };
         let layer = pm_kernel::commands::new_id("L");
         layers.push(layer.clone());
+        // A picture that is not the composition's size lands as the
+        // setting says, through Layer ▸ Transform's own command.
+        let framed = placing
+            .fit
+            .filter(|_| layer_type == "image" || layer_type == "video")
+            .filter(|_| !is_svg && placed_as.is_none_or(|p| p.fit.is_none()))
+            .filter(|_| match (field("w"), field("h")) {
+                (Some(aw), Some(ah)) => (aw - w).abs() > 0.5 || (ah - h).abs() > 0.5,
+                _ => false,
+            })
+            .map(|fit| {
+                pm_kernel::TransformCommand::Frame {
+                    layer_ids: vec![layer.clone()],
+                    fit,
+                    time: if run.is_some() { start } else { at },
+                }
+                .into()
+            });
         let name = match placed_as {
             Some(placed) => Some(placed.name.clone()),
             None => asset.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -2074,6 +2110,7 @@ fn placement(
             }))
             .into(),
         );
+        commands.extend(framed);
         added_rows += 1;
     }
     Some((layers, commands, notices))

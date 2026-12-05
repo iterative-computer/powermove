@@ -130,8 +130,9 @@ pub fn path_coverage(masks: &PathMasks, world: [f64; 6], width: usize, height: u
             for x in 0..w {
                 let (v, a) = (window[y * w + x], &mut canvas[(y0 + y) * width + x0 + x]);
                 *a = match m.mode {
-                    MaskMode::Add => v + *a * (1.0 - v),
                     MaskMode::Subtract => *a * (1.0 - v),
+                    // The path route draws every other mode as add.
+                    _ => v + *a * (1.0 - v),
                 };
             }
         }
@@ -178,9 +179,12 @@ fn parametric(masks: &ParametricMasks, device: Affine, w: usize, h: usize) -> Ve
             } else {
                 0.0
             };
+            let a = if m.inverted { 1.0 - a } else { a };
             cov = match m.mode {
                 MaskMode::Add => cov.max(a),
                 MaskMode::Subtract => cov.min(1.0 - a),
+                MaskMode::Intersect => cov.min(a),
+                MaskMode::Difference => (cov - a).abs(),
             };
         }
         *o = cov;

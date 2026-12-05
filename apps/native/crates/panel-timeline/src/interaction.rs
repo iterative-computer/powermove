@@ -1390,6 +1390,7 @@ pub struct Drag {
     anchors: Vec<Anchor>,
     pub key_snap: Option<crate::snap::GroupLock>,
     track_snap: Option<bool>,
+    clamp_start: bool,
     pub property_values: std::collections::HashMap<(String, String), f64>,
 
     /// True when dragging GraphKeys in the Speed Graph: moving keys shifts time
@@ -1719,19 +1720,21 @@ impl Drag {
             }
             _ => {}
         }
-        let track_snap = if model.mode == TimelineMode::Tracks
-            && matches!(
-                kind,
-                DragKind::Layers { .. }
-                    | DragKind::DuplicateLayers { .. }
-                    | DragKind::TrimIn { .. }
-                    | DragKind::TrimOut { .. }
-                    | DragKind::Marker { .. }
-            ) {
-            Some(!model.track_snap_disabled)
-        } else {
-            None
-        };
+        // Clips, their edges and markers snap by default in both modes (the
+        // magnet: View ▸ Timeline Snapping); Shift inverts it for the moment.
+        // Keys keep After Effects' Shift-to-snap.
+        let magnet = matches!(
+            kind,
+            DragKind::Layers { .. }
+                | DragKind::DuplicateLayers { .. }
+                | DragKind::TrimIn { .. }
+                | DragKind::TrimOut { .. }
+                | DragKind::Marker { .. }
+        );
+        let track_snap = magnet.then_some(!model.track_snap_disabled);
+        // Tracks keep clips from starting before 0:00; Layers (After Effects)
+        // lets a layer start before the composition.
+        let clamp_start = magnet && model.mode == TimelineMode::Tracks;
         let (speed_key_drag, speed_eases) = match &kind {
             DragKind::GraphKeys { ids } => {
                 let combined_pos = !ids.is_empty()
@@ -1868,6 +1871,7 @@ impl Drag {
             anchors,
             key_snap: None,
             track_snap,
+            clamp_start,
             property_values: Default::default(),
         })
     }
@@ -2058,7 +2062,7 @@ impl Drag {
                 .reduce(f64::min)
                 .unwrap_or(0.);
             let clamp = |d: f64| {
-                if self.track_snap.is_some() {
+                if self.clamp_start {
                     d.max(-earliest)
                 } else {
                     d
@@ -2150,7 +2154,7 @@ impl Drag {
                     .reduce(f64::min)
                     .unwrap_or(0.);
                 let clamp = |d: f64| {
-                    if self.track_snap.is_some() {
+                    if self.clamp_start {
                         d.max(-earliest)
                     } else {
                         d
@@ -2163,7 +2167,7 @@ impl Drag {
                         start + clamp(delta)
                     } else {
                         let rounded = frame(start + sample.time_delta, self.start.fps);
-                        if self.track_snap.is_some() {
+                        if self.clamp_start {
                             start + clamp(rounded - start)
                         } else {
                             rounded
@@ -2197,7 +2201,7 @@ impl Drag {
                 } else {
                     frame(first.from + sample.time_delta, self.start.fps) - first.from
                 };
-                let step = if self.track_snap.is_some() {
+                let step = if self.clamp_start {
                     let earliest = self.start.expanded_ids(ids).iter().filter_map(|id| self.start.layer(id)).filter(|l| l.kind != "group").map(|l| l.from).reduce(f64::min).unwrap_or(0.);
                     step.max(-earliest)
                 } else { step };
@@ -2250,7 +2254,7 @@ impl Drag {
             DragKind::TrimIn { ids } | DragKind::TrimOut { ids } => {
                 let is_in = matches!(self.kind, DragKind::TrimIn { .. });
                 let min_duration = 1. / self.start.fps;
-                let earliest = if self.track_snap.is_some() {
+                let earliest = if self.clamp_start {
                     0.
                 } else {
                     f64::NEG_INFINITY
@@ -2802,16 +2806,17 @@ impl Scrub {
             raw_time: time,
         })
     }
+    /// `snap`: whether this sample snaps (the magnet, inverted by Shift).
     pub fn update(
         &mut self,
         time: f64,
-        shift: bool,
+        snap: bool,
         tolerance: f64,
     ) -> Result<HostEffect, ModelError> {
         finite(time)?;
         self.raw_time = time;
         let raw = time.clamp(0., self.index.duration);
-        if shift && self.targets.is_none() {
+        if snap && self.targets.is_none() {
             self.targets = Some(
                 playhead_targets(&self.index)
                     .into_iter()
@@ -2827,7 +2832,7 @@ impl Scrub {
             raw,
             self.targets.as_deref().unwrap_or_default(),
             tolerance,
-            shift,
+            snap,
         );
         Ok(HostEffect::Seek(delta))
     }
@@ -2838,8 +2843,8 @@ impl Scrub {
         self.targets.is_some()
     }
     /// Modifier changes at rest re-evaluate the last pointer sample.
-    pub fn modifiers(&mut self, shift: bool, tolerance: f64) -> Result<HostEffect, ModelError> {
-        self.update(self.raw_time, shift, tolerance)
+    pub fn modifiers(&mut self, snap: bool, tolerance: f64) -> Result<HostEffect, ModelError> {
+        self.update(self.raw_time, snap, tolerance)
     }
 }
 fn snap_targets(

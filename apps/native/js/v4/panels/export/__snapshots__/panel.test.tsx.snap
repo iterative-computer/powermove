@@ -663,6 +663,10 @@ exports[`wire snapshot: selected video 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -677,6 +681,10 @@ exports[`wire snapshot: selected video 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -4404,6 +4412,10 @@ exports[`wire snapshot: known capabilities (loading N/A) 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -4418,6 +4430,10 @@ exports[`wire snapshot: known capabilities (loading N/A) 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -8143,6 +8159,10 @@ exports[`wire snapshot: disabled audio and unset work area 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -8157,6 +8177,10 @@ exports[`wire snapshot: disabled audio and unset work area 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -22839,6 +22863,10 @@ exports[`wire snapshot: no captions 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -22853,6 +22881,10 @@ exports[`wire snapshot: no captions 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -26180,6 +26212,10 @@ exports[`wire snapshot: multiple captions 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -26194,6 +26230,10 @@ exports[`wire snapshot: multiple captions 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -29919,6 +29959,10 @@ exports[`wire snapshot: custom size 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -29933,6 +29977,10 @@ exports[`wire snapshot: custom size 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -33942,6 +33990,10 @@ exports[`wire snapshot: inline invalid size 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -33956,6 +34008,10 @@ exports[`wire snapshot: inline invalid size 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -37990,6 +38046,10 @@ exports[`wire snapshot: choosing destination (no progress) 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -38004,6 +38064,10 @@ exports[`wire snapshot: choosing destination (no progress) 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -43778,6 +43842,10 @@ exports[`wire snapshot: failed 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -43792,6 +43860,10 @@ exports[`wire snapshot: failed 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -47640,6 +47712,10 @@ exports[`wire snapshot: done (completion banner) 1`] = `
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -47654,6 +47730,10 @@ exports[`wire snapshot: done (completion banner) 1`] = `
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",
@@ -51517,6 +51597,10 @@ exports[`hover/focus use system controls; op tree stays stable, with one selecte
                                         "v": "draft",
                                       },
                                       {
+                                        "label": "Social · 8 Mbps",
+                                        "v": "social",
+                                      },
+                                      {
                                         "label": "High · 16 Mbps",
                                         "v": "high",
                                       },
@@ -51531,6 +51615,10 @@ exports[`hover/focus use system controls; op tree stays stable, with one selecte
                                   {
                                     "label": "Draft · 4 Mbps",
                                     "v": "draft",
+                                  },
+                                  {
+                                    "label": "Social · 8 Mbps",
+                                    "v": "social",
                                   },
                                   {
                                     "label": "High · 16 Mbps",

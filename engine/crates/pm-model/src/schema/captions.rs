@@ -90,5 +90,9 @@ record! {
         highlight_color: JsString = "highlightColor",
         highlight_scale: f64 = "highlightScale",
         word_animation: CaptionWordAnimation = "wordAnimation",
+        /// Blur of a soft dark shadow under the words, pixels (0 = none).
+        shadow: f64 = "shadow",
+        /// Opacity of a dark plate behind the block, percent (0 = none).
+        backplate: f64 = "backplate",
     }
 }

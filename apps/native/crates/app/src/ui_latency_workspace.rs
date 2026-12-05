@@ -23,6 +23,19 @@ use pm_builtins::{Builtins, Publication};
 use pm_shell::view::Editor;
 use std::{collections::HashMap, sync::Arc};
 
+/// The window's tokens, with `PM_UI_LATENCY_LOOK=<file>` (a
+/// `themes.register` input's `controls`, `materials` and `scopes`) as their
+/// look: the PM-698 cases measured under a look (looks slice 5). Stock
+/// without it; an unreadable or invalid file aborts the run.
+fn look_tokens() -> pm_design::Tokens {
+    let Some(path) = std::env::var_os("PM_UI_LATENCY_LOOK") else {
+        return tokens();
+    };
+    let theme: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("PM_UI_LATENCY_LOOK file")).expect("a JSON theme");
+    let recipes = pm_design::look::Recipes::parse(&theme).expect("a valid look");
+    tokens().with_recipes(Arc::new(recipes))
+}
 /// Realms running (the Design workspace's panels plus Colour).
 const MOUNTED: [&str; 8] = [
     "inspector",
@@ -286,9 +299,9 @@ fn workspace(cx: &mut TestAppContext) -> Result<Workspace, String> {
         }
     }
     let p = published(&rig.kernel);
-    let shell_tokens = tokens();
+    let shell_tokens = look_tokens();
     let timeline_tokens =
-        crate::builtins::timeline_chrome(shell_tokens.clone(), &p.workspace, &Value::Null);
+        crate::builtins::timeline_chrome(shell_tokens.panel("timeline"), &p.workspace);
     let natives = Natives::default();
     let recorder = Rc::new(Recorder::default());
     recorder.runtime.replace(Some(rig.runtime.clone()));

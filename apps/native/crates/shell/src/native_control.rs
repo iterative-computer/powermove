@@ -943,9 +943,7 @@ impl SegmentedControl {
         control.setTrackingMode(NSSegmentSwitchTracking::SelectOne);
         control.setControlSize(size);
         control.setFocusRingType(NSFocusRingType::None);
-        if control.respondsToSelector(sel!(setBorderShape:)) {
-            control.setBorderShape(NSControlBorderShape::Capsule);
-        }
+        control.setBorderShape(NSControlBorderShape::Capsule);
         control
     }
 
@@ -1761,6 +1759,12 @@ pub fn snapshot_image_on_ground(
     snapshot_bitmap_on_ground(&rep, Some(ground))
 }
 /// `rgb` (0xRRGGBB) as an sRGB colour.
+/// Sets a slider's look knobs: `trackFillColor`, or nil (the system's own
+/// fill) where no recipe applies. AppKit draws the fill only while the app is
+/// active, as it does the accent; an inactive window shows its stock track.
+pub fn wear_slider_knobs(slider: &NSSlider, knobs: pm_design::look::Slider) {
+    slider.setTrackFillColor(knobs.fill.map(srgb).as_deref());
+}
 fn srgb(rgb: u32) -> Retained<NSColor> {
     let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.)
@@ -1926,6 +1930,9 @@ pub struct NativeControl {
     busy: Option<(Retained<NSString>, Retained<NSProgressIndicator>)>,
     style_baseline: RefCell<Option<NativeControlBaseline>>,
     last_control_style: RefCell<Option<ResolvedControlStyle>>,
+    /// The look's public AppKit knobs this control wears now
+    /// ([`NativeControl::apply_look`]): set again only when they change.
+    knobs: pm_design::look::Slider,
 }
 impl EventEmitter<Value> for NativeControl {}
 
@@ -2506,7 +2513,30 @@ impl NativeControl {
             busy: None,
             style_baseline: RefCell::new(None),
             last_control_style: RefCell::new(None),
+            knobs: Default::default(),
         }
+        .with_look(&t.look.styles)
+    }
+    fn with_look(mut self, styles: &pm_design::look::Styles) -> Self {
+        self.apply_look(styles);
+        self
+    }
+    /// Wears the look's public AppKit knobs (`ui-customization.md` §4): a
+    /// slider's track fill (`trackFillColor`). They are paint only, so the
+    /// measured size ([`Look`]) and the focus ring are the system's as
+    /// before. A knob is set only when the resolved value changes, and an
+    /// unset one goes back to nil, the system's own fill: a look that is
+    /// removed, disabled or reset leaves the stock control.
+    pub fn apply_look(&mut self, styles: &pm_design::look::Styles) {
+        let Control::Slider(v) = &self.control else {
+            return;
+        };
+        let knobs = styles.slider();
+        if knobs == self.knobs {
+            return;
+        }
+        wear_slider_knobs(v, knobs);
+        self.knobs = knobs;
     }
     /// Puts the keyboard in a search field (⌘F), with its text selected;
     /// one not yet in its window takes it when it is first placed.
@@ -2731,10 +2761,8 @@ impl NativeControl {
             return;
         };
         v.setControlSize(NSControlSize::Small);
-        // A capsule (macOS 26 and later), the shape of a row's own button.
-        if v.respondsToSelector(objc2::sel!(setBorderShape:)) {
-            v.setBorderShape(NSControlBorderShape::Capsule);
-        }
+        // A capsule, the shape of a row's own button.
+        v.setBorderShape(NSControlBorderShape::Capsule);
         let fit = v.fittingSize();
         self.height = fit.height as f32;
         self.width = fit.width as f32;
@@ -2747,9 +2775,7 @@ impl NativeControl {
             return;
         };
         v.setControlSize(NSControlSize::ExtraLarge);
-        if v.respondsToSelector(objc2::sel!(setBorderShape:)) {
-            v.setBorderShape(NSControlBorderShape::RoundedRectangle);
-        }
+        v.setBorderShape(NSControlBorderShape::RoundedRectangle);
         self.height = v.fittingSize().height as f32;
         self.width = width;
     }

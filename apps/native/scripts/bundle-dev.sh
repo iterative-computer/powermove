@@ -74,6 +74,6 @@ if otool -L "$binary" | grep -Fq libOpenImageDenoise; then
   python3 "$(dirname "$0")/bundle-oidn.py" "$app" --oidn-dir "$OIDN_DIR"
 fi
 xcrun actool "$here/Assets.xcassets" "$here/Powermove.icon" --compile "$app/Contents/Resources" \
-  --platform macosx --minimum-deployment-target 14.0 --accent-color AccentColor \
+  --platform macosx --minimum-deployment-target 26.0 --accent-color AccentColor \
   --app-icon Powermove --output-partial-info-plist "$out/assets-info.plist" >/dev/null
 echo "$app"

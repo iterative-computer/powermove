@@ -91,6 +91,9 @@ pub struct Editor {
     pub layout: Layout,
     agent_build_slots: HashMap<String, (serde_json::Value, f32)>,
     pub tokens: Tokens,
+    /// The look this window shows (`Editor::apply_look`); its tokens are
+    /// rebuilt from it on every appearance or accessibility change.
+    pub look: crate::theme::Look,
     pub host: Option<Rc<RefCell<Host>>>,
     geometry: Geometry,
     dock_scroll: HashMap<String, f32>,
@@ -302,6 +305,7 @@ impl Editor {
             integration: None,
             layout,
             tokens,
+            look: crate::theme::app_look(),
             host,
             geometry: Geometry::default(),
             dock_scroll: HashMap::new(),
@@ -794,7 +798,11 @@ impl Editor {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
                 _ => pm_design::Scheme::Light,
             };
-            let tokens = crate::theme::effective_tokens(fallback, crate::native::settings());
+            let tokens = crate::theme::effective_tokens_for_look(
+                &self.look,
+                fallback,
+                crate::native::settings(),
+            );
             // A window's appearance is reported more often than it changes:
             // the same look rebuilds nothing (PM-400).
             if tokens == self.tokens {
@@ -824,29 +832,26 @@ impl Editor {
                 .set_document_metadata(title, subtitle, edited, path);
         }
     }
-    /// Applies a theme's `nativePatch` (`Tokens::apply_patch`) to every editor
-    /// window; it is re-applied on appearance and accessibility changes.
-    pub fn apply_theme(&mut self, patch: crate::theme::Patch, cx: &mut Context<Self>) {
-        self.apply_themes(patch.clone(), patch, cx);
-    }
-    /// A theme with its own dark and light patches (`theme::set_schemes`).
-    pub fn apply_themes(
-        &mut self,
-        dark: crate::theme::Patch,
-        light: crate::theme::Patch,
-        cx: &mut Context<Self>,
-    ) {
-        match crate::theme::set_schemes(dark, light) {
-            Ok(()) => self.rebuild_tokens(),
-            Err(e) => self.status = format!("The theme could not be applied: {}", e.0),
+    /// Shows `look` in this window (the app resolved its selection), in
+    /// both appearances. The same look again rebuilds nothing.
+    pub fn apply_look(&mut self, look: crate::theme::Look, cx: &mut Context<Self>) {
+        crate::theme::set_app_look(&look);
+        if look == self.look {
+            return;
         }
+        self.look = look;
+        self.rebuild_tokens();
         cx.notify();
     }
     pub fn rebuild_tokens(&mut self) {
-        self.tokens =
-            crate::theme::effective_tokens(self.tokens.scheme, crate::native::settings());
+        self.tokens = crate::theme::effective_tokens_for_look(
+            &self.look,
+            self.tokens.scheme,
+            crate::native::settings(),
+        );
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
+            h.look = self.look.clone();
             h.update_tokens(self.tokens.clone());
             if !self.controls.is_empty() {
                 h.apply_control_styles(&self.controls);
@@ -2512,23 +2517,6 @@ impl Editor {
             "shellTabShown" => {}
             // AppKit may move the full-screen toolbar without a window resize.
             "shellFullscreenChanged" => {}
-            // A theme from the theme pipeline: args[0] is its JSON output.
-            "shellTheme" => {
-                let json = cmd.args.first().map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                });
-                match json.as_deref().map(crate::theme::parse) {
-                    Some(Ok(patch)) => self.apply_theme(patch, cx),
-                    Some(Err(e)) => {
-                        self.status = format!("The theme could not be applied: {}", e.0)
-                    }
-                    None => {
-                        crate::theme::clear();
-                        self.rebuild_tokens();
-                    }
-                }
-            }
             "layout:define" => self.define_workspace(&cmd.args),
             "settings" => crate::open_settings(cx),
             "newWindow" => crate::open_editor(cx),
@@ -3273,7 +3261,12 @@ impl Editor {
             })
             .collect();
         let name = workspace::record_name(&self.record);
-        serde_json::json!({"workspace":{"id":self.layout.workspace,"name":name},"docks":docks})
+        let mut workspace = serde_json::json!({"id":self.layout.workspace,"name":name});
+        let studio = workspace::extensions(&self.record);
+        if !studio.is_empty() {
+            workspace["extensions"] = studio.into();
+        }
+        serde_json::json!({"workspace":workspace,"docks":docks})
     }
     pub fn reserve_agent_panel(
         &mut self,
@@ -3303,10 +3296,13 @@ impl Editor {
     /// set_panel_layout: `docks` become a new workspace (a copy of this one,
     /// named `name`, or `name 2`… when taken) that this window shows and new
     /// projects start with. Returns its id and name.
+    /// Saves `docks` as a new workspace named `name` and shows it; with
+    /// `extensions` it is a studio that turns them on while active.
     pub fn save_agent_layout(
         &mut self,
         name: &str,
         docks: Vec<crate::layout::Dock>,
+        extensions: Vec<String>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<(String, String)> {
         let base = layout::layout_name(name)?;
@@ -3338,6 +3334,13 @@ impl Editor {
         record["builtin"] = false.into();
         record["scope"] = "global".into();
         record["projectId"] = serde_json::Value::Null;
+        if extensions.is_empty() {
+            if let Some(r) = record.as_object_mut() {
+                r.remove("extensions");
+            }
+        } else {
+            record["extensions"] = extensions.into();
+        }
         self.activate_record(record);
         let write = workspace::Write::Default(layout.workspace.clone());
         Rc::make_mut(&mut self.workspaces).apply(&write);
@@ -8176,7 +8179,7 @@ mod keyboard_tests {
                     &serde_json::json!({"tab_in":"inspector"}),
                     280.,
                 );
-                v.save_agent_layout("Synthetic slots", v.layout.docks.clone(), cx)
+                v.save_agent_layout("Synthetic slots", v.layout.docks.clone(), vec![], cx)
                     .unwrap();
                 assert!(!v.record.to_string().contains("panel-build-save"));
                 // Every other persistent writer uses this same serialization boundary.
@@ -11723,6 +11726,14 @@ fn panel_header_mod<'a>(
 ) -> Option<&'a PanelHeaderMod> {
     mods.get(id)
         .or_else(|| panel_header_alias(id).and_then(|alias| mods.get(alias)))
+}
+
+/// Whether extensions hide this panel's header (`panelHeader.modify`), by the
+/// same merge the shell draws headers with. Hosts read it from their own
+/// patches, never from the shell while it renders.
+pub fn panel_header_hidden(patches: &[PanelHeaderMod], id: &str) -> bool {
+    panel_header_mod(&header_mods(patches.to_vec()), id)
+        .is_some_and(|patch| patch.hidden == Some(true))
 }
 
 fn header_mods(patches: Vec<PanelHeaderMod>) -> HashMap<String, PanelHeaderMod> {

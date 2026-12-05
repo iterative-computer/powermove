@@ -33,7 +33,7 @@ def main():
             raise RuntimeError('OIDN '+component+' missing')
     if not any(p.name.startswith('libtbb.') for p in libraries): raise RuntimeError('OIDN TBB missing')
     names={p.name for p in libraries}
-    minimum=version(info.get('LSMinimumSystemVersion','14.0'))
+    minimum=version(info.get('LSMinimumSystemVersion','26.0'))
     # Reject an incompatible runtime before modifying the app's executable.
     # In particular, a Homebrew TBB built for macOS 27 is not a CPU fallback
     # for this app's macOS-14 deployment target.

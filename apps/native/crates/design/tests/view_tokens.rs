@@ -226,3 +226,46 @@ fn the_lint_catches_what_it_should() {
         assert!(violation(good).is_none(), "{good}");
     }
 }
+
+/// Looks slice 4: the entry points migrated to a shared recipe family. Each
+/// is a function or match arm, from its marker to the next item: `(file,
+/// marker, what ends it)`.
+const FAMILY_ENTRY_POINTS: &[(&str, &str, &str)] = &[
+    ("../shell/src/kit.rs", "pub fn check(", "\n    pub fn "),
+    ("../shell/src/kit.rs", "pub fn progress(", "\n    pub fn "),
+    ("../shell/src/kit.rs", "pub fn disclosure(", "\n    pub fn "),
+    ("../shell/src/kit.rs", "pub fn row(", "\n    pub fn "),
+    ("../app/src/v4_view.rs", "Kit::Check(on) =>", "\n            Kit::"),
+    ("../app/src/v4_view.rs", "Kit::QueueProgress { value, ring } =>", "\n            Kit::"),
+    ("../app/src/v4_view.rs", "Kit::Progress(Some(value)) =>", "\n            Kit::"),
+    ("../app/src/v4_view.rs", "Kit::Disclosure { open, always_show } =>", "\n            Kit::"),
+    ("../app/src/v4_compile.rs", "row family (`row.selected.fill`)", "\n    }"),
+];
+
+/// A migrated entry point takes its family's paint from the look
+/// (`Tokens::look_ink`, which holds both hosts' stock) and writes no colour
+/// or size literal of its own.
+#[test]
+fn family_entry_points_read_the_look() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for (file, marker, end) in FAMILY_ENTRY_POINTS {
+        let text = std::fs::read_to_string(root.join(file)).expect(file);
+        let Some(at) = text.find(marker) else {
+            found.push(format!("{file}: `{marker}` is gone; update FAMILY_ENTRY_POINTS"));
+            continue;
+        };
+        let body = &text[at..];
+        let body = &body[..body[marker.len()..].find(end).map_or(body.len(), |e| e + marker.len())];
+        if !body.contains("look_ink(") {
+            found.push(format!("{file}: `{marker}` draws without the look (Tokens::look_ink)"));
+        }
+        for (n, line) in body.lines().enumerate() {
+            if let Some(what) = violation(line) {
+                found.push(format!("{file}: `{marker}` +{n}: {what}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "migrated family entry points:\n{}", found.join("\n"));
+}
+

@@ -18,6 +18,7 @@ use gpui::{prelude::*, *};
 use pm_design::{
     ControlShape, ControlStyle, ControlStyleRegistry, Elevation, ResolvedControlStyle, Text, Tokens,
     UiComponentKind, UiComponentSpec, is_protected_command, is_protected_ui_target,
+    look::{Host, Slot},
     motion::{Animated, Preset},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
@@ -937,10 +938,13 @@ impl Kit {
         self.focusable(d)
     }
     /// A checkbox (16 pt, 4 pt corner) or, with `round`, a radio button. On
-    /// is a `text` ink fill with the mark in the panel colour.
+    /// is a fill in the check's ink with the mark in the panel colour; off
+    /// is a wash and a ring of the same ink. The ink is the look's
+    /// checkbox family (`checkbox.ink`), `text` in the stock look.
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let c = &t.colors;
+        let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
         let resolved = self.resolve_control("checkbox", "panel", "kit.checkbox", id.as_ref());
         let explicit_radius = has_explicit_radius(&self.controls, "checkbox", "panel", id.as_ref())
@@ -971,9 +975,9 @@ impl Kit {
                     .selected_fill
                     .or(resolved.accent)
                     .or(resolved.fill)
-                    .unwrap_or(c.text)
+                    .unwrap_or(check)
             } else {
-                c.text
+                check
             };
             let mark_color = if resolved.has_override {
                 resolved.active_text_color.unwrap_or(c.panel)
@@ -994,11 +998,11 @@ impl Kit {
             if resolved.has_override && let Some(fill) = resolved.fill {
                 off = off.bg(rgb(fill));
             } else {
-                off = off.bg(ink(c.text, t.translucency.hover));
+                off = off.bg(ink(check, t.translucency.hover));
             }
             if !resolved.has_override || resolved.shadow != Some(false) {
                 off = off.shadow(vec![BoxShadow {
-                    color: ink(c.text, 0.28).into(),
+                    color: ink(check, 0.28).into(),
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(0.5),
@@ -1093,15 +1097,17 @@ impl Kit {
         root
     }
     /// A disclosure chevron for a section or tree row.
+    /// Its ink is the look's disclosure family, `muted` in the stock look.
     pub fn disclosure(&self, open: bool) -> AnyElement {
         let resolved = self.resolve("disclosure", "panel", "kit.disclosure");
+        let look_color = self.t.look_ink(Slot::DisclosureInk, Host::Kit).rgb;
         let color = if resolved.has_override {
             resolved
                 .text_color
                 .or(resolved.muted_text_color)
-                .unwrap_or(self.t.colors.muted)
+                .unwrap_or(look_color)
         } else {
-            self.t.colors.muted
+            look_color
         };
         self.symbol(
             if open {
@@ -1115,11 +1121,13 @@ impl Kit {
         )
     }
     /// A list or tree row: quiet text, a neutral fill when selected, no
-    /// divider, glyph tile or count unless the caller's data needs one.
+    /// divider, glyph tile or count unless the caller's data needs one. The
+    /// selection fill is the look's row family (`row.selected.fill`).
     pub fn row(&self, id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let (c, m) = (&t.colors, &t.metrics);
         let k = key(&id);
+        let fill = t.look_ink(Slot::RowSelectedFill, Host::Kit);
         let mut resolved = self.resolve_control("listItem", "panel", "kit.row", id.as_ref());
         if let Some(row_cls) = self.controls.classes.get("row") {
             merge_resolved_style(&mut resolved, row_cls, t);
@@ -1153,7 +1161,7 @@ impl Kit {
             .text_role(t, Text::Body)
             .text_color(rgb(fg))
             .aria_selected(selected)
-            .when(selected, |d| d.bg(ink(c.text, t.translucency.selected)));
+            .when(selected, |d| d.bg(ink(fill.rgb, fill.alpha)));
         let mut effective = resolved.clone();
         if selected && effective.has_override && effective.selected_fill.is_some() {
             effective.fill = effective.selected_fill;
@@ -1597,46 +1605,52 @@ impl Kit {
             )
             .child(div().flex_none().child(control))
     }
-    /// A determinate bar (`Some(0–1)`) or an indeterminate pulse.
+    /// A determinate bar (`Some(0–1)`) or an indeterminate pulse. Track and
+    /// fill are the look's progress family (`progress.track`, `.fill`).
     pub fn progress(&self, value: Option<f32>) -> Div {
-        let c = &self.t.colors;
+        let (t, c) = (&self.t, &self.t.colors);
+        let (track_ink, fill) = (
+            t.look_ink(Slot::ProgressTrack, Host::Kit),
+            t.look_ink(Slot::ProgressFill, Host::Kit),
+        );
         let mut resolved = self.resolve("progress", "panel", "kit.progress");
         if let Some(badge_cls) = self.controls.classes.get("badge") {
-            merge_resolved_style(&mut resolved, badge_cls, &self.t);
+            merge_resolved_style(&mut resolved, badge_cls, t);
         }
         let explicit_radius = has_explicit_radius(&self.controls, "progress", "panel", "kit.progress");
+        // A capsule by its half height, not `rounded_full`: that clip hides
+        // every child, so the bar drew no fill and no pulse.
+        let height = if resolved.has_override {
+            resolved.height.unwrap_or(4.)
+        } else {
+            4.
+        };
         let mut track = div()
             .w_full()
-            .h(px(if resolved.has_override {
-                resolved.height.unwrap_or(4.)
-            } else {
-                4.
-            }))
-            .rounded_full()
+            .h(px(height))
+            .rounded(px(height / 2.))
             .overflow_hidden();
         track = if resolved.has_override && let Some(fill) = resolved.fill {
             track.bg(rgb(fill))
         } else {
-            track.bg(ink(c.text, 0.12))
+            track.bg(ink(track_ink.rgb, track_ink.alpha))
         };
         if resolved.has_override && explicit_radius {
             track = track.rounded(px(resolved.radius));
         }
-        let fill_color = if resolved.has_override {
-            resolved
-                .accent
-                .or(resolved.selected_fill)
-                .unwrap_or(c.accent)
-        } else {
-            c.accent
-        };
         let bar = match value {
             Some(value) => {
                 let mut inner = div()
                     .h_full()
                     .w(relative(value.clamp(0., 1.)))
-                    .rounded_full()
-                    .bg(rgb(fill_color));
+                    .rounded_full();
+                inner = if resolved.has_override
+                    && let Some(override_fill) = resolved.accent.or(resolved.selected_fill)
+                {
+                    inner.bg(rgb(override_fill))
+                } else {
+                    inner.bg(ink(fill.rgb, fill.alpha))
+                };
                 if resolved.has_override && explicit_radius {
                     inner = inner.rounded(px(resolved.radius));
                 }

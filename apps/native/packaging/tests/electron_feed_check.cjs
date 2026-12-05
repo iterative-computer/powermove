@@ -137,11 +137,12 @@ async function check(server, current, darwin) {
       expect(`V1 ${current} on macOS 26`, result.available && result.zip === zipName && result.bytes === size,
         `offers ${result.info.version}, downloads ${result.zip} (${result.bytes} bytes, SHA-512 checked by electron-updater)`);
     }
-    const sonoma = await check(server, "1.3.2", "23.0.0");
-    expect("V1 1.3.2 on macOS 14", sonoma.available, `offers ${sonoma.info.version}`);
-    const ventura = await check(server, "1.3.2", "22.6.0");
-    expect("V1 1.3.2 on macOS 13 (V2 needs 14)", !ventura.available,
-      `stays on V1 (minimumSystemVersion ${ventura.info.minimumSystemVersion})`);
+    // V2 needs macOS 26: V1 on macOS 15, 14 or 13 stays where it is.
+    for (const [macos, darwin] of [["15.7", "24.6.0"], ["14", "23.0.0"], ["13", "22.6.0"]]) {
+      const older = await check(server, "1.3.2", darwin);
+      expect(`V1 1.3.2 on macOS ${macos} (V2 needs 26)`, !older.available,
+        `stays on V1 (minimumSystemVersion ${older.info.minimumSystemVersion})`);
+    }
     const newer = await check(server, version, "25.0.0");
     expect(`V2 ${version} itself`, !newer.available, "no update to the same version");
   } catch (error) {

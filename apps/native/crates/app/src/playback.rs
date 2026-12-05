@@ -62,6 +62,12 @@ pub struct Slot {
     pub w: f32,
     pub h: f32,
 }
+/// The viewer's header readout stands in for the timeline's head while
+/// playing: none while a timeline shows the time, and none over the picture
+/// when an extension hides the viewer's header (`panelHeader.modify`).
+pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: bool, timeline: bool) -> bool {
+    placed && !header_hidden && playing && !timeline
+}
 /// The native timecode layer's box: exactly the width of `00:00:00:00` in the
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
@@ -312,7 +318,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut extension_notice = ExtensionNotice::default();
     let mut studio_status = None;
     let mut measured = None::<(f32, Slot)>;
-    let mut last_playhead_style = None::<(u32, u32, f32, u64)>;
+    let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
     let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
     let mut last_playing_event = None::<bool>;
     // The display link's next vsync (host seconds): where a playing playhead
@@ -490,15 +496,21 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let _:()=msg_send![&*viewer_time,setFontSize:font_size];
                             let _:()=msg_send![&*viewer_time,setForegroundColor:&*fg];
                         }
+                        // The head draws in the timeline's own tokens (its scopes, a
+                        // look's playhead and the timeline chrome), as paused.
+                        let scoped;
+                        let timeline_tokens = match &v.builtins.timeline_tokens {
+                            Some(t) => t,
+                            None => { scoped = host.tokens.panel("timeline"); &scoped }
+                        };
                         let style_key = (
-                            host.tokens.playhead().color,
-                            host.tokens.playhead().halo.0,
-                            host.tokens.metrics.border,
+                            timeline_tokens.playhead(),
+                            timeline_tokens.metrics.border.to_bits(),
                             scale.to_bits(),
                         );
                         if last_playhead_style != Some(style_key) {
                             last_playhead_style = Some(style_key);
-                            if let Some(p)=&playhead { p.style(&host.tokens, scale); }
+                            if let Some(p)=&playhead { p.style(timeline_tokens, scale); }
                         }
                         let geometry=v.builtins.timeline_place;
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
@@ -510,17 +522,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         // Through an open ghost's room, as the tracks draw.
                         let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
                         let viewer_header_hidden = v.builtins.hidden_panel_headers.contains("viewer")
-                            || v.extensions
-                                .v4_header_mods
-                                .iter()
-                                .rfind(|m| m.panel_id == "viewer")
-                                .and_then(|m| m.hidden)
-                                == Some(true);
+                            || pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods, "viewer");
                         let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
                         // With a timeline on screen its head shows the time: the viewer shows none.
-                        let _:()=msg_send![&*viewer_time,setHidden:viewer_bar.is_none()||!playing||geometry.is_some()||v.timeline_shown==Some(true)];
+                        let _:()=msg_send![&*viewer_time,setHidden:!viewer_readout_shown(viewer_bar.is_some(),viewer_header_hidden,playing,geometry.is_some()||v.timeline_shown==Some(true))];
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
                         // Measured once per timecode size, never per tick.
@@ -555,7 +562,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
-                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,metrics.playhead as f64,tall,metrics.ruler as f64,playing,&host.tokens);
+                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,playing,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
                                     let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);
@@ -870,5 +877,40 @@ mod extension_notice_tests {
         assert_eq!(notice.line(&status).as_deref(), Some("Acceptance Tint is turned off"));
         status.unavailable.pop();
         assert!(notice.line(&status).is_none());
+    }
+}
+
+#[cfg(test)]
+mod viewer_readout_tests {
+    use pm_shell::view::{panel_header_hidden, PanelHeaderMod};
+    /// An extension hides the viewer's header during playback with the
+    /// timeline closed: the readout does not draw over the picture, and
+    /// comes back when the header is shown again.
+    #[test]
+    fn an_extension_hidden_viewer_header_hides_the_playing_readout() {
+        let patch = |hidden| PanelHeaderMod {
+            panel_id: "viewer".into(),
+            hidden: Some(hidden),
+            ..Default::default()
+        };
+        let mut mods = vec![patch(true)];
+        let shown = |mods: &[PanelHeaderMod]| {
+            super::viewer_readout_shown(true, panel_header_hidden(mods, "viewer"), true, false)
+        };
+        assert!(!shown(&mods));
+        // A later title-only patch leaves it hidden.
+        mods.push(PanelHeaderMod {
+            panel_id: "viewer".into(),
+            title: Some("Picture".into()),
+            ..Default::default()
+        });
+        assert!(!shown(&mods));
+        mods.push(patch(false));
+        assert!(shown(&mods));
+        assert!(shown(&[]));
+        // Another panel's hide is not the viewer's.
+        assert!(shown(&[PanelHeaderMod { panel_id: "timeline".into(), hidden: Some(true), ..Default::default() }]));
+        // A timeline on screen keeps the time: the viewer shows none.
+        assert!(!super::viewer_readout_shown(true, false, true, true));
     }
 }

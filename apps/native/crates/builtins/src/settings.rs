@@ -492,7 +492,7 @@ impl Backend {
                 let or =
                     |key: &str, default: &str| r[key].as_str().map_or(json!(default), |v| json!(v));
                 let group = match r["id"].as_str() {
-                    Some("media.importToTimeline" | "media.stillDuration") => "Import",
+                    Some("media.importToTimeline" | "media.stillDuration" | "media.frameFit") => "Import",
                     Some("media.renderLimit") => "Storage",
                     Some("media.cacheLimit") => "Powermove",
                     _ => "Proxies",

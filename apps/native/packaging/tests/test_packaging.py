@@ -92,7 +92,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(document["CFBundleTypeRole"], "Editor")
         self.assertEqual(document["LSItemContentTypes"], ["com.zellzoi.powermove.project"])
         self.assertEqual(info["UTExportedTypeDeclarations"][0]["UTTypeConformsTo"], ["public.data"])
-        self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
+        self.assertEqual(info["LSMinimumSystemVersion"], "26.0")
         self.assertEqual(info["NSAccentColorName"], "AccentColor")
         self.assertEqual((self.app / "Contents/MacOS/Powermove").read_bytes(), self.binary.read_bytes())
         self.assertEqual((self.app / "Contents/PkgInfo").read_bytes(), b"APPL????")
@@ -246,7 +246,7 @@ class PackagingTests(unittest.TestCase):
         command = [str(x) for x in run.call_args.args[0]]
         self.assertEqual(command[:2], ["xcrun", "actool"])
         self.assertIn("AccentColor", command)
-        self.assertIn("14.0", command)
+        self.assertIn("26.0", command)
 
     def test_signing_requires_compiled_assets_and_runtime_identity(self):
         self.bundle()
@@ -503,7 +503,7 @@ files:
   - url: Powermove-2.0.0-mac-arm64.zip
     sha512: {digest}
     size: {self.zip.stat().st_size}
-minimumSystemVersion: 23.0.0
+minimumSystemVersion: 25.0.0
 path: Powermove-2.0.0-mac-arm64.zip
 sha512: {digest}
 releaseDate: '2026-11-27T09:30:00.000Z'
@@ -519,7 +519,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         self.assertIn('sparkle:edSignature="c2ln"', appcast)
         self.assertIn(f'length="{self.zip.stat().st_size}"', appcast)
         self.assertIn("<sparkle:version>2.0.0</sparkle:version>", appcast)
-        self.assertIn("<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>", appcast)
+        self.assertIn("<sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>", appcast)
         self.assertEqual(self.signed, [(self.zip.name, ("-p",)), ("appcast.xml", ())])
         import xml.etree.ElementTree as ET
         ET.fromstring(appcast)

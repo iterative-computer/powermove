@@ -1,7 +1,10 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
-use pm_design::{ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens};
+use pm_design::{
+    ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
+    look::{Host, Slot},
+};
 use pm_surface::{
     Id, Node, Surface,
     kit::{Component, Decoration, Panel},
@@ -225,6 +228,8 @@ pub struct NodeView {
     pub symbol: Option<SharedString>,
     pub symbol_size: f32,
     pub vector_thumbnail: Option<std::sync::Arc<crate::vector_panels::Thumbnail>>,
+    /// An audio effect's response or gain-reduction meter (`audioGraph`).
+    pub audio_graph: Option<std::sync::Arc<crate::audio_graph::AudioGraph>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -1121,8 +1126,9 @@ fn compile(
             || node.props.get("aria-pressed") == Some(&Value::Bool(true))
             || node.props.get("selected") == Some(&Value::Bool(true)));
     let is_selected = selected || segment_selected;
+    // The selection fill is the look's row family (`row.selected.fill`).
     if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
-        compiled.sheet = compiled.sheet.bg(rgb(t.colors.selected_fill));
+        compiled.sheet = compiled.sheet.bg(rgb(t.look_ink(Slot::RowSelectedFill, Host::V4).rgb));
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
     let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
@@ -1242,6 +1248,10 @@ fn compile(
     NodeView {
         vector_thumbnail: meta.and_then(|m| m.get("vectorThumbnail"))
             .and_then(crate::vector_panels::Thumbnail::read)
+            .map(std::sync::Arc::new),
+        audio_graph: meta
+            .and_then(|m| m.get("audioGraph"))
+            .and_then(crate::audio_graph::AudioGraph::read)
             .map(std::sync::Arc::new),
         drag_item,
         fixed_items,

@@ -100,6 +100,22 @@ const SAFE_COLOR: [f32; 4] = [0.75, 0.75, 0.75, 0.7];
 const GIZMO_WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
 const GUIDE_COLOR: [f32; 4] = [0.05, 0.35, 1.0, 0.7];
 
+/// A look's guide paint (sRGB) as the engine's linear P3, at the stock
+/// alpha so the picture reads through; `stock` when the look sets none.
+fn guide_paint(paint: Option<u32>, stock: [f32; 4]) -> [f32; 4] {
+    let Some(rgb) = paint else { return stock };
+    let linear = |s: u32| {
+        let v = ((rgb >> s) & 255) as f32 / 255.;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(16), linear(8), linear(0));
+    [
+        0.822_462 * r + 0.177_538 * g,
+        0.033_194 * r + 0.966_806 * g,
+        0.017_083 * r + 0.072_397 * g + 0.910_520 * b,
+        stock[3],
+    ]
+}
 fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
     let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
     for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
@@ -107,32 +123,39 @@ fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
     }
 }
 /// Normalized to the content viewport, so they register with the picture at
-/// any zoom, size or display (the engine draws them in the same pass).
-pub fn overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
+/// any zoom, size or display (the engine draws them in the same pass). The
+/// viewer scope's `materials.guides` colours them, in both viewers.
+pub fn overlay_lines(
+    safe: bool,
+    guides: bool,
+    look: &pm_design::look::materials::Guides,
+) -> Vec<OverlayLine> {
     let mut lines = vec![];
+    let safe_color = guide_paint(look.safe, SAFE_COLOR);
+    let guide_color = guide_paint(look.color, GUIDE_COLOR);
     if safe {
-        rect(&mut lines, ACTION_SAFE, SAFE_COLOR);
-        rect(&mut lines, TITLE_SAFE, SAFE_COLOR);
+        rect(&mut lines, ACTION_SAFE, safe_color);
+        rect(&mut lines, TITLE_SAFE, safe_color);
     }
     if guides {
         for third in [1. / 3., 2. / 3.] {
             lines.push(OverlayLine {
                 ends: [third, 0., third, 1.],
-                color: GUIDE_COLOR,
+                color: guide_color,
             });
             lines.push(OverlayLine {
                 ends: [0., third, 1., third],
-                color: GUIDE_COLOR,
+                color: guide_color,
             });
         }
         // Centre cross, 4 % of each axis.
         lines.push(OverlayLine {
             ends: [0.48, 0.5, 0.52, 0.5],
-            color: GUIDE_COLOR,
+            color: guide_color,
         });
         lines.push(OverlayLine {
             ends: [0.5, 0.48, 0.5, 0.52],
-            color: GUIDE_COLOR,
+            color: guide_color,
         });
     }
     lines
@@ -1222,8 +1245,16 @@ impl Controller {
     /// beyond a float) are left out, never unwrapped: this runs on the main
     /// thread for whatever the document holds.
     fn overlay(&self) -> OverlayGeometry {
-        OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides))
+        OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
             .with_channels(self.channels)
+    }
+    /// A look changed the viewer's guides: both viewers draw them again.
+    pub fn follow_guide_look(&mut self, t: &pm_design::Tokens) {
+        let look = t.look.styles.materials.guides;
+        if self.guide_look != look {
+            self.guide_look = look;
+            self.apply_viewer_options();
+        }
     }
     /// Re-applies output mode, media, Preview Resolution and overlays to
     /// every viewer of this editor (after any viewer is created or an option
@@ -1236,7 +1267,7 @@ impl Controller {
             (self.viewer.as_ref(), self.overlay()),
             (
                 popout.as_ref(),
-                OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides))
+                OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
                     .with_channels(self.channels),
             ),
         ];
@@ -1373,10 +1404,33 @@ mod tests {
         assert_eq!(OutputMode::Pq.mastering().params().unwrap()[0], 1.);
         assert_eq!(OutputMode::Hlg.mastering().params().unwrap()[0], 2.);
     }
+    /// Looks slice 5: the viewer scope's `materials.guides` colour the
+    /// guides and safe areas (both viewers draw `overlay_lines`); stock
+    /// keeps today's colours, and a look keeps the stock alpha.
+    #[test]
+    fn guide_colours_follow_the_viewer_look() {
+        let stock = overlay_lines(true, true, &Default::default());
+        assert!(stock[..8].iter().all(|l| l.color == SAFE_COLOR));
+        assert!(stock[8..].iter().all(|l| l.color == GUIDE_COLOR));
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default())
+            .with_recipes(std::sync::Arc::new(
+                pm_design::look::Recipes::parse(&serde_json::json!({"scopes":{"viewer":{"materials":{"guides":{"color":"#ffffff","safe":"#ff0000"}}}}}))
+                    .unwrap(),
+            ));
+        assert_eq!(t.panel("timeline").look.styles.materials.guides, Default::default());
+        let look = t.panel("viewer").look.styles.materials.guides;
+        let lines = overlay_lines(true, true, &look);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(lines[8..].iter().all(|l| near(l.color, [1., 1., 1., GUIDE_COLOR[3]])), "{:?}", lines[8].color);
+        // sRGB red in linear P3: mostly red with a little green and blue.
+        let red = lines[0].color;
+        assert!(red[0] > 0.8 && red[1] < 0.05 && red[2] < 0.02 && red[3] == SAFE_COLOR[3], "{red:?}");
+        assert_eq!(lines.iter().map(|l| l.ends).collect::<Vec<_>>(), stock.iter().map(|l| l.ends).collect::<Vec<_>>());
+    }
     #[test]
     fn overlays_are_normalized_closed_rectangles_and_fit_the_engine_limit() {
-        assert!(overlay_lines(false, false).is_empty());
-        let safe = overlay_lines(true, false);
+        assert!(overlay_lines(false, false, &Default::default()).is_empty());
+        let safe = overlay_lines(true, false, &Default::default());
         assert_eq!(safe.len(), 8);
         // Action safe inset 3.5 %, title safe 5 % on every edge.
         assert!((safe[0].ends[0] - 0.035).abs() < 1e-6);
@@ -1387,7 +1441,7 @@ mod tests {
                 assert_eq!(end, next, "edges join into a closed rectangle");
             }
         }
-        let all = overlay_lines(true, true);
+        let all = overlay_lines(true, true, &Default::default());
         assert_eq!(all.len(), 8 + 4 + 2);
         assert!(all.len() <= OverlayGeometry::MAX_LINES);
         assert!(

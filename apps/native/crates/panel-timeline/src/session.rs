@@ -50,7 +50,8 @@ impl TimelineModel {
             .get("keySelectionActive")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.track_snap_disabled = value.get("trackSnap").and_then(Value::as_bool) == Some(false);
+        // Snapping is the person's setting (`crate::SNAPPING_SETTING`), not
+        // the project's: `trackSnap` is written as a mirror and never read.
         self.hide_shy = value.get("hideShy").and_then(Value::as_bool) == Some(true);
         self.focused_group = crate::focused_group_from_ui(ui).map(str::to_owned);
         self.mode = if value.get("mode").and_then(Value::as_str) == Some("tracks") {

@@ -449,7 +449,7 @@ fn project_state_from_document(
             } else {
                 l.get("d").cloned().unwrap_or(json!({}))
             };
-            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"shape":m["shape"],"mode":m["mode"],"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
+            item["masks"]=json!(l["masks"].as_array().unwrap_or(&vec![]).iter().map(|m|json!({"id":m["id"],"name":m["name"],"shape":m["shape"],"mode":m["mode"],"on":m["on"],"inverted":m["inverted"]==true,"hasPath":!m["path"].is_null(),"vertices":m["path"]["vertices"].as_array().map_or(0,Vec::len)})).collect::<Vec<_>>());
             item["propertyCount"] = json!(entries.len());
             item["nextPropertyOffset"] =
                 json!(if prop_offset.saturating_add(prop_limit) < entries.len() {
@@ -466,6 +466,19 @@ fn project_state_from_document(
                     .map(|fx| json!({"id":fx["id"],"type":fx["type"],"enabled":fx["on"]}))
                     .collect::<Vec<_>>()
             );
+            // The audio chain, when there is one; its parameter values are
+            // in `properties` (`<effect id>.<key>`).
+            if let Some(role) = l["audioRole"].as_str() {
+            item["audioRole"] = json!(role);
+        }
+        if let Some(chain) = l["audioFx"].as_array().filter(|c| !c.is_empty()) {
+                item["audioEffects"] = json!(
+                    chain
+                        .iter()
+                        .map(|fx| json!({"id":fx["id"],"type":fx["type"],"enabled":fx["on"],"inputs":fx.get("inputs").cloned().unwrap_or(json!({}))}))
+                        .collect::<Vec<_>>()
+                );
+            }
             item["textLayout"] = Value::Null; // fonts/layout host is a pending engine integration.
         }
         page.push(item);
@@ -520,8 +533,16 @@ fn project_state_from_document(
         .as_deref()
         .map(|s| json!(s))
         .unwrap_or_else(|| proj_id.clone());
-    let mem_json = crate::memory::index(&node_json(root.get("memory")));
-    Ok(json!({
+    let mem_enabled = root
+        .get("memoryEnabled")
+        .map(|n| node_json(Some(n)) != false)
+        .unwrap_or(true);
+    let mem_json = if mem_enabled {
+        crate::memory::index(&node_json(root.get("memory")))
+    } else {
+        json!({"enabled": false})
+    };
+    let mut state = json!({
         "projectId": proj_id,
         "projectName": proj_name,
         "composition": {
@@ -559,7 +580,15 @@ fn project_state_from_document(
             "propertyLimit": prop_limit,
             "note": "This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."
         }
-    }))
+    });
+    // The master bus chain, when there is one.
+    if let Some(chain_node) = comp_node.get("audioFx") {
+        let chain = node_json(Some(chain_node));
+        if chain.as_array().is_some_and(|c| !c.is_empty()) {
+            state["composition"]["audioEffects"] = chain;
+        }
+    }
+    Ok(state)
 }
 fn caption_digest(l: &Value, a: &Value) -> Value {
     let cues = l["d"]["cues"].as_array().cloned().unwrap_or_default();
@@ -751,6 +780,12 @@ pub fn timeline_data(
                 json!(trim + dur * speed)
             };
             v["embeddedAudio"] = json!(l["d"]["embeddedAudio"] == true);
+            // Whether it plays sound in the mix (w261: a muted cutaway's
+            // words were counted as dialogue at joins).
+            let gain = if l["type"] == "audio" { &l["d"]["gain"] } else { &l["d"]["audioGain"] };
+            let silent = gain.as_f64().or_else(|| gain["v"].as_f64().filter(|_| gain["kf"].as_array().is_none_or(Vec::is_empty))).is_some_and(|g| g <= 1e-3);
+            let muted = l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
+            v["audible"] = json!((l["type"] == "audio" || l["d"]["embeddedAudio"] == true) && !muted && !silent);
         }
         strips.push(v);
     }

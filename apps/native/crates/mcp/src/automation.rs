@@ -112,6 +112,16 @@ pub trait EngineHook: Send + Sync {
     fn insets(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
         Err(Error::unavailable("engine inset detection"))
     }
+    /// How light, dark and busy each region of each frame is (`luma`):
+    /// `[lo, hi, mean, spread]` of the relative luminance, regions as
+    /// fractions of the source frame.
+    fn luma(
+        &self,
+        _: &crate::media_tools::FrameRequest,
+        _: &[[f64; 4]],
+    ) -> Result<Vec<Vec<[f64; 4]>>> {
+        Err(Error::unavailable("engine brightness read"))
+    }
     /// Faces in the frames (the union of where each sat): `[x0, y0, x1, y1]`
     /// as fractions of the source frame. None found when unavailable.
     fn faces(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
@@ -122,7 +132,14 @@ pub trait EngineHook: Send + Sync {
     fn layout(&self, r: &crate::media_tools::FrameRequest) -> Result<crate::media_tools::Layout> {
         let faces = self.faces(r)?;
         Ok(crate::media_tools::Layout {
-            frames: r.frames.iter().map(|_| crate::media_tools::FrameLayout { faces: faces.clone(), text: vec![] }).collect(),
+            frames: r
+                .frames
+                .iter()
+                .map(|_| crate::media_tools::FrameLayout {
+                    faces: faces.clone(),
+                    ..Default::default()
+                })
+                .collect(),
             graphics: vec![],
         })
     }
@@ -155,6 +172,15 @@ pub trait EngineHook: Send + Sync {
         Err(Error::unavailable(
             "engine rendered mix loudness worker",
         ))
+    }
+    /// Where one recording sounds against another (cross-correlation of
+    /// their loudness contours).
+    fn align(&self, _: &crate::media_tools::AlignRequest) -> Result<Value> {
+        Err(Error::unavailable("engine sound alignment"))
+    }
+    /// Tempo, beats, bars and onsets of what a source plays.
+    fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
+        Err(Error::unavailable("engine beat reading"))
     }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,

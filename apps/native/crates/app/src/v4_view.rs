@@ -4,6 +4,7 @@
 use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
+use pm_design::look::{Host, Slot};
 use pm_engine_service::audio::GainPreview;
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use pm_surface::{
@@ -612,9 +613,6 @@ pub struct SurfaceView {
     /// Each easing curve's preview run and the curve its drag left, until
     /// the panel publishes it.
     ease: grade::EaseState,
-    /// When `panelHeaders[panel].hidden == true`, AppKit controls inside the
-    /// panel's header subtree are unmounted so they never float over the body.
-    header_hidden: bool,
     pointer_move: Option<Task<()>>,
     /// Last label of each `role="status"` node; `None` until the first frame,
     /// so a panel's opening state is not read out.
@@ -649,6 +647,12 @@ pub struct SurfaceView {
     /// Told when a new tree is installed: the timeline's native timecode
     /// layer steps aside while its time field is open, and back after.
     pub(crate) installed: Option<async_channel::Sender<()>>,
+    /// The host draws no header for this panel (an extension hid it with
+    /// `panelHeader.modify`): the header's subtree counts as hidden.
+    header_hidden: bool,
+    /// Nodes hidden themselves or under a hidden ancestor (or the hidden
+    /// header). They keep no native control and no anchor.
+    hidden: BTreeSet<Id>,
     /// The panel sits in a body that scrolls (every side panel): its root
     /// is at least the body (`fit`) and grows with content taller than it,
     /// whose height (`natural`) sizes the body's content, so the body has
@@ -834,7 +838,6 @@ impl SurfaceView {
                 })
             },
             focus_events: Default::default(),
-            header_hidden: false,
             origin: Rc::new(Cell::new(Point::default())),
             demand_changes: 0,
             anchors: Default::default(),
@@ -882,6 +885,8 @@ impl SurfaceView {
             focus_requested: None,
             reveal: None,
             installed: None,
+            header_hidden: false,
+            hidden: BTreeSet::new(),
             grows: false,
             fit: Cell::new(0.),
             natural: Rc::new(Cell::new(0.)),
@@ -1143,11 +1148,15 @@ impl SurfaceView {
         let controls = self.table.controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
     }
-    pub fn set_header_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+    pub fn set_header_hidden_deferred(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.header_hidden == hidden {
             return;
         }
         self.header_hidden = hidden;
+        self.refresh_hidden();
+        if let Some(installed) = &self.installed {
+            let _ = installed.try_send(());
+        }
         let window = self.window;
         let view = cx.entity().downgrade();
         cx.defer(move |cx| {
@@ -1157,21 +1166,6 @@ impl SurfaceView {
                     cx.notify();
                 });
             });
-        });
-    }
-    pub fn set_header_hidden_in(
-        &mut self,
-        hidden: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.header_hidden == hidden {
-            return;
-        }
-        self.header_hidden = hidden;
-        cx.defer_in(window, |v, window, cx| {
-            v.reconcile(window, cx);
-            cx.notify();
         });
     }
 
@@ -1540,6 +1534,7 @@ impl SurfaceView {
         self.subscriptions.clear();
         self.focus_events.clear();
         self.anchors.borrow_mut().clear();
+        self.hidden.clear();
         self.truncated.borrow_mut().clear();
         self.capture = None;
         self.scrub = None;
@@ -1549,10 +1544,60 @@ impl SurfaceView {
         self.pointer_move = None;
         self.error = None;
     }
+    /// Recomputes which nodes are effectively hidden and lets go of what
+    /// they held: their native controls and fields (a cached paint would
+    /// otherwise keep them on screen) and their anchors (the timeline's
+    /// native clock would otherwise stay where it was last drawn).
+    fn refresh_hidden(&mut self) {
+        let mut hidden = BTreeSet::new();
+        let mut stack = vec![(0, false)];
+        while let Some((id, under)) = stack.pop() {
+            let Some(node) = self.prepared.node(id) else { continue };
+            let off = under || node.hidden || (self.header_hidden && self.prepared.header == Some(id));
+            if off {
+                hidden.insert(id);
+            }
+            if let Some(surface) = self.publication.surface.node(id) {
+                stack.extend(surface.children.iter().map(|&child| (child, off)));
+            }
+        }
+        self.hidden = hidden;
+        let hidden = &self.hidden;
+        self.controls.retain(|id, _| !hidden.contains(id));
+        let (project, panel) = (self.runtime.project_id(), &self.publication.panel);
+        self.fields.retain(|id, _| {
+            let shown = !hidden.contains(id);
+            if !shown {
+                pm_mcp::coedit::touch_field(project, &format!("{panel}/{id}"), false);
+            }
+            shown
+        });
+        self.anchors.borrow_mut().retain(|id, _| !hidden.contains(id));
+    }
+    /// The host shows or hides this panel's header. Its controls and the
+    /// timeline clock follow at once; shown again, the controls are made
+    /// again after this frame.
+    pub fn set_header_hidden(&mut self, hidden: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.header_hidden == hidden || self.prepared.header.is_none() {
+            self.header_hidden = hidden;
+            return;
+        }
+        self.header_hidden = hidden;
+        self.refresh_hidden();
+        if let Some(installed) = &self.installed {
+            let _ = installed.try_send(());
+        }
+        cx.defer_in(window, |v, window, cx| {
+            v.reconcile(window, cx);
+            cx.notify();
+        });
+    }
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.announce_statuses(window);
+        self.refresh_hidden();
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
+        let hidden = self.hidden.clone();
         let header_root = self.header_hidden.then_some(prepared.header).flatten();
         let in_hidden_header = |start: Id| -> bool {
             let Some(hdr) = header_root else {
@@ -1568,7 +1613,9 @@ impl SurfaceView {
             false
         };
         let live_visible = |id: &Id| {
-            prepared.node(*id).is_some_and(|n| !n.hidden) && !in_hidden_header(*id)
+            prepared.node(*id).is_some_and(|n| !n.hidden)
+                && !hidden.contains(id)
+                && !in_hidden_header(*id)
         };
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
@@ -1626,6 +1673,10 @@ impl SurfaceView {
             let Some(node) = surface.node(id) else {
                 continue;
             };
+            // Shown again, it mounts afresh.
+            if hidden.contains(&id) {
+                continue;
+            }
             let lease = view.binding.clone();
             // A segmented control's choices are its segment children.
             let options = if view.component == Some(Component::SegmentedControl) {
@@ -1964,8 +2015,11 @@ impl SurfaceView {
                 Some((options, _, _)) => options.clone(),
                 None => control_options(kind, node),
             };
+            let styles = self.table.tokens.look.styles;
             control.update(cx, |v, cx| {
                 v.update(&value, &options, view.disabled, cx);
+                // A look change (a retheme) reaches the AppKit knobs.
+                v.apply_look(&styles);
                 v.apply_resolved_style(&resolved, tokens);
             });
             // A filter the panel's host applied shows even mid-typing.
@@ -2834,6 +2888,11 @@ impl SurfaceView {
             .find(|k| k.starts_with(prefix))
             .cloned()
     }
+    /// Whether node `id` and its ancestors are shown (the host's header too).
+    #[cfg(test)]
+    pub fn node_shown(&self, id: Id) -> bool {
+        !self.hidden.contains(&id)
+    }
     pub fn has_header(&self) -> bool {
         self.prepared.header.is_some()
     }
@@ -3340,7 +3399,7 @@ impl SurfaceView {
         width: Pixels,
     ) -> Option<Bounds<Pixels>> {
         let (id, transport) = self.prepared.timeline_time?;
-        if self.field_open("timeline:time") {
+        if self.field_open("timeline:time") || self.hidden.contains(&id) || self.hidden.contains(&transport) {
             return None;
         }
         let is_hidden = |start: Id| {
@@ -4969,6 +5028,9 @@ impl SurfaceView {
         if let Some(thumbnail) = &node.vector_thumbnail {
             children.push(thumbnail.clone().element(&self.table.tokens));
         }
+        if let Some(graph) = &node.audio_graph {
+            children.push(graph.clone().element(&self.table.tokens));
+        }
         self.element_close(id, element, children, window, cx)
     }
     /// A split pill's row (`pm_shell::pill`): the hover wash that stands on
@@ -5263,7 +5325,7 @@ impl SurfaceView {
         let Some(node) = self.prepared.node(id) else {
             return Err(div().into_any_element());
         };
-        if node.hidden {
+        if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
         }
         if let Some(control) = self.controls.get(&id) {
@@ -6362,7 +6424,7 @@ impl SurfaceView {
                 .map(str::to_owned);
         }
         Some(match &node.unit {
-            Some(unit) if !text.is_empty() => format!("{text} {unit}"),
+            Some(unit) if !text.is_empty() => pm_shell::text::with_unit(&text, unit),
             _ => text,
         })
     }
@@ -7158,20 +7220,23 @@ impl SurfaceView {
             );
         }
         match &node.kit {
+            // The drawn check (no AppKit slot): the look's checkbox family,
+            // `secondary` in the stock look; the mark is cut out of the box.
             Kit::Check(on) => {
+                let look_color = t.look_ink(Slot::checkbox_ink(*on), Host::V4).rgb;
                 let color = if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
                     if *on {
                         cs.selected_fill
                             .or(cs.accent)
                             .or(cs.text_color)
-                            .unwrap_or(t.colors.secondary)
+                            .unwrap_or(look_color)
                     } else {
                         cs.text_color
                             .or(cs.muted_text_color)
-                            .unwrap_or(t.colors.secondary)
+                            .unwrap_or(look_color)
                     }
                 } else {
-                    t.colors.secondary
+                    look_color
                 };
                 element = element.child(pm_shell::symbol::symbol(
                     if *on {
@@ -7226,8 +7291,8 @@ impl SurfaceView {
             Kit::QueueProgress { value, ring } => {
                 if *ring {
                     let value = *value;
-                    let accent = t.colors.accent;
-                    let track = t.colors.field;
+                    let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                    let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
                     let stroke = t.metrics.export_job_progress_height;
                     let side = t.metrics.symbol_panel;
                     element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
@@ -7244,19 +7309,21 @@ impl SurfaceView {
                         }
                     }).size(px(side)).flex_none());
                 } else {
+                    let (track, fill) = (t.look_ink(Slot::ProgressTrack, Host::V4).rgb, t.look_ink(Slot::ProgressFill, Host::V4).rgb);
                     element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(t.colors.field))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent))));
+                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(track))
+                        .child(div().h_full().w(relative(*value)).bg(rgb(fill))));
                 }
             }
+            // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
                 let track = div()
                     .h(px(t.metrics.inner_radius))
                     .w_full()
                     .rounded(px(t.metrics.inner_radius / 2.))
                     .overflow_hidden()
-                    .bg(rgb(t.colors.field))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent)));
+                    .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
+                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
                 element = element.child(track);
             }
             Kit::Gizmo {
@@ -7317,7 +7384,7 @@ impl SurfaceView {
                             },
                             t.metrics.symbol_inline,
                             pm_shell::symbol::Weight::Regular,
-                            t.colors.muted,
+                            t.look_ink(Slot::DisclosureInk, Host::V4).rgb,
                             window,
                         )),
                 );
@@ -7478,7 +7545,7 @@ impl SurfaceView {
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
-                        .ml(px(t.space.hair))
+                        .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
                         .text_color(rgb(t.colors.muted))
                         .child(unit.clone()),
                 );

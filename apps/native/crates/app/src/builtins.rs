@@ -380,6 +380,9 @@ pub struct Host {
     /// Where the shell last placed the timeline panel, and its header height;
     /// `None` while it isn't drawn. The native playhead and timecode follow it.
     pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
+    /// The tokens the timeline draws with (its scopes and chrome over the
+    /// window's): the playing head reads them as the paused one does.
+    pub timeline_tokens: Option<pm_design::Tokens>,
     /// The viewer panel's rect (its bar is the top `metrics.header`), for the
     /// bar's native timecode layer while playing.
     pub viewer_place: Option<pm_shell::layout::Rect>,
@@ -2354,17 +2357,15 @@ impl Controller {
                 .then(|| self.native_timeline_body(bounds, cx))
                 .flatten();
         };
-        let mut t = self.host.borrow().tokens.clone();
+        // The panel's own look: its scopes (and a v1–3 theme's timeline
+        // surface) over the window's.
+        let mut t = self.host.borrow().tokens.panel(id);
         if id == "timeline"
             && let Some(p) = &self.published
         {
-            let scheme = if t.scheme == pm_design::Scheme::Dark {
-                "dark"
-            } else {
-                "light"
-            };
-            let surface = self.extensions.v1_timeline[scheme].clone();
-            t = timeline_chrome(t, &p.workspace, &surface);
+            // The stored workspace with the extensions' `timeline.chrome`
+            // over it: one decode for both.
+            t = timeline_chrome(t, &runtime.timeline_published(p.clone()).workspace);
         }
         if id == "timeline" {
             let tl = &self.builtins.timeline_chrome;
@@ -2446,14 +2447,17 @@ impl Controller {
             .and_then(|(slot, _)| self.panel_builds.get(slot))
             .or_else(|| self.panel_builds.get(id))
             .cloned();
-        let header_hidden = self.builtins.hidden_panel_headers.contains(id);
+        // The shell draws no header an extension or override hid; the view's
+        // header controls and the timeline clock follow.
+        let header_hidden = self.builtins.hidden_panel_headers.contains(id)
+            || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
         view.update(cx, |v, cx| {
             v.attach(window, cx);
             if *v.tokens() != t || v.controls() != &controls {
                 v.retheme_with_controls(t.clone(), controls.clone(), cx);
             }
-            v.set_header_hidden_in(header_hidden, window, cx);
             v.set_panel_build(build, cx);
+            v.set_header_hidden(header_hidden, window, cx);
         });
         if id == "timeline" {
             if self.extensions.panel_replacements.contains_key("timeline") {
@@ -2461,6 +2465,7 @@ impl Controller {
             } else {
                 let restored = self.builtins.natives.outline.set_native_only(false);
                 if let Some(timeline) = self.builtins.timeline.clone() {
+                    self.builtins.timeline_tokens = Some(t.clone());
                     timeline.update(cx, |timeline, cx| {
                         timeline.set_tokens(t.clone(), cx);
                         timeline.set_control_styles(controls.clone(), cx);
@@ -2484,6 +2489,7 @@ impl Controller {
             } else {
                 let place_changed = self.builtins.viewer_place != Some(bounds);
                 self.builtins.viewer_place = Some(bounds);
+                self.follow_guide_look(&t);
                 let body_h = (bounds.h - t.metrics.header).max(1.);
                 // With Studio 3D views the main viewer is the first pane.
                 let split = self.host.borrow().viewer_split.get();
@@ -6042,12 +6048,13 @@ impl Controller {
             } else {
                 (tokens.clone(), controls)
             };
-            let hidden = self.builtins.hidden_panel_headers.contains(id);
+            let hidden = self.builtins.hidden_panel_headers.contains(id)
+                || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
             view.update(cx, |v, cx| {
                 if *v.tokens() != view_tokens || v.controls() != view_controls {
                     v.retheme_with_controls(view_tokens, view_controls.clone(), cx);
                 }
-                v.set_header_hidden(hidden, cx);
+                v.set_header_hidden_deferred(hidden, cx);
             });
         }
         for view in self.builtins.slots.values() {
@@ -7554,32 +7561,12 @@ fn painter_answer(text: &str) -> Option<Value> {
     }
 }
 
-/// v1–3's timeline chrome (`workspace.chrome.timeline`, which extensions set
-/// through `workspace.mutate`) as the timeline's metrics, within v1's ranges:
-/// row height, layer column (gutter) width, ruler height and keyframe size.
-pub fn timeline_chrome(
-    mut t: pm_design::Tokens,
-    workspace: &pm_model::Value,
-    surface: &Value,
-) -> pm_design::Tokens {
-    // The theme's timeline surface (track, gutter, accent, text, line).
-    let colour = |key: &str| {
-        surface[key]
-            .as_u64()
-            .filter(|c| *c <= 0xFF_FFFF)
-            .map(|c| c as u32)
-    };
-    for (target, key) in [
-        (&mut t.colors.panel, "track"),
-        (&mut t.colors.panel_secondary, "gutter"),
-        (&mut t.colors.accent, "accent"),
-        (&mut t.colors.text, "text"),
-        (&mut t.colors.separator, "line"),
-    ] {
-        if let Some(c) = colour(key) {
-            *target = c;
-        }
-    }
+/// The timeline chrome (`workspace.chrome.timeline`, which v1–3 extensions
+/// set through `workspace.mutate`, with v4 `timeline.chrome` contributions
+/// shown over it by `Builtins::timeline_published`) as the timeline's
+/// metrics, within v1's ranges: row height, layer column (gutter) width,
+/// ruler height and keyframe size.
+pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) -> pm_design::Tokens {
     let chrome = workspace
         .get("chrome")
         .and_then(|c| c.get("timeline"))

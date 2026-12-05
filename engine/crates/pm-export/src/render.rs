@@ -726,7 +726,10 @@ fn rate_of(settings: &ExportSettings) -> Result<Rate, JobError> {
 
 /// The encoder and container for `settings` (section 17, "Formats at cutover").
 pub fn codec_of(settings: &ExportSettings) -> Result<(Codec, Container), JobError> {
-    let bitrate_bps = settings.quality.bitrate_mbps() * 1_000_000;
+    let bitrate_bps = settings
+        .delivery
+        .bitrate_kbps
+        .map_or(settings.quality.bitrate_mbps() * 1_000_000, |k| k.max(100) * 1000);
     Ok(match settings.format {
         ExportFormat::ProRes { profile } => (
             Codec::ProRes(match profile {

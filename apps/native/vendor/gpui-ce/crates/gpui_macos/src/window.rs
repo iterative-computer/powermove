@@ -45,7 +45,7 @@ use objc2_app_kit::{
     NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint as Objc2NSPoint, NSRange,
+    NSInteger, NSNotFound, NSPoint as Objc2NSPoint, NSRange,
     NSRangePointer, NSRect as Objc2NSRect, NSSize, NSString, NSUInteger,
 };
 use parking_lot::Mutex;
@@ -3959,17 +3959,10 @@ unsafe extern "C" fn window_will_enter_fullscreen(this: &Objc2Object, _: Sel, _:
     lock.fullscreen_restore_bounds = lock.bounds();
     lock.restore_traffic_light();
 
-    let min_version = NSOperatingSystemVersion {
-        majorVersion: 15,
-        minorVersion: 3,
-        patchVersion: 0,
-    };
-
-    if is_macos_version_at_least(min_version) {
-        unsafe {
-            lock.native_window
-                .setTitlebarAppearsTransparent_(Bool::new(false));
-        }
+    // Powermove: macOS 26 is the minimum (the upstream check was for 15.3).
+    unsafe {
+        lock.native_window
+            .setTitlebarAppearsTransparent_(Bool::new(false));
     }
 }
 
@@ -3977,13 +3970,7 @@ unsafe extern "C" fn window_will_exit_fullscreen(this: &Objc2Object, _: Sel, _: 
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.as_ref().lock();
 
-    let min_version = NSOperatingSystemVersion {
-        majorVersion: 15,
-        minorVersion: 3,
-        patchVersion: 0,
-    };
-
-    if is_macos_version_at_least(min_version) && lock.transparent_titlebar {
+    if lock.transparent_titlebar {
         unsafe {
             lock.native_window
                 .setTitlebarAppearsTransparent_(Bool::new(true));
@@ -3996,14 +3983,6 @@ unsafe extern "C" fn window_did_exit_fullscreen(this: &Objc2Object, _: Sel, _: O
     // WINDOW_STATE_IVAR with an Arc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     window_state.as_ref().lock().move_traffic_light();
-}
-
-pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {
-    unsafe {
-        let process_info: ObjcId = msg_send![class!(NSProcessInfo), processInfo];
-        let result: Bool = msg_send![process_info, isOperatingSystemAtLeastVersion: version];
-        result.into()
-    }
 }
 
 unsafe extern "C" fn window_did_move(this: &Objc2Object, _: Sel, _: ObjcId) {
@@ -4251,7 +4230,12 @@ unsafe extern "C" fn display_layer(this: &Objc2Object, _: Sel, _: ObjcId) {
         lock.release_display_link_for_sync_present();
         let request = lock.next_frame_request();
         drop(lock);
-        callback(request);
+        {
+            // Inside CA's commit: hosted views join and leave the window
+            // after it (P-NO-HIERARCHY-IN-DISPLAY, GitHub #272).
+            let _pass = crate::hierarchy::DisplayPass::enter();
+            callback(request);
+        }
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);

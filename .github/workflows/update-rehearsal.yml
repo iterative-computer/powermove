@@ -36,7 +36,7 @@ jobs:
           # A dry run also keeps its feeds; a real release run keeps only the signed app, so the
           # feed is written here in electron-updater's shape.
           if ! gh run download "${{ inputs.dry_run_id }}" -R "$GITHUB_REPOSITORY" -n "dry-run-$VERSION" -D dry; then
-            printf 'version: %s\nfiles:\n  - url: Powermove-%s-mac-arm64.zip\n    sha512: x\n    size: 0\npath: Powermove-%s-mac-arm64.zip\nsha512: x\nreleaseDate: %s\nminimumSystemVersion: 23.0.0\n' \
+            printf 'version: %s\nfiles:\n  - url: Powermove-%s-mac-arm64.zip\n    sha512: x\n    size: 0\npath: Powermove-%s-mac-arm64.zip\nsha512: x\nreleaseDate: %s\nminimumSystemVersion: 25.0.0\n' \
               "$VERSION" "$VERSION" "$VERSION" "'$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'" > "$feed/latest-mac.yml"
           fi
           find dry signed -maxdepth 3 -type f 2>/dev/null | sed 's/^/  /' || true

@@ -1273,3 +1273,28 @@ fn g3_negative_layer_start_has_a_subtle_marker() {
         assert!(!tracks.ops.iter().any(|o| o.id.starts_with("clip-negative:")), "the marker belongs only to Layers mode");
     }
 }
+/// Looks slice 5: a look's `materials.playhead` reaches the paused head (its
+/// pin and line are `Playhead::geometry`, which the playing CALayer head
+/// places by too) and its pin is the ruler's hit reach.
+#[test]
+fn a_look_playhead_draws_the_shared_geometry() {
+    let stock = tokens();
+    let recipes = pm_design::look::Recipes::parse(
+        &json!({"scopes":{"timeline":{"materials":{"playhead":{"color":"#e0e0e0","width":3,"head":17}}}}}),
+    )
+    .unwrap();
+    let t = stock.clone().with_recipes(std::sync::Arc::new(recipes)).panel("timeline");
+    let f = scene(&t).prepare(viewport(&t), &t).unwrap();
+    let ops = f.playhead(3.12345, &t).unwrap();
+    let p = t.playhead();
+    let x = ops[0].bounds.x + ops[0].bounds.width / 2.;
+    let (pin, line) = p.geometry(x, t.metrics.ruler as f64, f.viewport.height);
+    let rect = |o: &Op| [o.bounds.x, o.bounds.y, o.bounds.width, o.bounds.height];
+    assert_eq!((rect(&ops[0]), rect(&ops[1])), (line, pin));
+    assert!(ops.iter().all(|o| o.color == 0xe0e0e0));
+    assert_eq!((pin[2], line[2]), (17., 3.));
+    assert_eq!(p.reach(), 10.5);
+    // Stock tokens draw stock (the reviewed snapshot above holds the pixels).
+    let f = scene(&stock).prepare(viewport(&stock), &stock).unwrap();
+    assert!(f.playhead(3.12345, &stock).unwrap().iter().all(|o| o.color == stock.colors.accent));
+}

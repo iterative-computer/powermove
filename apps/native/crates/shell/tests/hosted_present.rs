@@ -28,6 +28,7 @@ fn main() {
     macos::lazy_in_regions(mtm);
     macos::vanished_region(mtm);
     macos::occluded_native_control(mtm);
+    macos::display_pass(mtm);
     println!("hosted_present: ok");
 }
 #[cfg(not(target_os = "macos"))]
@@ -35,6 +36,109 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod macos {
+    /// A window's content view that fails the test when a view joins or
+    /// leaves it inside AppKit's layer display pass (GitHub #272: on macOS
+    /// 27.2 a text field added there asserts in AppKit).
+    mod watched {
+        use objc2::{define_class, msg_send, MainThreadOnly};
+        use objc2_app_kit::{NSResponder, NSView};
+        use objc2_foundation::NSObject;
+        define_class!(
+            #[unsafe(super(NSView, NSResponder, NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[name = "PMTestDisplayPassWatchedContent"]
+            pub struct Watched;
+            impl Watched {
+                #[unsafe(method(didAddSubview:))]
+                fn did_add(&self, view: &NSView) {
+                    assert!(!gpui_macos::hierarchy::in_display_pass(), "a view joined the window inside a display pass");
+                    let _: () = unsafe { msg_send![super(self), didAddSubview: view] };
+                }
+                #[unsafe(method(willRemoveSubview:))]
+                fn will_remove(&self, view: &NSView) {
+                    assert!(!gpui_macos::hierarchy::in_display_pass(), "a view left the window inside a display pass");
+                    let _: () = unsafe { msg_send![super(self), willRemoveSubview: view] };
+                }
+            }
+        );
+        impl Watched {
+            pub fn new(mtm: objc2::MainThreadMarker, frame: objc2_foundation::NSRect) -> objc2::rc::Retained<NSView> {
+                let this = Self::alloc(mtm).set_ivars(());
+                let view: objc2::rc::Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+                objc2::rc::Retained::into_super(view)
+            }
+        }
+    }
+
+    /// GitHub #272: a window's first paint comes from `displayLayer:`, inside
+    /// CA's commit. A text field, a control and a native text slot shown by
+    /// that paint (the sign-in sheet's fields) join the window after the
+    /// pass, already framed, and one dropped then leaves after it; outside a
+    /// pass they join in the present itself, as before.
+    pub fn display_pass(mtm: MainThreadMarker) {
+        use gpui_macos::hierarchy::{self, DisplayPass};
+        use gpui_macos::native_text::{NativeTextSlot, TextKind};
+        use objc2_app_kit::NSTextField;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(-20000., -20000., 400., 300.),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let content = watched::Watched::new(mtm, rect(0., 0., 400., 300.));
+        window.setContentView(Some(&content));
+        let gpui = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+        content.addSubview(&gpui);
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::ZERO);
+        let slot = NativeControlSlot::new(&gpui, field.into_super().into_super());
+        let text = {
+            let _pass = DisplayPass::enter();
+            let text = NativeTextSlot::new(&gpui, TextKind::Primary, "Email", "");
+            slot.stage(rect(20., 30., 200., 24.), rect(0., 0., 400., 300.));
+            probe::painted(&gpui);
+            probe::place(&gpui);
+            assert!(unsafe { slot.wrapper().superview() }.is_none(), "the field waits for the pass to end");
+            text
+        };
+        assert!(hierarchy::has_deferred());
+        // The main queue's next turn, right after the commit.
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        assert!(!hierarchy::has_deferred());
+        let parent = unsafe { slot.wrapper().superview() }.expect("joined after the pass");
+        assert!(std::ptr::eq(&*parent, &*content), "in GPUI's view's parent");
+        let subviews = content.subviews();
+        let at = |v: &NSView| subviews.iter().position(|s| std::ptr::eq(&*s, v));
+        assert!(at(slot.wrapper()) > at(&gpui), "above GPUI's view");
+        assert!(!slot.wrapper().isHidden(), "shown");
+        let frame = slot.wrapper().frame();
+        assert!(frame.size.width > 200. && frame.size.height > 24., "framed by the present: {frame:?}");
+        assert!(text.native_view().window().is_some(), "the text slot made in the pass joined too");
+        // Dropped inside a pass: hidden now, out of the window after it.
+        let wrapper = unsafe { Retained::retain(slot.wrapper() as *const NSView as *mut NSView) }.unwrap();
+        {
+            let _pass = DisplayPass::enter();
+            drop(slot);
+            assert!(wrapper.isHidden() && unsafe { wrapper.superview() }.is_some());
+        }
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        assert!(unsafe { wrapper.superview() }.is_none(), "left after the pass");
+        // Outside a pass a control joins in the present itself.
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::ZERO);
+        let slot = NativeControlSlot::new(&gpui, field.into_super().into_super());
+        slot.stage(rect(20., 80., 200., 24.), rect(0., 0., 400., 300.));
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        assert!(unsafe { slot.wrapper().superview() }.is_some());
+        drop(slot);
+        drop(text);
+        window.close();
+    }
     use foreign_types::ForeignType;
     use gpui_apple::metal_renderer::{DrawableSource, new_window_layer};
     use gpui_macos::composition::{

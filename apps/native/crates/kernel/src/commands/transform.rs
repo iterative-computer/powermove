@@ -1,5 +1,5 @@
 //! Transform shortcuts that are not a single property write: nudges, anchor
-//! centering, align and distribute.
+//! centering, align and distribute, and placing a layer in the frame.
 //!
 //! Ports the arrow-key nudge (`extensions/keymap-default/keymap.ts`),
 //! Center Anchor (Cmd+Option+Home, double-click on the Pan Behind tool) and
@@ -59,6 +59,51 @@ impl Spread {
     }
 }
 
+/// How a layer is placed in the composition frame: its whole box visible
+/// (Fit), the frame covered (Fill), or its size kept (Centre). Each centres
+/// the box; Fit and Fill also scale it uniformly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFit {
+    Fit,
+    Fill,
+    Centre,
+}
+
+impl FrameFit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit to Frame",
+            Self::Fill => "Fill Frame",
+            Self::Centre => "Centre in Frame",
+        }
+    }
+    /// The word agents and settings use: `fit`, `fill`, `centre`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Fill => "fill",
+            Self::Centre => "centre",
+        }
+    }
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "fit" | "frame" => Some(Self::Fit),
+            "fill" => Some(Self::Fill),
+            "centre" | "center" => Some(Self::Centre),
+            _ => None,
+        }
+    }
+    /// The uniform factor that takes a `w`×`h` box to the frame.
+    pub fn factor(self, w: f64, h: f64, frame: (f64, f64)) -> f64 {
+        let (fx, fy) = (frame.0 / w, frame.1 / h);
+        match self {
+            Self::Fit => fx.min(fy),
+            Self::Fill => fx.max(fy),
+            Self::Centre => 1.0,
+        }
+    }
+}
+
 /// Transform commands. Locked layers are skipped.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -95,6 +140,14 @@ pub enum TransformCommand {
         spread: Spread,
         time: f64,
     },
+    /// Place each layer's box in the composition frame ([`FrameFit`]):
+    /// scale (uniform, its flips kept) and position change, rotation and
+    /// anchor stay. Audio, camera, light and adjustment layers are skipped.
+    Frame {
+        layer_ids: Vec<String>,
+        fit: FrameFit,
+        time: f64,
+    },
 }
 
 impl TransformCommand {
@@ -105,6 +158,7 @@ impl TransformCommand {
             | TransformCommand::CenterAnchorVertical { .. } => "Center Anchor Point",
             TransformCommand::Align { mode, .. } => mode.label(),
             TransformCommand::Distribute { spread, .. } => spread.label(),
+            TransformCommand::Frame { fit, .. } => fit.label(),
         }
         .to_owned()
     }
@@ -140,8 +194,144 @@ impl TransformCommand {
                 };
                 align(cx, layer_ids, None, Some(spread), *time)
             }
+            TransformCommand::Frame {
+                layer_ids,
+                fit,
+                time,
+            } => frame(cx, layer_ids, *fit, *time),
         }
     }
+}
+
+/// [`TransformCommand::Frame`]: the box's centre lands on the frame's, and
+/// Fit or Fill scale the box (as drawn, through any parent) to the frame.
+fn frame(
+    cx: &mut Cx<'_>,
+    layer_ids: &[String],
+    fit: FrameFit,
+    time: f64,
+) -> Result<(), CommandError> {
+    use pm_eval::transform::apply;
+    let time = values::finite(time, "time")?;
+    for id in layer_ids {
+        let loc = cx.find(id)?;
+        if cx.check_lock(&loc, id).is_err() {
+            continue;
+        }
+        let node = cx.layer_node(&loc)?;
+        let kind = node.get("type").and_then(crate::model::str_of);
+        if matches!(kind, Some("audio" | "camera" | "light" | "adjustment")) {
+            continue;
+        }
+        let source = contained_source(cx, node);
+        let mut measure = cx.measure(kind == Some("text"))?;
+        let index = loc.index;
+        let placed = cx.kernel(loc.comp_id.as_deref(), |edit| {
+            edit.read(|s| {
+                let l = &s.layers()[index];
+                if s.is_3d_layer(l)? {
+                    return Ok(None);
+                }
+                let Some(b) = s.bounds(l, time, &mut *measure, &mut pm_eval::bounds::NoHost)?
+                else {
+                    return Ok(None);
+                };
+                let parent = s.transform_parent_matrix(l, time, None)?;
+                let local = s.local_matrix(l, time)?;
+                let sx = s.channel(l, "scale.x", time)?.to_number();
+                let sy = s.channel(l, "scale.y", time)?.to_number();
+                let ax = s.channel(l, "anchor.x", time)?.to_number();
+                let ay = s.channel(l, "anchor.y", time)?.to_number();
+                let px = s.channel(l, "position.x", time)?.to_number();
+                let py = s.channel(l, "position.y", time)?.to_number();
+                Ok(Some((b, parent, local, [sx, sy, px, py], ax, ay, s.comp_size())))
+            })
+        })?;
+        cx.check_fonts()?;
+        let Some((b, parent, local, now, ax, ay, size)) = placed else {
+            continue;
+        };
+        let [sx, sy, ..] = now;
+        let (mut b, mut w, mut h) = ([b.x0, b.y0, b.x1, b.y1], b.x1 - b.x0, b.y1 - b.y0);
+        // A picture contained in a box of another shape: what shows is the
+        // picture, so that is what goes in the frame.
+        if let Some((sw, sh)) = source.filter(|(sw, sh)| *sw > 0.0 && *sh > 0.0) {
+            let k = (w / sw).min(h / sh);
+            let (cx_, cy_) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            (w, h) = (sw * k, sh * k);
+            b = [cx_ - w / 2.0, cy_ - h / 2.0, cx_ + w / 2.0, cy_ + h / 2.0];
+        }
+        let det = parent[0] * parent[3] - parent[1] * parent[2];
+        if !(w > 0.0 && h > 0.0 && sx != 0.0 && sy != 0.0 && det.abs() > 1e-12) {
+            continue;
+        }
+        // The box as drawn now: each axis's length through the layer's and
+        // its parents' linear parts.
+        let linear = |m: &[f64; 6], v: (f64, f64)| (m[0] * v.0 + m[2] * v.1, m[1] * v.0 + m[3] * v.1);
+        let length = |v: (f64, f64)| {
+            let (x, y) = linear(&parent, linear(&local, v));
+            x.hypot(y)
+        };
+        // Drawn length per unit of scale on each axis: one scale for both
+        // keeps the picture's aspect (a stretched layer comes back unstretched).
+        let (ux, uy) = (
+            length((w, 0.0)) / sx.abs(),
+            length((0.0, h)) / sy.abs(),
+        );
+        let (nx, ny) = match fit {
+            FrameFit::Centre => (sx, sy),
+            _ => {
+                let s = fit.factor(ux, uy, size);
+                (s.copysign(sx), s.copysign(sy))
+            }
+        };
+        let (kx, ky) = (nx / sx, ny / sy);
+        // The box centre, from the anchor, through the new local linear part.
+        let offset = (((b[0] + b[2]) / 2.0 - ax) * kx, ((b[1] + b[3]) / 2.0 - ay) * ky);
+        let (ox, oy) = linear(&local, offset);
+        let inv = {
+            let [a, bb, c, d, e, f] = parent;
+            [d / det, -bb / det, -c / det, a / det, (c * f - d * e) / det, (bb * e - a * f) / det]
+        };
+        let (cx_, cy_) = apply(&inv, size.0 / 2.0, size.1 / 2.0);
+        let writes = [
+            ("scale.x", nx),
+            ("scale.y", ny),
+            ("position.x", cx_ - ox),
+            ("position.y", cy_ - oy),
+        ];
+        for ((channel, value), old) in writes.into_iter().zip(now) {
+            // Already there: no write, so a placed layer takes no undo step.
+            if !value.is_finite() || (round(value) - old).abs() < 1e-6 {
+                continue;
+            }
+            let mut c = SetProperty::new(id.clone(), channel, round(value), time);
+            c.preserve_hand_edits = false;
+            c.mark_intent = true;
+            properties::set_property(cx, &c)?;
+        }
+    }
+    Ok(())
+}
+
+/// An image or video layer's source size when its picture is contained
+/// (`fit: contain`) in its box, from its media record.
+fn contained_source(cx: &Cx<'_>, layer: &pm_model::Node) -> Option<(f64, f64)> {
+    use crate::model::{number_of, str_of};
+    let kind = layer.get("type").and_then(str_of)?;
+    let d = layer.get("d")?;
+    let fit = d.get("fit").map(|f| f.get("v").unwrap_or(f)).and_then(str_of);
+    if !matches!(kind, "image" | "video") || fit != Some("contain") {
+        return None;
+    }
+    let asset = d.get("asset").and_then(str_of)?;
+    let record = cx.lookup(&["assets".into(), asset.into()])?;
+    Some((record.get("w").and_then(number_of)?, record.get("h").and_then(number_of)?))
+}
+
+/// Six decimals: exact enough to land on the frame, short enough to read.
+fn round(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
 }
 
 /// `nudgeSelection(PM, dx, dy)`: a world-space nudge mapped into each

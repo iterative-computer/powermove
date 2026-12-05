@@ -718,6 +718,7 @@ impl Control {
             return;
         };
         let meters = if running { meters } else { meters.silent() };
+        pm_audio::meter::hear(&meters);
         (self.levels)(meters.to_levels(playback.format().sample_rate));
         self.last_levels = Some(Instant::now());
         self.levels_running = running;

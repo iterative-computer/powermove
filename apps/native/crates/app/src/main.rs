@@ -20,6 +20,7 @@ mod agent_glow;
 mod agent_clients;
 mod alert;
 mod appearance;
+mod backdrop;
 mod builtins;
 mod tabs;
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod agent_speech;
 mod captions_generate;
 mod captions_seen;
 mod verified;
+mod intent;
 mod faces;
 mod insets;
 mod overlays;
@@ -87,6 +89,7 @@ mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
 mod layer_commands;
+mod looks;
 mod frame_facts;
 #[path = "surfaces/library.rs"]
 mod library_surface;
@@ -110,6 +113,8 @@ mod media_sequence;
 mod memory_review;
 mod migration_report;
 mod mixer_panel;
+mod audio_fixes;
+mod audio_graph;
 mod notes_panel;
 mod notifications;
 mod panel_bridge;

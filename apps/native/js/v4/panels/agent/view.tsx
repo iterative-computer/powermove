@@ -785,8 +785,8 @@ function ProseBlock({
           {!b.remote && (
             <div
               style={{
-                width: "100%",
-                height: 168,
+                alignSelf: "stretch",
+                height: t("metrics.thumbnail_min"),
                 position: "relative",
                 overflow: "hidden",
                 borderRadius: previewRadius,
@@ -810,7 +810,7 @@ function ProseBlock({
           <div
             style={{
               ...row,
-              justifyContent: "between",
+              justifyContent: "space-between",
               gap: t("metrics.text_padding"),
             }}
           >
@@ -2077,7 +2077,7 @@ function ReplyCards({
               ...card,
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "between",
+              justifyContent: "space-between",
               gap: t("metrics.gap"),
             }}
           >

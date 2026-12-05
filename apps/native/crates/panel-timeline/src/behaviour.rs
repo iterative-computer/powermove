@@ -496,7 +496,7 @@ impl TimelineModel {
         }
         Ok(plan)
     }
-    /// Selects all clips on a track lane (Premiere/Resolve track header click).
+    /// Selects all clips on a track lane (a click on its track header).
     /// With Shift or Cmd, toggles or adds that track's clips in the selection.
     pub fn track_select(
         &mut self,
@@ -634,9 +634,8 @@ impl TimelineModel {
             .any(|&(s, _, locked)| !locked && s >= gap_end - 1e-6);
         has_movable.then_some((gap_start, gap_end))
     }
-    /// Closes the gap on `(area, lane)` containing `click_time` (Premiere's
-    /// Ripple Delete on a gap / Resolve's Close Gap), keeping every clip on its
-    /// track.
+    /// Closes the gap on `(area, lane)` containing `click_time` (Ripple Delete
+    /// on a gap), keeping every clip on its track.
     pub fn ripple_delete_gap(
         &self,
         area: crate::tracks::Area,
@@ -687,8 +686,8 @@ impl TimelineModel {
         Ok(plan)
     }
     /// Moves the selected clips visually up (`direction > 0`) or down
-    /// (`direction < 0`) by one track in Tracks mode (Premiere & Resolve
-    /// Option+Up / Option+Down): video and captions move up to higher track
+    /// (`direction < 0`) by one track in Tracks mode (Option+Up /
+    /// Option+Down): video and captions move up to higher track
     /// numbers (`V1 -> V2`), while audio moves up toward `A1` (`A2 -> A1`) and
     /// down to higher track numbers (`A1 -> A2`).
     pub fn move_selected_tracks(&self, direction: isize) -> Result<Plan, ModelError> {

@@ -84,15 +84,22 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// hidden once dismissed. `communityStarred`: the person starred Powermove on
 /// GitHub (onboarding or the star notice); `starNudge`: the star notice's
 /// export count and asks. `autoDownloadUpdates`: Settings › General ›
-/// Download Updates Automatically.
-pub const NATIVE_KEYS: [&str; 7] = [
+/// Download Updates Automatically. `timelineSnapping`: the timeline's magnet
+/// (View ▸ Timeline Snapping), the person's for every project.
+pub const NATIVE_KEYS: [&str; 10] = [
     "keymap",
+    // The extensions a studio workspace turned on (`state::switch_studio`).
+    "studioExtensions",
     "openProjectsIn",
     "shareUsageData",
     "homeAeroliteOfferDismissed",
     "communityStarred",
     "starNudge",
     "autoDownloadUpdates",
+    "timelineSnapping",
+    // Who chose the look and the theme requests already acted on
+    // (`pm_design::look::select`; the selected key is `activeTheme`).
+    "themeRequests",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.

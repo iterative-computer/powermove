@@ -320,6 +320,48 @@ fn a_corner_resizes_a_shape_instead_of_scaling_it(cx: &mut TestAppContext) {
     s.undo(cx);
     assert_eq!(s.pose().corners, before.corners);
 }
+/// The owner's case: a picture whose top sits on the frame's top edge; its
+/// bottom handles are dragged to just short of the frame's bottom edge.
+#[gpui::test]
+fn a_bottom_handle_lands_the_bottom_edge_on_the_frame(cx: &mut TestAppContext) {
+    // The 100 × 100 picture at the top of the 640 × 360 frame.
+    let top = project().replace(r#""position.y":{"v":150"#, r#""position.y":{"v":50"#);
+    for (handle, by) in [(5, [0., 257.]), (4, [257., 257.]), (6, [-257., 257.])] {
+        let mut s = stage_on(cx, &top);
+        let before = s.pose();
+        assert_eq!(before.corners[0][1], 0.);
+        let from = s.point_of(before.handle(handle));
+        s.drag(cx, from, point(px(by[0]), px(by[1])), Modifiers::none());
+        let after = s.pose();
+        // The top stays and the bottom sticks to the frame's bottom edge;
+        // the picture keeps its aspect.
+        assert!(after.corners[0][1].abs() < 1e-6, "{handle}: {:?}", after.corners);
+        assert!((after.corners[2][1] - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        let width = after.corners[1][0] - after.corners[0][0];
+        assert!((width - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        s.undo(cx);
+        assert_eq!(s.pose().corners, before.corners);
+    }
+}
+/// A side handle snaps its edge to the frame's centre line or edge; Command
+/// drags freely.
+#[gpui::test]
+fn a_side_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    let solid = project_of("solid");
+    let mut s = stage_on(cx, &solid);
+    let before = s.pose();
+    // The right edge (300) to just short of the frame's centre (320).
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::none());
+    let after = s.pose();
+    assert!((after.corners[1][0] - 320.).abs() < 1e-6, "{:?}", after.corners);
+    assert_eq!(after.corners[0][0], before.corners[0][0]);
+    assert_eq!(after.corners[2][1], before.corners[2][1], "no aspect kept");
+    s.undo(cx);
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::command());
+    assert!((s.pose().corners[1][0] - 317.).abs() < 1e-6);
+}
 /// Two side-by-side squares for picking.
 fn pair() -> String {
     project().replace(
@@ -2139,6 +2181,31 @@ fn the_common_box_scales_a_multiple_selection(cx: &mut TestAppContext) {
     let poses = s.surface.read_with(&s.vcx, |g, _| g.poses());
     assert!(poses.iter().all(|p| p.scale == [100., 100.]));
 }
+/// A selection's common box snaps as one layer's does: its right handle
+/// dragged to just short of the frame's right edge lands on it (both layers
+/// scaled by one factor); Command drags freely.
+#[gpui::test]
+fn the_common_box_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    for command in [false, true] {
+        let mut s = stage_on(cx, &pair());
+        select_ids(&mut s, cx, &["l0", "l1"]);
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.poses().len() == 2));
+        let right = |s: &Stage| {
+            s.surface.read_with(&s.vcx, |g, _| {
+                g.poses().iter().flat_map(|p| p.corners).map(|c| c[0]).fold(f64::MIN, f64::max)
+            })
+        };
+        // The box spans 100…500 × 100…200; its right edge goes to 637.
+        assert_eq!(right(&s), 500.);
+        let at = s.point_of([500., 150.]);
+        let modifiers = if command { Modifiers::command() } else { Modifiers::none() };
+        s.drag(cx, at, point(px(137.), px(0.)), modifiers);
+        // Free, the edge goes where the pointer does (sizes round to 1/1000).
+        let (want, within) = if command { (637., 1e-2) } else { (640., 1e-6) };
+        assert!((right(&s) - want).abs() < within, "command {command}: {}", right(&s));
+    }
+}
 
 fn world(kernel: &pm_kernel::KernelHandle, id: &str) -> [f64; 6] {
     let p = kernel.published(PROJECT).unwrap();
@@ -2570,7 +2637,7 @@ fn a_selection_in_a_zero_size_or_far_off_composition_publishes_drawable_overlays
                 "taken as they came, these lines are refused"
             );
         }
-        let guides = crate::viewer2::overlay_lines(true, true);
+        let guides = crate::viewer2::overlay_lines(true, true, &Default::default());
         // Never fails and never panics, whatever the lines hold.
         let _published =
             OverlayGeometry::lossy(guides.iter().copied().chain(lines.iter().copied()));

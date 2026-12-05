@@ -375,6 +375,13 @@ fn bring_forward(window: &objc2_app_kit::NSWindow) {
 }
 pub fn begin_quit(cx: &mut App) {
     crate::diag::line(serde_json::json!({"quit":"begin"}));
+    // A development lane launched in the background, where nobody can
+    // answer: its unseen Save question took Cancel and ended the quit (w265,
+    // with "Agent changed 1 thing" pending). It quits unattended instead, as
+    // a quit signal does; the journals keep unsaved work for the next open.
+    if gpui_macos::child_window::would_hold() {
+        cx.global_mut::<QuitCoordinator>().terminating = true;
+    }
     let q = cx.global::<QuitCoordinator>();
     let (terminating, asking_now) = (q.terminating, q.asking_now.is_some());
     // The running-export question belongs to a quit already asking.

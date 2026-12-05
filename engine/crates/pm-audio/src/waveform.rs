@@ -196,6 +196,75 @@ pub fn clip_levels(
     result
 }
 
+/// What an asset's clip plays between `start` and `end` seconds of clip
+/// time, as one channel (every channel of every stream in `streams`
+/// averaged) at about `rate` per second (the first stream's rate divided by
+/// a whole number, each output the mean of its input samples). Returns the
+/// samples and their exact rate. For reading the sound itself (beats,
+/// onsets); drawing reads [`clip_levels`].
+pub fn clip_mono(
+    path: &Path,
+    streams: &[Option<usize>],
+    timing: pm_media::clip::ClipTiming,
+    start: f64,
+    end: f64,
+    rate: f64,
+) -> Result<(Vec<f32>, f64)> {
+    const CHUNK: usize = 1 << 15;
+    let cache = crate::source::SourceCache::new(8 << 20, 0);
+    let result = (|| {
+        let sources: Vec<_> = cache
+            .open_heard(path, streams, timing)?
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect();
+        let first = sources
+            .first()
+            .ok_or_else(|| AudioError::Media(pm_media::MediaError::invalid("no audio stream")))?;
+        let per = (f64::from(first.sample_rate()) / rate).round().max(1.0) as usize;
+        let exact = f64::from(first.sample_rate()) / per as f64;
+        let out_len = (((end - start).max(0.) * exact).ceil()) as usize;
+        let mut sums = vec![0f64; out_len];
+        let mut counts = vec![0u32; out_len];
+        for source in &sources {
+            let source_rate = f64::from(source.sample_rate());
+            let total = match source.length() {
+                Some(n) => n as i64,
+                None => i64::MAX,
+            };
+            let from = ((start.max(0.) * source_rate).floor() as i64).min(total);
+            let to = ((end * source_rate).ceil() as i64).min(total);
+            let mut scratch = vec![vec![0f32; CHUNK]; source.channels()];
+            let mut at = from;
+            while at < to {
+                let len = CHUNK.min((to - at) as usize);
+                let mut out: Vec<&mut [f32]> = scratch.iter_mut().map(|c| &mut c[..]).collect();
+                cache.read(source, at, len, &mut out, true)?;
+                for i in 0..len {
+                    let t = (at + i as i64) as f64 / source_rate - start;
+                    let k = (t * exact) as usize;
+                    if k >= out_len {
+                        continue;
+                    }
+                    for samples in &scratch {
+                        sums[k] += f64::from(samples[i]);
+                        counts[k] += 1;
+                    }
+                }
+                at += len as i64;
+            }
+        }
+        let mono = sums
+            .iter()
+            .zip(&counts)
+            .map(|(s, n)| if *n == 0 { 0. } else { (s / f64::from(*n)) as f32 })
+            .collect();
+        Ok((mono, exact))
+    })();
+    cache.shutdown();
+    result
+}
+
 pub(crate) fn count(d: &mut AudioDecoder) -> Result<u64> {
     let mut buf = vec![Vec::new(); d.info().channels()];
     let mut total = 0u64;

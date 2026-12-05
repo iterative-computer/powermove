@@ -1,6 +1,7 @@
 //! Move snapping (viewer.ts `snapBox`): the moving selection's box corners
 //! and centre align with the composition's and other layers' within 8
-//! display points per axis; ties go to the shorter guide.
+//! display points per axis; ties go to the shorter guide. A handle resize
+//! snaps the edges it moves to the same targets.
 use super::{GizmoSurface, Pose, project_box};
 use gpui::*;
 use pm_eval::evaluator::outside_layer_span;
@@ -141,6 +142,87 @@ pub fn snap_with_rulers(
         guides.push(([m[0] + offset[0], m[1] + offset[1]], t));
     }
     (offset, guides)
+}
+/// A handle drag's pointer, corrected so the edges the handle moves land on
+/// what they meet (the frame's edges and centre lines, other layers' edges
+/// and centres), and the guides it draws. Only an upright, unturned 2D box
+/// snaps; a corner that keeps the aspect follows the nearer catch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize_target(
+    pose: &Pose,
+    index: usize,
+    origin: [f64; 2],
+    at: [f64; 2],
+    from_centre: bool,
+    keeps_aspect: bool,
+    targets: &[[f64; 2]],
+    rulers: &[crate::gizmo::viewer_rulers::RulerGuide],
+    threshold: f64,
+) -> ([f64; 2], Vec<Guide>) {
+    let c = pose.corners;
+    let upright = (c[0][1] - c[1][1]).abs() < 1e-6
+        && (c[3][1] - c[2][1]).abs() < 1e-6
+        && (c[0][0] - c[3][0]).abs() < 1e-6
+        && (c[1][0] - c[2][0]).abs() < 1e-6;
+    if pose.locked || pose.screen_box || pose.plane.is_some() || !upright {
+        return (at, vec![]);
+    }
+    let (u, v) = super::HANDLES[index];
+    let active = [u != 0.5, v != 0.5];
+    let handle = pose.handle(index);
+    let point = |u: f64, v: f64| {
+        let top = super::lerp(c[0], c[1], u);
+        let bottom = super::lerp(c[3], c[2], u);
+        super::lerp(top, bottom, v)
+    };
+    let pivot = if from_centre {
+        point(0.5, 0.5)
+    } else {
+        point(
+            if active[0] { 1. - u } else { 0.5 },
+            if active[1] { 1. - v } else { 0.5 },
+        )
+    };
+    let moved = [handle[0] + at[0] - origin[0], handle[1] + at[1] - origin[1]];
+    let catch = |axis: usize| {
+        let mut axes = [false; 2];
+        axes[axis] = active[axis];
+        let (offset, guides) = snap_with_rulers(&[moved], targets, rulers, threshold, axes);
+        guides.into_iter().next().map(|guide| (offset[axis], guide))
+    };
+    let (x, y) = (catch(0), catch(1));
+    if keeps_aspect && active[0] && active[1] {
+        // One factor for both axes: the nearer catch decides it, and the
+        // corner moves along its diagonal from the fixed point.
+        let nearer = match (x, y) {
+            (Some(x), Some(y)) if y.0.abs() < x.0.abs() => Some((1, y)),
+            (Some(x), _) => Some((0, x)),
+            (None, Some(y)) => Some((1, y)),
+            (None, None) => None,
+        };
+        let Some((axis, (offset, guide))) = nearer else {
+            return (at, vec![]);
+        };
+        let span = handle[axis] - pivot[axis];
+        if span.abs() < 1e-9 {
+            return (at, vec![]);
+        }
+        let f = (moved[axis] + offset - pivot[axis]) / span;
+        let corner = [
+            pivot[0] + (handle[0] - pivot[0]) * f,
+            pivot[1] + (handle[1] - pivot[1]) * f,
+        ];
+        let at = [origin[0] + corner[0] - handle[0], origin[1] + corner[1] - handle[1]];
+        return (at, vec![(corner, guide.1)]);
+    }
+    let offset = [x.map_or(0., |s| s.0), y.map_or(0., |s| s.0)];
+    let landed = [moved[0] + offset[0], moved[1] + offset[1]];
+    let guides = [x, y]
+        .into_iter()
+        .flatten()
+        .map(|(_, guide)| (landed, guide.1))
+        .collect();
+    ([at[0] + offset[0], at[1] + offset[1]], guides)
 }
 /// The system's alignment feedback when a move catches a guide.
 pub fn haptic() {

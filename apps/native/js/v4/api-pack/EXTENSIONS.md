@@ -156,6 +156,9 @@ the extension's contributions when its realm closes.
     Nested menus use the same descriptor. `run` handles selection.
   - `toolbar.modify(target, { hidden?, label?, icon?, tooltip?, badge?, order? })`
     patches `"title"`, `"tools"`, `"add"`, `"tasks"`, `"agent"`, `"export"`, or `"panelLibrary"`.
+    `"tools"` also takes `segments`: one to eight of `"toolSelect"`, `"toolAnchor"`,
+    `"toolShape"`, `"toolPen"`, `"toolText"`, `"toolHand"`, `"toolZoom"`, `"toolRotate"`,
+    in order (stock shows the first five).
   - `toolbar.contributeAddItem({ id, label, icon?, section?, tooltip?, onClick })`
     adds an item to the `+` menu.
 - **Status bar**. `statusBar.contribute({ id, side, text, order?, icon?, tooltip?, tone?, clickable?, onClick? })`
@@ -202,9 +205,40 @@ the extension's contributions when its realm closes.
   draws over the composition. `frame` contains `x`, `y`, `width`, `height`,
   and `scale`. Set `interactive` to receive pointer events.
 - **Themes and timeline**. Use `themes.register({ id, title, tokens })` to
-  register a theme and `themes.activate(id | null)` to select it.
+  register a theme and `themes.activate(id | null)` to select it. Token keys
+  are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
+  `"#rrggbb"` or numbers. `controls` restyles control families, the same
+  in the GPUI kit and V4's drawn kit: `checkbox: { ink, on: { ink } }` (the
+  checked box and the unchecked outline), `progress: { track, fill }`,
+  `disclosure: { ink }` (the chevron) and `row: { selected: { fill } }`;
+  each paint is `"#rrggbb"` or a colour token. A native control takes only
+  its public knobs, under `native`: `slider: { native: { fill } }` (the
+  system slider's track fill). `scopes` restyles a
+  surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
+  other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
+  fork keeps the built-in's id). A panel draws with the window's recipe, then
+  its surface's, then its own, state by state. An invalid recipe throws and
+  the publish is refused. A paint under its floor draws the stock paint: 3:1
+  against the panel for a control, 4.5:1 for the text on a selected row, none
+  for a progress track; an unset or refused native knob is the system's own.
+  AppKit checkboxes keep the system's mark. `materials` sets drawn
+  surfaces, window-wide or in a scope: `playhead: { color, width, head }`
+  (the timeline's line and pin, paused and playing; the pin is also what a
+  press in the ruler grabs; a colour under 3:1 draws the stock one),
+  `strip: { radius }` (clip and layer strip corners) and
+  `guides: { color, safe }` (thirds and safe areas in both viewers).
+  `themes.activate(id)` is a request: it shows the theme unless the person
+  has chosen a look (the palette's Theme: …, View ▸ Reset Look to
+  Powermove), and it acts once per published source, so asking again on
+  every load changes nothing. The choice is saved and survives a restart.
+  `themes.activate(null)` withdraws only your own request. A v1–3 theme
+  shows only while nothing is selected. `pm.ui.read("themes")` returns the
+  selection, what the window shows, the effective values per scope and
+  diagnostics.
   Use `timeline.chrome({ rowHeight, gutterWidth, rulerHeight, keyframeSize, clipRadius, surfaceOrder })`
-  to adjust timeline appearance and `timeline.paint((clips) => shapes)` to
+  to adjust timeline appearance (it lasts while your extension runs and is
+  never saved into the workspace; the workspace's own values show again
+  when it stops) and `timeline.paint((clips) => shapes)` to
   draw clip decorations.
 
 The v4 broker accepts and discovers these contributions. A contribution

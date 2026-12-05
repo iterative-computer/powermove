@@ -95,8 +95,9 @@ fn keymap_matches_every_w1_cell() {
         .filter(|s| s.starts_with("| K") && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .collect();
     let bindings = shipped();
-    // The 195 W1 cells, then native additions (`main.*`, `native.*` ids).
-    assert_eq!(bindings.len(), 300);
+    // The 195 W1 cells, then native additions (`main.*`, `native.*`,
+    // `vector.*` ids).
+    assert_eq!(bindings.len(), 311);
     let camera = bindings
         .iter()
         .find(|b| b.id == "native.newCamera")
@@ -104,11 +105,18 @@ fn keymap_matches_every_w1_cell() {
     assert_eq!(camera.command, "newCamera");
     assert_eq!(camera.chord, "cmd+alt+shift+c");
     assert_eq!(rows.len(), 195);
-    for (row, b) in rows.iter().zip(bindings) {
+    // Native rows may sit among the cells (`vector.*` beside the tools); the
+    // cells keep W1's order.
+    let cells = bindings
+        .iter()
+        .filter(|b| b.id.starts_with('K') && b.id.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    for (row, b) in rows.iter().zip(cells) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
         assert_eq!(b.id, c[1]);
         assert_eq!(b.chord, c[2].replace("&#96;", "`"));
-        assert_eq!(b.command, c[3]);
+        // Shift+G, a second Pen key in W1, cycles a path's ghosts (d3fd0f95c).
+        let command = if b.id == "K167" { "vector.ghosts" } else { c[3] };
+        assert_eq!(b.command, command);
         assert_eq!(
             b.args,
             serde_json::from_str::<Vec<serde_json::Value>>(c[4]).unwrap()
@@ -389,6 +397,8 @@ fn escape_decline_bypasses_without_resolving_held_command() {
             ..
         }
     ));
+    // Declined in turn: the vector editor's Escape, then Deselect.
+    assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="vector.escape"));
     assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="deselect"));
     assert_eq!(r.resolve(2, false), [Effect::Replay(2)]);
     assert_eq!(r.pending_token(), Some(1));

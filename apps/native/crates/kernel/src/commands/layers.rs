@@ -21,6 +21,8 @@ mod svg_import;
 pub use svg_import::{SvgBlock, SvgLayer};
 
 /// Blend modes (`PM.BLENDS`).
+/// What a sounding layer carries (`audioRole`).
+pub const AUDIO_ROLES: [&str; 3] = ["dialogue", "music", "effects"];
 pub const BLEND_MODES: [&str; 9] = [
     "normal",
     "add",
@@ -98,6 +100,9 @@ pub struct LayerPatch {
     pub color: Option<String>,
     /// Timeline disclosure (`collapsed`).
     pub collapsed: Option<bool>,
+    /// What a sounding layer carries (`audioRole`): one of [`AUDIO_ROLES`];
+    /// `Some(None)` clears it. The Audio panel's quick fixes follow it.
+    pub audio_role: Option<Option<String>>,
     /// The 3D switch. Models, lights and cameras are always 3D; audio and
     /// adjustment layers cannot be.
     pub three_d: Option<bool>,
@@ -1074,6 +1079,20 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
     }
     if let Some(c) = p.collapsed {
         cx.set(at("collapsed"), Value::Bool(c))?;
+    }
+    if let Some(role) = &p.audio_role {
+        if !matches!(layer_type.as_str(), "audio" | "video" | "precomp") {
+            return Err(CommandError::Invalid("This layer has no sound".into()));
+        }
+        match role {
+            Some(role) if !AUDIO_ROLES.contains(&role.as_str()) => {
+                return Err(CommandError::Invalid(format!(
+                    "Unknown audio role: {role} (dialogue, music or effects)"
+                )));
+            }
+            Some(role) => cx.set(at("audioRole"), values::s(role))?,
+            None => cx.set(at("audioRole"), Value::Null)?,
+        }
     }
     if let Some(three_d) = p.three_d {
         if three_d && matches!(layer_type.as_str(), "audio" | "adjustment") {
@@ -2167,6 +2186,7 @@ fn patch_label(p: &LayerPatch) -> &'static str {
         p.matte_source.is_some(),
         p.color.is_some(),
         p.collapsed.is_some(),
+        p.audio_role.is_some(),
         p.three_d.is_some(),
         p.scale_linked.is_some(),
         p.separate_dimensions.is_some(),
@@ -2215,6 +2235,10 @@ fn patch_label(p: &LayerPatch) -> &'static str {
         LayerPatch {
             collapsed: Some(_), ..
         } => "Toggle Layer",
+        LayerPatch {
+            audio_role: Some(_),
+            ..
+        } => "Set Audio Role",
         LayerPatch {
             three_d: Some(_), ..
         } => "Toggle 3D Layer",

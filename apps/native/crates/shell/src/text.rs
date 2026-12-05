@@ -47,6 +47,15 @@ pub struct TextField {
 impl EventEmitter<TextEvent> for TextField {}
 /// Whether `window` can host a native field (an AppKit window, not a
 /// headless test window).
+/// The room between a value and its unit: a hairline (`34 px`), none for a
+/// ratio, whose unit belongs to the number (`3:1`).
+pub fn unit_gap(unit: &str, hair: f32) -> f32 {
+    if unit.starts_with(':') { 0. } else { hair }
+}
+/// A value and its unit as one line of text (`34 px`, `3:1`).
+pub fn with_unit(text: &str, unit: &str) -> String {
+    if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
+}
 pub fn available(window: &Window) -> bool {
     matches!(
         HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
@@ -734,7 +743,7 @@ impl Render for TextField {
                     .children(self.unit.clone().map(|unit| {
                         div()
                             .flex_none()
-                            .ml(px(self.tokens.space.hair))
+                            .ml(px(unit_gap(&unit, self.tokens.space.hair)))
                             .text_color(rgb(self.tokens.colors.muted))
                             .child(unit)
                     }))
@@ -804,5 +813,15 @@ impl Render for TextField {
                 .inset_0(),
             )
             .into_any_element()
+    }
+}
+#[cfg(test)]
+mod unit_tests {
+    #[test]
+    fn a_ratio_unit_sits_on_its_number() {
+        assert_eq!(super::with_unit("3", ":1"), "3:1");
+        assert_eq!(super::with_unit("34", "px"), "34 px");
+        assert_eq!(super::unit_gap(":1", 1.), 0.);
+        assert_eq!(super::unit_gap("dB", 1.), 1.);
     }
 }

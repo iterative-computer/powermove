@@ -48,6 +48,9 @@ pub(crate) struct Recorder {
     pub effect_drops: RefCell<Vec<crate::timeline_surface::EffectDrop>>,
     /// Finder files and Project items dropped on the timeline.
     pub media_drops: RefCell<Vec<crate::timeline_surface::MediaDrop>>,
+    /// The surface, read on each drop as the editor reads it (its Tracks
+    /// run): a drop must reach the editor outside the surface's update.
+    pub surface: RefCell<Option<gpui::WeakEntity<TimelineSurface>>>,
 }
 pub(crate) struct Recording(pub Rc<Recorder>);
 impl Delegate for Recording {
@@ -112,7 +115,10 @@ impl Delegate for Recording {
     fn view_moved(&self, _: &mut App) {
         self.0.moved.set(self.0.moved.get() + 1);
     }
-    fn drop_media(&self, drop: crate::timeline_surface::MediaDrop, _: &mut App) {
+    fn drop_media(&self, drop: crate::timeline_surface::MediaDrop, cx: &mut App) {
+        if let Some(surface) = self.0.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
+            let _ = surface.read(cx).model();
+        }
         self.0.media_drops.borrow_mut().push(drop);
     }
     fn drop_effect(&self, drop: crate::timeline_surface::EffectDrop, _: &mut App) {
@@ -256,6 +262,7 @@ fn stage_opened(cx: &mut TestAppContext, rig: Rig, docked: bool) -> Stage {
         surface.set_outline_runtime(&rig.runtime);
         surface
     });
+    *recorder.surface.borrow_mut() = Some(surface.downgrade());
     natives
         .views
         .borrow_mut()
@@ -2964,23 +2971,58 @@ fn dragging_a_clip_moves_it_through_the_kernel_and_undo_restores_it(cx: &mut Tes
     assert_eq!(s.start_of("l1"), before);
 }
 #[gpui::test]
-fn a_shift_drag_crossing_another_clips_edge_holds_on_it(cx: &mut TestAppContext) {
+fn a_drag_crossing_another_clips_edge_holds_on_it_and_shift_lets_it_go(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
     let target = s.out_of("l0");
     let before = s.start_of("l1");
     let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
     let from = s.at(1, before + 1.);
-    // Snapping latches on crossing, then holds through the release radius.
+    // Snapping (on by default) latches on crossing, then holds through the
+    // release radius; Shift turns it off for the moment.
     let travel = ((target - before) * pps) as f32 + 3.;
-    s.drag(
-        cx,
-        from,
-        from + point(px(travel), px(0.)),
-        Modifiers::shift(),
-    );
+    s.drag(cx, from, from + point(px(travel), px(0.)), Modifiers::none());
     assert_eq!(s.start_of("l1"), target);
     s.undo(cx);
     assert_eq!(s.start_of("l1"), before);
+    s.drag(cx, from, from + point(px(travel), px(0.)), Modifiers::shift());
+    assert_ne!(s.start_of("l1"), target);
+}
+/// w266: in Layers mode a clip dragged past 0:00 lands on it exactly, with
+/// one alignment tick for the catch however long the drag stays caught.
+#[gpui::test]
+fn a_clip_dragged_to_the_start_lands_on_it_with_one_tick(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    assert!(!s.surface.read_with(&s.vcx, |t, _| t.toggles().0), "Layers mode");
+    let before = s.start_of("l1");
+    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps()) as f32;
+    let from = s.at(1, before + 1.);
+    let ticks = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.snap_ticks());
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let start = -(before as f32) * pps;
+    // Up to the start in steps, then on past it and resting there: caught
+    // all the way (the release radius is 15 points).
+    let mut path: Vec<f32> = (1..=8).map(|i| start * i as f32 / 8.).collect();
+    path.extend([start - 1., start - 2., start - 2., start - 3., start - 4., start - 4.]);
+    for dx in path {
+        s.vcx.simulate_mouse_move(
+            from + point(px(dx), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        s.idle(cx);
+    }
+    assert_eq!(ticks(&s).0, 1, "one tick while caught: {:?}", ticks(&s));
+    assert!(ticks(&s).1.is_some());
+    s.vcx.simulate_mouse_up(
+        from + point(px(start - 4.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    s.idle(cx);
+    assert_eq!(s.start_of("l1"), 0.);
+    assert_eq!(ticks(&s).0, 1);
 }
 #[gpui::test]
 fn double_clicking_a_name_renames_through_the_kernel_and_escape_cancels(cx: &mut TestAppContext) {
@@ -3155,6 +3197,30 @@ fn ruler_press_and_drag_scrubs_frame_exact_without_editing(cx: &mut TestAppConte
     // The app hears the scrub start before its first seek and end on
     // release (PM-310: only Properties follows each frame meanwhile).
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+}
+/// The magnet governs the playhead too: a ruler scrub that crosses a clip's
+/// last frame stops on it within the snap radius, and Shift lets it go.
+#[gpui::test]
+fn a_ruler_scrub_stops_on_a_clip_edge_with_the_magnet_and_shift_lets_it_go(cx: &mut TestAppContext) {
+    for shift in [false, true] {
+        let mut s = stage(cx, 1);
+        let origin = s.origin();
+        let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+        let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
+        let edge = pm_panel_timeline::last_frame(0., s.out_of("l0"), 30.);
+        assert!(pps / 30. < 20., "a frame is {} points: the overshoot reaches the next", pps / 30.);
+        let y = px(tokens().metrics.ruler / 2.);
+        let x = |t: f64| origin + point(px(column + (t * pps) as f32), y);
+        let modifiers = if shift { Modifiers::shift() } else { Modifiers::none() };
+        // 12 points past it: inside the 15-point snap radius.
+        s.drag(cx, x(edge - 0.5), x(edge) + point(px(12.), px(0.)), modifiers);
+        let last = *s.recorder.seeks.borrow().last().unwrap();
+        if shift {
+            assert!(last > edge + 1e-6, "Shift lets the edge go: {last} vs {edge}");
+        } else {
+            assert!((last - edge).abs() < 1e-6, "the magnet holds the edge: {last} vs {edge}");
+        }
+    }
 }
 /// 2.0.9 aborted on a ruler click: a scrub's end reaches the editor from
 /// inside the timeline's own update, and the editor's facts read the edit
@@ -4062,6 +4128,33 @@ fn finder_files_dropped_on_the_tracks_reach_the_timeline(cx: &mut TestAppContext
     assert_eq!(drops.len(), 1, "{drops:?}");
     assert!(
         matches!(&drops[0].what, crate::timeline_surface::Dropped::Files { paths: p, .. } if *p == paths),
+        "{drops:?}"
+    );
+}
+/// A Project panel item dragged onto the timeline and released (Preview
+/// 2.0.13 aborted here): the editor reads the timeline while it places the
+/// item (its Tracks run), so the drop must reach it outside the surface's
+/// own update ("cannot read TimelineSurface while it is already being
+/// updated" unwound into AppKit's mouse-up and aborted the app).
+#[gpui::test]
+fn a_project_item_dropped_on_the_timeline_reaches_the_editor(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let at = s.at(1, 1.0);
+    s.vcx.update(|_, cx| {
+        let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+        let view = cx.new(|_| drag.clone());
+        cx.start_drag(gpui::AnyDrag::new(drag, view));
+    });
+    s.vcx
+        .simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let drops = s.recorder.media_drops.borrow().clone();
+    assert_eq!(drops.len(), 1, "{drops:?}");
+    assert!(
+        matches!(drops[0].what, crate::timeline_surface::Dropped::ProjectItems),
         "{drops:?}"
     );
 }
@@ -5699,7 +5792,19 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        // The locked layer it skipped shows the locked-layer popup (b21771b87
+        // replaced the "Locked layers were skipped." report with it).
+        if all {
+            assert!(
+                s.recorder.effects.borrow().iter().any(|e| matches!(
+                    e,
+                    HostEffect::LockedStrip { layer, message: Some(m), .. }
+                        if layer == "c" && m.contains("locked")
+                )),
+                "{:?}",
+                s.recorder.effects.borrow()
+            );
+        }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();
@@ -6111,6 +6216,67 @@ fn overlap_timeline_time_follows_the_transport(cx: &mut TestAppContext) {
         let slot = crate::playback::timecode_slot(view.tokens());
         view.timeline_timecode_bounds(px(72.), px(slot.w)).is_none()
     }));
+}
+
+/// The native clock follows the transport's effective visibility within one
+/// generation: hidden, it keeps no stale bounds; shown again, it follows the
+/// transport; with the transport removed there is no clock.
+#[gpui::test]
+fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut TestAppContext) {
+    use pm_builtins::Publication;
+    use pm_surface::{Commit, Op};
+    let mut stage = stage(cx, 1);
+    stage.idle(cx);
+    let clock = |stage: &mut Stage| {
+        stage.view.read_with(&stage.vcx, |view, _| {
+            let slot = crate::playback::timecode_slot(view.tokens());
+            view.timeline_timecode_bounds(px(1000.), px(slot.w))
+        })
+    };
+    let frame = |stage: &mut Stage| {
+        stage.vcx.update(|window, cx| window.simulate_next_frame(cx));
+        stage.vcx.run_until_parked();
+    };
+    let shown = clock(&mut stage).expect("the clock at the transport");
+    let (publication, (_, transport)) = stage.view.read_with(&stage.vcx, |v, _| {
+        (v.publication.clone(), v.prepared.timeline_time.expect("a clock"))
+    });
+    let style = publication.surface.node(transport).unwrap().props.get("style").cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut surface = (*publication.surface).clone();
+    let mut publish = |stage: &mut Stage, op: Op| {
+        surface.apply(Commit { base_revision: surface.revision(), ops: vec![op] }).unwrap();
+        let next = Publication { surface: std::sync::Arc::new(surface.clone()), ..publication.clone() };
+        stage.view.update(&mut stage.vcx, |v, cx| v.publish(next, cx));
+        frame(stage);
+    };
+    let restyle = |display: Option<&str>| {
+        let mut style = style.clone();
+        if let Some(display) = display {
+            style["display"] = display.into();
+        }
+        Op::SetProps { id: transport, patch: serde_json::json!({ "style": style }).as_object().unwrap().clone() }
+    };
+    publish(&mut stage, restyle(Some("none")));
+    assert_eq!(clock(&mut stage), None, "hidden transport keeps no clock");
+    publish(&mut stage, restyle(None));
+    assert_eq!(clock(&mut stage), Some(shown), "shown again, at the transport");
+    // An extension hides the panel's header (its composition tabs): the
+    // header's nodes count as hidden, the transport row is the body's.
+    let header = |stage: &mut Stage, hidden| {
+        let view = stage.view.clone();
+        stage.vcx.update(|window, cx| view.update(cx, |v, cx| v.set_header_hidden(hidden, window, cx)));
+        frame(stage);
+        let tabs = stage.view.read_with(&stage.vcx, |v, _| {
+            let id = v.prepared.semantics["timeline:tabs"];
+            (v.node_shown(id), v.node_shown(transport))
+        });
+        (tabs, clock(stage))
+    };
+    assert_eq!(header(&mut stage, true), ((false, true), Some(shown)), "hidden header");
+    assert_eq!(header(&mut stage, false), ((true, true), Some(shown)), "header shown again");
+    publish(&mut stage, Op::Remove { id: transport });
+    assert_eq!(clock(&mut stage), None, "a removed transport keeps no clock");
 }
 
 #[gpui::test]

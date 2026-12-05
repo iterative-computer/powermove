@@ -228,6 +228,17 @@ struct Outgoing {
     solo: Option<HashSet<String>>,
     /// Samples rendered since the glide began.
     done: usize,
+    fx: FxState,
+}
+
+/// The running effect chains of a mix ([`crate::fx`]).
+#[derive(Clone, Default)]
+struct FxState {
+    /// By strip.
+    strips: Vec<Option<crate::fx::Chain>>,
+    /// By voice (nested clips' own chains).
+    voices: Vec<Option<crate::fx::Chain>>,
+    master: Option<crate::fx::Chain>,
 }
 
 /// Mixes one composition.
@@ -241,9 +252,17 @@ pub struct Mixer {
     voices: Vec<Voice>,
     taps: Vec<Tap>,
     master_tap: Tap,
+    /// The master's loudness as it plays (the Audio panel's readout).
+    master_loudness: crate::loudness::Running,
     master_gain: f32,
     /// The master limiter's gain between renders (`MixGraph::limit`).
     limiter: crate::limiter::Limiter,
+    /// Effect chains of the current mix.
+    fx: FxState,
+    /// Scratch: pre-effect copies of strips that key a sidechain, by strip.
+    side_bufs: Vec<Vec<Vec<f32>>>,
+    /// Scratch: a nested clip's voice before its own chain.
+    fx_voice: Vec<Vec<f32>>,
     // Scratch.
     gains: Vec<f32>,
     locals: Vec<f64>,
@@ -853,6 +872,7 @@ impl Mixer {
     ) -> Mixer {
         let mut m = Mixer {
             master_tap: Tap::new(format.channels()),
+            master_loudness: crate::loudness::Running::new(format.sample_rate, format.channels()),
             format,
             doc,
             graph: graph.clone(),
@@ -863,6 +883,9 @@ impl Mixer {
             taps: vec![],
             master_gain: graph.master as f32,
             limiter: crate::limiter::Limiter::default(),
+            fx: FxState::default(),
+            side_bufs: vec![],
+            fx_voice: vec![],
             gains: vec![],
             locals: vec![],
             positions: vec![],
@@ -1168,6 +1191,7 @@ impl Mixer {
             retime: std::mem::take(&mut self.retime),
             solo: solo_before,
             done: 0,
+            fx: self.fx.clone(),
         });
         self.install(doc, graph);
     }
@@ -1677,7 +1701,7 @@ impl Mixer {
                 let stretched = stretches(v, p);
                 Voice {
                     reader: reader_for(v, p),
-                    matrix: layout::matrix(&v.source.info.speakers, &self.format.speakers),
+                    matrix: pick_or(v, layout::matrix(&v.source.info.speakers, &self.format.speakers)),
                     strip: graph.strips.iter().position(|s| *s == v.strip).unwrap_or(0),
                     stretch: stretched.then(|| {
                         runs.get(&(v.id.clone(), v.map_key))
@@ -1699,6 +1723,7 @@ impl Mixer {
                 }
             })
             .collect();
+        self.install_fx(&graph);
         let old_voices = std::mem::replace(&mut self.voices, voices);
         if self.taps.len() != graph.strips.len() {
             self.taps = (0..graph.strips.len())
@@ -1726,6 +1751,13 @@ impl Mixer {
                 .map(|(id, tap)| (id.clone(), tap.levels()))
                 .collect(),
             master: self.master_tap.levels(),
+            reductions: self
+                .fx_reductions()
+                .into_iter()
+                .filter(|(_, r)| !r.is_empty())
+                .map(|(strip, r)| (strip, r.into_iter().map(|r| (r.id, r.db)).collect()))
+                .collect(),
+            master_loudness: self.master_loudness.reading(),
         }
     }
 
@@ -1754,8 +1786,12 @@ impl Mixer {
             self.render_glides(start, frames, out, options, &mut report);
             std::mem::swap(&mut self.strips, &mut self.glide_strips);
         }
-        // The limiter is the mix's last stage; a starved render is retried,
-        // so only a complete one moves its gain on.
+        // The master bus's effects, then the limiter; a starved render is
+        // retried, so only a complete one moves their state on.
+        if self.fx.master.is_some() && frames > 0 {
+            let commit = report.waiting_voices.is_empty();
+            self.run_master_fx(start, frames, out, commit);
+        }
         if let Some(ceiling) = self.graph.limit {
             let commit = report.waiting_voices.is_empty();
             self.limiter
@@ -1768,6 +1804,7 @@ impl Mixer {
                 tap.push(strip, frames);
             }
             self.master_tap.push(out, frames);
+            self.master_loudness.push(start, out, frames);
         }
         Ok(report)
     }
@@ -1867,12 +1904,212 @@ impl Mixer {
         self.glide_tmp = tmp;
     }
 
+    /// Builds the effect chains of `graph`, keeping the state of chains and
+    /// effects that carry over from the current mix.
+    fn install_fx(&mut self, graph: &MixGraph) {
+        let channels = self.format.channels();
+        let rate = self.format.sample_rate;
+        let mut old = std::mem::take(&mut self.fx);
+        let mut strips_before: HashMap<&str, crate::fx::Chain> = self
+            .graph
+            .strips
+            .iter()
+            .map(String::as_str)
+            .zip(old.strips.drain(..))
+            .filter_map(|(id, c)| c.map(|c| (id, c)))
+            .collect();
+        let mut voices_before: HashMap<&str, crate::fx::Chain> = self
+            .graph
+            .voices
+            .iter()
+            .map(|v| v.id.as_str())
+            .zip(old.voices.drain(..))
+            .filter_map(|(id, c)| c.map(|c| (id, c)))
+            .collect();
+        let strip_of = |layer: &str| graph.strips.iter().position(|s| s == layer);
+        let strips = graph
+            .strips
+            .iter()
+            .zip(&graph.strip_fx)
+            .map(|(id, plan)| {
+                plan.as_ref().map(|p| {
+                    let mut c = crate::fx::Chain::adopt(
+                        p.clone(),
+                        channels,
+                        rate,
+                        strips_before.remove(id.as_str()),
+                    );
+                    c.bind_sidechains(strip_of);
+                    c
+                })
+            })
+            .collect();
+        let voices = graph
+            .voices
+            .iter()
+            .map(|v| {
+                v.fx.as_ref().map(|p| {
+                    crate::fx::Chain::adopt(p.clone(), channels, rate, voices_before.remove(v.id.as_str()))
+                })
+            })
+            .collect();
+        let master = graph
+            .master_fx
+            .as_ref()
+            .map(|p| crate::fx::Chain::adopt(p.clone(), channels, rate, old.master.take()));
+        self.fx = FxState {
+            strips,
+            voices,
+            master,
+        };
+    }
+
+    /// How early a voice renders: the latency of every chain after it.
+    fn voice_shift(&self, vi: usize, plan: &VoicePlan) -> i64 {
+        let master = self.graph.master_fx.as_ref().map_or(0, |c| c.latency);
+        let strip = self
+            .voices
+            .get(vi)
+            .and_then(|v| self.graph.strip_fx.get(v.strip))
+            .and_then(Option::as_ref)
+            .map_or(0, |c| c.latency);
+        let own = plan.fx.as_ref().map_or(0, |c| c.latency);
+        (master + strip + own) as i64
+    }
+
+    /// Renders a nested clip through its own chain, then into its strip.
+    #[allow(clippy::too_many_arguments)]
+    fn render_voice_fx(
+        &mut self,
+        vi: usize,
+        plan: &VoicePlan,
+        comps: &[pm_eval::Comp<'_>],
+        open: &pm_eval::Comp<'_>,
+        at: i64,
+        frames: usize,
+        options: &RenderOptions,
+    ) -> Result<Option<bool>> {
+        let si = self.voices[vi].strip;
+        let mut scratch = std::mem::take(&mut self.fx_voice);
+        scratch.resize_with(self.strips[si].len(), Vec::new);
+        for c in scratch.iter_mut() {
+            c.clear();
+            c.resize(frames, 0.0);
+        }
+        std::mem::swap(&mut self.strips[si], &mut scratch);
+        let result = self.render_voice(vi, plan, comps, open, at, frames, options);
+        std::mem::swap(&mut self.strips[si], &mut scratch);
+        if let Ok(Some(starved)) = result
+            && let Some(chain) = self.fx.voices[vi].as_mut()
+        {
+            // A nested clip's effects hold their stored values.
+            chain.process(&mut scratch, at, frames, &[], &mut |_, _, _| f64::NAN, !starved);
+            for (s, v) in self.strips[si].iter_mut().zip(&scratch) {
+                for (a, b) in s.iter_mut().zip(v) {
+                    *a += *b;
+                }
+            }
+        }
+        self.fx_voice = scratch;
+        result
+    }
+
+    /// Runs each strip's chain over its rendered samples.
+    fn run_strip_fx(&mut self, start: i64, frames: usize, comps: &[pm_eval::Comp<'_>], commit: bool) {
+        if frames == 0 || !self.fx.strips.iter().any(Option::is_some) {
+            return;
+        }
+        let graph = self.graph.clone();
+        let master = graph.master_fx.as_ref().map_or(0, |c| c.latency) as i64;
+        // Sidechain keys read a strip before its own effects.
+        let mut side = std::mem::take(&mut self.side_bufs);
+        side.resize_with(self.strips.len(), Vec::new);
+        for (j, buf) in side.iter_mut().enumerate() {
+            let keyed = self
+                .fx
+                .strips
+                .iter()
+                .flatten()
+                .any(|c| c.sidechain_strips().any(|k| k == j));
+            buf.resize_with(self.strips[j].len(), Vec::new);
+            for (b, s) in buf.iter_mut().zip(&self.strips[j]) {
+                b.clear();
+                if keyed {
+                    b.extend_from_slice(s);
+                }
+            }
+        }
+        let open = comps.first();
+        for (si, chain) in self.fx.strips.iter_mut().enumerate() {
+            let Some(chain) = chain else {
+                continue;
+            };
+            let at = start + master + chain.plan().latency as i64;
+            let layer = graph
+                .strip_layers
+                .get(si)
+                .copied()
+                .flatten()
+                .and_then(|i| open.and_then(|o| o.layers().get(i)));
+            let ev = &mut self.ev;
+            let mut eval = |sp: &crate::fx::SlotPlan, key: &str, t: f64| -> f64 {
+                let (Some(open), Some(layer)) = (open, layer) else {
+                    return f64::NAN;
+                };
+                let entry = pm_eval::node::array(pm_eval::node::member(Some(layer), "audioFx"))
+                    .and_then(|a| a.get(sp.index));
+                effect_param(ev, open, Some(layer), entry, sp, key, t)
+            };
+            chain.process(&mut self.strips[si], at, frames, &side, &mut eval, commit);
+        }
+        self.side_bufs = side;
+    }
+
+    /// Runs the master bus chain over the mix.
+    fn run_master_fx(&mut self, start: i64, frames: usize, out: &mut [Vec<f32>], commit: bool) {
+        let Some(mut chain) = self.fx.master.take() else {
+            return;
+        };
+        let at = start + chain.plan().latency as i64;
+        let doc = self.doc.clone();
+        let comps = if chain.plan().animated() {
+            self.graph.resolve(&doc).ok()
+        } else {
+            None
+        };
+        let ev = &mut self.ev;
+        let mut eval = |sp: &crate::fx::SlotPlan, key: &str, t: f64| -> f64 {
+            let Some(open) = comps.as_ref().and_then(|c| c.first()) else {
+                return f64::NAN;
+            };
+            let entry = pm_eval::node::array(open.member("audioFx")).and_then(|a| a.get(sp.index));
+            effect_param(ev, open, None, entry, sp, key, t)
+        };
+        chain.process(out, at, frames, &[], &mut eval, commit);
+        self.fx.master = Some(chain);
+    }
+
+    /// Gain reduction of each dynamics effect in the last render: per strip
+    /// (by layer id) and the master bus (`""`).
+    pub fn fx_reductions(&self) -> Vec<(String, Vec<crate::fx::Reduction>)> {
+        let strips = self
+            .graph
+            .strips
+            .iter()
+            .zip(&self.fx.strips)
+            .filter_map(|(id, c)| c.as_ref().map(|c| (id.clone(), c.reductions())));
+        strips
+            .chain(self.fx.master.as_ref().map(|c| (String::new(), c.reductions())))
+            .collect()
+    }
+
     fn swap_state(&mut self, g: &mut Outgoing) {
         std::mem::swap(&mut self.doc, &mut g.doc);
         std::mem::swap(&mut self.graph, &mut g.graph);
         std::mem::swap(&mut self.voices, &mut g.voices);
         std::mem::swap(&mut self.master_gain, &mut g.master_gain);
         std::mem::swap(&mut self.retime, &mut g.retime);
+        std::mem::swap(&mut self.fx, &mut g.fx);
     }
 
     /// The project samples `[a, b)` over which a clip wider than stereo is
@@ -2075,7 +2312,9 @@ impl Mixer {
             )
             .unwrap_or_else(|| crate::today::up_mix(2, bus));
             for (voice, plan) in self.voices.iter_mut().zip(&self.graph.voices) {
-                voice.bus_matrix = if plan.folded {
+                voice.bus_matrix = if let Some(rows) = picked(plan, bus) {
+                    rows
+                } else if plan.folded {
                     let own = layout::matrix(&plan.source.info.speakers, &layout::stereo());
                     place
                         .iter()
@@ -2166,7 +2405,14 @@ impl Mixer {
             } else {
                 options
             };
-            match self.render_voice(vi, plan, &comps, &open, start, frames, options) {
+            // Voices feed effects that look ahead early by their latency.
+            let at = start + self.voice_shift(vi, plan);
+            let rendered = if self.fx.voices.get(vi).is_some_and(Option::is_some) {
+                self.render_voice_fx(vi, plan, &comps, &open, at, frames, options)
+            } else {
+                self.render_voice(vi, plan, &comps, &open, at, frames, options)
+            };
+            match rendered {
                 Ok(Some(starved)) => {
                     report.voices += 1;
                     report.starved += starved as usize;
@@ -2193,6 +2439,9 @@ impl Mixer {
                 Err(e) => report.errors.push((plan.id.clone(), e.to_string())),
             }
         }
+        // A render playback will retry does not move the chains on.
+        let commit = report.waiting_voices.is_empty();
+        self.run_strip_fx(start, frames, &comps, commit);
         for (si, strip) in self.strips.iter().enumerate() {
             if solo.is_some_and(|s| !s.contains(&graph.strips[si])) {
                 continue;
@@ -3124,6 +3373,47 @@ fn today_candidate(plan: &VoicePlan) -> bool {
     !plan.retimed && plan.source.length().is_some()
 }
 
+/// Evaluates one animated parameter (or `$enabled`) of an effect at master
+/// time `t`: a number, a switch as 1 or 0; NaN keeps the stored value.
+fn effect_param(
+    ev: &mut Evaluator,
+    comp: &pm_eval::Comp<'_>,
+    layer: Option<&pm_model::Node>,
+    entry: Option<&pm_model::Node>,
+    sp: &crate::fx::SlotPlan,
+    key: &str,
+    t: f64,
+) -> f64 {
+    let prop = if key == "$enabled" {
+        pm_eval::node::member(entry, "on")
+    } else {
+        pm_eval::node::member(pm_eval::node::member(entry, "p"), key)
+    };
+    let name = pm_model::JsString::from(format!("{}.{key}", sp.id).as_str());
+    match ev.ev_p(comp, layer, prop, t, &name) {
+        Ok(pm_eval::JsValue::Bool(b)) => b as u8 as f64,
+        Ok(v) => v.to_number(),
+        Err(_) => f64::NAN,
+    }
+}
+
+/// The fold of a clip whose Channels effect picks one channel of its media:
+/// every output channel plays that channel.
+fn picked(plan: &VoicePlan, outputs: usize) -> Option<Vec<Vec<f32>>> {
+    let channels = plan.source.channels();
+    let c = plan.pick.filter(|&c| c < channels)?;
+    Some(
+        (0..outputs)
+            .map(|_| (0..channels).map(|k| if k == c { 1.0 } else { 0.0 }).collect())
+            .collect(),
+    )
+}
+
+fn pick_or(plan: &VoicePlan, matrix: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let outputs = matrix.len();
+    picked(plan, outputs).unwrap_or(matrix)
+}
+
 /// Adds a voice's channels into its strip through its fold matrix, with the
 /// per-sample gain.
 fn fold(
@@ -3469,6 +3759,32 @@ mod prepared_tests {
     }
     fn bits(pcm: &[f32]) -> Vec<u32> {
         pcm.iter().map(|s| s.to_bits()).collect()
+    }
+
+    #[test]
+    fn an_export_with_audio_effects_equals_playback() {
+        let f = Fixture::new();
+        let fx = |id: &str, ty: &str, p: &str| format!(r#"{{"id":"{id}","type":"{ty}","on":true,"p":{{{p}}}}}"#);
+        let ch = |v: &str| format!(r#"{{"v":{v},"kf":[],"expr":null}}"#);
+        let clip = [
+            fx("e", "audio.eq", &format!(r#""hpOn":{},"b2On":{},"b2Gain":{{"v":0,"kf":[{{"t":0,"v":0,"i":"a"}},{{"t":0.8,"v":-12,"i":"b"}}],"expr":null}}"#, ch("true"), ch("true"))),
+            fx("c", "audio.compressor", &format!(r#""threshold":{}"#, ch("-30"))),
+            fx("r", "audio.reverb", &format!(r#""mix":{}"#, ch("30"))),
+            fx("l", "audio.limiter", &format!(r#""ceiling":{}"#, ch("-6"))),
+        ]
+        .join(",");
+        let nested = fx("g", "audio.gate", &format!(r#""threshold":{}"#, ch("-20")));
+        let master = [fx("m", "audio.deesser", ""), fx("ml", "audio.limiter", &format!(r#""ceiling":{}"#, ch("-1")))].join(",");
+        let json = r#"{"id":"P","compId":"C","fps":30,"dur":1,"audioFx":[__MASTER__],"layers":[{"id":"root","type":"audio","from":0.1,"dur":0.85,"on":true,"audioFx":[__CLIP__],"d":{"asset":"s","gain":{"v":0.25,"kf":[{"t":0,"v":0.25,"i":"a"},{"t":0.4,"v":0.9,"i":"b"}],"expr":null},"trim":0.05,"fadeIn":0.14,"fadeOut":0.2}},{"id":"P1","type":"precomp","from":0,"dur":1,"on":true,"d":{"comp":"X","audioGain":0.75,"trim":0}}],"comps":{"X":{"id":"X","fps":30,"dur":1,"audioGain":0.7,"layers":[{"id":"nested","type":"audio","from":0,"dur":1,"on":true,"audioFx":[__NESTED__],"d":{"asset":"s","gain":0.35,"trim":0.1,"speed":{"v":1.2,"kf":[],"expr":null},"fadeIn":0.08,"fadeOut":0.1}}]}}}"#
+            .replace("__MASTER__", &master)
+            .replace("__CLIP__", &clip)
+            .replace("__NESTED__", &nested);
+        let (exported, played) = export_and_playback(&f, &json, 2);
+        assert_eq!(exported.len(), 96_000);
+        assert_eq!(bits(&exported), bits(&played), "export equals playback");
+        let plain = json.replace(&clip, "").replace(&master, "").replace(&nested, "");
+        let (dry, _) = export_and_playback(&f, &plain, 2);
+        assert_ne!(bits(&exported), bits(&dry), "the effects are heard");
     }
 
     #[test]

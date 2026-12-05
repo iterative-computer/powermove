@@ -6,7 +6,11 @@
 //! inset only when what plays inside it moves on its own, apart from the
 //! picture just outside it (w258: in a still selfie shot every edge of the
 //! room is steady, and a plant pot was taken for an inset that squeezed the
-//! captions to 39 px). Captions keep clear of what this finds.
+//! captions to 39 px; w260: on a real hand-held selfie a shed and its plant
+//! pot were still taken, because the camera's own shake and the speaker
+//! beside it read as "moving"). It plays video of its own when, on every side
+//! seen, the picture just inside and just outside do not move as one
+//! picture. Captions keep clear of what this finds.
 
 /// An edge counts at a pixel when the brightness steps by this much.
 const STEP: i32 = 22;
@@ -17,6 +21,11 @@ const FEWEST_FRAMES: usize = 4;
 /// A mean luma step per frame under this is a still picture (the codec's
 /// own flicker).
 const STILL: f64 = 2.;
+/// A strip's mean luma step, past the best shift, over this is new picture,
+/// not the same one moved.
+const NEW: f64 = 16.;
+/// …and under this it held (the codec's flicker, a breath of light).
+const HOLDS: f64 = 3.;
 
 /// Insets across `frames` (RGBA8, all the same size): `[x0, y0, x1, y1]` as
 /// fractions of the frame, largest first, at most two.
@@ -130,76 +139,210 @@ pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
         let key = |r: &([usize; 4], f64)| ((r.1 * 100.).round() as i64, (r.0[2] - r.0[0]) * (r.0[3] - r.0[1]));
         key(b).cmp(&key(a))
     });
-    // How much the picture changes from frame to frame (mean luma step)
-    // over a region, per consecutive pair.
-    let luma = |pixels: &Vec<u8>, x: usize, y: usize| {
-        let i = (y * w + x) * 4;
-        (pixels[i] as i32 * 77 + pixels[i + 1] as i32 * 150 + pixels[i + 2] as i32 * 29) >> 8
-    };
-    let change = |inside: &dyn Fn(usize, usize) -> bool, x0: usize, y0: usize, x1: usize, y1: usize| -> Vec<f64> {
-        frames
-            .windows(2)
-            .map(|pair| {
-                let (mut sum, mut n) = (0i64, 0i64);
-                for y in (y0..=y1).step_by(2) {
-                    for x in (x0..=x1).step_by(2) {
-                        if inside(x, y) {
-                            sum += i64::from((luma(pair[1], x, y) - luma(pair[0], x, y)).abs());
-                            n += 1;
+    // Each frame's luma, once.
+    let planes: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|p| {
+            (0..w * h)
+                .map(|i| {
+                    ((p[i * 4] as u32 * 77 + p[i * 4 + 1] as u32 * 150 + p[i * 4 + 2] as u32 * 29)
+                        >> 8) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let reach = (w.min(h) / 96).max(2) as i32;
+    // The mean luma step over a strip `[x0, y0, x1, y1)` from one frame to
+    // the next with the next moved by `s`, for every `s` within reach.
+    // Candidates share their sides' strips: each read once.
+    let memo: std::cell::RefCell<
+        std::collections::HashMap<(usize, [usize; 4]), std::rc::Rc<Vec<f64>>>,
+    > = Default::default();
+    let steps_of = |a: &[u8], b: &[u8], r: [usize; 4]| -> Vec<f64> {
+        let mut out = vec![];
+        for sy in -reach..=reach {
+            for sx in -reach..=reach {
+                let (mut sum, mut n) = (0u64, 0u64);
+                for y in r[1]..r[3] {
+                    let by = y as i32 + sy;
+                    if by < 0 || by >= h as i32 {
+                        continue;
+                    }
+                    for x in r[0]..r[2] {
+                        let bx = x as i32 + sx;
+                        if bx < 0 || bx >= w as i32 {
+                            continue;
                         }
+                        sum += u64::from(a[y * w + x].abs_diff(b[by as usize * w + bx as usize]));
+                        n += 1;
                     }
                 }
-                if n == 0 { 0. } else { sum as f64 / n as f64 }
-            })
-            .collect()
+                out.push(if n == 0 {
+                    f64::MAX
+                } else {
+                    sum as f64 / n as f64
+                });
+            }
+        }
+        out
     };
-    // Its own video: on every side that isn't the frame's edge, the edge
-    // holds while the picture beside it moves (an overlay over moving
-    // footage), or what plays inside moves while the picture beside it
-    // holds (a call over a still room). A still object in a still room, or
-    // beside a moving speaker on one side only, is no inset: nothing shows
-    // it plays video of its own.
+    let steps = |pair: usize, r: [usize; 4]| -> std::rc::Rc<Vec<f64>> {
+        if let Some(v) = memo.borrow().get(&(pair, r)) {
+            return v.clone();
+        }
+        let v = std::rc::Rc::new(steps_of(&planes[pair], &planes[pair + 1], r));
+        memo.borrow_mut().insert((pair, r), v.clone());
+        v
+    };
+    let zero = ((2 * reach + 1) * reach + reach) as usize;
+    // Whether a side's straight edge is there in one frame: one line
+    // (within reach of where the steady edges put it, the same line all
+    // along) with a step along at least half of it. A cut to another shot
+    // has none. Read once per frame and line.
+    let seen_at: std::cell::RefCell<
+        std::collections::HashMap<(usize, (bool, usize, usize, usize)), bool>,
+    > = Default::default();
+    let present = |f: usize, line: (bool, usize, usize, usize)| -> bool {
+        if let Some(v) = seen_at.borrow().get(&(f, line)) {
+            return *v;
+        }
+        let (vertical, at, from, to) = line;
+        let l = &planes[f];
+        let px = |x: usize, y: usize| i32::from(l[y * w + x]);
+        let to = to.min(if vertical { h - 1 } else { w - 1 });
+        let n = (to - from + 1) as f64;
+        let cover = |a: usize| {
+            (from..=to)
+                .filter(|&t| {
+                    if vertical {
+                        a >= 1 && a + 1 < w && (px(a + 1, t) - px(a - 1, t)).abs() >= STEP
+                    } else {
+                        a >= 1 && a + 1 < h && (px(t, a + 1) - px(t, a - 1)).abs() >= STEP
+                    }
+                })
+                .count() as f64
+                / n
+        };
+        let r = reach as usize;
+        let best = (at.saturating_sub(r)..=at + r)
+            .map(cover)
+            .fold(0., f64::max);
+        // …and it stands out from the lines beside it: busy texture (a
+        // patterned dress under subtitles, w260) steps on every line alike.
+        let beside: Vec<f64> = [
+            at.checked_sub(r + 3),
+            at.checked_sub(r + 2),
+            Some(at + r + 2),
+            Some(at + r + 3),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&a| a >= 1 && a + 1 < if vertical { w } else { h })
+        .map(cover)
+        .collect();
+        let around = if beside.is_empty() {
+            0.
+        } else {
+            beside.iter().sum::<f64>() / beside.len() as f64
+        };
+        let v = best >= 0.5 && best >= around + 0.2;
+        seen_at.borrow_mut().insert((f, line), v);
+        v
+    };
+    // Its own video (w260): on every side of it that isn't the frame's edge,
+    // what plays just inside and just outside do not move as one picture.
+    // Between two frames, one picture (a still room, a hand-held shot, a
+    // speaker beside a pot) is matched on both sides by one shift; an inset
+    // is not: its picture shifts apart from the one around it, or changes on
+    // its own while that holds still, or both change past any shift while
+    // its edge holds where it was. A speaker moving beside a still object
+    // shows on one side only, never all round.
     let own_video = |r: &[usize; 4]| {
         let [x0, y0, x1, y1] = *r;
-        let pad = ((x1 - x0).min(y1 - y0) / 10).max(3);
+        let pad = 2usize;
         let ring = ((x1 - x0).min(y1 - y0) / 6).max(4);
-        let (ix0, iy0, ix1, iy1) = (x0 + pad, y0 + pad, x1.saturating_sub(pad), y1.saturating_sub(pad));
-        if ix1 <= ix0 || iy1 <= iy0 {
+        if x1 - x0 < 2 * (pad + ring) || y1 - y0 < 2 * (pad + ring) {
             return false;
         }
-        let inner = change(&|_, _| true, ix0, iy0, ix1, iy1);
-        // The band just outside each side, where the frame has one.
-        let mut sides = vec![];
-        if x0 >= ring {
-            sides.push(change(&|_, _| true, x0 - ring, y0, x0 - 1, y1));
+        // (inside, outside) strips along each side with room beyond it, and
+        // the side's line (vertical, at, from, to).
+        let mut sides: Vec<([usize; 4], [usize; 4], (bool, usize, usize, usize))> = vec![];
+        if x0 >= ring + pad {
+            sides.push((
+                [x0 + pad, y0, x0 + pad + ring, y1],
+                [x0 - pad - ring, y0, x0 - pad, y1],
+                (true, x0, y0, y1),
+            ));
         }
-        if x1 + ring < w {
-            sides.push(change(&|_, _| true, x1 + 1, y0, x1 + ring, y1));
+        if x1 + pad + ring < w {
+            sides.push((
+                [x1 - pad - ring, y0, x1 - pad, y1],
+                [x1 + pad, y0, x1 + pad + ring, y1],
+                (true, x1, y0, y1),
+            ));
         }
-        if y0 >= ring {
-            sides.push(change(&|_, _| true, x0, y0 - ring, x1, y0 - 1));
+        if y0 >= ring + pad {
+            sides.push((
+                [x0, y0 + pad, x1, y0 + pad + ring],
+                [x0, y0 - pad - ring, x1, y0 - pad],
+                (false, y0, x0, x1),
+            ));
         }
-        if y1 + ring < h {
-            sides.push(change(&|_, _| true, x0, y1 + 1, x1, y1 + ring));
+        if y1 + pad + ring < h {
+            sides.push((
+                [x0, y1 - pad - ring, x1, y1 - pad],
+                [x0, y1 + pad, x1, y1 + pad + ring],
+                (false, y1, x0, x1),
+            ));
         }
-        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
-        let mi = mean(&inner);
-        // A side shows an overlay's edge when the picture beside it moves
-        // while the edge holds (the edge is steady by now), or when what
-        // plays inside moves and the picture beside it holds still.
-        let apart = |outer: &[f64]| {
-            let mo = mean(outer);
-            mo >= STILL || (mi >= STILL && mi >= 2. * mo)
-        };
-        sides.len() >= 2 && sides.iter().all(|side| apart(side))
+        // Every side: its edge there in most pairs of frames (it persists),
+        // and across those the two sides apart in most.
+        let pairs = planes.len() - 1;
+        sides.len() >= 2
+            && sides.iter().all(|(inner, outer, line)| {
+                let seen: Vec<usize> = (0..pairs)
+                    .filter(|&k| present(k, *line) && present(k + 1, *line))
+                    .collect();
+                if 2 * seen.len() < pairs {
+                    return false;
+                }
+                let apart = seen
+                    .iter()
+                    .filter(|&&k| {
+                        let (si, so) = (steps(k, *inner), steps(k, *outer));
+                        // Both sides holding still is one still picture.
+                        if si[zero].max(so[zero]) < STILL {
+                            return false;
+                        }
+                        // One shift doesn't match both sides as well as each
+                        // its own (they move apart); or each changed past any
+                        // shift (a new picture on both sides of an edge that
+                        // held); or one changed while the other all but held.
+                        let best = |v: &[f64]| v.iter().copied().fold(f64::MAX, f64::min);
+                        let (bi, bo) = (best(&si), best(&so));
+                        let joint = si
+                            .iter()
+                            .zip(so.iter())
+                            .map(|(a, b)| (a + b) / 2.)
+                            .fold(f64::MAX, f64::min);
+                        let sep = (bi + bo) / 2.;
+                        let (more, less) = (bi.max(bo), bi.min(bo).max(HOLDS));
+                        joint > sep + (0.15 * sep).max(0.5)
+                            || (bi > NEW && bo > NEW)
+                            || (more > NEW / 2. && more > 2.5 * less)
+                    })
+                    .count();
+                2 * apart > seen.len()
+            })
     };
-    found.retain(|(r, _)| own_video(r));
+    // Best first, the ones overlapping one kept passed over before the
+    // (costlier) read of what plays in them.
     let mut kept: Vec<[usize; 4]> = vec![];
     for (r, _) in found {
         let overlaps = kept
             .iter()
             .any(|k| r[0] < k[2] && k[0] < r[2] && r[1] < k[3] && k[1] < r[3]);
-        if !overlaps {
+        if !overlaps && own_video(&r) {
             kept.push(r);
         }
         if kept.len() == 2 {
@@ -216,114 +359,89 @@ pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
 mod tests {
     use super::*;
 
-    /// Frames of moving noise-like texture, `inset` (fractions) drawn on
-    /// each as a block of its own changing picture with a hard edge.
-    fn frames(inset: Option<[f64; 4]>, n: usize) -> Vec<(Vec<u8>, u32, u32)> {
-        let (w, h) = (96usize, 170usize);
-        (0..n)
-            .map(|f| {
-                let mut p = vec![0u8; w * h * 4];
-                let mut seed = 977u32.wrapping_mul(f as u32 + 1);
-                for y in 0..h {
-                    for x in 0..w {
-                        // A walking camera: soft texture that moves each frame.
-                        let v = (((x + f * 7) / 5 + (y + f * 3) / 7) % 2) as u8 * 60 + 70;
-                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                        let noise = (seed >> 27) as u8;
-                        let mut c = v + noise;
-                        if let Some([x0, y0, x1, y1]) = inset {
-                            let inside = x as f64 >= x0 * w as f64
-                                && (x as f64) < x1 * w as f64
-                                && y as f64 >= y0 * h as f64
-                                && (y as f64) < y1 * h as f64;
-                            if inside {
-                                // A face in the call: bright, changing too.
-                                c = 200 + ((x + y + f * 5) % 9) as u8 * 4;
-                            }
-                        }
-                        let i = (y * w + x) * 4;
-                        p[i..i + 4].copy_from_slice(&[c, c, c, 255]);
-                    }
-                }
-                (p, w as u32, h as u32)
+    /// Eight frames of a real-footage set: the repo's public ones by name,
+    /// or a folder of private ones (private clips stay out of the repo).
+    fn real(dir: &std::path::Path) -> Vec<(Vec<u8>, u32, u32)> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "jpg"))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|p| {
+                let image = image::open(p).unwrap().to_rgba8();
+                let (w, h) = image.dimensions();
+                (image.into_raw(), w, h)
             })
             .collect()
     }
+    fn public(set: &str) -> Vec<(Vec<u8>, u32, u32)> {
+        real(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/real-footage")
+                .join(set),
+        )
+    }
+    fn near(found: &[f64; 4], want: [f64; 4], by: f64) -> bool {
+        found.iter().zip(want).all(|(a, b)| (a - b).abs() <= by)
+    }
 
+    /// A real call laid over real footage is found where it sits: one with
+    /// its own cuts over a still studio, one still over a film that cuts
+    /// and moves around it.
     #[test]
-    fn a_call_inset_in_the_lower_right_is_found() {
-        let inset = [0.66, 0.68, 0.97, 0.96];
-        let found = detect(&frames(Some(inset), 8));
+    fn a_real_inset_is_found_where_it_sits() {
+        let found = detect(&public("inset-cuts"));
         assert_eq!(found.len(), 1, "{found:?}");
-        for (a, b) in found[0].iter().zip(inset) {
-            assert!((a - b).abs() < 0.04, "{found:?} vs {inset:?}");
+        // Laid at 1300–1860 × 685–1000 of 1920×1080; its right side is
+        // within reach of the frame's edge.
+        assert!(
+            near(&found[0], [0.677, 0.634, 0.969, 0.926], 0.035),
+            "{found:?}"
+        );
+        let found = detect(&public("inset-still"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        // Laid at 60–700 × 60–420: its top is 16 px from the frame's.
+        assert!(
+            near(&found[0], [0.031, 0.056, 0.365, 0.389], 0.06),
+            "{found:?}"
+        );
+    }
+
+    /// Real footage with no inset has none (w260): a hand-held space
+    /// station interview with a suit beside the speaker, a still webcam
+    /// room with a framed picture and a cut to a title card, and an
+    /// interview with burnt-in subtitles (text, kept clear of as text).
+    #[test]
+    fn real_footage_without_an_inset_has_none() {
+        for set in ["none-station", "none-wall-photo", "none-subtitles"] {
+            assert_eq!(detect(&public(set)), Vec::<[f64; 4]>::new(), "{set}");
         }
     }
 
+    /// Private clips, when their frames are on this machine
+    /// (`PM_PRIVATE_FRAMES`, folders `selfie-deck` and `inset-overlay`): a selfie on
+    /// a roof deck has none (a shed and a plant pot were taken for one), a
+    /// walking street piece with a call at the lower right has it.
     #[test]
-    fn an_inset_on_the_frames_bottom_edge_is_found() {
-        let inset = [0.6, 0.7, 0.95, 1.0];
-        let found = detect(&frames(Some(inset), 8));
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!((found[0][1] - 0.7).abs() < 0.04, "{found:?}");
-        assert!(found[0][3] > 0.97, "{found:?}");
-    }
-
-    #[test]
-    fn an_inset_flush_with_the_frames_side_is_found() {
-        let found = detect(&frames(Some([0.0, 0.1, 0.4, 0.35]), 8));
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0][0] < 0.03 && (found[0][2] - 0.4).abs() < 0.04, "{found:?}");
-    }
-
-    /// A still selfie room (nothing moves but the speaker in the middle)
-    /// with a hard-edged plant pot by the wall: steady edges all round, but
-    /// nothing of its own plays inside it, so it is no inset. A call inset
-    /// over the same still room is one.
-    #[test]
-    fn a_still_object_in_a_still_room_is_no_inset_and_a_call_over_it_is() {
-        let (w, h) = (96usize, 170usize);
-        let room = |pot: bool, call: bool, n: usize| -> Vec<(Vec<u8>, u32, u32)> {
-            (0..n)
-                .map(|f| {
-                    let mut p = vec![0u8; w * h * 4];
-                    for y in 0..h {
-                        for x in 0..w {
-                            // The wall: a still, soft gradient.
-                            let mut c = (60 + y / 4 + x / 8) as u8;
-                            // The speaker: a soft shape that sways, so no
-                            // edge of it stays put.
-                            let (cx, cy) = (40. + (f as f64 * 1.3).sin() * 5., 80. + (f as f64 * 0.9).cos() * 4.);
-                            let (dx, dy) = ((x as f64 - cx) / 16., (y as f64 - cy) / 34.);
-                            if dx * dx + dy * dy < 1. {
-                                c = 150 + ((x + y + f * 3) % 7) as u8 * 6;
-                            }
-                            // The pot, lower right: a hard-edged still block.
-                            if pot && (70..90).contains(&x) && (128..160).contains(&y) {
-                                c = 220;
-                            }
-                            // A call: a block of its own changing picture.
-                            if call && (68..92).contains(&x) && (8..48).contains(&y) {
-                                c = 120 + ((x * 3 + y + f * 11) % 13) as u8 * 9;
-                            }
-                            let i = (y * w + x) * 4;
-                            p[i..i + 4].copy_from_slice(&[c, c, c, 255]);
-                        }
-                    }
-                    (p, w as u32, h as u32)
-                })
-                .collect()
+    fn private_clips_read_right() {
+        let Some(root) = std::env::var_os("PM_PRIVATE_FRAMES").map(std::path::PathBuf::from) else {
+            eprintln!("PM_PRIVATE_FRAMES unset: private clips are not checked");
+            return;
         };
-        assert!(detect(&room(true, false, 8)).is_empty(), "{:?}", detect(&room(true, false, 8)));
-        let found = detect(&room(true, true, 8));
+        assert_eq!(
+            detect(&real(&root.join("selfie-deck"))),
+            Vec::<[f64; 4]>::new()
+        );
+        let found = detect(&real(&root.join("inset-overlay")));
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0][1] < 0.1 && found[0][0] > 0.6, "the call, not the pot: {found:?}");
+        assert!(near(&found[0], [0.64, 0.67, 0.944, 1.0], 0.03), "{found:?}");
     }
 
     #[test]
-    fn moving_footage_alone_has_no_inset() {
-        assert!(detect(&frames(None, 8)).is_empty());
-        // Too few frames to tell.
-        assert!(detect(&frames(Some([0.6, 0.6, 0.9, 0.9]), 2)).is_empty());
+    fn too_few_frames_tell_nothing() {
+        assert!(detect(&public("inset-cuts")[..3]).is_empty());
     }
 }

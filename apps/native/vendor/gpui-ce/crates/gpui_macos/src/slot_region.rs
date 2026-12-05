@@ -7,7 +7,7 @@
 //! slots (or of its nested regions' slots) is placed.
 use gpui::SlotRegionGeometry;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSResponder, NSView, NSWindowOrderingMode};
+use objc2_app_kit::{NSResponder, NSView};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use std::{
     cell::RefCell,
@@ -207,15 +207,10 @@ pub(crate) fn reparent(
 }
 
 /// Adds `view` to `parent`, above GPUI's view when `above` is it.
+/// Inside AppKit's display pass it joins after the pass
+/// (P-NO-HIERARCHY-IN-DISPLAY).
 fn adopt(parent: &NSView, view: &NSView, above: Option<&NSView>) {
-    match above {
-        Some(gpui) => parent.addSubview_positioned_relativeTo(
-            view,
-            NSWindowOrderingMode::Above,
-            Some(gpui),
-        ),
-        None => parent.addSubview(view),
-    }
+    crate::hierarchy::add(parent, view, above);
 }
 
 /// Whether the window's first responder is `view` or inside it (a field's
@@ -403,7 +398,7 @@ pub(crate) fn finish(view: usize) -> bool {
             if targets.contains_key(id) {
                 return true;
             }
-            container.clip.removeFromSuperview();
+            crate::hierarchy::remove(&container.clip);
             false
         });
         moved

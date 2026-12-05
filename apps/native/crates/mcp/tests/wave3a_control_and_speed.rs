@@ -32,6 +32,7 @@ impl ExportChild for SlowExportChild {
             codec: None,
             seconds: None,
             captions: None,
+            verified: None,
         })
     }
 }

@@ -5,7 +5,7 @@ fn main() {
     let commit = std::env::var("PM_BUILD_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=PM_BUILD_COMMIT={commit}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg=-mmacosx-version-min=14.0");
+        println!("cargo:rustc-link-arg=-mmacosx-version-min=26.0");
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
         // Link arguments on pm-studio itself do not propagate through every
         // intermediate Rust crate to this executable. Keep an explicit dev

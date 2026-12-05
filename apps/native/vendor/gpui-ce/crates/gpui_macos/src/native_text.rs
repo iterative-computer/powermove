@@ -756,7 +756,7 @@ impl NativeTextSlot {
         }
         if !on {
             if let Some(stepper) = state.stepper.borrow_mut().take() {
-                stepper.removeFromSuperview();
+                crate::hierarchy::remove(&stepper);
             }
             return;
         }
@@ -775,7 +775,7 @@ impl NativeTextSlot {
             stepper.setTarget(Some(&self._delegate));
             stepper.setAction(Some(objc2::sel!(stepped:)));
         }
-        state.wrapper.addSubview(&stepper);
+        crate::hierarchy::add(&state.wrapper, &stepper, None);
         *state.stepper.borrow_mut() = Some(stepper);
     }
     pub fn set_label(&self, label: &str) {unsafe {let _: ()=msg_send![&*self.state.wrapper, setAccessibilityLabel: &*NSString::from_str(label)];}}
@@ -1076,18 +1076,12 @@ impl NativeTextSlot {
                 // top edge until the next paint places it.
                 let top = objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin;
                 state.wrapper.setAutoresizingMask(top);
-                content.addSubview_positioned_relativeTo(
-                    &state.wrapper,
-                    NSWindowOrderingMode::Above,
-                    None,
-                );
+                // A field made by a paint inside AppKit's display pass joins
+                // after it (P-NO-HIERARCHY-IN-DISPLAY, GitHub #272).
+                crate::hierarchy::add(&content, &state.wrapper, None);
                 if let Some((host, _)) = &state.caret {
                     host.setAutoresizingMask(top);
-                    content.addSubview_positioned_relativeTo(
-                        host,
-                        NSWindowOrderingMode::Above,
-                        Some(&state.wrapper),
-                    );
+                    crate::hierarchy::add(&content, host, Some(&state.wrapper));
                 }
             }
             SLOTS.with(|slots| {
@@ -1442,9 +1436,9 @@ impl Drop for NativeTextSlot {
                 w.makeFirstResponder(Some(&self.state.gpui));
             }
         }
-        self.state.wrapper.removeFromSuperview();
+        crate::hierarchy::remove(&self.state.wrapper);
         if let Some((host, _)) = &self.state.caret {
-            host.removeFromSuperview();
+            crate::hierarchy::remove(host);
         }
         crate::composition_accessibility::changed(Retained::as_ptr(&self.state.gpui) as usize);
         let v = unsafe {
