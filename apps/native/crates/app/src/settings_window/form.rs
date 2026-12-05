@@ -823,6 +823,101 @@ fn flexible_space(mtm: objc2::MainThreadMarker) -> Retained<NSView> {
     space
 }
 
+fn extension_badge_colors(category: &str) -> (u32, u32) {
+    match category {
+        "Effects" => (0x1f92d3, 0xbde3f8),
+        "Panels" => (0x5b6268, 0xd4d8dc),
+        "Tools" => (0x9a7b12, 0xeee0a8),
+        "Built-in Forks" => (0x1c8a60, 0xb6e0c8),
+        "Transitions" => (0x5c8a2a, 0xd0e4a8),
+        "Themes" => (0xb0339d, 0xefc3e6),
+        "Commands" => (0x2f4558, 0xc2d0dc),
+        "Layers" => (0xc23a18, 0xf8c8b8),
+        _ => (0x5b6268, 0xd4d8dc),
+    }
+}
+
+fn ns_rgb(hex: u32) -> Retained<NSColor> {
+    let r = ((hex >> 16) & 0xff) as f64 / 255.;
+    let g = ((hex >> 8) & 0xff) as f64 / 255.;
+    let b = (hex & 0xff) as f64 / 255.;
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.)
+}
+
+fn extension_badge_container(
+    mtm: objc2::MainThreadMarker,
+    letter: &str,
+    category: &str,
+    hero: bool,
+    body: &NSView,
+    inset: f64,
+) -> Retained<NSView> {
+    let (bg, fg) = extension_badge_colors(category);
+    let side = if hero { 32. } else { agent_app_icons::size() };
+    let radius = if hero {
+        pm_shell::scale()
+            .radius
+            .nested(st().group_radius, st().row_inset) as f64
+    } else {
+        4.
+    };
+    let gap = pm_shell::scale().settings.app_icon_gap as f64;
+
+    let container = NSView::new(mtm);
+    container.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let tile = NSBox::new(mtm);
+    tile.setBoxType(NSBoxType::Custom);
+    tile.setTitlePosition(NSTitlePosition::NoTitle);
+    tile.setContentViewMargins(NSSize::ZERO);
+    tile.setBorderWidth(0.);
+    tile.setCornerRadius(radius);
+    tile.setFillColor(&ns_rgb(bg));
+    tile.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let label = NSTextField::labelWithString(&NSString::from_str(letter), mtm);
+    label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    label.setAlignment(NSTextAlignment::Center);
+    label.setFont(Some(&font(
+        if hero { 14. } else { 10. },
+        if hero {
+            st().header_weight
+        } else {
+            st().heading_weight
+        },
+    )));
+    label.setTextColor(Some(&ns_rgb(fg)));
+    label.setAccessibilityElement(false);
+
+    let content = tile.contentView().expect("NSBox has a content view");
+    content.addSubview(&label);
+    container.addSubview(&tile);
+    container.addSubview(body);
+    constraints(&[
+        label
+            .centerXAnchor()
+            .constraintEqualToAnchor(&content.centerXAnchor()),
+        label
+            .centerYAnchor()
+            .constraintEqualToAnchor(&content.centerYAnchor()),
+        tile.leadingAnchor()
+            .constraintEqualToAnchor_constant(&container.leadingAnchor(), inset),
+        tile.widthAnchor().constraintEqualToConstant(side),
+        tile.heightAnchor().constraintEqualToConstant(side),
+        tile.centerYAnchor()
+            .constraintEqualToAnchor(&container.centerYAnchor()),
+        body.leadingAnchor()
+            .constraintEqualToAnchor_constant(&container.leadingAnchor(), side + gap),
+        body.trailingAnchor()
+            .constraintEqualToAnchor(&container.trailingAnchor()),
+        body.topAnchor()
+            .constraintEqualToAnchor(&container.topAnchor()),
+        body.bottomAnchor()
+            .constraintEqualToAnchor(&container.bottomAnchor()),
+    ]);
+    container
+}
+
 struct Row {
     body: Pile,
     line: Pile,
@@ -831,7 +926,7 @@ struct Row {
     title_line: Pile,
     title_space: Retained<NSView>,
     space: Retained<NSView>,
-    app: Option<agent_app_icons::LeadingIcon>,
+    leading_container: Option<Retained<NSView>>,
     app_copy: Option<Pile>,
 }
 
@@ -839,9 +934,17 @@ impl Row {
     fn new(
         mtm: objc2::MainThreadMarker,
         agent_app: Option<&str>,
+        extension_badge: Option<(&str, &str, bool)>,
         app_icon: agent_app_icons::AppIcon,
     ) -> Self {
-        let (padding, gap, line_height) = if agent_app.is_some() {
+        let (padding, gap, line_height) = if let Some((_, _, hero)) = extension_badge {
+            let space = pm_shell::scale().space;
+            if hero {
+                (row_inset(), space.md as f64, 32.)
+            } else {
+                (space.sm as f64, space.md as f64, 32.)
+            }
+        } else if agent_app.is_some() {
             // AppKit's button alignment rect excludes part of its frame.
             // Leave room for that inset so the text clears the button by 12 pt.
             let space = pm_shell::scale().space;
@@ -866,9 +969,22 @@ impl Row {
             .heightAnchor()
             .constraintGreaterThanOrEqualToConstant(line_height)
             .setActive(true);
-        let app = agent_app.map(|id| {
-            agent_app_icons::LeadingIcon::new(mtm, id, app_icon, &body.stack, row_inset())
-        });
+        let leading_container = if let Some((letter, category, hero)) = extension_badge {
+            Some(extension_badge_container(
+                mtm,
+                letter,
+                category,
+                hero,
+                &body.stack,
+                row_inset(),
+            ))
+        } else {
+            agent_app.map(|id| {
+                agent_app_icons::LeadingIcon::new(mtm, id, app_icon, &body.stack, row_inset())
+                    .container
+            })
+        };
+        let has_leading_copy = leading_container.is_some();
         let title_line = Pile::new(mtm, true, space().xs as f64, 0., 0.);
         // The title truncates before the row's controls give way (a stack
         // view refuses to clip by default and would widen the window).
@@ -890,15 +1006,15 @@ impl Row {
             title_line,
             title_space: flexible_space(mtm),
             space: flexible_space(mtm),
-            app,
-            app_copy: agent_app.map(|_| Pile::new(mtm, false, space().hair as f64, 0., 0.)),
+            leading_container,
+            app_copy: has_leading_copy.then(|| Pile::new(mtm, false, space().hair as f64, 0., 0.)),
         }
     }
 
     fn view(&self) -> &NSView {
-        self.app
-            .as_ref()
-            .map_or(&self.body.stack, |app| &app.container)
+        self.leading_container
+            .as_deref()
+            .unwrap_or(&self.body.stack)
     }
 
     fn set(
@@ -929,6 +1045,11 @@ impl Row {
                             NSLayoutConstraintOrientation::Horizontal,
                         );
                     }
+                } else {
+                    view.setContentHuggingPriority_forOrientation(
+                        NSLayoutPriorityDefaultHigh,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
                 }
             }
             views.extend(trailing);
@@ -971,6 +1092,7 @@ struct VirtualList {
     height: Retained<NSLayoutConstraint>,
     observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     count: Rc<std::cell::Cell<usize>>,
+    row_height: Rc<std::cell::Cell<f64>>,
     anchor: Option<(String, usize)>,
 }
 
@@ -1005,6 +1127,8 @@ impl VirtualList {
         let weak = objc2::rc::Weak::from(&*clip);
         let count = Rc::new(std::cell::Cell::new(0));
         let rows_count = count.clone();
+        let row_height = Rc::new(std::cell::Cell::new(list_row_height()));
+        let rows_height = row_height.clone();
         let sent = std::cell::Cell::new(None);
         let notify = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
             // Bounds notifications of this main-thread clip view run synchronously.
@@ -1014,7 +1138,7 @@ impl VirtualList {
                 return;
             }
             let bounds = clip.bounds();
-            let row = (bounds.origin.y.max(0.) / list_row_height()) as usize;
+            let row = (bounds.origin.y.max(0.) / rows_height.get()) as usize;
             let end = (row + LIST_ROWS).min(count);
             let range = (row.min(end), end);
             if sent.replace(Some(range)) != Some(range) {
@@ -1037,6 +1161,7 @@ impl VirtualList {
             height,
             observer,
             count,
+            row_height,
             anchor: None,
         }
     }
@@ -1044,18 +1169,22 @@ impl VirtualList {
     fn update(&mut self, node: &Node, surface: &Surface, views: Vec<Retained<NSView>>) {
         let count = node.props.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         self.count.set(count);
+        let step = metadata(node)["rowHeight"]
+            .as_f64()
+            .filter(|h| *h > 0.)
+            .map(|h| h + 1.)
+            .unwrap_or_else(list_row_height);
+        self.row_height.set(step);
         let start = node
             .props
             .get("range")
             .and_then(|v| v[0].as_u64())
             .unwrap_or(0) as usize;
         self.height
-            .setConstant(count.min(LIST_ROWS) as f64 * list_row_height() - 1.);
+            .setConstant((count.min(LIST_ROWS) as f64 * step - 1.).max(0.));
         let after = count.saturating_sub(start + views.len());
-        self.before_height
-            .setConstant(start as f64 * list_row_height());
-        self.after_height
-            .setConstant(after as f64 * list_row_height());
+        self.before_height.setConstant(start as f64 * step);
+        self.after_height.setConstant(after as f64 * step);
         self.scroll.setHasVerticalScroller(count > LIST_ROWS);
         self.rows.set(views);
 
@@ -1074,10 +1203,7 @@ impl VirtualList {
             (Some((old_id, old_index)), Some((new_id, new_index)))
                 if old_id == new_id && old_index != new_index =>
             {
-                Some(
-                    clip.bounds().origin.y
-                        + (*new_index as f64 - *old_index as f64) * list_row_height(),
-                )
+                Some(clip.bounds().origin.y + (*new_index as f64 - *old_index as f64) * step)
             }
             (Some(_), None) => Some(0.),
             _ => None,
@@ -1115,20 +1241,26 @@ impl DisclosureRow {
         container.setTranslatesAutoresizingMaskIntoConstraints(false);
         container
             .heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(row_height())
+            .constraintGreaterThanOrEqualToConstant(40.)
             .setActive(true);
 
         let line = Pile::new(mtm, true, space().md as f64, row_inset(), row_padding());
 
+        let icon_tile = SettingsCard::new(mtm, 4.);
         let icon = NSImageView::new(mtm);
         icon.setTranslatesAutoresizingMaskIntoConstraints(false);
         icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        icon_tile.addSubview(&icon);
         constraints(&[
-            icon.widthAnchor()
-                .constraintEqualToConstant(text_size().base as f64),
-            icon.heightAnchor()
-                .constraintEqualToConstant(text_size().base as f64),
+            icon_tile.widthAnchor().constraintEqualToConstant(20.),
+            icon_tile.heightAnchor().constraintEqualToConstant(20.),
+            icon.widthAnchor().constraintEqualToConstant(11.),
+            icon.heightAnchor().constraintEqualToConstant(11.),
+            icon.centerXAnchor()
+                .constraintEqualToAnchor(&icon_tile.centerXAnchor()),
+            icon.centerYAnchor()
+                .constraintEqualToAnchor(&icon_tile.centerYAnchor()),
         ]);
 
         let title = NSTextField::labelWithString(&NSString::from_str(""), mtm);
@@ -1162,7 +1294,7 @@ impl DisclosureRow {
         ]);
 
         line.set(&[
-            (icon.as_ref() as &NSView).retain(),
+            Retained::into_super(icon_tile),
             (title.as_ref() as &NSView).retain(),
             flexible_space(mtm),
             (attention.as_ref() as &NSView).retain(),
@@ -1293,7 +1425,13 @@ impl DisclosureRow {
 enum Widget {
     Pile(Pile),
     Group(Group),
-    Header(Pile, Retained<NSView>, usize),
+    Header {
+        body: Pile,
+        line: Pile,
+        space: Retained<NSView>,
+        leading: usize,
+        always_trail: bool,
+    },
     Row(Row),
     DisclosureRow(DisclosureRow),
     Virtual(VirtualList),
@@ -1306,6 +1444,7 @@ enum Widget {
     Path(Retained<NSPathControl>),
     Progress(Retained<NSProgressIndicator>),
     Image {
+        container: Retained<NSView>,
         view: Retained<NSImageView>,
         resource: Rc<std::cell::RefCell<Option<String>>>,
     },
@@ -1328,7 +1467,8 @@ enum Widget {
 impl Widget {
     fn view(&self) -> &NSView {
         match self {
-            Self::Pile(value) | Self::Header(value, ..) => &value.stack,
+            Self::Pile(value) => &value.stack,
+            Self::Header { body, .. } => &body.stack,
             Self::Group(value) => &value.box_view,
             Self::Row(value) => value.view(),
             Self::DisclosureRow(value) => &value.container,
@@ -1338,7 +1478,7 @@ impl Widget {
             Self::Label(value) => value,
             Self::Path(value) => value,
             Self::Progress(value) => value,
-            Self::Image { view, .. } => view,
+            Self::Image { container, .. } => container,
             Self::Secure(value) => value,
             Self::Help(value) => value,
             Self::Picker(value) => &value.stack,
@@ -1424,24 +1564,34 @@ impl Render<'_, '_> {
                         // A visual picker runs the card's width under the title.
                         _ if has_picker(self.surface, child) => footers.extend(self.node(child.id)),
                         "nameButton" => leading = self.node(child.id),
-                        "error" | "meter" | "chart" => footers.extend(self.node(child.id)),
+                        "error" | "meter" | "chart" | "secondary" => {
+                            footers.extend(self.node(child.id))
+                        }
                         _ => trailing.extend(self.node(child.id)),
                     }
                 }
                 row.set(leading, trailing, footers);
             }
             Widget::Pile(pile) => pile.set(&self.children(&node.children)),
-            Widget::Header(pile, space, leading) => {
+            Widget::Header {
+                line,
+                space,
+                leading,
+                always_trail,
+                ..
+            } => {
                 let mut views = self.children(&node.children);
-                if views.len() > *leading {
+                if *always_trail {
+                    views.push(space.clone());
+                } else if views.len() > *leading {
                     views.insert(*leading, space.clone());
                 }
-                pile.set(&views);
+                line.set(&views);
             }
             Widget::Control(control) => {
                 let (kind, value, options) = control_value(self.surface, node, component);
                 control.update(&value, &options, disabled(node));
-                if matches!(kind, Some(Kind::Push)) {
+                if matches!(kind, Some(Kind::Push)) && layout != "detailChevron" {
                     let title = button_title(self.surface, node);
                     control.set_title(&title);
                 }
@@ -1542,7 +1692,7 @@ impl Render<'_, '_> {
                 }
                 card.update(metadata(node), open_btn, switches);
             }
-            Widget::Image { view, resource } => {
+            Widget::Image { view, resource, .. } => {
                 let key = node.props.get("resource").and_then(Value::as_str);
                 if let Some(key) = key.filter(|key| resource.borrow().as_deref() != Some(*key))
                     && let Some(cx) = self.cx.as_deref_mut()
@@ -1696,21 +1846,61 @@ impl Render<'_, '_> {
             "modBanner" => Widget::ModBanner(mod_cards::ModBanner::new(mtm)),
             "modGrid" => Widget::ModGrid(mod_cards::ModGrid::new(mtm)),
             "modCard" => Widget::ModCard(mod_cards::ModCard::new(mtm)),
-            "row" => Widget::Row(Row::new(
-                mtm,
-                metadata(node)["agentApp"].as_str(),
-                self.app_icon,
-            )),
-            "header" => Widget::Header(
-                Pile::new(mtm, true, row_inset(), row_inset(), row_inset()),
-                flexible_space(mtm),
-                2,
-            ),
-            "headingLine" => Widget::Header(
-                Pile::new(mtm, true, row_inset(), row_inset(), 0.),
-                flexible_space(mtm),
-                1,
-            ),
+            "row" => {
+                let meta = metadata(node);
+                let badge = meta["extensionBadge"].as_str().map(|letter| {
+                    (
+                        letter,
+                        meta["extensionCategory"].as_str().unwrap_or(""),
+                        meta["extensionHero"].as_bool().unwrap_or(false),
+                    )
+                });
+                Widget::Row(Row::new(
+                    mtm,
+                    meta["agentApp"].as_str(),
+                    badge,
+                    self.app_icon,
+                ))
+            }
+            "backBar" => {
+                let body = Pile::new(mtm, false, 0., 0., 0.);
+                let line = Pile::new(mtm, true, space().sm as f64, 0., 0.);
+                let line_view: Retained<NSView> = Retained::into_super(line.stack.retain());
+                body.set(&[line_view]);
+                Widget::Header {
+                    body,
+                    line,
+                    space: flexible_space(mtm),
+                    leading: 1,
+                    always_trail: true,
+                }
+            }
+            "header" => {
+                let body = Pile::new(mtm, false, 0., row_inset(), row_inset());
+                let line = Pile::new(mtm, true, row_inset(), 0., 0.);
+                let line_view: Retained<NSView> = Retained::into_super(line.stack.retain());
+                body.set(&[line_view]);
+                Widget::Header {
+                    body,
+                    line,
+                    space: flexible_space(mtm),
+                    leading: 2,
+                    always_trail: false,
+                }
+            }
+            "headingLine" => {
+                let body = Pile::new(mtm, false, 0., row_inset(), 0.);
+                let line = Pile::new(mtm, true, row_inset(), 0., 0.);
+                let line_view: Retained<NSView> = Retained::into_super(line.stack.retain());
+                body.set(&[line_view]);
+                Widget::Header {
+                    body,
+                    line,
+                    space: flexible_space(mtm),
+                    leading: 1,
+                    always_trail: false,
+                }
+            }
             "line" => Widget::Pile(Pile::new(mtm, true, space().sm as f64, 0., 0.)),
             "group" => Widget::Pile(Pile::new(mtm, false, space().md as f64, 0., 0.)),
             "section" => Widget::Pile(Pile::new(mtm, false, section_spacing(), 0., 0.)),
@@ -1734,10 +1924,14 @@ impl Render<'_, '_> {
                     .setActive(true);
                 Widget::Path(path)
             }
-            _ if layout(node) == "poster" || node.r#type == "img" => Widget::Image {
-                view: settings_image(mtm, node),
-                resource: Rc::default(),
-            },
+            _ if layout(node) == "poster" || node.r#type == "img" => {
+                let (container, view) = settings_image(mtm, node);
+                Widget::Image {
+                    container,
+                    view,
+                    resource: Rc::default(),
+                }
+            }
             _ if node.r#type == "text"
                 || node.props.get("role").and_then(Value::as_str) == Some("status") =>
             {
@@ -1807,9 +2001,34 @@ impl Render<'_, '_> {
             button.setAlignment(NSTextAlignment::Left);
             button.setRefusesFirstResponder(true);
         }
+        if layout(node) == "detailChevron"
+            && let Some(button) = view.downcast_ref::<NSButton>()
+        {
+            button.setBordered(false);
+            button.setTitle(&NSString::from_str(""));
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
+            if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("chevron.right"),
+                Some(&NSString::from_str(name)),
+            ) {
+                let cfg = unsafe {
+                    NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
+                        11.,
+                        NSFontWeightSemibold,
+                        NSImageSymbolScale::Small,
+                    )
+                };
+                button.setImage(image.imageWithSymbolConfiguration(&cfg).as_deref());
+            }
+            button.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+            constraints(&[
+                button.widthAnchor().constraintEqualToConstant(20.),
+                button.heightAnchor().constraintEqualToConstant(20.),
+            ]);
+        }
         if layout(node) == "filterField" {
             view.widthAnchor()
-                .constraintGreaterThanOrEqualToConstant(st().filter_width as f64)
+                .constraintGreaterThanOrEqualToConstant(110.)
                 .setActive(true);
             view.setContentHuggingPriority_forOrientation(
                 NSLayoutPriorityDefaultLow - 1.,
@@ -2031,7 +2250,10 @@ fn text_label(
     field
 }
 
-fn settings_image(mtm: objc2::MainThreadMarker, node: &Node) -> Retained<NSImageView> {
+fn settings_image(
+    mtm: objc2::MainThreadMarker,
+    node: &Node,
+) -> (Retained<NSView>, Retained<NSImageView>) {
     let image_view = NSImageView::new(mtm);
     image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
     let glyph = layout(node) == "glyph";
@@ -2044,17 +2266,67 @@ fn settings_image(mtm: objc2::MainThreadMarker, node: &Node) -> Retained<NSImage
             .map(NSString::from_str)
             .as_deref(),
     );
-    image_view.setImage(image.as_deref());
-    image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    if glyph {
+        image_view.setImage(image.as_deref());
+        image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        constraints(&[
+            image_view
+                .widthAnchor()
+                .constraintEqualToConstant(text_size().base as f64),
+            image_view
+                .heightAnchor()
+                .constraintEqualToConstant(text_size().base as f64),
+        ]);
+        let container: Retained<NSView> = (image_view.as_ref() as &NSView).retain();
+        return (container, image_view);
+    }
+
+    // Poster thumbnail inside the Project header card: concentric rounded frame
+    // (`Outer R = Inner R + Padding` via `Radii::nested`), dynamic hairline
+    // border via `SettingsCard`, and a clean placeholder glyph until loaded.
+    let radius = pm_shell::scale()
+        .radius
+        .nested(st().group_radius, st().row_inset) as f64;
+    let frame = SettingsCard::new(mtm, radius);
+
+    let configured = image.and_then(|img| {
+        let cfg = unsafe {
+            NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
+                18.,
+                NSFontWeightRegular,
+                NSImageSymbolScale::Medium,
+            )
+        };
+        img.imageWithSymbolConfiguration(&cfg)
+    });
+    image_view.setImage(configured.as_deref());
+    image_view.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+    image_view.setImageScaling(NSImageScaling::ScaleNone);
+    image_view.setWantsLayer(true);
+    if let Some(layer) = image_view.layer() {
+        layer.setCornerRadius((radius - 0.5).max(0.));
+        layer.setMasksToBounds(true);
+    }
+
+    frame.addSubview(&image_view);
     constraints(&[
+        frame.widthAnchor().constraintEqualToConstant(100.),
+        frame.heightAnchor().constraintEqualToConstant(56.),
         image_view
-            .widthAnchor()
-            .constraintEqualToConstant(if glyph { text_size().base as f64 } else { 100. }),
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&frame.leadingAnchor(), 0.5),
         image_view
-            .heightAnchor()
-            .constraintEqualToConstant(if glyph { text_size().base as f64 } else { 56. }),
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&frame.trailingAnchor(), -0.5),
+        image_view
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&frame.topAnchor(), 0.5),
+        image_view
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&frame.bottomAnchor(), -0.5),
     ]);
-    image_view
+    let container: Retained<NSView> = Retained::into_super(frame);
+    (container, image_view)
 }
 
 fn load_poster(
@@ -2075,6 +2347,8 @@ fn load_poster(
         {
             let data = NSData::with_bytes(&bytes);
             if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                view.setContentTintColor(None);
+                view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
                 view.setImage(Some(&image));
             }
         }
