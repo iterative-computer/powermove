@@ -945,10 +945,13 @@ impl Kit {
     pub fn progress(&self, value: Option<f32>) -> Div {
         let (t, c) = (&self.t, &self.t.colors);
         let (track_ink, fill) = (t.look_ink(Slot::ProgressTrack, Host::Kit), t.look_ink(Slot::ProgressFill, Host::Kit));
+        // A capsule by its half height, not `rounded_full`: that clip hides
+        // every child, so the bar drew no fill and no pulse.
+        let height = 4.;
         let track = div()
             .w_full()
-            .h(px(4.))
-            .rounded_full()
+            .h(px(height))
+            .rounded(px(height / 2.))
             .overflow_hidden()
             .bg(ink(track_ink.rgb, track_ink.alpha));
         match value {
