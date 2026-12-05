@@ -3372,8 +3372,7 @@ pub fn tools_geometry(mtm: MainThreadMarker) -> ToolsGeometry {
         let now = control.imageForSegment(SHAPE_SEGMENT);
         matches!((&before, &now), (Some(a), Some(b)) if std::ptr::eq(&**a, &**b))
     });
-    let border_shape_capsule = !control.respondsToSelector(sel!(borderShape))
-        || control.borderShape() == NSControlBorderShape::Capsule;
+    let border_shape_capsule = control.borderShape() == NSControlBorderShape::Capsule;
     let frame = control.frame();
     let geometry = ToolsGeometry {
         segments_are_item_view,

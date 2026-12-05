@@ -36,7 +36,7 @@ concurrency:
 env:
   PM_RELEASE_VERSION: ${{ inputs.version }}
   PM_RELEASE_REPO: ${{ github.repository }}
-  MACOSX_DEPLOYMENT_TARGET: '14.0'
+  MACOSX_DEPLOYMENT_TARGET: '26.0'
   V8_COMMIT: 2768994f664e8a6e3aba27503606c58339136e2a
 jobs:
   build:

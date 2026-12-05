@@ -117,8 +117,8 @@ def audit(bundle, manifest, runner=run):
     if not arches or len(set(arches)) != len(arches) or not set(arches) <= {'arm64', 'x86_64'}:
         raise ValueError('explicit arm64/x86_64 architecture inventory required')
     floor = version(manifest['minimum_macos'])
-    if floor != (14, 0, 0):
-        raise ValueError('native inventory must support the macOS 14.0 floor')
+    if floor != (26, 0, 0):
+        raise ValueError('native inventory must support the macOS 26.0 floor')
     if not ROLES <= set(manifest.get('roles', {})):
         issues.append('missing owner disposition for engine/v8/extensions/agents/fonts/sparkle')
     for role, disposition in manifest.get('roles', {}).items():

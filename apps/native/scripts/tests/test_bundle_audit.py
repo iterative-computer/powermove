@@ -31,7 +31,7 @@ class BundleAudit(unittest.TestCase):
             path.write_bytes(b'\xcf\xfa\xed\xfe' + b'synthetic' if rel != self.data else b'synthetic snapshot')
         self.loads = {self.main: commands(['@rpath/engine.dylib', '/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit'], ['@executable_path/../Frameworks']), self.lib: commands()}
         self.arches = 'arm64 x86_64'
-        self.manifest = {'schema': 1, 'reviewed_complete': True, 'architectures': ['arm64', 'x86_64'], 'minimum_macos': '14.0', 'executable': self.main,
+        self.manifest = {'schema': 1, 'reviewed_complete': True, 'architectures': ['arm64', 'x86_64'], 'minimum_macos': '26.0', 'executable': self.main,
                          'roles': {role: {'kind': 'linked', 'evidence': 'synthetic fixture'} for role in audit.ROLES},
                          'resources': [{'path': rel, 'role': 'engine', 'sha256': audit.digest(self.root / rel)} for rel in (self.main, self.lib, self.data)]}
 
@@ -65,7 +65,7 @@ class BundleAudit(unittest.TestCase):
         self.arches = 'arm64'
         self.assertTrue(any('missing architecture' in issue for issue in self.result()['issues']))
         self.arches = 'arm64 x86_64'
-        self.loads[self.lib] = commands(floor='15.0')
+        self.loads[self.lib] = commands(floor='26.1')
         self.assertTrue(any('deployment target exceeds floor' in issue for issue in self.result()['issues']))
 
     def test_escaping_framework_link_never_counts_as_dependency(self):

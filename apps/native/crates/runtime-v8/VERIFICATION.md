@@ -41,7 +41,7 @@ assertions remain enabled. This is an idle assertion, not a startup timing gate.
 
 ## macOS ARM64 signed diagnostic probes
 
-Prerequisites: macOS 14+, Xcode tools/codesign, Python 3.9+, Rust **1.96.1**,
+Prerequisites: macOS 26+, Xcode tools/codesign, Python 3.9+, Rust **1.96.1**,
 the verified S1 ARM64 sandbox archive **and its matching generated bindings**,
 and at least 8 GiB free space. Respect the Mac's build lease/PAUSE_LOCAL rules.
 Use a normal terminal; no UI/screen/installed app/profile is required here.

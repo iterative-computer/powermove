@@ -210,9 +210,7 @@ impl SegmentedControl {
         control.setTrackingMode(NSSegmentSwitchTracking::SelectOne);
         control.setControlSize(size);
         control.setFocusRingType(NSFocusRingType::None);
-        if control.respondsToSelector(sel!(setBorderShape:)) {
-            control.setBorderShape(NSControlBorderShape::Capsule);
-        }
+        control.setBorderShape(NSControlBorderShape::Capsule);
         control
     }
 
@@ -1765,10 +1763,8 @@ impl NativeControl {
             return;
         };
         v.setControlSize(NSControlSize::Small);
-        // A capsule (macOS 26 and later), the shape of a row's own button.
-        if v.respondsToSelector(objc2::sel!(setBorderShape:)) {
-            v.setBorderShape(NSControlBorderShape::Capsule);
-        }
+        // A capsule, the shape of a row's own button.
+        v.setBorderShape(NSControlBorderShape::Capsule);
         let fit = v.fittingSize();
         self.height = fit.height as f32;
         self.width = fit.width as f32;
@@ -1781,9 +1777,7 @@ impl NativeControl {
             return;
         };
         v.setControlSize(NSControlSize::ExtraLarge);
-        if v.respondsToSelector(objc2::sel!(setBorderShape:)) {
-            v.setBorderShape(NSControlBorderShape::RoundedRectangle);
-        }
+        v.setBorderShape(NSControlBorderShape::RoundedRectangle);
         self.height = v.fittingSize().height as f32;
         self.width = width;
     }

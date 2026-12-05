@@ -22,7 +22,7 @@
 		<string>0</string>
 	</dict>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>NSAccentColorName</key>
 	<string>AccentColor</string>
 	<key>CFBundleIconFile</key>

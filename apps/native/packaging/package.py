@@ -109,7 +109,7 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "CFBundleName": "Powermove", "CFBundleDisplayName": "Powermove",
         "CFBundleIdentifier": bundle_id or IDS[channel], "CFBundleExecutable": EXECUTABLE,
         "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
-        "CFBundleVersion": build, "LSMinimumSystemVersion": "14.0",
+        "CFBundleVersion": build, "LSMinimumSystemVersion": "26.0",
         # The system allocator otherwise keeps freed large blocks (V8, codecs)
         # resident for minutes; see apps/native/crates/app/src/main.rs.
         "LSEnvironment": {"MallocLargeCache": "0"},
@@ -295,7 +295,7 @@ def bundle(executable, destination, channel, version, build,
     shutil.copytree(NATIVE / "bundle" / "Assets.xcassets", resources / "Assets.xcassets")
     if compile_assets:
         command = ["xcrun", "actool", "--compile", resources, "--platform", "macosx",
-                   "--minimum-deployment-target", "14.0", "--accent-color", "AccentColor",
+                   "--minimum-deployment-target", "26.0", "--accent-color", "AccentColor",
                    "--output-partial-info-plist", resources / "asset-info.plist",
                    resources / "Assets.xcassets"]
         icon_bundle = NATIVE / "bundle" / "Powermove.icon"
@@ -516,8 +516,9 @@ def verify_sparkle_archive(archive):
 # from the signed V1 1.3.2 executable. V2 stable keeps its identifier and Team.
 V1_REQUIREMENT = HERE / "v1-designated-requirement.txt"
 # electron-updater compares minimumSystemVersion with os.release(), the Darwin
-# kernel version, not the macOS version: macOS 14 is Darwin 23.
-DARWIN = {"14.0": "23.0.0"}
+# kernel version, not the macOS version: macOS 26 is Darwin 25 (V1 on macOS
+# 14 or 15, Darwin 23 or 24, is not offered V2).
+DARWIN = {"26.0": "25.0.0"}
 ZIP_NAME = "Powermove-{version}-mac-arm64.zip"
 
 
@@ -577,7 +578,7 @@ def sparkle_sign(sign_update, key_file, path, *extra):
 
 
 def feeds(archive, destination, version, build, tag, repo, sign_update, key_file, key,
-          minimum="14.0", notes=None, date=None, download_base=None):
+          minimum="26.0", notes=None, date=None, download_base=None):
     """Writes the release's three feeds beside nothing else, from one signed ZIP:
     latest-mac.yml and beta-mac.yml for V1's electron-updater (stable and beta
     V1 users), and appcast.xml for V2's Sparkle, EdDSA-signed (archive and feed)."""
