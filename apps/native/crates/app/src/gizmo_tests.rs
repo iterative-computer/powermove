@@ -2637,7 +2637,7 @@ fn a_selection_in_a_zero_size_or_far_off_composition_publishes_drawable_overlays
                 "taken as they came, these lines are refused"
             );
         }
-        let guides = crate::viewer2::overlay_lines(true, true);
+        let guides = crate::viewer2::overlay_lines(true, true, &Default::default());
         // Never fails and never panics, whatever the lines hold.
         let _published =
             OverlayGeometry::lossy(guides.iter().copied().chain(lines.iter().copied()));

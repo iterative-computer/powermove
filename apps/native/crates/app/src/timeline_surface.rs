@@ -3305,8 +3305,7 @@ impl TimelineSurface {
             return false;
         }
         let playhead_x = self.x_of(self.delegate.time(cx));
-        let reach = self.tokens.playhead().head as f64 / 2. + 2.;
-        (x - playhead_x).abs() <= reach
+        (x - playhead_x).abs() <= self.tokens.playhead().reach()
     }
     /// A draggable marker under `(x, y)` in the ruler (panel space). When the
     /// playhead is there, moving the playhead takes priority.

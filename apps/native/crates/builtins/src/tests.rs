@@ -3637,12 +3637,15 @@ fn graph_of(index: &str) -> Value {
     })
 }
 /// The project's published `chrome` once `done` holds for it.
-fn chrome_when(actor: &KernelActor, done: impl Fn(&Value) -> bool) -> Value {
+/// The stored workspace's `chrome` (`panels: None`) or the one the window's
+/// panels read, with `timeline.chrome` contributions over it.
+fn chrome_when(actor: &KernelActor, panels: Option<&Builtins>, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let chrome = actor
             .handle()
             .published("synthetic")
+            .map(|p| panels.map_or(p.clone(), |b| b.timeline_published(p)))
             .and_then(|p| {
                 serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&p.workspace))
                     .ok()
@@ -3677,7 +3680,7 @@ fn overlay_text(panels: &Builtins, overlay: &str, want: &str) {
     }
 }
 #[test]
-fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
+fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspace() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     // Three edits in a row: none replaces another. Main stores layer
@@ -3695,25 +3698,29 @@ fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
         export const view = () => jsx('text', { children: 'B' });",
     );
     finish(panels.mount_extension("chrome-a", &a, None).unwrap());
-    chrome_when(&actor, |c| {
+    let shown = Some(&panels);
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":40,"gutterWidth":340,"showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
     });
     finish(panels.mount_extension("chrome-b", &b, None).unwrap());
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":30,"gutterWidth":340,"surfaceOrder":"reversed","showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
             && c["timelineSurfaceOrder"] == "reversed"
     });
-    // A leaving under B: B's row height stays; A's gutter goes back.
+    // The stored workspace holds none of it: the adapter writes nothing.
+    let stored = chrome_when(&actor, None, |_| true);
+    assert!(stored["timeline"].is_null() && stored["timelineSurfaceOrder"].is_null(), "{stored}");
+    // A leaving under B: B's row height stays; A's gutter goes.
     panels.unmount_extension("chrome-a");
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"] == json!({"rowHeight":30,"surfaceOrder":"reversed"})
     });
-    // B leaving puts back the original, sibling field included.
+    // B leaving shows the stored workspace, sibling field included.
     panels.unmount_extension("chrome-b");
-    chrome_when(&actor, |c| {
-        c["timeline"] == json!({}) && c.get("timelineSurfaceOrder").is_none()
+    chrome_when(&actor, shown, |c| {
+        c["timeline"].is_null() && c.get("timelineSurfaceOrder").is_none()
     });
     panels.close();
     actor.shutdown();
@@ -3735,7 +3742,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
     );
     finish(panels.mount_extension("failing", &graph, None).unwrap());
     overlay_text(&panels, "failing@viewer", "Shown");
-    chrome_when(&actor, |c| c["timeline"]["rowHeight"] == 44);
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["rowHeight"] == 44);
     assert_ne!(panels.painters_revision(), 0);
     // Over the isolate's external-memory quota: the generation fails.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -3748,7 +3755,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(failed.is_err(), "{failed:?}");
-    chrome_when(&actor, |c| c["timeline"].get("rowHeight").is_none());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"].get("rowHeight").is_none());
     assert!(
         panels
             .take_cleared_overlays()

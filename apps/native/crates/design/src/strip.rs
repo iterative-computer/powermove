@@ -108,6 +108,24 @@ pub struct Playhead {
     pub head_foot: f32,
 }
 
+impl Playhead {
+    /// How far either side of the line a press in the ruler takes the
+    /// playhead: half the pin and a little slop, so it follows the look.
+    pub fn reach(&self) -> f64 {
+        self.head as f64 / 2. + 2.
+    }
+    /// The pin and line in a panel `height` tall whose ruler is `ruler`
+    /// tall, top-down, for a line at `x`: the pin's point rests `head_foot`
+    /// above the ruler's foot and the line starts just inside the pin.
+    /// `(pin, line)` as `(x, y, w, h)`. Paused and playing hosts place by it.
+    pub fn geometry(&self, x: f64, ruler: f64, height: f64) -> ([f64; 4], [f64; 4]) {
+        let (line, d) = (self.line as f64, self.head as f64);
+        let top = (ruler - self.head_foot as f64 - d).max(0.);
+        let from = top + d - 1.;
+        ([x - d / 2., top, d, d], [x - line / 2., from, line, (height - from).max(0.)])
+    }
+}
+
 /// The trim grip: a short rounded pill inside the hovered strip's near edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrimGrip {
@@ -168,8 +186,13 @@ const LIGHT: LightStrip = LightStrip {
 
 impl Tokens {
     /// Corner of a strip `height` points tall: about a quarter of its height.
+    /// A look's `materials.strip.radius` takes its place (capped at half the
+    /// height, so a short strip stays a capsule at most).
     pub fn strip_radius(&self, height: f32) -> f32 {
-        (height * 0.27).clamp(self.metrics.inner_radius, self.metrics.panel_radius)
+        match self.look.styles.materials.strip.radius {
+            Some(r) => r.min(height / 2.),
+            None => (height * 0.27).clamp(self.metrics.inner_radius, self.metrics.panel_radius),
+        }
     }
     /// Even space between neighbouring strips, so each reads as its own object.
     pub fn strip_gap(&self) -> f32 {
@@ -501,13 +524,17 @@ impl Tokens {
             oklch(0.62, 0.14, hue)
         }
     }
+    /// The playhead every host draws: the paused timeline, the playing
+    /// CALayer head and the ruler's hit reach. A look's
+    /// `materials.playhead` sets its colour, line and pin.
     pub fn playhead(&self) -> Playhead {
+        let look = self.look.styles.materials.playhead;
         Playhead {
             // Powermove orange, as v1: the ruler's one bright mark.
-            color: self.colors.accent,
+            color: look.color.unwrap_or(self.colors.accent),
             halo: (self.colors.panel, 0.6),
-            line: self.metrics.border,
-            head: 11.,
+            line: look.line.unwrap_or(self.metrics.border),
+            head: look.head.unwrap_or(11.),
             head_foot: 1.,
         }
     }

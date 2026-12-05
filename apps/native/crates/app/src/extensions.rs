@@ -2386,6 +2386,7 @@ impl Controller {
                     "source": if c.styled(on) { "recipe" } else { "stock" }})
             };
             json!({"checkbox": {"ink": state(false), "on": {"ink": state(true)}},
+                "materials": t.look.styles.materials.json(t),
                 "recipe": recipes.recipe_json(scope)})
         };
         let scopes: serde_json::Map<String, Value> = recipes

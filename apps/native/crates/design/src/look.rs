@@ -29,6 +29,7 @@ use crate::{Tokens, color};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod materials;
 pub mod select;
 
 /// A scope key's prefix: `panel:<id>`, a built-in or extension panel id.
@@ -169,12 +170,23 @@ impl CheckboxLayer {
     }
 }
 
-/// One layer of a look: the controls it restyles.
+/// One layer of a look: the controls it restyles and its materials.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Layer {
     checkbox: CheckboxLayer,
+    materials: materials::Layer,
 }
 impl Layer {
+    /// A layer's `controls` and `materials` (a theme's root, or one scope).
+    fn parse_fields(&mut self, controls: Option<&Value>, mats: Option<&Value>, at: &str) -> Result<(), String> {
+        if let Some(controls) = controls.filter(|c| !c.is_null()) {
+            self.checkbox = Layer::parse(controls, &format!("{at}controls"))?.checkbox;
+        }
+        if let Some(mats) = mats.filter(|m| !m.is_null()) {
+            self.materials = materials::Layer::parse(mats, &format!("{at}materials"))?;
+        }
+        Ok(())
+    }
     fn parse(controls: &Value, at: &str) -> Result<Self, String> {
         let controls = controls
             .as_object()
@@ -228,9 +240,7 @@ impl Recipes {
     /// never registers (publish refuses it before anything goes live).
     pub fn parse(theme: &Value) -> Result<Self, String> {
         let mut out = Recipes::default();
-        if let Some(controls) = theme.get("controls").filter(|c| !c.is_null()) {
-            out.root = Layer::parse(controls, "controls")?;
-        }
+        out.root.parse_fields(theme.get("controls"), theme.get("materials"), "")?;
         let Some(scopes) = theme.get("scopes").filter(|s| !s.is_null()) else {
             return Ok(out);
         };
@@ -253,13 +263,11 @@ impl Recipes {
             let fields = scope
                 .as_object()
                 .ok_or_else(|| format!("scopes.{key} needs an object such as {{ controls: {{ … }} }}."))?;
-            let mut layer = Layer::default();
-            for (field, value) in fields {
-                match field.as_str() {
-                    "controls" => layer = Layer::parse(value, &format!("scopes.{key}.controls"))?,
-                    _ => return Err(format!("scopes.{key}.{field}: unknown field. A scope sets: controls.")),
-                }
+            if let Some(field) = fields.keys().find(|f| !matches!(f.as_str(), "controls" | "materials")) {
+                return Err(format!("scopes.{key}.{field}: unknown field. A scope sets: controls, materials."));
             }
+            let mut layer = Layer::default();
+            layer.parse_fields(fields.get("controls"), fields.get("materials"), &format!("scopes.{key}."))?;
             out.scopes.insert(id, layer);
         }
         Ok(out)
@@ -286,6 +294,10 @@ impl Recipes {
                 .filter_map(|s| self.scopes.get(&s)),
         )
     }
+    /// The materials layers that apply in `panel`, earliest first.
+    fn materials(&self, panel: Option<&str>) -> Vec<&materials::Layer> {
+        self.layers(panel).map(|l| &l.materials).collect()
+    }
     /// The winning paint for a state: each layer resolved for the state, then
     /// the later layer wins.
     fn checkbox_paint(&self, panel: Option<&str>, on: bool) -> Option<&Paint> {
@@ -303,6 +315,7 @@ impl Recipes {
             checkbox: Checkbox {
                 ink: [ink(false), ink(true)],
             },
+            materials: materials::resolve(&self.materials(panel), t),
         }
     }
     /// Why a recipe paint in `panel` is not drawn (the contrast floor).
@@ -321,6 +334,7 @@ impl Recipes {
                 }
             }
         }
+        out.extend(materials::diagnostics(&self.materials(panel), t));
         out
     }
     /// The recipe as the theme gave it, for the read topic: the root, or
@@ -340,7 +354,12 @@ impl Recipes {
         if let Some(on) = &c.on {
             checkbox.insert("on".into(), serde_json::json!({ "ink": on.json() }));
         }
-        serde_json::json!({ "checkbox": checkbox })
+        let mut out = serde_json::json!({ "checkbox": checkbox });
+        let materials = layer.materials.json();
+        if materials.as_object().is_some_and(|m| !m.is_empty()) {
+            out["materials"] = materials;
+        }
+        out
     }
 }
 
@@ -365,6 +384,7 @@ impl Checkbox {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Styles {
     pub checkbox: Checkbox,
+    pub materials: materials::Materials,
 }
 
 /// The look a set of tokens draws with: the theme's recipes and what they
@@ -543,7 +563,7 @@ mod tests {
             (json!({"scopes":{"timelines":{"controls":{}}}}), "\"panel:<id>\""),
             (json!({"scopes":{"panel:":{"controls":{}}}}), "panel scope is"),
             (json!({"scopes":{"toolbar":{"controls":{}}}}), "no recipe reaches the toolbar surface"),
-            (json!({"scopes":{"panel:inspector":{"tokens":{}}}}), "scope sets: controls"),
+            (json!({"scopes":{"panel:inspector":{"tokens":{}}}}), "scope sets: controls, materials"),
             (json!({"controls":[]}), "object of control recipes"),
         ] {
             let error = Recipes::parse(&theme).unwrap_err();

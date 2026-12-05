@@ -712,6 +712,14 @@ export type LookPaint = `#${string}` | `colors.${string}`;
 export interface LookControls {
   checkbox?: { ink?: LookPaint; on?: { ink?: LookPaint } };
 }
+/** Drawn materials a theme sets (unset fields keep stock). `playhead` and
+ * `strip` draw on the timeline (paused and playing alike; the playhead's pin
+ * is also its hit target), `guides` on the picture in both viewers. */
+export interface LookMaterials {
+  playhead?: { color?: LookPaint; width?: number; head?: number };
+  strip?: { radius?: number };
+  guides?: { color?: LookPaint; safe?: LookPaint };
+}
 export interface Themes {
   /** Registers a theme. `controls` restyle controls window-wide and
    * `scopes["panel:<id>"].controls` inside one panel; a scope's field beats
@@ -722,6 +730,7 @@ export interface Themes {
     title: string;
     tokens?: Record<string, string | number>;
     controls?: LookControls;
+    materials?: LookMaterials;
     scopes?: Record<
       | `panel:${string}`
       | "timeline"
@@ -729,7 +738,7 @@ export interface Themes {
       | "inspector"
       | "agentPanel"
       | "panel",
-      { controls?: LookControls }
+      { controls?: LookControls; materials?: LookMaterials }
     >;
   }): () => void;
   /** Asks to show this extension's theme, unless the person has chosen a
