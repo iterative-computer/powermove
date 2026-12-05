@@ -5707,8 +5707,8 @@ fn apply_toolbar_controls_on_delegate(
             let class = if name == "add" { "menuButton" } else { "button" };
             let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
             let mut item = item;
-            if matches!(name.as_str(), "add" | "tasks" | "export") {
-                let is_stock_item = if name == "export" {
+            if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary") {
+                let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary") {
                     !delegate
                         .ivars()
                         .flat_menu_items
@@ -5828,6 +5828,14 @@ fn apply_toolbar_controls_on_delegate(
                         item.setView(None);
                     }
                     item.setBordered(true);
+                    if let Some(tag) = TOOLBAR.iter().position(|n| *n == name.as_str()) {
+                        unsafe {
+                            item.setTarget(Some(target));
+                            item.setAction(Some(sel!(act:)));
+                        }
+                        item.setTag(tag as isize);
+                    }
+                    item.setEnabled(!resolved.disabled);
                 } else {
                     item.setView(b.view.as_deref());
                     item.setBordered(false);
@@ -10694,6 +10702,21 @@ impl Host {
         match (shown, index_of("panelLibrary")) {
             (false, Some(index)) => toolbar.removeItemAtIndex(index as isize),
             (true, None) => {
+                if self.control_styles.is_empty()
+                    && let Some(stock_item) = self
+                        ._delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow()
+                        .get("panelLibrary")
+                        .cloned()
+                {
+                    self._delegate
+                        .ivars()
+                        .items
+                        .borrow_mut()
+                        .insert("panelLibrary".into(), stock_item);
+                }
                 let at = index_of("settings").unwrap_or(items.len());
                 toolbar.insertItemWithItemIdentifier_atIndex(
                     objc2_foundation::ns_string!("panelLibrary"),
@@ -10705,6 +10728,7 @@ impl Host {
                     .find(|item| item.itemIdentifier().to_string() == "panelLibrary")
                 {
                     item.setHidden(false);
+                    item.setEnabled(true);
                     self.apply_toolbar_appearance(&item);
                     if !self.control_styles.is_empty() {
                         let selected_tool = self.selected_tool.borrow().clone();

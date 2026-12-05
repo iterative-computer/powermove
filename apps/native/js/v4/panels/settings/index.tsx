@@ -797,7 +797,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
   const state = model.publication.extensionsState;
   const modState = model.publication.interfaceMods ?? {
     revision: 0,
-    activePreset: "default",
     activeName: "Default Powermove",
     activeSubtitle: "Default Powermove appearance",
     hasMods: false,
@@ -805,15 +804,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     windowBg: "#161618",
     panelBg: "#242428",
     flatChrome: false,
-    presets: [
-      { id: "default", label: "Powermove Default" },
-      { id: "davinci-resolve", label: "DaVinci Resolve" },
-      { id: "after-effects", label: "After Effects" },
-      { id: "premiere-pro", label: "Premiere Pro" },
-      { id: "final-cut-pro", label: "Final Cut Pro" },
-      { id: "blender", label: "Blender" },
-      { id: "capcut", label: "CapCut Minimal" },
-    ],
     mods: [],
   };
   const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
@@ -824,18 +814,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
   );
   const visibleCategories = model.categories;
   const showInterfaceModsList = interfaceMods.length > 0;
-  const knownPreset = modState.presets.some(
-    (p) => p.id === (modState.activePreset ?? "default"),
-  );
-  const selectedPresetValue = knownPreset
-    ? (modState.activePreset ?? "default")
-    : "custom";
-  const presetOptions = knownPreset
-    ? modState.presets.map((p) => ({ v: p.id, label: p.label }))
-    : [
-        { v: "custom", label: modState.activeName },
-        ...modState.presets.map((p) => ({ v: p.id, label: p.label })),
-      ];
   const openStore = (
     <Button
       label="Browse Store"
@@ -852,42 +830,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
-      {/* Interface Mods preset selector */}
-      <Group label="Interface Mods">
-        <div
-          id="settings.mods.selector"
-          role="group"
-          label="Interface Mod"
-          metadata={{ settingsLayout: "row" }}
-        >
-          <RowCopy title="Interface Mod" detail={modState.activeSubtitle} />
-          <div metadata={{ settingsLayout: "line" }}>
-            <UI.PopUpButton
-              id="settings.mods.switch"
-              binding="settings.mods.switch"
-              label="Interface Mod"
-              value={selectedPresetValue}
-              options={presetOptions}
-              disabled={!model.services}
-              onChange={(event) => {
-                const preset = String(event.value ?? "");
-                if (preset && preset !== "custom") {
-                  void model.perform({ type: "mod.switch", preset });
-                }
-              }}
-            />
-            {modState.hasMods ? (
-              <Button
-                label="Reset"
-                disabled={!model.services}
-                onClick={() => {
-                  void model.perform({ type: "mod.reset" });
-                }}
-              />
-            ) : null}
-          </div>
-        </div>
-      </Group>
       {/* Search */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField

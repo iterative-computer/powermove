@@ -5776,39 +5776,6 @@ impl Controller {
                     });
                 }
             }
-            "modSwitch" => {
-                if let Some(preset) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
-                    && let Some(shell) = self.shell.clone().and_then(|s| s.upgrade())
-                {
-                    let controller = cx.entity().downgrade();
-                    cx.defer(move |cx| {
-                        let _ = shell.update(cx, |e, cx| {
-                            if preset == "default" || preset == "powermove" {
-                                e.reset_interface_mods(cx)
-                            } else if matches!(
-                                preset.as_str(),
-                                "after-effects"
-                                    | "premiere-pro"
-                                    | "davinci-resolve"
-                                    | "final-cut-pro"
-                                    | "fcp"
-                                    | "fcpx"
-                            ) {
-                                e.apply_named_preset(&preset, cx)
-                            } else {
-                                let (bundle, ws) = pm_shell::interface_mod::build_onboarding_blend(
-                                    &[preset.clone()],
-                                    "",
-                                );
-                                e.apply_persisted_interface_mod(bundle, Some(&ws), cx)
-                            }
-                        });
-                        if let Some(c) = controller.upgrade() {
-                            c.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
-                        }
-                    });
-                }
-            }
             "shader.compile" => return self.shader_command(&cmd.name, cx),
             name if name.starts_with("shader.preset:") => return self.shader_command(name, cx),
             name if name.starts_with("captions.cue:") => {

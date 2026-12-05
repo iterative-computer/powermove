@@ -811,10 +811,7 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
-        if matches!(
-            action["type"].as_str(),
-            Some("mod.toggle" | "mod.switch" | "mod.reset")
-        ) {
+        if action["type"] == "mod.toggle" {
             return Ok(true);
         }
         if action["type"] == "extension.enabled" {
@@ -1268,20 +1265,6 @@ impl Backend {
                     "command".into(),
                     json!({"name": "modToggle", "args": [id, enabled]}),
                 ));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("mod.switch") => {
-                let preset = action["preset"].as_str().ok_or("Interface mod preset")?;
-                self.native.platform.push((
-                    "command".into(),
-                    json!({"name": "modSwitch", "args": [preset]}),
-                ));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("mod.reset") => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "modReset", "args": []})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("speech") => {

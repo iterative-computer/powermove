@@ -8,7 +8,7 @@
 //!   Light & Dark 2× Retina `resvg` previews built strictly from
 //!   `pm_design::Colors` & `Settings::picker`, a subtle appearance-aware dashed
 //!   well when OFF, and a flush-right native `NSSwitch`.
-use super::{constraints, font, group_radius, regular, row_inset, space, st, text_size};
+use super::{SettingsCard, constraints, font, group_radius, regular, row_inset, space, st, text_size};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
@@ -51,35 +51,25 @@ fn safe_hex(v: Option<&str>, fallback: String) -> String {
     }
 }
 
-fn card_box(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
-    let bx = NSBox::new(mtm);
-    bx.setBoxType(NSBoxType::Custom);
-    bx.setTitlePosition(NSTitlePosition::NoTitle);
-    bx.setCornerRadius(radius);
-    bx.setBorderWidth(0.5);
-    bx.setBorderColor(&NSColor::separatorColor());
-    bx.setFillColor(&pm_shell::settings_window::form_background(true));
-    bx.setContentViewMargins(NSSize::ZERO);
-    bx.setTranslatesAutoresizingMaskIntoConstraints(false);
-    bx
+fn card_box(mtm: MainThreadMarker, radius: f64) -> Retained<SettingsCard> {
+    SettingsCard::new(mtm, radius)
 }
 
-fn pin_box_content(bx: &NSBox, child: &NSView) {
-    let content = bx.contentView().expect("NSBox has a content view");
-    content.addSubview(child);
+fn pin_box_content(bx: &SettingsCard, child: &NSView) {
+    bx.addSubview(child);
     constraints(&[
         child
             .leadingAnchor()
-            .constraintEqualToAnchor(&content.leadingAnchor()),
+            .constraintEqualToAnchor(&bx.leadingAnchor()),
         child
             .trailingAnchor()
-            .constraintEqualToAnchor(&content.trailingAnchor()),
+            .constraintEqualToAnchor(&bx.trailingAnchor()),
         child
             .topAnchor()
-            .constraintEqualToAnchor(&content.topAnchor()),
+            .constraintEqualToAnchor(&bx.topAnchor()),
         child
             .bottomAnchor()
-            .constraintEqualToAnchor(&content.bottomAnchor()),
+            .constraintEqualToAnchor(&bx.bottomAnchor()),
     ]);
 }
 
@@ -319,7 +309,7 @@ fn mod_preview_svg(
 
 /// Active Studio Banner (`settingsLayout: "modBanner"`).
 pub(super) struct ModBanner {
-    pub(super) box_view: Retained<NSBox>,
+    pub(super) box_view: Retained<SettingsCard>,
     thumb: Retained<NSImageView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
@@ -523,7 +513,7 @@ impl ModGrid {
 
 /// One Visual Mod / Extension Tile (`settingsLayout: "modCard"`).
 pub(super) struct ModCard {
-    pub(super) box_view: Retained<NSBox>,
+    pub(super) box_view: Retained<SettingsCard>,
     preview_view: Retained<NSImageView>,
     off_overlay: Retained<NSStackView>,
     title: Retained<NSTextField>,

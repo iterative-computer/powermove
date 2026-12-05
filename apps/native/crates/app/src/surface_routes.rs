@@ -193,17 +193,6 @@ impl Controller {
                 crate::updates::show_whats_new(self.profile.clone(), window, cx)
             }
             "backgroundTasks" => self.open_tasks_window(cx),
-            "modReset" => {
-                if let Some(shell) = self.shell.clone().and_then(|s| s.upgrade()) {
-                    let controller = cx.entity().downgrade();
-                    cx.defer(move |cx| {
-                        let _ = shell.update(cx, |e, cx| e.reset_interface_mods(cx));
-                        if let Some(c) = controller.upgrade() {
-                            c.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
-                        }
-                    });
-                }
-            }
             "cloudSignIn" => {
                 let window = self.account_window(cx);
                 crate::cloud::open_sign_in(window, cx)

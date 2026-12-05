@@ -356,40 +356,8 @@ pub fn build_interface_mods_fact(
         "Default Powermove appearance".into()
     };
 
-    let active_preset = if !studio_active {
-        "default"
-    } else {
-        let lower = active_name.to_ascii_lowercase();
-        if lower.contains("resolve") {
-            "davinci-resolve"
-        } else if lower.contains("after effects") {
-            "after-effects"
-        } else if lower.contains("premiere") {
-            "premiere-pro"
-        } else if lower.contains("blender") {
-            "blender"
-        } else if lower.contains("capcut") {
-            "capcut"
-        } else if lower.contains("final cut") || lower.contains("fcp") {
-            "final-cut-pro"
-        } else {
-            "default"
-        }
-    };
-
-    let presets = json!([
-        { "id": "default", "label": "Powermove Default" },
-        { "id": "davinci-resolve", "label": "DaVinci Resolve" },
-        { "id": "after-effects", "label": "After Effects" },
-        { "id": "premiere-pro", "label": "Premiere Pro" },
-        { "id": "final-cut-pro", "label": "Final Cut Pro" },
-        { "id": "blender", "label": "Blender" },
-        { "id": "capcut", "label": "CapCut Minimal" },
-    ]);
-
     json!({
         "revision": revision,
-        "activePreset": active_preset,
         "activeName": active_name,
         "activeSubtitle": active_subtitle,
         "hasMods": has_mods,
@@ -397,7 +365,6 @@ pub fn build_interface_mods_fact(
         "windowBg": window_bg,
         "panelBg": panel_bg,
         "flatChrome": flat_chrome_active,
-        "presets": presets,
         "mods": mods,
     })
 }
@@ -815,7 +782,6 @@ mod tests {
         let tokens = pm_design::Tokens::new(Scheme::Dark, pm_design::Accessibility::default());
         let fact = build_interface_mods_fact(&plane, &tokens, "Design", None, &BTreeMap::new(), 1);
         assert_eq!(fact["hasMods"], json!(false));
-        assert_eq!(fact["activePreset"], json!("default"));
         assert_eq!(fact["activeName"], json!("Default Powermove"));
 
         let mut ae_plane = EditorControlPlane::default();
@@ -829,6 +795,6 @@ mod tests {
             2,
         );
         assert_eq!(ae_fact["hasMods"], json!(true));
-        assert_eq!(ae_fact["activePreset"], json!("after-effects"));
+        assert_eq!(ae_fact["activeName"], json!("After Effects Studio"));
     }
 }

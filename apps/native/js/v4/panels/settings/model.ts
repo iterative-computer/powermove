@@ -26,7 +26,6 @@ export interface InterfaceModItem {
 
 export interface InterfaceModsSnapshot {
   revision: number;
-  activePreset?: string;
   activeName: string;
   activeSubtitle: string;
   hasMods: boolean;
@@ -34,7 +33,6 @@ export interface InterfaceModsSnapshot {
   windowBg: string;
   panelBg: string;
   flatChrome: boolean;
-  presets: readonly { id: string; label: string }[];
   mods: readonly InterfaceModItem[];
 }
 
@@ -174,8 +172,6 @@ export type Action =
   | { type: "extension.finder"; id: string }
   | { type: "store.open" }
   | { type: "mod.toggle"; id: string; enabled: boolean }
-  | { type: "mod.switch"; preset: string }
-  | { type: "mod.reset" }
   | {
       type: "speech";
       id: string;
