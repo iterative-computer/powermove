@@ -717,6 +717,8 @@ export interface LookControls {
   disclosure?: { ink?: LookPaint };
   /** A selected row's fill (the text on it keeps 4.5:1). */
   row?: { selected?: { fill?: LookPaint } };
+  /** The AppKit slider's public knobs (`fill`: its track fill). */
+  slider?: { native?: { fill?: LookPaint } };
 }
 export interface Themes {
   /** Registers a theme. `controls` restyle controls window-wide and

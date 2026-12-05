@@ -199,14 +199,17 @@ the extension's contributions when its realm closes.
   in the GPUI kit and V4's drawn kit: `checkbox: { ink, on: { ink } }` (the
   checked box and the unchecked outline), `progress: { track, fill }`,
   `disclosure: { ink }` (the chevron) and `row: { selected: { fill } }`;
-  each paint is `"#rrggbb"` or a colour token. `scopes` restyles a
+  each paint is `"#rrggbb"` or a colour token. A native control takes only
+  its public knobs, under `native`: `slider: { native: { fill } }` (the
+  system slider's track fill). `scopes` restyles a
   surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
   other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
   fork keeps the built-in's id). A panel draws with the window's recipe, then
   its surface's, then its own, state by state. An invalid recipe throws and
   the publish is refused. A paint under its floor draws the stock paint: 3:1
   against the panel for a control, 4.5:1 for the text on a selected row, none
-  for a progress track. AppKit checkboxes keep the system's mark.
+  for a progress track; an unset or refused native knob is the system's own.
+  AppKit checkboxes keep the system's mark.
   `themes.activate(id)` is a request: it shows the theme unless the person
   has chosen a look (the palette's Theme: …, View ▸ Reset Look to
   Powermove), and it acts once per published source, so asking again on

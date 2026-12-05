@@ -2391,8 +2391,14 @@ impl Controller {
             let mut out = json!({"recipe": recipes.recipe_json(scope)});
             for slot in Slot::ALL {
                 let (family, state, field) = slot.parts();
-                let value = json!({"kit": hex(t.look_ink(slot, Host::Kit)), "v4": hex(t.look_ink(slot, Host::V4)),
-                    "source": if t.look.styles.get(slot).is_some() { "recipe" } else { "stock" }});
+                let recipe = t.look.styles.get(slot);
+                let source = if recipe.is_some() { "recipe" } else { "stock" };
+                // A native knob is AppKit's: null where the system draws its own.
+                let value = if slot.native() {
+                    json!({"appkit": recipe.map(Tint::solid).map(hex), "source": source})
+                } else {
+                    json!({"kit": hex(t.look_ink(slot, Host::Kit)), "v4": hex(t.look_ink(slot, Host::V4)), "source": source})
+                };
                 let at = &mut out[family];
                 match state {
                     Some(state) => at[state][field] = value,
@@ -2437,7 +2443,7 @@ impl Controller {
             "controls": effective(tokens, None),
             "scopes": scopes,
             "diagnostics": diagnostics,
-            "hosts": "kit: the GPUI kit (Kit::check, progress, disclosure, row; Audio Fixes, Tasks, Home); v4: V4's drawn kit (checks in a panel with no AppKit slot, progress rows, disclosure chevrons, selected rows). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark.",
+            "hosts": "kit: the GPUI kit (Kit::check, progress, disclosure, row; Audio Fixes, Tasks, Home); v4: V4's drawn kit (checks in a panel with no AppKit slot, progress rows, disclosure chevrons, selected rows). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark. appkit: a V4 slider in a window is an NSSlider; its fill is trackFillColor, null for the system's own.",
             "rules": "The person's choice (palette Theme: …, View ▸ Reset Look to Powermove; look.choose / look.reset) stands over themes.activate. themes.activate acts once per extension source, while the person has not chosen. A v1–3 theme shows only when nothing is selected. A selected theme that is gone shows the base until it comes back. Undo Extension Change restores folders, never the selection.",
         })
     }

@@ -25,6 +25,13 @@
 //! the panel (non-text), a selection fill keeps 4.5:1 for the text on it,
 //! and a progress track has none (the fill carries the floor).
 //!
+//! **Native knobs** (slice 3): where the stock UI hosts a real AppKit
+//! control, a recipe sets only that class's public knobs, under `native`.
+//! The first is the slider's track fill (`controls.slider.native.fill` →
+//! `NSSlider.trackFillColor`); with no recipe the host sets nothing and the
+//! system draws its own fill. A native knob is a slot like any other, with
+//! no stock paint of ours ([`Slot::stock`] is `None`).
+//!
 //! **Scope ids** (slice 2, [`ScopeId`]): a surface (`timeline`, `inspector`,
 //! …) or `panel:<id>`. A panel draws with the root, then its surface's scope,
 //! then its own. The panel id is the one the panel docks under: a fork of a
@@ -165,7 +172,8 @@ impl Paint {
 }
 
 /// A host that draws a family: the GPUI kit (`pm_shell::kit::Kit`) or the
-/// V4 renderer (`v4_view`'s drawn kit).
+/// V4 renderer (`v4_view`'s drawn kit). AppKit controls take native knobs
+/// (`Styles::get`), not a host paint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Kit,
@@ -198,6 +206,8 @@ pub enum Slot {
     DisclosureInk,
     /// A list row's selection fill.
     RowSelectedFill,
+    /// The AppKit slider's track fill (`NSSlider.trackFillColor`).
+    SliderNativeFill,
 }
 struct SlotSpec {
     family: &'static str,
@@ -207,13 +217,14 @@ struct SlotSpec {
     floor: Floor,
 }
 impl Slot {
-    pub const ALL: [Slot; 6] = [
+    pub const ALL: [Slot; 7] = [
         Slot::CheckboxInk,
         Slot::CheckboxOnInk,
         Slot::ProgressTrack,
         Slot::ProgressFill,
         Slot::DisclosureInk,
         Slot::RowSelectedFill,
+        Slot::SliderNativeFill,
     ];
     fn spec(self) -> SlotSpec {
         let s = |family, state, field, floor| SlotSpec { family, state, field, floor };
@@ -224,6 +235,7 @@ impl Slot {
             Slot::ProgressFill => s("progress", None, "fill", Floor::Panel),
             Slot::DisclosureInk => s("disclosure", None, "ink", Floor::Panel),
             Slot::RowSelectedFill => s("row", Some("selected"), "fill", Floor::Text),
+            Slot::SliderNativeFill => s("slider", Some(NATIVE), "fill", Floor::Panel),
         }
     }
     /// The checkbox ink checked or not.
@@ -243,12 +255,17 @@ impl Slot {
             None => format!("{}.{}", s.family, s.field),
         }
     }
+    /// A public AppKit knob (`native`), which the system draws when unset.
+    pub fn native(self) -> bool {
+        self.spec().state == Some(NATIVE)
+    }
     /// What `host` draws when no recipe sets this paint: the shared family's
-    /// stock, value for value what each host drew before looks.
-    pub fn stock(self, host: Host, t: &Tokens) -> Tint {
+    /// stock, value for value what each host drew before looks. `None` for a
+    /// native knob: the host sets nothing and the system draws its own.
+    pub fn stock(self, host: Host, t: &Tokens) -> Option<Tint> {
         let c = &t.colors;
         let solid = Tint::solid;
-        match (self, host) {
+        Some(match (self, host) {
             (Slot::CheckboxInk | Slot::CheckboxOnInk, Host::Kit) => solid(c.text),
             (Slot::CheckboxInk | Slot::CheckboxOnInk, Host::V4) => solid(c.secondary),
             (Slot::ProgressTrack, Host::Kit) => Tint { rgb: c.text, alpha: PROGRESS_TRACK_ALPHA },
@@ -257,9 +274,12 @@ impl Slot {
             (Slot::DisclosureInk, _) => solid(c.muted),
             (Slot::RowSelectedFill, Host::Kit) => Tint { rgb: c.text, alpha: t.translucency.selected },
             (Slot::RowSelectedFill, Host::V4) => solid(c.selected_fill),
-        }
+            (Slot::SliderNativeFill, _) => return None,
+        })
     }
 }
+/// The state-like key a native control's public knobs sit under.
+const NATIVE: &str = "native";
 /// The kit's progress track: the text ink at this alpha.
 const PROGRESS_TRACK_ALPHA: f32 = 0.12;
 
@@ -275,24 +295,35 @@ impl Tint {
     }
 }
 
-/// A control family both hosts draw, and the names each host knows it by:
+/// A control family the hosts draw, and the names each host knows it by:
 /// the one mapping from V4 components (`data-pm-component`) and GPUI kit
 /// calls to the shared recipe.
 pub struct Family {
     pub name: &'static str,
     /// V4 kit components drawn as this family.
     pub v4: &'static [&'static str],
-    /// GPUI kit calls (`Kit::<name>`) drawn as this family.
+    /// GPUI kit calls (`Kit::<name>`) drawn as this family; none for a
+    /// family only a native AppKit control takes.
     pub kit: &'static [&'static str],
+    /// Said after an unknown field, when the family's shape needs it.
+    hint: Option<&'static str>,
 }
 /// Every family a recipe reaches. A family's fields and states are its
 /// [`Slot`]s.
-pub const FAMILIES: [Family; 4] = [
+pub const FAMILIES: [Family; 5] = [
     // V4 `toggle` draws as a checkbox (panels/README.md §5.5).
-    Family { name: "checkbox", v4: &["checkbox", "toggle"], kit: &["check"] },
-    Family { name: "progress", v4: &["progress-row"], kit: &["progress"] },
-    Family { name: "disclosure", v4: &["disclosure-button"], kit: &["disclosure"] },
-    Family { name: "row", v4: &["list-item", "tree-item"], kit: &["row"] },
+    Family { name: "checkbox", v4: &["checkbox", "toggle"], kit: &["check"], hint: None },
+    // V4's slider is the system's NSSlider; the kit's drawn slider is not
+    // this family (it takes no native knob).
+    Family {
+        name: "slider",
+        v4: &["slider"],
+        kit: &[],
+        hint: Some("A slider is the system's NSSlider: set its knobs under native (native.fill)."),
+    },
+    Family { name: "progress", v4: &["progress-row"], kit: &["progress"], hint: None },
+    Family { name: "disclosure", v4: &["disclosure-button"], kit: &["disclosure"], hint: None },
+    Family { name: "row", v4: &["list-item", "tree-item"], kit: &["row"], hint: None },
 ];
 /// The family a V4 component draws as.
 pub fn family_of_v4(component: &str) -> Option<&'static Family> {
@@ -345,11 +376,12 @@ impl Layer {
             let Some(family) = FAMILIES.iter().find(|f| f.name == kind) else {
                 return Err(format!("{at}: unknown control. Recipes reach: {}.", family_names()));
             };
-            layer.family(family.name, recipe, &at)?;
+            layer.family(family, recipe, &at)?;
         }
         Ok(layer)
     }
-    fn family(&mut self, family: &'static str, recipe: &Value, at: &str) -> Result<(), String> {
+    fn family(&mut self, f: &Family, recipe: &Value, at: &str) -> Result<(), String> {
+        let family = f.name;
         let (base, states) = (fields(family, None), states(family));
         let fields_obj = recipe.as_object().ok_or_else(|| {
             format!("{at} needs an object such as {{ {}: \"#ff3b30\" }}.", base.first().or(states.first()).unwrap_or(&"ink"))
@@ -365,14 +397,17 @@ impl Layer {
                 })?;
                 for (field, value) in obj {
                     let Some(&name) = in_state.iter().find(|f| *f == field) else {
+                        let what = if state == NATIVE { "'s native look" } else { " state" };
                         return Err(format!(
-                            "{at}.{state}.{field}: unknown field. A {family} state sets: {}.",
+                            "{at}.{state}.{field}: unknown field. A {family}{what} sets: {}.",
                             in_state.join(", ")
                         ));
                     };
                     self.paints
                         .insert((family, Some(state), name), Paint::parse(value, &format!("{at}.{state}.{name}"))?);
                 }
+            } else if let Some(hint) = f.hint {
+                return Err(format!("{at}.{field}: unknown field. {hint}"));
             } else {
                 return Err(format!("{at}.{field}: unknown field. A {family} recipe sets: {}.", sets()));
             }
@@ -495,10 +530,11 @@ impl Recipes {
         (ratio < floor).then(|| {
             let ground = if slot.spec().floor == Floor::Panel { t.colors.panel } else { t.colors.text };
             format!(
-                "{} {} is {ratio:.2}:1 against {against} ({}); it keeps {floor}:1, so the stock paint draws.",
+                "{} {} is {ratio:.2}:1 against {against} ({}); it keeps {floor}:1, so the {} draws.",
                 slot.path(),
                 hex(c),
-                hex(ground)
+                hex(ground),
+                if slot.native() { "system's own" } else { "stock paint" }
             )
         })
     }
@@ -542,6 +578,18 @@ impl Styles {
     pub fn get(&self, slot: Slot) -> Option<u32> {
         self.paints[slot as usize]
     }
+    /// The AppKit slider's knobs.
+    pub fn slider(&self) -> Slider {
+        Slider { fill: self.get(Slot::SliderNativeFill) }
+    }
+}
+
+/// The AppKit slider's knobs as a recipe resolves them: `None` where no
+/// recipe applies, and the host leaves the knob unset (the system's own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Slider {
+    /// `trackFillColor`.
+    pub fill: Option<u32>,
 }
 
 /// The look a set of tokens draws with: the theme's recipes and what they
@@ -571,10 +619,12 @@ impl Look {
 }
 
 impl Tokens {
-    /// What `host` draws for `slot` with these tokens: the look's paint
-    /// where a recipe applies, else the host's stock.
+    /// What `host` draws for a drawn `slot` with these tokens: the look's
+    /// paint where a recipe applies, else the host's stock. (A native knob
+    /// has no stock of ours: read it with `Styles::get`.)
     pub fn look_ink(&self, slot: Slot, host: Host) -> Tint {
-        self.look.styles.get(slot).map_or_else(|| slot.stock(host, self), Tint::solid)
+        debug_assert!(!slot.native(), "{slot:?} is a native knob");
+        self.look.styles.get(slot).map(Tint::solid).or_else(|| slot.stock(host, self)).unwrap_or(Tint::solid(0))
     }
     /// These tokens with `recipes` as their look, window-wide. Call after
     /// every patch: token paints resolve against these values.
@@ -720,7 +770,11 @@ mod tests {
     #[test]
     fn invalid_recipes_are_refused_with_the_valid_names() {
         for (theme, says) in [
-            (json!({"controls":{"switch":{"ink":"#ff0000"}}}), "Recipes reach: checkbox"),
+            (json!({"controls":{"switch":{"ink":"#ff0000"}}}), "Recipes reach: checkbox, slider"),
+            (json!({"controls":{"slider":{"fill":"#ff0000"}}}), "set its knobs under native"),
+            (json!({"controls":{"slider":{"native":{"knob":"#ff0000"}}}}), "sets: fill"),
+            (json!({"controls":{"slider":{"native":{"fill":"red"}}}}), "colors.accent"),
+            (json!({"controls":{"slider":{"native":"#ff0000"}}}), "native needs an object"),
             (json!({"controls":{"checkbox":{"fill":"#ff0000"}}}), "sets: ink, on"),
             (json!({"controls":{"checkbox":{"ink":"red"}}}), "colors.accent"),
             (json!({"controls":{"checkbox":{"ink":"#ff00"}}}), "not a \"#rrggbb\""),
@@ -750,6 +804,41 @@ mod tests {
         assert_eq!(r.recipe_json(Some(&panel("inspector"))), json!({"checkbox":{"ink":"#0a84ff"}}));
         assert_eq!(r.recipe_json(Some(&panel("mixer"))), Value::Null);
         assert_eq!(r.scopes().map(ScopeId::key).collect::<Vec<_>>(), ["panel:inspector"]);
+    }
+
+    /// Slice 3: the slider's native track fill. Unset is the system's
+    /// own fill (the host sets nothing); the later layer wins; a token
+    /// resolves in the panel; a paint under the floor stays the system's.
+    #[test]
+    fn the_slider_track_fill_resolves_per_scope() {
+        let fill = |theme: Value, panel: Option<&str>| Recipes::parse(&theme).unwrap().resolve(panel, &dark()).slider().fill;
+        let root = json!({"controls":{"slider":{"native":{"fill":"#ff3b30"}}}});
+        let scoped = json!({"controls":{"slider":{"native":{"fill":"#ff3b30"}}},
+            "scopes":{"panel:com.example.meter":{"controls":{"slider":{"native":{"fill":"#0a84ff"}}}}}});
+        let table: Vec<(&str, Value, Option<&str>, Option<u32>)> = vec![
+            ("stock: the system's fill", json!({}), Some("mixer"), None),
+            ("a checkbox recipe leaves the slider alone", json!({"controls":{"checkbox":{"ink":"#ff3b30"}}}), Some("mixer"), None),
+            ("root reaches every panel", root.clone(), Some("mixer"), Some(RED)),
+            ("a panel scope beats the root there", scoped.clone(), Some("com.example.meter"), Some(BLUE)),
+            ("and stays out of another panel", scoped.clone(), Some("mixer"), Some(RED)),
+            ("the generic surface scope", json!({"scopes":{"panel":{"controls":{"slider":{"native":{"fill":"#30d158"}}}}}}), Some("mixer"), Some(GREEN)),
+            ("a token paint", json!({"controls":{"slider":{"native":{"fill":"colors.accent"}}}}), None, Some(dark().colors.accent)),
+        ];
+        for (name, theme, panel, want) in table {
+            assert_eq!(fill(theme, panel), want, "{name}");
+        }
+        let r = Recipes::parse(&scoped).unwrap();
+        assert_eq!(r.recipe_json(None)["slider"], json!({"native":{"fill":"#ff3b30"}}));
+        assert!(r.recipe_json(None).get("checkbox").is_none());
+        let near = color::mix(dark().colors.panel, 0xffffff, 0.04);
+        let faint = Recipes::parse(&json!({"controls":{"slider":{"native":{"fill":format!("#{near:06x}")}}}})).unwrap();
+        assert_eq!(faint.resolve(None, &dark()).slider().fill, None);
+        let d = faint.diagnostics(None, &dark());
+        assert!(d.len() == 1 && d[0].starts_with("slider.native.fill"), "{d:?}");
+        // A recipe-only change to the fill rethemes (tokens compare unequal).
+        let a = dark().with_recipes(Arc::new(Recipes::parse(&root).unwrap()));
+        assert_eq!(a.colors, dark().colors);
+        assert_ne!(a, dark());
     }
 
     /// Scope ids (slice 2): root, then the panel's surface, then the panel.
@@ -842,7 +931,8 @@ mod tests {
                 (Slot::DisclosureInk, Tint::solid(c.muted), Tint::solid(c.muted)),
                 (Slot::RowSelectedFill, Tint { rgb: c.text, alpha: t.translucency.selected }, Tint::solid(c.selected_fill)),
             ];
-            assert_eq!(table.len(), Slot::ALL.len());
+            assert_eq!(table.len(), Slot::ALL.iter().filter(|s| !s.native()).count());
+            assert_eq!(Slot::SliderNativeFill.stock(Host::V4, &t), None, "a native knob is the system's");
             for (slot, kit, v4) in table {
                 assert_eq!(t.look_ink(slot, Host::Kit), kit, "{slot:?}");
                 assert_eq!(t.look_ink(slot, Host::V4), v4, "{slot:?}");
@@ -857,7 +947,8 @@ mod tests {
     #[test]
     fn every_family_maps_both_hosts() {
         for f in &FAMILIES {
-            assert!(!f.v4.is_empty() && !f.kit.is_empty(), "{}", f.name);
+            let native = Slot::ALL.iter().filter(|s| s.spec().family == f.name).all(|s| s.native());
+            assert!(!f.v4.is_empty() && (native || !f.kit.is_empty()), "{}", f.name);
             assert!(Slot::ALL.iter().any(|s| s.spec().family == f.name), "{}", f.name);
             for v in f.v4 {
                 assert_eq!(family_of_v4(v).map(|g| g.name), Some(f.name));
@@ -901,7 +992,7 @@ mod tests {
             (json!({"controls":{"row":{"fill":"#ff0000"}}}), "A row recipe sets: selected"),
             (json!({"controls":{"row":{"selected":{"ink":"#ff0000"}}}}), "A row state sets: fill"),
             (json!({"controls":{"disclosure":{"on":{"ink":"#ff0000"}}}}), "A disclosure recipe sets: ink"),
-            (json!({"controls":{"slider":{}}}), "Recipes reach: checkbox, progress, disclosure, row"),
+            (json!({"controls":{"switch":{}}}), "Recipes reach: checkbox, slider, progress, disclosure, row"),
             (json!({"controls":{"progress":"#ff0000"}}), "needs an object"),
         ] {
             let error = Recipes::parse(&theme).unwrap_err();
