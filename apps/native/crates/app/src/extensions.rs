@@ -3284,13 +3284,12 @@ impl Controller {
                     .map(|p| (p.snapshot.doc_id, p.snapshot.revision)),
             );
         }
-        let controls = self
-            .shell
-            .as_ref()
-            .and_then(|s| s.upgrade())
-            .map(|editor| editor.read(cx).controls.clone())
-            .unwrap_or_else(|| self.extensions.control_styles.borrow().clone());
-        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        // A page can open while the window is drawing (a built-in fork just
+        // switched off, so its stock panel needs a page mid-render). Reading the
+        // shell `Editor` then would be a double lease and abort the app, so use
+        // the copy `sync_extension_control_styles` keeps current on every
+        // control-plane change; it also restyles pages opened before that.
+        let controls = self.extensions.control_styles.borrow().clone();
         let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
         host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());
