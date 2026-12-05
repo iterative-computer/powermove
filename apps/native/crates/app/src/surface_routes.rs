@@ -292,6 +292,19 @@ impl Controller {
     /// Settings › Extensions › Delete…: asks first (default Cancel), then the
     /// folder moves to the archive and the extension unloads everywhere.
     fn archive_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        let window = self.account_window(cx);
+        self.archive_extension_in(id, window, true, None, cx);
+    }
+    /// Archives an extension, attaching any confirmation/error sheet to `window`.
+    /// When `confirm` is false (continuous deletes in Panel Library), runs at once.
+    pub(crate) fn archive_extension_in(
+        &mut self,
+        id: String,
+        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        confirm: bool,
+        on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::alert::{Alert, Button};
         let name = self
             .kernel
@@ -302,20 +315,26 @@ impl Controller {
             .and_then(|r| r.get("name"))
             .and_then(pm_model::Value::as_str)
             .map_or_else(|| id.clone(), str::to_owned);
-        let window = self.account_window(cx);
-        let rx = Alert::new(
-            format!("Delete {name}?"),
-            "Its files move to the archive in your Powermove profile, and its settings are kept.",
-            vec![
-                Button::new("Cancel", false).default().cancel(),
-                Button::new("Delete", true).destructive(),
-            ],
-        )
-        .sheet(&window);
+        let rx = confirm.then(|| {
+            Alert::new(
+                format!("Delete {name}?"),
+                "Its files move to the archive in your Powermove profile, and its settings are kept.",
+                vec![
+                    Button::new("Cancel", false).default().cancel(),
+                    Button::new("Delete", true).destructive(),
+                ],
+            )
+            .sheet(&window)
+        });
         let (kernel, profile) = (self.kernel.clone(), self.profile.clone());
         cx.spawn(async move |_, cx| {
-            if rx.recv().await != Ok(Some(true)) {
-                return;
+            if let Some(rx) = rx {
+                if rx.recv().await != Ok(Some(true)) {
+                    return;
+                }
+                if let Some(on_confirm) = on_confirm {
+                    let _ = cx.update(on_confirm);
+                }
             }
             let done = cx
                 .background_spawn(async move {

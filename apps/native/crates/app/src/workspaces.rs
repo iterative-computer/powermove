@@ -332,11 +332,37 @@ fn activate_name(v: &Controller, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 impl Controller {
+    /// Deletes a saved workspace immediately without showing a confirmation sheet.
+    pub(crate) fn delete_workspace_now(
+        &mut self,
+        id: String,
+        name: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.host
+            .borrow()
+            .send_command(&format!("layout:delete:{id}"), vec![]);
+        self.workspaces_status = format!("Deleted {name}");
+        cx.notify();
+    }
     /// S012: `Delete the workspace “{name}”?`, Cancel the default.
     pub fn confirm_workspace_delete(
         &mut self,
         id: String,
         name: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let window = self.host.borrow().window.clone();
+        self.confirm_workspace_delete_in(id, name, window, None, cx);
+    }
+    /// S012 confirmation attached to `window`, optionally invoking `on_confirm`
+    /// when the user confirms deletion.
+    pub(crate) fn confirm_workspace_delete_in(
+        &mut self,
+        id: String,
+        name: String,
+        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        on_confirm: Option<Box<dyn FnOnce(&mut gpui::App)>>,
         cx: &mut gpui::Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
@@ -348,15 +374,14 @@ impl Controller {
                 Button::new("Delete Workspace", true).destructive(),
             ],
         );
-        let answer = alert.sheet(&self.host.borrow().window.clone());
+        let answer = alert.sheet(&window);
         cx.spawn(async move |this, cx| {
             if answer.recv().await == Ok(Some(true)) {
+                if let Some(on_confirm) = on_confirm {
+                    let _ = cx.update(on_confirm);
+                }
                 let _ = this.update(cx, |v, cx| {
-                    v.host
-                        .borrow()
-                        .send_command(&format!("layout:delete:{id}"), vec![]);
-                    v.workspaces_status = format!("Deleted {name}");
-                    cx.notify();
+                    v.delete_workspace_now(id, name, cx);
                 });
             }
         })

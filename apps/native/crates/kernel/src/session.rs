@@ -390,6 +390,9 @@ pub(crate) struct Session {
     /// that file once the folder syncs, so that save expects the file that
     /// is there.
     pub unfinalized: Option<Unfinalized>,
+    /// True when this session originated from `SessionSource::New` and has not
+    /// been explicitly saved yet (so Home Recents hides the blank stub).
+    pub unsaved_new: bool,
     /// The journal folder of a session saving to a library slot, chosen at
     /// open and kept: the slot when that slot is what opened, otherwise the
     /// id it opened under (a copy made by the open), where the next open of
@@ -1124,7 +1127,7 @@ impl Kernel {
             }
             ShellCall::Save(handle) => {
                 self.check_session(&handle)?;
-                self.save_session(&handle, None)
+                self.save_session_marked(&handle, None, true)
             }
             ShellCall::SaveAs {
                 session,
@@ -1132,7 +1135,7 @@ impl Kernel {
                 replace,
             } => {
                 self.check_session(&session)?;
-                self.save_session(&session, Some((path, replace)))
+                self.save_session_marked(&session, Some((path, replace)), true)
             }
             ShellCall::Close(handle) if self.fault(&handle.project).is_some() => {
                 // Nothing of a stopped project is written: its journal holds
@@ -1194,7 +1197,7 @@ impl Kernel {
                     let kept = (!edited)
                         .then(|| self.library.as_ref().map(|w| w.keep_time(true)))
                         .flatten();
-                    let saved = self.save_session(&handle, None);
+                    let saved = self.save_session_marked(&handle, None, edited);
                     if let (Some(w), Some(was)) = (&self.library, kept) {
                         w.keep_time(was);
                     }
@@ -1585,6 +1588,7 @@ impl Kernel {
             s.destination = Destination::File(path);
             s.lock = pending.lock;
         }
+        self.sessions.get_mut(&session.project).unwrap().unsaved_new = false;
         if self.library.is_some() {
             self.save_library_slot(&session.project, &session.project, false)?;
         }
@@ -2613,6 +2617,11 @@ impl Kernel {
             (Destination::Library(slot), _) => slot.clone(),
             _ => id.clone(),
         };
+        let unsaved_new = matches!(source, OpenSource::Untitled(_))
+            || meta
+                .get("unsavedNew")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let durable_id = (journal_id != id).then(|| journal_id.clone());
         let mut info = self.open_known(&id, source, known, durable_id.as_deref())?;
         // What the first save would work out about a long undo history on
@@ -2646,6 +2655,7 @@ impl Kernel {
                 unfinalized: None,
                 journal_id,
                 kept_file,
+                unsaved_new,
             },
         );
         // What an open writes to the library (view state, a format upgrade,
@@ -2780,6 +2790,30 @@ impl Kernel {
         now == path
             || matches!((std::fs::canonicalize(now), std::fs::canonicalize(path)),
                 (Ok(a), Ok(b)) if a == b)
+    }
+    fn save_session_marked(
+        &mut self,
+        handle: &SessionHandle,
+        save_as: Option<(PathBuf, bool)>,
+        mark_saved: bool,
+    ) -> Result<ShellReply, KernelFailure> {
+        let was_unsaved_new = self
+            .sessions
+            .get(&handle.project)
+            .is_some_and(|s| s.unsaved_new);
+        if mark_saved
+            && let Some(s) = self.sessions.get_mut(&handle.project)
+        {
+            s.unsaved_new = false;
+        }
+        let result = self.save_session(handle, save_as);
+        if result.is_err()
+            && mark_saved
+            && let Some(s) = self.sessions.get_mut(&handle.project)
+        {
+            s.unsaved_new = was_unsaved_new;
+        }
+        result
     }
     fn save_session(
         &mut self,
@@ -2999,6 +3033,13 @@ impl Kernel {
                 Some(file) => m.insert("file", file),
                 None => m.remove("file"),
             };
+        }
+        if let Value::Object(m) = &mut meta {
+            if session.unsaved_new {
+                m.insert("unsavedNew", Value::Bool(true));
+            } else {
+                m.remove("unsavedNew");
+            }
         }
         let writer = self
             .library
@@ -4046,7 +4087,14 @@ impl Kernel {
             .get(id)
             .map(|ui| ui.to_session())
             .unwrap_or_else(|| session.meta.clone());
-        let meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
+        let mut meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
+        if let Value::Object(m) = &mut meta {
+            if session.unsaved_new {
+                m.insert("unsavedNew", Value::Bool(true));
+            } else {
+                m.remove("unsavedNew");
+            }
+        }
         writer
             .set(&format!("projectMeta.{id}"), meta.clone())
             .and_then(|()| writer.flush())

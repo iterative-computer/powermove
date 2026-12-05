@@ -612,11 +612,14 @@ impl Editor {
             _ => return Err(format!("Unknown interface mod {id:?}")),
         }
         self.sync_hidden_panel_headers_from_chrome();
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
+        self.prune_mounted_component_state();
         self.rebuild_tokens();
         if let Some(h) = &self.host {
             let mut h = h.borrow_mut();
-            h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.persist_interface_mod();
         cx.notify();
@@ -631,6 +634,8 @@ impl Editor {
         self.chrome.toolbar.hide_extension_items = Some(true);
         self.hidden_panel_headers.clear();
         self.controls = pm_design::ControlStyleRegistry::default();
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
         self.prune_mounted_component_state();
         let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         let keymap_table = crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
@@ -641,8 +646,8 @@ impl Editor {
             if let Some(table) = keymap_table {
                 h.set_keymap(table);
             }
-            h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.persist_interface_mod();
         cx.notify();
@@ -673,6 +678,9 @@ impl Editor {
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
+        self.prune_mounted_component_state();
         if let Some(ws) = workspace_preset {
             let _ = self.apply_workspace_preset(ws);
         }
@@ -682,8 +690,8 @@ impl Editor {
             if let Some(table) = keymap_table {
                 h.set_keymap(table);
             }
-            h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.persist_interface_mod();
         cx.notify();
@@ -853,9 +861,7 @@ impl Editor {
             let mut h = h.borrow_mut();
             h.look = self.look.clone();
             h.update_tokens(self.tokens.clone());
-            if !self.controls.is_empty() {
-                h.apply_control_styles(&self.controls);
-            }
+            h.apply_control_styles(&self.controls);
         }
     }
 
@@ -951,6 +957,8 @@ impl Editor {
         self.chrome = plane.chrome.clone();
         self.sync_hidden_panel_headers_from_chrome();
         self.controls = plane.controls.clone();
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
         self.prune_mounted_component_state();
         self.rebuild_tokens();
         if let Some(h) = &self.host {
@@ -958,8 +966,8 @@ impl Editor {
             h.set_keymap(table);
             h.select_tool(&self.tool);
             h.set_shape_variant(&plane.active_shape_variant);
-            h.apply_toolbar_override(&self.chrome.toolbar);
             h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.save();
         cx.notify();

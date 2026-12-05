@@ -5667,6 +5667,53 @@ fn apply_toolbar_controls_on_delegate(
             let resolved = registry.resolve(tokens, "segmented", "toolbar", "toolbar.tools");
             let want_flat = resolved.wants_flat_native_replacement();
             let mapped = target.ivars().tool_segments.borrow().clone();
+            let mut item = item;
+            let is_flat_item = delegate
+                .ivars()
+                .flat_menu_items
+                .borrow()
+                .get("tools")
+                .is_some_and(|flat| std::ptr::eq(&*item, &**flat));
+            if !is_flat_item {
+                delegate
+                    .ivars()
+                    .stock_menu_items
+                    .borrow_mut()
+                    .entry("tools".into())
+                    .or_insert_with(|| item.clone());
+            }
+            if want_flat || mount.is_some() {
+                let flat_item = {
+                    let mut flat_menu_items = delegate.ivars().flat_menu_items.borrow_mut();
+                    flat_menu_items
+                        .entry("tools".into())
+                        .or_insert_with(|| {
+                            NSToolbarItem::initWithItemIdentifier(
+                                NSToolbarItem::alloc(mtm),
+                                &NSString::from_str("tools"),
+                            )
+                        })
+                        .clone()
+                };
+                if !is_flat_item || !std::ptr::eq(&*item, &*flat_item) {
+                    flat_item.setLabel(&item.label());
+                    flat_item.setToolTip(item.toolTip().as_deref());
+                    flat_item.setHidden(item.isHidden());
+                    swap_toolbar_item_in_place(toolbar, delegate, "tools", &flat_item);
+                    item = flat_item;
+                }
+            } else if is_flat_item {
+                let stock_item = delegate
+                    .ivars()
+                    .stock_menu_items
+                    .borrow()
+                    .get("tools")
+                    .cloned();
+                if let Some(stock_item) = stock_item {
+                    swap_toolbar_item_in_place(toolbar, delegate, "tools", &stock_item);
+                    item = stock_item;
+                }
+            }
             if want_flat {
                 let mut flat_slot = delegate.ivars().flat_tools.borrow_mut();
                 let flat = flat_slot.get_or_insert_with(|| {
@@ -5741,15 +5788,17 @@ fn apply_toolbar_controls_on_delegate(
                 };
                 item.setBordered(false);
                 item.setView(Some(&composed));
-            } else {
-                if let Some(b) = &base {
-                    item.setBordered(b.bordered);
-                }
-                if let Some((normal, vector)) = delegate.ivars().tool_groups.borrow().clone() {
-                    let is_vec = VECTOR_TOOLS.iter().any(|(c, _, _)| *c == selected_tool);
-                    let shown: &NSView = if is_vec { &vector } else { &normal };
+            } else if let Some((normal, vector)) = delegate.ivars().tool_groups.borrow().clone() {
+                let is_vec = VECTOR_TOOLS.iter().any(|(c, _, _)| *c == selected_tool);
+                let shown: &NSView = if is_vec { &vector } else { &normal };
+                if item
+                    .view()
+                    .is_none_or(|current| !std::ptr::eq(&*current, shown))
+                {
                     item.setView(Some(shown));
                 }
+                shown.setNeedsLayout(true);
+                shown.setNeedsDisplay(true);
             }
             let mod_hidden = toolbar_hidden(&delegate.ivars().mods.borrow(), "tools");
             item.setHidden(aside || mod_hidden || resolved.hidden);
@@ -6416,18 +6465,27 @@ impl Host {
         let Some(root) = (unsafe { content.superview() }) else {
             return;
         };
+        if !hide {
+            root.layoutSubtreeIfNeeded();
+        }
         fn walk(view: &NSView, in_toolbar: bool, hide: bool) {
             let cls = objc2::runtime::AnyObject::class(view)
                 .name()
                 .to_string_lossy();
             let tb = in_toolbar || cls.contains("NSToolbarView");
             let subviews = view.subviews();
-            if tb
-                && subviews.is_empty()
-                && (cls.contains("NSGlassEffectView") || cls.contains("NSGlassEffectContainerView"))
-            {
-                view.setHidden(hide);
-                return;
+            let is_glass =
+                cls.contains("NSGlassEffectView") || cls.contains("NSGlassEffectContainerView");
+            if tb && is_glass {
+                if hide {
+                    if subviews.is_empty() {
+                        view.setHidden(true);
+                        return;
+                    }
+                } else if view.isHidden() {
+                    view.setHidden(false);
+                    view.setNeedsDisplay(true);
+                }
             }
             for sub in subviews.to_vec() {
                 walk(&sub, tb, hide);

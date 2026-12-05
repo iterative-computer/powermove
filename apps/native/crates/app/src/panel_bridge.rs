@@ -2936,15 +2936,14 @@ fn sync_editor_to_controller(
         )
     };
     c.update(cx, |c, cx| {
-        c.builtins.timeline_chrome = next_timeline_chrome;
-        c.builtins.interface_mods = next_interface_mods;
-        c.builtins.hidden_panel_headers = next_hidden_panel_headers;
-        c.host.borrow_mut().tokens = next_tokens.clone();
-        c.sync_extension_control_styles(&next_controls);
-        c.sync_surface_control_styles(&next_tokens, &next_controls, cx);
-        c.sync_extension_custom_css();
-        c.update_builtins(cx);
-        cx.notify();
+        c.sync_hydrated_shell(
+            next_tokens,
+            next_controls,
+            next_timeline_chrome,
+            next_interface_mods,
+            next_hidden_panel_headers,
+            cx,
+        );
     });
 }
 
@@ -4013,7 +4012,7 @@ fn read_kernel_workspace(c: &Controller) -> Option<Value> {
     Some(model_to_json(&published.workspace))
 }
 
-fn write_kernel_timeline_chrome(
+pub(crate) fn write_kernel_timeline_chrome(
     c: &Controller,
     next_timeline: &Value,
     cx: &mut Context<Controller>,

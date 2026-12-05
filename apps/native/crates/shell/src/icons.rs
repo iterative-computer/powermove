@@ -131,7 +131,7 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "gearshape" => g(pierre!("GearFill")),
         "sparkles" => g(pierre!("Sparkles")),
         "square.grid.2x2" => g(drawn!("grid")),
-        "trash" => g(pierre!("BinFill")),
+        "trash" => g(drawn!("trash")),
         "clock.fill" => g(drawn!("recents")),
         "basket.fill" => g(drawn!("store")),
         "person.crop.circle.fill" => g(drawn!("account")),

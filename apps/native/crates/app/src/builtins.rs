@@ -6022,6 +6022,20 @@ impl Controller {
         out
     }
 
+    fn timeline_tokens_for(
+        tokens: &pm_design::Tokens,
+        tl: &pm_shell::control_plane::TimelineChromeOverride,
+    ) -> pm_design::Tokens {
+        let workspace = if tl.is_empty() {
+            pm_model::Value::Null
+        } else {
+            let chrome = tl.to_camel_json();
+            pm_model::json::parse(&json!({ "chrome": { "timeline": chrome } }).to_string())
+                .unwrap_or(pm_model::Value::Null)
+        };
+        timeline_chrome(tokens.clone(), &workspace)
+    }
+
     pub(crate) fn sync_surface_control_styles(
         &mut self,
         tokens: &pm_design::Tokens,
@@ -6029,12 +6043,14 @@ impl Controller {
         cx: &mut App,
     ) {
         self.builtins.controls = controls.clone();
-        let tl = &self.builtins.timeline_chrome;
+        let tl = self.builtins.timeline_chrome.clone();
         let show_footer = tl.show_footer.unwrap_or(true);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
-        let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, tl);
+        let timeline_tokens = Self::timeline_tokens_for(tokens, &tl);
+        let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |ts, cx| {
+                ts.set_tokens(timeline_tokens.clone(), cx);
                 ts.set_control_styles(timeline_controls.clone(), cx);
                 ts.set_footer_visibility(show_footer, show_zoom, cx);
             });
@@ -6044,7 +6060,7 @@ impl Controller {
         }
         for (id, view) in &self.builtins.views {
             let (view_tokens, view_controls) = if id == "timeline" {
-                (tokens.clone(), &timeline_controls)
+                (timeline_tokens.clone(), &timeline_controls)
             } else {
                 (tokens.clone(), controls)
             };
@@ -6081,6 +6097,7 @@ impl Controller {
         self.host.borrow_mut().tokens = next_tokens.clone();
         self.sync_extension_control_styles(&next_controls);
         self.sync_surface_control_styles(&next_tokens, &next_controls, cx);
+        self.sync_extension_custom_css();
         self.update_builtins(cx);
         cx.notify();
     }
@@ -6105,6 +6122,14 @@ impl Controller {
                 editor.hidden_panel_headers(),
             )
         });
+        let desired_timeline = if next_timeline_chrome.is_empty() {
+            Value::Null
+        } else {
+            next_timeline_chrome.to_camel_json()
+        };
+        if self.session.is_some() {
+            let _ = crate::panel_bridge::write_kernel_timeline_chrome(self, &desired_timeline, cx);
+        }
         self.sync_hydrated_shell(
             next_tokens,
             next_controls,

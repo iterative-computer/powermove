@@ -262,8 +262,11 @@ impl KernelLibrary {
         let mut rows = Vec::with_capacity(recent.len() + trash.len());
         let mut recents = BTreeSet::new();
         for raw in recent {
+            let unsaved_new = raw.get("unsavedNew").and_then(Value::as_bool) == Some(true);
             let row = self.row(&store, raw, false)?;
-            recents.insert(row.id.clone());
+            if !unsaved_new {
+                recents.insert(row.id.clone());
+            }
             rows.push(row);
         }
         for entry in trash {

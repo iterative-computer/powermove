@@ -104,6 +104,19 @@ fn named_by_body(id: &str, project: &Value, rows: &mut [Value], trash: &mut [Val
         }
     }
 }
+fn sync_unsaved_new_flag(id: &str, unsaved_new: bool, rows: &mut [Value]) {
+    for row in rows.iter_mut() {
+        if let Value::Object(row) = row
+            && row.get("id").and_then(Value::as_str) == Some(id)
+        {
+            if unsaved_new {
+                row.insert("unsavedNew", Value::Bool(true));
+            } else {
+                row.remove("unsavedNew");
+            }
+        }
+    }
+}
 /// A Home row's mark: its name is newer than its project's body (a rename
 /// while no window had it open), and an open names the project from it.
 pub const RENAMED: &str = "renamed";
@@ -303,6 +316,11 @@ impl LibraryWriter {
         crate::model::strip_derived_key_ids(&mut project);
         let (mut rows, mut trash) = self.entry_rows(id, &project, preserve_trash)?;
         named_by_body(id, &project, &mut rows, &mut trash);
+        sync_unsaved_new_flag(
+            id,
+            meta.get("unsavedNew").and_then(Value::as_bool) == Some(true),
+            &mut rows,
+        );
         let mut envelope = Map::new();
         envelope.insert("v", Value::from("1.2.0"));
         envelope.insert("proj", project);
@@ -349,6 +367,7 @@ impl LibraryWriter {
     ) -> Result<(), LibraryError> {
         let (mut rows, mut trash) = self.entry_rows(id, summary, preserve_trash)?;
         named_by_body(id, summary, &mut rows, &mut trash);
+        sync_unsaved_new_flag(id, false, &mut rows);
         self.batch(vec![
             (format!("projectMeta.{id}"), Some(meta)),
             ("projects".into(), Some(Value::Array(rows))),
@@ -363,7 +382,12 @@ impl LibraryWriter {
     /// A library project opened unchanged: first in recents, with its view
     /// state, and its body left as it is.
     pub fn touch_entry(&self, id: &str, summary: &Value, meta: Value) -> Result<(), LibraryError> {
-        let (rows, trash) = self.entry_rows(id, summary, true)?;
+        let (mut rows, trash) = self.entry_rows(id, summary, true)?;
+        sync_unsaved_new_flag(
+            id,
+            meta.get("unsavedNew").and_then(Value::as_bool) == Some(true),
+            &mut rows,
+        );
         self.batch(vec![
             (format!("projectMeta.{id}"), Some(meta)),
             ("projects".into(), Some(Value::Array(rows))),

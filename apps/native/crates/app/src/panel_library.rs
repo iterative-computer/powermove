@@ -14,6 +14,9 @@ use pm_shell::symbol::Weight;
 use pm_shell::workspace;
 
 const TITLE: &str = "Panel Library";
+/// Within this window after a confirmed delete in Panel Library, continuous
+/// deletes run without re-prompting with another confirmation dialog.
+const CONTINUOUS_DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn panel_action(open: bool, elapsed: Option<std::time::Duration>) -> &'static str {
     if open && elapsed.is_some_and(|t| t < std::time::Duration::from_millis(1500)) {
@@ -222,6 +225,9 @@ pub struct PanelLibrary {
     added: std::collections::HashMap<String, std::time::Instant>,
     errors: std::collections::HashMap<String, String>,
     announcement: String,
+    /// When the user last confirmed or executed a delete in this Panel Library
+    /// window, so continuous deletes skip redundant confirmation dialogs.
+    last_delete_confirmed_at: Option<std::time::Instant>,
     #[cfg(test)]
     fixture: Option<(Vec<PanelCard>, Vec<WorkspaceCard>)>,
 }
@@ -446,7 +452,104 @@ impl PanelLibrary {
             .and_then(WeakEntity::upgrade)
             .is_some_and(|e| e.read(cx).session.is_some())
     }
+    fn should_skip_delete_confirm(&self, now: std::time::Instant) -> bool {
+        self.last_delete_confirmed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CONTINUOUS_DELETE_WINDOW)
+    }
+    fn record_delete_confirmed(&mut self, now: std::time::Instant) {
+        self.last_delete_confirmed_at = Some(now);
+    }
+    fn delete_workspace(
+        &mut self,
+        id: String,
+        name: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.should_skip_delete_confirm(now) {
+            self.record_delete_confirmed(now);
+            editor.update(cx, |e, cx| e.delete_workspace_now(id, name, cx));
+            return;
+        }
+        let sheet_window = crate::platform::ns_window(window)
+            .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
+        let this = cx.entity().downgrade();
+        let on_confirm = Box::new(move |cx: &mut App| {
+            let _ = this.update(cx, |v, _| {
+                v.record_delete_confirmed(std::time::Instant::now());
+            });
+        });
+        editor.update(cx, |e, cx| {
+            e.confirm_workspace_delete_in(id, name, sheet_window, Some(on_confirm), cx)
+        });
+    }
+    fn delete_panel(&mut self, command: String, window: &Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let skip_confirm = self.should_skip_delete_confirm(now);
+        let sheet_window = crate::platform::ns_window(window)
+            .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
+        if let Some(ext_id) = command.strip_prefix("extensionArchive.") {
+            if skip_confirm {
+                self.record_delete_confirmed(now);
+                editor.update(cx, |e, cx| {
+                    e.archive_extension_in(ext_id.to_owned(), sheet_window, false, None, cx)
+                });
+            } else {
+                let this = cx.entity().downgrade();
+                let on_confirm = Box::new(move |cx: &mut App| {
+                    let _ = this.update(cx, |v, _| {
+                        v.record_delete_confirmed(std::time::Instant::now());
+                    });
+                });
+                editor.update(cx, |e, cx| {
+                    e.archive_extension_in(
+                        ext_id.to_owned(),
+                        sheet_window,
+                        true,
+                        Some(on_confirm),
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
+        if let Some(panel_id) = command.strip_prefix("library-delete:") {
+            if skip_confirm {
+                self.record_delete_confirmed(now);
+                editor.update(cx, |e, cx| {
+                    e.delete_library_panel_now(panel_id.to_owned(), cx)
+                });
+            } else {
+                let this = cx.entity().downgrade();
+                let on_confirm = Box::new(move |cx: &mut App| {
+                    let _ = this.update(cx, |v, _| {
+                        v.record_delete_confirmed(std::time::Instant::now());
+                    });
+                });
+                editor.update(cx, |e, cx| {
+                    e.confirm_library_panel_delete_in(
+                        panel_id.to_owned(),
+                        sheet_window,
+                        Some(on_confirm),
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
+        editor.read(cx).host.borrow().send_command(&command, vec![]);
+    }
     fn send(&mut self, command: String, cx: &mut Context<Self>) {
+        // Any non-delete interaction ends a continuous-delete streak so a later
+        // accidental delete asks for confirmation again.
+        self.last_delete_confirmed_at = None;
         if let Some(id) = command.strip_prefix("panel:activate:") {
             if let Some(shell) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
                 let was_open = shell.read(cx).layout.find(id).is_some();
@@ -592,6 +695,7 @@ impl PanelLibrary {
         let cover_w = width - 2. * inset;
         div()
             .id(SharedString::from(format!("library-card-{id}")))
+            .group(SharedString::from(format!("library-card-{id}")))
             .flex_none()
             .w(px(width))
             .p(px(inset))
@@ -699,11 +803,24 @@ impl PanelLibrary {
         );
         let editor = self.editor.as_ref().and_then(WeakEntity::upgrade);
         let owner = editor.as_ref().and_then(|e| {
-            e.read(cx)
-                .extensions
+            let e = e.read(cx);
+            e.extensions
                 .stores
                 .get(&card.id)
                 .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    e.extensions
+                        .surfaces
+                        .contains_key(&card.id)
+                        .then(|| card.id.clone())
+                })
+                .or_else(|| {
+                    e.kernel
+                        .state()
+                        .extensions
+                        .contains_key(&card.id)
+                        .then(|| card.id.clone())
+                })
         });
         let (dimmed, metadata) = match (owner.as_ref(), editor.as_ref()) {
             (Some(id), Some(e)) => {
@@ -746,27 +863,27 @@ impl PanelLibrary {
         let delete_command = owner
             .map(|id| format!("extensionArchive.{id}"))
             .or_else(|| (card.origin == Origin::Yours).then(|| format!("library-delete:{}", card.id)));
-        let key = kit::key(&format!("library-card-{}", card.id));
-        let hover = if self.focused.as_deref() == Some(&card.id) {
-            1.
-        } else {
-            kit.hovered(key)
-        };
+        let group = SharedString::from(format!("library-card-{}", card.id));
+        let focused = self.focused.as_deref() == Some(&card.id);
         let delete = delete_command.clone().map(|command| {
             kit.destructive_icon_button(
                 format!("library-delete-{}", card.id),
                 "trash",
                 format!("Delete {}", card.title),
             )
-            .opacity(hover)
+            .opacity(if focused { 1. } else { 0. })
+            .group_hover_style(group.clone(), |s| s.opacity(1.))
+            .hover_style(|s| s.opacity(1.))
             .rounded(px(t.radius.nested(
                 t.radius.nested(pm_shell::scale().settings.group_radius, t.space.sm),
                 t.space.xs,
             )))
             .bg(rgb(c.floating))
-            .on_click(cx.listener(move |v, _, _, cx| {
+            .border_1()
+            .border_color(kit::ink(c.text, pm_design::Ink::new().edge))
+            .on_click(cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
-                v.send(command.clone(), cx)
+                v.delete_panel(command.clone(), window, cx);
             }))
             .into_any_element()
         });
@@ -779,14 +896,14 @@ impl PanelLibrary {
             .role(Role::Group)
             .aria_label(format!("{}, {}", card.title, title))
             .tab_index(0)
-            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "enter" {
                     v.send(keyboard.clone(), cx);
                     cx.stop_propagation();
                 } else if matches!(e.keystroke.key.as_str(), "backspace" | "delete")
                     && let Some(command) = &delete_command
                 {
-                    v.send(command.clone(), cx);
+                    v.delete_panel(command.clone(), window, cx);
                     cx.stop_propagation();
                 }
             }));
@@ -795,7 +912,7 @@ impl PanelLibrary {
             .flex()
             .flex_col()
             .gap(px(t.space.xs))
-            .child(kit.track_hover(element, key))
+            .child(element)
             .children(self.errors.get(&card.id).map(|error| {
                 div()
                     .w(px(width))
@@ -883,12 +1000,8 @@ impl PanelLibrary {
             window,
             cx,
         );
-        let key = kit::key(&format!("workspace-card-{}", card.id));
-        let hover = if self.focused.as_deref() == Some(&card.id) {
-            1.
-        } else {
-            kit.hovered(key)
-        };
+        let group = SharedString::from(format!("library-card-{}", card.id));
+        let focused = self.focused.as_deref() == Some(&card.id);
         let (id, name) = (card.id.clone(), card.name.clone());
         let delete = (!card.builtin).then(|| {
             kit.destructive_icon_button(
@@ -896,14 +1009,16 @@ impl PanelLibrary {
                 "trash",
                 format!("Delete {}", card.name),
             )
-            .opacity(hover)
+            .opacity(if focused { 1. } else { 0. })
+            .group_hover_style(group.clone(), |s| s.opacity(1.))
+            .hover_style(|s| s.opacity(1.))
             .rounded(px(t.radius.nested(cover_corner, t.space.xs)))
             .bg(rgb(c.floating))
-            .on_click(cx.listener(move |v, _, _, cx| {
+            .border_1()
+            .border_color(kit::ink(c.text, pm_design::Ink::new().edge))
+            .on_click(cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
-                if let Some(e) = v.editor.as_ref().and_then(WeakEntity::upgrade) {
-                    e.update(cx, |e, cx| e.confirm_workspace_delete(id.clone(), name.clone(), cx));
-                }
+                v.delete_workspace(id.clone(), name.clone(), window, cx);
             }))
             .into_any_element()
         });
@@ -917,22 +1032,20 @@ impl PanelLibrary {
             .role(Role::Group)
             .aria_label(card.name.clone())
             .tab_index(0)
-            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                 "enter" => {
                     v.send(keyboard.clone(), cx);
                     cx.stop_propagation();
                 }
                 "backspace" | "delete" => {
-                    if let Some((id, name)) = &keyboard_delete
-                        && let Some(e) = v.editor.as_ref().and_then(WeakEntity::upgrade)
-                    {
-                        e.update(cx, |v, cx| v.confirm_workspace_delete(id.clone(), name.clone(), cx));
+                    if let Some((id, name)) = &keyboard_delete {
+                        v.delete_workspace(id.clone(), name.clone(), window, cx);
                         cx.stop_propagation();
                     }
                 }
                 _ => {}
             }));
-        kit.track_hover(element, key).into_any_element()
+        element.into_any_element()
     }
 }
 impl Drop for PanelLibrary {
@@ -1239,8 +1352,45 @@ fn without_generated_panel(record: &serde_json::Value, id: &str) -> Option<serde
 }
 
 impl Controller {
+    /// Removes a generated workspace panel immediately without prompting.
+    fn delete_library_panel_now(&mut self, id: String, cx: &mut Context<Self>) {
+        let store = self.workspace_store();
+        let Some(before) = store
+            .project
+            .iter()
+            .chain(store.offered())
+            .find(|r| workspace::generated(r).iter().any(|(p, _)| p == &id))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(record_id) = workspace::record_id(&before).map(str::to_owned) else {
+            return;
+        };
+        let Some(after) = without_generated_panel(&before, &id) else {
+            return;
+        };
+        let own = store.project.as_ref().and_then(workspace::record_id)
+            == Some(record_id.as_str());
+        self.write_workspace(if own {
+            workspace::Write::Active { before, after }
+        } else {
+            workspace::Write::Upsert(after)
+        });
+        cx.notify();
+    }
     /// Generated sections belong to their workspace; delete by stable id after confirmation.
     fn confirm_library_panel_delete(&mut self, id: String, cx: &mut Context<Self>) {
+        let window = self.host.borrow().window.clone();
+        self.confirm_library_panel_delete_in(id, window, None, cx);
+    }
+    fn confirm_library_panel_delete_in(
+        &mut self,
+        id: String,
+        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::alert::{Alert, Button};
         let store = self.workspace_store();
         let Some(record) = store
@@ -1258,10 +1408,21 @@ impl Controller {
             .find(|(p, _)| p == &id)
             .map(|(_, title)| title)
             .unwrap_or_else(|| id.clone());
-        let answer=Alert::new(format!("Delete {title}?"),"This removes the panel from its workspace. Your project and its layers will not be deleted.",vec![Button::new("Cancel",false).default().cancel(),Button::new("Delete Panel",true).destructive()]).sheet(&self.host.borrow().window.clone());
+        let answer = Alert::new(
+            format!("Delete {title}?"),
+            "This removes the panel from its workspace. Your project and its layers will not be deleted.",
+            vec![
+                Button::new("Cancel", false).default().cancel(),
+                Button::new("Delete Panel", true).destructive(),
+            ],
+        )
+        .sheet(&window);
         cx.spawn(async move |this, cx| {
             if answer.recv().await != Ok(Some(true)) {
                 return;
+            }
+            if let Some(on_confirm) = on_confirm {
+                let _ = cx.update(on_confirm);
             }
             let _ = this.update(cx, |v, cx| {
                 let store = v.workspace_store();
@@ -1662,6 +1823,7 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
                     added: Default::default(),
                     errors: Default::default(),
                     announcement: String::new(),
+                    last_delete_confirmed_at: None,
                     #[cfg(test)]
                     fixture: None,
                 }
@@ -1913,6 +2075,7 @@ mod capture_tests {
                                 added: Default::default(),
                                 errors: Default::default(),
                                 announcement: String::new(),
+                                last_delete_confirmed_at: None,
                                 fixture: Some((cards, workspaces)),
                             })
                         })
@@ -2068,6 +2231,7 @@ mod scrolling_tests {
             added: Default::default(),
             errors: Default::default(),
             announcement: String::new(),
+            last_delete_confirmed_at: None,
             fixture: Some((panels, workspaces)),
         }
     }
@@ -2152,5 +2316,27 @@ mod scrolling_tests {
         cx.run_until_parked();
         assert!(weak.upgrade().is_none());
         assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    #[gpui::test]
+    fn continuous_delete_window_skips_repeat_confirmation_until_expiry_or_other_action(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(fixture);
+        let start = std::time::Instant::now();
+        view.update(cx, |v, _| {
+            assert!(!v.should_skip_delete_confirm(start));
+            v.record_delete_confirmed(start);
+            assert!(v.should_skip_delete_confirm(start + std::time::Duration::from_secs(1)));
+            assert!(v.should_skip_delete_confirm(start + std::time::Duration::from_secs(29)));
+            assert!(!v.should_skip_delete_confirm(start + CONTINUOUS_DELETE_WINDOW));
+        });
+        view.update(cx, |v, cx| {
+            v.record_delete_confirmed(start);
+            v.send("store".into(), cx);
+            assert!(
+                !v.should_skip_delete_confirm(start + std::time::Duration::from_secs(1)),
+                "non-delete actions end the continuous-delete streak"
+            );
+        });
     }
 }

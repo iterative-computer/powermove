@@ -2123,6 +2123,15 @@ impl Controller {
                 .ok()?
                 .into_iter()
                 .find(|row| row.id == project)?;
+            if !unsaved
+                && row
+                    .raw
+                    .get("unsavedNew")
+                    .and_then(pm_model::Value::as_bool)
+                    == Some(true)
+            {
+                return None;
+            }
             Some((row.id, row.name))
         });
         // Home waits for the answer, showing the project's ghost, so a
@@ -4519,6 +4528,9 @@ impl Controller {
                 let _ = this.update(cx, |v, cx| {
                     v.recent = rows
                         .iter()
+                        .filter(|r| {
+                            r.get("unsavedNew").and_then(|v| v.as_bool()) != Some(true)
+                        })
                         .filter_map(|r| {
                             Some((
                                 r.get("id")?.as_str()?.into(),
@@ -7268,7 +7280,7 @@ impl Controller {
 /// moves it to the Trash. A save in progress, or a clean state with history
 /// behind it, is one.
 pub(crate) fn shows_a_save(p: &pm_kernel::Published) -> bool {
-    p.saving || (!p.dirty && p.history.entries > 0)
+    p.saving || (!p.dirty && p.history.applied > 0)
 }
 
 /// See `Controller::drag_feed`.

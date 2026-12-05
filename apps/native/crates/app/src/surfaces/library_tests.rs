@@ -1270,3 +1270,47 @@ fn new_project_creates_with_the_picked_output() {
     }
     actor.shutdown();
 }
+
+#[test]
+fn unsaved_new_blank_project_stays_out_of_recents_until_saved() {
+    let (_dir, actor, mut service) = service();
+    let session = create_real(&mut service);
+    let recents_query = Query {
+        section: Section::Recents,
+        ..Default::default()
+    };
+
+    // While newly created and never saved, Home › Recents must not show it.
+    let before_save = service.snapshot().unwrap();
+    assert!(
+        recents_query.apply(&before_save).is_empty(),
+        "unsaved blank new project should not appear in Recents while open"
+    );
+
+    // Closing untouched (or abandoning via crash) also leaves Recents clean.
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Close(session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let after_close = service.snapshot().unwrap();
+    assert!(
+        recents_query.apply(&after_close).is_empty(),
+        "untouched closed new project should not remain in Recents"
+    );
+
+    // Explicitly saving a new project promotes it into Recents.
+    let saved_session = create_real(&mut service);
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Save(saved_session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let after_save = service.snapshot().unwrap();
+    let recents = recents_query.apply(&after_save);
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].id, saved_session.project);
+    actor.shutdown();
+}
