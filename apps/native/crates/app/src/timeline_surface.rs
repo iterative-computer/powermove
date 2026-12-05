@@ -1245,6 +1245,15 @@ impl TimelineSurface {
             self.rebuild_presentation(cx);
         }
     }
+    /// An interface mod's gutter is appearance, not the current time/scroll.
+    pub(crate) fn restore_interface_column(&mut self, saved: Option<f64>, cx: &mut Context<Self>) {
+        let fitted = self.follows_time_fit();
+        self.view.column_chosen = saved.is_some();
+        self.view.layer_column = saved.unwrap_or_else(|| default_layer_column(&self.tokens.metrics));
+        self.outline.column.set(self.view.layer_column as f32);
+        if fitted { self.fit_time(cx); } else { self.changed(false, cx); }
+    }
+
     pub(crate) fn set_control_styles(
         &mut self,
         controls: ControlStyleRegistry,
@@ -7742,12 +7751,24 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
     Arc::ptr_eq(&old.index, &next.index)
         && std::ptr::eq(old.rows(), next.rows())
         && old.mode == next.mode
+        && old.chrome == next.chrome
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
         && old.graph_merge == next.graph_merge
         && old.focused_group == next.focused_group
         && old.reveal_serial == next.reveal_serial
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_chrome_change_invalidates_timeline_layout() {
+    let mut old = TimelineModel::default();
+    old.chrome.columns = Some(vec!["label".into()]);
+    let mut next = old.clone();
+    assert!(same_timeline_layout(&old, &next));
+    next.chrome.columns = None;
+    assert!(!same_timeline_layout(&old, &next));
 }
 
 fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) -> Option<Arc<Graph>> {

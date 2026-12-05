@@ -1185,13 +1185,13 @@ impl EditorControlPlane {
 
     /// Activates workspace `id` (or built-in preset if not yet stored).
     pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
-        let record = self
+        let mut record = self
             .get_workspace(id)
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
-        let resolved_id = workspace::record_id(&record).unwrap_or(id);
+        let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
                 serde_json::from_value(mod_val.clone())
@@ -1209,11 +1209,11 @@ impl EditorControlPlane {
             let snap = self.capture_ui_snapshot();
             let reset_result = (|| -> Result<(), String> {
                 if matches!(
-                    resolved_id,
+                    resolved_id.as_str(),
                     "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
                 ) {
                     let (theme_preset, controls, headers, toolbar, timeline) =
-                        preset_chrome_and_styles(resolved_id)?;
+                        preset_chrome_and_styles(&resolved_id)?;
                     theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
                     self.theme = theme_preset;
                     self.controls = controls;
@@ -1238,9 +1238,13 @@ impl EditorControlPlane {
                 return Err(err);
             }
         }
+        if let Some(timeline) = record.pointer("/chrome/timeline") {
+            self.chrome.timeline.apply_patch(timeline);
+        }
+        self.write_workspace_timeline(&mut record);
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
-        self.active_workspace_id = resolved_id.to_owned();
+        self.active_workspace_id = resolved_id;
         self.maximized_panel = None;
         Ok(record)
     }
@@ -1496,7 +1500,8 @@ impl EditorControlPlane {
             self.chrome.timeline = timeline;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
-            if let Some(record) = workspace::named_preset_record(preset_id) {
+            if let Some(mut record) = workspace::named_preset_record(preset_id) {
+                self.write_workspace_timeline(&mut record);
                 self.upsert_record(record);
             }
             self.sync_active_record();
@@ -1750,6 +1755,17 @@ impl EditorControlPlane {
             } else {
                 self.workspaces.push(record);
             }
+        }
+    }
+
+    // Workspace changes commit the full record atomically. Do not rely on a
+    // second timeline-only write arriving after the new layout is activated.
+    fn write_workspace_timeline(&self, record: &mut Value) {
+        if !self.chrome.timeline.is_empty() {
+            if !record["chrome"].is_object() {
+                record["chrome"] = json!({});
+            }
+            record["chrome"]["timeline"] = self.chrome.timeline.to_camel_json();
         }
     }
 

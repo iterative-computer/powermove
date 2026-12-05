@@ -724,7 +724,10 @@ impl Editor {
         } else {
             preset_id
         };
-        if let Some(rec) = crate::workspace::preset(target_id) {
+        if let Some(mut rec) = crate::workspace::preset(target_id) {
+            if !self.chrome.timeline.is_empty() {
+                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
+            }
             self.activate_record(rec);
         }
         Ok(())

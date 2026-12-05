@@ -78,6 +78,11 @@ impl Contributions {
         state.revision += u64::from(changed);
         changed
     }
+    /// Owners of live timeline chrome, including contributions underneath
+    /// another owner (these can become visible when that owner unloads).
+    pub(crate) fn owners(&self) -> std::collections::BTreeSet<String> {
+        self.state().fields.values().flatten().map(|(id, _, _)| id.clone()).collect()
+    }
     /// What shows, per field, over the stored workspace.
     fn shown(state: &State) -> impl Iterator<Item = (&str, &Value)> {
         state

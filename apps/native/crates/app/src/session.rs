@@ -693,7 +693,8 @@ impl pm_shell::integration::Integration for Bridge {
                     interface_mods,
                     hidden_panel_headers,
                     cx,
-                )
+                );
+                crate::panel_bridge::refresh_interface_mod(c, cx);
             });
         });
     }
@@ -2527,7 +2528,19 @@ impl Controller {
         } else if !p.history.waiting && self.message == UNDO_WAITING {
             self.message.clear();
         }
+        let interface_changed = self.published.as_ref().is_none_or(|before|
+            before.workspace != p.workspace
+                || before.ui_state.timeline.get("columns") != p.ui_state.timeline.get("columns")
+                || before.ui_state.timeline.get("nativeLayerColumn") != p.ui_state.timeline.get("nativeLayerColumn"));
         self.published = Some(p);
+        if interface_changed {
+            // Publication may be delivered while the shell is drawing. Never
+            // lease the shell Editor synchronously from that callback.
+            let controller = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = controller.update(cx, |c, cx| crate::panel_bridge::refresh_interface_mod(c, cx));
+            });
+        }
         if tool_ui_changed {
             self.emit_tool_state_events();
         }

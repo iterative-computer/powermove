@@ -335,8 +335,8 @@ pub fn build_interface_mods_fact_with_baseline(
     let studio_active = if let Some(baseline) = baseline {
         !baseline.shell_changes(plane).is_empty() || !app_changes.is_empty()
     } else {
-        !suspended.contains_key("mod.studio")
-            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_shortcuts)
+        !app_changes.is_empty() || (!suspended.contains_key("mod.studio")
+            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_shortcuts))
     };
 
     let active_name = infer_studio_name(
@@ -373,10 +373,10 @@ pub fn build_interface_mods_fact_with_baseline(
     if has_shortcuts { parts.push("shortcuts"); }
     if let Some(baseline) = baseline {
         parts = baseline.shell_changes(plane);
-        for part in app_changes {
-            if !parts.contains(&part.as_str()) {
-                parts.push(part.as_str());
-            }
+    }
+    for part in app_changes {
+        if !parts.contains(&part.as_str()) {
+            parts.push(part.as_str());
         }
     }
     let summary = if parts.is_empty() {
@@ -869,6 +869,16 @@ mod tests {
         assert_eq!(fact(&edited, &[])["activeSubtitle"], "Layout");
         let forks = vec!["extensions / forks".into()];
         assert_eq!(fact(&stock, &forks)["mods"][0]["enabled"], true);
+        let old_suspended = BTreeMap::from([("mod.studio".into(), json!({"bundle": {}}))]);
+        let leftovers = vec!["layout".into(), "timeline".into(), "shortcuts".into(), "extensions / forks".into()];
+        let legacy_fact = build_interface_mods_fact_with_baseline(
+            &stock, &tokens, "Design", None, &old_suspended, 1, None, &leftovers);
+        assert_eq!(legacy_fact["mods"][0]["id"], "mod.studio");
+        assert_eq!(legacy_fact["mods"][0]["enabled"], true);
+        assert_eq!(legacy_fact["activeSubtitle"], "Layout, timeline, shortcuts, extensions / forks");
+        let clean_fact = build_interface_mods_fact_with_baseline(
+            &stock, &tokens, "Design", None, &old_suspended, 1, None, &[]);
+        assert_eq!(clean_fact["mods"][0]["enabled"], false);
         edited = stock.clone();
         edited.active_tool = "toolPen".into();
         edited.active_shape_variant = "ellipse".into();

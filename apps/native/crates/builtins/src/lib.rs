@@ -2385,6 +2385,11 @@ impl Builtins {
     pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
         self.broker.chrome.published(p)
     }
+    /// Realms contributing timeline chrome, whether or not their manifest
+    /// declared that optional service.
+    pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
+        self.broker.chrome.owners()
+    }
     pub fn update_facts(&self, facts: Value) {
         *self.broker.facts.shared() = facts.clone();
         for entry in self.broker.all_entries() {
