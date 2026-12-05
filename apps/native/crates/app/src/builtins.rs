@@ -2363,12 +2363,17 @@ impl Controller {
             .and_then(|(slot, _)| self.panel_builds.get(slot))
             .or_else(|| self.panel_builds.get(id))
             .cloned();
+        // The shell draws no header an extension hid; the view's header
+        // controls and the timeline clock follow, from the same patches.
+        let header_hidden =
+            pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
         view.update(cx, |v, cx| {
             v.attach(window, cx);
             if *v.tokens() != t {
                 v.retheme(t.clone(), cx);
             }
             v.set_panel_build(build, cx);
+            v.set_header_hidden(header_hidden, window, cx);
         });
         if id == "timeline" {
             let restored = self.builtins.natives.outline.set_native_only(false);

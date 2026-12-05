@@ -6172,6 +6172,64 @@ fn overlap_timeline_time_follows_the_transport(cx: &mut TestAppContext) {
     }));
 }
 
+/// The native clock follows the transport's effective visibility within one
+/// generation: hidden (by its own style or the host hiding the header) it
+/// keeps no stale bounds, shown again it follows the transport, and with
+/// the transport removed there is no clock.
+#[gpui::test]
+fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut TestAppContext) {
+    use pm_builtins::Publication;
+    use pm_surface::{Commit, Op};
+    let mut stage = stage(cx, 1);
+    stage.idle(cx);
+    let clock = |stage: &mut Stage| {
+        stage.view.read_with(&stage.vcx, |view, _| {
+            let slot = crate::playback::timecode_slot(view.tokens());
+            view.timeline_timecode_bounds(px(1000.), px(slot.w))
+        })
+    };
+    let frame = |stage: &mut Stage| {
+        stage.vcx.update(|window, cx| window.simulate_next_frame(cx));
+        stage.vcx.run_until_parked();
+    };
+    let shown = clock(&mut stage).expect("the clock at the transport");
+    let (publication, (_, transport)) = stage.view.read_with(&stage.vcx, |v, _| {
+        (v.publication.clone(), v.prepared.timeline_time.expect("a clock"))
+    });
+    let style = publication.surface.node(transport).unwrap().props.get("style").cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut surface = (*publication.surface).clone();
+    let mut publish = |stage: &mut Stage, op: Op| {
+        surface.apply(Commit { base_revision: surface.revision(), ops: vec![op] }).unwrap();
+        let next = Publication { surface: std::sync::Arc::new(surface.clone()), ..publication.clone() };
+        stage.view.update(&mut stage.vcx, |v, cx| v.publish(next, cx));
+        frame(stage);
+    };
+    let restyle = |display: Option<&str>| {
+        let mut style = style.clone();
+        if let Some(display) = display {
+            style["display"] = display.into();
+        }
+        Op::SetProps { id: transport, patch: serde_json::json!({ "style": style }).as_object().unwrap().clone() }
+    };
+    publish(&mut stage, restyle(Some("none")));
+    assert_eq!(clock(&mut stage), None, "hidden transport keeps no clock");
+    publish(&mut stage, restyle(None));
+    assert_eq!(clock(&mut stage), Some(shown), "shown again, at the transport");
+    // An extension hides the header the transport is in: the host draws none.
+    let header = |stage: &mut Stage, hidden| {
+        let view = stage.view.clone();
+        stage.vcx.update(|window, cx| view.update(cx, |v, cx| v.set_header_hidden(hidden, window, cx)));
+        frame(stage);
+    };
+    header(&mut stage, true);
+    assert_eq!(clock(&mut stage), None, "a hidden header keeps no clock");
+    header(&mut stage, false);
+    assert_eq!(clock(&mut stage), Some(shown), "the header shown again");
+    publish(&mut stage, Op::Remove { id: transport });
+    assert_eq!(clock(&mut stage), None, "a removed transport keeps no clock");
+}
+
 #[gpui::test]
 fn three_d_switch_toggles_all_selected_layers_and_supports_vertical_drag_paint(
     cx: &mut TestAppContext,

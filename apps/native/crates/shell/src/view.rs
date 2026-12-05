@@ -9696,6 +9696,15 @@ fn status_items<'a>(
     items
 }
 
+/// Whether extensions hide this panel's header (`panelHeader.modify`), by the
+/// same merge the shell draws headers with. Hosts read it from their own
+/// patches, never from the shell while it renders.
+pub fn panel_header_hidden(patches: &[PanelHeaderMod], id: &str) -> bool {
+    header_mods(patches.to_vec())
+        .get(id)
+        .is_some_and(|patch| patch.hidden == Some(true))
+}
+
 fn header_mods(patches: Vec<PanelHeaderMod>) -> HashMap<String, PanelHeaderMod> {
     let mut mods: HashMap<String, PanelHeaderMod> = HashMap::new();
     for patch in patches {

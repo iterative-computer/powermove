@@ -62,6 +62,12 @@ pub struct Slot {
     pub w: f32,
     pub h: f32,
 }
+/// The viewer's header readout stands in for the timeline's head while
+/// playing: none while a timeline shows the time, and none over the picture
+/// when an extension hides the viewer's header (`panelHeader.modify`).
+pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: bool, timeline: bool) -> bool {
+    placed && !header_hidden && playing && !timeline
+}
 /// The native timecode layer's box: exactly the width of `00:00:00:00` in the
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
@@ -513,7 +519,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
                         // With a timeline on screen its head shows the time: the viewer shows none.
-                        let _:()=msg_send![&*viewer_time,setHidden:viewer_bar.is_none()||!playing||geometry.is_some()||v.timeline_shown==Some(true)];
+                        let viewer_header_hidden=pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods,"viewer");
+                        let _:()=msg_send![&*viewer_time,setHidden:!viewer_readout_shown(viewer_bar.is_some(),viewer_header_hidden,playing,geometry.is_some()||v.timeline_shown==Some(true))];
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
                         // Measured once per timecode size, never per tick.
@@ -857,5 +864,40 @@ mod extension_notice_tests {
         assert_eq!(notice.line(&status).as_deref(), Some("Acceptance Tint is turned off"));
         status.unavailable.pop();
         assert!(notice.line(&status).is_none());
+    }
+}
+
+#[cfg(test)]
+mod viewer_readout_tests {
+    use pm_shell::view::{panel_header_hidden, PanelHeaderMod};
+    /// An extension hides the viewer's header during playback with the
+    /// timeline closed: the readout does not draw over the picture, and
+    /// comes back when the header is shown again.
+    #[test]
+    fn an_extension_hidden_viewer_header_hides_the_playing_readout() {
+        let patch = |hidden| PanelHeaderMod {
+            panel_id: "viewer".into(),
+            hidden: Some(hidden),
+            ..Default::default()
+        };
+        let mut mods = vec![patch(true)];
+        let shown = |mods: &[PanelHeaderMod]| {
+            super::viewer_readout_shown(true, panel_header_hidden(mods, "viewer"), true, false)
+        };
+        assert!(!shown(&mods));
+        // A later title-only patch leaves it hidden.
+        mods.push(PanelHeaderMod {
+            panel_id: "viewer".into(),
+            title: Some("Picture".into()),
+            ..Default::default()
+        });
+        assert!(!shown(&mods));
+        mods.push(patch(false));
+        assert!(shown(&mods));
+        assert!(shown(&[]));
+        // Another panel's hide is not the viewer's.
+        assert!(shown(&[PanelHeaderMod { panel_id: "timeline".into(), hidden: Some(true), ..Default::default() }]));
+        // A timeline on screen keeps the time: the viewer shows none.
+        assert!(!super::viewer_readout_shown(true, false, true, true));
     }
 }

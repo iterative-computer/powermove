@@ -645,6 +645,12 @@ pub struct SurfaceView {
     /// Told when a new tree is installed: the timeline's native timecode
     /// layer steps aside while its time field is open, and back after.
     pub(crate) installed: Option<async_channel::Sender<()>>,
+    /// The host draws no header for this panel (an extension hid it with
+    /// `panelHeader.modify`): the header's subtree counts as hidden.
+    header_hidden: bool,
+    /// Nodes hidden themselves or under a hidden ancestor (or the hidden
+    /// header). They keep no native control and no anchor.
+    hidden: BTreeSet<Id>,
     /// The panel sits in a body that scrolls (every side panel): its root
     /// is at least the body (`fit`) and grows with content taller than it,
     /// whose height (`natural`) sizes the body's content, so the body has
@@ -853,6 +859,8 @@ impl SurfaceView {
             focus_requested: None,
             reveal: None,
             installed: None,
+            header_hidden: false,
+            hidden: BTreeSet::new(),
             grows: false,
             fit: Cell::new(0.),
             natural: Rc::new(Cell::new(0.)),
@@ -1329,6 +1337,7 @@ impl SurfaceView {
         self.subscriptions.clear();
         self.focus_events.clear();
         self.anchors.borrow_mut().clear();
+        self.hidden.clear();
         self.truncated.borrow_mut().clear();
         self.capture = None;
         self.scrub = None;
@@ -1338,10 +1347,60 @@ impl SurfaceView {
         self.pointer_move = None;
         self.error = None;
     }
+    /// Recomputes which nodes are effectively hidden and lets go of what
+    /// they held: their native controls and fields (a cached paint would
+    /// otherwise keep them on screen) and their anchors (the timeline's
+    /// native clock would otherwise stay where it was last drawn).
+    fn refresh_hidden(&mut self) {
+        let mut hidden = BTreeSet::new();
+        let mut stack = vec![(0, false)];
+        while let Some((id, under)) = stack.pop() {
+            let Some(node) = self.prepared.node(id) else { continue };
+            let off = under || node.hidden || (self.header_hidden && self.prepared.header == Some(id));
+            if off {
+                hidden.insert(id);
+            }
+            if let Some(surface) = self.publication.surface.node(id) {
+                stack.extend(surface.children.iter().map(|&child| (child, off)));
+            }
+        }
+        self.hidden = hidden;
+        let hidden = &self.hidden;
+        self.controls.retain(|id, _| !hidden.contains(id));
+        let (project, panel) = (self.runtime.project_id(), &self.publication.panel);
+        self.fields.retain(|id, _| {
+            let shown = !hidden.contains(id);
+            if !shown {
+                pm_mcp::coedit::touch_field(project, &format!("{panel}/{id}"), false);
+            }
+            shown
+        });
+        self.anchors.borrow_mut().retain(|id, _| !hidden.contains(id));
+    }
+    /// The host shows or hides this panel's header. Its controls and the
+    /// timeline clock follow at once; shown again, the controls are made
+    /// again after this frame.
+    pub fn set_header_hidden(&mut self, hidden: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.header_hidden == hidden || self.prepared.header.is_none() {
+            self.header_hidden = hidden;
+            return;
+        }
+        self.header_hidden = hidden;
+        self.refresh_hidden();
+        if let Some(installed) = &self.installed {
+            let _ = installed.try_send(());
+        }
+        cx.defer_in(window, |v, window, cx| {
+            v.reconcile(window, cx);
+            cx.notify();
+        });
+    }
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.announce_statuses(window);
+        self.refresh_hidden();
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
+        let hidden = self.hidden.clone();
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
         self.colour_bounds.set(None);
@@ -1396,6 +1455,10 @@ impl SurfaceView {
             let Some(node) = surface.node(id) else {
                 continue;
             };
+            // Shown again, it mounts afresh.
+            if hidden.contains(&id) {
+                continue;
+            }
             let lease = view.binding.clone();
             // A segmented control's choices are its segment children.
             let options = if view.component == Some(Component::SegmentedControl) {
@@ -3053,7 +3116,7 @@ impl SurfaceView {
         width: Pixels,
     ) -> Option<Bounds<Pixels>> {
         let (id, transport) = self.prepared.timeline_time?;
-        if self.field_open("timeline:time") {
+        if self.field_open("timeline:time") || self.hidden.contains(&id) || self.hidden.contains(&transport) {
             return None;
         }
         let time = self.anchor_bounds(id)?;
@@ -4963,7 +5026,7 @@ impl SurfaceView {
         let Some(node) = self.prepared.node(id) else {
             return Err(div().into_any_element());
         };
-        if node.hidden {
+        if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
         }
         if let Some(control) = self.controls.get(&id) {
