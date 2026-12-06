@@ -362,6 +362,15 @@ impl Backend {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
                 }
+                // The canvas shows the mode the person sees: the outline
+                // beside it never lists tracks over a layers canvas (or the
+                // reverse) while this model catches up with its publication.
+                if let Some(canvas) = outline.as_deref()
+                    && canvas.mode != client.model.mode
+                {
+                    client.model.mode = canvas.mode;
+                    client.model.rebuild_rows();
+                }
                 &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;

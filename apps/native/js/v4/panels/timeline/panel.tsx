@@ -408,7 +408,7 @@ function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
 /** v1's head: the corner over the layer column, beside the ruler. Play and
  * the time lead; the graph switch (its options while shown) and the magnet
  * (snapping, in both modes) sit at the column's edge. */
-function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
+function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; banded?: boolean }) {
   if (f.view !== "DopeSheet") lastGraphView = f.view;
   const graph = f.view !== "DopeSheet";
   return (
@@ -416,7 +416,8 @@ function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
       id="timeline:head"
       style={{
         ...split,
-        height: t("metrics.ruler"),
+        // In a band shared with the column headers it takes what they leave.
+        ...(banded ? { flexGrow: 1 } : { height: t("metrics.ruler") }),
         paddingLeft: f.toolbarDensity === "compact" ? toolbarGap(f) : t("metrics.inset"),
         paddingRight: toolbarGap(f),
       }}
@@ -1837,15 +1838,29 @@ export function TimelinePanel({
                 // The head over the ruler's band above the rows, the bottom
                 // bar's below.
                 paddingBottom: t("metrics.ruler"),
+                // The ruler is the column headers' band taller; the bottom
+                // bar is not (`column_header_band`).
+                ...(f.showColumnHeaders && f.columns ? { marginBottom: -20 } : {}),
                 width: t("metrics.layer_column"),
                 flexGrow: 1,
               }}
             >
-              <Head frame={f} send={send} />
-              {f.showColumnHeaders && f.mode === "Layers" && (
-                <ColumnHeaderStrip
-                  columns={f.columns ?? ["parent", "threeD", "lock", "visibility"]}
-                />
+              {f.showColumnHeaders && f.columns ? (
+                // The column headers share the ruler's band (the ruler is
+                // that much taller), as After Effects puts its layer-column
+                // header beside the time ruler: rows start level with the clips.
+                <div style={{ display: "flex", flexDirection: "column", height: t("metrics.ruler") }}>
+                  <Head frame={f} send={send} banded />
+                  {f.mode === "Layers" ? (
+                    <ColumnHeaderStrip
+                      columns={f.columns ?? ["parent", "threeD", "lock", "visibility"]}
+                    />
+                  ) : (
+                    <div style={{ height: 20, flexShrink: 0 }} />
+                  )}
+                </div>
+              ) : (
+                <Head frame={f} send={send} />
               )}
               <div
                 style={{

@@ -708,6 +708,9 @@ pub struct TimelineSurface {
     /// The panel's whole body: `bounds` (the ruler and the rows) and the
     /// bottom bar under them.
     body: Bounds<Pixels>,
+    /// Points of the ruler that the column headers' band takes
+    /// (`builtins::column_header_band`): the bottom bar keeps its own height.
+    pub(crate) header_band: f32,
     show_footer: bool,
     show_zoom_slider: bool,
     /// The part of the bottom bar or the row thumb under the pointer or held.
@@ -913,6 +916,7 @@ impl TimelineSurface {
             rows_thumb_drawn: (None, 0.),
             bounds: Bounds::default(),
             body: Bounds::default(),
+            header_band: 0.,
             show_footer: true,
             show_zoom_slider: true,
             lit: None,
@@ -1611,14 +1615,14 @@ impl TimelineSurface {
     /// The bottom bar's height under the tracks (none in a panel too short).
     /// `dock` is the band the change bar docks in over the bar's controls
     /// (see [`Self::dock`]); a body too short for it keeps it floating.
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t, dock, show_footer).size.height)
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, dock, show_footer, band).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool) -> Bounds<Pixels> {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> Bounds<Pixels> {
         if !show_footer && dock <= 0. {
             return body;
         }
-        let bar = if show_footer { px(t.metrics.ruler) } else { px(0.) };
+        let bar = if show_footer { px(t.metrics.ruler - band) } else { px(0.) };
         if body.size.height < px(t.metrics.ruler) * 4. {
             return body;
         }
@@ -8004,7 +8008,7 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
         {
             // The layer names stop above the change bar's band, as the rows do.
             let docked = (layout_bar - ruler).max(0.);
@@ -8245,7 +8249,7 @@ impl Render for TimelineSurface {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
                                 let dock = s.dock();
-                                if Self::bar_of(bounds, &s.tokens, dock, s.show_footer) != layout_bar
+                                if Self::bar_of(bounds, &s.tokens, dock, s.show_footer, s.header_band) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -8254,7 +8258,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens, dock, s.show_footer), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, dock, s.show_footer, s.header_band), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -9357,7 +9361,7 @@ impl TimelineSurface {
         // too short for the band keeps it floating over the rows.
         let place = |s: &Self, height: f32| {
             let t = &s.tokens;
-            let bar = Self::bar_of(s.body, t, s.dock(), s.show_footer);
+            let bar = Self::bar_of(s.body, t, s.dock(), s.show_footer, s.header_band);
             let docked = bar - t.metrics.ruler;
             if docked > 0. {
                 t.metrics.ruler + (docked - height) / 2.

@@ -2507,7 +2507,9 @@ impl Controller {
                 let restored = self.builtins.natives.outline.set_native_only(false);
                 if let Some(timeline) = self.builtins.timeline.clone() {
                     self.builtins.timeline_tokens = Some(t.clone());
+                    let band = column_header_band(&self.builtins.timeline_chrome.to_camel_json());
                     timeline.update(cx, |timeline, cx| {
+                        timeline.header_band = band;
                         timeline.set_tokens(t.clone(), cx);
                         timeline.set_control_styles(controls.clone(), cx);
                         if restored {
@@ -6174,8 +6176,10 @@ impl Controller {
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
         let timeline_tokens = Self::timeline_tokens_for(tokens, &tl);
         let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
+        let band = column_header_band(&tl.to_camel_json());
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |ts, cx| {
+                ts.header_band = band;
                 ts.set_tokens(timeline_tokens.clone(), cx);
                 ts.set_control_styles(timeline_controls.clone(), cx);
                 ts.set_footer_visibility(show_footer, show_zoom, cx);
@@ -7796,8 +7800,23 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     if reversed {
         std::mem::swap(&mut t.colors.panel, &mut t.colors.panel_secondary);
     }
+    // Column headers share the ruler's band (the outline's 20-point strip):
+    // the ruler grows by that so the rows stay level with their names.
+    t.metrics.ruler += column_header_band(&chrome);
     t
 }
+
+/// The column headers' band in the timeline's ruler: 20 points while they
+/// show over a chosen set of columns, else none.
+pub fn column_header_band(chrome: &Value) -> f32 {
+    if chrome["showColumnHeaders"] == Value::Bool(true) && chrome["columns"].is_array() {
+        COLUMN_HEADER_BAND
+    } else {
+        0.
+    }
+}
+/// The outline's column-header strip (`ColumnHeaderStrip`, 20 points).
+pub const COLUMN_HEADER_BAND: f32 = 20.;
 
 /// Panels with transport, evaluated values, viewer chrome or live runs.
 fn follows_view(panel: &str, selected: bool) -> bool {
