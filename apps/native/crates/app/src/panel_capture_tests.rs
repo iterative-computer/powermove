@@ -131,7 +131,13 @@ fn capture_builtin_panels() {
                     rig(panel, 8)
                 };
                 if panel == "timeline" && std::env::var_os("PM_TIMELINE_CAPTURE_LABEL_MODE").is_some() {
-                    let next = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipColorMode":"label","columns":["label","visibility","solo","lock","shy","parent"]}}}"#).unwrap();
+                    let columns = std::env::var("PM_TIMELINE_CAPTURE_COLUMNS").ok()
+                        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).expect("capture columns JSON"))
+                        .unwrap_or_else(|| serde_json::json!(["label","visibility","solo","lock","shy","parent"]));
+                    let columns = pm_shell::control_plane::timeline_columns(&columns).unwrap();
+                    let next = pm_model::json::parse(&serde_json::json!({
+                        "chrome":{"timeline":{"clipColorMode":"label","columns":columns}}
+                    }).to_string()).unwrap();
                     r.kernel.call(PROJECT, pm_kernel::Request::new(
                         pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }
                     )).wait().unwrap().unwrap();

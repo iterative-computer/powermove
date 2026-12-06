@@ -106,7 +106,7 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         for (index, group) in dock.groups.iter().enumerate().take(allow(dock.groups.len())) {
             let active = group.tabs.get(group.active.min(group.tabs.len().saturating_sub(1)));
             let panels = group.tabs.iter().take(allow(group.tabs.len())).map(|id|panel(plane,&facts,id)).collect::<Vec<_>>();
-            let protected = group.tabs.iter().any(|id| pm_builtins::is_protected_surface(id));
+            let protected = group.tabs.iter().any(|id| pm_design::is_protected_ui_target(id).is_some());
             let mut change = json!({"layout":"pm.layout","operations":LAYOUT,"setting":"pm.chrome.panelHeaders.set","keys":["title","icon","badge","hidden"]});
             if !protected { change["fork"] = json!("panel-header"); }
             groups.push(json!({"id":format!("{}:{}",dock.id,index),"kind":"panelGroup",
@@ -121,7 +121,7 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         .map(|(id,rect)| {
             let mut p=panel(plane,&facts,id);
             p["bounds"]=json!(rect);
-            let protected = pm_builtins::is_protected_surface(id);
+            let protected = pm_design::is_protected_ui_target(id).is_some();
             p["headerSource"]=json!(if protected {"native"} else {source(&facts,"panel-header")});
             if !protected {
                 p["bodyChange"] = p["change"].clone();
@@ -160,7 +160,6 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         },"truncated":truncated,"listLimit":cap})
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,10 +169,15 @@ mod tests {
         plane.chrome.floating_panels.insert("color".into(), pm_shell::control_plane::FloatingPanelRect {
             x: 0., y: 0., width: 300., height: 200., visible: true,
         });
+        // A protected group must retain its original native strip.
+        plane.layout.docks[0].groups[0].tabs.push("settings".into());
         for fork in [None, Some("custom-header")] {
             let mut facts = Facts::default();
             if let Some(id) = fork { facts.sources.insert("panel-header".into(), id.into()); }
             let tree = build(&plane, facts, &Value::Null);
+            let protected = &tree["regions"]["docks"][0]["groups"][0];
+            assert_eq!(protected["headerSource"], "native");
+            assert!(protected["change"]["fork"].is_null());
             let groups = tree["regions"]["docks"].as_array().unwrap().iter()
                 .flat_map(|d| d["groups"].as_array().unwrap());
             let expected = fork.unwrap_or("panel-header");
