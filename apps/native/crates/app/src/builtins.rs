@@ -4350,13 +4350,13 @@ impl Controller {
                             }
                         }
                         let picked = pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
-                        if let Some(rect) = picked {
+                        if let Some(pm_shell::region_pick::Selection { rect, strokes }) = picked {
                             let _ = editor_handle.update(cx, |_, window, cx| {
                                 let _ = this.update(cx, |v, cx| {
                                     let now = v.session.as_ref().map(|s| s.project.clone())
                                         .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
                                     if document.is_some() && now == document {
-                                        v.attach_region(rect, project, thread, window, cx)
+                                        v.attach_region(rect, strokes, project, thread, window, cx)
                                     }
                                 });
                             });

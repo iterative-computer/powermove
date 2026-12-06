@@ -4033,17 +4033,12 @@ function Composer({
     if (canAttach && full)
       options.push({ label: "A message can carry six attachments", value: "", informational: true });
     else if (canAttach)
-      options.push(
-        { label: "Add Files…", value: "attach" },
-        // v1's: drag a box anywhere over the editor; the agent gets what
-        // was under it (the composition there, or the window).
-        { label: "Select Part of the Screen", value: "pickRegion" },
-      );
+      // Capturing the window has its own button in the bar (after Approvals).
+      options.push({ label: "Add Files…", value: "attach" });
     void menu?.({ anchor, picker: "add", search: false, placeholder: "", options }).then((choice) => {
       if (menuEpoch.current !== epoch) return;
       setOpenPicker(null);
       if (choice === "attach") send({ type: "attach" });
-      else if (choice === "pickRegion") send({ type: "pickRegion" });
     });
   };
   // Approvals / access mode: how far the agent may go on its own.
@@ -4265,7 +4260,7 @@ function Composer({
           role="button"
           tabIndex={0}
           label="Add"
-          title="Add files or part of the screen"
+          title="Add files"
           disabled={!menu || !canAttach}
           open={openPicker === "add"}
           aria-haspopup="menu"
@@ -4379,6 +4374,31 @@ function Composer({
             }}
           />
         </button>
+        {/* v1's Select Part of the Screen: click for the whole window or
+            drag a box; then draw on it to mark it up before it's attached. */}
+        <button
+          id="agent-capture"
+          role="button"
+          tabIndex={0}
+          label="Capture Window"
+          title="Capture the window or drag over part of it, then mark it up"
+          disabled={!canAttach || full}
+          preventDefault={{ keydown: ["Enter", " "] }}
+          onClick={() => {
+            if (canAttach && !full) send({ type: "pickRegion" });
+          }}
+          onKeyDown={(e) => {
+            if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
+          }}
+          metadata={{ symbol: "composer.capture" }}
+          style={{
+            ...hitBox,
+            flexShrink: 0,
+            color: t(!canAttach || full ? "colors.faint" : "colors.muted"),
+            symbolSize: t("metrics.composer_symbol"),
+          }}
+        />
         {aeroNeedsPlan(s, n) && (
           // Aero on Free: Checkout straight from the composer, a compact
           // accent pill beside the model's (the plan the backend offers).

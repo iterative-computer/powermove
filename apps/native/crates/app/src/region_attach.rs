@@ -71,6 +71,62 @@ pub(crate) fn crop(
     (w, h, out)
 }
 
+/// Draws `strokes` (polylines in the cut's pixels) onto `rgba` (`width`
+/// wide) with the markup pen, `radius` pixels round, anti-aliased.
+pub(crate) fn burn_strokes(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    strokes: &[Vec<(f64, f64)>],
+    radius: f64,
+) {
+    if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
+        return;
+    }
+    let pen = pm_shell::region_pick::PEN_RGB.map(f64::from);
+    // Coverage per pixel first, so overlapping stamps never darken.
+    let mut cover = vec![0f32; width as usize * height as usize];
+    let mut stamp = |cx: f64, cy: f64| {
+        let (x0, x1) = ((cx - radius - 1.).floor().max(0.), (cx + radius + 1.).ceil());
+        let (y0, y1) = ((cy - radius - 1.).floor().max(0.), (cy + radius + 1.).ceil());
+        let (x1, y1) = (x1.min(f64::from(width) - 1.), y1.min(f64::from(height) - 1.));
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        for y in y0 as u32..=y1 as u32 {
+            for x in x0 as u32..=x1 as u32 {
+                let d = ((f64::from(x) + 0.5 - cx).powi(2) + (f64::from(y) + 0.5 - cy).powi(2)).sqrt();
+                let a = (radius + 0.5 - d).clamp(0., 1.) as f32;
+                let c = &mut cover[y as usize * width as usize + x as usize];
+                *c = c.max(a);
+            }
+        }
+    };
+    for stroke in strokes {
+        let Some(&first) = stroke.first() else { continue };
+        stamp(first.0, first.1);
+        for pair in stroke.windows(2) {
+            let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+            let steps = (((bx - ax).hypot(by - ay)) / (radius / 2.).max(0.5)).ceil().max(1.) as usize;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                stamp(ax + (bx - ax) * t, ay + (by - ay) * t);
+            }
+        }
+    }
+    for (i, a) in cover.into_iter().enumerate() {
+        if a <= 0. {
+            continue;
+        }
+        let a = f64::from(a);
+        let px = &mut rgba[i * 4..i * 4 + 4];
+        for c in 0..3 {
+            px[c] = (f64::from(px[c]) * (1. - a) + pen[c] * a).round() as u8;
+        }
+        px[3] = (f64::from(px[3]) * (1. - a) + 255. * a).round() as u8;
+    }
+}
+
 pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -258,11 +314,15 @@ impl Controller {
     pub(crate) fn attach_region(
         &mut self,
         rect: (f64, f64, f64, f64),
+        strokes: Vec<Vec<(f64, f64)>>,
         agent_project: String,
         agent_thread: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let frame = self.composition_frame().map(|f| {
+            (f32::from(f.origin.x) as f64, f32::from(f.origin.y) as f64, f.scale)
+        });
         let region = self.composition_frame().and_then(|f| {
             composition_region(
                 rect,
@@ -323,17 +383,36 @@ impl Controller {
                             let at_y = |v: u32| (v as f64 * f64::from(h) / size[1]).round() as u32;
                             let whole =
                                 region == (0, 0, size[0].round() as u32, size[1].round() as u32);
-                            let (cw, ch, cut) = crop(
+                            let (ox, oy) = (
+                                at_x(region.0).min(w.saturating_sub(1)),
+                                at_y(region.1).min(h.saturating_sub(1)),
+                            );
+                            let (cw, ch, mut cut) = crop(
                                 &rgba,
                                 w,
                                 h,
-                                (
-                                    at_x(region.0).min(w.saturating_sub(1)),
-                                    at_y(region.1).min(h.saturating_sub(1)),
-                                    at_x(region.2).max(1),
-                                    at_y(region.3).max(1),
-                                ),
+                                (ox, oy, at_x(region.2).max(1), at_y(region.3).max(1)),
                             );
+                            // Window points → composition pixels → the
+                            // read-back's pixels, from the cut's corner.
+                            if let Some((fx, fy, scale)) = frame.filter(|_| !strokes.is_empty()) {
+                                let k = f64::from(w) / size[0];
+                                let strokes: Vec<Vec<(f64, f64)>> = strokes
+                                    .iter()
+                                    .map(|s| {
+                                        s.iter()
+                                            .map(|&(x, y)| {
+                                                (
+                                                    (x - fx) / scale * k - f64::from(ox),
+                                                    (y - fy) / scale * k - f64::from(oy),
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                                let radius = pm_shell::region_pick::PEN_WIDTH / 2. / scale * k;
+                                burn_strokes(&mut cut, cw, ch, &strokes, radius.max(1.));
+                            }
                             let name = if whole {
                                 format!("Frame {}.png", clock(time))
                             } else {
@@ -363,7 +442,14 @@ impl Controller {
                         ]);
                         let rgba = frame.into_raw();
                         Box::new(move || {
-                            let (cw, ch, cut) = crop(&rgba, fw, fh, region);
+                            let (cw, ch, mut cut) = crop(&rgba, fw, fh, region);
+                            let (ox, oy) = (f64::from(region.0.min(fw)), f64::from(region.1.min(fh)));
+                            let strokes: Vec<Vec<(f64, f64)>> = strokes
+                                .iter()
+                                .map(|s| s.iter().map(|&(x, y)| (x * scale - ox, y * scale - oy)).collect())
+                                .collect();
+                            let radius = pm_shell::region_pick::PEN_WIDTH / 2. * scale;
+                            burn_strokes(&mut cut, cw, ch, &strokes, radius);
                             Ok(("Powermove selection.png".into(), cw, ch, cut))
                         })
                     }
@@ -421,7 +507,7 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{composition_region, crop, decode_png, encode_png, region_layers};
+    use super::{burn_strokes, composition_region, crop, decode_png, encode_png, region_layers};
 
     use gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window};
     use pm_shell::{integration::Integration, view::Editor};
@@ -684,6 +770,26 @@ mod tests {
         assert_eq!(layers, vec![serde_json::json!("near")]);
         assert!(unavailable.is_empty(), "{unavailable:?}");
         assert!(region_layers(&p, None, 1.).0.is_empty());
+    }
+
+    #[test]
+    fn markup_strokes_are_burned_in_the_pen_colour_and_stay_inside_the_cut() {
+        let (w, h) = (20u32, 10u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        // A stroke across the middle, running off the right edge.
+        burn_strokes(&mut rgba, w, h, &[vec![(2., 5.), (30., 5.)]], 1.5);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let [r, g, b] = pm_shell::region_pick::PEN_RGB;
+        assert_eq!(at(10, 5), [r, g, b, 255], "on the line: the pen");
+        assert_eq!(at(10, 0), [0, 0, 0, 0], "far off it: untouched");
+        assert_eq!(at(0, 9), [0, 0, 0, 0]);
+        // No strokes, or an empty one: nothing changes.
+        let before = rgba.clone();
+        burn_strokes(&mut rgba, w, h, &[vec![]], 1.5);
+        assert_eq!(rgba, before);
     }
 
     /// A frame drawn at (100, 50), half size, of a 1920×1080 composition.

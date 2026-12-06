@@ -86,6 +86,9 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // The Agent composer's "+": the same plus in Pierre's 1.5 px line,
         // drawn large and light beside the draft.
         "composer.add" => g(drawn!("plus-thin")),
+        // The composer's capture: a viewfinder's four corners round a dot,
+        // in the same line as its "+".
+        "composer.capture" => g(drawn!("capture")),
         // The composer's Send and Stop, inside their circle.
         "composer.send" => turned(pierre!("Arrow"), 1),
         "composer.stop" => g(drawn!("stop")),
@@ -392,6 +395,7 @@ mod tests {
         "distribute.vertical.center",
         "plus",
         "composer.add",
+        "composer.capture",
         "composer.send",
         "composer.stop",
         "composer.chevron",

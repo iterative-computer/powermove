@@ -9440,6 +9440,13 @@ impl Host {
                     {
                         return std::ptr::null_mut();
                     }
+                    // Return attaches it once the box is chosen (markup).
+                    if e.r#type() == NSEventType::KeyDown
+                        && matches!(e.keyCode(), 36 | 76)
+                        && crate::region_pick::confirm()
+                    {
+                        return std::ptr::null_mut();
+                    }
                     if e.r#type() == NSEventType::KeyDown {
                         let key = chord(e);
                         if let Some(sheet) = host.borrow().sheet.borrow().as_ref()
