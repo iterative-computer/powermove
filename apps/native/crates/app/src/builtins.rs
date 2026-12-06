@@ -747,7 +747,7 @@ impl Controller {
         // The window's timeline columns, set before its panels started.
         let window_timeline = &self.builtins.timeline_chrome;
         let mut window = serde_json::Map::new();
-        if let Some(columns) = &window_timeline.columns {
+        if let Some(columns) = &window_timeline.effective_columns() {
             window.insert("columns".into(), json!(columns));
             window.insert(
                 "showColumnHeaders".into(),
@@ -6211,7 +6211,7 @@ impl Controller {
         // (the panel reads the rest of its chrome from these tokens).
         if let Some(runtime) = &self.builtins.runtime {
             let mut window = serde_json::Map::new();
-            if let Some(columns) = &next_timeline_chrome.columns {
+            if let Some(columns) = &next_timeline_chrome.effective_columns() {
                 window.insert("columns".into(), json!(columns));
                 window.insert(
                     "showColumnHeaders".into(),

@@ -7004,7 +7004,7 @@ impl Host {
         self._toolbar.setVisible(override_.visible.unwrap_or(true));
 
         // Apply tool segment subset when overridden (keeping tags & flat tools in sync).
-        if let Some(wanted) = &override_.tool_segments
+        if let Some(wanted) = &override_.effective_tool_segments()
             && let Some((control, _)) = self.tool_groups()
         {
             let mapped: Vec<usize> = wanted

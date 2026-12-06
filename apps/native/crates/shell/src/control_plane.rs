@@ -105,6 +105,10 @@ pub struct ToolbarOverride {
     pub hidden: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "toolSegments")]
     pub tool_segments: Option<Vec<String>>,
+    /// Every tool there was when `tool_segments` was chosen: a tool added by
+    /// a later update shows beside the chosen ones (`effective_tool_segments`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "knownTools")]
+    pub known_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "customItems")]
     pub custom_items: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,7 +183,35 @@ fn validate_toolbar_custom_item(item: &Value) -> Result<(), String> {
     validate_chrome_item(item, "Toolbar custom item")
 }
 
+/// The tools there were before choices recorded what they chose from: a
+/// choice saved without `known_tools` chose from these.
+const TOOLS_BEFORE_KNOWN: &[&str] = &[
+    "toolSelect", "toolAnchor", "toolShape", "toolPen", "toolText", "toolHand", "toolZoom", "toolRotate",
+];
+/// The timeline columns there were before choices recorded theirs.
+const COLUMNS_BEFORE_KNOWN: &[&str] = &[
+    "visibility", "audio", "solo", "lock", "shy", "motionBlur", "threeD", "parent", "blendMode", "inOut",
+    "duration", "label",
+];
+
+/// `chosen`, then whatever `all` has that the choice didn't know of: what an
+/// update added since shows rather than being left out of a saved choice.
+fn chosen_plus_new(chosen: &[String], known: Option<&[String]>, before: &[&str], all: &[&str]) -> Vec<String> {
+    let knew = |id: &str| match known {
+        Some(known) => known.iter().any(|k| k == id),
+        None => before.contains(&id),
+    };
+    let mut out = chosen.to_vec();
+    out.extend(all.iter().filter(|id| !knew(id) && !chosen.iter().any(|c| c == *id)).map(|id| (*id).to_owned()));
+    out
+}
+
 impl ToolbarOverride {
+    /// The tools the toolbar shows: the chosen ones and any added since.
+    pub fn effective_tool_segments(&self) -> Option<Vec<String>> {
+        let chosen = self.tool_segments.as_ref()?;
+        Some(chosen_plus_new(chosen, self.known_tools.as_deref(), TOOLS_BEFORE_KNOWN, VALID_TOOL_SEGMENTS))
+    }
     /// Returns `true` when no toolbar override fields are set.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -273,6 +305,10 @@ impl ToolbarOverride {
                     .collect::<Result<Vec<_>, _>>()?;
                 Some(normalized)
             };
+            next.known_tools = next
+                .tool_segments
+                .as_ref()
+                .map(|_| VALID_TOOL_SEGMENTS.iter().map(|t| (*t).to_owned()).collect());
         }
         if let Some(v) = obj
             .get("customItems")
@@ -538,6 +574,9 @@ pub struct TimelineChromeOverride {
     /// `None` uses Powermove's default switch set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
+    /// Every column there was when `columns` was chosen (see `effective_columns`).
+    #[serde(default, alias = "knownColumns", skip_serializing_if = "Option::is_none")]
+    pub known_columns: Option<Vec<String>>,
     #[serde(default, alias = "showColumnHeaders", skip_serializing_if = "Option::is_none")]
     pub show_column_headers: Option<bool>,
     /// Show or hide the left track/layer header column (`false` collapses it to
@@ -640,6 +679,11 @@ fn carry_timeline_chrome(record: &mut Value, timeline: &TimelineChromeOverride) 
 }
 
 impl TimelineChromeOverride {
+    /// The columns the timeline shows: the chosen ones and any added since.
+    pub fn effective_columns(&self) -> Option<Vec<String>> {
+        let chosen = self.columns.as_ref()?;
+        Some(chosen_plus_new(chosen, self.known_columns.as_deref(), COLUMNS_BEFORE_KNOWN, &TIMELINE_COLUMNS))
+    }
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -710,6 +754,7 @@ impl TimelineChromeOverride {
                     }
                 }
                 self.columns = Some(cols);
+                self.known_columns = Some(TIMELINE_COLUMNS.iter().map(|c| (*c).to_owned()).collect());
             }
         }
         if let Some(b) = flag("showColumnHeaders", "show_column_headers") {
@@ -762,7 +807,7 @@ impl TimelineChromeOverride {
             "showModeSwitch": self.show_mode_switch.unwrap_or(true),
             "showCompTabs": self.show_comp_tabs.unwrap_or(true),
             "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
-            "columns": self.columns,
+            "columns": self.effective_columns(),
             "showColumnHeaders": self.show_column_headers.unwrap_or(false),
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
@@ -2367,6 +2412,28 @@ mod tests {
         assert_eq!(plane.chrome.timeline, timeline, "the look holds across the pages");
         // A built-in workspace keeps Powermove's own interface.
         assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
+    }
+
+    /// A saved choice of tools or columns keeps what it chose, and anything
+    /// an update added since (not in what the choice knew of) shows too.
+    #[test]
+    fn what_an_update_adds_shows_beside_a_saved_choice() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({ "toolSegments": ["select", "text"] })).unwrap();
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText"]);
+        // As if saved before the Rotate tool shipped.
+        tb.known_tools = Some(tb.known_tools.clone().unwrap().into_iter().filter(|t| t != "toolRotate").collect());
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText", "toolRotate"]);
+        // A choice saved before choices were recorded knew the tools of then.
+        tb.known_tools = None;
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText"]);
+
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_patch(&json!({ "columns": ["visibility", "lock"] }));
+        assert_eq!(tl.effective_columns().unwrap(), vec!["visibility", "lock"]);
+        tl.known_columns = Some(tl.known_columns.clone().unwrap().into_iter().filter(|c| c != "label").collect());
+        assert_eq!(tl.effective_columns().unwrap(), vec!["visibility", "lock", "label"]);
+        assert_eq!(tl.to_camel_json()["columns"], json!(["visibility", "lock", "label"]));
     }
 
     #[test]
