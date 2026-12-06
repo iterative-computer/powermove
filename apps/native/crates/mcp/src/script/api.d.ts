@@ -666,6 +666,8 @@ declare namespace pm {
   // #topic ui
   /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the workspace for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
   namespace ui {
+    /** Read the active window as a bounded tree, including each node's concrete change routes, active sources and known geometry. Null bounds mean unavailable. limit is per list (1–64). */
+    function tree(opts?: { limit?: number }): Promise<InterfaceTree>;
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
@@ -1701,6 +1703,38 @@ interface ControlStyleState {
 type AppCommand = { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] };
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
+/** A node of the read-only window map. `change` names the actual supported API routes. */
+type InterfaceNode = JsonObject & { id: string; kind: string; change: JsonObject };
+type InterfacePanel = InterfaceNode & {
+  title: string; source: string; forkable: boolean; bounds: JsonObject | null;
+};
+type InterfaceGroup = InterfaceNode & {
+  activeTab: string | null; collapsed: boolean; bounds: JsonObject | null;
+  headerSource: string; panels: InterfacePanel[];
+};
+type InterfaceDock = InterfaceNode & {
+  bounds: JsonObject | null; groups: InterfaceGroup[];
+};
+type InterfaceToolbarItem = InterfaceNode & {
+  label: string; visible: boolean; source: string; bounds: JsonObject | null;
+};
+/** Active window, in window points. Null geometry/settings mean unavailable or using the shipped default.
+ * Lists are capped; `truncated` tells you when the result is incomplete. */
+type InterfaceTree = InterfaceNode & {
+  size: { width: number; height: number } | null;
+  themeMode: "system" | "light" | "dark";
+  truncated: boolean;
+  listLimit: number;
+  regions: {
+    toolbar: InterfaceNode & { source: string; items: InterfaceToolbarItem[] };
+    statusBar: InterfaceNode & { source: string; visible: boolean; items: JsonObject[] };
+    docks: InterfaceDock[];
+    floatingPanels: InterfacePanel[];
+    mountedControls: InterfaceNode[];
+    timelineChrome: InterfaceNode & { columns: string[] | null; clipColorMode: "type" | "label"; clipColors: Record<string, Color> | null; timecodeSize: number | null };
+    protected: InterfaceNode[];
+  };
+};
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
 type SurfaceId = string;
 type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";

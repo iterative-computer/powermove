@@ -958,6 +958,8 @@ pub struct EditorControlPlane {
     #[serde(default)]
     pub workspaces: Vec<Value>,
     pub active_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_trash: Vec<String>,
     #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
@@ -981,6 +983,7 @@ impl Default for EditorControlPlane {
             keymap: Keymap::default(),
             workspaces,
             active_workspace_id,
+            default_workspace_id: None,
             workspace_trash: Vec::new(),
             controls: ControlStyleRegistry::default(),
         }

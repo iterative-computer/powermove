@@ -630,7 +630,22 @@ impl McpSession {
         if let Some(result) = self.defer_if_touched(name, args)? {
             return Ok(result);
         }
+        // Layout/chrome commands reached via a legacy MCP tool join the same
+        // script checkpoint when invoked inside a script. A standalone tool
+        // gets its own checkpoint. Extension file publication has its own history.
+        let interface_tool = matches!(name, "set_panel_layout" | "open_panel") || (name == "run_command" &&
+            args["command"].as_str().is_some_and(|cmd| {
+                ["workspace.", "layout.", "controls.", "theme.", "chrome.", "workspace:", "panel:toggle:"].iter().any(|p|cmd.starts_with(p))
+                    || matches!(cmd, "shortcuts" | "toggleSidebar" | "toggleInspector")
+            }));
+        let before = if interface_tool {
+            if self.script_deadline.is_some() {
+                if self.script_ui.is_none() { self.script_ui = Some(self.capture_ui_snapshot()); }
+                None
+            } else { Some(self.capture_ui_snapshot()) }
+        } else { None };
         let mut result = self.dispatch_inner(name, args)?;
+        if let Some(before) = before { self.record_interface_change(before)?; }
         if name == "capture_panel" && verifies_window(args["panelId"].as_str().unwrap_or_default())
         {
             self.note_ui_capture();

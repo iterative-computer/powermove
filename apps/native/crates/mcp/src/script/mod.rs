@@ -346,7 +346,7 @@ pub fn overview(registry: &Registry) -> String {
                 "pm.extensions: staging, validateEffect, updateSvg, publish, fork, rebase, store.*\n\
                  pm.panels: layout, setLayout, open, state, interact, pointer, begin, build, workspace, inspect*, slots, listRegistered, replace, restore\n\
                  pm.edit(commands, opts?)\n\
-                 pm.ui: surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
+                 pm.ui: tree(opts?), surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
                  Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"|\"controls\"]):\n\
                  pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls} (mount chrome.topBar/bottomBar/leftRail/rightRail; capture_panel(\"window\"|\"toolbar\"))\n",
             );

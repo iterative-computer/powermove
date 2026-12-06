@@ -1433,15 +1433,18 @@ impl McpSession {
             self.script_state = script.before_state;
         }
         if failed && !script.keep_partial && ui_changed {
-            if let Some(before) = before_ui {
-                if self.restore_ui_snapshot(&before).is_ok() {
+            if let Some(before) = &before_ui {
+                if self.restore_ui_snapshot(before).is_ok() {
                     rolled_back = true;
                 } else {
                     rollback_blocked = true;
                 }
             }
         }
-        if !failed && ui_changed {
+        if (!failed || script.keep_partial) && ui_changed {
+            if let Some(before) = before_ui {
+                self.record_interface_change(before)?;
+            }
             changed = true;
         }
         let mut result = outcome(
@@ -1891,6 +1894,87 @@ mod tests {
         serde_json::from_str(value["content"][0]["text"].as_str().unwrap())
             .unwrap_or_else(|_| value["content"][0]["text"].clone())
     }
+    #[test]
+    fn interface_tree_read_only_shape_and_limit() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let r = result(&session.call("run_script", json!({"script":"return await pm.ui.tree();"})));
+        assert_eq!(r["ok"], true, "{r}");
+        let tree = &r["value"];
+        assert_eq!(tree["kind"], "window");
+        assert_eq!(tree["themeMode"], "system");
+        assert!(tree["regions"]["toolbar"]["items"].as_array().unwrap().iter().any(|item|
+            item["id"] == "settings" && item["change"]["protected"] == true));
+        assert_eq!(tree["regions"]["statusBar"]["source"], "status-bar");
+        assert_eq!(tree["regions"]["timelineChrome"]["clipColorMode"], "type");
+        assert_eq!(tree["regions"]["timelineChrome"]["change"]["fork"], "timeline");
+        assert!(!tree["regions"]["docks"].as_array().unwrap().is_empty());
+        assert!(!session.restore_interface_history(false).unwrap());
+        let r = result(&session.call("run_script", json!({"script":"return await pm.ui.tree({limit: 1});"})));
+        assert_eq!(r["value"]["truncated"], true, "{r}");
+        assert_eq!(r["value"]["regions"]["toolbar"]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interface_script_changes_grouped_undo_and_redo() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let before = session.capture_ui_snapshot();
+        let r = result(&session.call("run_script", json!({"script":r#"
+            await pm.layout.setSizes({left: 333});
+            await pm.chrome.statusBar.set({visible: false});
+            await pm.chrome.timeline.set({clipColorMode: "label", timecodeSize: 24});
+            return true;
+        "#})));
+        assert_eq!(r["ok"],true,"{r}");
+        let one = session.capture_ui_snapshot();
+        assert_ne!(one.editor.control_plane.layout, before.editor.control_plane.layout);
+        assert_eq!(one.editor.control_plane.chrome.status_bar.visible, Some(false));
+        assert_eq!(one.editor.control_plane.chrome.timeline.clip_color_mode.as_deref(), Some("label"));
+        let r = result(&session.call("run_script", json!({"script":"await pm.chrome.statusBar.set({visible:true}); return true;"})));
+        assert_eq!(r["ok"],true,"{r}");
+        let two = session.capture_ui_snapshot();
+        assert!(session.restore_interface_history(false).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),one);
+        assert!(session.restore_interface_history(false).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),before);
+        assert!(!session.restore_interface_history(false).unwrap());
+        assert!(session.restore_interface_history(true).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),one);
+        assert!(session.restore_interface_history(true).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),two);
+        assert!(!session.restore_interface_history(true).unwrap());
+    }
+
+    #[test]
+    fn interface_workspace_and_control_script_rolls_back_and_keeps_separate_history() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let before = session.capture_ui_snapshot();
+        let r = result(&session.call("run_script",json!({"script":r#"
+            const id = await pm.workspace.create({name: "Synthetic Layout"});
+            await pm.workspace.activate(id);
+            await pm.chrome.statusBar.set({visible: false});
+            return id;
+        "#})));
+        assert_eq!(r["ok"],true,"{r}");
+        let after = session.capture_ui_snapshot();
+        assert_ne!(before.editor.control_plane.active_workspace_id,after.editor.control_plane.active_workspace_id);
+        assert!(session.restore_interface_history(false).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),before);
+        assert!(session.restore_interface_history(true).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),after);
+        let r = result(&session.call("run_script",json!({"script":r#"
+            await pm.chrome.statusBar.set({visible: true});
+            throw new Error("Synthetic rollback");
+        "#})));
+        assert_eq!(r["ok"],false,"{r}");
+        assert_eq!(session.capture_ui_snapshot(),after);
+        assert!(session.restore_interface_history(false).unwrap());
+        assert_eq!(session.capture_ui_snapshot(),before);
+        assert!(!session.restore_interface_history(false).unwrap());
+    }
+
     const THREE_SOLIDS: &str = "for (const name of ['a', 'b', 'c']) {\n  await pm.layers.add('solid', { name });\n}\nreturn (await pm.project.state()).layerCount;";
 
     #[test]

@@ -2565,6 +2565,15 @@ impl Builtins {
         if self.is_panel_generation("panel-header", generation) { plans } else { BTreeMap::new() }
     }
 
+    /// Current UI source IDs and status facts for read-only window inspection.
+    pub fn interface_sources(&self) -> BTreeMap<String, String> {
+        self.forks.shared().iter().map(|(panel, (fork, _))| (panel.clone(), fork.clone())).collect()
+    }
+
+    pub fn status_bar_facts(&self) -> Value {
+        self.broker.status_bar.shared().clone()
+    }
+
     pub fn status_bar_is_forked(&self) -> bool {
         self.forks.shared().contains_key("status-bar")
     }

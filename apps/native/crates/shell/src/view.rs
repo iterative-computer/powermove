@@ -85,6 +85,27 @@ struct MountedInputTarget {
     command_args: Option<serde_json::Value>,
 }
 
+/// Shell-owned history entries. An interface step restores the app's complete
+/// control-plane delta; layout-only drags retain their existing history.
+#[derive(Clone)]
+enum PanelHistoryEntry {
+    Layout(Layout, Layout),
+    Interface {
+        before: Layout,
+        after: Layout,
+        restore: Rc<dyn Fn(bool, &mut App) -> bool>,
+    },
+}
+impl PanelHistoryEntry {
+    fn before(&self) -> &Layout {
+        match self { Self::Layout(before, _) | Self::Interface { before, .. } => before }
+    }
+    fn after(&self) -> &Layout {
+        match self { Self::Layout(_, after) | Self::Interface { after, .. } => after }
+    }
+    fn interface(&self) -> bool { matches!(self, Self::Interface { .. }) }
+}
+
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
@@ -145,8 +166,9 @@ pub struct Editor {
     dock_bounds: Rect,
     gesture: Option<Gesture>,
     cancelled_press: bool,
-    panel_undo: Vec<(Layout, Layout)>,
-    panel_redo: Vec<(Layout, Layout)>,
+    panel_undo: Vec<PanelHistoryEntry>,
+    panel_redo: Vec<PanelHistoryEntry>,
+    interface_history_pending: bool,
     focus: FocusHandle,
     panel_focus: HashMap<String, FocusHandle>,
     panel_order: Vec<String>,
@@ -341,6 +363,7 @@ impl Editor {
             cancelled_press: false,
             panel_undo: Vec::new(),
             panel_redo: Vec::new(),
+            interface_history_pending: false,
             focus: cx.focus_handle(),
             panel_focus: HashMap::new(),
             ringed_panel: None,
@@ -905,6 +928,7 @@ impl Editor {
             keymap: crate::keymap::active_keymap(),
             workspaces: self.workspaces.records.clone(),
             active_workspace_id: self.layout.workspace.clone(),
+            default_workspace_id: self.workspaces.default.clone(),
             workspace_trash: self.workspaces.trashed.clone(),
             controls: self.controls.clone(),
         }
@@ -934,30 +958,21 @@ impl Editor {
         let prev_records = self.workspaces.records.clone();
         let prev_trashed = self.workspaces.trashed.clone();
 
-        for id in &plane.workspace_trash {
-            if !prev_trashed.iter().any(|t| t == id) {
-                self.outbox.push(workspace::Write::Archive(id.clone()));
-            }
+        let prev_default = self.workspaces.default.clone();
+        if prev_records != plane.workspaces || prev_trashed != plane.workspace_trash {
+            self.outbox.push(workspace::Write::Catalog {
+                before: prev_records, after: plane.workspaces.clone(), trash: plane.workspace_trash.clone(),
+            });
         }
-        for rec in &plane.workspaces {
-            let changed = match workspace::record_id(rec) {
-                Some(id) => {
-                    prev_records
-                        .iter()
-                        .find(|p| workspace::record_id(p) == Some(id))
-                        != Some(rec)
-                }
-                None => !prev_records.contains(rec),
-            };
-            if changed {
-                self.outbox.push(workspace::Write::Upsert(rec.clone()));
-            }
+        if prev_default != plane.default_workspace_id {
+            self.outbox.push(workspace::Write::Default(plane.default_workspace_id.clone()));
         }
 
         let store = Rc::make_mut(&mut self.workspaces);
         store.records = plane.workspaces.clone();
         store.current = Some(plane.active_workspace_id.clone());
         store.trashed = plane.workspace_trash.clone();
+        store.default = plane.default_workspace_id.clone();
 
         let active_rec = plane
             .workspaces
@@ -1723,6 +1738,7 @@ impl Editor {
                 .map(|i| i.disabled(cx))
                 .unwrap_or_default(),
             workspace_history: [false; 2],
+            interface_history: [false; 2],
             transition_refusal: self
                 .integration
                 .as_ref()
@@ -1745,6 +1761,10 @@ impl Editor {
             state.workspace_history = [
                 self.can_restore_panel_drop(false),
                 self.can_restore_panel_drop(true),
+            ];
+            state.interface_history = [
+                state.workspace_history[0] && self.panel_undo.last().is_some_and(PanelHistoryEntry::interface),
+                state.workspace_history[1] && self.panel_redo.last().is_some_and(PanelHistoryEntry::interface),
             ];
         }
         state
@@ -2493,7 +2513,7 @@ impl Editor {
         );
         if let Some(redo) = panel_history_direction(&cmd.name)
             && self.shell_history_focus(window, cx)
-            && self.restore_panel_drop(redo)
+            && self.restore_panel_drop(redo, cx)
         {
             if let (Some(token), Some(host)) = (cmd.token, &self.host) {
                 host.borrow_mut().resolve(token, true);
@@ -3022,7 +3042,7 @@ impl Editor {
         if self
             .panel_undo
             .last()
-            .is_some_and(|(_, after)| *after != before)
+            .is_some_and(|entry| *entry.after() != before)
         {
             self.panel_undo.clear();
         }
@@ -3030,7 +3050,7 @@ impl Editor {
         if self.panel_undo.len() == 32 {
             self.panel_undo.remove(0);
         }
-        self.panel_undo.push((before, self.layout.clone()));
+        self.panel_undo.push(PanelHistoryEntry::Layout(before, self.layout.clone()));
         self.slides.snap();
         self.tab_slides.snap();
     }
@@ -3040,32 +3060,68 @@ impl Editor {
             && self.host.as_ref().is_none_or(|h| h.borrow().shell_owns_history())
     }
     fn can_restore_panel_drop(&self, redo: bool) -> bool {
-        if self.gesture.is_some() {
+        if self.gesture.is_some() || self.interface_history_pending {
             return false;
         }
         if redo {
-            self.panel_redo.last().is_some_and(|(before, _)| *before == self.layout)
+            self.panel_redo.last().is_some_and(|entry| *entry.before() == self.layout)
         } else {
-            self.panel_undo.last().is_some_and(|(_, after)| *after == self.layout)
+            self.panel_undo.last().is_some_and(|entry| *entry.after() == self.layout)
         }
     }
-    fn restore_panel_drop(&mut self, redo: bool) -> bool {
+
+    /// A script publishes one undo entry after its mutations have settled.
+    /// The callback is deferred out of the Editor borrow before restoring
+    /// Controller, kernel UI state and shell together.
+    pub fn record_interface_history(
+        &mut self,
+        before: Layout,
+        after: Layout,
+        restore: Rc<dyn Fn(bool, &mut App) -> bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel_undo.last().is_some_and(|entry| *entry.after() != before) {
+            self.panel_undo.clear();
+        }
+        self.panel_redo.clear();
+        if self.panel_undo.len() == 32 { self.panel_undo.remove(0); }
+        self.panel_undo.push(PanelHistoryEntry::Interface { before, after, restore });
+        cx.notify();
+    }
+
+    fn restore_panel_drop(&mut self, redo: bool, cx: &mut Context<Self>) -> bool {
         if !self.can_restore_panel_drop(redo) {
             return false;
         }
-        let (from, to) = if redo {
-            (&mut self.panel_redo, &mut self.panel_undo)
-        } else {
-            (&mut self.panel_undo, &mut self.panel_redo)
-        };
-        let Some((before, after)) = from.pop() else {
-            return false;
-        };
-        self.layout = if redo { after.clone() } else { before.clone() };
-        to.push((before, after));
-        self.slides.snap();
-        self.tab_slides.snap();
-        self.save();
+        let from = if redo { &mut self.panel_redo } else { &mut self.panel_undo };
+        let Some(entry) = from.pop() else { return false; };
+        match &entry {
+            PanelHistoryEntry::Layout(before, after) => {
+                self.layout = if redo { after.clone() } else { before.clone() };
+                let to = if redo { &mut self.panel_undo } else { &mut self.panel_redo };
+                to.push(entry);
+                self.slides.snap();
+                self.tab_slides.snap();
+                self.save();
+            }
+            PanelHistoryEntry::Interface { restore, .. } => {
+                let restore = restore.clone();
+                self.interface_history_pending = true;
+                let editor = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let ok = restore(redo, cx);
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |e, cx| {
+                            e.interface_history_pending = false;
+                            // Failed restores do not consume history.
+                            let to = if redo == ok { &mut e.panel_undo } else { &mut e.panel_redo };
+                            to.push(entry);
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        }
         true
     }
     /// Ends the drag in progress as a release does: a panel moved lands
@@ -3337,6 +3393,10 @@ impl Editor {
             })
             .map(|p| p.rect)
     }
+    pub fn interface_dock_bounds(&self) -> BTreeMap<String, Rect> {
+        self.geometry.side_docks.iter().filter_map(|(index, rect)|
+            self.layout.docks.get(*index).map(|dock| (dock.id.clone(), *rect))).collect()
+    }
     /// The window-point rect of a mounted window chrome rail (`chrome.topBar`,
     /// `chrome.bottomBar`, `chrome.leftRail`, `chrome.rightRail`) in the last
     /// layout pass; `None` when unmounted or hidden.
@@ -3459,8 +3519,12 @@ impl Editor {
         } else {
             record["extensions"] = extensions.into();
         }
+        let undo = std::mem::take(&mut self.panel_undo);
+        let redo = std::mem::take(&mut self.panel_redo);
         self.activate_record(record);
-        let write = workspace::Write::Default(layout.workspace.clone());
+        self.panel_undo = undo;
+        self.panel_redo = redo;
+        let write = workspace::Write::Default(Some(layout.workspace.clone()));
         Rc::make_mut(&mut self.workspaces).apply(&write);
         self.outbox.push(write);
         cx.notify();
@@ -9894,6 +9958,42 @@ mod tests {
                 assert_eq!(v.layout, dropped, "panel content is not workspace focus");
             });
         });
+    }
+
+    #[gpui::test]
+    fn interface_history_restores_one_group_per_shell_undo_and_redo(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, Rc::new(Kernel::default())));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |v, _| v.capture_ui_snapshot());
+        let mut changed = before.clone();
+        changed.control_plane.layout.docks[0].size = Some(280.);
+        changed.control_plane.chrome.status_bar.visible = Some(false);
+        changed.control_plane.chrome.timeline.timecode_size = Some(24.);
+        let mut after = changed.clone();
+        after.control_plane.chrome.status_bar.visible = Some(true);
+        for (b, a) in [(before.clone(),changed.clone()),(changed.clone(),after.clone())] {
+            let weak = view.downgrade();
+            let (old,new) = (b.control_plane.layout.clone(),a.control_plane.layout.clone());
+            view.update(cx, |v,cx| {
+                v.restore_ui_snapshot(&a,cx).unwrap();
+                v.record_interface_history(old,new,Rc::new(move |redo,cx| {
+                    weak.upgrade().is_some_and(|v|v.update(cx, |v,cx|
+                        v.restore_ui_snapshot(if redo {&a} else {&b},cx).is_ok()))
+                }),cx);
+            });
+        }
+        for (command, expected) in [("undo",&changed),("undo",&before),("redo",&changed),("redo",&after)] {
+            cx.update(|w,cx| view.update(cx, |v,cx| {
+                assert!(v.menu_state_with_focus(w,cx).interface_history[usize::from(command == "redo")]);
+                v.command(crate::native::Command { name:command.into(),args:vec![],token:None },w,cx);
+            }));
+            cx.run_until_parked();
+            view.read_with(cx, |v,_| {
+                let actual = v.capture_ui_snapshot();
+                assert_eq!(actual.control_plane.layout, expected.control_plane.layout);
+                assert_eq!(actual.control_plane.chrome, expected.control_plane.chrome);
+            });
+        }
     }
 
     #[gpui::test]

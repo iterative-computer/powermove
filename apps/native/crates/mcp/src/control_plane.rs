@@ -264,6 +264,8 @@ pub(crate) struct SessionControlPlane {
     pub timeline_chrome: TimelineChromeState,
     pub panel_replacements: BTreeMap<String, String>,
     pub sub_transactions: Vec<SubTransaction>,
+    interface_undo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
+    interface_redo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
 }
 
 impl Default for SessionControlPlane {
@@ -279,6 +281,8 @@ impl Default for SessionControlPlane {
             timeline_chrome: TimelineChromeState::default(),
             panel_replacements: BTreeMap::new(),
             sub_transactions: Vec::new(),
+            interface_undo: Vec::new(),
+            interface_redo: Vec::new(),
         }
     }
 }
@@ -351,6 +355,45 @@ impl McpSession {
             }
         }
         self.control_plane.restore_snapshot(snap)
+    }
+
+    /// One history entry per completed script/tool, not per operation.
+    /// The live host owns the window's history; headless sessions keep their own.
+    pub(crate) fn record_interface_change(&mut self, before: UiControlSnapshot) -> Result<bool> {
+        let after = self.capture_ui_snapshot();
+        if before == after { return Ok(false); }
+        if let (Some(b), Some(a)) = (&before.host_snapshot, &after.host_snapshot) {
+            let project = self.active.as_ref().and_then(|s| s.project.clone());
+            let service = self.host.lock().map_err(|_| Error::unavailable("headless host stopped"))?.services.clone();
+            if let Some(service) = service
+                && let Some(result) = service.record_ui_history(project.as_deref(), b, a)
+            {
+                result?;
+                return Ok(true);
+            }
+        }
+        let cp = &mut self.control_plane;
+        cp.interface_redo.clear();
+        if cp.interface_undo.len() == 32 { cp.interface_undo.remove(0); }
+        cp.interface_undo.push((before, after));
+        Ok(true)
+    }
+
+    /// Headless history is separate from document history.
+    #[allow(dead_code)]
+    pub(crate) fn restore_interface_history(&mut self, redo: bool) -> Result<bool> {
+        let from = if redo { &self.control_plane.interface_redo } else { &self.control_plane.interface_undo };
+        let Some((before, after)) = from.last().cloned() else { return Ok(false); };
+        self.restore_ui_snapshot(if redo { &after } else { &before })?;
+        let cp = &mut self.control_plane;
+        if redo {
+            cp.interface_redo.pop();
+            cp.interface_undo.push((before, after));
+        } else {
+            cp.interface_undo.pop();
+            cp.interface_redo.push((before, after));
+        }
+        Ok(true)
     }
 
     /// Executes a `script.control` call against `McpServices` (if present) or `self.control_plane`.
@@ -836,6 +879,9 @@ fn dispatch_local_control(
     args: &Value,
 ) -> Result<Value> {
     match op {
+        "ui.tree" => Ok(crate::interface_tree::build(&cp.editor, crate::interface_tree::Facts {
+            sources: cp.panel_replacements.clone(), ..Default::default()
+        }, args)),
         "tools.get" => Ok(tool_get_value(cp)),
         "tools.set" => {
             let tool = req_str_any(args, &["tool", "id"])?;
@@ -2142,6 +2188,8 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "controls.inventory"
                 | "media.wait"
                 | "script.help"
+                | "ui.tree"
+                | "theme.schema"
         )
 }
 

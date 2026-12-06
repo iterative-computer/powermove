@@ -426,6 +426,11 @@ fn capture_status_bar(runtime: std::sync::Arc<Builtins>, fork: pm_builtins::Publ
         }
     }
 
+    let mut facts = pm_mcp::interface_tree::Facts::default();
+    crate::panel_bridge::interface_runtime_facts(&runtime, Some(&fork), &mut facts);
+    let tree = pm_mcp::interface_tree::build(&Default::default(), facts, &Value::Null);
+    assert_eq!(tree["regions"]["statusBar"]["source"], "status-bar-fork");
+    assert!(tree["regions"]["statusBar"]["items"].as_array().unwrap().iter().any(|i| i["label"] == "Custom status strip"));
     let dir = std::env::var_os("PM_PANEL_CAPTURE").map(PathBuf::from);
     let capture = |scheme, publication: Option<pm_builtins::Publication>, name: &str| {
         let mut cx = HeadlessAppContext::with_platform(
@@ -925,6 +930,13 @@ fn toolbar_source_fork_publishes_reordered_native_declaration() {
     assert_eq!(items.iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>(), ["title", "export", "tools", "snap"]);
     assert_eq!(items[3]["command"], "timeline.toggleSnapping");
     assert_eq!(items[3]["selectedWhen"], "timeline.toggleSnapping");
+    let mut facts = pm_mcp::interface_tree::Facts::default();
+    crate::panel_bridge::interface_runtime_facts(&panels, None, &mut facts);
+    let tree = pm_mcp::interface_tree::build(&Default::default(), facts, &Value::Null);
+    assert_eq!(tree["regions"]["toolbar"]["source"], "toolbar-fork");
+    assert_eq!(tree["regions"]["toolbar"]["items"][1]["id"], "export");
+    assert_eq!(tree["regions"]["toolbar"]["items"][3]["source"], "toolbar-fork");
+
     panels.close();
     actor.shutdown();
     call(&mut session, "finish_session", json!({"commit":true}));

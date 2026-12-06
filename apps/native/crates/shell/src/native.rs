@@ -169,6 +169,7 @@ pub struct MenuState {
     pub disabled: std::collections::BTreeSet<String>,
     /// Local workspace history (undo, redo) while the shell owns focus.
     pub workspace_history: [bool; 2],
+    pub interface_history: [bool; 2],
     /// Why Add Default Transition is disabled at the current cut.
     pub transition_refusal: Option<String>,
     /// Toggles that are on: their menu rows carry a checkmark.
@@ -236,9 +237,12 @@ fn history_item_title(index: usize, field: bool, workspace: bool, project: Optio
         project.map_or_else(|| verb.to_owned(), |label| format!("{verb} {label}"))
     }
 }
-fn history_title(item: &NSMenuItem, index: usize, field: bool, workspace: bool) {
-    let title = PROJECT_HISTORY
-        .with(|h| history_item_title(index, field, workspace, h.borrow()[index].as_deref()));
+fn history_title(item: &NSMenuItem, index: usize, field: bool, workspace: bool, interface: bool) {
+    let title = if interface && !field {
+        format!("{} Interface changes", ["Undo", "Redo"][index])
+    } else {
+        PROJECT_HISTORY.with(|h| history_item_title(index, field, workspace, h.borrow()[index].as_deref()))
+    };
     // Every publication names Undo and Redo again; a title set to itself
     // still makes the menu bar lay out and redraw on the main thread.
     if item.title().to_string() != title {
@@ -268,7 +272,7 @@ pub fn history_titles(undo: Option<&str>, redo: Option<&str>) {
                 continue;
             }
             if let Some(item) = menu.itemAtIndex(index as isize) {
-                history_title(&item, index, false, state.workspace_history[index]);
+                history_title(&item, index, false, state.workspace_history[index], state.interface_history[index]);
                 let enabled = label.is_some() || state.workspace_history[index];
                 if item.isEnabled() != enabled {
                     item.setEnabled(enabled);
@@ -1385,7 +1389,7 @@ define_class!(
                 {
                     let field = sheet || key_field_editing();
                     let workspace = !field && state.workspace_history[index];
-                    history_title(item, index, field, workspace);
+                    history_title(item, index, field, workspace, state.interface_history[index]);
                     workspace
                 } else {
                     false
@@ -6669,6 +6673,26 @@ impl Host {
         self.paint_agent_status(self.agent_status.clone(), true);
         self.tabs_shown.borrow_mut().1 = -1.;
         self.sync_tabs();
+    }
+
+    /// Actual native visibility from the toolbar after override/context/overflow.
+    pub fn interface_toolbar_visibility(&self) -> std::collections::BTreeMap<String, bool> {
+        self._toolbar.items().iter().map(|item| {
+            (item.itemIdentifier().to_string(), self._toolbar.isVisible() && item.isVisible())
+        }).collect()
+    }
+
+    /// Custom-view bounds in window points (top-left origin); native items
+    /// with no accessible view return no rectangle rather than guessed bounds.
+    pub fn interface_toolbar_bounds(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let height = self.window.frame().size.height;
+        self._toolbar.items().iter().filter_map(|item| {
+            if !self._toolbar.isVisible() || !item.isVisible() { return None; }
+            let view = item.view()?;
+            let r = view.convertRect_toView(view.bounds(), None);
+            Some((item.itemIdentifier().to_string(),
+                serde_json::json!({"x":r.origin.x,"y":height-r.origin.y-r.size.height,"w":r.size.width,"h":r.size.height})))
+        }).collect()
     }
 
     fn declared_toolbar_order(&self) -> Vec<String> {

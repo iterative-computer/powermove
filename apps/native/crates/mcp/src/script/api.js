@@ -381,7 +381,7 @@
   const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
-  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
+  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export", "toolbar", "status-bar"];
   // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
   const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
   // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
@@ -419,8 +419,8 @@
     ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
     ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
     ["menus", "menus", "Menu bar and context menus", { read: true, act: true, place: false, fork: false, extend: true }, ["The shipped menus are native: add items with menuBar.contribute / menus.contribute; run any item through pm.ui.act(\"commands\", id)."]],
-    ["toolbar", "toolbar", "Window toolbar", { read: true, act: false, place: false, fork: false, extend: true }, ["The toolbar is native chrome, not a forkable panel: add buttons with toolbar.contribute and restyle built-in items with toolbar.modify in an extension; its buttons run commands, which pm.ui.act runs directly."]],
-    ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: false, extend: true }, ["Native chrome: statusBar.contribute / statusBar.modify in an extension."]],
+    ["toolbar", "toolbar", "Window toolbar", { read: true, act: false, place: false, fork: true, extend: true }, ["Fork toolbar to edit its declaration; read pm.ui.tree() for current items and change routes. Extensions can also contribute and modify buttons."]],
+    ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: true, extend: true }, ["Fork status-bar to edit its source, or use statusBar.contribute / statusBar.modify in an extension."]],
     ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
     ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
     ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
@@ -9790,7 +9790,7 @@
           const commands = uiCommands(call);
           const of = (id) => commands.map((c) => c.command).filter((c, i, all) => UI_COMMAND_SURFACE(c) === id && all.indexOf(c) === i);
           // Settings is listed once, as data (its panel is reserved).
-          const panels = (l.registeredPanels ?? []).filter((p) => !UI_CHROME.some(([id]) => id === p.id)).map((p) => {
+          const panels = (l.registeredPanels ?? []).filter((p) => p.id !== "status-bar" && !UI_CHROME.some(([id]) => id === p.id)).map((p) => {
             const where = at.get(p.id);
             const fork = UI_FORKS.includes(p.id) ? p.id : null;
             const settings = p.id === "settings";
@@ -9811,7 +9811,7 @@
           const chrome = UI_CHROME.map(([id, kind, title, can, notes]) => ({
             id, kind, title, state: "live", dock: null,
             commands: id === "commands" || id === "menus" ? [] : of(id),
-            can: { ...can }, fork: null, extend: UI_EXTEND[id], notes: [...notes],
+            can: { ...can }, fork: id === "toolbar" ? "toolbar" : id === "statusBar" ? "status-bar" : null, extend: UI_EXTEND[id], notes: [...notes],
           }));
           return [...panels, ...chrome];
         };
@@ -9835,7 +9835,7 @@
           const mine = (after.bindings ?? []).find(same);
           return { command, args: a, keys: mine?.keys ?? list, preset: after.preset };
         };
-        const control = (panel, ref) => {
+        const panelControl = (panel, ref) => {
           const read = call("get_panel_state", { panelId: panel });
           const all = read.controls ?? [];
           const want = uiNorm(ref);
@@ -9849,7 +9849,7 @@
             return bind(args.keys, args.command, args.args);
           }
           if (["click", "fill", "select", "press"].includes(command) && isObj(args) && typeof args.control === "string") {
-            const ref = control(id, args.control);
+            const ref = panelControl(id, args.control);
             return call("interact_panel", { panelId: id, ref, action: command, ...(args.value !== undefined ? { value: String(args.value) } : {}), ...(args.key ? { key: args.key } : {}) });
           }
           if (args !== undefined && !Array.isArray(args)) fail(`pm.ui.act(${JSON.stringify(id)}, ${JSON.stringify(command)}, args): app command args are a list.`);
@@ -9918,7 +9918,7 @@
           return uiCall({ op: "present", command, ask: o.ask, ...(o.args ? { args: [...o.args] } : {}) });
         };
         const presented = async () => uiCall({ op: "presented" }).presented ?? [];
-        return { surfaces, read, act, place, bind, present, presented };
+        return { tree: async (opts) => control("ui.tree", opts ?? {}), surfaces, read, act, place, bind, present, presented };
       })(),
       edit: async (commands, o) => {
         const r = call("apply_commands", { commands: [...commands], ...(o?.label ? { label: o.label } : {}), ...(o?.composition ? { compositionId: o.composition } : {}) });

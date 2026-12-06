@@ -515,6 +515,16 @@ fn first_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
     })
 }
 
+fn active_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
+    let list = windows.borrow().list.clone();
+    cx.update(|cx| {
+        let live: Vec<_> = list.iter().filter_map(|(c,w)|Some(Target {controller:c.upgrade()?,window:*w})).collect();
+        live.iter().find(|target|target.controller.read(cx).host.borrow().window.isKeyWindow()).cloned()
+            .or_else(||live.iter().find(|target|target.controller.read(cx).host.borrow().window.isMainWindow()).cloned())
+            .or_else(||live.into_iter().next())
+    })
+}
+
 fn target(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Result<Target> {
     target_opt(windows, project, cx).ok_or_else(|| {
         Error::invalid(match project {
@@ -2740,13 +2750,21 @@ async fn handle_control(
     windows: &Shared,
     cx: &mut AsyncApp,
 ) -> Option<Result<Value>> {
-    let target = target_opt(windows, call.project.as_deref(), cx).or_else(|| {
-        (call.project.is_none() && (op.starts_with("controls.") || op.starts_with("interfaceMod.")))
+    let target = (op == "ui.tree" && call.project.is_none())
+        .then(||active_live_target(windows,cx)).flatten()
+        .or_else(||target_opt(windows, call.project.as_deref(), cx)).or_else(|| {
+        (call.project.is_none() && (op.starts_with("controls.") || op == "ui.history.record" || op.starts_with("interfaceMod.")))
             .then(|| first_live_target(windows, cx))
             .flatten()
     })?;
     let mutating = is_mutating_control_op(op);
     let result = match op {
+        "ui.tree" => target.settled(cx, |c, editor, window, cx| {
+            let mut tree = dispatch_control_sync(windows, c, editor, op, args, cx)?;
+            let size = window.viewport_size();
+            tree["size"] = json!({"width":f32::from(size.width),"height":f32::from(size.height)});
+            Ok(tree)
+        }),
         "timelineUi.set" => {
             // The column list is interface appearance; zoom, scroll, mode and
             // transport are the person's working state and do not open a mod.
@@ -2818,7 +2836,8 @@ async fn handle_capture_ui_snapshot(
     windows: &Shared,
     cx: &mut AsyncApp,
 ) -> Option<Result<Value>> {
-    let target = target_opt(windows, call.project.as_deref(), cx)?;
+    let target = target_opt(windows, call.project.as_deref(), cx)
+        .or_else(||call.project.is_none().then(||first_live_target(windows,cx)).flatten())?;
     Some(target.with(cx, |c, editor, _, cx| {
         let snap = capture_live_snapshot(windows, c, editor, cx)?;
         serde_json::to_value(&snap)
@@ -2832,7 +2851,8 @@ async fn handle_restore_ui_snapshot(
     windows: &Shared,
     cx: &mut AsyncApp,
 ) -> Option<Result<()>> {
-    let target = target_opt(windows, call.project.as_deref(), cx)?;
+    let target = target_opt(windows, call.project.as_deref(), cx)
+        .or_else(||call.project.is_none().then(||first_live_target(windows,cx)).flatten())?;
     let parsed: LiveUiSnapshot = match serde_json::from_value(snapshot.clone()) {
         Ok(s) => s,
         Err(e) => return Some(Err(Error::invalid(format!("Invalid UI snapshot: {e}")))),
@@ -2938,6 +2958,7 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "panels.inspectTree"
                 | "controls.inventory"
                 | "controls.get"
+                | "ui.tree"
         )
 }
 
@@ -3078,6 +3099,156 @@ pub(crate) fn is_interface_mutation(op: &str) -> bool {
         && !matches!(op, "workspace.runCommand" | "workspace.notify" | "workspace.setTool" | "workspace.getLayout" | "keymap.getState")
 }
 
+/// Extract the same actual runtime sources and publications used by the live
+/// window path, including changed text from an authored status strip.
+pub(crate) fn interface_runtime_facts(
+    runtime: &pm_builtins::Builtins,
+    status: Option<&pm_builtins::Publication>,
+    facts: &mut pm_mcp::interface_tree::Facts,
+) {
+    facts.sources = runtime.interface_sources();
+    facts.toolbar = runtime.toolbar_declaration_since(u64::MAX)
+        .and_then(|(_, items)| items.first().and_then(|v| v["items"].as_array()).cloned());
+    if facts.toolbar.is_none() { facts.sources.remove("toolbar"); }
+    facts.status = runtime.status_bar_facts();
+    if let Some(publication) = status.filter(|p|runtime.status_bar_healthy(p.generation)) {
+        let items = publication.surface.nodes().iter().filter(|(_, node)| !node.text.is_empty())
+            .map(|(id, node)| json!({"id":node.props.get("id").cloned().unwrap_or_else(||json!(format!("{id:?}"))),"text":node.text}))
+            .collect::<Vec<_>>();
+        facts.status["items"] = json!(items);
+    } else { facts.sources.remove("status-bar"); }
+}
+
+fn live_interface_tree(
+    windows: &Shared,
+    c: &Entity<Controller>,
+    editor: &Entity<Editor>,
+    args: &Value,
+    cx: &App,
+) -> Value {
+    use pm_mcp::interface_tree::Facts;
+    let e = editor.read(cx);
+    let ctrl = c.read(cx);
+    let plane = editor_plane_with_controller(c, editor, cx);
+    let panels = e.panels(cx);
+    let mut facts = Facts {
+        size: e.window_state().map(|s| json!({"width":s.frame[2],"height":s.frame[3]})).unwrap_or(Value::Null),
+        panel_bounds: panels.ids().into_iter().filter_map(|id| e.panel_rect(id).map(|r| (id.to_owned(), json!(r)))).collect(),
+        titles: panels.ids().into_iter().map(|id| (id.to_owned(), panels.title(id).to_owned())).collect(),
+        ..Default::default()
+    };
+    if let Some(runtime) = &ctrl.builtins.runtime {
+        let publication = ctrl.builtins.views.get("status-bar").map(|v| &v.read(cx).publication);
+        interface_runtime_facts(runtime, publication, &mut facts);
+    }
+    if let Some(host) = &e.host {
+        let host = host.borrow();
+        facts.toolbar_observed = true;
+        facts.toolbar_visible = host.interface_toolbar_visibility();
+        facts.toolbar_bounds = host.interface_toolbar_bounds();
+    }
+    facts.dock_bounds = e.interface_dock_bounds().into_iter().map(|(id, rect)|(id,json!(rect))).collect();
+    let ws_chrome = read_kernel_workspace(ctrl)
+        .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
+        .or_else(|| windows.borrow().extra_ui.get(&c.entity_id()).and_then(|e|e.timeline_chrome.clone()))
+        .unwrap_or(Value::Null);
+    facts.timeline = Some(timeline_chrome_response(&ws_chrome, &plane.chrome.timeline));
+    pm_mcp::interface_tree::build(&plane, facts, args)
+}
+
+/// Apply only fields changed by this interface step to the current state.
+/// Unrelated playback, tool or viewport changes since the script stay intact.
+fn apply_interface_delta(current: &mut Value, from: &Value, to: &Value) {
+    if from == to { return; }
+    if let (Some(f), Some(t), Some(c)) = (from.as_object(), to.as_object(), current.as_object_mut()) {
+        for (key, value) in t {
+            if let Some(previous) = f.get(key) {
+                if previous != value {
+                    apply_interface_delta(c.entry(key.clone()).or_insert(Value::Null), previous, value);
+                }
+            } else { c.insert(key.clone(), value.clone()); }
+        }
+        for key in f.keys().filter(|key| !t.contains_key(*key)) { c.remove(key); }
+    } else {
+        *current = to.clone();
+    }
+}
+
+/// Workspace catalogue records may be added in another window. Undo only the
+/// named records this step changed, not the rest of the current catalogue.
+fn apply_catalog_delta(current: &mut Value, from: &Value, to: &Value) {
+    let (Some(current),Some(from),Some(to)) = (current.as_array_mut(),from.as_array(),to.as_array()) else { return; };
+    for old in from {
+        let Some(id) = old["id"].as_str() else { continue; };
+        let next = to.iter().find(|record|record["id"] == id);
+        let at = current.iter().position(|record|record["id"] == id);
+        match (next,at) {
+            (Some(next),Some(at)) => apply_interface_delta(&mut current[at],old,next),
+            (None,Some(at)) if current[at] == *old => { current.remove(at); },
+            _ => {}
+        }
+    }
+    for record in to {
+        let Some(id) = record["id"].as_str() else { continue; };
+        if !from.iter().any(|old|old["id"] == id) && !current.iter().any(|old|old["id"] == id) {
+            current.push(record.clone());
+        }
+    }
+}
+
+fn apply_trash_delta(current: &mut Value, from: &Value, to: &Value) {
+    let (Some(current), Some(from), Some(to)) = (current.as_array_mut(), from.as_array(), to.as_array()) else { return; };
+    current.retain(|id| !from.contains(id) || to.contains(id));
+    for id in to.iter().filter(|id| !from.contains(*id)) {
+        if !current.contains(id) { current.push(id.clone()); }
+    }
+}
+
+fn record_live_interface_history(
+    windows: &Shared, c: &Entity<Controller>, editor: &Entity<Editor>, args: &Value, cx: &mut App,
+) -> Result<Value> {
+    let before: LiveUiSnapshot = serde_json::from_value(args["before"].clone())
+        .map_err(|e| Error::invalid(format!("Invalid interface history snapshot: {e}")))?;
+    let after: LiveUiSnapshot = serde_json::from_value(args["after"].clone())
+        .map_err(|e| Error::invalid(format!("Invalid interface history snapshot: {e}")))?;
+    if before == after { return Ok(json!({"recorded":false})); }
+    let before_layout = before.editor.control_plane.layout.clone();
+    let after_layout = after.editor.control_plane.layout.clone();
+    let handle = c.read(cx).session.clone();
+    let c_weak = c.downgrade();
+    let editor_weak = editor.downgrade();
+    let windows = windows.clone();
+    let before = args["before"].clone();
+    let after = args["after"].clone();
+    let restore = Rc::new(move |redo: bool, cx: &mut App| {
+        let (Some(c), Some(editor)) = (c_weak.upgrade(), editor_weak.upgrade()) else {return false;};
+        if c.read(cx).session != handle { return false; }
+        let result = (|| -> Result<()> {
+            let current = capture_live_snapshot(&windows, &c, &editor, cx)?;
+            let mut current = serde_json::to_value(&current).map_err(|e| Error::invalid(e.to_string()))?;
+            let (from,to) = if redo { (&before,&after) } else { (&after,&before) };
+            let path = "/editor/control_plane/workspaces";
+            let trash_path = "/editor/control_plane/workspace_trash";
+            let empty = json!([]);
+            let mut catalog = current.pointer(path).cloned().unwrap_or_else(|| empty.clone());
+            let mut trash = current.pointer(trash_path).cloned().unwrap_or_else(|| empty.clone());
+            apply_catalog_delta(&mut catalog, from.pointer(path).unwrap_or(&empty), to.pointer(path).unwrap_or(&empty));
+            apply_trash_delta(&mut trash, from.pointer(trash_path).unwrap_or(&empty), to.pointer(trash_path).unwrap_or(&empty));
+            apply_interface_delta(&mut current, from, to);
+            current["editor"]["control_plane"]["workspaces"] = catalog;
+            current["editor"]["control_plane"]["workspace_trash"] = trash;
+            let next: LiveUiSnapshot = serde_json::from_value(current).map_err(|e| Error::invalid(e.to_string()))?;
+            restore_live_snapshot(&windows, &c, &editor, &next, cx)
+        })();
+        if let Err(error) = result {
+            eprintln!("Interface history restore: {error:?}");
+            false
+        } else { true }
+    });
+    editor.update(cx, |e,cx| e.record_interface_history(before_layout, after_layout, restore, cx));
+    Ok(json!({"recorded":true,"label":"Interface changes"}))
+}
+
 fn dispatch_control_sync(
     windows: &Shared,
     c: &Entity<Controller>,
@@ -3127,6 +3298,8 @@ fn dispatch_control_sync_inner(
     cx: &mut App,
 ) -> Result<Value> {
     match op {
+        "ui.tree" => Ok(live_interface_tree(windows, c, editor, args, cx)),
+        "ui.history.record" => record_live_interface_history(windows, c, editor, args, cx),
         "tools.get" | "tools.set" | "tools.list" | "tools.getDefaults" | "tools.setDefaults" => {
             dispatch_tools_control(c, editor, op, args, cx)
         }
@@ -6308,14 +6481,14 @@ fn capture_live_snapshot(
             viewer: model_to_json(&ui.viewer),
         }
     });
-    let timeline_chrome = read_kernel_workspace(ctrl)
-        .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned());
     let extra_ui = windows
         .borrow()
         .extra_ui
         .get(&c.entity_id())
         .cloned()
         .unwrap_or_default();
+    let timeline_chrome = extra_ui.timeline_chrome.clone().or_else(||read_kernel_workspace(ctrl)
+        .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned()));
     let keymap_setting = ctrl
         .kernel
         .state()

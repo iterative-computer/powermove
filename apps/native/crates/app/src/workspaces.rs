@@ -125,9 +125,20 @@ impl Controller {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0., |d| d.as_millis() as f64),
             }],
+            Write::Catalog { before, after, trash } => {
+                let (Some(before), Some(after)) = (
+                    before.iter().map(model).collect::<Option<Vec<_>>>(),
+                    after.iter().map(model).collect::<Option<Vec<_>>>(),
+                ) else { return; };
+                vec![StateOp::WorkspaceCatalog {
+                    before, after, trash,
+                    deleted_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0., |d| d.as_millis() as f64),
+                }]
+            }
             Write::Default(id) => vec![StateOp::Setting {
                 key: "defaultWorkspace".into(),
-                value: Some(id.as_str().into()),
+                value: id.as_deref().map(pm_model::Value::from),
             }],
         };
         drop(self.kernel.state_transaction(StateTransaction {
