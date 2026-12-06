@@ -25,7 +25,7 @@ Change what is where and how it works, radically; never how it looks. Powermove'
 
 **Top bar:** design it for them; never just add to Powermove's. Hide what they won't use (`pm.chrome.toolbar.set({ hidden: ["tools", "add", "tasks", "panelLibrary"] })`; Home, Export and Settings stay), centre what matters (`centered: ["title"]` or `["tools"]`), and put their navigation in it as a native control: `pm.controls.mount("toolbar.center", { id, kind: "tabBar", options: [{ id: <workspace id>, label, command: "workspace.activate", active }] })` (or "toolbar.leading", "toolbar.trailing"). Draw it as their editor does: icons alone where it uses icons (Final Cut's bar, transport, tools: `kind: "iconButton"` with a `tooltip`), words alone where it uses words (Resolve's modules); never an icon with a label; leave `displayMode` alone. A switch for a panel lights while it is open (`stateKey: "panels.<id>"`). Each page captures its own bar: mark its own tab `active`.
 
-**Timeline:** shown track headers are at least 200 wide (`gutterWidth`); a cutting timeline is in tracks, never a staircase of layers.
+**Timeline:** shown track headers are at least 200 wide (`gutterWidth`); a cutting timeline is in tracks, never a staircase of layers: the final script sets `pm.timelineUi.set({ mode: "tracks" })` (Resolve, Premiere, Final Cut, CapCut; layers only for After Effects).
 
 **What they make decides what is one click away:** short-form a 9:16 workflow; motion graphics the layers timeline and the Graph Editor a key away; podcasts and interviews the Transcript and Captions panels; film the tracks timeline and Scopes; music videos a beat grid (`pm.chrome.timeline.set({ beatGrid })` from `pm.audio.beats`) and tall tracks so the song's waveform reads.
 
