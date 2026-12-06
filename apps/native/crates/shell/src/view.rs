@@ -110,6 +110,10 @@ pub struct Editor {
     /// workspace switch: each panel's offset from its new rect, springing to
     /// nothing (v1 moved panels the same way). Live resizes never slide.
     slides: PanelSlides,
+    /// How UI edits appear: changed regions re-ink through the panel build's
+    /// dot matrix instead of popping in (`crate::ui_ink`).
+    ink: crate::ui_ink::UiInk<crate::control_plane::EditorControlPlane>,
+    ink_swap_queued: bool,
     /// Tabs sliding along their strips after the same changes.
     tab_slides: crate::drag::TabSlides,
     /// Where each extension body was placed this frame (its panel's
@@ -319,6 +323,8 @@ impl Editor {
             reveal_motion: None,
             header_wash: None,
             slides: PanelSlides::default(),
+            ink: Default::default(),
+            ink_swap_queued: false,
             tab_slides: Default::default(),
             native_body_rects: Vec::new(),
             #[cfg(test)]
@@ -865,8 +871,18 @@ impl Editor {
         }
     }
 
-    /// Snapshots the live editor UI state into an [`EditorControlPlane`].
+    /// Snapshots the editor UI state into an [`EditorControlPlane`]: the UI
+    /// it is about to show when a re-ink is swapping, so a read straight
+    /// after an edit sees that edit.
     pub fn control_plane(&self) -> crate::control_plane::EditorControlPlane {
+        match &self.ink.pending {
+            Some(pending) => pending.clone(),
+            None => self.shown_control_plane(),
+        }
+    }
+
+    /// The UI on screen this frame.
+    fn shown_control_plane(&self) -> crate::control_plane::EditorControlPlane {
         crate::control_plane::EditorControlPlane {
             layout: self.layout.clone(),
             maximized_panel: self.maximized_panel.clone(),
@@ -884,6 +900,13 @@ impl Editor {
 
     /// Sets the live control style registry and forwards it to the native host.
     pub fn set_control_styles(&mut self, registry: pm_design::ControlStyleRegistry) {
+        if self.ink_enabled() {
+            // Re-inks like every UI edit; the next frame schedules the swap.
+            let mut plane = self.control_plane();
+            plane.controls = registry;
+            self.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+            return;
+        }
         self.controls = registry;
         self.prune_mounted_component_state();
         if let Some(h) = &self.host {
@@ -892,8 +915,69 @@ impl Editor {
         self.persist_interface_mod();
     }
 
-    /// Applies an [`EditorControlPlane`] atomically to this live editor window.
+    /// Whether UI edits re-ink (a live window, motion allowed).
+    fn ink_enabled(&self) -> bool {
+        !cfg!(test)
+            && self.host.is_some()
+            && !self.tokens.accessibility.reduce_motion
+            && std::env::var_os("PM_UI_INK_OFF").is_none()
+    }
+
+    /// Applies an [`EditorControlPlane`] to this live editor window. The
+    /// change is validated and readable at once; on screen, the regions it
+    /// changes break into the panel build's dots, swap while coarsest and
+    /// ink back in (`crate::ui_ink`). Edits that land while a swap is
+    /// pending join it, so an agent's intermediate states and rollbacks
+    /// never show.
     pub fn apply_control_plane(
+        &mut self,
+        plane: &crate::control_plane::EditorControlPlane,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.ink_enabled() {
+            return self.apply_control_plane_now(plane, cx);
+        }
+        // Validate exactly as the swap will, without showing anything yet.
+        plane.layout.validate().map_err(|e| e.to_string())?;
+        let theme = crate::theme::current_override();
+        crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
+        let _ = crate::theme::set_override(theme);
+        let keys = crate::keymap::active_keymap();
+        crate::keymap::set_active_keymap(plane.keymap.clone())?;
+        let _ = crate::keymap::set_active_keymap(keys);
+        let regions = crate::ui_ink::regions(&self.shown_control_plane(), plane);
+        if regions == crate::ui_ink::Regions::None && self.ink.pending.is_none() {
+            // Nothing visible changes (a workspace's catalogue entry, say).
+            return self.apply_control_plane_now(plane, cx);
+        }
+        self.ink.edit(plane.clone(), regions, std::time::Instant::now());
+        cx.notify();
+        Ok(())
+    }
+
+    /// The swap: the pending UI shows, and starts inking in.
+    fn finish_ui_ink(&mut self, cx: &mut Context<Self>) {
+        self.ink_swap_queued = false;
+        let now = std::time::Instant::now();
+        if !self.ink.swapping() || self.ink.settling(now) {
+            cx.notify();
+            return;
+        }
+        if let Some(plane) = self.ink.swapped(now) {
+            match self.apply_control_plane_now(&plane, cx) {
+                Ok(()) => {
+                    if let Some(i) = self.integration.clone() {
+                        i.ui_swapped(cx);
+                    }
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies an [`EditorControlPlane`] atomically and at once.
+    fn apply_control_plane_now(
         &mut self,
         plane: &crate::control_plane::EditorControlPlane,
         cx: &mut Context<Self>,
@@ -1345,6 +1429,9 @@ impl Editor {
             .filter(|_| self.preferred_for == self.workspaces.project_id)
     }
     fn show_record(&mut self, record: serde_json::Value) {
+        if self.ink_enabled() && self.record != record {
+            self.ink.reveal(crate::ui_ink::Regions::All, std::time::Instant::now());
+        }
         self.maximized_panel = None;
         self.panel_undo.clear();
         self.panel_redo.clear();
@@ -3919,6 +4006,35 @@ impl Editor {
                 }
             }
         }
+        // Re-ink (`crate::ui_ink`): keep frames coming while it runs, swap
+        // once every changed region is at its coarsest, fade the native
+        // toolbar with the wave.
+        let ink_now = std::time::Instant::now();
+        let ink_was = self.ink.active();
+        {
+            let vw = f32::from(w.viewport_size().width);
+            self.ink.place("toolbar", (vw * 0.3, 0., vw * 0.6, 52.));
+        }
+        self.ink.tick(ink_now);
+        if self.ink.active() {
+            if self.ink.swapping()
+                && !self.ink_swap_queued
+                && self.ink.break_elapsed(ink_now) >= self.ink.swap_after()
+                && !self.ink.settling(ink_now)
+            {
+                self.ink_swap_queued = true;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.finish_ui_ink(cx));
+                })
+                .detach();
+            }
+            w.request_animation_frame();
+        }
+        if (self.ink.active() || ink_was)
+            && let Some(h) = &self.host
+        {
+            h.borrow().set_toolbar_ink(self.ink.toolbar_alpha(ink_now));
+        }
         let t = self.tokens.clone();
         let m = t.metrics;
         let c = t.colors.clone();
@@ -5198,6 +5314,11 @@ impl Editor {
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
                     p.overflow_hidden()
                 });
+            let ink_key = format!("panel:{id}");
+            self.ink.place(&ink_key, (shown.x, shown.y, shown.w, shown.h));
+            if let Some(f) = self.ink.filter(&ink_key, ink_now, c.accent, c.panel) {
+                panel = panel.filter(vec![f]);
+            }
             if panel_style.has_override {
                 if panel_explicit_radius {
                     panel = panel.rounded(px(panel_style.radius));
@@ -7304,6 +7425,11 @@ impl Editor {
                     );
                 float_panel = float_panel.child(float_hdr);
             }
+            let ink_key = format!("float:{float_id}");
+            self.ink.place(&ink_key, (float_rect.x, float_rect.y, float_rect.width, float_rect.height));
+            if let Some(f) = self.ink.filter(&ink_key, ink_now, c.accent, c.panel) {
+                float_panel = float_panel.filter(vec![f]);
+            }
             root = root.child(
                 float_panel.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
             );
@@ -7590,6 +7716,11 @@ impl Editor {
             if status_bar_style.opacity < 1.0 {
                 status_bar = status_bar.opacity(status_bar_style.opacity);
             }
+        }
+        let ink_rect = (0., f32::from(viewport.height) - effective_status_h, f32::from(viewport.width), effective_status_h);
+        self.ink.place("status", ink_rect);
+        if let Some(f) = self.ink.filter("status", std::time::Instant::now(), c.accent, c.panel) {
+            status_bar = status_bar.filter(vec![f]);
         }
         root.child(
             status_bar

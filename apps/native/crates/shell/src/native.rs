@@ -6816,6 +6816,16 @@ impl Host {
     /// toolbar: order, hidden items (protecting `"settings"`), centered items,
     /// window toolbar style, display mode, visibility, tool segments, and
     /// custom items / spacers while preserving extension-contributed items.
+    /// The UI re-ink's fade for the native toolbar's item views (GPU dot
+    /// filters cannot picture AppKit views, so they fade with the wave).
+    pub fn set_toolbar_ink(&self, alpha: f64) {
+        for item in self._toolbar.items().to_vec() {
+            if let Some(view) = unsafe { item.view() } {
+                view.setAlphaValue(alpha);
+            }
+        }
+    }
+
     pub fn apply_toolbar_override(
         &mut self,
         override_: &crate::control_plane::ToolbarOverride,

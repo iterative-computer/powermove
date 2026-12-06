@@ -665,6 +665,15 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
 
 pub struct Bridge(pub Entity<Controller>);
 impl pm_shell::integration::Integration for Bridge {
+    fn ui_swapped(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
+        let shell = cx.entity();
+        let controller = self.0.downgrade();
+        cx.defer(move |cx| {
+            if let Some(controller) = controller.upgrade() {
+                controller.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
+            }
+        });
+    }
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
         let shell = cx.weak_entity();

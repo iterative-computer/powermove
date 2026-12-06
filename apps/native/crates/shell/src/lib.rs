@@ -75,6 +75,7 @@ pub mod telemetry;
 pub mod text;
 pub mod theme;
 pub mod transient;
+pub mod ui_ink;
 pub mod typing;
 #[cfg(target_os = "macos")]
 pub mod view;
