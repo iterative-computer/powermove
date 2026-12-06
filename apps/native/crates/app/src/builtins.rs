@@ -7644,6 +7644,33 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
             *target = value as f32;
         }
     }
+    // Clip bars take their fill from the label swatch of their layer kind;
+    // `clipColors` recolours a kind's swatch in the timeline's own tokens.
+    if let Some(map) = chrome["clipColors"].as_object() {
+        for (kind, colour) in map {
+            let Some(rgb) = colour
+                .as_str()
+                .and_then(pm_shell::control_plane::parse_hex_colour)
+            else {
+                continue;
+            };
+            let l = &mut t.colors.labels;
+            let swatch = match pm_panel_timeline::render::Label::for_kind(kind).name() {
+                "blue" => &mut l.blue,
+                "violet" => &mut l.violet,
+                "orange" => &mut l.orange,
+                "red" => &mut l.red,
+                "yellow" => &mut l.yellow,
+                "green" => &mut l.green,
+                "teal" => &mut l.teal,
+                _ => &mut l.gray,
+            };
+            *swatch = rgb;
+        }
+    }
+    if let Some(size) = field("timecodeSize", 9., 48., false) {
+        t.typography.timecode = size as f32;
+    }
     // A reversed surface order swaps the track and gutter fills (T1).
     let reversed = workspace
         .get("chrome")
@@ -7724,33 +7751,6 @@ mod follow_selection_tests {
 
     /// Plays 60 content frames through the gate `follow_playback` uses and the
     /// production Properties realm, and counts the publications that reach the
-    // Clip bars take their fill from the label swatch of their layer kind;
-    // `clipColors` recolours a kind's swatch in the timeline's own tokens.
-    if let Some(map) = chrome["clipColors"].as_object() {
-        for (kind, colour) in map {
-            let Some(rgb) = colour
-                .as_str()
-                .and_then(pm_shell::control_plane::parse_hex_colour)
-            else {
-                continue;
-            };
-            let l = &mut t.colors.labels;
-            let swatch = match pm_panel_timeline::render::Label::for_kind(kind).name() {
-                "blue" => &mut l.blue,
-                "violet" => &mut l.violet,
-                "orange" => &mut l.orange,
-                "red" => &mut l.red,
-                "yellow" => &mut l.yellow,
-                "green" => &mut l.green,
-                "teal" => &mut l.teal,
-                _ => &mut l.gray,
-            };
-            *swatch = rgb;
-        }
-    }
-    if let Some(size) = field("timecodeSize", 9., 48., false) {
-        t.typography.timecode = size as f32;
-    }
     /// app. Each one repaints the window.
     fn publications_while_playing(rig: &crate::v4_view_tests::Rig) -> usize {
         let _ = rig.runtime.take_publications();
