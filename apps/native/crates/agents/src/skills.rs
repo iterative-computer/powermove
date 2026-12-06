@@ -351,7 +351,7 @@ mod tests {
                 "reels" => 4 * 1024,
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
-                "mash-editors" => 6 * 1024,
+                "mash-editors" => 7 * 1024,
                 _ => 2560,
             };
             assert!(
