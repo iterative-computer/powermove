@@ -259,7 +259,10 @@ appears when the native renderer for its surface supports it.
   and the selected tool. `workspace.setLayout(layout)` sends the JSON layout
   to the shell's `workspaceSetLayout` command, which needs native support.
   Also available are `workspace.setTool(id)`, `workspace.notify(message)`, and
-  `workspace.runCommand(name, args?)`.
+  `workspace.runCommand(name, args?)`. `workspace.runCommand("agent.ask", [prompt])`
+  hands the Agent a request in one press: the Agent panel shows and a new thread
+  sends it (or holds it in the composer while the model can't run). Use it for
+  buttons that ask the Agent to do something ("Auto captions", "Find the best take").
 - **Native macOS dialogs**: `dialogs.openFolder(opts?)`, `dialogs.openFiles(opts?)`, `dialogs.saveFile(opts?)`, `dialogs.confirm(opts)`, `dialogs.alert(opts)`.
 - **Filesystem**: `fs.homeDir()`, `fs.listDir(path, { includeHidden? })`, `fs.stat(path)`, `fs.exists(path)`, `fs.readText(path)`, `fs.readBytes(path)`, `fs.writeText(path, text)`, `fs.writeBytes(path, base64)`, `fs.mkdir(path)`, `fs.rename(from, to)`, `fs.trash(path)`.
 - **Persistent per-extension KV storage**: `storage.get(key)`, `storage.set(key, value)`, `storage.delete(key)`, `storage.keys()`, `storage.clear()` (persists across reloads & app restarts).
@@ -294,6 +297,16 @@ window toolbar), `powermove/runtime`, `powermove/protocol`,
 `powermove/host-api`, `powermove/components`, `powermove/memo`,
 `powermove/renderer` and `powermove/builtin`. There is no DOM, `window`,
 `document` or Node; JSX produces native elements.
+
+Media pictures: a media asset's poster key (`thumb/…`, from the Project panel's
+data) also names its filmstrip, for browsers that show clips as filmstrips:
+`<img resource={`${poster}/strip`} />` is eight frames across in one picture,
+and `${poster}/f0` to `${poster}/f7` are those frames one by one (pick one by
+where the pointer is to skim). Videos only; until they are made the node
+shows its own fill. To skim, give the node both `onPointerEnter` and
+`onPointerMove`: while hovered it gets moves with no button down, and the
+event's `value` is `{ u, v }`, where across the node the pointer is (0 to 1),
+so `Math.min(7, Math.floor(e.value.u * 8))` names the frame.
 
 Elements: `div`, `text`, `img`, `input`, `textarea`, `button`, `scroll`,
 `virtual-list`, `anchored`, `path`, `canvas`, `frame`, `markdown`, `code`,

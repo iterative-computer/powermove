@@ -5715,6 +5715,15 @@ impl Controller {
             // Effects, Inspector…) shows its panel, or hides it when it
             // shows. The command arrives while the Editor updates: deferred,
             // as v4.platform's ops are, so they can update it.
+            // A panel's button asks the Agent (a beginner's "Auto captions"):
+            // the Agent panel shows, and a new thread sends the request.
+            "agent.ask" => {
+                let Some(prompt) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
+                else {
+                    return false;
+                };
+                self.ask_agent(prompt, window, cx);
+            }
             "workspace.activate" | "panel.toggle" => {
                 let Some(id) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
                 else {

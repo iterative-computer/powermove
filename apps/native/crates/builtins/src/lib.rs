@@ -1043,6 +1043,89 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
+    /// A panel's button asks the Agent (`agent.ask`): a new thread in this
+    /// window's Agent panel, with Project access, on the model the panel
+    /// runs now, sending `prompt` at once when that model can run and
+    /// leaving it in the composer otherwise. Answers whether it was sent.
+    /// Call it off the main thread.
+    pub fn ask_agent(&self, prompt: &str) -> std::result::Result<bool, String> {
+        let closed = || "Open the Agent panel to ask it.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let thread = {
+            let mut state = agent.shared();
+            state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?
+        };
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, "project")
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let provider = state.panel.session(&thread).ok().map(|s| s.settings.provider);
+            let effect = if provider.is_some_and(|p| link.available(p))
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        Ok(effect.is_some())
+    }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
     /// (without sending), so the user can pick model, reasoning effort, and
     /// access before sending. Call it off the main thread.

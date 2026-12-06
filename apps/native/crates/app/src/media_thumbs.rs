@@ -368,6 +368,12 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
     let digest = hash.finalize().to_hex()[..32].to_owned();
     let file = dir.join(format!("{digest}.png"));
     let key = format!("thumb/{digest}");
+    // A video's filmstrip beside its poster (`thumb/<digest>/strip`, and
+    // its frames `thumb/<digest>/f0`…`f7`), for browsers that show clips as
+    // filmstrips or skim them. Best-effort: the poster never waits on it.
+    if item.kind == "video" {
+        filmstrip(dir, &digest, &item.path, ffmpeg);
+    }
     if file.is_file() {
         return Some((key, file));
     }
@@ -389,6 +395,57 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
     write_png(&staged, &rgba)?;
     std::fs::rename(&staged, &file).ok()?;
     Some((key, file))
+}
+
+/// Frames in a filmstrip, and each frame's size.
+const STRIP_FRAMES: usize = 8;
+const STRIP_W: usize = 160;
+const STRIP_H: usize = 90;
+
+/// Makes (or finds) a video's filmstrip and its frames under `dir` and
+/// registers their keys.
+fn filmstrip(dir: &Path, digest: &str, path: &Path, ffmpeg: Option<&Path>) -> Option<()> {
+    let strip = dir.join(format!("{digest}-strip.png"));
+    let frame_file = |n: usize| dir.join(format!("{digest}-f{n}.png"));
+    let made = strip.is_file() && (0..STRIP_FRAMES).all(|n| frame_file(n).is_file());
+    if !made {
+        std::fs::create_dir_all(dir).ok()?;
+        let duration = pm_media::probe::probe(path)
+            .ok()?
+            .probe
+            .duration()
+            .filter(|d| *d > 0.)?;
+        let out = std::process::Command::new(ffmpeg?)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vf"])
+            .arg(format!(
+                "fps={STRIP_FRAMES}/{duration:.3},scale={STRIP_W}:{STRIP_H}:force_original_aspect_ratio=increase,crop={STRIP_W}:{STRIP_H},tile={STRIP_FRAMES}x1"
+            ))
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .output()
+            .ok()?;
+        let (w, h) = (STRIP_W * STRIP_FRAMES, STRIP_H);
+        if !out.status.success() || out.stdout.len() != w * h * 4 {
+            return None;
+        }
+        let rgba = out.stdout;
+        write_png_sized(&strip, &rgba, w as u32, h as u32)?;
+        for n in 0..STRIP_FRAMES {
+            let mut frame = vec![0u8; STRIP_W * STRIP_H * 4];
+            for y in 0..STRIP_H {
+                let from = (y * w + n * STRIP_W) * 4;
+                frame[y * STRIP_W * 4..(y + 1) * STRIP_W * 4]
+                    .copy_from_slice(&rgba[from..from + STRIP_W * 4]);
+            }
+            write_png_sized(&frame_file(n), &frame, STRIP_W as u32, STRIP_H as u32)?;
+        }
+    }
+    register(&format!("thumb/{digest}/strip"), strip);
+    for n in 0..STRIP_FRAMES {
+        register(&format!("thumb/{digest}/f{n}"), frame_file(n));
+    }
+    Some(())
 }
 
 /// RGBA8 at [`WIDTH`]×[`HEIGHT`].
@@ -594,8 +651,12 @@ fn waveform(path: &Path) -> Option<Picture> {
 }
 
 fn write_png(path: &Path, rgba: &[u8]) -> Option<()> {
+    write_png_sized(path, rgba, WIDTH, HEIGHT)
+}
+
+fn write_png_sized(path: &Path, rgba: &[u8], width: u32, height: u32) -> Option<()> {
     let file = std::fs::File::create(path).ok()?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), WIDTH, HEIGHT);
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().ok()?;
@@ -610,6 +671,43 @@ mod tests {
     /// A still, a sequence and an audio file get a thumbnail at thumbnail
     /// size under the cache; a second ask finds the same file; the panel's
     /// key resolves to it only through the registry.
+    /// A video gets its filmstrip and its frames beside its poster, under
+    /// keys the poster's names: `thumb/<digest>/strip` and `…/f0`–`f7`.
+    #[test]
+    fn a_video_gets_a_filmstrip_and_its_frames() {
+        let ffmpeg = std::path::Path::new("/opt/homebrew/bin/ffmpeg");
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("bars.mp4");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10", "-t", "2", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let item = Item {
+            asset: "v".into(),
+            kind: "video".into(),
+            path: clip,
+            at: Some(0.1),
+        };
+        let (key, _) = make(&dir.path().join("thumbs"), &item, Some(ffmpeg)).unwrap();
+        let strip = resolve(&format!("{key}/strip")).expect("a filmstrip");
+        let decoded =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&strip).unwrap()))
+                .read_info()
+                .unwrap();
+        assert_eq!(
+            (decoded.info().width, decoded.info().height),
+            ((STRIP_W * STRIP_FRAMES) as u32, STRIP_H as u32)
+        );
+        for n in 0..STRIP_FRAMES {
+            assert!(resolve(&format!("{key}/f{n}")).is_some_and(|f| f.is_file()));
+        }
+    }
+
     #[test]
     fn media_get_a_cached_thumbnail_of_their_kind() {
         let dir = tempfile::tempdir().unwrap();

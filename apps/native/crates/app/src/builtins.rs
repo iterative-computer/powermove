@@ -3113,6 +3113,40 @@ impl Controller {
         })
         .detach();
     }
+    /// A panel's button asks the Agent (`agent.ask`): the Agent panel shows
+    /// and a new thread in it sends `prompt` (or holds it in the composer
+    /// while the model can't run).
+    pub(crate) fn ask_agent(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        self.show_builtin("agent", window, cx);
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        let asked = cx.background_executor().spawn(async move {
+            let mut result = runtime.ask_agent(&prompt);
+            for _ in 0..50 {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                result = runtime.ask_agent(&prompt);
+            }
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = asked.await;
+            let _ = this.update(cx, |v, cx| {
+                if let Err(error) = result {
+                    v.message = error;
+                }
+                v.drain_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     /// Prepares the embedded Agent panel with a pre-filled draft prompt (without
     /// sending) for the Store publish sidebar so the user can choose model,
     /// reasoning effort, and access before sending.

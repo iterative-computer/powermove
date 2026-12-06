@@ -6958,6 +6958,46 @@ impl SurfaceView {
                 }
             }));
         }
+        // A node that follows the pointer while hovered (`onPointerEnter`,
+        // `onPointerMove`: a browser's skimming filmstrip) gets its moves
+        // with no button down too, `value` saying where across it the
+        // pointer is (`{ u, v }`, 0 to 1).
+        if events.hover && events.pointer_move {
+            let anchors = self.anchors.clone();
+            element = element
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button.is_some() || v.capture.is_some() {
+                        return;
+                    }
+                    let Some(b) = v.anchors.borrow().get(&id).copied() else {
+                        return;
+                    };
+                    if !b.contains(&event.position) {
+                        return;
+                    }
+                    let along = |p: Pixels, o: Pixels, len: Pixels| {
+                        (f32::from(p - o) / f32::from(len).max(1.)).clamp(0., 1.) as f64
+                    };
+                    let detail = EventDetail {
+                        value: Some(serde_json::json!({
+                            "u": along(event.position.x, b.origin.x, b.size.width),
+                            "v": along(event.position.y, b.origin.y, b.size.height),
+                        })),
+                        ..v.detail(event.position, None, 0, 0, event.modifiers)
+                    };
+                    v.pointer(id, "pointermove", detail, cx);
+                }));
+        }
         if events.wheel {
             element = element.on_scroll_wheel(cx.listener(
                 move |v, event: &ScrollWheelEvent, window, cx| {
