@@ -7676,6 +7676,31 @@
         },
         memory: () => run("project_memory", { operation: "list" }),
         remember: (entry) => run("project_memory", { operation: "add", ...entry }),
+        // Settings ▸ Project in one place: the project's name and the open
+        // composition's size, rate, duration, background, colour depth…
+        // (document edits: each set is one Undo step).
+        settings: {
+          get: async () => {
+            const st = await pm.project.state();
+            let name = null;
+            try {
+              const lib = call("manage_project", { operation: "list" });
+              name = (lib.projects ?? []).find((p) => p.id === (lib.activeProjectId ?? st.projectId))?.name ?? null;
+            } catch { /* library list unavailable here: the name stays null */ }
+            return { projectId: st.projectId, name, composition: st.composition };
+          },
+          set: async (patch) => {
+            const p = patch ?? {};
+            const valid = ["name", "width", "height", "fps", "duration", "background", "workArea", "colorDepth", "audioGain", "audioLimit", "shutter"];
+            const bad = Object.keys(p).filter((k) => !valid.includes(k));
+            if (bad.length) fail(`pm.project.settings.set: unknown field ${bad.join(", ")}. Valid fields: ${valid.join(", ")}.`);
+            const { name, ...comp } = p;
+            // set_composition's name is the project's title.
+            if (name !== undefined) await one({ type: "set_composition", patch: { name: String(name) } });
+            if (Object.keys(comp).length) await one({ type: "set_composition", patch: comp });
+            return pm.project.settings.get();
+          },
+        },
       },
       compositions: {
         list: async () => compositions(),
@@ -9727,6 +9752,27 @@
         toolbar: {
           get: async () => control("chrome.toolbar.get", {}),
           set: async (patch) => control("chrome.toolbar.set", { patch: patch ?? {} }),
+        },
+        // The Home button, the project name and its menu, and the Settings
+        // gear's glass: shortcuts over chrome.toolbar (one setting each).
+        home: {
+          get: async () => (await control("chrome.toolbar.get", {})).home ?? {},
+          set: async (patch) => (await control("chrome.toolbar.set", { patch: { home: patch ?? {} } })).home ?? {},
+          reset: async () => (await control("chrome.toolbar.set", { patch: { home: null } })).home ?? {},
+        },
+        projectTitle: {
+          get: async () => (await control("chrome.toolbar.get", {})).projectTitle ?? {},
+          set: async (patch) => (await control("chrome.toolbar.set", { patch: { projectTitle: patch ?? {} } })).projectTitle ?? {},
+          reset: async () => (await control("chrome.toolbar.set", { patch: { projectTitle: null } })).projectTitle ?? {},
+        },
+        projectMenu: {
+          get: async () => (await control("chrome.toolbar.get", {})).projectMenu ?? {},
+          set: async (patch) => (await control("chrome.toolbar.set", { patch: { projectMenu: patch ?? {} } })).projectMenu ?? {},
+          reset: async () => (await control("chrome.toolbar.set", { patch: { projectMenu: null } })).projectMenu ?? {},
+        },
+        settingsButton: {
+          get: async () => (await control("chrome.toolbar.get", {})).settings ?? {},
+          set: async (patch) => (await control("chrome.toolbar.set", { patch: { settings: patch ?? {} } })).settings ?? {},
         },
         panelHeaders: {
           get: async () => control("chrome.panelHeaders.get", {}),

@@ -7050,8 +7050,36 @@ impl Host {
         };
         self._toolbar.setDisplayMode(display_mode);
 
-        // Toolbar visibility.
-        self._toolbar.setVisible(override_.visible.unwrap_or(true));
+        // Toolbar visibility. Settings stays reachable: with the toolbar
+        // hidden, its gear moves into the title bar's top-right corner.
+        let toolbar_visible = override_.visible.unwrap_or(true);
+        self._toolbar.setVisible(toolbar_visible);
+        self.sync_settings_accessory(!toolbar_visible);
+        // The gear itself is never hidden; only its glass can go.
+        if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("settings")) {
+            let glass = override_.settings.as_ref().and_then(|s| s.glass) != Some(false);
+            if item.isBordered() != glass {
+                item.setBordered(glass);
+            }
+            if item.isHidden() {
+                item.setHidden(false);
+            }
+        }
+        // Home, the project name and its menu (drawn by the tab strip).
+        let title_changed = {
+            let old = self.title_override.borrow();
+            old.home != override_.home
+                || old.project_title != override_.project_title
+                || old.project_menu != override_.project_menu
+        };
+        if title_changed {
+            *self.title_override.borrow_mut() = override_.clone();
+            if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("title")) {
+                self.apply_toolbar_appearance(&item);
+            }
+            *self.tabs_shown.borrow_mut() = Default::default();
+            self.sync_tabs();
+        }
 
         // Apply tool segment subset when overridden (keeping tags & flat tools in sync).
         if let Some(wanted) = &override_.tool_segments
@@ -7168,6 +7196,47 @@ impl Host {
 
     }
 
+    /// The Settings gear in the title bar's trailing corner while the
+    /// toolbar is hidden (`show`), removed when the toolbar returns.
+    fn sync_settings_accessory(&self, show: bool) {
+        let mut slot = self.settings_accessory.borrow_mut();
+        match (show, slot.as_ref()) {
+            (true, None) => {
+                let mtm = self.window.mtm();
+                let height = f64::from(self.tokens.metrics.control);
+                let button = unsafe {
+                    NSButton::buttonWithImage_target_action(
+                        &toolbar_symbol("gearshape", "Settings", &self.tokens),
+                        Some(&self._target),
+                        Some(sel!(act:)),
+                        mtm,
+                    )
+                };
+                button.setBordered(false);
+                button.setTag(TOOLBAR.iter().position(|n| *n == "settings").unwrap() as isize);
+                button.setToolTip(Some(&NSString::from_str("Settings")));
+                button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
+                button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.titlebar.settings")));
+                let container = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(height + 12., height)),
+                );
+                button.setFrame(NSRect::new(NSPoint::new(4., 0.), NSSize::new(height, height)));
+                container.addSubview(&button);
+                let controller = NSTitlebarAccessoryViewController::new(mtm);
+                controller.setView(&container);
+                controller.setLayoutAttribute(NSLayoutAttribute::Right);
+                self.window.addTitlebarAccessoryViewController(&controller);
+                *slot = Some(controller);
+            }
+            (false, Some(controller)) => {
+                controller.removeFromParentViewController();
+                *slot = None;
+            }
+            _ => {}
+        }
+    }
+
     fn apply_toolbar_appearance(&self, item: &NSToolbarItem) {
         let target = item.itemIdentifier().to_string();
         if target.eq_ignore_ascii_case("settings") {
@@ -7265,9 +7334,31 @@ impl Host {
         if target == "title"
             && let Ok(button) = state.home.ivars().label.clone().downcast::<NSButton>()
         {
-            let fallback = toolbar_symbol("house", "Projects", &self.tokens);
+            // chrome.toolbar.home: the agent's icon, tooltip and command
+            // (an extension mod's icon/tooltip still wins over them).
+            let home_cfg = self.title_override.borrow().home.clone().unwrap_or_default();
+            let fallback = toolbar_symbol(
+                home_cfg.icon.as_deref().unwrap_or("house"),
+                home_cfg.tooltip.as_deref().unwrap_or("Projects"),
+                &self.tokens,
+            );
             button.setImage(Some(icon.as_deref().unwrap_or(&fallback)));
-            button.setToolTip(Some(tip.as_deref().unwrap_or(&base.label)));
+            let home_tip = home_cfg.tooltip.as_deref().map(NSString::from_str);
+            button.setToolTip(Some(
+                tip.as_deref().or(home_tip.as_deref()).unwrap_or(&base.label),
+            ));
+            match home_cfg.command.as_deref() {
+                Some(command) => {
+                    // extToolbarAct: runs the command named by the identifier.
+                    unsafe { button.setAction(Some(sel!(extToolbarAct:))) };
+                    button.setIdentifier(Some(&NSString::from_str(command)));
+                }
+                None => {
+                    unsafe { button.setAction(Some(sel!(act:))) };
+                    button.setIdentifier(None);
+                }
+            }
+            state.home.setHidden(home_cfg.visible == Some(false));
             button.setAccessibilityLabel(Some(&item.label()));
             button.setTitle(title.as_deref().unwrap_or(objc2_foundation::ns_string!("")));
             button.setImagePosition(if title.is_some_and(|title| !title.is_empty()) {
@@ -8860,6 +8951,12 @@ pub struct Host {
     /// What the strip last drew: its tabs and pages, its room, and which tabs
     /// carried the attention mark (a mark alone redraws it).
     tabs_shown: RefCell<(Vec<Tab>, f64, Vec<isize>)>,
+    /// The Home button, project name and project menu settings
+    /// (`chrome.toolbar` home / projectTitle / projectMenu).
+    title_override: RefCell<crate::control_plane::ToolbarOverride>,
+    /// The Settings gear shown in the title bar while the toolbar is hidden:
+    /// Settings is always reachable at the top right.
+    settings_accessory: RefCell<Option<Retained<NSTitlebarAccessoryViewController>>>,
     /// The window's main-state observations (the strip's quieter look).
     window_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// Home shows over the docks (`set_home`).
@@ -9090,6 +9187,8 @@ impl Host {
             tabs,
             tabs_width,
             tabs_shown: RefCell::default(),
+            title_override: RefCell::default(),
+            settings_accessory: RefCell::new(None),
             window_observers: Vec::new(),
             home: Cell::new(false),
             agent_button_context: Cell::default(),
@@ -10156,7 +10255,13 @@ impl Host {
             .collect();
         let (mtm, t, target) = (self.window.mtm(), &self.tokens, &self._target);
         let height = t.metrics.control as f64;
-        let home_width = self._delegate.ivars().home.frame().size.width;
+        let title_cfg = self.title_override.borrow().clone();
+        let home_hidden = title_cfg.home.as_ref().and_then(|h| h.visible) == Some(false);
+        let home_width = if home_hidden {
+            -TAB_GAP
+        } else {
+            self._delegate.ivars().home.frame().size.width
+        };
         // The tools stay in the middle of the bar however many projects are
         // open: the tabs have what lies between the strip's leading edge and
         // the tools, less Home and New Project.
@@ -10250,7 +10355,9 @@ impl Host {
             view
         };
         // Home, the strip's first cell: a quiet glyph.
-        holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        if !home_hidden {
+            holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        }
         // A title in one size and weight whatever its state, so a tab is as
         // wide showing as not. A label keeps `LABEL_PAD` clear inside each
         // end of its frame.
@@ -10619,7 +10726,13 @@ impl Host {
             .collect();
         let (mtm, t, target) = (self.window.mtm(), &self.tokens, &self._target);
         let height = t.metrics.control as f64;
-        let home_width = self._delegate.ivars().home.frame().size.width;
+        let title_cfg = self.title_override.borrow().clone();
+        let home_hidden = title_cfg.home.as_ref().and_then(|h| h.visible) == Some(false);
+        let home_width = if home_hidden {
+            -TAB_GAP
+        } else {
+            self._delegate.ivars().home.frame().size.width
+        };
         // The tools stay in the middle of the bar however many projects are
         // open: the tabs have what lies between the strip's leading edge and
         // the tools, less Home and New Project.
@@ -10673,7 +10786,13 @@ impl Host {
             .iter()
             .find(|t| t.window == own)
             .map(|t| t.title.clone());
-        let state = self.window.subtitle().to_string();
+        let project_cfg = title_cfg.project_title.clone().unwrap_or_default();
+        let state = if project_cfg.show_subtitle == Some(false) {
+            String::new()
+        } else {
+            self.window.subtitle().to_string()
+        };
+        let project = project.filter(|_| project_cfg.visible != Some(false));
         let title: Option<(String, String, bool)> = match (page, project) {
             (Some(page), _) => Some((page, String::new(), false)),
             (None, Some(name)) if !self.home.get() => Some((name, state, true)),
@@ -10732,7 +10851,9 @@ impl Host {
             view
         };
         // Home, the strip's first cell: a quiet glyph.
-        holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        if !home_hidden {
+            holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        }
         let mut x = home_width + TAB_GAP;
         if let Some((name, sub, menu)) = title {
             let agent = name.starts_with("● ");
@@ -10764,7 +10885,8 @@ impl Host {
             let sub_size = sub_label
                 .as_ref()
                 .map_or(NSSize::new(0., 0.), |l| l.fittingSize());
-            let chevron_room = if menu { CHEVRON + TAB_DOT_GAP } else { 0. };
+            let show_chevron = menu && project_cfg.show_chevron != Some(false);
+            let chevron_room = if show_chevron { CHEVRON + TAB_DOT_GAP } else { 0. };
             let text = name_size.width.max(sub_size.width) - 2. * LABEL_PAD + dot_room;
             // The name truncates before it would reach the tools.
             let width = (TAB_PAD + text + chevron_room + TAB_PAD)
@@ -10843,16 +10965,18 @@ impl Host {
                 format!("{name}, {sub}")
             };
             if menu {
-                let chevron = NSImageView::imageViewWithImage(
-                    &glyph("chevron.down", "Project Menu", CHEVRON),
-                    mtm,
-                );
-                chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-                chevron.setFrame(NSRect::new(
-                    NSPoint::new(width - TAB_PAD - CHEVRON, ((height - CHEVRON) / 2.).floor()),
-                    NSSize::new(CHEVRON, CHEVRON),
-                ));
-                cell.addSubview(&chevron);
+                if show_chevron {
+                    let chevron = NSImageView::imageViewWithImage(
+                        &glyph("chevron.down", "Project Menu", CHEVRON),
+                        mtm,
+                    );
+                    chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                    chevron.setFrame(NSRect::new(
+                        NSPoint::new(width - TAB_PAD - CHEVRON, ((height - CHEVRON) / 2.).floor()),
+                        NSSize::new(CHEVRON, CHEVRON),
+                    ));
+                    cell.addSubview(&chevron);
+                }
                 // The whole name is the button; it draws nothing itself.
                 let button = unsafe {
                     NSButton::buttonWithTitle_target_action(
@@ -10868,7 +10992,8 @@ impl Host {
                 button.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
                 button
                     .setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.project")));
-                let entries = project_menu_entries(&name, &recent);
+                let entries =
+                    project_menu_entries_with(&name, &recent, title_cfg.project_menu.as_deref());
                 let items = NSMenu::new(mtm);
                 items.setAutoenablesItems(false);
                 items.setAppearance(Some(&self.window.effectiveAppearance()));
@@ -17432,38 +17557,105 @@ fn entry_at(items: &[MenuEntry], index: usize) -> Option<&MenuEntry> {
 /// New Project, a new window, Recent (names only, the one shown left out),
 /// Rename, Show in Finder and Close Project, which closes to Home.
 pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
-    let mut items = vec![
-        MenuEntry::item("Home", "projects"),
-        MenuEntry::item("Open…", "open"),
-        MenuEntry::item("New Project", "newProject"),
-        MenuEntry::item("New Window", "newWindow"),
-    ];
-    let others: Vec<&(String, String)> = recent
-        .iter()
-        .filter(|(_, name)| name != current)
-        .take(PROJECT_MENU_RECENT)
-        .collect();
-    if !others.is_empty() {
-        items.push(MenuEntry::separator());
-        items.push(MenuEntry {
-            enabled: false,
-            ..MenuEntry::item("Recent", "")
-        });
-        for (id, name) in others {
-            items.push(MenuEntry::item(
-                name.clone(),
-                format!("openRecentProject:{id}"),
-            ));
+    project_menu_entries_with(current, recent, None)
+}
+/// Powermove's project menu, as `chrome.toolbar.projectMenu` items.
+fn default_project_menu() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({"builtin": "home"}),
+        json!({"builtin": "open"}),
+        json!({"builtin": "newProject"}),
+        json!({"builtin": "newWindow"}),
+        json!({"separator": true}),
+        json!({"builtin": "recent"}),
+        json!({"separator": true}),
+        json!({"builtin": "rename"}),
+        json!({"builtin": "revealInFinder"}),
+        json!({"separator": true}),
+        json!({"builtin": "close"}),
+    ]
+}
+/// The project name's menu with `chrome.toolbar.projectMenu` applied: its
+/// own items (builtins, separators, custom commands) and the Recent block's
+/// visibility and length. `None` is Powermove's menu.
+pub fn project_menu_entries_with(
+    current: &str,
+    recent: &[(String, String)],
+    menu: Option<&crate::control_plane::ProjectMenuOverride>,
+) -> Vec<MenuEntry> {
+    let count = menu
+        .and_then(|m| m.recent_count)
+        .map_or(PROJECT_MENU_RECENT, usize::from);
+    let show_recent = menu.and_then(|m| m.recent) != Some(false);
+    let defaults;
+    let items: &[serde_json::Value] = match menu.and_then(|m| m.items.as_ref()) {
+        Some(items) => items,
+        None => {
+            defaults = default_project_menu();
+            &defaults
+        }
+    };
+    let separator = |entries: &mut Vec<MenuEntry>| {
+        // Never a leading or a doubled separator.
+        if entries.last().is_some_and(|e: &MenuEntry| !e.label.is_empty()) {
+            entries.push(MenuEntry::separator());
+        }
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        if item.get("separator").and_then(serde_json::Value::as_bool) == Some(true) {
+            separator(&mut entries);
+            continue;
+        }
+        let label = item.get("label").and_then(serde_json::Value::as_str);
+        if let Some(builtin) = item.get("builtin").and_then(serde_json::Value::as_str) {
+            let (default_label, command) = match builtin {
+                "home" => ("Home", "projects"),
+                "open" => ("Open…", "open"),
+                "newProject" => ("New Project", "newProject"),
+                "newWindow" => ("New Window", "newWindow"),
+                "rename" => ("Rename Project…", "renameProject"),
+                "revealInFinder" => ("Show in Finder", "revealProject"),
+                "projectSettings" => ("Project Settings…", "projectSettings"),
+                "export" => ("Export…", "export"),
+                "close" => ("Close Project", "closeProject"),
+                "recent" => {
+                    let others: Vec<&(String, String)> = recent
+                        .iter()
+                        .filter(|(_, name)| name != current)
+                        .take(count)
+                        .collect();
+                    if show_recent && !others.is_empty() {
+                        entries.push(MenuEntry {
+                            enabled: false,
+                            ..MenuEntry::item(label.unwrap_or("Recent").to_owned(), "")
+                        });
+                        for (id, name) in others {
+                            entries.push(MenuEntry::item(
+                                name.clone(),
+                                format!("openRecentProject:{id}"),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            entries.push(MenuEntry::item(label.unwrap_or(default_label).to_owned(), command));
+            continue;
+        }
+        if let (Some(label), Some(command)) =
+            (label, item.get("command").and_then(serde_json::Value::as_str))
+            && is_protected_command(command).is_none()
+        {
+            entries.push(MenuEntry::item(label.to_owned(), command.to_owned()));
         }
     }
-    items.extend([
-        MenuEntry::separator(),
-        MenuEntry::item("Rename Project…", "renameProject"),
-        MenuEntry::item("Show in Finder", "revealProject"),
-        MenuEntry::separator(),
-        MenuEntry::item("Close Project", "closeProject"),
-    ]);
-    items
+    while entries.last().is_some_and(|e| e.label.is_empty()) {
+        entries.pop();
+    }
+    entries
 }
 /// How many recent projects the name's menu lists.
 pub const PROJECT_MENU_RECENT: usize = 5;
@@ -18356,4 +18548,78 @@ fn resolve_toolbar_order_supports_spacers_custom_items_and_restores_default() {
     let without_settings = vec!["tools".into(), "add".into(), "export".into()];
     let preserved = resolve_toolbar_order(Some(&without_settings), &[], &[], &default_present);
     assert_eq!(preserved.last().map(String::as_str), Some("settings"));
+}
+
+#[cfg(test)]
+mod project_menu_tests {
+    use super::*;
+    use crate::control_plane::ProjectMenuOverride;
+    use serde_json::json;
+
+    fn rows(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| if e.label.is_empty() { "—".into() } else { format!("{}={}", e.label, e.command) })
+            .collect()
+    }
+
+    #[test]
+    fn the_default_project_menu_is_unchanged() {
+        let recent = vec![
+            ("a".to_owned(), "Alpha".to_owned()),
+            ("b".to_owned(), "Current".to_owned()),
+        ];
+        assert_eq!(
+            rows(&project_menu_entries("Current", &recent)),
+            [
+                "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
+                "Recent=", "Alpha=openRecentProject:a", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Close Project=closeProject",
+            ]
+        );
+        // With no other recent project there is no Recent block and no doubled separator.
+        assert_eq!(
+            rows(&project_menu_entries("Current", &[])),
+            [
+                "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Close Project=closeProject",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_menu_reorders_adds_and_trims_recent() {
+        let recent: Vec<(String, String)> =
+            (0..8).map(|i| (format!("p{i}"), format!("Project {i}"))).collect();
+        let menu = ProjectMenuOverride {
+            items: Some(vec![
+                json!({"separator": true}),
+                json!({"builtin": "projectSettings"}),
+                json!({"label": "Toggle Snapping", "command": "timeline.toggleSnapping"}),
+                json!({"separator": true}),
+                json!({"separator": true}),
+                json!({"builtin": "recent", "label": "Lately"}),
+                json!({"label": "Sneaky", "command": "settings.open"}),
+                json!({"builtin": "close", "label": "Close"}),
+                json!({"separator": true}),
+            ]),
+            recent: None,
+            recent_count: Some(2),
+        };
+        assert_eq!(
+            rows(&project_menu_entries_with("Nope", &recent, Some(&menu))),
+            [
+                "Project Settings…=projectSettings", "Toggle Snapping=timeline.toggleSnapping", "—",
+                "Lately=", "Project 0=openRecentProject:p0", "Project 1=openRecentProject:p1",
+                "Close=closeProject",
+            ],
+            "no leading/doubled/trailing separators, recent trimmed, protected commands dropped"
+        );
+        let no_recent = ProjectMenuOverride { recent: Some(false), ..Default::default() };
+        assert!(
+            !rows(&project_menu_entries_with("Nope", &recent, Some(&no_recent))).iter().any(|r| r.starts_with("Recent")),
+        );
+    }
 }

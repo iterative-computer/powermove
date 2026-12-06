@@ -146,6 +146,11 @@ declare namespace pm {
     function memory(): Promise<ProjectMemory>;
     /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
     function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
+    /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
+    namespace settings {
+      function get(): Promise<{ projectId: string; name: string | null; composition: ProjectState["composition"] }>;
+      function set(patch: CompositionPatch): Promise<{ projectId: string; name: string | null; composition: ProjectState["composition"] }>;
+    }
   }
 
   // #topic compositions
@@ -751,6 +756,29 @@ declare namespace pm {
     namespace toolbar {
       function get(): Promise<ToolbarState>;
       function set(patch: ToolbarPatch): Promise<ToolbarState>;
+    }
+    /** The Home button (left of the project name). Fields left out keep Powermove's (house icon, "Projects", opens Home). One interface-undo step per set. */
+    namespace home {
+      function get(): Promise<HomeButton>;
+      function set(patch: { [K in keyof HomeButton]?: HomeButton[K] | null }): Promise<HomeButton>;
+      function reset(): Promise<HomeButton>;
+    }
+    /** The project name in the bar: show it, its state line ("Edited") and its ⌄. */
+    namespace projectTitle {
+      function get(): Promise<ProjectTitle>;
+      function set(patch: { [K in keyof ProjectTitle]?: ProjectTitle[K] | null }): Promise<ProjectTitle>;
+      function reset(): Promise<ProjectTitle>;
+    }
+    /** The menu under the project name. items replaces its rows (null restores Powermove's); recent/recentCount shape the Recent block. */
+    namespace projectMenu {
+      function get(): Promise<ProjectMenu>;
+      function set(patch: { [K in keyof ProjectMenu]?: ProjectMenu[K] | null }): Promise<ProjectMenu>;
+      function reset(): Promise<ProjectMenu>;
+    }
+    /** The Settings gear always shows at the top right (with the toolbar hidden it moves into the title bar). Only its Liquid Glass capsule can be turned off: set({ glass: false }). */
+    namespace settingsButton {
+      function get(): Promise<{ glass?: boolean }>;
+      function set(patch: { glass?: boolean | null }): Promise<{ glass?: boolean }>;
     }
     namespace panelHeaders {
       function get(): Promise<JsonObject>;
@@ -1496,7 +1524,34 @@ interface ToolbarPatch {
   visible?: boolean | null;
   hideExtensionItems?: boolean | null;
   itemOverrides?: Record<string, ToolbarItemOverride | null> | null;
+  /** The Home button (same as pm.chrome.home.set). */
+  home?: { [K in keyof HomeButton]?: HomeButton[K] | null } | null;
+  /** The project name (same as pm.chrome.projectTitle.set). */
+  projectTitle?: { [K in keyof ProjectTitle]?: ProjectTitle[K] | null } | null;
+  /** The project name's menu (same as pm.chrome.projectMenu.set). */
+  projectMenu?: { [K in keyof ProjectMenu]?: ProjectMenu[K] | null } | null;
+  /** The Settings gear: only { glass: false } (it can't be hidden or moved). */
+  settings?: { glass?: boolean | null } | null;
   reset?: boolean;
+}
+interface HomeButton {
+  visible?: boolean;
+  /** An SF Symbol name ("house", "square.grid.2x2", "star"…). */
+  icon?: string;
+  tooltip?: string;
+  /** A command id it runs instead of opening Home (pm.ui.read("commands") lists them). */
+  command?: string;
+}
+interface ProjectTitle { visible?: boolean; showSubtitle?: boolean; showChevron?: boolean }
+type ProjectMenuBuiltin = "home" | "open" | "newProject" | "newWindow" | "recent" | "rename" | "revealInFinder" | "projectSettings" | "export" | "close";
+type ProjectMenuItem = { builtin: ProjectMenuBuiltin; label?: string } | { separator: true } | { label: string; command: string; id?: string };
+interface ProjectMenu {
+  /** Its rows in order; leave out to keep Powermove's (home, open, newProject, newWindow, —, recent, —, rename, revealInFinder, —, close). */
+  items?: ProjectMenuItem[];
+  /** Whether the Recent block shows (default true). */
+  recent?: boolean;
+  /** How many recent projects it lists, 1–10 (default 5). */
+  recentCount?: number;
 }
 interface ToolbarState {
   order: string[] | null;
@@ -1509,6 +1564,10 @@ interface ToolbarState {
   visible: boolean | null;
   hideExtensionItems?: boolean;
   itemOverrides?: Record<string, ToolbarItemOverride>;
+  home: HomeButton | null;
+  projectTitle: ProjectTitle | null;
+  projectMenu: ProjectMenu | null;
+  settings: { glass?: boolean } | null;
 }
 // #layout-types
 interface LayoutSpec {

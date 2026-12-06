@@ -21,7 +21,8 @@ pub struct Facts {
 
 const MODES: &[&str] = &["replace", "append", "prepend"];
 const LAYOUT: &[&str] = &["set", "movePanel", "tabWith", "setSizes", "collapse", "maximize", "open", "close", "popout", "dockFloating"];
-const TOOLBAR_KEYS: &[&str] = &["order", "hidden", "toolSegments", "customItems", "centered", "style", "displayMode", "visible"];
+const TOOLBAR_KEYS: &[&str] = &["order", "hidden", "toolSegments", "customItems", "centered", "style", "displayMode", "visible", "home", "projectTitle", "projectMenu", "settings"];
+const PROJECT_KEYS: &[&str] = &["name", "width", "height", "fps", "duration", "background", "workArea", "colorDepth", "audioGain", "audioLimit", "shutter"];
 const STATUS_KEYS: &[&str] = &["visible", "hideDefaults", "hideState", "hideDimensions", "hideWorkspace", "items"];
 const TIMELINE_KEYS: &[&str] = &["columns", "clipColorMode", "clipColors", "timecodeSize", "rowHeight", "clipRadius", "gutterWidth", "rulerHeight", "keyframeSize", "showTransport", "showTimecode", "showZoomSlider", "showFooter", "showGraphToggle", "showModeSwitch", "showCompTabs", "showEmptyPrompt", "showColumnHeaders"];
 
@@ -88,8 +89,32 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         let mut change = json!({"fork":"toolbar","setting":"pm.chrome.toolbar.set","keys":TOOLBAR_KEYS});
         if id == "tools" { change["mount"] = json!("toolbar.tools"); change["modes"] = json!(MODES); }
         if protected { change = json!({"protected":true}); }
-        Some(json!({"id":id,"kind":text(i,"kind"),"label":text(i,"label").or_else(||stock.iter().find(|item|item["id"]==id).and_then(|item|text(item,"label"))).unwrap_or_else(||readable_title(id)),
-            "visible":visible,"bounds":facts.toolbar_bounds.get(id),"source":if protected {"toolbar"} else {source(&facts,"toolbar")},"change":change}))
+        // The gear is always shown; only its glass is the agent's.
+        if id == "settings" {
+            change = json!({"protected":true,"alwaysVisible":true,"setting":"pm.chrome.settingsButton.set","keys":["glass"]});
+        }
+        let mut node = json!({"id":id,"kind":text(i,"kind"),"label":text(i,"label").or_else(||stock.iter().find(|item|item["id"]==id).and_then(|item|text(item,"label"))).unwrap_or_else(||readable_title(id)),
+            "visible":visible,"bounds":facts.toolbar_bounds.get(id),"source":if protected {"toolbar"} else {source(&facts,"toolbar")},"change":change});
+        if id == "settings" {
+            node["visible"] = json!(true);
+            node["glass"] = json!(plane.chrome.toolbar.settings.as_ref().and_then(|s| s.glass).unwrap_or(true));
+        }
+        // The title item holds Home and the project name: each its own setting.
+        if id == "title" {
+            let tb = &plane.chrome.toolbar;
+            node["parts"] = json!([
+                {"id":"home","kind":"homeButton","settings":tb.home,
+                 "visible":tb.home.as_ref().and_then(|h| h.visible).unwrap_or(true),
+                 "change":{"setting":"pm.chrome.home.set","keys":["visible","icon","tooltip","command"],"mount":"toolbar.title","fork":"toolbar"}},
+                {"id":"project","kind":"projectTitle","settings":tb.project_title,
+                 "visible":tb.project_title.as_ref().and_then(|p| p.visible).unwrap_or(true),
+                 "change":{"setting":"pm.chrome.projectTitle.set","keys":["visible","showSubtitle","showChevron"]}},
+                {"id":"projectMenu","kind":"menu","settings":tb.project_menu,
+                 "change":{"setting":"pm.chrome.projectMenu.set","keys":["items","recent","recentCount"],
+                    "builtins":pm_shell::control_plane::PROJECT_MENU_BUILTINS}}
+            ]);
+        }
+        Some(node)
     }).collect::<Vec<_>>();
     let status = &plane.chrome.status_bar;
     let fallback_status = [("state",status.hide_state), ("dimensions",status.hide_dimensions), ("workspace",status.hide_workspace)]
@@ -155,6 +180,8 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
                 "visible":facts.status["visible"].as_bool().unwrap_or(status.visible.unwrap_or(true)), "items":status_items,
                 "change":{"fork":"status-bar","setting":"pm.chrome.statusBar.set","keys":STATUS_KEYS,"mounts":["statusBar.leading","statusBar.trailing"],"modes":MODES}},
             "docks":docks,"floatingPanels":floating,"mountedControls":mounted,"timelineChrome":timeline,
+            "project":{"id":"project","kind":"projectSettings",
+                "change":{"setting":"pm.project.settings.set","keys":PROJECT_KEYS,"read":"pm.project.settings.get","open":{"command":"projectSettings"}}},
             "protected":[{"id":"settings","kind":"protected","change":{"protected":true}},
                          {"id":"sign-in","kind":"protected","change":{"protected":true}}]
         },"truncated":truncated,"listLimit":cap})
@@ -194,5 +221,25 @@ mod tests {
             assert_eq!(floating["change"]["fork"], "panel-header");
             assert_eq!(floating["bodyChange"]["fork"], "color");
         }
+    }
+
+    #[test]
+    fn interface_tree_names_home_project_and_settings_routes() {
+        let mut plane = EditorControlPlane::default();
+        plane.chrome.toolbar.apply_patch(&json!({"home":{"icon":"star"},"settings":{"glass":false}})).unwrap();
+        let tree = build(&plane, Facts::default(), &json!({}));
+        let items = tree["regions"]["toolbar"]["items"].as_array().unwrap();
+        let title = items.iter().find(|i| i["id"] == "title").unwrap();
+        let parts = title["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["id"], "home");
+        assert_eq!(parts[0]["settings"]["icon"], "star");
+        assert_eq!(parts[0]["change"]["setting"], "pm.chrome.home.set");
+        assert_eq!(parts[1]["change"]["setting"], "pm.chrome.projectTitle.set");
+        assert!(parts[2]["change"]["builtins"].as_array().unwrap().iter().any(|b| b == "projectSettings"));
+        let gear = items.iter().find(|i| i["id"] == "settings").unwrap();
+        assert_eq!(gear["visible"], true);
+        assert_eq!(gear["glass"], false);
+        assert_eq!(gear["change"]["setting"], "pm.chrome.settingsButton.set");
+        assert_eq!(tree["regions"]["project"]["change"]["setting"], "pm.project.settings.set");
     }
 }
