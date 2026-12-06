@@ -93,6 +93,9 @@ pub fn preset(id: &str) -> Option<Value> {
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
                         // Easing tabs with Effects, under Properties.
                         tab("easing"),
+                        // The Agent starts pinned to the workspace; closing
+                        // it returns it to the toolbar popover.
+                        panel("agent", Some(DEFAULT_AGENT)),
                     ],
                 ),
             ],
