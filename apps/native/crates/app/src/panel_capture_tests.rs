@@ -151,11 +151,11 @@ fn capture_builtin_panels() {
                         assert_eq!(panel, "inspector", "sample edit is for Properties");
                         let path = dir.join("view.tsx");
                         let source = std::fs::read_to_string(&path).unwrap();
-                        let original = "          Properties\n        </text>";
+                        let original = "Select a layer to edit its properties.";
                         assert!(source.contains(original));
                         std::fs::write(
                             path,
-                            source.replacen(original, "          Custom Properties\n        </text>", 1),
+                            source.replacen(original, "Custom Properties: select a layer.", 1),
                         )
                         .unwrap();
                     }

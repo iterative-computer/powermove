@@ -1729,7 +1729,7 @@ type InterfaceTree = InterfaceNode & {
     toolbar: InterfaceNode & { source: string; items: InterfaceToolbarItem[] };
     statusBar: InterfaceNode & { source: string; visible: boolean; items: JsonObject[] };
     docks: InterfaceDock[];
-    floatingPanels: InterfacePanel[];
+    floatingPanels: (InterfacePanel & { headerSource: string; bodyChange?: JsonObject })[];
     mountedControls: InterfaceNode[];
     timelineChrome: InterfaceNode & { columns: string[] | null; clipColorMode: "type" | "label"; clipColors: Record<string, Color> | null; timecodeSize: number | null };
     protected: InterfaceNode[];

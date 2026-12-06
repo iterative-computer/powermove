@@ -106,16 +106,29 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         for (index, group) in dock.groups.iter().enumerate().take(allow(dock.groups.len())) {
             let active = group.tabs.get(group.active.min(group.tabs.len().saturating_sub(1)));
             let panels = group.tabs.iter().take(allow(group.tabs.len())).map(|id|panel(plane,&facts,id)).collect::<Vec<_>>();
+            let protected = group.tabs.iter().any(|id| pm_builtins::is_protected_surface(id));
+            let mut change = json!({"layout":"pm.layout","operations":LAYOUT,"setting":"pm.chrome.panelHeaders.set","keys":["title","icon","badge","hidden"]});
+            if !protected { change["fork"] = json!("panel-header"); }
             groups.push(json!({"id":format!("{}:{}",dock.id,index),"kind":"panelGroup",
                 "activeTab":active,"collapsed":group.collapsed,"bounds":active.and_then(|id|facts.panel_bounds.get(id)),
-                "headerSource":facts.sources.get("panel-header").map(String::as_str).unwrap_or("native"),"panels":panels,
-                "change":{"layout":"pm.layout","operations":LAYOUT,"setting":"pm.chrome.panelHeaders.set","keys":["title","icon","badge","hidden"]}}));
+                "headerSource":if protected {"native"} else {source(&facts,"panel-header")},"panels":panels,
+                "change":change}));
         }
         docks.push(json!({"id":dock.id,"kind":"dock","size":dock.size,"collapsed":dock.collapsed,
             "bounds":facts.dock_bounds.get(&dock.id),"groups":groups,"change":{"layout":"pm.layout","operations":LAYOUT}}));
     }
     let floating = plane.chrome.floating_panels.iter().take(allow(plane.chrome.floating_panels.len()))
-        .map(|(id,rect)| { let mut p=panel(plane,&facts,id); p["bounds"]=json!(rect); p }).collect::<Vec<_>>();
+        .map(|(id,rect)| {
+            let mut p=panel(plane,&facts,id);
+            p["bounds"]=json!(rect);
+            let protected = pm_builtins::is_protected_surface(id);
+            p["headerSource"]=json!(if protected {"native"} else {source(&facts,"panel-header")});
+            if !protected {
+                p["bodyChange"] = p["change"].clone();
+                p["change"]["fork"] = json!("panel-header");
+            }
+            p
+        }).collect::<Vec<_>>();
     let mounts_count = allow(plane.controls.components.len());
     drop(allow);
     let mut mounted = Vec::new();
@@ -145,4 +158,37 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
             "protected":[{"id":"settings","kind":"protected","change":{"protected":true}},
                          {"id":"sign-in","kind":"protected","change":{"protected":true}}]
         },"truncated":truncated,"listLimit":cap})
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interface_tree_panel_header_sources() {
+        let mut plane = EditorControlPlane::default();
+        plane.chrome.floating_panels.insert("color".into(), pm_shell::control_plane::FloatingPanelRect {
+            x: 0., y: 0., width: 300., height: 200., visible: true,
+        });
+        for fork in [None, Some("custom-header")] {
+            let mut facts = Facts::default();
+            if let Some(id) = fork { facts.sources.insert("panel-header".into(), id.into()); }
+            let tree = build(&plane, facts, &Value::Null);
+            let groups = tree["regions"]["docks"].as_array().unwrap().iter()
+                .flat_map(|d| d["groups"].as_array().unwrap());
+            let expected = fork.unwrap_or("panel-header");
+            let mut seen = false;
+            for group in groups {
+                if group["headerSource"] == "native" { continue; }
+                seen = true;
+                assert_eq!(group["headerSource"], expected);
+                assert_eq!(group["change"]["fork"], "panel-header");
+            }
+            assert!(seen);
+            let floating = &tree["regions"]["floatingPanels"][0];
+            assert_eq!(floating["headerSource"], expected);
+            assert_eq!(floating["change"]["fork"], "panel-header");
+            assert_eq!(floating["bodyChange"]["fork"], "color");
+        }
+    }
 }

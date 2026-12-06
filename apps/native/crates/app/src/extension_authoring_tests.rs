@@ -186,6 +186,36 @@ fn publish_fork(panel: &str, edit: Option<(&str, &str, &str, &str)>) {
         )
         .unwrap_or_else(|e| panic!("{panel} publish: {e:?}"));
     assert!(published["changeSetId"].is_string(), "{panel}: {published}");
+    if matches!(panel, "toolbar" | "panel-header") {
+        assert!(edit.is_none());
+        let compiler = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+        let graph = compiler.compile(&live.join(id), "mount.tsx", 4).unwrap().to_json();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        actor.handle().open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap())).wait().unwrap().unwrap();
+        let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+        panels.update_panel_header_regions(vec![json!({"key":"group","kind":"docked","tabs":[{"id":"assets","title":"Project"}]})]);
+        let mount = crate::ticket::answer(panels.mount(panel).unwrap(), Instant::now() + Duration::from_secs(20)).unwrap().unwrap().generation.number;
+        let stock_toolbar = panels.toolbar_declaration_since(u64::MAX);
+        let stock_headers = panels.panel_header_plans(mount);
+        let fork = crate::ticket::answer(panels.replace(panel, id, &graph).unwrap(), Instant::now() + Duration::from_secs(20)).unwrap().unwrap().generation.number;
+        assert_ne!(mount, fork);
+        if panel == "toolbar" {
+            let stock = stock_toolbar.unwrap().1;
+            let replacement = panels.toolbar_declaration_since(u64::MAX).unwrap().1;
+            assert!(!stock.is_empty());
+            assert_eq!(stock[0]["items"], replacement[0]["items"]);
+        } else {
+            let replacement = panels.panel_header_plans(fork);
+            assert!(!stock_headers.is_empty());
+            assert_eq!(stock_headers, replacement);
+        }
+        assert_eq!(panels.interface_sources().get(panel).map(String::as_str), Some(id));
+        assert!(panels.take_errors().is_empty());
+        panels.close();
+        actor.shutdown();
+        session.dispatch("finish_session", &json!({"commit":true})).unwrap();
+        return;
+    }
     let (target, texts) = drawn(&live, id);
     assert_eq!(target, panel);
     if let Some((_, _, _, expected)) = edit {
@@ -223,9 +253,9 @@ edited_fork!(
     edited_fork_inspector,
     "inspector",
     "view.tsx",
-    "          Properties\n        </text>",
-    "          Custom Properties\n        </text>",
-    "Custom Properties"
+    "Select a layer to edit its properties.",
+    "Custom Properties: select a layer.",
+    "Custom Properties: select a layer."
 );
 edited_fork!(
     edited_fork_viewer,
@@ -239,8 +269,8 @@ edited_fork!(
     edited_fork_assets,
     "assets",
     "index.tsx",
-    "          Project\n        </text>",
-    "          Custom Project\n        </text>",
+    "{searchOpen && view ? (",
+    "<text>Custom Project</text>{searchOpen && view ? (",
     "Custom Project"
 );
 edited_fork!(
@@ -248,31 +278,31 @@ edited_fork!(
     "fxbrowser",
     "panel.tsx",
     "        Effects\n      </text>",
-    "        Custom Effects\n      </text>",
+    "        Effects\n      </text><text>Custom Effects</text>",
     "Custom Effects"
 );
 edited_fork!(
     edited_fork_layer_effects,
     "layer-effects",
-    "contract.ts",
-    r#"PANEL_TITLE = "Effect Controls""#,
-    r#"PANEL_TITLE = "Custom Effect Controls""#,
+    "panel.tsx",
+    "Select a layer to see its effects.",
+    "Custom Effect Controls",
     "Custom Effect Controls"
 );
 edited_fork!(
     edited_fork_color,
     "color",
-    "contract.ts",
-    r#"PANEL_TITLE = "Color""#,
-    r#"PANEL_TITLE = "Custom Color""#,
+    "panel.tsx",
+    "Select a layer to grade it.",
+    "Custom Color",
     "Custom Color"
 );
 edited_fork!(
     edited_fork_easing,
     "easing",
-    "model.ts",
-    r#"PANEL_TITLE = "Easing""#,
-    r#"PANEL_TITLE = "Custom Easing""#,
+    "panel.tsx",
+    r#"<div role="toolbar" label="Easing tools" style={toolbar}>"#,
+    r#"<text>Custom Easing</text><div role="toolbar" label="Easing tools" style={toolbar}>"#,
     "Custom Easing"
 );
 edited_fork!(
@@ -366,7 +396,7 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
     let errors = panels.take_errors();
     assert!(errors.is_empty(), "{id}: {errors:?}");
     let surface = publication.surface.clone();
-    if panel == "status-bar" {
+    if panel == "status-bar" && surface.nodes().values().any(|n| n.text == "Custom status strip") {
         let panels = std::sync::Arc::new(panels);
         capture_status_bar(panels.clone(), publication);
         panels.close();
@@ -1049,6 +1079,12 @@ fn panel_header_fork_pixels_order_and_failure() {
     let fork_generation = crate::ticket::answer(runtime.replace("panel-header", "panel-header-fork", &graph).unwrap(), Instant::now() + Duration::from_secs(20))
         .unwrap().unwrap().generation.number;
     let plans = runtime.panel_header_plans(fork_generation);
+    let mut facts = pm_mcp::interface_tree::Facts::default();
+    crate::panel_bridge::interface_runtime_facts(&runtime, None, &mut facts);
+    let tree = pm_mcp::interface_tree::build(&Default::default(), facts, &Value::Null);
+    let groups = tree["regions"]["docks"].as_array().unwrap().iter()
+        .flat_map(|d| d["groups"].as_array().unwrap());
+    assert!(groups.into_iter().any(|g| g["headerSource"] == "panel-header-fork" && g["change"]["fork"] == "panel-header"));
     assert!(plans.values().flat_map(|(_, tabs)| tabs).any(|(id, title)| id == "inspector" && title == "Custom Properties"), "{plans:?}");
     let (_, fork_light, inspector, agent) = capture(Scheme::Light, plans.clone(), "fork-light");
     let (_, fork_dark, _, _) = capture(Scheme::Dark, plans, "fork-dark");

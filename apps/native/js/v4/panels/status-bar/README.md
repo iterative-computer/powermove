@@ -27,3 +27,7 @@ and recovery windows are not owned by this surface. When a fork is selected
 and media is offline, `protectedOffline` is true and the shell supplies a
 native recovery button outside the fork, so the default source skips its
 duplicate button.
+
+## Customizing a fork
+
+Edit the presentation in `mount.tsx`, keep the documented native bindings, and publish the fork.
