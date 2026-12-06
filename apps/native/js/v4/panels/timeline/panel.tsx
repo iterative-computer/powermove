@@ -562,7 +562,8 @@ function formatBlendLabel(mode: string | undefined): string {
 }
 
 function ColumnHeaderStrip({ columns }: { columns: string[] }) {
-  const cellLabel = (col: string): { text: string; width: number | ReturnType<typeof t> } => {
+  // An icon-wide column whose name doesn't fit is headed by its rows' symbol.
+  const cellLabel = (col: string): { text: string; width: number | ReturnType<typeof t>; symbol?: string } => {
     switch (col) {
       case "visibility": return { text: "V", width: t("metrics.hit") };
       case "audio": return { text: "A", width: t("metrics.hit") };
@@ -571,7 +572,7 @@ function ColumnHeaderStrip({ columns }: { columns: string[] }) {
       case "shy": return { text: "Shy", width: t("metrics.hit") };
       case "motionBlur": return { text: "MB", width: t("metrics.hit") };
       case "threeD": return { text: "3D", width: t("metrics.hit") };
-      case "parent": return { text: "Parent", width: t("metrics.hit") };
+      case "parent": return { text: "Parent", width: t("metrics.hit"), symbol: "link" };
       case "blendMode": return { text: "Mode", width: 54 };
       case "inOut": return { text: "In/Out", width: 74 };
       case "duration": return { text: "Dur", width: 42 };
@@ -620,16 +621,34 @@ function ColumnHeaderStrip({ columns }: { columns: string[] }) {
                 flexShrink: 0,
               }}
             >
-              <text
-                style={{
-                  color: t("colors.muted"),
-                  fontSize: t("typography.minimum"),
-                  fontWeight: t("typography.medium_weight"),
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {meta.text}
-              </text>
+              {meta.symbol ? (
+                <div
+                  role="img"
+                  label={meta.text}
+                  title={meta.text}
+                  attr={{ symbol: meta.symbol }}
+                  style={{
+                    ...line,
+                    justifyContent: "center",
+                    width: meta.width,
+                    minWidth: meta.width,
+                    flexShrink: 0,
+                    color: t("colors.muted"),
+                    symbolSize: t("metrics.symbol_inline"),
+                  }}
+                />
+              ) : (
+                <text
+                  style={{
+                    color: t("colors.muted"),
+                    fontSize: t("typography.minimum"),
+                    fontWeight: t("typography.medium_weight"),
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {meta.text}
+                </text>
+              )}
             </div>
           );
         })}

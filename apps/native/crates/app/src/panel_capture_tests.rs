@@ -136,7 +136,7 @@ fn capture_builtin_panels() {
                         .unwrap_or_else(|| serde_json::json!(["label","visibility","solo","lock","shy","parent"]));
                     let columns = pm_shell::control_plane::timeline_columns(&columns).unwrap();
                     let next = pm_model::json::parse(&serde_json::json!({
-                        "chrome":{"timeline":{"clipColorMode":"label","columns":columns}}
+                        "chrome":{"timeline":{"clipColorMode":"label","columns":columns,"showColumnHeaders":true}}
                     }).to_string()).unwrap();
                     r.kernel.call(PROJECT, pm_kernel::Request::new(
                         pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }
