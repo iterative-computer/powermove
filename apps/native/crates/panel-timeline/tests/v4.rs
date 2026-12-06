@@ -1678,3 +1678,97 @@ fn unlinking_gives_a_clips_sound_its_own_layer_and_linking_folds_it_back() {
     assert!(dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).is_err());
     assert!(c.model.index.layer(&audio_id).is_some());
 }
+
+fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":20,"work":[0,20],"comps":{},"assets":{},"layers":[
+    {"id":"title","name":"Title","type":"shape","from":5,"dur":2,"on":true,"p":{}},
+    {"id":"a","name":"A","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":0}},
+    {"id":"b","name":"B","type":"video","from":4,"dur":4,"on":true,"p":{},"d":{"asset":"A2","trim":0}},
+    {"id":"c","name":"C","type":"video","from":8,"dur":4,"on":true,"p":{},"d":{"asset":"A3","trim":0}},
+    {"id":"music","name":"Music","type":"audio","from":0,"dur":12,"on":true,"p":{}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+    if magnetic {
+        let next = parse(r#"{"chrome":{"timeline":{"magneticStyle":true}}}"#).unwrap();
+        actor
+            .handle()
+            .call_blocking("P", pm_kernel::Request::new(Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }))
+            .unwrap();
+    }
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    (actor, c)
+}
+fn from_of(c: &TimelineClient, id: &str) -> f64 {
+    c.model.index.layer(id).unwrap().from
+}
+
+/// Insert at the playhead (Resolve's F9, Final Cut's W) splits the storyline
+/// clip under it and pushes the storyline, and clips that start after the
+/// playhead, later by the new clip's length; a music bed across it stays.
+#[test]
+fn insert_makes_room_on_the_storyline_and_moves_what_follows() {
+    let (_actor, mut c) = storyline_client(false);
+    let (commands, track) = c.model.storyline_room(6., 2., true).unwrap();
+    assert_eq!(track, 0);
+    block_on(c.call(pm_kernel::Call::Transact {
+        label: None,
+        body: pm_kernel::WriteBody::Commands(commands),
+        expected_revision: None,
+    }))
+    .unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(from_of(&c, "a"), 0.);
+    assert_eq!(from_of(&c, "b"), 4., "the head of the split clip stays");
+    assert_eq!(c.model.index.layer("b").unwrap().duration, 2.);
+    assert_eq!(from_of(&c, "c"), 10.);
+    assert_eq!(from_of(&c, "title"), 5., "a clip across the playhead stays");
+    assert_eq!(from_of(&c, "music"), 0.);
+    let tail = c.model.index.layers.iter().find(|l| l.asset.as_deref() == Some("A2") && l.id != "b").unwrap();
+    assert_eq!((tail.from, tail.duration), (8., 2.));
+}
+
+/// Overwrite (Resolve's F10, Final Cut's D) clears exactly the span on V1
+/// and leaves everything else.
+#[test]
+fn overwrite_clears_its_span_of_the_storyline_only() {
+    let (_actor, mut c) = storyline_client(false);
+    let (commands, _) = c.model.storyline_room(3., 2., false).unwrap();
+    block_on(c.call(pm_kernel::Call::Transact {
+        label: None,
+        body: pm_kernel::WriteBody::Commands(commands),
+        expected_revision: None,
+    }))
+    .unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    let a = c.model.index.layer("a").unwrap();
+    assert_eq!((a.from, a.duration), (0., 3.));
+    assert_eq!(from_of(&c, "c"), 8.);
+    assert_eq!((from_of(&c, "music"), c.model.index.layer("music").unwrap().duration), (0., 12.));
+    assert_eq!(c.model.storyline_end(), 12.);
+}
+
+/// On a magnetic storyline, deleting a V1 clip closes its gap and the clips
+/// after it move up; elsewhere Delete leaves the gap.
+#[test]
+fn deleting_on_a_magnetic_storyline_closes_the_gap() {
+    let (_actor, mut c) = storyline_client(true);
+    assert!(c.model.chrome.magnetic);
+    block_on(c.call(SelectionCall::Layers { ids: vec!["b".into()], add: false }.into())).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    dispatch(&mut c, json!({"type":"command","command":"delete"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    assert!(c.model.index.layer("b").is_none());
+    assert_eq!(from_of(&c, "c"), 4., "the storyline closed up");
+    assert_eq!(from_of(&c, "a"), 0.);
+    assert_eq!(c.model.index.layer("music").unwrap().duration, 12., "the music bed stays whole");
+
+    let (_actor2, mut plain) = storyline_client(false);
+    block_on(plain.call(SelectionCall::Layers { ids: vec!["b".into()], add: false }.into())).unwrap();
+    v4::window(&mut plain, 0, 10).unwrap();
+    dispatch(&mut plain, json!({"type":"command","command":"delete"})).unwrap();
+    v4::window(&mut plain, 0, 10).unwrap();
+    assert_eq!(from_of(&plain, "c"), 8., "without the storyline the gap stays");
+}

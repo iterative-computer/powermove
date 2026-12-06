@@ -144,6 +144,9 @@ pub struct TimelineChrome {
     /// `linkedAudio: true`: a video clip's own sound shows as a linked clip
     /// on an audio track under it, as track-based editors show it.
     pub linked_audio: bool,
+    /// `magneticStyle: true`: V1 is a magnetic storyline (Final Cut):
+    /// deleting its clips closes their gaps.
+    pub magnetic: bool,
     /// The beat grid's beats and downbeats, in whole milliseconds
     /// (`chrome.timeline.beatGrid`).
     pub beats: Vec<u64>,
@@ -192,6 +195,7 @@ impl TimelineChrome {
         Self {
             detailed_track_headers: matches!(field("trackHeaders"), Some(pm_model::Value::String(v)) if v == "detailed"),
             linked_audio: matches!(field("linkedAudio"), Some(pm_model::Value::Bool(true))),
+            magnetic: matches!(field("magneticStyle"), Some(pm_model::Value::Bool(true))),
             beats: times("beats"),
             downbeats: times("downbeats"),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),

@@ -282,6 +282,27 @@
    "keys": [
     "ctrl+shift+s"
    ]
+  },
+  {
+   "command": "timeline.insertClip",
+   "args": [],
+   "keys": [
+    "w"
+   ]
+  },
+  {
+   "command": "timeline.overwriteClip",
+   "args": [],
+   "keys": [
+    "d"
+   ]
+  },
+  {
+   "command": "timeline.appendClip",
+   "args": [],
+   "keys": [
+    "e"
+   ]
   }
  ]
 }

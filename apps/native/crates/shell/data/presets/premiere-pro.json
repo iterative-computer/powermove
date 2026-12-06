@@ -279,6 +279,20 @@
    "keys": [
     "cmd+l"
    ]
+  },
+  {
+   "command": "timeline.insertClip",
+   "args": [],
+   "keys": [
+    ","
+   ]
+  },
+  {
+   "command": "timeline.overwriteClip",
+   "args": [],
+   "keys": [
+    "."
+   ]
   }
  ]
 }

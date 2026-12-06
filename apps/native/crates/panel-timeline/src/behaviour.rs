@@ -630,6 +630,146 @@ impl TimelineModel {
         }
         Ok(plan)
     }
+    /// The clips on V1, the primary track (Final Cut's storyline), in time
+    /// order: (id, from, end).
+    fn primary_clips(&self) -> Vec<(String, f64, f64)> {
+        let layout = self.track_layout();
+        let mut clips: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == crate::tracks::Area::Video && i.lane == 0 && i.depth == 0)
+            .filter_map(|i| self.index.layer(&i.id))
+            .map(|l| (l.id.clone(), l.from, l.from + l.duration))
+            .collect();
+        clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+        clips
+    }
+    /// Where the primary track's last clip ends (Append, Final Cut's E).
+    pub fn storyline_end(&self) -> f64 {
+        self.primary_clips().iter().map(|c| c.2).fold(0., f64::max)
+    }
+    /// Room for `duration` seconds at `time` on V1, as Resolve's and Final
+    /// Cut's source edits make it: Insert splits the clip under `time` and
+    /// pushes V1 and every clip that starts at or after `time` later;
+    /// Overwrite clears exactly that span of V1. Returns the commands (lanes
+    /// pinned first, so new pieces keep their tracks) and V1's track number
+    /// for the clip that goes in. One undo step with the clip's own add.
+    pub fn storyline_room(
+        &self,
+        time: f64,
+        duration: f64,
+        insert: bool,
+    ) -> Result<(Vec<Command>, u32), ModelError> {
+        finite(time)?;
+        finite(duration)?;
+        let eps = 1. / self.index.fps.max(1.) / 4.;
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let primary = self.primary_clips();
+        let track = primary
+            .first()
+            .and_then(|(id, ..)| lanes.iter().find(|(l, _)| l == id).map(|(_, t)| *t))
+            .unwrap_or(0);
+        let mut commands: Vec<Command> = vec![pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into()];
+        let editable = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        if insert {
+            let mut moved: Vec<(String, f64)> = vec![];
+            for (id, from, end) in &primary {
+                if !editable(id) {
+                    continue;
+                }
+                if *from < time - eps && *end > time + eps {
+                    // The clip under the playhead splits; its tail moves on.
+                    let tail = pm_kernel::new_id("L");
+                    commands.push(
+                        pm_kernel::commands::timing::TimingCommand::Split {
+                            layer_ids: vec![id.clone()],
+                            time,
+                            new_ids: vec![tail.clone()],
+                        }
+                        .into(),
+                    );
+                    moved.push((tail, time));
+                } else if *from >= time - eps {
+                    moved.push((id.clone(), *from));
+                }
+            }
+            // Clips connected above or below that start at or after the
+            // playhead move with the storyline; ones across it stay.
+            for l in self.index.layers.iter() {
+                if l.group.is_some() || l.effectively_locked || primary.iter().any(|(id, ..)| *id == l.id) {
+                    continue;
+                }
+                if l.from >= time - eps {
+                    moved.push((l.id.clone(), l.from));
+                }
+            }
+            for (id, from) in moved {
+                commands.push(
+                    LayerCommand::Set {
+                        layer_id: id,
+                        patch: LayerPatch { from: Some(from + duration), ..Default::default() },
+                    }
+                    .into(),
+                );
+            }
+        } else {
+            let ids: Vec<String> = primary
+                .iter()
+                .filter(|(id, from, end)| editable(id) && *from < time + duration - eps && *end > time + eps)
+                .map(|(id, ..)| id.clone())
+                .collect();
+            if !ids.is_empty() {
+                commands.push(
+                    pm_kernel::commands::timing::TimingCommand::RemoveRange {
+                        layer_ids: ids,
+                        start: time,
+                        end: time + duration,
+                        close: false,
+                    }
+                    .into(),
+                );
+            }
+        }
+        Ok((commands, track))
+    }
+    /// Delete on a magnetic storyline (`magneticStyle`): deleting clips on
+    /// V1 closes their gap, and the clips connected after them move up with
+    /// it. `None` when nothing selected is on V1.
+    pub fn magnetic_delete(&self, ids: &[String]) -> Option<Plan> {
+        let primary = self.primary_clips();
+        let mut gone: Vec<_> = primary
+            .iter()
+            .filter(|(id, ..)| ids.contains(id))
+            .filter(|(id, ..)| self.index.layer(id).is_some_and(|l| !l.effectively_locked))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        // Latest first, so each extract leaves earlier spans where they are.
+        gone.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let mut commands: Vec<Command> = vec![pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into()];
+        for (_, from, end) in gone {
+            // The storyline and every clip that starts within or after the
+            // span; clips across the span's start (a music bed) stay whole.
+            let layers: Vec<String> = self
+                .index
+                .layers
+                .iter()
+                .filter(|l| l.group.is_none() && !l.effectively_locked && l.from >= from - 1e-6)
+                .map(|l| l.id.clone())
+                .collect();
+            commands.push(
+                pm_kernel::commands::timing::TimingCommand::RemoveRange { layer_ids: layers, start: from, end, close: true }.into(),
+            );
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Delete".into());
+        }
+        Some(plan)
+    }
     /// Link Clips (Resolve's ⌥⌘L, Premiere's Link): toggles the selected
     /// video clips' sound between linked and unlinked. Unlinking puts a
     /// clip's own sound on an audio layer of its own (same media, same

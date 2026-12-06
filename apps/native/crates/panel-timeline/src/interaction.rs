@@ -601,6 +601,12 @@ impl TimelineModel {
                     .into(),
                 )
             }
+            "delete" if self.mode == TimelineMode::Tracks
+                && self.chrome.magnetic
+                && self.magnetic_delete(&layers).is_some() =>
+            {
+                self.magnetic_delete(&layers).expect("checked")
+            }
             "delete" => {
                 let roots: Vec<_> = self
                     .index

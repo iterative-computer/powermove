@@ -62,7 +62,10 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
 /// (w197), reachable only through `pm.ui.present` when the person asks.
 pub(crate) fn on_the_persons_view(command: &str) -> bool {
     // Link Clips edits the project (an undoable change), not their view.
-    if command == "timeline.toggleLink" {
+    if matches!(
+        command,
+        "timeline.toggleLink" | "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip"
+    ) {
         return false;
     }
     command.starts_with("viewer.")

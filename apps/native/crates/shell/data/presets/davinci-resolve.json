@@ -230,6 +230,20 @@
    "keys": [
     "cmd+alt+l"
    ]
+  },
+  {
+   "command": "timeline.insertClip",
+   "args": [],
+   "keys": [
+    "f9"
+   ]
+  },
+  {
+   "command": "timeline.overwriteClip",
+   "args": [],
+   "keys": [
+    "f10"
+   ]
   }
  ]
 }
