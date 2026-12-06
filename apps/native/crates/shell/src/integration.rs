@@ -19,6 +19,9 @@ pub struct PanelHeaderButton {
     pub command: String,
 }
 
+/// Host-owned components embedded at an authored chrome node's semantic id.
+pub type ChromeMounts = std::collections::BTreeMap<String, Rc<dyn Fn() -> AnyElement>>;
+
 pub trait Integration {
     fn observe(&self, cx: &mut gpui::Context<crate::view::Editor>);
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool;
@@ -65,6 +68,18 @@ pub trait Integration {
         Vec<crate::view::ExtensionStatusBarMod>,
     ) {
         Default::default()
+    }
+    /// Forkable window status strip. The shell retains placement and native fallback.
+    fn status_bar_surface(
+        &self,
+        _state: serde_json::Value,
+        _bounds: Rect,
+        _workspace_focus: &gpui::FocusHandle,
+        _mounts: ChromeMounts,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
     }
     fn extension_slot(
         &self,

@@ -1,4 +1,5 @@
 [
+  { "id": "status-bar", "folder": "status-bar", "title": "Status Bar", "application": true },
   { "id": "timeline", "folder": "timeline", "title": "Timeline" },
   {
     "id": "inspector",

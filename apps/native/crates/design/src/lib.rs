@@ -252,6 +252,9 @@ impl Radii {
         inner + gap
     }
 }
+fn default_status_workspace_symbol() -> f32 {
+    10.
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub gap: f32,
@@ -409,6 +412,9 @@ pub struct Metrics {
     pub symbol_toolbar: f32,
     pub symbol_panel: f32,
     pub symbol_inline: f32,
+    /// Compact chevron in the 24-point status strip.
+    #[serde(default = "default_status_workspace_symbol")]
+    pub status_workspace_symbol: f32,
     /// A surface's one primary action drawn as a glyph (a composer's Send).
     pub symbol_action: f32,
     /// Minimum pointer target. Smaller glyphs get padded hit areas.
@@ -1152,6 +1158,7 @@ impl Tokens {
                 symbol_toolbar: 14.,
                 symbol_panel: 14.,
                 symbol_inline: 12.,
+                status_workspace_symbol: default_status_workspace_symbol(),
                 symbol_action: 20.,
                 hit: 24.,
                 popover_width: 260.,

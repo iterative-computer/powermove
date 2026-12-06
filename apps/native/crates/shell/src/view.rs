@@ -3558,6 +3558,10 @@ impl Editor {
         }
     }
     /// The status bar's workspace pop-up: presets (current checked) and saved ones.
+    pub fn status_workspace_menu(&self, position: Point<Pixels>) {
+        self.workspace_menu(position);
+    }
+
     fn workspace_menu(&self, position: Point<Pixels>) {
         let Some(h) = &self.host else { return };
         // Built-ins, then saved workspaces (a quiet separator between).
@@ -7046,6 +7050,7 @@ impl Editor {
             })
             .flatten();
         let mut has_center = false;
+        let mut status_slot_ids = Vec::new();
         let mut status_zones = [
             ("left", "statusBar.left"),
             ("center", "statusBar.center"),
@@ -7053,6 +7058,9 @@ impl Editor {
         ]
             .map(|(side, slot_id)| {
                 let slots = slot(slot_id, w, cx);
+                if !slots.is_empty() {
+                    status_slot_ids.push(slot_id);
+                }
                 let items = status_items(&status_items_list, side);
                 if slots.is_empty() && items.is_empty() {
                     return None;
@@ -7384,9 +7392,6 @@ impl Editor {
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
-        if !status_visible {
-            return root.into_any_element();
-        }
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
         let status_right = status_zones.next().flatten();
@@ -7422,6 +7427,53 @@ impl Editor {
                 "statusBar",
                 "chrome.statusBar",
             );
+        let status_bounds = Rect {
+            x: 0.,
+            y: f32::from(viewport.height) - effective_status_h,
+            w: f32::from(viewport.width),
+            h: effective_status_h,
+        };
+        let status_state = serde_json::json!({
+            "visible": status_visible,
+            "chrome": self.chrome.status_bar,
+            "slots": status_slot_ids,
+            "state": left,
+            "offline": offline,
+            "dimensions": dimensions,
+            "workspace": workspace,
+            "items": (["left", "center", "right"].into_iter()
+                .flat_map(|side| status_items(&status_items_list, side)).collect::<Vec<_>>()),
+            "leadingMount": sb_leading_mount,
+            "trailingMount": sb_trailing_mount,
+            "componentState": component_state,
+            "nativeStyleOverride": ws_style.has_override || status_bar_style.has_override,
+            "workspaceStyle": ws_style,
+            "statusStyle": status_bar_style,
+        });
+        let mut chrome_mounts = crate::integration::ChromeMounts::new();
+        if sb_leading_mount.is_some() || sb_trailing_mount.is_some() {
+            let mount_kit = Rc::new(
+                crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+                    .with_controls(&self.controls),
+            );
+            for (id, mount) in [("statusBar.leading", sb_leading_mount), ("statusBar.trailing", sb_trailing_mount)] {
+                if let Some(mount) = mount {
+                    let (kit, spec, state, interaction) = (
+                        mount_kit.clone(), mount.component.clone(),
+                        component_state.clone(), component_interaction.clone(),
+                    );
+                    chrome_mounts.insert(id.into(), Rc::new(move || {
+                        kit.render_component_interactive(&spec, &state, &interaction)
+                    }));
+                }
+            }
+        }
+        let status_surface = self.integration.as_ref().and_then(|i| {
+            i.status_bar_surface(status_state, status_bounds, &self.workspace_focus, chrome_mounts, w, cx)
+        });
+        if !status_visible {
+            return root.into_any_element();
+        }
         let leading_el = if let Some(mount) = sb_leading_mount {
             let mounted = kit.render_component_interactive(
                 &mount.component,
@@ -7579,7 +7631,7 @@ impl Editor {
                         .child(workspace.to_string())
                         .child(crate::symbol::symbol(
                             "chevron.up.chevron.down",
-                            m.symbol_inline - 2.,
+                            m.status_workspace_symbol,
                             crate::symbol::Weight::Medium,
                             ws_chevron,
                             w,
@@ -7664,12 +7716,12 @@ impl Editor {
                 status_bar = status_bar.opacity(status_bar_style.opacity);
             }
         }
-        root.child(
-            status_bar
-                .child(leading_el)
-                .children(status_center)
-                .child(trailing_el),
-        )
+        let status_bar = if let Some(surface) = status_surface {
+            status_bar.child(div().size_full().child(surface))
+        } else {
+            status_bar.child(leading_el).children(status_center).child(trailing_el)
+        };
+        root.child(status_bar)
         .into_any_element()
     }
 }
@@ -11715,7 +11767,7 @@ mod library_capture_tests {
 #[path = "dock_render_tests.rs"]
 mod dock_render_tests;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ExtensionStatusBarItem {
     pub id: String,
     pub side: String,

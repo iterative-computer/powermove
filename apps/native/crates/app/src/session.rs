@@ -1076,6 +1076,17 @@ impl pm_shell::integration::Integration for Bridge {
         self.0
             .update(cx, |v, cx| v.slot_elements(id, tokens, window, cx))
     }
+    fn status_bar_surface(
+        &self,
+        state: serde_json::Value,
+        bounds: pm_shell::layout::Rect,
+        workspace_focus: &gpui::FocusHandle,
+        mounts: pm_shell::integration::ChromeMounts,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| v.status_bar_surface(state, bounds, workspace_focus, mounts, window, cx))
+    }
     fn status_bar_extensions(
         &self,
         cx: &App,

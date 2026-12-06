@@ -2204,6 +2204,19 @@ impl Controller {
                 }
                 continue;
             }
+            if p.panel == "status-bar" {
+                // A new fork generation must replace the old view atomically;
+                // it may be hidden behind the native fallback while compiling.
+                if self.builtins.views.get(&p.panel)
+                    .is_none_or(|v| v.read(cx).publication.generation != p.generation)
+                {
+                    self.builtins.pending.insert(p.panel.clone(), p);
+                    mounted = true;
+                    continue;
+                }
+                // An empty publication can take the shell back to native chrome.
+                mounted = true;
+            }
             if p.panel == "settings"
                 && self.builtins.settings_form.is_some()
                 && !self.builtins.recovery_in_progress_or_failed("settings")
@@ -2221,6 +2234,13 @@ impl Controller {
             gizmos.update(cx,|g,cx|g.refresh(cx));
         }
         for error in runtime.take_errors() {
+            if error.starts_with("status-bar:") {
+                mounted = true;
+                let source = self.extensions.forks.iter()
+                    .find(|(_, (panel, _))| panel == "status-bar")
+                    .map_or("status-bar", |(id, _)| id.as_str());
+                self.errors.borrow_mut().push("Extension", &format!("{source}: {error}"));
+            }
             eprintln!("v4: {error}");
         }
         let (progress, additional_runs) = self.sync_agent_launcher(cx);
@@ -2353,6 +2373,110 @@ impl Controller {
                 .child("Opening timeline…")
                 .into_any_element(),
         })
+    }
+
+    pub(crate) fn status_bar_surface(
+        &mut self,
+        mut state: Value,
+        _bounds: pm_shell::layout::Rect,
+        workspace_focus: &FocusHandle,
+        mut mounts: pm_shell::integration::ChromeMounts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = "status-bar";
+        let runtime = self.builtins.runtime.clone()?;
+        let mount_stamp = json!({
+            "leading": state["leadingMount"],
+            "trailing": state["trailingMount"],
+            "componentState": state["componentState"],
+            "slots": state["slots"],
+        });
+        let forked = runtime.status_bar_is_forked();
+        let protected_alert = forked.then(|| state["offline"].as_str())
+            .flatten().filter(|text| !text.is_empty()).map(str::to_owned);
+        // Recovery remains native even if a fork removes every authored node.
+        // The default fork source suppresses its duplicate alert in this case.
+        state["protectedOffline"] = json!(protected_alert.is_some());
+        let use_native_style = state["nativeStyleOverride"] == true && !forked;
+        runtime.update_status_bar(state);
+        // Native style overrides retain their exact look in the stock bar.
+        // A fork is still drawn; its author sees the resolved native styles.
+        if use_native_style {
+            return None;
+        }
+        let generation = *self.builtins.generations.get(id)?;
+        if !self.builtins.ready.contains(id) || !runtime.status_bar_healthy(generation) {
+            return None;
+        }
+        let tokens = self.host.borrow().tokens.clone();
+        let controls = self.builtins.controls.clone();
+        // The shell has already resolved and attached these slot views while
+        // collecting the native fallback zones. Their authored placeholders
+        // retain the same live entities (and interaction state).
+        for slot in ["statusBar.left", "statusBar.center", "statusBar.right"] {
+            let views: Vec<_> = self.builtins.slots.iter()
+                .filter(|(key, _)| key.split_once(pm_builtins::SLOT_PREFIX)
+                    .is_some_and(|(_, name)| name == slot))
+                .map(|(_, view)| view.clone())
+                .collect();
+            if !views.is_empty() {
+                let gap = tokens.metrics.gap;
+                mounts.insert(slot.into(), Rc::new(move || {
+                    div().flex().items_center().gap(px(gap)).min_w(px(0.))
+                        .overflow_hidden()
+                        .children(views.iter().cloned().map(|view| {
+                            div().min_w(px(0.)).overflow_hidden().child(view)
+                        })).into_any_element()
+                }));
+            }
+        }
+        if let Some(publication) = self.builtins.pending.remove(id)
+            && publication.generation == generation
+        {
+            let natives = self.builtins.natives.clone();
+            let view = cx.new(|cx| SurfaceView::new_with_controls(
+                runtime.clone(), publication, tokens.clone(), controls.clone(), natives,
+                window, cx,
+            ));
+            self.builtins.views.insert(id.into(), view);
+        }
+        let view = self.builtins.views.get(id)?.clone();
+        let publication = &view.read(cx).publication;
+        if publication.generation != generation
+            || !publication.surface.nodes().values().any(|node| {
+                !node.text.is_empty()
+                    || node.props.get("attr").and_then(|attr| attr.get("symbol")).is_some()
+                    || node.props.get("id").and_then(Value::as_str).is_some_and(|id| mounts.contains_key(id))
+                    || matches!(node.r#type.as_str(), "img" | "path" | "canvas" | "frame" | "button")
+            })
+        {
+            return None;
+        }
+        view.update(cx, |v, cx| {
+            v.attach(window, cx);
+            v.bind_chrome_focus("status-workspace", workspace_focus.clone());
+            v.set_chrome_mounts(mounts, mount_stamp, cx);
+            if *v.tokens() != tokens || v.controls() != &controls {
+                v.retheme_with_controls(tokens, controls, cx);
+            }
+        });
+        if let Some(alert) = protected_alert {
+            let tokens = self.host.borrow().tokens.clone();
+            return Some(div().size_full().flex().items_center()
+                .child(div().flex_1().min_w(px(0.)).h_full().overflow_hidden().child(view))
+                .child(div().id("protected-status-recovery")
+                    .accessibility_id("shell.status.recovery")
+                    .role(Role::Button).aria_label(alert.clone()).tab_index(0)
+                    .flex_none().h(px(tokens.metrics.hit)).px(px(tokens.metrics.gap))
+                    .flex().items_center().rounded(px(tokens.metrics.control_radius))
+                    .text_size(px(tokens.typography.minimum)).text_color(rgb(tokens.colors.danger))
+                    .hover_style(|s| s.bg(rgb(tokens.colors.hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_offline_media(cx)))
+                    .child(alert))
+                .into_any_element());
+        }
+        Some(view.into_any_element())
     }
 
     pub fn builtin_panel(
@@ -3714,6 +3838,28 @@ impl Controller {
                 continue;
             }
             let result = match request.operation.as_str() {
+                "chrome.statusBar.action" if request.panel == "status-bar" => {
+                    match request.input["kind"].as_str() {
+                        Some("workspace") => {
+                            if let Ok(shell) = self.shell_entity() {
+                                let at = request.input["x"].as_f64().zip(request.input["y"].as_f64())
+                                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                    .and_then(|(x, y)| self.builtins.views.get("status-bar")
+                                        .map(|view| view.read(cx).window_point(x as f32, y as f32)))
+                                    .unwrap_or_else(|| window.mouse_position());
+                                shell.read(cx).status_workspace_menu(at);
+                            }
+                        }
+                        Some("offline") => self.show_offline_media(cx),
+                        Some("command") => {
+                            if let Some(command) = request.input["command"].as_str() {
+                                self.host.borrow().send_command(command, vec![]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(Value::Null)
+                }
                 "timeline.effect" | "viewer.action" => {
                     match request.input["kind"].as_str() {
                         Some("seek") => {

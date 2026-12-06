@@ -519,6 +519,8 @@ pub struct SurfaceView {
     build_painted: Cell<u64>,
     pub runtime: Arc<Builtins>,
     pub publication: Publication,
+    chrome_mounts: pm_shell::integration::ChromeMounts,
+    chrome_mount_stamp: Value,
     table: Arc<TokenTable>,
     pub(crate) prepared: Rc<Prepared>,
     window: AnyWindowHandle,
@@ -797,6 +799,8 @@ impl SurfaceView {
             build_painted: Cell::new(u64::MAX),
             runtime,
             publication,
+            chrome_mounts: Default::default(),
+            chrome_mount_stamp: Value::Null,
             table,
             prepared,
             window: (*window).window_handle(),
@@ -3381,6 +3385,34 @@ impl SurfaceView {
         });
         self.pending_ranges.insert(id, (request, task));
     }
+    /// Convert a point from the surface's event coordinates to window points.
+    pub(crate) fn window_point(&self, x: f32, y: f32) -> Point<Pixels> {
+        let origin = self.origin.get();
+        point(origin.x + px(x), origin.y + px(y))
+    }
+
+    /// Native editor components are mounted at authored chrome placeholders.
+    pub(crate) fn set_chrome_mounts(
+        &mut self,
+        mounts: pm_shell::integration::ChromeMounts,
+        stamp: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.chrome_mount_stamp != stamp;
+        self.chrome_mounts = mounts;
+        self.chrome_mount_stamp = stamp;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Chrome's workspace button participates in the shell's native focus loop.
+    pub(crate) fn bind_chrome_focus(&mut self, semantic: &str, focus: FocusHandle) {
+        if let Some(id) = self.prepared.semantics.get(semantic).copied() {
+            self.focus.insert(id, focus);
+        }
+    }
+
     /// Where an anchor node was last drawn (window points).
     pub fn anchor_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
         self.anchors.borrow().get(&id).copied()
@@ -5321,6 +5353,12 @@ impl SurfaceView {
         };
         if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
+        }
+        if let Some(semantic) = node.semantic.as_deref()
+            && self.prepared.semantics.get(semantic) == Some(&id)
+            && let Some(mount) = self.chrome_mounts.get(semantic)
+        {
+            return Err(mount());
         }
         if let Some(control) = self.controls.get(&id) {
             // A control whose node may shrink gives way (and truncates)
@@ -7453,10 +7491,15 @@ impl SurfaceView {
                     pm_shell::pill::turn_degrees(amount)
                 }
             });
+            let weight = if self.publication.panel == "status-bar" {
+                pm_shell::symbol::Weight::Medium
+            } else {
+                pm_shell::symbol::Weight::Regular
+            };
             let glyph = pm_shell::symbol::symbol_turned(
                 symbol,
                 node.symbol_size,
-                pm_shell::symbol::Weight::Regular,
+                weight,
                 ink,
                 degrees,
                 window,

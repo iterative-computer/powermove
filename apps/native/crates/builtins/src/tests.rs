@@ -345,6 +345,82 @@ fn effects_mounts_in_a_separate_v4_isolate() {
     assert!(panels.take_errors().is_empty());
 }
 #[test]
+fn status_bar_shell_facts_and_generation_health() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.update_status_bar(json!({
+        "state": "Shell state", "dimensions": "640×360", "offline": "2 files offline",
+        "workspace": "Editing", "visible": true,
+        "items": [{"id":"custom","side":"right","text":"Details","tone":"accent",
+                   "clickable":true,"command":"synthetic.status","icon":"info.circle"}]
+    }));
+    let generation = finish(panels.mount("status-bar").unwrap()).generation.number;
+    assert!(panels.status_bar_healthy(generation));
+    let texts = |p: &Publication| p.surface.nodes().values().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let initial = panels.take_publications().into_iter().find(|p| p.panel == "status-bar").unwrap();
+    assert!(texts(&initial).contains(&"Shell state".to_owned()));
+    let kit = pm_surface::kit::Panel::prepare(
+        initial.surface.clone(),
+        &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+        &Default::default(), None, false,
+    );
+    assert!(kit.diagnostics.is_empty(), "{:?}", kit.diagnostics);
+    for (id, kind) in [
+        ("status-workspace", "workspace"),
+        ("status-alert", "offline"),
+        ("status-item.right.custom.0", "command"),
+    ] {
+        let target = initial.surface.nodes().values()
+            .find(|node| node.props.get("id").and_then(Value::as_str) == Some(id)).unwrap().id;
+        finish(panels.event("status-bar", generation, initial.surface.revision(),
+            target, "click", EventDetail::default()).unwrap());
+        let request = panels.take_platform_requests().into_iter()
+            .find(|r| r.operation == "chrome.statusBar.action").unwrap();
+        assert_eq!(request.input["kind"], kind);
+        if kind == "command" {
+            assert_eq!(request.input["command"], "synthetic.status");
+        }
+        panels.platform_reply(request.id, Ok(Value::Null));
+    }
+    panels.update_status_bar(json!({"state":"Updated shell state","items":[],"visible":true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.take_publications().iter().any(|p| texts(p).contains(&"Updated shell state".to_owned())) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "status facts never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(panels.take_errors().is_empty());
+    panels.update_status_bar(json!({
+        "state":"Replaced by mount","items":[],"visible":true,
+        "leadingMount":{"mode":"replace","component":{"id":"custom"}},
+        "slots":["statusBar.center"]
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(publication) = panels.take_publications().into_iter().find(|p| {
+            p.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.leading"))
+        }) {
+            assert!(!texts(&publication).contains(&"Replaced by mount".to_owned()));
+            assert!(publication.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.center")));
+            break;
+        }
+        assert!(Instant::now() < deadline, "native mount placeholders never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("status-bar").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic failure")"#).unwrap());
+    assert!(!panels.status_bar_healthy(generation));
+    assert!(panels.take_errors().iter().any(|e| e.contains("synthetic failure")));
+    let restored = finish(panels.restore("status-bar").unwrap()).generation.number;
+    assert_ne!(restored, generation);
+    assert!(panels.status_bar_healthy(restored));
+    panels.retire("status-bar");
+    assert!(!panels.status_bar_healthy(restored));
+}
+
+#[test]
 fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
     let actor = actor();
     let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();

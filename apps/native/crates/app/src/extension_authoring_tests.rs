@@ -166,7 +166,7 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
     };
     settle(ticket.unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let surface = loop {
+    let publication = loop {
         let _ = panels.publish();
         if let Some(p) = panels
             .take_publications()
@@ -174,14 +174,179 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
             .rev()
             .find(|p| p.panel == panel)
         {
-            break p.surface;
+            break p;
         }
         assert!(Instant::now() < deadline, "{id} never drew {panel}");
         std::thread::sleep(Duration::from_millis(5));
     };
-    panels.close();
+    let surface = publication.surface.clone();
+    if panel == "status-bar" {
+        let panels = std::sync::Arc::new(panels);
+        capture_status_bar(panels.clone(), publication);
+        panels.close();
+    } else {
+        panels.close();
+    }
     actor.shutdown();
     (panel, surface)
+}
+
+/// Full shell rendering with real prepared V8 surfaces and the untouched native
+/// fallback, without taking focus from the desktop. The shell has no project
+/// attached; the same synthetic facts and workspace are used in each frame.
+fn capture_status_bar(runtime: std::sync::Arc<Builtins>, fork: pm_builtins::Publication) {
+    use crate::v4_view::{Natives, SurfaceView};
+    use gpui::{AnyElement, App, AppContext, Context, Entity, HeadlessAppContext, IntoElement, Window, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    use pm_shell::{integration::Integration, layout::Rect, view::Editor};
+    use std::{cell::{Cell, RefCell}, rc::Rc, sync::Arc};
+
+    struct ChromeProbe {
+        runtime: Arc<Builtins>,
+        publication: Option<pm_builtins::Publication>,
+        view: RefCell<Option<Entity<SurfaceView>>>,
+        tokens: Tokens,
+        state: Rc<RefCell<Value>>,
+        drew: Rc<Cell<bool>>,
+    }
+    impl Integration for ChromeProbe {
+        fn observe(&self, _: &mut Context<Editor>) {}
+        fn command(&self, _: &pm_shell::Command, _: &mut Window, _: &mut App) -> bool { false }
+        fn panel(&self, _: &str, _: Rect, _: &mut Window, _: &mut App) -> Option<AnyElement> { None }
+        fn project_id(&self, _: &App) -> Option<String> { None }
+        fn status(&self, _: &App) -> String { "Ready".into() }
+        fn status_trailing(&self, _: &App) -> String { "640×360 · 30 fps".into() }
+        fn drop_paths(&self, _: Vec<PathBuf>, _: &mut App) {}
+        fn status_bar_surface(&self, state: Value, _: Rect, focus: &gpui::FocusHandle, mounts: pm_shell::integration::ChromeMounts, window: &mut Window, cx: &mut App)
+            -> Option<AnyElement>
+        {
+            *self.state.borrow_mut() = state;
+            let publication = self.publication.clone()?;
+            let existing = self.view.borrow().clone();
+            let view = existing.unwrap_or_else(|| {
+                let view = cx.new(|cx| SurfaceView::new(
+                    self.runtime.clone(), publication, self.tokens.clone(),
+                    Natives::default(), window, cx,
+                ));
+                *self.view.borrow_mut() = Some(view.clone());
+                view
+            });
+            view.update(cx, |view, cx| {
+                view.bind_chrome_focus("status-workspace", focus.clone());
+                view.set_chrome_mounts(mounts, Value::Null, cx);
+            });
+            self.drew.set(true);
+            Some(view.into_any_element())
+        }
+    }
+
+    let dir = std::env::var_os("PM_PANEL_CAPTURE").map(PathBuf::from);
+    let capture = |scheme, publication: Option<pm_builtins::Publication>, name: &str| {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                .with_automatic_optical_sizing()),
+            Arc::new(()),
+            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        );
+        let tokens = Tokens::new(scheme, Accessibility { reduce_motion: true, ..Default::default() });
+        let state = Rc::new(RefCell::new(Value::Null));
+        let drew = Rc::new(Cell::new(false));
+        let expect_surface = publication.is_some();
+        let bridge = Rc::new(ChromeProbe {
+            runtime: runtime.clone(), publication, view: RefCell::new(None),
+            tokens: tokens.clone(), state: state.clone(), drew: drew.clone(),
+        });
+        let window = cx.open_window(size(px(1280.), px(720.)), |_, cx| {
+            cx.new(|cx| {
+                let mut editor = Editor::new(tokens, None, cx);
+                editor.integration = Some(bridge);
+                editor
+            })
+        }).unwrap();
+        cx.run_until_parked();
+        let screenshot = cx.capture_screenshot(window.into()).unwrap();
+        assert_eq!(drew.get(), expect_surface, "{name}: chrome region did not select the expected path");
+        if let Some(dir) = &dir {
+            fs::create_dir_all(dir).unwrap();
+            screenshot.save(dir.join(format!("status-bar-{name}.png"))).unwrap();
+        }
+        let result = state.borrow().clone();
+        (result, screenshot)
+    };
+    let (facts, before_light) = capture(Scheme::Light, None, "before-light");
+    let (_, before_dark) = capture(Scheme::Dark, None, "before-dark");
+    runtime.update_status_bar(facts);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let updated_fork = loop {
+        if let Some(publication) = runtime.take_publications().into_iter().find(|p| {
+            p.generation == fork.generation && p.surface.nodes().values().any(|n| n.text == "640×360 · 30 fps")
+        }) {
+            break publication;
+        }
+        assert!(Instant::now() < deadline, "the fork did not receive its live shell facts");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let (_, fork_light) = capture(Scheme::Light, Some(updated_fork.clone()), "fork-light");
+    let (_, fork_dark) = capture(Scheme::Dark, Some(updated_fork), "fork-dark");
+    settle(runtime.restore("status-bar").unwrap()).unwrap();
+    let default = runtime.take_publications().into_iter()
+        .find(|p| p.panel == "status-bar").unwrap();
+    let (_, after_light) = capture(Scheme::Light, Some(default.clone()), "after-light");
+    let (_, after_dark) = capture(Scheme::Dark, Some(default), "after-dark");
+    // The strip is exactly the bottom 24 points in the full-window capture.
+    let changed = |before: &image::RgbaImage, after: &image::RgbaImage| {
+        let height = before.height() * 24 / 720;
+        assert_eq!(before.dimensions(), after.dimensions());
+        (before.height() - height..before.height()).flat_map(|y| {
+            (0..before.width()).map(move |x| (x, y))
+        }).filter(|(x,y)| before.get_pixel(*x,*y) != after.get_pixel(*x,*y)).count()
+    };
+    for (scheme, before, after, fork) in [
+        ("light", &before_light, &after_light, &fork_light),
+        ("dark", &before_dark, &after_dark, &fork_dark),
+    ] {
+        assert!(changed(before, fork) > 0, "published fork must change the painted strip");
+        let pixels = changed(before, after);
+        println!("status bar {scheme}: {pixels} changed pixels (native vs default authored)");
+        if std::env::var_os("PM_STATUS_BAR_STRICT_PIXELS").is_some() {
+            assert_eq!(pixels, 0, "{scheme} status strip differs");
+        }
+    }
+}
+
+/// The status strip is a real replaceable builtin, not a docked clone.
+#[test]
+fn status_bar_fork_publishes_changed_text() {
+    use pm_mcp::{Automation, McpSession};
+    use std::sync::{Arc, Mutex};
+    let profile = scratch("status-bar-fork");
+    let live = profile.join("extensions");
+    let mut automation = Automation::new(profile.clone(), profile.join("exports")).unwrap();
+    automation.create_project(&json!({"name":"Synthetic"})).unwrap();
+    automation.extensions = Some(Arc::new(AppExtensions {
+        profile: profile.clone(),
+        roots: vec![live.clone()],
+    }));
+    let mut session = McpSession::new(Arc::new(Mutex::new(automation)));
+    let call = |session: &mut McpSession, name: &str, args: Value| -> Value {
+        let result = session.call(name, args);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    call(&mut session, "start_session",
+        json!({"prompt":"Customize status bar","includeExtensionStaging":true}));
+    let forked = call(&mut session, "fork_builtin_extension", json!({"id":"status-bar"}));
+    let source = PathBuf::from(forked["dir"].as_str().unwrap()).join("mount.tsx");
+    let text = fs::read_to_string(&source).unwrap();
+    assert!(text.contains("{state.state}"));
+    fs::write(&source, text.replace("{state.state}", "Custom status strip")).unwrap();
+    call(&mut session, "publish_extensions",
+        json!({"extensions":[{"id":"status-bar-fork","action":"created","summary":"Change status text"}]}));
+    let (panel, texts) = drawn(&live, "status-bar-fork");
+    assert_eq!(panel, "status-bar");
+    assert!(texts.contains(&"Custom status strip".to_owned()), "{texts:?}");
+    call(&mut session, "finish_session", json!({"commit":true}));
+    fs::remove_dir_all(profile).unwrap();
 }
 
 /// Item 4's agent flow, headless: through the MCP session an agent writes a

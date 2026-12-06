@@ -74,6 +74,7 @@ import { mount as agent } from "../panels/agent/mount";
 import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
+import { mount as statusBar } from "../panels/status-bar/mount";
 import { mount as easing } from "../panels/easing/mount";
 declare const runtime: { engine(operation: string, input?: Json): Json };
 const native = (operation: string, input: unknown = null): any =>
@@ -133,6 +134,7 @@ const MOUNTS: Record<string, Mount> = {
   export: exportPanel,
   color,
   easing,
+  "status-bar": statusBar,
 };
 let mounted: Mounted | undefined;
 let host: HostClient;
@@ -1028,9 +1030,14 @@ async function mountExtension(
   async publish(refresh = false) {
     for (const p of native("host.publications") as HostPublication[])
       host.publish(p);
-    mounted?.publish?.();
-    if (refresh) await mounted?.refresh?.();
-    await settle();
+    try {
+      mounted?.publish?.();
+      if (refresh) await mounted?.refresh?.();
+      await settle();
+    } catch (error) {
+      report(error);
+      throw error;
+    }
     return true;
   },
   async event(event: NativeEvent) {

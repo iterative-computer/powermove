@@ -351,6 +351,8 @@ struct Broker {
     drop_lookup: Mutex<Option<DropLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Value>,
+    status_bar: Mutex<Value>,
+    status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     platform_replies: Mutex<BTreeMap<u64, Value>>,
@@ -1611,6 +1613,8 @@ impl Builtins {
             drop_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(json!({})),
+            status_bar: Mutex::new(Value::Null),
+            status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
             platform_replies: Default::default(),
@@ -2520,6 +2524,29 @@ impl Builtins {
             "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()", destination
         ))
     }
+    /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
+    pub fn update_status_bar(&self, state: Value) {
+        {
+            let mut previous = self.broker.status_bar.shared();
+            if *previous == state {
+                return;
+            }
+            *previous = state;
+        }
+        if let Some(realm) = self.realms.shared().get("status-bar").cloned() {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    pub fn status_bar_is_forked(&self) -> bool {
+        self.forks.shared().contains_key("status-bar")
+    }
+
+    pub fn status_bar_healthy(&self, generation: u64) -> bool {
+        self.is_panel_generation("status-bar", generation)
+            && *self.broker.status_bar_failed.shared() != Some(generation)
+    }
+
     /// A disk inventory prepared by the app worker for this Export sheet.
     pub fn set_export_extensions(&self, extensions: Value) {
         if let Some(entry) = self.broker.entry("export") {
@@ -4030,7 +4057,13 @@ impl EngineProxy for Broker {
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
+            "chrome.statusBar" if panel == "status-bar" => {
+                Ok(self.status_bar.shared().clone())
+            }
             "report" => {
+                if panel == "status-bar" {
+                    *self.status_bar_failed.shared() = Some(generation.number);
+                }
                 self.report(format!("{panel}: {input}"));
                 Ok(Value::Null)
             }
