@@ -761,7 +761,7 @@ declare namespace pm {
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean }): Promise<JsonObject>;
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[] | null; showColumnHeaders?: boolean; clipColors?: Record<string, Color> | null; clipColorMode?: "type" | "label" | null; timecodeSize?: number }): Promise<JsonObject>;
     }
   }
 
@@ -932,6 +932,7 @@ interface CompositionPatch { name?: string; width?: number; height?: number; fps
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
 /** One layer as the timeline shows it. Times are composition seconds. */
 interface Layer {
+  labelColor?: LabelColor | null;
   id: LayerId;
   /** Stack position, 0 is the top. */
   index: number;
@@ -1011,7 +1012,8 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
   fit?: FrameFit }
 /** Layer ▸ Transform: "frame" scales the picture (what shows of it, uniformly, flips kept) so all of it is in the frame, "fill" so it covers the frame, "centre" keeps its size; each centres it. Scale and position change, keyed at the playhead when animated; rotation and anchor stay. "none" does nothing. */
 type FrameFit = "frame" | "fill" | "centre" | "none";
-interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+type LabelColor = "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray" | `#${string}`;
+interface LayerPatch { labelColor?: LabelColor | null; name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
   /** Place the picture in the composition frame: a 720×1280 clip in a 1920×1080 frame is 607.5×1080 with "frame", 1920×3413 with "fill", centred either way. */
   fit?: FrameFit;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
@@ -1749,7 +1751,7 @@ type Command = HandEditOption & (
   | { type: "set_easing"; keyframes: readonly KeyframeId[]; curve: Ease }
   | { type: "set_expression"; target: LayerId; path: PropertyPath | EffectParamPath; expression: string | null }
   | { type: "set_content"; target: LayerId; patch: { [key: string]: Json } }
-  | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
+  | { type: "set_layer"; target: LayerId; patch: { labelColor?: LabelColor | null; name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
   | { type: "set_composition"; patch: CompositionPatch }
   | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
   | { type: "delete_layers"; targets: readonly LayerId[] }

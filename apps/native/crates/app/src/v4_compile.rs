@@ -528,8 +528,33 @@ impl Prepared {
         let mut semantics = HashMap::new();
         let mut anchors = vec![];
         let mut has_keydown = false;
+        let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
+        let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
+        let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            let view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
+            let mut view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
+            if panel_name == "timeline" {
+                if let Some(meta) = node.props.get("metadata") {
+                    if let Some(id) = meta["timelineLayer"].as_str() {
+                        let style = clip_styles.get(id);
+                        let fill = style.and_then(|s| s.fill).or_else(||
+                            meta["storedLabelColor"].as_str().and_then(|color| pm_panel_timeline::render::label_color(color, &table.tokens)));
+                        if let Some(fill) = fill { view.style = view.style.bg(rgb(fill)); }
+                        if meta["recipe"] == "kind-badge" {
+                            if let Some(ink) = style.and_then(|s| s.text_color) { view.style = view.style.text_color(rgb(ink)); }
+                            if let Some(badge) = style.and_then(|s| s.badge.as_ref()) {
+                                view.symbol = Some(badge.clone().into());
+                            }
+                        }
+                    }
+                }
+                if view.semantic.as_deref() == Some("timeline:time") {
+                    if let Some(size) = timecode_style.size { view.style = view.style.text_size(px(size)); }
+                    if let Some(weight) = timecode_style.weight { view.style = view.style.font_weight(FontWeight(weight)); }
+                    if let Some(color) = timecode_style.color { view.style = view.style.text_color(rgb(color)); }
+                    if let Some(background) = timecode_style.background { view.style = view.style.bg(rgb(background)); }
+                }
+            }
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }

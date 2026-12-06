@@ -98,6 +98,8 @@ pub struct LayerPatch {
     pub matte_source: Option<Option<String>>,
     /// Label color.
     pub color: Option<String>,
+    /// Optional user-assigned timeline label; Some(None) restores the type colour.
+    pub label_color: Option<Option<String>>,
     /// Timeline disclosure (`collapsed`).
     pub collapsed: Option<bool>,
     /// What a sounding layer carries (`audioRole`): one of [`AUDIO_ROLES`];
@@ -1076,6 +1078,14 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
     }
     if let Some(color) = &p.color {
         cx.set(at("color"), values::s(color))?;
+    }
+    if let Some(label) = &p.label_color {
+        if let Some(label) = label {
+            if !valid_label_color(label) {
+                return Err(CommandError::Invalid("labelColor must be a label name or #rrggbb".into()));
+            }
+        }
+        cx.set(at("labelColor"), label.as_ref().map_or(Value::Null, |s| values::s(s)))?;
     }
     if let Some(c) = p.collapsed {
         cx.set(at("collapsed"), Value::Bool(c))?;
@@ -2171,6 +2181,12 @@ fn restack(cx: &mut Cx<'_>, layer_ids: &[String], to: Restack) -> Result<(), Com
     write_layers(cx, comp.as_deref(), layers)
 }
 
+/// The eight named labels or a literal six-digit sRGB colour.
+pub fn valid_label_color(s: &str) -> bool {
+    matches!(s, "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray")
+        || s.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn patch_label(p: &LayerPatch) -> &'static str {
     let fields = [
         p.name.is_some(),
@@ -2185,6 +2201,7 @@ fn patch_label(p: &LayerPatch) -> &'static str {
         p.parent.is_some(),
         p.matte_source.is_some(),
         p.color.is_some(),
+        p.label_color.is_some(),
         p.collapsed.is_some(),
         p.audio_role.is_some(),
         p.three_d.is_some(),
@@ -2232,6 +2249,7 @@ fn patch_label(p: &LayerPatch) -> &'static str {
             ..
         } => "Set Track Matte",
         LayerPatch { color: Some(_), .. } => "Change Label Color",
+        LayerPatch { label_color: Some(_), .. } => "Change Label Color",
         LayerPatch {
             collapsed: Some(_), ..
         } => "Toggle Layer",

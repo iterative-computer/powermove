@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
 import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Intent,
+  ClipStyle,
+  TimecodeStyle,
   LayerRow,
   Mode,
   Modifiers,
@@ -573,7 +575,7 @@ function ColumnHeaderStrip({ columns }: { columns: string[] }) {
       case "blendMode": return { text: "Mode", width: 54 };
       case "inOut": return { text: "In/Out", width: 74 };
       case "duration": return { text: "Dur", width: 42 };
-      case "label": return { text: "", width: 16 };
+      case "label": return { text: "", width: t("metrics.sync_badge") };
       default: return { text: col.slice(0, 3), width: t("metrics.hit") };
     }
   };
@@ -781,6 +783,8 @@ function Layer({
             attr={{ symbol: row.layerKind ? kindSymbol(row.layerKind) : null }}
             metadata={{
               recipe: "kind-badge",
+              timelineLayer: row.layer,
+              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : null,
               designTodo: row.layerKind ? null : "native-schema-kind",
             }}
             style={{
@@ -860,20 +864,27 @@ function Layer({
                   return (
                     <div
                       key="label"
-                      role="presentation"
+                      id={`timeline:label:${row.id}`}
+                      role="button"
+                      title="Cycle label colour (eight colours, then automatic)"
+                      label={`Label colour: ${row.storedLabelColor ?? "automatic"}`}
+                      aria-disabled={row.locked}
+                      tabIndex={-1}
+                      onClick={row.locked ? undefined : action(send, { type: "switch", id: row.id, name: "labelColor" })}
                       style={{
                         ...line,
                         justifyContent: "center",
-                        width: 16,
-                        minWidth: 16,
+                        width: t("metrics.sync_badge"),
+                        minWidth: t("metrics.sync_badge"),
                         flexShrink: 0,
                       }}
                     >
                       <div
+                        metadata={{ timelineLayer: row.layer, timelineLabelSwatch: true, storedLabelColor: row.storedLabelColor ?? null }}
                         style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: 2,
+                          width: t("space.md"),
+                          height: t("space.md"),
+                          borderRadius: t("metrics.list_gap"),
                           background: t(
                             row.labelColor
                               ? `colors.labels.${row.labelColor}`
@@ -1640,6 +1651,10 @@ const TimelineRow = memo(
 /** Provisional kit-only surface. Missing timeline recipes are explicit, neutral
  * placeholders, never substitute CSS/canvas implementations or new product UI.
  */
+/** Fork this function to describe the native strips. Evaluated on model changes. */
+export function clipStylesForModel(_frame: TimelineFrame): Record<string, ClipStyle> { return {}; }
+export function timecodeStyleForModel(_frame: TimelineFrame): TimecodeStyle { return {}; }
+
 export function TimelinePanel({
   frame: f,
   send,
@@ -1647,6 +1662,8 @@ export function TimelinePanel({
   frame: TimelineFrame;
   send: Send;
 }) {
+  const clipStyles = useMemo(() => clipStylesForModel(f), [f.document, f.composition, f.revision]);
+  const timecodeStyle = useMemo(() => timecodeStyleForModel(f), [f.document, f.composition, f.revision]);
   return (
     <div
       id="timeline"
@@ -1657,6 +1674,8 @@ export function TimelinePanel({
         ...(f.composition !== undefined ? { composition: f.composition } : {}),
         revision: f.revision,
         feedback: f.feedback,
+        clipStyles,
+        timecodeStyle,
       }}
       style={{
         background: t("colors.panel"),

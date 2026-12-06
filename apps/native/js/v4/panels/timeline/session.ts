@@ -57,12 +57,22 @@ export class TimelineSession {
     return result;
   }
   private async read(): Promise<void> {
+    const previous = this.current;
     const frame = checkFrame(
-      await this.model.inspect(this.window),
+      await this.model.inspect({
+        ...this.window,
+        ...(previous?.layers ? { knownLayers: {
+          document: previous.document, composition: previous.composition ?? null,
+          revision: previous.revision,
+        } } : {}),
+      }),
       this.window,
     );
     if (!this.accepting) return;
     const next = new Set<string>();
+    if (!frame.layers && previous?.document === frame.document &&
+        previous?.composition === frame.composition && previous?.revision === frame.revision)
+      frame.layers = previous.layers;
     for (const row of frame.window.rows) {
       if (row.kind !== "property") continue;
       for (const number of [

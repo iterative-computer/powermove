@@ -486,6 +486,9 @@ pub struct Host {
     pub(crate) controls: pm_design::ControlStyleRegistry,
     /// Cached copy of `Editor::chrome.timeline` synced from the shell.
     pub(crate) timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
+    pub(crate) clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
+    pub(crate) timecode_style: pm_panel_timeline::render::TimecodeStyle,
+    pub(crate) timeline_style_scope: Option<(u64, Option<String>)>,
     /// Cached copy of `Editor::interface_mods_fact()` synced from the shell for Settings.
     pub(crate) interface_mods: Value,
     /// Cached copy of `Editor::hidden_panel_headers()` synced from the shell so render-time
@@ -2165,6 +2168,26 @@ impl Controller {
                 continue;
             }
             effect_controls_changed |= matches!(p.panel.as_str(),"layer-effects"|"inspector");
+            if p.panel == "timeline" && runtime.is_panel_generation("timeline", p.generation) {
+                let meta = timeline_style_metadata(&p.surface);
+                let styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
+                let timecode = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
+                let scope = meta["document"].as_str().and_then(|s| s.parse::<u64>().ok())
+                    .map(|doc| (doc, meta["composition"].as_str().map(str::to_owned)));
+                if *self.builtins.clip_styles != styles || self.builtins.timeline_style_scope != scope {
+                    self.builtins.clip_styles = Arc::new(styles);
+                    self.builtins.timeline_style_scope = scope;
+                    if let Some(timeline) = &self.builtins.timeline {
+                        let styles = self.builtins.clip_styles.clone();
+                        let scope = self.builtins.timeline_style_scope.clone();
+                        timeline.update(cx, |t, cx| t.set_clip_styles(styles, scope, cx));
+                    }
+                }
+                if self.builtins.timecode_style != timecode {
+                    self.builtins.timecode_style = timecode;
+                    if let Some(wake) = &self.playback_wake { let _ = wake.try_send(()); }
+                }
+            }
             if p.panel.ends_with(pm_builtins::VIEWER_OVERLAY) {
                 if let Some(overlays) = &self.builtins.overlays {
                     let runtime = runtime.clone();
@@ -2387,6 +2410,14 @@ impl Controller {
                 t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
             }
         }
+        if id == "timeline"
+            && self.published.as_ref().is_some_and(|p| self.builtins.timeline_style_scope.as_ref()
+                .is_some_and(|(doc, _)| *doc == p.snapshot.doc_id))
+            && let Some(size) = self.builtins.timecode_style.size
+        {
+            t.typography.timecode = size;
+            t.metrics.ruler = t.metrics.ruler.max((size * t.typography.dense_leading).ceil());
+        }
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
                 &self.builtins.controls,
@@ -2468,6 +2499,8 @@ impl Controller {
                     self.builtins.timeline_tokens = Some(t.clone());
                     timeline.update(cx, |timeline, cx| {
                         timeline.set_tokens(t.clone(), cx);
+                        timeline.set_clip_styles(self.builtins.clip_styles.clone(),
+                            self.builtins.timeline_style_scope.clone(), cx);
                         timeline.set_control_styles(controls.clone(), cx);
                         if restored {
                             timeline.published(cx);
@@ -7595,6 +7628,12 @@ fn painter_answer(text: &str) -> Option<Value> {
     }
 }
 
+/// Read the timeline root's appearance description from its published surface.
+pub(crate) fn timeline_style_metadata(surface: &pm_surface::Surface) -> &Value {
+    surface.nodes().values().find(|n| n.props.get("id").and_then(Value::as_str) == Some("timeline"))
+        .and_then(|n| n.props.get("metadata")).unwrap_or(&Value::Null)
+}
+
 /// The timeline chrome (`workspace.chrome.timeline`, which v1–3 extensions
 /// set through `workspace.mutate`, with v4 `timeline.chrome` contributions
 /// shown over it by `Builtins::timeline_published`) as the timeline's
@@ -7646,7 +7685,7 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     }
     // Clip bars take their fill from the label swatch of their layer kind;
     // `clipColors` recolours a kind's swatch in the timeline's own tokens.
-    if let Some(map) = chrome["clipColors"].as_object() {
+    if chrome["clipColorMode"] != "label" && let Some(map) = chrome["clipColors"].as_object() {
         for (kind, colour) in map {
             let Some(rgb) = colour
                 .as_str()

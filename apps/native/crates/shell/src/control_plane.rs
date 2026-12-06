@@ -566,6 +566,8 @@ pub struct TimelineChromeOverride {
     /// share gray.
     #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
     pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]
+    pub clip_color_mode: Option<String>,
     /// The timeline's current-time readout size in points.
     #[serde(default, alias = "timecodeSize", skip_serializing_if = "Option::is_none")]
     pub timecode_size: Option<f64>,
@@ -769,6 +771,12 @@ impl TimelineChromeOverride {
         {
             self.clip_colors = colours;
         }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode")) {
+            if val.is_null() { self.clip_color_mode = None; }
+            else if let Some(mode @ ("type" | "label")) = val.as_str() {
+                self.clip_color_mode = Some(mode.to_owned());
+            }
+        }
         if let Some(n) = num("timecodeSize", "timecode_size", 9.0, 48.0) {
             self.timecode_size = Some(n);
         }
@@ -782,6 +790,11 @@ impl TimelineChromeOverride {
         }
         if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors")) {
             clip_colors(val)?;
+        }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode"))
+            && !val.is_null() && !matches!(val.as_str(), Some("type" | "label"))
+        {
+            return Err("clipColorMode must be type or label".into());
         }
         self.apply_patch(p);
         Ok(())
@@ -812,6 +825,7 @@ impl TimelineChromeOverride {
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
             "clipColors": self.clip_colors,
+            "clipColorMode": self.clip_color_mode.as_deref().unwrap_or("type"),
             "timecodeSize": self.timecode_size,
         })
     }
@@ -3039,6 +3053,13 @@ mod timeline_chrome_checks {
         let out = tl.to_camel_json();
         assert_eq!(out["clipColors"], json!({"text":"#a0a0ff","video":"#2f6fb0"}));
         assert_eq!(out["timecodeSize"], json!(22.0));
+        assert_eq!(out["clipColorMode"], json!("type"));
+        tl.apply_checked(&json!({"clipColorMode":"label"})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        assert!(tl.apply_checked(&json!({"clipColorMode":"other"})).is_err());
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        tl.apply_checked(&json!({"clipColorMode":null})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "type");
         assert!(tl.apply_checked(&json!({"clipColors":{"text":"blue"}})).is_err());
         assert!(tl.apply_checked(&json!({"clipColors":{"bogus":"#ffffff"}})).is_err());
     }

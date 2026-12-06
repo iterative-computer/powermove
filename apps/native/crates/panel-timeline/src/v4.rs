@@ -348,6 +348,7 @@ pub async fn dispatch(
                 "mute" | "audio" => client.model.mute(&id, context.time)?,
                 "motionBlur" => client.model.toggle_motion_blur(&id, context.time)?,
                 "blendMode" => client.model.cycle_blend_mode(&id, context.time)?,
+                "labelColor" => client.model.cycle_label_color(&id)?,
                 _ => return Err(Error::InvalidIntent("switch")),
             }
         }
@@ -749,6 +750,8 @@ pub fn project_window(
                         "layer": id,
                         "layerKind": crate::render::display_kind(&layer.kind, definition),
                         "labelColor": crate::render::Label::for_layer(&layer.kind, definition).name(),
+                        "storedLabelColor": layer.label_color,
+                        "labelColorMode": model.chrome.label_color_mode,
                         "index": model.index.layer_ordinal(id).map(|n| n + 1),
                         "label": layer.name.to_string_lossy(),
                         "selected": selected.contains(id),

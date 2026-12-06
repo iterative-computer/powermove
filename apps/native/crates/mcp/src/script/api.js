@@ -160,6 +160,7 @@
       id: s.id, index: s.index, name: s.name ?? "", type: s.type, start: s.from, end: s.end, duration: s.duration,
       group: s.group ?? null, parent: s.parent ?? null, locked: !!s.locked, visible: s.visible !== false, solo: !!s.solo,
     };
+    if (s.labelColor !== undefined) l.labelColor = s.labelColor;
     if (s.assetId !== undefined) {
       l.asset = s.assetId;
       // A clip always says where in its media it plays (w238: agents'

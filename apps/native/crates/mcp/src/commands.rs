@@ -154,6 +154,7 @@ pub fn layer_patch(v: &Value, time: f64) -> Result<LayerPatch> {
         "parent",
         "matteSource",
         "color",
+        "labelColor",
         "collapsed",
         "audioRole",
         "threeD",
@@ -192,6 +193,14 @@ pub fn layer_patch(v: &Value, time: f64) -> Result<LayerPatch> {
         }),
         matte_source: v.get("matteSource").map(|p| p.as_str().map(str::to_owned)),
         color: text(v, "color"),
+        label_color: match v.get("labelColor") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_str()
+                .filter(|s| pm_kernel::commands::layers::valid_label_color(s))
+                .ok_or_else(|| Error::invalid("labelColor must be a label name or #rrggbb"))?
+                .to_owned())),
+        },
         collapsed: v["collapsed"].as_bool(),
         audio_role: v.get("audioRole").map(|r| r.as_str().map(str::to_owned)),
         three_d: v["threeD"].as_bool(),
@@ -2284,6 +2293,16 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn label_color_patch_validates_names_hex_and_reset() {
+        assert_eq!(super::layer_patch(&json!({"labelColor":"teal"}), 0.).unwrap().label_color,
+            Some(Some("teal".into())));
+        assert_eq!(super::layer_patch(&json!({"labelColor":"#12AB34"}), 0.).unwrap().label_color,
+            Some(Some("#12AB34".into())));
+        assert_eq!(super::layer_patch(&json!({"labelColor":null}), 0.).unwrap().label_color, Some(None));
+        assert!(super::layer_patch(&json!({"labelColor":"rgb(1,2,3)"}), 0.).is_err());
+    }
 
     /// Planning on the published snapshot gives what planning on the whole
     /// project's JSON gave: names, indexes and $selection resolve the same

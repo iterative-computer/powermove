@@ -135,6 +135,10 @@ const PROJECT: &str = r##"{"id":"synthetic","name":"Synthetic Film","compId":"c"
 /// The live extension's panel as a window would draw it: compiled from the
 /// user folder and mounted on a real kernel, in place of a built-in for a fork.
 fn drawn(live: &Path, id: &str) -> (String, Vec<String>) {
+    let (panel, surface) = drawn_surface(live, id);
+    (panel, surface.nodes().values().map(|n| n.text.clone()).collect())
+}
+fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::Surface>) {
     let raw: Value =
         serde_json::from_slice(&fs::read(live.join(id).join("manifest.json")).unwrap()).unwrap();
     let parsed = manifest::parse(&raw).unwrap();
@@ -162,7 +166,7 @@ fn drawn(live: &Path, id: &str) -> (String, Vec<String>) {
     };
     settle(ticket.unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let texts = loop {
+    let surface = loop {
         let _ = panels.publish();
         if let Some(p) = panels
             .take_publications()
@@ -170,19 +174,14 @@ fn drawn(live: &Path, id: &str) -> (String, Vec<String>) {
             .rev()
             .find(|p| p.panel == panel)
         {
-            break p
-                .surface
-                .nodes()
-                .values()
-                .map(|n| n.text.clone())
-                .collect::<Vec<_>>();
+            break p.surface;
         }
         assert!(Instant::now() < deadline, "{id} never drew {panel}");
         std::thread::sleep(Duration::from_millis(5));
     };
     panels.close();
     actor.shutdown();
-    (panel, texts)
+    (panel, surface)
 }
 
 /// Item 4's agent flow, headless: through the MCP session an agent writes a
@@ -486,4 +485,43 @@ fn words_file_new_menu_offers_extension_creation() {
             .iter()
             .any(|item| item.label == "Extension…" && item.command == "newExtension")
     );
+}
+
+#[test]
+fn forked_timeline_styles_reach_native_clip_paint() {
+    use pm_panel_timeline::render::*;
+    use pm_panel_timeline::{Key, Layer, RowId, TimelineIndex, TimelineModel};
+    struct Presenter;
+    impl ModelPresenter for Presenter {
+        fn accessibility_label(&self, _: &RowId) -> String { "Shape".into() }
+        fn layer_label(&self, _: &Layer) -> Label { Label::Red }
+        fn media(&self, _: &Layer) -> Media { Media::Ready }
+        fn interpolation(&self, _: &Key) -> Interpolation { Interpolation::Linear }
+    }
+    let profile = scratch("pm-clip-style-fork");
+    let host = AppExtensions::new(profile.clone());
+    let stage = profile.join("stage");
+    let forked = fork(&host, "timeline", None, &stage).unwrap();
+    let path = PathBuf::from(forked["dir"].as_str().unwrap()).join("panel.tsx");
+    let source = fs::read_to_string(&path).unwrap();
+    let old = "Record<string, ClipStyle> { return {}; }";
+    assert!(source.contains(old));
+    fs::write(&path, source.replace(old, "Record<string, ClipStyle> { return {a: {fill: '#4422cc', fillMode: 'exact'}}; }")
+        .replace("TimecodeStyle { return {}; }", "TimecodeStyle { return {color: '#3399ff', size: 24, weight: 700}; }")).unwrap();
+    let (_, surface) = drawn_surface(&stage, "timeline-fork");
+    let meta = crate::builtins::timeline_style_metadata(&surface);
+    let styles = read_clip_styles(&meta["clipStyles"]);
+    assert_eq!(styles["a"].fill, Some(0x4422cc));
+    assert_eq!(TimecodeStyle::read(&meta["timecodeStyle"]).size, Some(24.));
+    let store = pm_kernel::DocumentStore::new_untitled(pm_model::json::parse(PROJECT).unwrap());
+    let mut model = TimelineModel::default();
+    model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    model.rebuild_rows();
+    let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let mut scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
+    scene.set_clip_appearance(styles.into(), false);
+    let frame = scene.prepare(Viewport {width: 1200., height: 400., scroll_y: 0., scroll_time: 0., pps: 100., layer_column: 300.}, &t).unwrap();
+    let op = frame.ops.iter().find(|op| op.id == "clip:a").unwrap();
+    assert_eq!(op.detail["top"], 0x4422cc);
+    fs::remove_dir_all(profile).unwrap();
 }

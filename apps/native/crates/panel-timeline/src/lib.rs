@@ -139,6 +139,7 @@ pub struct TimelineChrome {
     pub toolbar_density: ToolbarDensity,
     pub columns: Option<Vec<String>>,
     pub show_column_headers: bool,
+    pub label_color_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,6 +173,7 @@ impl TimelineChrome {
             toolbar_density,
             columns,
             show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
+            label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
         }
     }
 }

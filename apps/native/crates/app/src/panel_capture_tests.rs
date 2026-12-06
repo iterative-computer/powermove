@@ -112,7 +112,7 @@ fn capture_builtin_panels() {
         }
         for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
             objc2::rc::autoreleasepool(|_| {
-                let tokens = Tokens::new(scheme, Accessibility::default());
+                let mut tokens = Tokens::new(scheme, Accessibility::default());
                 let r = if let Ok(path) = std::env::var("PM_PANEL_CAPTURE_PROJECT") {
                     if std::path::Path::new(&path)
                         .extension()
@@ -130,6 +130,13 @@ fn capture_builtin_panels() {
                 } else {
                     rig(panel, 8)
                 };
+                if panel == "timeline" && std::env::var_os("PM_TIMELINE_CAPTURE_LABEL_MODE").is_some() {
+                    let next = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipColorMode":"label","columns":["label","visibility","solo","lock","shy","parent"]}}}"#).unwrap();
+                    r.kernel.call(PROJECT, pm_kernel::Request::new(
+                        pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: false }
+                    )).wait().unwrap().unwrap();
+                    for (_, ticket) in r.runtime.publish() { wait_export_publication(ticket.unwrap()); }
+                }
                 let capture_time = apply_capture_selection(&r);
                 if panel == "timeline" && let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_EXPAND") {
                     let ticket = r.runtime.timeline_action(serde_json::json!({"type":"disclosure", "id":pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer)), "open":true})).unwrap();
@@ -252,6 +259,17 @@ fn capture_builtin_panels() {
                         serde_json::json!({"type": "mode", "mode": mode}),
                     ).unwrap());
                 }
+                if capture_timeline && let Ok(folder) = std::env::var("PM_TIMELINE_CAPTURE_FORK") {
+                    let folder = std::path::PathBuf::from(folder);
+                    let manifest: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+                    let runner = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+                    let graph = runner.compile(&folder, manifest["entry"].as_str().unwrap(), 4).unwrap().to_json();
+                    drop(runner);
+                    // Drop the old generation before drawing the replacement.
+                    r.runtime.take_publications();
+                    wait_export_publication(r.runtime.replace("timeline", "capture-timeline-fork", &graph).unwrap());
+                }
                 let mut first = publication(&r);
                 let hovered_job = match export_view.as_deref() {
                     Some("rendering") => Some("queue.job.3"),
@@ -307,6 +325,16 @@ fn capture_builtin_panels() {
                         node.props.get("resource").and_then(serde_json::Value::as_str) == Some(preview_key)
                     }), "the Export sheet must publish the last encoded frame");
                 }
+                let appearance = pm_panel_timeline::render::TimecodeStyle::read(
+                    &crate::builtins::timeline_style_metadata(&first.surface)["timecodeStyle"]);
+                let meta = crate::builtins::timeline_style_metadata(&first.surface);
+                let styles = Arc::new(pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]));
+                let scope = meta["document"].as_str().and_then(|s| s.parse::<u64>().ok())
+                    .map(|doc| (doc, meta["composition"].as_str().map(str::to_owned)));
+                if capture_timeline && let Some(size) = appearance.size {
+                    tokens.typography.timecode = size;
+                    tokens.metrics.ruler = tokens.metrics.ruler.max((size * tokens.typography.dense_leading).ceil());
+                }
                 let runtime = r.runtime.clone();
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(
@@ -340,6 +368,7 @@ fn capture_builtin_panels() {
                                 Default::default(),
                                 cx,
                             ));
+                            timeline.update(cx, |t, cx| t.set_clip_styles(styles.clone(), scope.clone(), cx));
                             natives.views.borrow_mut().insert("timeline".into(), timeline.into());
                         }
                         let view = cx.new(|cx| {
@@ -365,7 +394,11 @@ fn capture_builtin_panels() {
                 if capture_timeline {
                     // The live AppKit layer has no window in this harness.
                     // Paint its first-frame text at the same origin.
-                    let slot = crate::playback::timecode_slot(&timeline_tokens);
+                    let weight = appearance.weight.unwrap_or(500.);
+                    let slot = crate::playback::styled_timecode_slot(&timeline_tokens, timeline_tokens.typography.timecode, weight);
+                    let mut clock_tokens = timeline_tokens.clone();
+                    clock_tokens.colors.text = appearance.color.unwrap_or(clock_tokens.colors.text);
+                    clock_tokens.typography.medium_weight = weight;
                     let fps = crate::session::published_rate(
                         &r.kernel.published(PROJECT).unwrap(),
                     ).to_f64();
@@ -376,7 +409,7 @@ fn capture_builtin_panels() {
                         frame.timecode = Some((
                             bounds.left(),
                             bounds.center().y - px(timeline_tokens.metrics.ruler / 2.),
-                            timeline_tokens,
+                            clock_tokens,
                             crate::captions_panel::timecode(capture_time, fps),
                         ));
                         cx.notify();
@@ -859,7 +892,7 @@ impl gpui::Render for Frame {
                     .h(px(tokens.metrics.ruler)).flex().items_center()
                     .text_color(gpui::rgb(tokens.colors.text))
                     .text_size(px(tokens.typography.timecode))
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui::FontWeight(tokens.typography.medium_weight))
                     .child(timecode.clone())
             }))
     }

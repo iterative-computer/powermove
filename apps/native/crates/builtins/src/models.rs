@@ -376,6 +376,16 @@ impl Backend {
         let mut frame = pm_panel_timeline::v4::project_window(timeline, first, visible)
             .map_err(|e| e.to_string())?;
         frame["composition"] = json!(timeline.index.comp_id);
+        // Send the immutable layer descriptors once per document revision,
+        // rather than serializing the full timeline on every row-window change.
+        let known = &request["knownLayers"];
+        if known["document"] != frame["document"] || known["composition"] != frame["composition"]
+            || known["revision"] != frame["revision"] {
+            frame["layers"] = json!(timeline.index.layers.iter().map(|layer| json!({
+                "id": layer.id, "kind": layer.kind, "name": layer.name.to_string_lossy(),
+                "labelColor": layer.label_color,
+            })).collect::<Vec<_>>());
+        }
         let fps = timeline.index.fps;
         let numbers = layer_numbers(&p);
         let mut display = vec![];

@@ -612,6 +612,8 @@ pub struct TimelineSurface {
     project: String,
     tokens: Tokens,
     controls: ControlStyleRegistry,
+    clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
+    clip_style_scope: Option<(u64, Option<String>)>,
     delegate: Rc<dyn Delegate>,
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
@@ -882,6 +884,8 @@ impl TimelineSurface {
             project: project.clone(),
             tokens: tokens.clone(),
             controls,
+            clip_styles: Default::default(),
+            clip_style_scope: None,
             delegate,
             outline,
             client: None,
@@ -1254,6 +1258,20 @@ impl TimelineSurface {
         if fitted { self.fit_time(cx); } else { self.changed(false, cx); }
     }
 
+    pub(crate) fn set_clip_styles(&mut self, styles: Arc<pm_panel_timeline::render::ClipStyles>,
+        scope: Option<(u64, Option<String>)>, cx: &mut Context<Self>) {
+        if (Arc::ptr_eq(&self.clip_styles, &styles) || *self.clip_styles == *styles) && self.clip_style_scope == scope { return; }
+        self.clip_styles = styles;
+        self.clip_style_scope = scope;
+        if let Some(scene) = &self.scene {
+            let next = self.with_focus(scene.clone());
+            self.outline.set_scene(Some(next.clone()));
+            self.scene = Some(next);
+        }
+        self.rows = None;
+        self.frame = None;
+        cx.notify();
+    }
     pub(crate) fn set_control_styles(
         &mut self,
         controls: ControlStyleRegistry,
@@ -6723,6 +6741,11 @@ impl TimelineSurface {
     fn with_focus(&self, scene: Arc<Scene>) -> Arc<Scene> {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
+        let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
+            *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
+            self.clip_styles.clone()
+        } else { Default::default() };
+        next.set_clip_appearance(styles, self.model.chrome.label_color_mode);
         next.select_transition(
             self.transition_selected
                 .as_ref()
@@ -10219,6 +10242,14 @@ fn paint_with_controls(
         .clip
         .map(|c| Bounds::new(at(c.x, c.y), size(px(c.width as f32), px(c.height as f32))));
     let draw = |window: &mut Window, cx: &mut App| match op.shape {
+        "symbol" => {
+            if let Some(name) = op.detail["symbol"].as_str()
+                && let Some(image) = pm_shell::symbol::rasterize(name, b.width as f32,
+                    pm_shell::symbol::Weight::Regular, op.color, window.scale_factor())
+            {
+                let _ = window.paint_image(area, area, Corners::default(), 0., image, 0, false);
+            }
+        }
         "vector-live" => {
             let period = op.detail["period"].as_f64().unwrap_or(1.).max(1.);
             let phase = op.detail["phase"].as_f64().unwrap_or_default();

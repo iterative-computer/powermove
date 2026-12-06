@@ -333,6 +333,18 @@ impl TimelineModel {
             self.index.revision,
         ))
     }
+    pub fn cycle_label_color(&self, layer: &str) -> Result<Plan, ModelError> {
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked { return Ok(Plan::default()); }
+        let names = pm_design::Labels::NAMES;
+        let next = l.label_color.as_deref().and_then(|color| names.iter().position(|s| *s == color))
+            .map_or(Some(names[0]), |i| names.get(i + 1).copied());
+        Ok(Plan::edit(vec![LayerCommand::Set {
+            layer_id: layer.into(),
+            patch: LayerPatch { label_color: Some(next.map(str::to_owned)), ..Default::default() },
+        }.into()], self.index.revision))
+    }
+
     pub fn cycle_blend_mode(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
         const MODES: [&str; 7] = [
             "normal",
