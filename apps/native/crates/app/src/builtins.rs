@@ -362,6 +362,7 @@ pub struct Host {
     application: bool,
     pub runtime: Option<Arc<Builtins>>,
     pending: BTreeMap<String, Publication>,
+    header_plans: pm_builtins::HeaderPlans,
     pub views: BTreeMap<String, Entity<SurfaceView>>,
     /// Layer 3: live v4 extension UI slots embedded inside built-in panels
     /// keyed by `<owner>@slot:<slotId>`.
@@ -863,6 +864,11 @@ impl Controller {
     }
 }
 impl Host {
+    pub(crate) fn live_panel_header_plans(&self) -> pm_builtins::HeaderPlans {
+        self.runtime.as_ref().zip(self.generations.get("panel-header"))
+            .map(|(runtime, generation)| runtime.panel_header_plans(*generation)).unwrap_or_default()
+    }
+
     /// Whether a mounted runtime surface (or its pending publication) exists for `id`.
     pub fn has_mounted_surface(&self, id: &str) -> bool {
         self.views.contains_key(id) || self.pending.contains_key(id)
@@ -2143,7 +2149,9 @@ impl Controller {
             })
             .detach();
         }
-        let mut mounted = false;
+        let plans = self.builtins.live_panel_header_plans();
+        let mut mounted = self.builtins.header_plans != plans;
+        self.builtins.header_plans = plans;
         let mut effect_controls_changed=false;
         for id in runtime.take_cleared_overlays() {
             if let Some(overlays) = &self.builtins.overlays {
@@ -2237,6 +2245,13 @@ impl Controller {
             gizmos.update(cx,|g,cx|g.refresh(cx));
         }
         for error in runtime.take_errors() {
+            if error.starts_with("panel-header:") {
+                mounted = true;
+                let source = self.extensions.forks.iter()
+                    .find(|(_, (panel, _))| panel == "panel-header")
+                    .map_or("panel-header", |(id, _)| id.as_str());
+                self.errors.borrow_mut().push("Extension", &format!("{source}: {error}"));
+            }
             if error.starts_with("status-bar:") {
                 mounted = true;
                 let source = self.extensions.forks.iter()

@@ -1100,6 +1100,14 @@ impl pm_shell::integration::Integration for Bridge {
             extensions.v4_status_mods.clone(),
         )
     }
+    fn panel_header_plans(&self, cx: &App) -> pm_shell::integration::HeaderPlans {
+        self.0.read(cx).builtins.live_panel_header_plans()
+    }
+    fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, cx: &mut App) {
+        if let Some(runtime) = &self.0.read(cx).builtins.runtime {
+            runtime.update_panel_header_regions(facts);
+        }
+    }
     fn panel_header_mods(&self, cx: &App) -> Vec<pm_shell::view::PanelHeaderMod> {
         self.0.read(cx).extensions.v4_header_mods.clone()
     }

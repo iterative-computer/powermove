@@ -740,3 +740,135 @@ fn toolbar_source_fork_publishes_reordered_native_declaration() {
     drop(session);
     let _ = fs::remove_dir_all(profile);
 }
+
+/// The real v4 fork publishes independent chrome roots. The native shell
+/// renders the authored semantic tab primitives, including their hit bounds.
+#[test]
+fn panel_header_fork_pixels_order_and_failure() {
+    use gpui::{AnyElement, App, AppContext, Context, HeadlessAppContext, Window, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    use pm_shell::{integration::Integration, layout::Rect, view::Editor};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+    type Plans = pm_shell::integration::HeaderPlans;
+    struct HeaderProbe {
+        plans: Plans,
+        facts: Rc<RefCell<Vec<Value>>>,
+    }
+    impl Integration for HeaderProbe {
+        fn observe(&self, _: &mut Context<Editor>) {}
+        fn command(&self, _: &pm_shell::Command, _: &mut Window, _: &mut App) -> bool { false }
+        fn panel(&self, _: &str, _: Rect, _: &mut Window, _: &mut App) -> Option<AnyElement> { None }
+        fn project_id(&self, _: &App) -> Option<String> { None }
+        fn status(&self, _: &App) -> String { "Ready".into() }
+        fn drop_paths(&self, _: Vec<PathBuf>, _: &mut App) {}
+        fn panel_header_plans(&self, _: &App) -> Plans { self.plans.clone() }
+        fn publish_panel_header_regions(&self, facts: Vec<Value>, _: &mut App) {
+            *self.facts.borrow_mut() = facts;
+        }
+    }
+    let dir = std::env::var_os("PM_PANEL_CAPTURE").map(PathBuf::from);
+    let capture = |scheme, plans: Plans, name: &str| {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                .with_automatic_optical_sizing()),
+            Arc::new(()),
+            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        );
+        let tokens = Tokens::new(scheme, Accessibility { reduce_motion: true, ..Default::default() });
+        let facts = Rc::new(RefCell::new(vec![]));
+        let bridge = Rc::new(HeaderProbe { plans, facts: facts.clone() });
+        let window = cx.open_window(size(px(1280.), px(720.)), |_, cx| {
+            cx.new(|cx| {
+                let mut editor = Editor::new(tokens, None, cx);
+                editor.integration = Some(bridge);
+                assert!(editor.run_shell_command("panel:tabwith:inspector:agent", cx));
+                assert!(editor.run_shell_command("panel:activate:inspector", cx));
+                editor
+            })
+        }).unwrap();
+        cx.run_until_parked();
+        let screenshot = cx.capture_screenshot(window.into()).unwrap();
+        let (inspector, agent) = window.update(&mut cx, |editor, _, _| {
+            (editor.tab_rect("inspector").unwrap(), editor.tab_rect("agent").unwrap())
+        }).unwrap();
+        if let Some(dir) = &dir {
+            fs::create_dir_all(dir).unwrap();
+            screenshot.save(dir.join(format!("panel-header-{name}.png"))).unwrap();
+        }
+        let facts = facts.borrow().clone();
+        (facts, screenshot, inspector, agent)
+    };
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    actor.handle().open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap()))
+        .wait().unwrap().unwrap();
+    let mut runtime = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let (facts, before_light, original_inspector, original_agent) = capture(Scheme::Light, Plans::new(), "before-light");
+    let (_, before_dark, _, _) = capture(Scheme::Dark, Plans::new(), "before-dark");
+    runtime.update_panel_header_regions(facts);
+    let generation = crate::ticket::answer(runtime.mount("panel-header").unwrap(), Instant::now() + Duration::from_secs(20))
+        .unwrap().unwrap().generation.number;
+    let plans = runtime.panel_header_plans(generation);
+    assert!(!plans.is_empty(), "{:?}", runtime.take_errors());
+    let (_, after_light, authored_inspector, authored_agent) = capture(Scheme::Light, plans.clone(), "after-light");
+    let (_, after_dark, _, _) = capture(Scheme::Dark, plans, "after-dark");
+    assert_eq!(original_inspector.x < original_agent.x, authored_inspector.x < authored_agent.x);
+    for (scheme, before, after) in [("light", &before_light, &after_light), ("dark", &before_dark, &after_dark)] {
+        let changed = before.pixels().zip(after.pixels()).filter(|(a,b)| a != b).count();
+        println!("panel header {scheme}: {changed} changed pixels");
+        assert_eq!(changed, 0, "default header changed in {scheme}");
+    }
+
+    // Fork and publish through the same MCP authoring flow as an agent.
+    use pm_mcp::{Automation, McpSession};
+    let profile = scratch("panel-header-fork");
+    let live = profile.join("extensions");
+    let mut automation = Automation::new(profile.clone(), profile.join("exports")).unwrap();
+    automation.create_project(&json!({"name":"Synthetic"})).unwrap();
+    automation.extensions = Some(Arc::new(AppExtensions { profile: profile.clone(), roots: vec![live.clone()] }));
+    let mut session = McpSession::new(Arc::new(std::sync::Mutex::new(automation)));
+    let call = |session: &mut McpSession, name: &str, args: Value| -> Value {
+        let result = session.call(name, args);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    call(&mut session, "start_session", json!({"prompt":"Customize header","includeExtensionStaging":true}));
+    let forked = call(&mut session, "fork_builtin_extension", json!({"id":"panel-header"}));
+    let source = PathBuf::from(forked["dir"].as_str().unwrap()).join("mount.tsx");
+    let original = fs::read_to_string(&source).unwrap();
+    let edited = original.replace("region.tabs.map", "[...region.tabs].reverse().map")
+        .replace("{tab.title}", "{tab.id === \"inspector\" ? \"Custom Properties\" : tab.title}");
+    assert_ne!(edited, original);
+    fs::write(&source, edited).unwrap();
+    call(&mut session, "publish_extensions", json!({"extensions":[{"id":"panel-header-fork","action":"created","summary":"Change tab order and title"}]}));
+    let fork_dir = live.join("panel-header-fork");
+    let runner = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+    let graph = runner.compile(&fork_dir, "mount.tsx", 4).unwrap().to_json();
+    let fork_generation = crate::ticket::answer(runtime.replace("panel-header", "panel-header-fork", &graph).unwrap(), Instant::now() + Duration::from_secs(20))
+        .unwrap().unwrap().generation.number;
+    let plans = runtime.panel_header_plans(fork_generation);
+    assert!(plans.values().flat_map(|(_, tabs)| tabs).any(|(id, title)| id == "inspector" && title == "Custom Properties"), "{plans:?}");
+    let (_, fork_light, inspector, agent) = capture(Scheme::Light, plans.clone(), "fork-light");
+    let (_, fork_dark, _, _) = capture(Scheme::Dark, plans, "fork-dark");
+    assert_ne!(inspector.x < agent.x, authored_inspector.x < authored_agent.x, "actual painted order");
+    assert_ne!(fork_light, before_light);
+    assert_ne!(fork_dark, before_dark);
+
+    // A runtime error in the published fork's render path takes down its
+    // chrome roots; the next frame is again the unchanged native strip.
+    let source = fork_dir.join("mount.tsx");
+    let edited = fs::read_to_string(&source).unwrap();
+    fs::write(&source, edited.replace("export function PanelHeader({ region }: { region: Region }) {",
+        "export function PanelHeader({ region }: { region: Region }) { throw new Error('Header fork crash');")).unwrap();
+    let broken = runner.compile(&fork_dir, "mount.tsx", 4).unwrap().to_json();
+    let broken_result = crate::ticket::answer(runtime.replace("panel-header", "panel-header-fork", &broken).unwrap(), Instant::now() + Duration::from_secs(20)).unwrap();
+    assert!(runtime.panel_header_plans(fork_generation).is_empty());
+    // The failed new generation may still exist (reported exception) or be revoked.
+    let plans = broken_result.ok().map(|evaluation| runtime.panel_header_plans(evaluation.generation.number)).unwrap_or_default();
+    assert!(plans.is_empty());
+    let (_, fallback, _, _) = capture(Scheme::Light, plans, "fallback-light");
+    assert_eq!(fallback, before_light);
+    call(&mut session, "finish_session", json!({"commit":true}));
+    runtime.close();
+    actor.shutdown();
+    fs::remove_dir_all(profile).unwrap();
+}

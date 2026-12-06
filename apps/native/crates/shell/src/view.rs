@@ -197,6 +197,8 @@ pub struct Editor {
     /// Hover washes of the panel tabs.
     motion: crate::motion::Motion<u64>,
     header_tools_widths: Rc<RefCell<HashMap<String, f32>>>,
+    // GPUI prepaint reports actual authored tab bounds, in window points.
+    painted_header_tabs: Rc<RefCell<HashMap<(usize, usize), (Vec<String>, Vec<(usize, Rect)>)>>>,
     extension_slot_heights: Rc<RefCell<HashMap<String, f32>>>,
     chrome_rail_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
     chrome_rail_rects: HashMap<String, Rect>,
@@ -367,6 +369,7 @@ impl Editor {
             tab_scrolls: HashMap::new(),
             motion: Default::default(),
             header_tools_widths: Rc::default(),
+            painted_header_tabs: Rc::default(),
             extension_slot_heights: Rc::default(),
             chrome_rail_sizes: Rc::default(),
             chrome_rail_rects: HashMap::new(),
@@ -2681,7 +2684,7 @@ impl Editor {
             aim: None,
             chip: None,
             live,
-            geometry: self.geometry.clone(),
+            geometry: self.geometry_with_painted_tabs(),
             scrolled: HashMap::new(),
             lifted: false,
             scroll_tick: None,
@@ -2706,6 +2709,8 @@ impl Editor {
     /// Hit-test cheaply per pointer move. Solve the prospective layout only
     /// when the destination changes, never to display that layout itself.
     fn retarget(&mut self, scrolled: bool) {
+        let painted = matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved && !d.lifted && d.original == self.layout)
+            .then(|| self.geometry_with_painted_tabs());
         let Some(Gesture::Panel(drag)) = &mut self.gesture else {
             return;
         };
@@ -2717,7 +2722,7 @@ impl Editor {
             self.slides.snap();
             self.tab_slides.snap();
             if drag.original == self.layout {
-                drag.geometry = self.geometry.clone();
+                if let Some(painted) = painted { drag.geometry = painted; }
             }
             self.reveal_motion = None;
             self.reveal_panel = None;
@@ -2814,8 +2819,25 @@ impl Editor {
     pub fn dividers(&self) -> &[layout::Divider] {
         &self.geometry.dividers
     }
+    fn geometry_with_painted_tabs(&self) -> Geometry {
+        let mut geometry = self.geometry.clone();
+        for (&key, (ids, tabs)) in self.painted_header_tabs.borrow().iter() {
+            if self.layout.docks.get(key.0).and_then(|d| d.groups.get(key.1))
+                .is_some_and(|group| &group.tabs == ids)
+            {
+                geometry.tabs.insert(key, tabs.iter().map(|(index, r)| (*index, r.x, r.x + r.w)).collect());
+            }
+        }
+        geometry
+    }
+
     pub fn tab_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, tab) = self.layout.find(id)?;
+        if let Some((ids, painted)) = self.painted_header_tabs.borrow().get(&(dock, group))
+            && ids == &self.layout.docks[dock].groups[group].tabs
+        {
+            return painted.iter().find(|(i, _)| *i == tab).map(|(_, rect)| *rect);
+        }
         let p = self
             .geometry
             .panels
@@ -2961,7 +2983,7 @@ impl Editor {
         // a side column's edge or between its panels; over the middle of
         // the workspace it stays floating (`Layout::floating_drop_target`).
         let preview = self.layout.floating_drop_target(
-            &self.geometry,
+            &self.geometry_with_painted_tabs(),
             self.dock_bounds,
             at.0,
             at.1,
@@ -4059,6 +4081,8 @@ impl Editor {
         };
         let toolbar_strip_h = if has_toolbar_strip { m.control } else { 0. };
         if let Some(home) = self.integration.clone().and_then(|i| i.home(w, cx)) {
+            if let Some(i) = &self.integration { i.publish_panel_header_regions(vec![], cx); }
+            self.painted_header_tabs.borrow_mut().clear();
             let top = native_top + toolbar_strip_h;
             let toolbar_strip = build_toolbar_strip(native_top, cx);
             return self
@@ -5125,6 +5149,9 @@ impl Editor {
             w: (f32::from(viewport.width) - left_rail_w - right_rail_w).max(0.),
             h: (f32::from(viewport.height) - bottom_reserved - bottom_margin).max(0.),
         };
+        let header_plans = self.integration.as_ref().map(|i| i.panel_header_plans(cx)).unwrap_or_default();
+        let mut header_facts = Vec::new();
+        self.painted_header_tabs = Rc::default();
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
         #[cfg(test)]
@@ -5142,8 +5169,24 @@ impl Editor {
                     (surface == &id || !self.panel_order.contains(surface))
                         && !native_panels.bodies.iter().any(|(key, _)| key == surface)
                 });
-            let tabs = group.tabs.clone();
-            let active = group.active.min(tabs.len() - 1);
+            let native_tabs = group.tabs.clone();
+            let protected = native_tabs.iter().any(|id| pm_design::is_protected_ui_target(id).is_some());
+            let region_key = header_region_key("docked", &native_tabs);
+            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
+            let native_title = |tab: &str| {
+                header_mod_for(tab)
+                    .and_then(|patch| patch.title.as_deref())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| panels.title(tab).to_owned())
+            };
+            let source: Vec<_> = native_tabs.iter().map(|tab| (tab.clone(), native_title(tab))).collect();
+            let plan = (!protected).then(|| header_plans.get(&region_key)).flatten()
+                .filter(|(native, plan)| native == &source && valid_header_plan(plan, &native_tabs))
+                .map(|(_, plan)| plan);
+            let tabs: Vec<String> = plan.map(|plan| plan.iter().map(|(id, _)| id.clone()).collect())
+                .unwrap_or_else(|| native_tabs.clone());
+            let active = tabs.iter().position(|tab| tab == &id).unwrap_or(0);
+            let track_group = layout::Group { tabs: tabs.clone(), active, ..group.clone() };
             // Folded to its header (a double-click on the header).
             let hide_header = self.group_header_hidden(group);
             let header_height = if hide_header { 0. } else { m.header };
@@ -5151,12 +5194,9 @@ impl Editor {
             let multi = tabs.len() > 1;
             let [(top_slot, top_height), (bottom_slot, bottom_height)] =
                 panel_slots.remove(&id).unwrap_or([(None, 0.), (None, 0.)]);
-            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
             let tab_title = |tab: &str| {
-                header_mod_for(tab)
-                    .and_then(|patch| patch.title.as_deref())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| panels.title(tab).to_owned())
+                plan.and_then(|p| p.iter().find(|(id, _)| id == tab))
+                    .map(|(_, title)| title.clone()).unwrap_or_else(|| native_title(tab))
             };
             let tab_decoration = |tab: &str| {
                 let patch = header_mod_for(tab);
@@ -5200,6 +5240,20 @@ impl Editor {
                 })
                 .collect();
             let header_rect = self.geometry.header_rect(&p, &t);
+            if !protected {
+                header_facts.push(serde_json::json!({
+                    "key": region_key, "kind": "docked", "active": id,
+                    "tabs": native_tabs.iter().map(|tab| {
+                        let (icon, badge) = tab_decoration(tab);
+                        serde_json::json!({"id":tab,"title":native_title(tab),"icon":icon,"badge":badge,"closable":layout::closable(tab)})
+                    }).collect::<Vec<_>>(),
+                    "hidden":hide_header,"collapsed":collapsed,
+                    "maximized":self.maximized_panel.is_some(),"bounds":header_rect,
+                    "visible":!hide_header, "dock":self.layout.docks[p.dock].id, "group":p.group,
+                    "actions": self.integration.as_ref().map(|i| i.panel_header_actions(&id,cx).into_iter()
+                        .map(|a| serde_json::json!({"id":a.id,"label":a.label,"icon":a.icon,"tooltip":a.tooltip,"active":a.active,"command":a.command})).collect::<Vec<_>>()).unwrap_or_default(),
+                }));
+            }
             let header_offset = if hide_header {
                 0.
             } else {
@@ -5373,7 +5427,7 @@ impl Editor {
                 .integration
                 .as_ref()
                 .is_some_and(|i| i.paints_own_ground(&id, cx));
-            let custom_title = header_mod_for(&id).is_some_and(|patch| {
+            let custom_title = tab_title(&id) != native_title(&id) || header_mod_for(&id).is_some_and(|patch| {
                 patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
             });
             let custom = self
@@ -5495,6 +5549,13 @@ impl Editor {
             let shell_title = !header_replaced
                 && !explicit_empty_title
                 && (multi || custom.is_none() || id == "scopes" || custom_title);
+            if !protected && let Some(facts) = header_facts.last_mut() {
+                facts["customTools"] = serde_json::json!(custom.is_some());
+                facts["shellTitle"] = serde_json::json!(shell_title);
+                facts["headerStyle"] = serde_json::json!(header_style);
+                facts["tabStyle"] = serde_json::json!(tab_style);
+                facts["stickyOffset"] = serde_json::json!(header_offset);
+            }
             if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }
@@ -5545,17 +5606,17 @@ impl Editor {
                 let gaps = TAB_SPACING * tabs.len().saturating_sub(1) as f32;
                 let fits_without =
                     tab_viewport_width(p.rect.w - tab_inset, tools, false, restore, &t);
-                let overflow = multi && group.tab_track(fits_without - gaps, &widths).scroll > 0.;
+                let overflow = multi && track_group.tab_track(fits_without - gaps, &widths).scroll > 0.;
                 let viewport = if overflow {
                     tab_viewport_width(p.rect.w - tab_inset, tools, true, restore, &t)
                 } else {
                     fits_without
                 };
-                let track = group.tab_track(viewport - gaps, &widths);
+                let track = track_group.tab_track(viewport - gaps, &widths);
                 let scrolling = multi && track.scroll > 0.;
                 let content = track.widths.iter().sum::<f32>() + gaps;
                 let limit = (content - viewport).max(0.);
-                let tab_key = tabs[0].clone();
+                let tab_key = native_tabs[0].clone();
                 let offset = if scrolling {
                     let state = self.tab_scrolls.entry(tab_key.clone()).or_default();
                     state.reveal(&id, active, viewport, &track.widths, limit);
@@ -5566,6 +5627,11 @@ impl Editor {
                 };
                 let clip_width = viewport;
                 let (first, visible) = visible_tabs(&track.widths, offset, viewport);
+                if !protected && let Some(facts) = header_facts.last_mut() {
+                    facts["overflow"] = serde_json::json!(overflow);
+                    facts["scroll"] = serde_json::json!({"offset":offset,"limit":limit,"viewport":viewport,
+                        "first":first,"visibleCount":visible});
+                }
                 let single_width = (p.rect.w - tools - m.inset - m.gap * 2.).max(0.);
                 let measure_label =
                     |label: &str| measure_tab_text(label, label_size, label_weight, w);
@@ -5619,7 +5685,8 @@ impl Editor {
                     let truncated = label.as_str() != tab_title(tab);
                     let tab_left = span_x;
                     let span_width = if multi { drawn } else { *label_width };
-                    spans.push((ti, span_x, span_x + span_width));
+                    let logical_index = native_tabs.iter().position(|id| id == tab).unwrap();
+                    spans.push((logical_index, span_x, span_x + span_width));
                     span_x += drawn + TAB_SPACING;
                     // A tab given a new place in its strip slides to it.
                     let slide = self.tab_slides.offset(
@@ -5646,6 +5713,7 @@ impl Editor {
                             });
                     }
                     let tabid = tab.clone();
+                    let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
                     let ghost = lifted.is_some_and(|d| d.id == *tab || (d.stack && d.id == id));
@@ -5673,14 +5741,10 @@ impl Editor {
                         .tab_index(0)
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             if event.is_keyboard() {
-                                // `p` is from the last layout pass (see `Layout::placed`).
-                                if let Some(g) = this
-                                    .layout
-                                    .docks
-                                    .get_mut(p.dock)
-                                    .and_then(|d| d.groups.get_mut(p.group))
-                                {
-                                    g.active = ti;
+                                // Resolve the identity in the current layout,
+                                // not the authored visual index from this frame.
+                                if let Some((dock, group, index)) = this.layout.find(&keyboard_id) {
+                                    this.layout.docks[dock].groups[group].active = index;
                                 }
                                 this.save();
                                 cx.notify();
@@ -5922,7 +5986,34 @@ impl Editor {
                         ),
                     );
                 }
-                tab_spans.insert((p.dock, p.group), spans);
+                // The row's children are the actual GPUI native tab primitives,
+                // in the authored order. Record their prepaint bounds, clipped
+                // by the current header and scroll viewport.
+                if plan.is_some() && !hide_header {
+                    let cache = self.painted_header_tabs.clone();
+                    let key = (p.dock, p.group);
+                    let ids = native_tabs.clone();
+                    let indices: Vec<_> = spans.iter().map(|s| s.0).collect();
+                    cache.borrow_mut().insert(key, (ids.clone(), vec![]));
+                    row = row.on_children_prepainted(move |bounds, window, _| {
+                        let clip = window.content_mask().bounds;
+                        let mut painted: Vec<_> = indices.iter().copied().zip(bounds).filter_map(|(i, b)| {
+                            let left = b.origin.x.max(clip.origin.x);
+                            let right = b.bottom_right().x.min(clip.bottom_right().x);
+                            let top = b.origin.y.max(clip.origin.y);
+                            let bottom = b.bottom_right().y.min(clip.bottom_right().y);
+                            (right > left && bottom > top).then(|| (i, Rect {
+                                x:left.into(),y:top.into(),w:(right-left).into(),h:(bottom-top).into(),
+                            }))
+                        }).collect();
+                        painted.sort_by(|a,b| a.1.x.total_cmp(&b.1.x));
+                        cache.borrow_mut().insert(key, (ids.clone(), painted));
+                    });
+                    // Never use the native estimates for an authored region.
+                    tab_spans.insert(key, vec![]);
+                } else {
+                    tab_spans.insert((p.dock, p.group), spans);
+                }
                 if multi {
                     let strip = div()
                         .id(format!("tab-strip-{}-{}", p.dock, p.group))
@@ -7185,6 +7276,12 @@ impl Editor {
                 .and_then(|p| p.title.as_deref())
                 .unwrap_or_else(|| panels.title(float_id))
                 .to_owned();
+            let float_tabs = vec![float_id.clone()];
+            let region_key = header_region_key("floating", &float_tabs);
+            let native_title = title.clone();
+            let title = header_plans.get(&region_key)
+                .filter(|(source, p)| source.as_slice() == [(float_id.clone(), native_title.clone())] && valid_header_plan(p, &float_tabs))
+                .map(|(_, p)| p[0].1.clone()).unwrap_or(title);
             let icon = header_mod.and_then(|p| p.icon.as_deref());
             let badge = header_mod
                 .and_then(|p| p.badge.as_deref())
@@ -7196,6 +7293,13 @@ impl Editor {
             } else {
                 m.header
             };
+            header_facts.push(serde_json::json!({
+                "key":region_key,"kind":"floating","active":float_id,
+                "tabs":[{"id":float_id,"title":native_title,"icon":icon,"badge":badge,"closable":false}],
+                "hidden":hide_header,"visible":!hide_header,"collapsed":false,"maximized":false,
+                "headerStyle":float_header_style,
+                "bounds":{"x":float_rect.x,"y":float_rect.y,"w":float_rect.width,"h":header_h}
+            }));
             let body = self
                 .integration
                 .as_ref()
@@ -7388,6 +7492,9 @@ impl Editor {
             root = root.child(
                 float_panel.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
             );
+        }
+        if let Some(i) = &self.integration {
+            i.publish_panel_header_regions(header_facts, cx);
         }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
@@ -10790,8 +10897,15 @@ mod tests {
         use gpui::MouseButton;
 
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+            e
+        });
         cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(!v.painted_header_tabs.borrow().is_empty()));
         let before = view.read_with(cx, |v, _| v.layout.clone());
         let writes = view.read_with(cx, |v, _| v.outbox.len());
         let from = view.read_with(cx, |v, _| tab_middle(v, "inspector"));
@@ -11068,6 +11182,14 @@ mod tests {
     /// An extension's body is a native surface placed from a rect.
     struct NativeBody {
         aliases: bool,
+        authored: bool,
+        reversed: bool,
+        plans: RefCell<crate::integration::HeaderPlans>,
+    }
+    impl NativeBody {
+        fn new(aliases: bool, authored: bool, reversed: bool) -> Self {
+            Self { aliases, authored, reversed, plans: RefCell::default() }
+        }
     }
     impl crate::integration::Integration for NativeBody {
         fn observe(&self, _: &mut gpui::Context<Editor>) {}
@@ -11082,6 +11204,20 @@ mod tests {
             _: &mut App,
         ) -> Option<AnyElement> {
             None
+        }
+        fn panel_header_plans(&self, _: &App) -> crate::integration::HeaderPlans {
+            self.plans.borrow().clone()
+        }
+        fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, _: &mut App) {
+            if !self.authored { return; }
+            *self.plans.borrow_mut() = facts.iter().map(|f| {
+                let mut tabs: Vec<_> = f["tabs"].as_array().unwrap().iter().map(|tab| {
+                    (tab["id"].as_str().unwrap().to_owned(), tab["title"].as_str().unwrap().to_owned())
+                }).collect();
+                let source = tabs.clone();
+                if self.reversed { tabs.reverse(); }
+                (f["key"].as_str().unwrap().to_owned(), (source, tabs))
+            }).collect();
         }
         fn native_panel(&self, id: &str, _: &App) -> bool {
             id == "inspector" || (self.aliases && id == "assets")
@@ -11099,10 +11235,165 @@ mod tests {
     }
 
     #[gpui::test]
+    fn panel_header_authored_order_uses_actual_tab_hits(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, true)));
+            e
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panel:tabwith:inspector:agent", cx));
+            assert!(v.shell_command("panel:activate:inspector", cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let from = view.read_with(cx, |v, _| {
+            let (d, g, index) = v.layout.find("agent").unwrap();
+            let x = v.tab_rect("agent").unwrap().x;
+            let other = v.tab_rect("inspector").unwrap().x;
+            let (ids, painted) = &v.painted_header_tabs.borrow()[&(d, g)];
+            assert_eq!(ids, &v.layout.docks[d].groups[g].tabs);
+            assert!(painted.iter().any(|(i, r)| *i == index && r.x == x));
+            let inspector_index = v.layout.find("inspector").unwrap().2;
+            assert_eq!(x < other, index > inspector_index);
+            let geometry = v.geometry_with_painted_tabs();
+            for (tab_index, rect) in painted {
+                let target = v.layout.drop_target(&geometry, v.dock_bounds,
+                    rect.x + rect.w * 0.1, rect.y + rect.h * 0.5, &v.tokens).unwrap().target;
+                assert_eq!(target, layout::DropTarget::Tab {dock:d,group:g,index:*tab_index});
+            }
+            let (last_index, last) = painted.last().unwrap();
+            let target = v.layout.drop_target(&geometry, v.dock_bounds,
+                last.x + last.w * 0.9, last.y + last.h * 0.5, &v.tokens).unwrap().target;
+            assert_eq!(target, layout::DropTarget::Tab {dock:d,group:g,index:last_index+1});
+            tab_middle(v, "agent")
+        });
+        press(cx, from);
+        cx.simulate_mouse_up(at(from), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d, g, _) = v.layout.find("agent").unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].active(), "agent");
+        });
+    }
+
+    #[gpui::test]
+    fn panel_header_authored_reorders_then_docks_as_a_separate_group(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+            e
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panel:tabwith:inspector:agent", cx));
+            assert!(v.shell_command("panel:activate:inspector", cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (first, second, from, to) = view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find("agent").unwrap();
+            let tabs = &v.layout.docks[d].groups[g].tabs;
+            assert_eq!(tabs.len(), 2);
+            assert!(v.painted_header_tabs.borrow().contains_key(&(d,g)));
+            let last = v.tab_rect(&tabs[1]).unwrap();
+            (tabs[0].clone(), tabs[1].clone(), tab_middle(v,&tabs[0]),
+                (last.x+last.w*0.85,last.y+last.h*0.5))
+        });
+        press(cx, from);
+        pull(cx, from, to);
+        rest(cx, &view);
+        cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (from, to) = view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find(&first).unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].tabs, [second.clone(),first.clone()]);
+            assert!(v.tab_rect(&second).unwrap().x < v.tab_rect(&first).unwrap().x);
+            let left = stack_rect(v, "assets");
+            (tab_middle(v,&first), (left.x+left.w*0.5,left.y+left.h*0.92))
+        });
+        press(cx, from);
+        pull(cx, from, to);
+        rest(cx, &view);
+        cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find(&first).unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].tabs, [first]);
+            assert_eq!(v.layout.docks[d].id, "left");
+        });
+    }
+
+    #[gpui::test]
+    fn panel_header_authored_overflow_hidden_and_floating_regions(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let probe = Rc::new(NativeBody::new(false, true, false));
+        let bridge = probe.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(bridge);
+            e
+        });
+        view.update(cx, |v, cx| {
+            v.layout = Layout::preset("design");
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            v.layout.docks[d].size = Some(215.);
+            v.layout.docks[d].groups[g].tabs.extend(["anchor", "three-long-extra-tabs", "four-extra-tabs"].map(str::to_owned));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find("inspector").unwrap();
+            let cache = v.painted_header_tabs.borrow();
+            let (ids, painted) = &cache[&(d,g)];
+            assert_eq!(ids.len(), 4);
+            assert!(!painted.is_empty() && painted.len() < ids.len(), "clipped tab geometry: {painted:?}");
+            assert_eq!(v.geometry_with_painted_tabs().tabs[&(d,g)].len(), painted.len());
+        });
+        view.update(cx, |v, cx| {
+            v.set_panel_header_override("timeline", crate::control_plane::PanelHeaderOverride {
+                hidden: Some(true), ..Default::default()
+            }, cx).unwrap();
+            // Floating chrome follows the same private-region lifecycle, but
+            // retains its original native Dock button.
+            v.chrome.floating_panels.insert("color".into(), crate::control_plane::FloatingPanelRect {
+                x: 260., y: 180., width: 230., height: 150., visible: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.tab_rect("timeline").is_none(), "hidden tab has no hit rectangle");
+            assert!(probe.plans.borrow().keys().any(|key| key.starts_with("floating:")));
+        });
+        view.update(cx, |v, cx| {
+            v.chrome.floating_panels.remove("color");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!probe.plans.borrow().keys().any(|key| key.starts_with("floating:")));
+    }
+
+    #[gpui::test]
     fn panel_calm_native_slot_is_published_once_per_body(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
-            e.integration = Some(Rc::new(NativeBody { aliases: true }));
+            e.integration = Some(Rc::new(NativeBody::new(true, false, false)));
             e
         });
         cx.run_until_parked();
@@ -11127,10 +11418,13 @@ mod tests {
             );
             let (view, cx) = cx.add_window_view(|_, cx| {
                 let mut e = Editor::new(tokens, None, cx);
-                e.integration = Some(Rc::new(NativeBody { aliases: false }));
+                e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
                 e
             });
             cx.run_until_parked();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| assert!(!v.painted_header_tabs.borrow().is_empty()));
             crate::drag::set_frame_time(Some(std::time::Instant::now()));
             let m = view.read_with(cx, |v, _| v.tokens.metrics);
             let edge = m.border.max(m.splitter_reach);
@@ -11187,7 +11481,7 @@ mod tests {
                 None,
                 cx,
             );
-            e.integration = Some(Rc::new(NativeBody { aliases: false }));
+            e.integration = Some(Rc::new(NativeBody::new(false, false, false)));
             e
         });
         // The column outgrows its viewport: a saved group height taller than
@@ -11858,6 +12152,20 @@ fn parse_status_bar_override_item(value: &serde_json::Value) -> Option<Extension
             .unwrap_or(!command.is_empty()),
         command,
     })
+}
+
+/// Stable under activation and tab reordering; a changed membership creates
+/// a different region. The broker additionally fences removed incarnations.
+fn header_region_key(kind: &str, tabs: &[String]) -> String {
+    let mut ids = tabs.to_vec();
+    ids.sort();
+    format!("{kind}:{}", serde_json::to_string(&ids).unwrap())
+}
+
+fn valid_header_plan(plan: &[(String, String)], tabs: &[String]) -> bool {
+    plan.len() == tabs.len()
+        && plan.iter().map(|(id, _)| id).collect::<BTreeSet<_>>() == tabs.iter().collect()
+        && tabs.iter().all(|id| pm_design::is_protected_ui_target(id).is_none())
 }
 
 fn panel_header_alias(id: &str) -> Option<&'static str> {

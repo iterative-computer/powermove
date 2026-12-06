@@ -1955,7 +1955,10 @@ impl Layout {
             let index = spans
                 .iter()
                 .find(|(_, left, right)| x < (left + right) / 2.)
-                .map_or(tabs.len(), |(i, ..)| *i);
+                // Authored strips can change the order or clip tabs. The
+                // trailing space belongs after the last actually painted
+                // tab, not necessarily after the last logical tab.
+                .map_or_else(|| spans.last().map_or(tabs.len(), |(i, ..)| (i + 1).min(tabs.len())), |(i, ..)| *i);
             return tab(index);
         }
         let relative = if y < header_end {

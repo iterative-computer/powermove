@@ -9067,3 +9067,37 @@ fn toolbar_source_wait_error(ticket: Ticket<Evaluation>) -> String {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[test]
+fn panel_header_regions_are_keyed_and_generation_scoped() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let one = json!({"key":"one","kind":"docked","tabs":[{"id":"assets","title":"Project"},{"id":"fxbrowser","title":"Effects"}]});
+    let two = json!({"key":"two","kind":"floating","tabs":[{"id":"color","title":"Color"}]});
+    let protected = json!({"key":"protected","tabs":[{"id":"settings","title":"Settings"}]});
+    panels.update_panel_header_regions(vec![one.clone(), two.clone(), protected]);
+    let generation = finish(panels.mount("panel-header").unwrap()).generation.number;
+    let plans = panels.panel_header_plans(generation);
+    assert_eq!(plans.len(), 2, "{plans:?}, {:?}", panels.take_errors());
+    assert_eq!(plans["one"].1, [("assets".into(), "Project".into()), ("fxbrowser".into(), "Effects".into())]);
+    assert_eq!(plans["two"].1, [("color".into(), "Color".into())]);
+    // Removing a region invalidates it immediately, before JS catches up.
+    panels.update_panel_header_regions(vec![two.clone()]);
+    assert!(!panels.panel_header_plans(generation).contains_key("one"));
+    panels.update_panel_header_regions(vec![one, two]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.panel_header_plans(generation).len() == 2 { break; }
+        assert!(Instant::now() < deadline, "recreated region never published: {:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("panel-header").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic header failure")"#).unwrap());
+    assert!(panels.panel_header_plans(generation).is_empty());
+    let restored = finish(panels.restore("panel-header").unwrap()).generation.number;
+    assert_ne!(generation, restored);
+    assert!(panels.panel_header_plans(generation).is_empty());
+    assert_eq!(panels.panel_header_plans(restored).len(), 2);
+    panels.retire("panel-header");
+    assert!(panels.panel_header_plans(restored).is_empty());
+}

@@ -5,6 +5,8 @@ mod agent_context;
 pub mod agent_completion;
 mod agent_host;
 mod presets;
+mod panel_header;
+pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
@@ -353,6 +355,7 @@ struct Broker {
     errors: Mutex<Vec<String>>,
     facts: Mutex<Value>,
     status_bar: Mutex<Value>,
+    panel_header_regions: Mutex<panel_header::HeaderRegions>,
     status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
@@ -1616,6 +1619,7 @@ impl Builtins {
             errors: Default::default(),
             facts: Mutex::new(json!({})),
             status_bar: Mutex::new(Value::Null),
+            panel_header_regions: Default::default(),
             status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
@@ -2542,6 +2546,23 @@ impl Builtins {
         if let Some(realm) = self.realms.shared().get("status-bar").cloned() {
             let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
         }
+    }
+
+    /// Publish the full set of window chrome regions, retiring removed roots.
+    pub fn update_panel_header_regions(&self, facts: Vec<Value>) {
+        if self.broker.panel_header_regions.shared().update(facts)
+            && let Some(realm) = self.realms.shared().get("panel-header").cloned()
+        {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    pub fn panel_header_plans(&self, generation: u64) -> HeaderPlans {
+        if !self.is_panel_generation("panel-header", generation) {
+            return BTreeMap::new();
+        }
+        let plans = self.broker.panel_header_regions.shared().plans(generation);
+        if self.is_panel_generation("panel-header", generation) { plans } else { BTreeMap::new() }
     }
 
     pub fn status_bar_is_forked(&self) -> bool {
@@ -4085,10 +4106,21 @@ impl EngineProxy for Broker {
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
+            "chrome.panelHeaders" if panel == "panel-header" => {
+                Ok(self.panel_header_regions.shared().facts())
+            }
+            "chrome.panelHeader.commit" if panel == "panel-header" => {
+                let result = self.panel_header_regions.shared().commit(generation.number, input);
+                (self.wake)();
+                Ok(result)
+            }
             "chrome.statusBar" if panel == "status-bar" => {
                 Ok(self.status_bar.shared().clone())
             }
             "report" => {
+                if panel == "panel-header" {
+                    self.panel_header_regions.shared().failed = Some(generation.number);
+                }
                 if panel == "status-bar" {
                     *self.status_bar_failed.shared() = Some(generation.number);
                 }
@@ -4189,6 +4221,9 @@ impl KernelHooks for Broker {
             return;
         }
         entry.revoked = true;
+        if panel == "panel-header" {
+            self.panel_header_regions.shared().retire(generation.number);
+        }
         {
             let mut generations = self.panel_generations.shared();
             if generations.get(panel).copied() == Some(generation.number) {
@@ -4233,6 +4268,9 @@ impl Broker {
         if let Some(entry) = entry {
             let mut entry = entry.shared();
             entry.revoked = true;
+            if panel == "panel-header" {
+                self.panel_header_regions.shared().retire(entry.generation);
+            }
             self.clear_ui_owner(panel, &mut entry);
         }
     }

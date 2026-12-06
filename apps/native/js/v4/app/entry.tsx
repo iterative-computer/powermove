@@ -74,6 +74,7 @@ import { mount as agent } from "../panels/agent/mount";
 import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
+import { mount as panelHeader } from "../panels/panel-header/mount";
 import { mount as statusBar } from "../panels/status-bar/mount";
 import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
@@ -138,6 +139,7 @@ const MOUNTS: Record<string, Mount> = {
   color,
   easing,
   "status-bar": statusBar,
+  "panel-header": panelHeader,
 };
 let mounted: Mounted | undefined;
 let host: HostClient;
