@@ -459,14 +459,22 @@ impl Editor {
     pub fn interface_mods_fact(&self) -> serde_json::Value {
         let plane = self.control_plane();
         let workspace_name = workspace::record_name(&self.record);
-        crate::interface_mod::build_interface_mods_fact(
+        let mut fact = crate::interface_mod::build_interface_mods_fact(
             &plane,
             &self.tokens,
             workspace_name,
             self.studio_name.as_deref(),
             &self.suspended_mods,
             self.interface_mod_revision.get(),
-        )
+        );
+        // The active page's own Agent suggestions travel with the interface,
+        // so the app never reads this view to find them.
+        if let Some(starters) = self.record.get("agentStarters").filter(|s| s.is_array())
+            && let Some(map) = fact.as_object_mut()
+        {
+            map.insert("agentStarters".into(), starters.clone());
+        }
+        fact
     }
 
     /// Toggles one interface mod card ON or OFF from Settings › Mods & Extensions.

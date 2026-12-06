@@ -558,6 +558,39 @@ pub struct TimelineChromeOverride {
         skip_serializing_if = "Option::is_none"
     )]
     pub magnetic_style: Option<bool>,
+    /// A beat grid drawn through every track (an interface aid, not project
+    /// content): `beats` and `downbeats` in composition seconds, as
+    /// `pm.audio.beats` finds them. Downbeats draw stronger, numbered by bar.
+    #[serde(default, alias = "beatGrid", skip_serializing_if = "Option::is_none")]
+    pub beat_grid: Option<BeatGrid>,
+}
+
+/// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BeatGrid {
+    #[serde(default)]
+    pub beats: Vec<f64>,
+    #[serde(default)]
+    pub downbeats: Vec<f64>,
+}
+
+impl BeatGrid {
+    /// At most this many lines of each kind (a long song at a fast tempo).
+    pub const MOST: usize = 4000;
+    fn parse(value: &Value) -> Option<Self> {
+        let times = |key: &str| -> Vec<f64> {
+            let mut v: Vec<f64> = value[key]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.).collect())
+                .unwrap_or_default();
+            v.sort_by(f64::total_cmp);
+            v.dedup();
+            v.truncate(Self::MOST);
+            v
+        };
+        let grid = Self { beats: times("beats"), downbeats: times("downbeats") };
+        (!grid.beats.is_empty() || !grid.downbeats.is_empty()).then_some(grid)
+    }
 }
 
 pub const TIMELINE_COLUMNS: [&str; 12] = [
@@ -704,6 +737,9 @@ impl TimelineChromeOverride {
         {
             self.magnetic_style = Some(b);
         }
+        if let Some(grid) = p.get("beatGrid").or_else(|| p.get("beat_grid")) {
+            self.beat_grid = BeatGrid::parse(grid);
+        }
     }
 
     pub fn to_camel_json(&self) -> Value {
@@ -730,6 +766,7 @@ impl TimelineChromeOverride {
             "showColumnHeaders": self.show_column_headers.unwrap_or(false),
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
+            "beatGrid": self.beat_grid,
         })
     }
 }
@@ -2330,6 +2367,17 @@ mod tests {
         assert_eq!(plane.chrome.timeline, timeline, "the look holds across the pages");
         // A built-in workspace keeps Powermove's own interface.
         assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
+    }
+
+    #[test]
+    fn a_beat_grid_is_kept_sorted_and_removed_by_null() {
+        let mut timeline = TimelineChromeOverride::default();
+        timeline.apply_patch(&json!({ "beatGrid": { "beats": [1.5, 0.5, 1.0, -1, 1.0], "downbeats": [0.5] } }));
+        let grid = timeline.beat_grid.clone().unwrap();
+        assert_eq!(grid.beats, vec![0.5, 1.0, 1.5]);
+        assert_eq!(timeline.to_camel_json()["beatGrid"]["downbeats"], json!([0.5]));
+        timeline.apply_patch(&json!({ "beatGrid": null }));
+        assert!(timeline.beat_grid.is_none());
     }
 
     #[test]

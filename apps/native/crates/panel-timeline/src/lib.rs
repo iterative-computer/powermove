@@ -139,6 +139,10 @@ pub struct TimelineChrome {
     pub toolbar_density: ToolbarDensity,
     pub columns: Option<Vec<String>>,
     pub show_column_headers: bool,
+    /// The beat grid's beats and downbeats, in whole milliseconds
+    /// (`chrome.timeline.beatGrid`).
+    pub beats: Vec<u64>,
+    pub downbeats: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,7 +171,22 @@ impl TimelineChrome {
             ),
             _ => None,
         };
+        let grid = field("beatGrid");
+        let times = |key: &str| -> Vec<u64> {
+            match grid.and_then(|g| g.get(key)) {
+                Some(pm_model::Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| v.as_f64())
+                    .filter(|t| t.is_finite() && *t >= 0.)
+                    .take(4000)
+                    .map(|t| (t * 1000.).round() as u64)
+                    .collect(),
+                _ => vec![],
+            }
+        };
         Self {
+            beats: times("beats"),
+            downbeats: times("downbeats"),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),
             toolbar_density,
             columns,

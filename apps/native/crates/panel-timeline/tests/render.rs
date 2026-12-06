@@ -91,6 +91,25 @@ fn selected_clips_keep_their_hue_with_a_white_rim_and_exact_authored_times() {
         );
     }
 }
+/// A beat grid draws a faint line on each beat and a stronger accent line
+/// on each bar's first beat (never both on one beat), through the tracks.
+#[test]
+fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
+    let t = tokens();
+    let mut s = scene(&t);
+    s.beats = (0..16).map(|i| i as f64 * 0.5).collect();
+    s.downbeats = (0..4).map(|i| i as f64 * 2.).collect();
+    let f = s.prepare(viewport(&t), &t).unwrap();
+    let beats: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("beat:")).collect();
+    let bars: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("downbeat:")).collect();
+    assert!(!bars.is_empty() && !beats.is_empty());
+    assert!(bars.iter().all(|o| o.color == t.colors.accent && o.opacity > 0.2));
+    assert!(beats.iter().all(|o| o.opacity < bars[0].opacity));
+    let bar_x: Vec<f64> = bars.iter().map(|o| o.bounds.x).collect();
+    assert!(beats.iter().all(|b| !bar_x.iter().any(|x| (x - b.bounds.x).abs() < 0.5)));
+    assert!(bars.iter().all(|o| o.bounds.y >= t.metrics.ruler as f64 - 0.5));
+}
+
 #[test]
 fn ruler_scissors_work_area_render_states_and_three_diamonds_are_explicit() {
     let t = tokens();

@@ -746,11 +746,19 @@ impl Controller {
         self.builtins.runtime = Some(runtime.clone());
         // The window's timeline columns, set before its panels started.
         let window_timeline = &self.builtins.timeline_chrome;
+        let mut window = serde_json::Map::new();
         if let Some(columns) = &window_timeline.columns {
-            runtime.set_window_timeline_chrome(&json!({
-                "columns": columns,
-                "showColumnHeaders": window_timeline.show_column_headers.unwrap_or(false),
-            }));
+            window.insert("columns".into(), json!(columns));
+            window.insert(
+                "showColumnHeaders".into(),
+                json!(window_timeline.show_column_headers.unwrap_or(false)),
+            );
+        }
+        if let Some(grid) = &window_timeline.beat_grid {
+            window.insert("beatGrid".into(), json!(grid));
+        }
+        if !window.is_empty() {
+            runtime.set_window_timeline_chrome(&Value::Object(window));
         }
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |timeline, _| timeline.set_outline_runtime(&runtime));
@@ -1118,12 +1126,9 @@ impl Controller {
         let mut facts = facts;
         // The active page's own Agent suggestions (pm.workspace.update
         // with agentStarters).
-        facts["agentStarters"] = self
-            .shell
-            .as_ref()
-            .and_then(|s| s.upgrade())
-            .map(|s| s.read(cx).workspace_record()["agentStarters"].clone())
-            .unwrap_or(Value::Null);
+        // Read from the interface fact synced from the shell, never the shell
+        // itself: facts are built while the shell may be mid-update.
+        facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -6212,6 +6217,9 @@ impl Controller {
                     "showColumnHeaders".into(),
                     json!(next_timeline_chrome.show_column_headers.unwrap_or(false)),
                 );
+            }
+            if let Some(grid) = &next_timeline_chrome.beat_grid {
+                window.insert("beatGrid".into(), json!(grid));
             }
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }

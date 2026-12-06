@@ -25,7 +25,7 @@ Change what is where and how it works, radically; never how it looks. Powermove'
 
 **Timeline:** shown track headers are at least 200 wide (`gutterWidth`); a cutting timeline is in tracks, never a staircase of layers.
 
-**What they make decides what is one click away:** short-form a 9:16 workflow; motion graphics the layers timeline, Pre-compose and the Graph Editor on the toolbar; podcasts and interviews the Transcript and Captions panels; film the tracks timeline and Scopes.
+**What they make decides what is one click away:** short-form a 9:16 workflow; motion graphics the layers timeline, Pre-compose and the Graph Editor on the toolbar; podcasts and interviews the Transcript and Captions panels; film the tracks timeline and Scopes; music videos a beat grid (`pm.chrome.timeline.set({ beatGrid })` from `pm.audio.beats`) and tall tracks so the song's waveform reads.
 
 **Interface only:** never touch layers, media or compositions.
 

@@ -762,7 +762,8 @@ declare namespace pm {
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean }): Promise<JsonObject>;
+      /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. */
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null }): Promise<JsonObject>;
     }
   }
 

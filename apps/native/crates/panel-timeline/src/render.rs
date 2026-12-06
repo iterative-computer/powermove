@@ -490,6 +490,10 @@ pub struct Scene {
     pub fps: f64,
     pub work_area: (f64, f64),
     pub markers: Vec<Marker>,
+    /// The beat grid (`chrome.timeline.beatGrid`): beats and downbeats in
+    /// seconds, drawn through the tracks behind the markers.
+    pub beats: Vec<f64>,
+    pub downbeats: Vec<f64>,
     pub bars: Vec<Bar>,
     stagger: std::sync::Arc<HashMap<String, Vec<crate::stagger::Band>>>,
     transitions: std::sync::Arc<HashMap<String, Vec<TransitionCapsule>>>,
@@ -995,6 +999,9 @@ impl Scene {
                 name: m.name.to_string_lossy(),
             })
             .collect();
+        let seconds = |ms: &Vec<u64>| ms.iter().map(|m| *m as f64 / 1000.).collect::<Vec<_>>();
+        scene.beats = seconds(&model.chrome.beats);
+        scene.downbeats = seconds(&model.chrome.downbeats);
         if let Some(previous) = previous {
             scene.stagger = previous.stagger.clone();
             scene.preview_selection(std::sync::Arc::new(SceneSelection::new(
@@ -1287,6 +1294,8 @@ impl Scene {
             fps,
             work_area: (0., duration),
             markers: vec![],
+            beats: vec![],
+            downbeats: vec![],
             bars: vec![],
             stagger: Default::default(),
             transitions,
@@ -2378,6 +2387,27 @@ impl Scene {
                 break;
             };
             i = next;
+        }
+        // The beat grid: a faint line on every beat, a stronger one on each
+        // bar's first beat, from the ruler's foot through the tracks.
+        for (strong, times) in [(false, &self.beats), (true, &self.downbeats)] {
+            for (i, at) in times.iter().enumerate() {
+                if !strong && self.downbeats.iter().any(|d| (d - at).abs() < 0.01) {
+                    continue;
+                }
+                let x = v.x(*at);
+                if x < v.layer_column || x > v.width {
+                    continue;
+                }
+                let mut o = Op::new(
+                    format!("{}:{i}", if strong { "downbeat" } else { "beat" }),
+                    "rect",
+                    Rect::new(x, h, m.border as f64, v.height - h),
+                    if strong { c.accent } else { c.secondary },
+                );
+                o.opacity = if strong { 0.32 } else { 0.14 };
+                ops.push(o);
+            }
         }
         // Marker pins sit on the ruler's foot; a guide drops through the tracks.
         for marker in &self.markers {

@@ -4554,6 +4554,25 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
+    // Beat and bar lines (seconds), at most 4000 of each.
+    if input["beatGrid"].is_object() {
+        let times = |key: &str| -> Vec<f64> {
+            input["beatGrid"][key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_f64)
+                        .filter(|t| t.is_finite() && *t >= 0.)
+                        .take(4000)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.insert(
+            "beatGrid".into(),
+            json!({"beats": times("beats"), "downbeats": times("downbeats")}),
+        );
+    }
     if let Some(arr) = input["columns"].as_array() {
         let allowed = [
             "visibility",
