@@ -5259,9 +5259,21 @@ impl Editor {
                 on_focus_input: Some(on_focus_input),
             }
         };
+        if let Some(host) = &self.host {
+            let docked = self.layout.open_panels().into_iter().map(str::to_owned).collect();
+            host.borrow_mut().set_open_panels(docked);
+        }
         let component_state = if self.controls.components.is_empty() {
             serde_json::Value::Null
         } else {
+            // Each docked panel as `panels.<id>: true`, for switches that
+            // show and hide panels (Final Cut's Browser, Timeline, Inspector).
+            let docked: serde_json::Map<String, serde_json::Value> = self
+                .layout
+                .open_panels()
+                .into_iter()
+                .map(|id| (id.to_owned(), serde_json::Value::Bool(true)))
+                .collect();
             let base = serde_json::json!({
                 "activeTool": self.tool,
                 "tool": self.tool,
@@ -5269,6 +5281,7 @@ impl Editor {
                 "workspace": workspace::record_name(&self.record),
                 "maximizedPanel": self.maximized_panel,
                 "status": self.status,
+                "panels": docked,
             });
             let mounted = self.mounted_values.borrow();
             crate::kit::merge_component_state(&base, &mounted)

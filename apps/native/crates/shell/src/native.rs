@@ -4822,6 +4822,27 @@ fn resolve_component_style(
     r
 }
 
+/// `registry` with every control bound to a panel (`stateKey:
+/// "panels.<id>"`) given whether that panel is docked as its value.
+fn bind_panel_state(
+    registry: &ControlStyleRegistry,
+    open: &std::collections::BTreeSet<String>,
+) -> ControlStyleRegistry {
+    fn bind(spec: &mut pm_design::UiComponentSpec, open: &std::collections::BTreeSet<String>) {
+        if let Some(panel) = spec.state_key.as_deref().and_then(|k| k.strip_prefix("panels.")) {
+            spec.value = Some(serde_json::Value::Bool(open.contains(panel)));
+        }
+        for child in &mut spec.children {
+            bind(child, open);
+        }
+    }
+    let mut bound = registry.clone();
+    for mount in bound.components.values_mut() {
+        bind(&mut mount.component, open);
+    }
+    bound
+}
+
 /// A toolbar control's identifier read back as its command and arguments.
 fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
     let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
@@ -4972,6 +4993,9 @@ fn build_native_component_view(
             if spec.kind == UiComponentKind::Toggle {
                 btn.set_toggles_on_click(true);
                 btn.set_selected(spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false));
+            } else if let Some(on) = spec.value.as_ref().and_then(|v| v.as_bool()) {
+                // A switch bound to state (a panel's docked or not) shows it.
+                btn.set_selected(on);
             }
             btn.setToolTip(Some(&NSString::from_str(tip)));
             btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
@@ -6406,7 +6430,21 @@ impl Host {
     /// sanctioned AppKit toolbar component mounts across this window's native
     /// surfaces while leaving Settings permanently untouched.
     pub fn apply_control_styles(&mut self, registry: &pm_design::ControlStyleRegistry) {
-        self.apply_control_styles_inner(registry, false);
+        self.unbound_controls = registry.clone();
+        let bound = bind_panel_state(registry, &self.open_panels);
+        self.apply_control_styles_inner(&bound, false);
+    }
+
+    /// The panels docked in the window now: toolbar controls bound to them
+    /// (`stateKey: "panels.<id>"`) light as Final Cut's Browser, Timeline and
+    /// Inspector switches do. Rebuilds only when the set changes.
+    pub fn set_open_panels(&mut self, open: std::collections::BTreeSet<String>) {
+        if self.open_panels == open {
+            return;
+        }
+        self.open_panels = open;
+        let bound = bind_panel_state(&self.unbound_controls, &self.open_panels);
+        self.apply_control_styles_inner(&bound, false);
     }
 
     fn apply_control_styles_inner(
@@ -8656,6 +8694,11 @@ pub struct Host {
     control_toolbar_hidden: Vec<String>,
     hide_extension_items: bool,
     control_styles: ControlStyleRegistry,
+    /// The registry as the window gave it, before panel state was bound in.
+    unbound_controls: ControlStyleRegistry,
+    /// The panels docked in this window: a mounted control with
+    /// `stateKey: "panels.<id>"` shows lit while its panel is docked.
+    open_panels: std::collections::BTreeSet<String>,
     selected_tool: RefCell<String>,
     disabled_tools: RefCell<std::collections::BTreeSet<String>>,
     shape_variant: RefCell<String>,
@@ -8918,6 +8961,8 @@ impl Host {
             control_toolbar_hidden: Vec::new(),
             hide_extension_items: false,
             control_styles: ControlStyleRegistry::default(),
+            unbound_controls: ControlStyleRegistry::default(),
+            open_panels: Default::default(),
             selected_tool: RefCell::new("toolSelect".into()),
             disabled_tools: RefCell::default(),
             shape_variant: RefCell::new("rect".into()),

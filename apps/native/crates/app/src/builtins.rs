@@ -2406,6 +2406,10 @@ impl Controller {
             if let Some(rh) = tl.row_height {
                 t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
             }
+            // Detailed track headers are two lines: their rows have the room.
+            if tl.track_headers.as_deref() == Some("detailed") {
+                t.metrics.track_row = t.metrics.track_row.max(48.);
+            }
             if let Some(cr) = tl.clip_radius {
                 t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
             }
