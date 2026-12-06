@@ -1,5 +1,11 @@
 # Viewer built-in v4 panel — 2026-11-01
 
+## Customizing a fork
+
+Call `fork_builtin_extension` with `{"id":"viewer"}` to copy this panel into your extension staging directory. Edit panel.tsx (transport, menus, readouts and overlays); retain the native canvas slots for the live viewer and gizmos.
+Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
+Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"viewer-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
+
 Status: **partial implementation; not application cutover or visual acceptance**.
 The supported chrome uses the existing UI-kit entry directly, as ui-kit.md permits
 until the compiler/export owner reconciles `powermove/ui`. No new component,

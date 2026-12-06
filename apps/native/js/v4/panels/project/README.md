@@ -1,5 +1,11 @@
 # Project v4 panel — 2026-11-01
 
+## Customizing a fork
+
+Call `fork_builtin_extension` with `{"id":"assets"}` to copy this panel into your extension staging directory. Edit index.tsx (project header, grid/list rows, empty states and actions); keep ProjectService and its host operations for media data.
+Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
+Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"assets-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
+
 Panel `assets`, title **Project**, left dock, tabbed with **Effect Controls**.
 Built against `docs/native/design/panels/media-browser.md`, the shared panel
 rules/owner decisions, `docs/native/ui-kit.md` and the actual `pm-panel-media`

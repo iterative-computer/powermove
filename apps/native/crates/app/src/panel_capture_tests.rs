@@ -137,6 +137,46 @@ fn capture_builtin_panels() {
                     )).wait().unwrap().unwrap();
                     for (_, ticket) in r.runtime.publish() { wait_export_publication(ticket.unwrap()); }
                 }
+                // Capture a shipped fork on the same synthetic project, using
+                // the identical native painter and panel identity as the built-in.
+                if let Ok(mode) = std::env::var("PM_PANEL_CAPTURE_FORK") {
+                    use pm_mcp::extensions::ExtensionHost;
+                    let profile = tempfile::tempdir().unwrap();
+                    let host = crate::extension_authoring::AppExtensions::new(profile.path().to_owned());
+                    let fork =
+                        pm_mcp::extensions::fork(&host, panel, None, &profile.path().join("stage")).unwrap();
+                    let dir = std::path::PathBuf::from(fork["dir"].as_str().unwrap());
+                    assert!(matches!(mode.as_str(), "unchanged" | "edited"));
+                    if mode == "edited" {
+                        assert_eq!(panel, "inspector", "sample edit is for Properties");
+                        let path = dir.join("view.tsx");
+                        let source = std::fs::read_to_string(&path).unwrap();
+                        let original = "          Properties\n        </text>";
+                        assert!(source.contains(original));
+                        std::fs::write(
+                            path,
+                            source.replacen(original, "          Custom Properties\n        </text>", 1),
+                        )
+                        .unwrap();
+                    }
+                    let manifest = host
+                        .manifest(
+                            &serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap())
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let compiler = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+                    let graph = compiler
+                        .compile(&dir, manifest["entry"].as_str().unwrap(), 4)
+                        .unwrap()
+                        .to_json();
+                    drop(compiler);
+                    wait_export_publication(
+                        r.runtime
+                            .replace(panel, fork["forkId"].as_str().unwrap(), &graph)
+                            .unwrap(),
+                    );
+                }
                 let capture_time = apply_capture_selection(&r);
                 if panel == "timeline" && let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_EXPAND") {
                     let ticket = r.runtime.timeline_action(serde_json::json!({"type":"disclosure", "id":pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer)), "open":true})).unwrap();

@@ -1,5 +1,11 @@
 # Timeline v4 panel — 2026-11-01
 
+## Customizing a fork
+
+Call `fork_builtin_extension` with `{"id":"timeline"}` to copy this panel into your extension staging directory. Edit panel.tsx (header, layer rows, columns, and clip/graph controls); keep the native timeline surface and host commands for actual editing.
+Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
+Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"timeline-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
+
 **Provisional implementation; not a complete timeline or an application cutover.**
 The build spec is `docs/native/design/panels/timeline.md`, with the shared panel
 rules and Owner decisions in `docs/native/design/panels/README.md`. Model behavior

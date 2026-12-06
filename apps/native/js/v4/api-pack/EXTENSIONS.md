@@ -323,7 +323,7 @@ panel in its place, with the same data and actions. Built-in ids: `timeline`,
 `export`. Settings ships its source but is reserved: it can't be replaced.
 
 To remove a fork, delete its folder and publish it as `removed`: the built-in
-comes back. When the app ships a newer built-in, call `pm.extensions.rebase({ id: "timeline-fork" })` in `run_script` to merge the upstream changes into your fork in the stage and
+comes back. Each fork includes a README naming its editable view files and host bindings to preserve. The shared runtime modules provide the same exports the original built-in imports. When the app ships a newer built-in, call `pm.extensions.rebase({ id: "timeline-fork" })` in `run_script` to merge the upstream changes into your fork in the stage and
 list `conflicts` to resolve by hand (`baseDir` is the old base, `oursDir` the
 new built-in). Then publish it as `updated`.
 

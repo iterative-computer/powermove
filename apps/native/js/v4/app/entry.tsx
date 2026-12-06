@@ -13,6 +13,7 @@ import * as hostApi from "../src/host-api";
 import * as components from "../src/components";
 import * as memo from "../src/memo";
 import * as renderer from "../src/renderer";
+import * as builtin from "../src/builtin";
 import {
   HostClient,
   type HostIdentity,
@@ -204,7 +205,9 @@ const RUNTIME: Record<string, any> = {
   "powermove/components": components,
   "powermove/memo": memo,
   "powermove/renderer": renderer,
-  "powermove/builtin": {},
+  // The same module namespace the shipped panels import. The linker exposes
+  // every runtime export automatically, including helpers added in the future.
+  "powermove/builtin": builtin,
 };
 
 const hot = {

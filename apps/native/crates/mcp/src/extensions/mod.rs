@@ -36,6 +36,10 @@ pub trait ExtensionHost: Send + Sync {
     fn history(&self) -> PathBuf;
     /// The shipped built-in extension sources, read-only.
     fn builtins(&self) -> Option<PathBuf>;
+    /// Whether a shipped surface is eligible for replacement by a fork.
+    fn can_fork_builtin(&self, _id: &str) -> bool {
+        true
+    }
     /// The frozen manifest parser (apiVersion 1–4), normalized.
     fn manifest(&self, raw: &Value) -> std::result::Result<Value, String>;
     /// Compile with the app's own toolchain and activate in a throwaway runtime.
@@ -1093,20 +1097,24 @@ pub fn fork(
         .ok_or_else(|| Error::unavailable(crate::catalog::backing("fork_builtin_extension")))?;
     let builtins = fs::canonicalize(&builtins)?;
     let source = builtins.join(id);
-    if !source.join("manifest.json").is_file() {
+    let exists = source.join("manifest.json").is_file();
+    if !exists || !host.can_fork_builtin(id) {
         let mut ids = Vec::new();
         for entry in sorted(&builtins)? {
             if let Ok(name) = entry.file_name().into_string()
                 && extension_id(&name)
+                && host.can_fork_builtin(&name)
                 && entry.path().join("manifest.json").is_file()
             {
                 ids.push(name);
             }
         }
-        return Err(invalid(format!(
-            "Unknown built-in extension: {id}. Forkable ids: {}",
-            ids.join(", ")
-        )));
+        let reason = if exists {
+            format!("Built-in extension {id} is protected and cannot be forked.")
+        } else {
+            format!("Unknown built-in extension: {id}.")
+        };
+        return Err(invalid(format!("{reason} Forkable ids: {}", ids.join(", "))));
     }
     let tree = read_tree(&source, None, &mut Budget { files: 0, bytes: 0 })?;
     let raw = manifest_object(tree.files.get("manifest.json"), "built-in")?;

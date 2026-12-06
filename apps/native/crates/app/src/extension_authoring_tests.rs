@@ -123,7 +123,18 @@ fn supported_built_ins_fork_and_compile_but_settings_is_protected() {
             serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
         let parsed = host.manifest(&raw).unwrap();
         assert_eq!(replaced_panel(&parsed), Some(panel));
-        check(&dir, &parsed).unwrap_or_else(|e| panic!("{panel} fork: {e}"));
+        assert!(
+            dir.join("README.md").is_file(),
+            "{panel} fork documentation"
+        );
+        let readme = fs::read_to_string(dir.join("README.md")).unwrap();
+        assert!(
+            readme.contains("## Customizing a fork"),
+            "{panel} fork documentation"
+        );
+        // Exercise publication, not just compilation: the same path agents use.
+        publish_fork(panel, None);
+        println!("{panel}: unedited fork compiled, published and replaced the built-in");
     }
     // The copy is content-addressed: a second call reuses it.
     assert_eq!(host.builtins().unwrap(), builtins);
@@ -131,6 +142,155 @@ fn supported_built_ins_fork_and_compile_but_settings_is_protected() {
 }
 
 const PROJECT: &str = r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[{"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]},"position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##;
+
+/// Publish via the same MCP tools agents call, then open the *installed* source
+/// on the native panel runtime. Each case gets its own isolated profile.
+fn publish_fork(panel: &str, edit: Option<(&str, &str, &str, &str)>) {
+    use pm_mcp::{Automation, McpSession};
+    use std::sync::{Arc, Mutex};
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let live = root.join("extensions");
+    let mut automation = Automation::new(root.to_owned(), root.join("exports")).unwrap();
+    automation
+        .create_project(&json!({"name":"Synthetic"}))
+        .unwrap();
+    automation.extensions = Some(Arc::new(AppExtensions::new(root.to_owned())));
+    let mut session = McpSession::new(Arc::new(Mutex::new(automation)));
+    session
+        .dispatch(
+            "start_session",
+            &json!({"prompt":"Customize a built-in panel","includeExtensionStaging":true}),
+        )
+        .unwrap();
+    let forked = session
+        .dispatch("fork_builtin_extension", &json!({"id":panel}))
+        .unwrap_or_else(|e| panic!("{panel} fork: {e:?}"));
+    let id = forked["forkId"].as_str().unwrap();
+    let dir = PathBuf::from(forked["dir"].as_str().unwrap());
+    if let Some((file, original, replacement, _)) = edit {
+        let path = dir.join(file);
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(
+            source.contains(original),
+            "{panel}: edit source no longer present"
+        );
+        fs::write(path, source.replacen(original, replacement, 1)).unwrap();
+    }
+    let published = session
+        .dispatch(
+            "publish_extensions",
+            &json!({
+                "extensions":[{"id":id,"action":"created","summary":"Customize panel"}]
+            }),
+        )
+        .unwrap_or_else(|e| panic!("{panel} publish: {e:?}"));
+    assert!(published["changeSetId"].is_string(), "{panel}: {published}");
+    let (target, texts) = drawn(&live, id);
+    assert_eq!(target, panel);
+    if let Some((_, _, _, expected)) = edit {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "{panel}: expected {expected:?}, got {texts:?}"
+        );
+        println!("{panel}: edited fork published and rendered {expected:?}");
+    }
+    session
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+}
+
+// Every panel family gets an actual, visible JSX edit (not a replacement
+// placeholder extension). Keep these examples small so the original mount,
+// host data, controls and model still execute after the change.
+macro_rules! edited_fork {
+    ($test:ident, $panel:literal, $file:literal, $before:literal, $after:literal, $text:literal) => {
+        #[test]
+        fn $test() {
+            publish_fork($panel, Some(($file, $before, $after, $text)));
+        }
+    };
+}
+edited_fork!(
+    edited_fork_timeline,
+    "timeline",
+    "panel.tsx",
+    "<Header frame={f} send={send} />",
+    "<Header frame={f} send={send} /><text>Custom Timeline</text>",
+    "Custom Timeline"
+);
+edited_fork!(
+    edited_fork_inspector,
+    "inspector",
+    "view.tsx",
+    "          Properties\n        </text>",
+    "          Custom Properties\n        </text>",
+    "Custom Properties"
+);
+edited_fork!(
+    edited_fork_viewer,
+    "viewer",
+    "panel.tsx",
+    "{viewCamera}",
+    "<text>Custom Viewer</text>{viewCamera}",
+    "Custom Viewer"
+);
+edited_fork!(
+    edited_fork_assets,
+    "assets",
+    "index.tsx",
+    "          Project\n        </text>",
+    "          Custom Project\n        </text>",
+    "Custom Project"
+);
+edited_fork!(
+    edited_fork_fxbrowser,
+    "fxbrowser",
+    "panel.tsx",
+    "        Effects\n      </text>",
+    "        Custom Effects\n      </text>",
+    "Custom Effects"
+);
+edited_fork!(
+    edited_fork_layer_effects,
+    "layer-effects",
+    "contract.ts",
+    r#"PANEL_TITLE = "Effect Controls""#,
+    r#"PANEL_TITLE = "Custom Effect Controls""#,
+    "Custom Effect Controls"
+);
+edited_fork!(
+    edited_fork_color,
+    "color",
+    "contract.ts",
+    r#"PANEL_TITLE = "Color""#,
+    r#"PANEL_TITLE = "Custom Color""#,
+    "Custom Color"
+);
+edited_fork!(
+    edited_fork_easing,
+    "easing",
+    "model.ts",
+    r#"PANEL_TITLE = "Easing""#,
+    r#"PANEL_TITLE = "Custom Easing""#,
+    "Custom Easing"
+);
+edited_fork!(
+    edited_fork_export,
+    "export",
+    "panel.tsx",
+    r#"                : "Export"}"#,
+    r#"                : "Custom Export"}"#,
+    "Custom Export"
+);
+edited_fork!(
+    edited_fork_agent,
+    "agent",
+    "view.tsx",
+    "<Header s={s} n={n} send={send} menu={menu} />",
+    "<Header s={s} n={n} send={send} menu={menu} /><text>Custom Agent</text>",
+    "Custom Agent"
+);
 
 /// The live extension's panel as a window would draw it: compiled from the
 /// user folder and mounted on a real kernel, in place of a built-in for a fork.
@@ -158,13 +318,32 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
         .wait()
         .unwrap()
         .unwrap();
-    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let panel = replaced_panel(&parsed).unwrap_or(id).to_owned();
+    let mut old_generation = None;
     let ticket = match replaced_panel(&parsed) {
-        Some(built_in) => panels.replace(built_in, id, &graph),
+        Some(built_in) => {
+            settle(panels.mount(built_in).unwrap()).unwrap();
+            // Export is a window panel: it does not draw until opened.
+            if built_in == "export" {
+                settle(panels.show(built_in).unwrap()).unwrap();
+            }
+            old_generation = Some(
+                panels
+                    .take_publications()
+                    .into_iter()
+                    .find(|p| p.panel == panel)
+                    .expect("built-in surface")
+                    .generation,
+            );
+            panels.replace(built_in, id, &graph)
+        }
         None => panels.mount_extension(id, &graph, None),
     };
-    settle(ticket.unwrap()).unwrap();
+    settle(ticket.unwrap()).unwrap_or_else(|e| panic!("{id} activation: {e}"));
+    if panel == "export" {
+        settle(panels.show(&panel).unwrap()).unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let publication = loop {
         let _ = panels.publish();
@@ -172,13 +351,20 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
             .take_publications()
             .into_iter()
             .rev()
-            .find(|p| p.panel == panel)
+            .find(|p| p.panel == panel && !p.surface.nodes().is_empty())
         {
+            assert_ne!(
+                old_generation,
+                Some(p.generation),
+                "{id} must replace the original generation"
+            );
             break p;
         }
         assert!(Instant::now() < deadline, "{id} never drew {panel}");
         std::thread::sleep(Duration::from_millis(5));
     };
+    let errors = panels.take_errors();
+    assert!(errors.is_empty(), "{id}: {errors:?}");
     let surface = publication.surface.clone();
     if panel == "status-bar" {
         let panels = std::sync::Arc::new(panels);
@@ -482,13 +668,18 @@ fn an_agent_adds_a_panel_a_timeline_column_and_a_viewer_overlay_then_one_is_undo
 fn pm555_unknown_fork_lists_builtin_ids() {
     let profile = scratch("pm-effect-reference");
     let host = AppExtensions::new(profile.clone());
-    let error = fork(&host, "effects", None, &profile.join("stage")).unwrap_err();
-    for panel in pm_builtins::BUILTIN_PANELS.iter() {
-        assert!(
-            error.message.contains(panel.id.as_str()),
-            "{}",
-            error.message
-        );
+    let mut expected: Vec<_> = BUILTIN_PANELS.iter()
+        .map(|panel| panel.id.as_str())
+        .filter(|id| !is_protected_surface(id))
+        .collect();
+    expected.sort_unstable();
+    for id in ["effects", "settings"] {
+        let error = fork(&host, id, None, &profile.join("stage")).unwrap_err();
+        let (_, listed) = error.message.split_once("Forkable ids: ").unwrap();
+        assert_eq!(listed.split(", ").collect::<Vec<_>>(), expected);
+        if id == "settings" {
+            assert!(error.message.contains("protected"));
+        }
     }
     fs::remove_dir_all(profile).unwrap();
 }

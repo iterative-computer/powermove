@@ -1,5 +1,7 @@
 # Settings v4 extension
 
+Settings is protected: its source is shipped for reference only. It cannot be forked, replaced, or customized through extensions.
+
 Worker-side Settings content and controller. This is an integration candidate,
 not a completed native Settings window or a visual acceptance claim. The only
 production imports are Preact, the v4 renderer/host client and the UI kit. Test

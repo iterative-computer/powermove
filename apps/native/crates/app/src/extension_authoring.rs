@@ -150,6 +150,9 @@ impl ExtensionHost for AppExtensions {
     fn builtins(&self) -> Option<PathBuf> {
         pm_builtins::builtin_sources(&self.profile.join("builtin-extensions")).ok()
     }
+    fn can_fork_builtin(&self, id: &str) -> bool {
+        !is_protected_surface(id)
+    }
     fn manifest(&self, raw: &Value) -> Result<Value, String> {
         parse_manifest(raw)
     }
