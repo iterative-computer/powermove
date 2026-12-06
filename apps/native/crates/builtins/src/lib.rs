@@ -4554,6 +4554,9 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
+    if input["linkedAudio"] == json!(true) {
+        out.insert("linkedAudio".into(), json!(true));
+    }
     if input["trackHeaders"] == json!("detailed") {
         out.insert("trackHeaders".into(), json!("detailed"));
     }

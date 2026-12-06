@@ -538,6 +538,98 @@ impl TimelineModel {
             ..Default::default()
         }
     }
+    /// The video clips whose sound shows on linked audio lane `n`.
+    fn linked_ids(&self, n: usize) -> Vec<String> {
+        let layout = self.track_layout();
+        crate::tracks::linked_audio(&self.index, &layout)
+            .into_iter()
+            .nth(n)
+            .map(|(_, ids)| ids)
+            .unwrap_or_default()
+    }
+    /// A click on a linked audio lane's header selects its clips, as a click
+    /// on any track header does.
+    pub fn linked_select(&mut self, n: usize, modifiers: crate::Modifiers) -> Plan {
+        let lane_ids = self.linked_ids(n);
+        self.key_selection_active = false;
+        let ids = if modifiers.shift || modifiers.command() {
+            let mut next = self.selection.layers().to_vec();
+            let all = !lane_ids.is_empty() && lane_ids.iter().all(|id| next.contains(id));
+            if all {
+                next.retain(|id| !lane_ids.contains(id));
+            } else {
+                next.extend(lane_ids.into_iter().filter(|id| !self.selection.layers().contains(id)));
+            }
+            next
+        } else {
+            lane_ids
+        };
+        Plan {
+            calls: vec![pm_kernel::SelectionCall::Layers { ids, add: false }.user().into()],
+            ..Default::default()
+        }
+    }
+    /// A linked audio lane's switches: Mute silences its clips' own sound
+    /// (their picture plays on), Solo and Lock act on its clips.
+    pub fn linked_switch(&self, n: usize, switch: &str, time: f64) -> Result<Plan, ModelError> {
+        let clips: Vec<_> = self
+            .linked_ids(n)
+            .iter()
+            .filter_map(|id| self.index.layer(id))
+            .filter(|l| !l.effectively_locked || switch == "lock")
+            .collect();
+        if clips.is_empty() {
+            return Ok(Plan::default());
+        }
+        let (label, commands): (&str, Vec<Command>) = match switch {
+            "mute" | "visibility" | "audio" => {
+                let muted = clips.iter().all(|l| l.audio_muted);
+                let commands = clips
+                    .iter()
+                    .map(|l| {
+                        let mut patch = Map::new();
+                        patch.insert("audioMuted", Value::Bool(!muted));
+                        ContentCommand::Set { layer_id: l.id.clone(), patch, time }.into()
+                    })
+                    .collect();
+                (if muted { "Unmute Track" } else { "Mute Track" }, commands)
+            }
+            "solo" => {
+                let solo = clips.iter().all(|l| l.solo);
+                let commands = clips
+                    .iter()
+                    .map(|l| {
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch { solo: Some(!solo), ..Default::default() },
+                        }
+                        .into()
+                    })
+                    .collect();
+                (if solo { "Unsolo Track" } else { "Solo Track" }, commands)
+            }
+            "lock" => {
+                let locked = clips.iter().all(|l| l.locked);
+                let commands = clips
+                    .iter()
+                    .map(|l| {
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch { locked: Some(!locked), ..Default::default() },
+                        }
+                        .into()
+                    })
+                    .collect();
+                (if locked { "Unlock Track" } else { "Lock Track" }, commands)
+            }
+            other => return Err(ModelError::UnknownId(other.into())),
+        };
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some(label.into());
+        }
+        Ok(plan)
+    }
     /// Deletes every unlocked clip on a track lane in one undo step.
     pub fn delete_track_clips(
         &self,

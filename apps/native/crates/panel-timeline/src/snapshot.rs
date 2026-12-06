@@ -95,6 +95,8 @@ pub struct Layer {
     pub motion_blur: bool,
     pub blend_mode: String,
     pub audio_muted: bool,
+    /// A video clip that carries its own sound (`d.embeddedAudio`).
+    pub embedded_audio: bool,
     pub collapsed: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
@@ -1028,6 +1030,7 @@ impl TimelineIndex {
                 .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
                 .unwrap_or_else(|| "normal".to_owned()),
             audio_muted: boolean(layer.get("d").and_then(|n| n.get("audioMuted"))),
+            embedded_audio: boolean(layer.get("d").and_then(|n| n.get("embeddedAudio"))),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),

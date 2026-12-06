@@ -757,7 +757,10 @@ impl Controller {
         if let Some(grid) = &window_timeline.beat_grid {
             window.insert("beatGrid".into(), json!(grid));
         }
-        if let Some(style) = &window_timeline.track_headers {
+        if window_timeline.linked_audio == Some(true) {
+                window.insert("linkedAudio".into(), json!(true));
+            }
+            if let Some(style) = &window_timeline.track_headers {
             window.insert("trackHeaders".into(), json!(style));
         }
         if !window.is_empty() {
@@ -6227,6 +6230,9 @@ impl Controller {
             }
             if let Some(grid) = &next_timeline_chrome.beat_grid {
                 window.insert("beatGrid".into(), json!(grid));
+            }
+            if next_timeline_chrome.linked_audio == Some(true) {
+                window.insert("linkedAudio".into(), json!(true));
             }
             if let Some(style) = &next_timeline_chrome.track_headers {
                 window.insert("trackHeaders".into(), json!(style));

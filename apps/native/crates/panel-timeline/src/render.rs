@@ -574,6 +574,10 @@ pub trait ModelPresenter {
     fn waveform(&self, _layer: &crate::Layer) -> Option<Option<Waveform>> {
         None
     }
+    /// A video clip's own sound as its linked audio clip draws it.
+    fn linked_waveform(&self, _layer: &crate::Layer) -> Option<Option<Waveform>> {
+        None
+    }
     fn stagger_bands(&self, _layer: &crate::Layer, _time: f64) -> Vec<crate::stagger::Band> {
         vec![]
     }
@@ -965,8 +969,61 @@ impl Scene {
                     properties.entry(*lane).or_default().push(row);
                 }
             }
+            // Linked audio (`linkedAudio`): each sounding video clip's sound
+            // on its own lane above the audio tracks, a view of that clip.
+            let linked = if model.chrome.linked_audio {
+                crate::tracks::linked_audio(&model.index, &layout)
+            } else {
+                vec![]
+            };
+            let linked_rows = || -> Result<Vec<std::sync::Arc<PaintRow>>, Error> {
+                let mut out = vec![];
+                for (n, (_, ids)) in linked.iter().enumerate() {
+                    let mut lane_clips = vec![];
+                    for id in ids {
+                        let layer = model.index.layer(id).ok_or(Error::DuplicateId)?;
+                        let (from, duration) = model.index.strip_span(layer);
+                        lane_clips.push(Clip {
+                            id: format!("linked:{id}"),
+                            name: layer.name.to_string_lossy(),
+                            from,
+                            duration,
+                            label: Label::for_kind("audio"),
+                            selected: selected.contains(id.as_str()),
+                            locked: layer.effectively_locked,
+                            hidden: false,
+                            media: p.media(layer),
+                            audio: p.linked_waveform(layer),
+                            muted: layer.audio_muted,
+                            level: None,
+                            trim: None,
+                            missing_effect: None,
+                            cues: vec![],
+                            transitions: [None, None],
+                            transition_selected: None,
+                            filmstrip: None,
+                        });
+                    }
+                    out.push(std::sync::Arc::new(PaintRow {
+                        id: crate::tracks::linked_row_id(n),
+                        accessibility_label: format!("Audio {}", n + 1),
+                        depth: 0,
+                        selected: false,
+                        hovered: false,
+                        focused: false,
+                        content: RowContent::Track { clips: lane_clips },
+                    }));
+                }
+                Ok(out)
+            };
+            let mut linked_pending = Some(linked_rows()?);
             let mut tracks = vec![];
             for (area, lane) in layout.display_order() {
+                if area == Area::Audio
+                    && let Some(rows) = linked_pending.take()
+                {
+                    tracks.extend(rows);
+                }
                 tracks.push(std::sync::Arc::new(PaintRow {
                     id: json!(["track", format!("{area:?}"), lane]).to_string(),
                     accessibility_label: p
@@ -983,6 +1040,9 @@ impl Scene {
                 if !model.track_collapsed(area, lane) {
                     tracks.extend(properties.remove(&(area, lane)).unwrap_or_default());
                 }
+            }
+            if let Some(rows) = linked_pending.take() {
+                tracks.extend(rows);
             }
             tracks
         } else {
@@ -3586,7 +3646,9 @@ impl Frame {
                 (false, true) => Some(Edge::Out),
                 _ => None,
             };
-            (inside || edge.is_some()).then(|| (&o.id[5..], edge))
+            // A linked sound answers as the clip it belongs to.
+            let id = &o.id[5..];
+            (inside || edge.is_some()).then(|| (id.strip_prefix("linked:").unwrap_or(id), edge))
         };
         // Prefer a painted body, then let each strip own the padding inside
         // its row. Trim grips can reach past the drawn ends on that same row.

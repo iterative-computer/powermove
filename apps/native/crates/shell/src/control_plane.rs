@@ -606,6 +606,10 @@ pub struct TimelineChromeOverride {
     /// the track's name, its clip count or Solo and Mute). Absent: Powermove's.
     #[serde(default, alias = "trackHeaders", skip_serializing_if = "Option::is_none")]
     pub track_headers: Option<String>,
+    /// A video clip's own sound shows as a linked clip on an audio track
+    /// under it (Resolve, Premiere): a view of the same clip.
+    #[serde(default, alias = "linkedAudio", skip_serializing_if = "Option::is_none")]
+    pub linked_audio: Option<bool>,
 }
 
 /// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
@@ -789,6 +793,9 @@ impl TimelineChromeOverride {
         if let Some(grid) = p.get("beatGrid").or_else(|| p.get("beat_grid")) {
             self.beat_grid = BeatGrid::parse(grid);
         }
+        if let Some(on) = p.get("linkedAudio").or_else(|| p.get("linked_audio")) {
+            self.linked_audio = on.as_bool().filter(|on| *on);
+        }
         if let Some(style) = p.get("trackHeaders").or_else(|| p.get("track_headers")) {
             self.track_headers = style.as_str().filter(|s| *s == "detailed").map(str::to_owned);
         }
@@ -820,6 +827,7 @@ impl TimelineChromeOverride {
             "magneticStyle": self.magnetic_style.unwrap_or(false),
             "beatGrid": self.beat_grid,
             "trackHeaders": self.track_headers,
+            "linkedAudio": self.linked_audio.unwrap_or(false),
         })
     }
 }

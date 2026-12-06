@@ -148,6 +148,9 @@ pub fn parse_track_row(id: &str) -> Option<(crate::tracks::Area, usize)> {
 fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
     parse_track_row(intent.get("id")?.as_str()?)
 }
+fn linked_row(intent: &Value) -> Option<usize> {
+    crate::tracks::parse_linked_row(intent.get("id")?.as_str()?)
+}
 fn layer_row(intent: &Value) -> Result<String, Error> {
     match parse_row(string(intent, "id")?)? {
         RowId::Layer(id) => Ok(id),
@@ -241,6 +244,20 @@ pub async fn dispatch(
             client.model.rebuild_rows();
             persist = true;
             Plan::default()
+        }
+        "selectRow" if linked_row(intent).is_some() => {
+            let n = linked_row(intent).expect("checked");
+            let m = modifiers(
+                intent
+                    .get("modifiers")
+                    .ok_or(Error::InvalidIntent("modifiers"))?,
+            )?;
+            client.model.linked_select(n, m)
+        }
+        "disclosure" if linked_row(intent).is_some() => Plan::default(),
+        "switch" if linked_row(intent).is_some() => {
+            let n = linked_row(intent).expect("checked");
+            client.model.linked_switch(n, string(intent, "name")?, context.time)?
         }
         "selectRow" if track_row(intent).is_some() => {
             let (area, lane) = track_row(intent).expect("checked");
@@ -862,6 +879,17 @@ enum TrackRow {
         collapsed: bool,
     },
     Property(usize),
+    /// A linked audio lane (`linkedAudio`): the sound of the video clips on
+    /// one video lane, numbered first among the audio tracks.
+    Linked {
+        n: usize,
+        clip_ids: Vec<String>,
+        summary: String,
+        muted: bool,
+        solo: bool,
+        locked: bool,
+        section_start: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -871,6 +899,10 @@ pub(crate) struct TrackOutline {
     layout: Arc<Layout>,
     disclosure: Option<HashMap<(Area, usize), bool>>,
     outline: Vec<TrackRow>,
+    /// Whether linked audio lanes were shown, and how many: the audio
+    /// tracks number after them.
+    linked: bool,
+    linked_lanes: usize,
 }
 
 impl TrackOutline {
@@ -900,8 +932,41 @@ impl TrackOutline {
             }
         }
         let has_above_audio = layout.video > 0 || layout.captions > 0;
+        let linked = if model.chrome.linked_audio {
+            crate::tracks::linked_audio(&model.index, &layout)
+        } else {
+            vec![]
+        };
+        let linked_lanes = linked.len();
+        let mut linked_pending: Option<Vec<TrackRow>> = Some(
+            linked
+                .into_iter()
+                .enumerate()
+                .map(|(n, (_, ids))| {
+                    let clips: Vec<_> = ids.iter().filter_map(|id| model.index.layer(id)).collect();
+                    TrackRow::Linked {
+                        n,
+                        summary: match clips.as_slice() {
+                            [] => String::new(),
+                            [one] => one.name.to_string_lossy(),
+                            many => format!("{} clips", many.len()),
+                        },
+                        muted: !clips.is_empty() && clips.iter().all(|l| l.audio_muted),
+                        solo: !clips.is_empty() && clips.iter().all(|l| l.solo),
+                        locked: !clips.is_empty() && clips.iter().all(|l| l.effectively_locked),
+                        section_start: n == 0 && has_above_audio,
+                        clip_ids: ids,
+                    }
+                })
+                .collect(),
+        );
         let mut outline = vec![];
         for (area, lane) in layout.display_order() {
+            if area == Area::Audio
+                && let Some(rows) = linked_pending.take()
+            {
+                outline.extend(rows);
+            }
             let clips = clips_by_lane.remove(&(area, lane)).unwrap_or_default();
             let properties = properties_by_lane.remove(&(area, lane)).unwrap_or_default();
             let collapsed = model.track_collapsed(area, lane);
@@ -919,7 +984,7 @@ impl TrackOutline {
                 solo: !empty && clips.iter().all(|l| l.solo),
                 locked: !empty && clips.iter().all(|l| l.effectively_locked),
                 empty,
-                section_start: area == Area::Audio && lane == 0 && has_above_audio,
+                section_start: area == Area::Audio && lane == 0 && has_above_audio && linked_lanes == 0,
                 can_open: !properties.is_empty(),
                 collapsed,
             });
@@ -927,12 +992,17 @@ impl TrackOutline {
                 outline.extend(properties.into_iter().map(TrackRow::Property));
             }
         }
+        if let Some(rows) = linked_pending.take() {
+            outline.extend(rows);
+        }
         Self {
             index: model.index.clone(),
             rows: model.rows.clone(),
             layout,
             disclosure,
             outline,
+            linked: model.chrome.linked_audio,
+            linked_lanes,
         }
     }
 }
@@ -955,6 +1025,7 @@ fn track_window(
             && Arc::ptr_eq(&entry.rows, &model.rows)
             && Arc::ptr_eq(&entry.layout, &layout)
             && entry.disclosure.as_ref() == disclosure
+            && entry.linked == model.chrome.linked_audio
         {
             entry.clone()
         } else {
@@ -992,7 +1063,9 @@ fn track_window(
                     Area::Audio => "A",
                     Area::Captions => "C",
                 };
-                let label = format!("{short}{}", lane + 1);
+                // Linked audio lanes come first among the audio tracks.
+                let number = lane + 1 + if *area == Area::Audio { outline.linked_lanes } else { 0 };
+                let label = format!("{short}{number}");
                 let track_selected =
                     !clip_ids.is_empty() && clip_ids.iter().all(|id| selected.contains(id.as_str()));
                 json!({
@@ -1001,6 +1074,18 @@ fn track_window(
                     "summary": summary, "enabled": enabled, "solo": solo, "empty": empty,
                     "sectionStart": section_start, "selected": track_selected,
                     "canOpen": can_open, "expanded": !collapsed, "locked": locked,
+                })
+            }
+            TrackRow::Linked { n, clip_ids, summary, muted, solo, locked, section_start } => {
+                let label = format!("A{}", n + 1);
+                let track_selected =
+                    !clip_ids.is_empty() && clip_ids.iter().all(|id| selected.contains(id.as_str()));
+                json!({
+                    "id": crate::tracks::linked_row_id(*n),
+                    "kind": "track", "depth": 0, "track": label, "label": label, "audio": true,
+                    "summary": summary, "enabled": !muted, "solo": solo, "empty": clip_ids.is_empty(),
+                    "sectionStart": section_start, "selected": track_selected,
+                    "canOpen": false, "expanded": false, "locked": locked,
                 })
             }
             TrackRow::Property(i) => {

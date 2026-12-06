@@ -63,6 +63,34 @@ struct Unit {
     inner: usize,
     children: Vec<usize>,
 }
+/// The linked audio lanes a track-based editor shows (`linkedAudio`): per
+/// video lane holding video clips with their own sound, in lane order, the
+/// ids of those clips. Each shows its sound as a linked clip on its own
+/// audio lane (A1 under V1's), above the audio tracks. A view of the same
+/// layers: selecting or moving the sound acts on its clip.
+pub fn linked_audio(index: &TimelineIndex, layout: &Layout) -> Vec<(usize, Vec<String>)> {
+    let mut lanes: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for item in layout.items.iter().filter(|i| i.area == Area::Video) {
+        if index
+            .layer(&item.id)
+            .is_some_and(|l| l.kind == "video" && l.embedded_audio)
+        {
+            lanes.entry(item.lane).or_default().push(item.id.clone());
+        }
+    }
+    lanes.into_iter().collect()
+}
+/// A linked audio lane's row id (`["track","Linked",n]`), and back.
+pub fn linked_row_id(n: usize) -> String {
+    serde_json::json!(["track", "Linked", n]).to_string()
+}
+pub fn parse_linked_row(id: &str) -> Option<usize> {
+    let parts: Vec<serde_json::Value> = serde_json::from_str(id).ok()?;
+    match parts.as_slice() {
+        [kind, area, n] if kind == "track" && area == "Linked" => usize::try_from(n.as_u64()?).ok(),
+        _ => None,
+    }
+}
 pub fn area(kind: &str) -> Area {
     match kind {
         "audio" => Area::Audio,

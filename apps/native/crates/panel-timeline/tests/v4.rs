@@ -1560,3 +1560,61 @@ fn tracks_v4_select_mute_solo_and_va_section_divider() {
     assert_eq!(divider.bounds.x, 0.);
     assert_eq!(divider.bounds.width, 960.);
 }
+
+/// Linked audio (`linkedAudio`), as Resolve and Premiere show a clip: a
+/// sounding video clip's sound on A1 under V1, the music track after it as
+/// A2. The sound is a view of the clip: clicking it hits the clip, its
+/// lane's Mute silences the clip's own sound, and turning it off restores
+/// Powermove's tracks.
+#[test]
+fn linked_audio_shows_a_clips_sound_under_it_and_acts_on_the_clip() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
+    {"id":"shot","name":"Interview","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"embeddedAudio":true}},
+    {"id":"silent","name":"Drone","type":"video","from":4,"dur":2,"on":true,"p":{},"d":{"embeddedAudio":false}},
+    {"id":"music","name":"Music","type":"audio","from":0,"dur":6,"on":true,"p":{}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    let linked = |on: bool| {
+        let next = parse(&format!(r#"{{"chrome":{{"timeline":{{"linkedAudio":{on}}}}}}}"#)).unwrap();
+        actor
+            .handle()
+            .call_blocking("P", pm_kernel::Request::new(Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }))
+            .unwrap();
+    };
+    linked(true);
+    assert!(c.model.index.layer("shot").unwrap().embedded_audio);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap().clone();
+    let labels: Vec<_> = rows.iter().map(|r| r["label"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(labels, ["V1", "A1", "A2"]);
+    assert_eq!(rows[1]["id"], r#"["track","Linked",0]"#);
+    assert_eq!(rows[1]["summary"], "Interview", "only the clip with sound is linked");
+    assert_eq!(rows[1]["sectionStart"], true);
+    assert_eq!(rows[2]["sectionStart"], false);
+
+    let t = Tokens::new(Scheme::Dark, Accessibility::default());
+    let scene = paint::Scene::from_model(&c.model, &Presentation, &t, 0.).unwrap();
+    let painted: Vec<_> = (0..scene.total()).filter_map(|i| scene.navigate_first(i)).collect();
+    assert_eq!(painted, [r#"["track","Video",0]"#, r#"["track","Linked",0]"#, r#"["track","Audio",0]"#]);
+    let sound = scene.row(r#"["track","Linked",0]"#).unwrap();
+    assert!(matches!(&sound.content, paint::RowContent::Track { clips }
+        if clips.len() == 1 && clips[0].id == "linked:shot"));
+
+    // Mute on the linked lane silences the clip's own sound.
+    dispatch(&mut c, json!({"type":"switch","id":r#"["track","Linked",0]"#,"name":"mute"})).unwrap();
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][1]["enabled"], false);
+    assert!(c.model.index.layer("shot").unwrap().audio_muted);
+
+    // Off: Powermove's own tracks again.
+    linked(false);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let labels: Vec<_> = frame["window"]["rows"].as_array().unwrap().iter()
+        .map(|r| r["label"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(labels, ["V1", "A1"]);
+}

@@ -7423,6 +7423,41 @@ struct Presenter<'a> {
     layers: std::collections::HashMap<String, &'a pm_model::Node>,
     composition: Option<&'a str>,
 }
+impl Presenter<'_> {
+    /// A clip's sound as its waveform draws it: the streams its asset plays,
+    /// at its timing; `Some(None)` while the levels are being read.
+    fn sound_of(
+        &self,
+        layer: &pm_panel_timeline::Layer,
+    ) -> Option<Option<pm_panel_timeline::render::Waveform>> {
+        let asset = layer.asset.as_ref()?;
+        let path = self.sources.get(asset)?;
+        // The clip as its asset plays it: the streams heard, its timing.
+        let record = self
+            .published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("assets")?.get(asset));
+        let node = self.layers.get(&layer.id)?;
+        let trim = node.get("d").and_then(|d| d.get("trim"))
+            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
+            .filter(|trim| trim.is_finite())
+            .map_or(layer.trim, |trim| trim.max(0.));
+        let key = crate::waveforms::Key::of(path.clone(), record);
+        Some(match crate::waveforms::lookup(&key)? {
+            Some(levels) => Some(pm_panel_timeline::render::Waveform {
+                levels,
+                trim,
+                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
+            }),
+            None => {
+                self.wanted.borrow_mut().push(key);
+                None
+            }
+        })
+    }
+}
+
 impl ModelPresenter for Presenter<'_> {
     fn accessibility_label(&self, row: &RowId) -> String {
         match row {
@@ -7453,31 +7488,16 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "audio" {
             return None;
         }
-        let asset = layer.asset.as_ref()?;
-        let path = self.sources.get(asset)?;
-        // The clip as its asset plays it: the streams heard, its timing.
-        let record = self
-            .published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("assets")?.get(asset));
-        let node = self.layers.get(&layer.id)?;
-        let trim = node.get("d").and_then(|d| d.get("trim"))
-            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
-            .filter(|trim| trim.is_finite())
-            .map_or(layer.trim, |trim| trim.max(0.));
-        let key = crate::waveforms::Key::of(path.clone(), record);
-        Some(match crate::waveforms::lookup(&key)? {
-            Some(levels) => Some(pm_panel_timeline::render::Waveform {
-                levels,
-                trim,
-                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
-            }),
-            None => {
-                self.wanted.borrow_mut().push(key);
-                None
-            }
-        })
+        self.sound_of(layer)
+    }
+    fn linked_waveform(
+        &self,
+        layer: &pm_panel_timeline::Layer,
+    ) -> Option<Option<pm_panel_timeline::render::Waveform>> {
+        if !layer.embedded_audio {
+            return None;
+        }
+        self.sound_of(layer)
     }
     fn cues(&self, layer: &pm_panel_timeline::Layer) -> Vec<pm_panel_timeline::render::CueMark> {
         if layer.kind != "captions" {
