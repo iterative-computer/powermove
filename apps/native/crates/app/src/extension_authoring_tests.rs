@@ -900,6 +900,8 @@ fn forked_timeline_styles_reach_native_clip_paint() {
     fs::write(&path, source.replace(old, "Record<string, ClipStyle> { return {a: {fill: '#4422cc', fillMode: 'exact'}}; }")
         .replace("TimecodeStyle { return {}; }", "TimecodeStyle { return {color: '#3399ff', size: 24, weight: 700}; }")).unwrap();
     let (_, surface) = drawn_surface(&stage, "timeline-fork");
+    assert!(crate::builtins::timeline_keeps_native_canvas(&surface));
+    assert!(!crate::builtins::timeline_keeps_native_canvas(&pm_surface::Surface::default()));
     let meta = crate::builtins::timeline_style_metadata(&surface);
     let styles = read_clip_styles(&meta["clipStyles"]);
     assert_eq!(styles["a"].fill, Some(0x4422cc));
@@ -972,6 +974,79 @@ fn toolbar_source_fork_publishes_reordered_native_declaration() {
     call(&mut session, "finish_session", json!({"commit":true}));
     drop(session);
     let _ = fs::remove_dir_all(profile);
+}
+
+/// A published source fork retaining the native canvas follows live workspace
+/// switches without replacing its native transport or requiring a remount.
+#[test]
+fn forked_timeline_refreshes_live_workspace_columns() {
+    live_workspace_columns(true);
+}
+
+#[test]
+fn stock_timeline_refreshes_live_workspace_columns() {
+    live_workspace_columns(false);
+}
+
+fn live_workspace_columns(forked: bool) {
+    let profile = scratch("timeline-live-chrome");
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let kernel = actor.handle();
+    kernel.open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap())).wait().unwrap().unwrap();
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    if forked {
+        let host = AppExtensions::new(profile.clone());
+        let forked = fork(&host, "timeline", None, &profile.join("stage")).unwrap();
+        let dir = PathBuf::from(forked["dir"].as_str().unwrap());
+        let compiler = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+        let graph = compiler.compile(&dir, "mount.tsx", 4).unwrap().to_json();
+        drop(compiler);
+        settle(panels.replace("timeline", "timeline-fork", &graph).unwrap()).unwrap();
+    } else {
+        settle(panels.mount("timeline").unwrap()).unwrap();
+    }
+    let first = panels.take_publications().into_iter().find(|p| p.panel == "timeline").unwrap();
+    assert!(crate::builtins::timeline_keeps_native_canvas(&first.surface));
+    let has_id = |p: &pm_builtins::Publication, prefix: &str| {
+        p.surface.nodes().values().any(|n| n.props.get("id")
+            .and_then(Value::as_str).is_some_and(|id| id.starts_with(prefix)))
+    };
+    assert!(!has_id(&first, "timeline:label:"));
+    let mut native = pm_panel_timeline::TimelineModel::default();
+    native.sync(&kernel.published("synthetic").unwrap());
+    // In an open editor the realm receives the already-mounted native
+    // outline. Keep the old one here to exercise the same acknowledgement
+    // path as pm.chrome.timeline.set and the columns route of pm.timelineUi.set.
+    let native = std::sync::Arc::new(native);
+    panels.update_timeline_outline(native.clone(), false);
+    for (columns, shy) in [
+        (json!(["label", "blendMode", "parent", "shy", "motionBlur", "threeD"]), true),
+        (json!(["label"]), false),
+        (json!(["label", "blendMode", "parent", "shy", "motionBlur", "threeD"]), true),
+    ] {
+        let next = pm_model::json::parse(&json!({"chrome":{"timeline":{
+            "columns": columns, "clipColorMode":"label", "showColumnHeaders": true, "timecodeSize":24
+        }}}).to_string()).unwrap();
+        kernel.call("synthetic", pm_kernel::Request::new(pm_kernel::Caller::native(),
+            pm_kernel::WorkspaceCall::Mutate { next, threw: None })).wait().unwrap().unwrap();
+        assert!(panels.update_timeline_outline(native.clone(), true));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if panels.take_publications().into_iter().any(|p| {
+                p.panel == "timeline" && p.generation == first.generation
+                    && has_id(&p, "timeline:label:")
+                    && has_id(&p, "timeline:column-headers")
+                    && has_id(&p, "timeline:shy:") == shy
+                    && has_id(&p, "timeline:motionBlur:") == shy
+            }) { break; }
+            assert!(Instant::now() < deadline, "live timeline did not receive column settings: {:?}", panels.take_errors());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(panels.take_errors().is_empty());
+    panels.close();
+    actor.shutdown();
+    fs::remove_dir_all(profile).unwrap();
 }
 
 /// The real v4 fork publishes independent chrome roots. The native shell

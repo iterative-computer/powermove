@@ -189,6 +189,10 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
     };
     assert_eq!(gutter(224.), base.metrics.layer_column);
     assert_eq!(gutter(300.), 300.);
+    let clock = pm_model::json::parse(r#"{"chrome":{"timeline":{"timecodeSize":24}}}"#).unwrap();
+    let clock = crate::builtins::timeline_chrome(base.clone(), &clock, &serde_json::Value::Null);
+    assert_eq!(clock.typography.timecode, 24.);
+    assert!(clock.metrics.ruler >= (24. * clock.typography.dense_leading).ceil());
     let clips = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipRadius":2.5}}}"#).unwrap();
     let t2 = crate::builtins::timeline_chrome(base.clone(), &clips);
     assert_eq!(t2.metrics.clip_radius, 2.5);

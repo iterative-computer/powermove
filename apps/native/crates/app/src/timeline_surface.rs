@@ -7794,6 +7794,20 @@ fn interface_chrome_change_invalidates_timeline_layout() {
     assert!(!same_timeline_layout(&old, &next));
 }
 
+#[cfg(test)]
+mod chrome_layout_tests {
+    use super::{TimelineModel, same_timeline_layout};
+
+    #[test]
+    fn workspace_chrome_change_is_not_a_selection_only_timeline_update() {
+        let old = TimelineModel::default();
+        let mut next = old.clone();
+        assert!(same_timeline_layout(&old, &next));
+        next.chrome.columns = Some(vec!["label".into(), "blendMode".into()]);
+        assert!(!same_timeline_layout(&old, &next));
+    }
+}
+
 fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) -> Option<Arc<Graph>> {
     (model.graph_display != GraphDisplay::DopeSheet)
         .then(|| {

@@ -3866,18 +3866,23 @@ fn a_retheme_while_a_tree_compiles_shows_that_tree(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let b = select("l1");
     let shown = b.surface.revision();
+    let before = view.read_with(&vcx, |v, _| v.shown());
     view.update(&mut vcx, |v, cx| {
         v.publish(b, cx);
-        v.retheme(
-            pm_design::Tokens::new(pm_design::Scheme::Light, Default::default()),
-            cx,
-        );
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Light, Default::default());
+        // The shell may render repeatedly before the preparation worker
+        // installs this table. Repeating the same retheme must not keep
+        // invalidating its in-flight compilation.
+        for _ in 0..64 {
+            v.retheme(tokens.clone(), cx);
+        }
     });
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until && view.read_with(&vcx, |v, _| v.compiling()) {
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert_eq!(view.read_with(&vcx, |v, _| v.shown()), before + 2);
     assert_eq!(
         view.read_with(&vcx, |v, _| v.publication.surface.revision()),
         shown,

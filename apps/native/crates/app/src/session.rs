@@ -993,7 +993,8 @@ impl pm_shell::integration::Integration for Bridge {
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
             let timeline = shown.contains(&"timeline")
-                && !v.extensions.panel_replacements.contains_key("timeline");
+                && (!v.extensions.panel_replacements.contains_key("timeline")
+                    || v.builtins.timeline_place.is_some());
             // A panel not on screen (another one maximised, a workspace
             // without it) leaves no native playhead or timecode behind. Each
             // layout pass clears the places before this runs, so the change

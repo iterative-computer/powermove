@@ -2500,6 +2500,71 @@ impl Controller {
         Some(view.into_any_element())
     }
 
+    fn timeline_panel_tokens(&self) -> pm_design::Tokens {
+        let mut t = self.host.borrow().tokens.panel("timeline");
+        if let Some(p) = &self.published
+        {
+            // The stored workspace with the extensions' `timeline.chrome`
+            // over it: one decode for both.
+            let workspace = self.builtins.runtime.as_ref().map(|rt| rt.timeline_published(p.clone()).workspace).unwrap_or_else(|| p.workspace.clone());
+            t = timeline_chrome(t, &workspace);
+        }
+        {
+            let tl = &self.builtins.timeline_chrome;
+            if let Some(rh) = tl.row_height {
+                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
+            }
+            if let Some(cr) = tl.clip_radius {
+                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
+            }
+            if tl.show_headers == Some(false) {
+                t.metrics.layer_column = 0.0;
+            } else if let Some(gw) = tl.gutter_width {
+                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
+            }
+            if let Some(ru) = tl.ruler_height {
+                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
+            }
+            if let Some(kf) = tl.keyframe_size {
+                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
+            }
+        }
+        if self.published.as_ref().is_some_and(|p| self.builtins.timeline_style_scope.as_ref()
+                .is_some_and(|(doc, _)| *doc == p.snapshot.doc_id))
+            && let Some(size) = self.builtins.timecode_style.size
+        {
+            t.typography.timecode = size;
+            t.metrics.ruler = t.metrics.ruler.max((size * t.typography.dense_leading).ceil());
+        }
+        t
+    }
+
+    /// Workspace edits are not project/selection/time subscription changes.
+    /// Refresh the mounted JS projection explicitly and retheme the existing
+    /// native slots; neither operation should require replacing the panel.
+    pub(crate) fn refresh_live_timeline_chrome(&mut self, cx: &mut Context<Self>) {
+        let tokens = self.timeline_panel_tokens();
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |t, cx| t.set_tokens(tokens.clone(), cx));
+            if let Some(runtime) = &self.builtins.runtime {
+                runtime.update_timeline_outline(timeline.read(cx).model(), true);
+            }
+        }
+        let controls = Self::apply_timeline_chrome_to_controls(
+            &self.builtins.controls, &self.builtins.timeline_chrome,
+        );
+        if let Some(view) = self.builtins.views.get("timeline") {
+            view.update(cx, |v, cx| {
+                if *v.tokens() != tokens || *v.controls() != controls {
+                    v.retheme_with_controls(tokens, controls, cx);
+                }
+            });
+        }
+        if let Some(wake) = &self.playback_wake {
+            let _ = wake.try_send(());
+        }
+    }
+
     pub fn builtin_panel(
         &mut self,
         id: &str,
@@ -2525,44 +2590,11 @@ impl Controller {
                 .then(|| self.native_timeline_body(bounds, cx))
                 .flatten();
         };
-        // The panel's own look: its scopes (and a v1–3 theme's timeline
-        // surface) over the window's.
-        let mut t = self.host.borrow().tokens.panel(id);
-        if id == "timeline"
-            && let Some(p) = &self.published
-        {
-            // The stored workspace with the extensions' `timeline.chrome`
-            // over it: one decode for both.
-            t = timeline_chrome(t, &runtime.timeline_published(p.clone()).workspace);
-        }
-        if id == "timeline" {
-            let tl = &self.builtins.timeline_chrome;
-            if let Some(rh) = tl.row_height {
-                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
-            }
-            if let Some(cr) = tl.clip_radius {
-                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
-            }
-            if tl.show_headers == Some(false) {
-                t.metrics.layer_column = 0.0;
-            } else if let Some(gw) = tl.gutter_width {
-                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
-            }
-            if let Some(ru) = tl.ruler_height {
-                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
-            }
-            if let Some(kf) = tl.keyframe_size {
-                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
-            }
-        }
-        if id == "timeline"
-            && self.published.as_ref().is_some_and(|p| self.builtins.timeline_style_scope.as_ref()
-                .is_some_and(|(doc, _)| *doc == p.snapshot.doc_id))
-            && let Some(size) = self.builtins.timecode_style.size
-        {
-            t.typography.timecode = size;
-            t.metrics.ruler = t.metrics.ruler.max((size * t.typography.dense_leading).ceil());
-        }
+        let t = if id == "timeline" {
+            self.timeline_panel_tokens()
+        } else {
+            self.host.borrow().tokens.panel(id)
+        };
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
                 &self.builtins.controls,
@@ -2636,7 +2668,12 @@ impl Controller {
             v.set_header_hidden(header_hidden, window, cx);
         });
         if id == "timeline" {
-            if self.extensions.panel_replacements.contains_key("timeline") {
+            // A source fork normally retains the shipped native timeline
+            // canvas. Only a replacement that removes that contract opts out
+            // of the native playhead, clock, geometry and theme updates.
+            if self.extensions.panel_replacements.contains_key("timeline")
+                && !timeline_keeps_native_canvas(&view.read(cx).publication.surface)
+            {
                 self.builtins.timeline_place = None;
             } else {
                 let restored = self.builtins.natives.outline.set_native_only(false);
@@ -6231,20 +6268,6 @@ impl Controller {
         out
     }
 
-    fn timeline_tokens_for(
-        tokens: &pm_design::Tokens,
-        tl: &pm_shell::control_plane::TimelineChromeOverride,
-    ) -> pm_design::Tokens {
-        let workspace = if tl.is_empty() {
-            pm_model::Value::Null
-        } else {
-            let chrome = tl.to_camel_json();
-            pm_model::json::parse(&json!({ "chrome": { "timeline": chrome } }).to_string())
-                .unwrap_or(pm_model::Value::Null)
-        };
-        timeline_chrome(tokens.clone(), &workspace)
-    }
-
     pub(crate) fn sync_surface_control_styles(
         &mut self,
         tokens: &pm_design::Tokens,
@@ -6255,7 +6278,7 @@ impl Controller {
         let tl = self.builtins.timeline_chrome.clone();
         let show_footer = tl.show_footer.unwrap_or(true);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
-        let timeline_tokens = Self::timeline_tokens_for(tokens, &tl);
+        let timeline_tokens = self.timeline_panel_tokens();
         let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |ts, cx| {
@@ -6271,7 +6294,7 @@ impl Controller {
             let (view_tokens, view_controls) = if id == "timeline" {
                 (timeline_tokens.clone(), &timeline_controls)
             } else {
-                (tokens.clone(), controls)
+                (tokens.panel(id), controls)
             };
             let hidden = self.builtins.hidden_panel_headers.contains(id)
                 || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
@@ -7795,6 +7818,17 @@ fn painter_answer(text: &str) -> Option<Value> {
     }
 }
 
+/// Source forks retain native transport and placement when they retain the
+/// shipped canvas. Standalone replacement panels must not get an extra clock
+/// or playhead drawn over their own contents.
+pub(crate) fn timeline_keeps_native_canvas(surface: &pm_surface::Surface) -> bool {
+    surface.nodes().values().any(|n| {
+        matches!(n.r#type.as_str(), "canvas" | "frame")
+            && n.props.get("id").and_then(Value::as_str) == Some("timeline:surface")
+            && n.props.get("surface").and_then(Value::as_str) == Some("timeline")
+    })
+}
+
 /// Read the timeline root's appearance description from its published surface.
 pub(crate) fn timeline_style_metadata(surface: &pm_surface::Surface) -> &Value {
     surface.nodes().values().find(|n| n.props.get("id").and_then(Value::as_str) == Some("timeline"))
@@ -7876,6 +7910,7 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     }
     if let Some(size) = field("timecodeSize", 9., 48., false) {
         t.typography.timecode = size as f32;
+        t.metrics.ruler = t.metrics.ruler.max((t.typography.timecode * t.typography.dense_leading).ceil());
     }
     // A reversed surface order swaps the track and gutter fills (T1).
     let reversed = workspace

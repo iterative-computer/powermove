@@ -4337,7 +4337,7 @@ pub(crate) fn write_kernel_timeline_chrome(
     if !next_timeline.is_null() {
         let _ = json_to_model(&next_timeline)?;
     }
-    cx.spawn(async move |_this, _cx| {
+    cx.spawn(async move |this, cx| {
         for _ in 0..8 {
             let Some(ack) = kernel
                 .call(
@@ -4388,6 +4388,15 @@ pub(crate) fn write_kernel_timeline_chrome(
             if let pm_kernel::Reply::Workspace(now) = replaced.reply
                 && now == next_model
             {
+                // A chrome-only edit has no document revision to wake the
+                // timeline. Refresh after the kernel acknowledges the new
+                // workspace, not just before the asynchronous write.
+                let _ = this.update(cx, |ctrl, cx| {
+                    if ctrl.session.as_ref().is_some_and(|s| s.project == project) {
+                        ctrl.refresh(cx);
+                        ctrl.refresh_live_timeline_chrome(cx);
+                    }
+                });
                 return;
             }
         }
