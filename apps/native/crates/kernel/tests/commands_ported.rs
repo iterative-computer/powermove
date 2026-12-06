@@ -778,16 +778,16 @@ fn label_color_is_optional_undoable_and_saved_independently_of_content_color() {
         patch: LayerPatch { label_color: Some(color.map(str::to_owned)), ..Default::default() },
     }.into();
     apply(&mut s, change(Some("orange")));
-    let value = root(&s);
-    let clip = &value.get("layers").unwrap().as_array().unwrap()[0];
+    let clip_value = |s: &DocumentStore| find(&host_layers(s), "clip").clone();
+    let clip = clip_value(&s);
     assert_eq!(clip.get("labelColor").and_then(Value::as_str), Some("orange"));
     assert_eq!(clip.get("d").unwrap().get("color").and_then(Value::as_str), Some("#FF0000"));
     let dir = common::TempDir::new("label-colour");
     let path = dir.path("label-colour.pmv");
     common::save_as(&mut s, &path).unwrap();
     let reopened = DocumentStore::open(pm_kernel::open_project(&path, Default::default()).unwrap());
-    assert_eq!(root(&reopened).get("layers").unwrap().as_array().unwrap()[0].get("labelColor").and_then(Value::as_str), Some("orange"));
+    assert_eq!(clip_value(&reopened).get("labelColor").and_then(Value::as_str), Some("orange"));
     assert!(s.execute(change(Some("not-a-colour")), Origin::Interface).is_err());
     apply(&mut s, change(None));
-    assert_eq!(root(&s).get("layers").unwrap().as_array().unwrap()[0].get("labelColor"), Some(&Value::Null));
+    assert_eq!(clip_value(&s).get("labelColor"), Some(&Value::Null));
 }
