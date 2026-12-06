@@ -690,3 +690,53 @@ fn forked_timeline_styles_reach_native_clip_paint() {
     assert_eq!(op.detail["top"], 0x4422cc);
     fs::remove_dir_all(profile).unwrap();
 }
+
+#[test]
+fn toolbar_source_fork_publishes_reordered_native_declaration() {
+    use pm_mcp::{Automation, McpSession};
+    use std::sync::{Arc, Mutex};
+    let profile = scratch("pm-toolbar-source");
+    let live = profile.join("extensions");
+    let mut automation = Automation::new(profile.clone(), profile.join("exports")).unwrap();
+    automation.create_project(&json!({"name":"Synthetic Toolbar"})).unwrap();
+    automation.extensions = Some(Arc::new(AppExtensions { profile: profile.clone(), roots: vec![live.clone()] }));
+    let host = Arc::new(Mutex::new(automation));
+    let mut session = McpSession::new(host);
+    let call = |session: &mut McpSession, name: &str, args: Value| -> Value {
+        let result = session.call(name, args);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    call(&mut session, "start_session", json!({"prompt":"Custom toolbar","includeExtensionStaging":true}));
+    let forked = call(&mut session, "fork_builtin_extension", json!({"id":"toolbar"}));
+    let dir = PathBuf::from(forked["dir"].as_str().unwrap());
+    fs::write(dir.join("mount.tsx"), r#"
+        export function activate(ctx) {
+            ctx.toolbar.declare([
+                {kind:"builtin:title",id:"title"},
+                {kind:"builtin:export",id:"export"},
+                {kind:"builtin:tools",id:"tools"},
+                {kind:"toggle",id:"snap",label:"Snapping",icon:"magnet",
+                    command:"timeline.toggleSnapping",selectedWhen:"timeline.toggleSnapping"}
+            ]);
+        }
+    "#).unwrap();
+    let published = call(&mut session, "publish_extensions", json!({"extensions":[{"id":"toolbar-fork","action":"created","summary":"Reorder and add snapping"}]}));
+    assert!(published["extensions"].as_array().unwrap().iter().any(|ext| ext["id"] == "toolbar-fork"));
+    let compiled = CompatRunner::new(&pm_compat_runner::initial()).unwrap()
+        .compile(&live.join("toolbar-fork"), "mount.tsx", 4).unwrap().to_json();
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    actor.handle().open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap())).wait().unwrap().unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    settle(panels.replace("toolbar", "toolbar-fork", &compiled).unwrap()).unwrap();
+    let (_, declaration) = panels.toolbar_declaration_since(u64::MAX).unwrap();
+    let items = declaration[0]["items"].as_array().unwrap();
+    assert_eq!(items.iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>(), ["title", "export", "tools", "snap"]);
+    assert_eq!(items[3]["command"], "timeline.toggleSnapping");
+    assert_eq!(items[3]["selectedWhen"], "timeline.toggleSnapping");
+    panels.close();
+    actor.shutdown();
+    call(&mut session, "finish_session", json!({"commit":true}));
+    drop(session);
+    let _ = fs::remove_dir_all(profile);
+}

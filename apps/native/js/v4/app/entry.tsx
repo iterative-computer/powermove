@@ -75,6 +75,7 @@ import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
 import { mount as statusBar } from "../panels/status-bar/mount";
+import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
 declare const runtime: { engine(operation: string, input?: Json): Json };
 const native = (operation: string, input: unknown = null): any =>
@@ -91,6 +92,7 @@ const CAPABILITIES: readonly Capability[] = [
   "transitions",
   "layers",
   "toolbar",
+  "toolbar.declare",
   "toolbar.modify",
   "toolbar.contributeAddItem",
   "panelHeader",
@@ -123,6 +125,7 @@ const apiInfo: ApiInfo = {
 
 /** Each built-in panel (`panels.json`) to the module that mounts it. */
 const MOUNTS: Record<string, Mount> = {
+  toolbar,
   "layer-effects": layerEffects,
   fxbrowser,
   timeline,
@@ -448,6 +451,7 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
 }
 
 const toolbarApi: Toolbar = {
+  declare(items) { native("toolbar.declare", items); },
   contribute(item) {
     if (typeof item?.onClick !== "function" && !Array.isArray(item?.menu))
       throw new Error("A toolbar item needs an onClick handler or a menu");
@@ -960,6 +964,7 @@ async function mountExtension(
   await done;
   if (typeof namespace.mount === "function") {
     mounted = await namespace.mount(env);
+    if (replaces === "toolbar") native("toolbar.requireDeclaration");
     return true;
   }
   if (
@@ -1005,6 +1010,7 @@ async function mountExtension(
     await root.flush();
   }
   mounted = { root, dispose: () => root.dispose() };
+  if (replaces === "toolbar") native("toolbar.requireDeclaration");
   return true;
 }
 

@@ -1363,6 +1363,11 @@ impl ExtensionHost {
     pub fn run_command(&self, id: &str, args: Value) {
         let _ = self.inbox.send(Input::Run(id.to_owned(), args));
     }
+    /// Native v4 activation happens in the application rather than the
+    /// compatibility realm. Publish its result through the same health path.
+    pub fn report_native_health(&self, id: &str, health: Value) {
+        let _ = self.inbox.send(Input::Health(id.to_owned(), health));
+    }
     pub fn set_panel(&self, id: &str, open: bool) {
         let _ = self.inbox.send(Input::Panel(id.to_owned(), open));
     }

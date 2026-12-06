@@ -59,6 +59,7 @@ mod settings;
 pub mod speech;
 mod timeline_easing;
 mod ui_surfaces;
+mod toolbar_declaration;
 pub use ui_surfaces::{BUILTIN_SLOTS, is_protected_surface, is_valid_slot};
 pub mod virtualization;
 mod wakers;
@@ -397,6 +398,7 @@ struct Broker {
     slots_cleared: Mutex<Vec<String>>,
     /// Layer 1: window toolbar items (`toolbar.contribute`), by panel.
     toolbar_items: ui_surfaces::Contributions,
+    toolbar_declaration: ui_surfaces::Contributions,
     toolbar_mods: ui_surfaces::Contributions,
     toolbar_add_items: ui_surfaces::Contributions,
     status_bar_items: ui_surfaces::Contributions,
@@ -1631,6 +1633,7 @@ impl Builtins {
             overlay_interactive: Default::default(),
             slots_cleared: Default::default(),
             toolbar_items: Default::default(),
+            toolbar_declaration: Default::default(),
             toolbar_mods: Default::default(),
             toolbar_add_items: Default::default(),
             status_bar_items: Default::default(),
@@ -1995,6 +1998,9 @@ impl Builtins {
     /// Extension toolbar items since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_items_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         self.broker.toolbar_items.since(seen, "panel")
+    }
+    pub fn toolbar_declaration_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
+        self.broker.toolbar_declaration.since(seen, "panel")
     }
     /// Extension toolbar patches since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_mods_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
@@ -3607,6 +3613,28 @@ impl EngineProxy for Broker {
                 Ok(Value::Null)
             }
             "ui.surfaces" => Ok(ui_surfaces::surfaces()),
+            "toolbar.requireDeclaration" => {
+                if panel == "toolbar" && self.toolbar_declaration.since(u64::MAX, "panel")
+                    .is_none_or(|(_, list)| list.is_empty()) {
+                    return Err(Error::Invalid("toolbar fork did not publish a declaration"));
+                }
+                Ok(Value::Null)
+            }
+            "toolbar.declare" => {
+                if panel != "toolbar" {
+                    return Err(Error::Invalid("only the toolbar built-in or its fork can declare the toolbar"));
+                }
+                match toolbar_declaration::validate(input) {
+                    Ok(items) => self.toolbar_declaration.set(panel, vec![json!({"items": items})]),
+                    Err(error) => {
+                        self.toolbar_declaration.clear_owner(panel);
+                        self.report(format!("toolbar: {error}"));
+                        return Err(Error::Invalid(error));
+                    }
+                }
+                (self.wake)();
+                Ok(Value::Null)
+            }
             "toolbar.set" | "toolbar.modify.set" | "toolbar.addMenu.set" | "statusBar.set"
             | "statusBar.modify.set" | "panelHeader.modify.set" => {
                 let list = ui_surfaces::validate(operation, input)?;
@@ -4251,6 +4279,7 @@ impl Broker {
         }
         for registry in [
             &self.toolbar_items,
+            &self.toolbar_declaration,
             &self.toolbar_mods,
             &self.toolbar_add_items,
             &self.status_bar_items,

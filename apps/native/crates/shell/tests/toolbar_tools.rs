@@ -24,6 +24,8 @@ fn main() {
     verify_after_effects_flat_toolbar(mtm);
     verify_reset_restores_capsule(mtm);
     verify_custom_component_mount_and_unmount(mtm);
+    let capture_dir = std::env::var_os("PM_PANEL_CAPTURE").map(std::path::PathBuf::from);
+    pm_shell::probe_toolbar_source(mtm, capture_dir.as_deref());
     println!("toolbar_tools: ok");
 }
 #[cfg(target_os = "macos")]

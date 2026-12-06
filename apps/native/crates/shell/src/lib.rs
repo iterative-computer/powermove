@@ -105,7 +105,7 @@ pub use macos::{
 pub use macos::capture_app;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry};
+pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
 #[cfg(target_os = "macos")]
 pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, apply_tabs_mode, editor_window_tabbing, front_window_id,

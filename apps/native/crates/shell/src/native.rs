@@ -9,6 +9,10 @@ mod flowchart;
 mod spotlight;
 #[path = "tab_scroll.rs"]
 mod tab_scroll;
+#[path = "toolbar_source.rs"]
+mod toolbar_source;
+#[doc(hidden)]
+pub use toolbar_source::probe_toolbar_source;
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
@@ -1057,6 +1061,8 @@ struct TargetState {
     join: RefCell<Option<(u64, Retained<NSWindow>)>>,
     /// Active segment index -> index in `TOOLS` (defaults to `0..TOOLS.len()`).
     tool_segments: RefCell<Vec<usize>>,
+    toolbar_declaration: RefCell<Option<Vec<serde_json::Value>>>,
+    toolbar_disabled: RefCell<std::collections::BTreeSet<String>>,
 }
 pub(crate) fn coedit_command(tag: isize) -> &'static str {
     match tag {
@@ -1132,6 +1138,20 @@ define_class!(
                 };
                 crate::telemetry::command(&name.to_string(), via);
                 self.send(Command { name: name.to_string(), args: vec![], token: None });
+            }
+        }
+        #[unsafe(method(declaredToolbarAct:))]
+        fn declared_toolbar_act(&self, sender: &NSToolbarItem) {
+            toolbar_source::dispatch(self, &sender.itemIdentifier().to_string(), None);
+        }
+        #[unsafe(method(declaredToolbarGroup:))]
+        fn declared_toolbar_group(&self, sender: &NSToolbarItemGroup) {
+            toolbar_source::dispatch(self, &sender.itemIdentifier().to_string(), usize::try_from(sender.selectedIndex()).ok());
+        }
+        #[unsafe(method(declaredToolbarMenu:))]
+        fn declared_toolbar_menu(&self, sender: &NSMenuItem) {
+            if let Some(key) = sender.representedObject().and_then(|v| v.downcast::<NSString>().ok()) {
+                toolbar_source::dispatch(self, &key.to_string(), None);
             }
         }
         /// Layer 1: extension-contributed toolbar buttons carry their command in `identifier`.
@@ -1534,6 +1554,8 @@ impl Target {
                     pending_menu: RefCell::new(None),
                     join: RefCell::new(None),
                     tool_segments: RefCell::new(DEFAULT_TOOL_SEGMENTS.to_vec()),
+                    toolbar_declaration: RefCell::default(),
+                    toolbar_disabled: RefCell::default(),
                 })),
                 init
             ]
@@ -3419,6 +3441,10 @@ define_class!(
         fn allowed(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
             let mut ids = toolbar_ids().to_vec();
             ids.extend(EXT_TOOLBAR_ZONES.map(|(id, _)| NSString::from_str(id)));
+            if let Some(decl) = self.ivars().target.ivars().toolbar_declaration.borrow().as_ref() {
+                ids.extend(decl.iter().filter(|item| toolbar_source::custom(item))
+                    .map(|item| NSString::from_str(toolbar_source::native_id(item))));
+            }
             NSArray::from_retained_slice(&ids)
         }
         #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
@@ -5999,6 +6025,27 @@ fn apply_toolbar_controls_on_delegate(
             continue;
         }
 
+        if !TOOLBAR_ORDER.contains(&name.as_str()) && base.is_some() {
+            let base = base.as_ref().unwrap();
+            if let Some(mount) = mount {
+                let mounted = if mount.mode == UiMountMode::Replace {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                } else if let Some(existing) = base.view.as_ref() {
+                    compose_mounted(mount, existing)
+                } else {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                };
+                item.setView(Some(&mounted));
+                item.setBordered(false);
+            } else {
+                item.setView(base.view.as_deref());
+                item.setBordered(base.bordered);
+            }
+            let resolved = registry.resolve(tokens, "button", "toolbar", &format!("toolbar.{name}"));
+            item.setHidden(resolved.hidden);
+            continue;
+        }
+
         if name == "title" {
             let tab_style = resolve_tab_style(tokens, registry);
             delegate.ivars().home.set_control_style(
@@ -6094,14 +6141,17 @@ impl ToolbarDelegate {
         if let Some(item) = self.ivars().items.borrow().get(&name) {
             return Some(item.clone());
         }
-        let item = self.make(id)?;
-        if TOOLBAR_ORDER.contains(&name.as_str()) {
+        let declared = self.ivars().target.ivars().toolbar_declaration.borrow().as_ref()
+            .and_then(|items| items.iter().find(|item| toolbar_source::custom(item) && toolbar_source::native_id(item) == name))
+            .cloned();
+        let item = if let Some(desc) = &declared { toolbar_source::make(self, id, desc) } else { self.make(id)? };
+        if declared.is_some() || TOOLBAR_ORDER.contains(&name.as_str()) {
             self.ivars()
                 .baselines
                 .borrow_mut()
                 .insert(name.clone(), ToolbarAppearance::read(&item));
         }
-        if TOOLBAR_ORDER.contains(&name.as_str())
+        if declared.is_some() || TOOLBAR_ORDER.contains(&name.as_str())
             || EXT_TOOLBAR_ZONES.iter().any(|(strip, _)| *strip == name)
             || name == "agentPresence"
         {
@@ -6569,6 +6619,62 @@ impl Host {
         }
     }
 
+    /// Called on publication, retirement, or failure of the toolbar realm.
+    /// Changing a declaration never replaces the window or its native toolbar.
+    pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
+        let old = self._target.ivars().toolbar_declaration.replace(declaration.clone());
+        if old == declaration { return; }
+        let default_layout = |items: Option<&[serde_json::Value]>| {
+            toolbar_source::order(items).iter().map(String::as_str).eq(TOOLBAR_ORDER)
+                && items.is_none_or(|items| items.iter().all(|item| {
+                    item.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(key.as_str(), "id" | "kind" | "placement" | "centered")))
+                }) && items.iter().filter(|item| item["centered"].as_bool().unwrap_or(item["placement"] == "center"))
+                    .map(toolbar_source::native_id).eq(["tools"]))
+        };
+        // The shipped declaration is identical to the fallback: don't touch
+        // any live AppKit item or selection when it first arrives.
+        if default_layout(old.as_deref()) && default_layout(declaration.as_deref()) { return; }
+
+        // Remove only custom items that changed; native items retain their
+        // original views, menu targets, state, and AppKit identity.
+        if let Some(old) = &old {
+            for desc in old.iter().filter(|item| !toolbar_source::custom(item) && (item.get("enabled").is_some() || item.get("enabledWhen").is_some())) {
+                if let Some(item) = self._delegate.ivars().items.borrow().get(toolbar_source::native_id(desc)) {
+                    item.setEnabled(true);
+                }
+            }
+            for desc in old.iter().filter(|item| toolbar_source::custom(item)) {
+                if declaration.as_ref().is_some_and(|new| new.contains(desc)) { continue; }
+                let id = toolbar_source::native_id(desc);
+                if let Some(index) = self._toolbar.items().iter().position(|i| i.itemIdentifier().to_string() == id) {
+                    self._toolbar.removeItemAtIndex(index as isize);
+                }
+                self._delegate.ivars().items.borrow_mut().remove(id);
+                self._delegate.ivars().baselines.borrow_mut().remove(id);
+            }
+        }
+
+        self.sync_toolbar_mods();
+        self.sync_toolbar_items();
+        self.sync_toolbar_centering();
+        for item in self._toolbar.items().to_vec() {
+            self.apply_toolbar_appearance(&item);
+        }
+        if !self.control_styles.is_empty() {
+            let registry = self.control_styles.clone();
+            self.apply_control_styles_inner(&registry, true);
+        }
+        toolbar_source::sync(self);
+        self.update_task_pill();
+        self.paint_agent_status(self.agent_status.clone(), true);
+        self.tabs_shown.borrow_mut().1 = -1.;
+        self.sync_tabs();
+    }
+
+    fn declared_toolbar_order(&self) -> Vec<String> {
+        toolbar_source::order(self._target.ivars().toolbar_declaration.borrow().as_deref())
+    }
+
     pub fn set_extension_toolbar(&mut self, items: &[ExtensionToolbarItem]) {
         self.ext_toolbar_items = items.to_vec();
         self.sync_toolbar_items();
@@ -6799,19 +6905,29 @@ impl Host {
     }
 
     fn sync_toolbar_mods(&self) {
-        let mut combined = self.control_toolbar_mods.clone();
-        if !self.hide_extension_items {
-            for ext_mod in &self.ext_toolbar_mods {
-                if !self
-                    .control_toolbar_mods
-                    .iter()
-                    .any(|c| c.target == ext_mod.target)
-                {
-                    combined.push(ext_mod.clone());
-                }
-            }
+        let mut combined = Vec::new();
+        if let Some(items) = self._target.ivars().toolbar_declaration.borrow().as_ref() {
+            combined.extend(items.iter().filter(|item| !toolbar_source::custom(item)).filter_map(|item| {
+                let target = toolbar_source::native_id(item);
+                if matches!(target, SPACE | FLEXIBLE | "settings") { return None; }
+                let patch = ExtensionToolbarMod {
+                    target: target.into(),
+                    label: toolbar_source::text(item, "label").map(str::to_owned),
+                    icon: toolbar_source::text(item, "icon").map(str::to_owned),
+                    tooltip: toolbar_source::text(item, "tooltip").map(str::to_owned),
+                    ..Default::default()
+                };
+                (patch.label.is_some() || patch.icon.is_some() || patch.tooltip.is_some()).then_some(patch)
+            }));
         }
-        *self._delegate.ivars().mods.borrow_mut() = toolbar_mods(&combined);
+        if !self.hide_extension_items {
+            combined.extend(self.ext_toolbar_mods.iter().filter(|ext_mod| {
+                !self.control_toolbar_mods.iter().any(|c| c.target == ext_mod.target)
+            }).cloned());
+        }
+        combined.extend(self.control_toolbar_mods.iter().cloned());
+        let base = self.declared_toolbar_order();
+        *self._delegate.ivars().mods.borrow_mut() = toolbar_mods_for(&combined, &base);
         let segments = tool_segments(&self._delegate.ivars().mods.borrow());
         self.set_tool_segments(&segments);
         for item in self._toolbar.items().to_vec() {
@@ -6886,53 +7002,8 @@ impl Host {
         self.sync_toolbar_mods();
         self.sync_toolbar_items();
 
-        // Centered item identifiers (`Some(vec![])` uncenters all; `None` restores `["tools"]`
-        // when `tools` is visible). Never center hidden items or leave `title` stranded in the
-        // middle with a dead gap on the left when nothing visible precedes it.
-        let hidden_set: std::collections::HashSet<String> = override_
-            .hidden
-            .iter()
-            .map(|id| id.to_ascii_lowercase())
-            .collect();
-        let has_leading_ext = !self
-            .ext_toolbar_items
-            .iter()
-            .filter(|item| !self.ext_toolbar_item_hidden(item, "extToolbarLeading"))
-            .chain(self.control_toolbar_items.iter())
-            .filter(|item| item.zone == "leading")
-            .collect::<Vec<_>>()
-            .is_empty();
-        let centered_ids: Vec<Retained<NSString>> = match &override_.centered {
-            Some(ids) => ids
-                .iter()
-                .filter(|id| {
-                    let lower = id.to_ascii_lowercase();
-                    if lower == "settings" || lower == "toolbar.settings" || hidden_set.contains(&lower) {
-                        return false;
-                    }
-                    // Centering "title" only works cleanly when there are visible leading
-                    // controls to balance it; otherwise keep title anchored next to traffic lights.
-                    if lower == "title" && !has_leading_ext {
-                        let tools_visible = !hidden_set.contains("tools");
-                        let add_visible = !hidden_set.contains("add");
-                        return tools_visible || add_visible;
-                    }
-                    true
-                })
-                .map(|id| NSString::from_str(id))
-                .collect(),
-            None => {
-                if hidden_set.contains("tools") {
-                    Vec::new()
-                } else {
-                    vec![NSString::from_str("tools")]
-                }
-            }
-        };
-        self._toolbar
-            .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
-                &centered_ids,
-            ));
+        self.control_toolbar_centered = override_.centered.clone();
+        self.sync_toolbar_centering();
 
         // Window toolbar style.
         let toolbar_style = match override_.style.as_deref() {
@@ -7023,6 +7094,54 @@ impl Host {
         self.sync_toolbar_glass_visibility();
         self.tabs_shown.borrow_mut().1 = -1.0;
         self.sync_tabs();
+    }
+
+    fn sync_toolbar_centering(&self) {
+        // Centered item identifiers (`Some(vec![])` uncenters all; `None` restores `["tools"]`
+        // when `tools` is visible). Never center hidden items or leave `title` stranded in the
+        // middle with a dead gap on the left when nothing visible precedes it.
+        let hidden_set: std::collections::HashSet<String> = self.control_toolbar_hidden
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let has_leading_ext = !self.ext_toolbar_items.iter()
+            .filter(|item| !self.ext_toolbar_item_hidden(item, "extToolbarLeading"))
+            .chain(self.control_toolbar_items.iter())
+            .filter(|item| item.zone == "leading")
+            .collect::<Vec<_>>()
+            .is_empty();
+        let centered_ids: Vec<Retained<NSString>> = match &self.control_toolbar_centered {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| {
+                    let lower = id.to_ascii_lowercase();
+                    if lower == "settings" || lower == "toolbar.settings" || hidden_set.contains(&lower) {
+                        return false;
+                    }
+                    // Centering "title" only works cleanly when there are visible leading
+                    // controls to balance it; otherwise keep title anchored next to traffic lights.
+                    if lower == "title" && !has_leading_ext {
+                        let tools_visible = !hidden_set.contains("tools");
+                        let add_visible = !hidden_set.contains("add");
+                        return tools_visible || add_visible;
+                    }
+                    true
+                })
+                .map(|id| NSString::from_str(id))
+                .collect(),
+            None => toolbar_source::centered(
+                self._target.ivars().toolbar_declaration.borrow().as_deref(),
+                &hidden_set,
+            )
+            .iter()
+            .map(|id| NSString::from_str(id))
+            .collect(),
+        };
+        self._toolbar
+            .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
+                &centered_ids,
+            ));
+
     }
 
     fn apply_toolbar_appearance(&self, item: &NSToolbarItem) {
@@ -7183,57 +7302,23 @@ impl Host {
     fn order_extension_toolbar(&self) {
         let toolbar = &self._toolbar;
         let items = toolbar.items();
-        let present_items: Vec<String> = items
-            .iter()
-            .map(|item| item.itemIdentifier().to_string())
-            .collect();
-        let order = resolve_toolbar_order(
+        let base = self.declared_toolbar_order();
+        let mut present_items: Vec<String> = base.iter()
+            .filter(|id| !matches!(id.as_str(), SPACE | FLEXIBLE))
+            .filter(|id| id.as_str() != "panelLibrary" || (!self.aside()
+                && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary")
+                && !self.control_styles.resolve(&self.tokens, "button", "toolbar", "toolbar.panelLibrary").hidden))
+            .cloned().collect();
+        present_items.extend(items.iter().map(|item| item.itemIdentifier().to_string())
+            .filter(|id| EXT_TOOLBAR_ZONES.iter().any(|(strip, _)| *strip == id)));
+        let order = resolve_toolbar_order_from_base(
+            &base,
             self.control_toolbar_order.as_deref(),
             &self._delegate.ivars().mods.borrow(),
             &self.control_toolbar_spacers,
             &present_items,
         );
-        let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
-        let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
-        let target_ids: Vec<String> = order
-            .into_iter()
-            .map(|name| match name.as_str() {
-                FLEXIBLE => flex.clone(),
-                SPACE => space.clone(),
-                _ => name,
-            })
-            .collect();
-        for (index, name) in target_ids.iter().enumerate() {
-            let current = toolbar.items();
-            if current
-                .iter()
-                .nth(index)
-                .is_some_and(|item| item.itemIdentifier().to_string() == *name)
-            {
-                continue;
-            }
-            if let Some(from) = current
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find_map(|(i, item)| (item.itemIdentifier().to_string() == *name).then_some(i))
-            {
-                toolbar.removeItemAtIndex(from as isize);
-                toolbar.insertItemWithItemIdentifier_atIndex(
-                    &NSString::from_str(name),
-                    index as isize,
-                );
-            } else {
-                toolbar.insertItemWithItemIdentifier_atIndex(
-                    &NSString::from_str(name),
-                    index as isize,
-                );
-            }
-        }
-        while toolbar.items().len() > target_ids.len() {
-            let last = toolbar.items().len() - 1;
-            toolbar.removeItemAtIndex(last as isize);
-        }
+        reconcile_toolbar_order(toolbar, order);
     }
 
     pub fn set_extension_add_items(&mut self, entries: &[ExtensionAddMenuItem]) {
@@ -7274,6 +7359,50 @@ impl Host {
             }
             menu.addItem(&item);
         }
+    }
+}
+
+fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
+    let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
+    let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
+    let target_ids: Vec<String> = order
+        .into_iter()
+        .map(|name| match name.as_str() {
+            FLEXIBLE => flex.clone(),
+            SPACE => space.clone(),
+            _ => name,
+        })
+        .collect();
+    for (index, name) in target_ids.iter().enumerate() {
+        let current = toolbar.items();
+        if current
+            .iter()
+            .nth(index)
+            .is_some_and(|item| item.itemIdentifier().to_string() == *name)
+        {
+            continue;
+        }
+        if let Some(from) = current
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find_map(|(i, item)| (item.itemIdentifier().to_string() == *name).then_some(i))
+        {
+            toolbar.removeItemAtIndex(from as isize);
+            toolbar.insertItemWithItemIdentifier_atIndex(
+                &NSString::from_str(name),
+                index as isize,
+            );
+        } else {
+            toolbar.insertItemWithItemIdentifier_atIndex(
+                &NSString::from_str(name),
+                index as isize,
+            );
+        }
+    }
+    while toolbar.items().len() > target_ids.len() {
+        let last = toolbar.items().len() - 1;
+        toolbar.removeItemAtIndex(last as isize);
     }
 }
 
@@ -7329,11 +7458,16 @@ impl ToolbarAppearance {
     }
 }
 
+#[cfg(test)]
 fn toolbar_mods(mods: &[ExtensionToolbarMod]) -> Vec<ExtensionToolbarMod> {
+    toolbar_mods_for(mods, &TOOLBAR_ORDER.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>())
+}
+
+fn toolbar_mods_for(mods: &[ExtensionToolbarMod], base: &[String]) -> Vec<ExtensionToolbarMod> {
     let mut merged: Vec<ExtensionToolbarMod> = Vec::new();
     for patch in mods {
         if patch.target.eq_ignore_ascii_case("settings")
-            || !TOOLBAR_ORDER.contains(&patch.target.as_str())
+            || !base.contains(&patch.target)
         {
             continue;
         }
@@ -7500,7 +7634,19 @@ fn parse_control_custom_items(
     (items, spacers)
 }
 
+#[cfg(test)]
 fn resolve_toolbar_order(
+    custom_order: Option<&[String]>,
+    mods: &[ExtensionToolbarMod],
+    spacers: &[ToolbarSpacer],
+    present_items: &[String],
+) -> Vec<String> {
+    resolve_toolbar_order_from_base(&TOOLBAR_ORDER.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        custom_order, mods, spacers, present_items)
+}
+
+fn resolve_toolbar_order_from_base(
+    declaration: &[String],
     custom_order: Option<&[String]>,
     mods: &[ExtensionToolbarMod],
     spacers: &[ToolbarSpacer],
@@ -7509,10 +7655,14 @@ fn resolve_toolbar_order(
     let has_item = |id: &str| present_items.iter().any(|p| p == id);
     let mut order: Vec<String> = match custom_order {
         None => {
-            let mut base: Vec<String> = toolbar_order(mods)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let mut base: Vec<String> = if declaration.iter().map(String::as_str).eq(TOOLBAR_ORDER) {
+                toolbar_order(mods).into_iter().map(str::to_owned).collect()
+            } else {
+                let mut indexed: Vec<_> = declaration.iter().enumerate().filter(|(_, id)| id.as_str() != "settings").collect();
+                indexed.sort_by_key(|(index, id)| mods.iter().find(|patch| patch.target.as_str() == id.as_str())
+                    .and_then(|patch| patch.order).unwrap_or(*index as i32));
+                indexed.into_iter().map(|(_, id)| id.clone()).chain(["settings".to_owned()]).collect()
+            };
             base.retain(|id| matches!(id.as_str(), FLEXIBLE | SPACE) || has_item(id));
             base
         }
@@ -7537,12 +7687,11 @@ fn resolve_toolbar_order(
                     }
                 }
             }
-            let remaining: Vec<String> = TOOLBAR_ORDER
+            let remaining: Vec<String> = declaration
                 .iter()
-                .copied()
-                .filter(|id| !id.starts_with('\0') && *id != "settings")
-                .filter(|id| has_item(id) && !out.iter().any(|existing| existing == id))
-                .map(str::to_owned)
+                .filter(|id| !id.starts_with('\0') && id.as_str() != "settings")
+                .filter(|id| has_item(id) && !out.iter().any(|existing| existing == *id))
+                .cloned()
                 .collect();
             let mut trailing_remaining = Vec::new();
             for id in remaining {
@@ -8610,6 +8759,7 @@ pub struct Host {
     control_toolbar_order: Option<Vec<String>>,
     control_toolbar_hidden: Vec<String>,
     hide_extension_items: bool,
+    control_toolbar_centered: Option<Vec<String>>,
     control_styles: ControlStyleRegistry,
     selected_tool: RefCell<String>,
     disabled_tools: RefCell<std::collections::BTreeSet<String>>,
@@ -8872,6 +9022,7 @@ impl Host {
             control_toolbar_order: None,
             control_toolbar_hidden: Vec::new(),
             hide_extension_items: false,
+            control_toolbar_centered: None,
             control_styles: ControlStyleRegistry::default(),
             selected_tool: RefCell::new("toolSelect".into()),
             disabled_tools: RefCell::default(),
@@ -10818,7 +10969,8 @@ impl Host {
             .control_styles
             .resolve(&self.tokens, "button", "toolbar", "toolbar.panelLibrary")
             .hidden;
-        let shown = !self.aside()
+        let shown = self.declared_toolbar_order().iter().any(|id| id == "panelLibrary")
+            && !self.aside()
             && !style_hidden
             && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary");
         let items = toolbar.items();
@@ -11920,13 +12072,14 @@ impl Host {
             m.borrow_mut()
                 .insert(self.window.windowNumber(), state.clone())
         });
-        self.enable_tools(&state.disabled);
         *self.menu_state.borrow_mut() = Some(state.clone());
+        self.enable_tools(&state.disabled);
     }
     /// Selects the toolbar tool for a `tool*` command (keyboard/menu/palette).
     /// A tool with no gesture yet dims in the toolbar like its menu row.
     fn enable_tools(&self, disabled: &std::collections::BTreeSet<String>) {
         *self.disabled_tools.borrow_mut() = disabled.clone();
+        toolbar_source::sync(self);
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_enabled(disabled);
         }
@@ -12098,6 +12251,7 @@ impl Host {
     }
     pub fn select_tool(&self, command: &str) {
         *self.selected_tool.borrow_mut() = command.to_owned();
+        toolbar_source::sync(self);
         self.vector_points.set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
         let active = |tools: &[(&str, &str, &str)]| {
             tools.iter().position(|(c, _, _)| *c == command).map(|i| i as isize)

@@ -2121,6 +2121,9 @@ impl Controller {
             return;
         };
         for (id, error) in runtime.take_panel_memory_failures() {
+            if id == "toolbar" {
+                self.report_toolbar_runtime_error(&error.to_string());
+            }
             self.recover_builtin(&runtime, id, error, cx);
         }
         // The Export sheet's checks finished on their worker: its new state
@@ -2240,6 +2243,9 @@ impl Controller {
                     .find(|(_, (panel, _))| panel == "status-bar")
                     .map_or("status-bar", |(id, _)| id.as_str());
                 self.errors.borrow_mut().push("Extension", &format!("{source}: {error}"));
+            }
+            if error.starts_with("toolbar:") {
+                self.report_toolbar_runtime_error(&error);
             }
             eprintln!("v4: {error}");
         }

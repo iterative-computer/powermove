@@ -285,6 +285,7 @@ pub struct Extensions {
     v4_theme_choices: Vec<Choice>,
     v4_tool_choices: Vec<Choice>,
     v4_toolbar_seen: u64,
+    v4_toolbar_declaration_seen: u64,
     v4_toolbar_mods_seen: u64,
     v4_toolbar_add_seen: u64,
     v4_status_seen: u64,
@@ -410,6 +411,7 @@ impl Default for Extensions {
             v4_theme_choices: vec![],
             v4_tool_choices: vec![],
             v4_toolbar_seen: 0,
+            v4_toolbar_declaration_seen: u64::MAX,
             v4_toolbar_mods_seen: 0,
             v4_toolbar_add_seen: 0,
             v4_status_seen: 0,
@@ -484,6 +486,7 @@ impl Extensions {
         self.v4_seen = u64::MAX;
         self.v4_themes_seen = u64::MAX;
         self.v4_toolbar_seen = u64::MAX;
+        self.v4_toolbar_declaration_seen = u64::MAX;
         self.v4_toolbar_mods_seen = u64::MAX;
         self.v4_toolbar_add_seen = u64::MAX;
         self.v4_status_seen = u64::MAX;
@@ -1724,6 +1727,9 @@ impl Controller {
         self.panel_builds.entry(panel.clone()).or_default();
         let document = self.extensions.doc_id;
         let epoch = self.extensions.native_epoch.clone();
+        let toolbar_hash = (panel == "toolbar")
+            .then(|| self.extensions.forks.get(&source).map(|(_, hash)| hash.clone()))
+            .flatten();
         self.extensions.native_loading += 1;
         let native_load = document.map(crate::mcp_services::begin_native_load);
         self.refresh_native_effects();
@@ -1736,8 +1742,17 @@ impl Controller {
                 if Arc::ptr_eq(&v.extensions.native_epoch, &epoch) {
                     v.extensions.native_loading = v.extensions.native_loading.saturating_sub(1);
                 }
+                let current_toolbar = Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                    && toolbar_hash.as_ref().is_some_and(|hash| {
+                        v.extensions.forks.get(&source).is_some_and(|(id, current)| {
+                            id == "toolbar" && current == hash
+                        })
+                    });
                 match mounted {
                     Ok(generation) => {
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"ok"}));
+                        }
                         if let Some(build) = v.panel_builds.get_mut(&panel) {
                             build.published([0], true);
                         }
@@ -1749,6 +1764,9 @@ impl Controller {
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
                         v.message = format!("{source} could not start: {error}");
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"activation-error", "error":error.to_string()}));
+                        }
                     }
                 }
                 v.drain_builtins(cx);
@@ -2706,9 +2724,30 @@ impl Controller {
         Ok(())
     }
 
+    /// A failed toolbar fork must remain distinguishable from a healthy one
+    /// in extension health, even though the native fallback still works.
+    pub(crate) fn report_toolbar_runtime_error(&self, error: &str) {
+        if let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar") {
+            if let Some(host) = &self.extensions.host {
+                host.report_native_health(source, json!({"state":"runtime-error", "error":error}));
+            }
+        }
+    }
+
     /// Layer 1 & Layer 2: synchronizes v4 extension toolbar items, panel header
     /// actions, macOS menu bar items, and interactive viewer tools.
     pub fn sync_v4_chrome(&mut self, runtime: &pm_builtins::Builtins, cx: &mut Context<Self>) {
+        if let Some((rev, list)) = runtime.toolbar_declaration_since(self.extensions.v4_toolbar_declaration_seen) {
+            self.extensions.v4_toolbar_declaration_seen = rev;
+            let declaration = list.first().and_then(|v| v["items"].as_array()).cloned();
+            if declaration.is_some()
+                && let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar")
+                && let Some(host) = &self.extensions.host
+            {
+                host.report_native_health(source, json!({"state":"ok"}));
+            }
+            self.host.borrow_mut().set_toolbar_declaration(declaration);
+        }
         let mut toolbar_changed = false;
         if let Some((rev, list)) = runtime.toolbar_items_since(self.extensions.v4_toolbar_seen) {
             self.extensions.v4_toolbar_seen = rev;

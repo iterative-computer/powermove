@@ -18,6 +18,7 @@ export type Capability =
   | "transitions"
   | "layers"
   | "toolbar"
+  | "toolbar.declare"
   | "toolbar.modify"
   | "toolbar.contributeAddItem"
   | "panelHeader"
@@ -220,7 +221,33 @@ export interface ToolbarAddItem {
   onClick: () => unknown;
 }
 
+/** The ordered native toolbar declaration, exclusively owned by the toolbar built-in or its fork. */
+export type ToolbarBuiltinId = ToolbarTarget | "settings";
+export interface ToolbarDeclarationAction {
+  id: string;
+  label: string;
+  icon?: string;
+  tooltip?: string;
+  command?: string;
+  args?: Json[];
+  enabled?: boolean;
+  selected?: boolean;
+  /** Follow native command availability or a checked menu command/current tool. */
+  enabledWhen?: string;
+  selectedWhen?: string;
+}
+export interface ToolbarDeclarationItem extends Omit<ToolbarDeclarationAction, "label"> {
+  kind: `builtin:${ToolbarBuiltinId}` | "button" | "toggle" | "segmented" | "menu" | "label" | "space" | "flexibleSpace" | "group";
+  label?: string;
+  placement?: "leading" | "center" | "trailing";
+  /** Overrides the placement's centering behavior, not the array order. */
+  centered?: boolean;
+  visible?: boolean;
+  items?: ToolbarDeclarationAction[];
+}
+
 export interface Toolbar {
+  declare(items: ToolbarDeclarationItem[]): void;
   contribute(item: ToolbarItem): () => void;
   modify(target: ToolbarTarget, patch: ToolbarPatch): () => void;
   contributeAddItem(item: ToolbarAddItem): () => void;

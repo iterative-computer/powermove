@@ -161,6 +161,15 @@ the extension's contributions when its realm closes.
     in order (stock shows the first five).
   - `toolbar.contributeAddItem({ id, label, icon?, section?, tooltip?, onClick })`
     adds an item to the `+` menu.
+  - To change the toolbar itself, fork built-in `toolbar`, edit its ordered
+    `ToolbarDeclarationItem[]` in `mount.tsx`, and publish. Only that realm
+    can call `toolbar.declare(items)` (or `env.native("toolbar.declare", items)`).
+    Native items use `kind: "builtin:<id>"`; other kinds are `button`,
+    `toggle`, `segmented`, `menu`, `label`, `space`, `flexibleSpace`,
+    and `group`. Button actions use `command` and optional JSON `args`.
+    Supply `items` for group/menu actions, `enabled`/`selected` booleans
+    or `enabledWhen`/`selectedWhen` command IDs for native state bindings.
+    AppKit draws the toolbar and Settings is always preserved.
 - **Status bar**. `statusBar.contribute({ id, side, text, order?, icon?, tooltip?, tone?, clickable?, onClick? })`
   adds an item on the `"left"`, `"center"`, or `"right"`. Tones are
   `"default"`, `"accent"`, `"warning"`, and `"danger"`. An `onClick` callback

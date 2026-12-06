@@ -433,7 +433,7 @@ fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
         }
     }
     let publications = panels.take_publications();
-    assert_eq!(publications.len(), BUILTIN_PANELS.len());
+    assert_eq!(publications.len(), BUILTIN_PANELS.len() - 1); // Toolbar declares native chrome, not a surface tree.
     for p in publications {
         assert!(p.surface.nodes().len() > 1, "{} empty tree", p.panel);
         let kit = pm_surface::kit::Panel::prepare(
@@ -8997,4 +8997,73 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
     drop(carried);
     app_panels.close();
     actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_add() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
+    let defaults = list[0]["items"].as_array().unwrap();
+    assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+    let graph = graph_of(r#"
+        export async function mount(env) {
+            env.native("toolbar.declare", [
+                { id: "title", kind: "builtin:title" },
+                { id: "export", kind: "builtin:export" },
+                { id: "tools", kind: "builtin:tools" },
+                { id: "snap", kind: "button", label: "Snapping", icon: "magnet", command: "timeline.toggleSnapping", args: [] }
+            ]);
+            const root = env.root();
+            return { root, dispose: () => root.dispose() };
+        }
+    "#);
+    finish(panels.replace("toolbar", "toolbar-fork", &graph).unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(rev).unwrap();
+    let items = &list[0]["items"];
+    assert_eq!(items[1]["id"], "export");
+    assert_eq!(items[3]["command"], "timeline.toggleSnapping");
+    assert_eq!(items.as_array().unwrap().len(), 4);
+    assert!(panels.take_errors().is_empty());
+    finish(panels.restore("toolbar").unwrap());
+    assert_ne!(panels.toolbar_declaration_since(rev).unwrap().1[0]["items"], *items);
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_invalid_or_crashing_fork_clears_owned_declaration() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let bad = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        ctx.toolbar.declare([{kind:"invalid",id:"bad"}]);
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &bad).unwrap());
+    assert!(result.contains("toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    assert!(!panels.take_errors().is_empty());
+    let crash = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        throw new Error("crashing toolbar");
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &crash).unwrap());
+    assert!(result.contains("crashing toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    panels.close();
+    actor.shutdown();
+}
+
+fn toolbar_source_wait_error(ticket: Ticket<Evaluation>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(result) = ticket.try_take() {
+            return result.err().expect("invalid toolbar accepted").to_string();
+        }
+        assert!(Instant::now() < deadline, "toolbar fork activation timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
