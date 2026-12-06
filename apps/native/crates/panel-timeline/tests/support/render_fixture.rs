@@ -29,6 +29,7 @@ pub fn clip(id: &str) -> Clip {
         cues: vec![],
         transitions: [None, None],
         transition_selected: None,
+        filmstrip: None,
     }
 }
 pub fn key(id: &str, time: f64) -> Key {

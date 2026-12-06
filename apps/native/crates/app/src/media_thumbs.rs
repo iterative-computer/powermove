@@ -22,6 +22,18 @@ const RECIPE: &str = "powermove media thumbnail 2";
 /// At most this many made at once.
 const AT_ONCE: usize = 2;
 
+/// Asset → its poster's key, for views that draw an asset's pictures
+/// outside the Project panel (the timeline's filmstrips).
+fn posters() -> &'static Mutex<HashMap<String, String>> {
+    static POSTERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    POSTERS.get_or_init(Default::default)
+}
+/// The `n`th filmstrip frame (0–7) of `asset`'s video, once made.
+pub fn filmstrip_frame(asset: &str, n: usize) -> Option<PathBuf> {
+    let key = posters().lock().ok()?.get(asset).cloned()?;
+    resolve(&format!("{key}/f{}", n.min(STRIP_FRAMES - 1)))
+}
+
 fn registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     static KEYS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
     KEYS.get_or_init(Default::default)
@@ -346,6 +358,9 @@ impl Thumbs {
         if let Some((key, path)) = made {
             if let Ok(mut keys) = registry().lock() {
                 keys.insert(key.clone(), path);
+            }
+            if let Ok(mut posters) = posters().lock() {
+                posters.insert(asset.clone(), key.clone());
             }
             self.ready.insert(asset, key);
         }

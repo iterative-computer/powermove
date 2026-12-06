@@ -795,6 +795,7 @@ mod tests {
             cues: vec![],
             transitions: [None, None],
             transition_selected: None,
+            filmstrip: None,
         }
     }
     fn frame() -> (Frame, Tokens) {

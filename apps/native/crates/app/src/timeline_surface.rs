@@ -9757,6 +9757,28 @@ fn follow_page(x: f64, width: f64) -> Option<f64> {
 /// span) would cut through is left out, and under a graph a track op is
 /// masked to the tracks `above` it.
 #[allow(clippy::too_many_arguments)]
+/// A filmstrip frame decoded once per file (BGRA, for GPUI).
+fn filmstrip_picture(path: &std::path::Path) -> Option<std::sync::Arc<RenderImage>> {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        static FRAMES: RefCell<HashMap<std::path::PathBuf, Option<std::sync::Arc<RenderImage>>>> =
+            RefCell::default();
+    }
+    FRAMES.with(|frames| {
+        frames
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let mut rgba = image::open(path).ok()?.into_rgba8();
+                for p in rgba.pixels_mut() {
+                    p.0.swap(0, 2);
+                }
+                Some(std::sync::Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+            })
+            .clone()
+    })
+}
+
 fn paint_ops(
     ops: &[Op],
     origin: Point<Pixels>,
@@ -10886,6 +10908,36 @@ fn paint_with_controls(
                         window.paint_path(path, color);
                     }
                 }
+            }
+        }
+        "filmstrip" => {
+            // The clip's frames side by side across the strip under its name
+            // band, each the strip's height at 16:9, the frame nearest each
+            // slot's place in the clip.
+            let Some(asset) = op.detail["asset"].as_str() else {
+                return;
+            };
+            let (h, w) = (area.size.height, area.size.width);
+            let slot = h * (16. / 9.);
+            let count = (f32::from(w) / f32::from(slot).max(1.)).ceil().max(1.) as usize;
+            let radii = Corners {
+                bottom_left: px(op.radius as f32),
+                bottom_right: px(op.radius as f32),
+                ..Default::default()
+            };
+            for i in 0..count {
+                let frame_at = (i as f32 + 0.5) / count as f32;
+                let n = ((frame_at * 8.) as usize).min(7);
+                let Some(image) = crate::media_thumbs::filmstrip_frame(asset, n)
+                    .and_then(|path| filmstrip_picture(&path))
+                else {
+                    continue;
+                };
+                let tile = Bounds::new(
+                    area.origin + point(slot * i as f32, px(0.)),
+                    size(slot, h),
+                );
+                let _ = window.paint_image(area, tile, radii, 0., image, 0, false);
             }
         }
         "waveform" => {

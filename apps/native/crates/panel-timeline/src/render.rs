@@ -179,6 +179,8 @@ impl Label {
         }
     }
 }
+/// The least row height that shows a video clip's filmstrip.
+pub const FILMSTRIP_ROW: f64 = 40.;
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub id: String,
@@ -208,6 +210,8 @@ pub struct Clip {
     pub transitions: [Option<f64>; 2],
     /// The transition selected on it.
     pub transition_selected: Option<Edge>,
+    /// A video clip's media asset: a tall row draws its filmstrip.
+    pub filmstrip: Option<String>,
 }
 /// One caption cue on its clip, in composition seconds.
 #[derive(Clone, Debug, PartialEq)]
@@ -854,6 +858,7 @@ impl Scene {
                                         .as_ref()
                                         .filter(|(l, _)| *l == id.as_str())
                                         .map(|(_, e)| *e),
+                                    filmstrip: (layer.kind == "video").then(|| layer.asset.clone()).flatten(),
                                 }),
                                 summary,
                             },
@@ -941,6 +946,7 @@ impl Scene {
                         .as_ref()
                         .filter(|(l, _)| *l == item.id.as_str())
                         .map(|(_, e)| *e),
+                    filmstrip: (layer.kind == "video").then(|| layer.asset.clone()).flatten(),
                 });
             }
             let mut properties: HashMap<(Area, usize), Vec<_>> = HashMap::new();
@@ -2853,6 +2859,33 @@ fn paint_clip(
             ops.push(level_line(c, selected, level, r, v, inset, material.level, strength));
         }
     } else {
+        // A tall video row shows its clip as a filmstrip under its name
+        // (Resolve's and Premiere's video tracks): the frames tile the strip
+        // inside its rim, the name on a scrim along the top.
+        if let Some(asset) = c.filmstrip.as_ref().filter(|_| {
+            r.height >= FILMSTRIP_ROW && !offline && c.media == Media::Ready
+        }) {
+            // The name keeps its band on the strip's own colour; the frames
+            // fill the strip under it.
+            let rim = 2. * m.border as f64;
+            let band = (n.y + n.height - r.y).clamp(0., r.height * 0.45);
+            let mut o = Op::new(
+                format!("clip-strip:{}", c.id),
+                "filmstrip",
+                Rect::new(
+                    r.x + rim,
+                    r.y + band,
+                    (r.width - 2. * rim).max(0.),
+                    (r.height - band - rim).max(0.),
+                ),
+                material.primary,
+            );
+            o.radius = (radius - rim).max(0.);
+            o.opacity = strength * if c.hidden { 0.45 } else { 1. };
+            o.decorative = true;
+            o.detail = json!({"asset": asset, "ends": [start, end]});
+            ops.push(o);
+        }
         let mut o = Op::new(
             format!("clip-content:{}", c.id),
             "text",
