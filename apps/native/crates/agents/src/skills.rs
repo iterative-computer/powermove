@@ -56,6 +56,10 @@ const STOCK: &[(&str, &str)] = &[
         include_str!("../skills/customize-editor/SKILL.md"),
     ),
     (
+        "mash-editors",
+        include_str!("../skills/mash-editors/SKILL.md"),
+    ),
+    (
         "sound-cleanup",
         include_str!("../skills/sound-cleanup/SKILL.md"),
     ),
@@ -345,6 +349,9 @@ mod tests {
             let most = match skill.name.as_str() {
                 "dialogue-pass" => 5 * 1024,
                 "reels" => 4 * 1024,
+                // Behaviour per editor (keys, timeline, pages, workflows)
+                // and its checks, not only a look.
+                "mash-editors" => 4 * 1024,
                 _ => 2560,
             };
             assert!(

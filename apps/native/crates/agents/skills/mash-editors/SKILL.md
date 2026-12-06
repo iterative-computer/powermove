@@ -1,0 +1,28 @@
+---
+name: mash-editors
+description: Reshape Powermove's interface around the person (onboarding's "Your interface" request): the one editor they know, how much they have edited, what they make. Layout, pages, tools and keys only; its look never changes.
+---
+
+# Fit Powermove to the person
+
+Change what is where and how it works, radically; never how it looks. Powermove's theme, colours, control styles, radii and type stay exactly as they are: no `pm.theme.patch`, no `pm.controls.preset`, no style on what you mount. It is not a copy of their editor: it is Powermove, shaped so they find their way of working. Read customize-editor for the calls.
+
+**Plan first** with your plan tool if you have one: one task per change, then "Check it".
+
+**Their level decides how much is there:**
+- New to editing: their agent is their editor. The Agent panel ("agent") is the first tab on the right, tabbed with Properties (`pm.layout.tabWith("agent", "inspector")`, Agent showing), so they ask for what they want. Around it one simple page: a big viewer, the timeline in tracks, the Project panel; Effects, Easing, Color and Scopes closed (`pm.layout.close`); the essentials as toolbar buttons (`pm.chrome.toolbar.set({ customItems: [{ id, label, icon, command }] })`: Import, Split, Captions, Export); Powermove's keys.
+- A few projects: the Agent panel beside Properties; two or three pages; the panels their work needs a click away.
+- Regular or "it's my job": the Agent a key away; every page and panel a key or a click away; full keymaps; every trim tool on keys (`timeline.tool:ripple`, `timeline.tool:roll`, `timeline.tool:slip`, `timeline.tool:slide`, `timeline.tool:split`).
+
+**Their editor decides where things are:**
+- DaVinci Resolve: pages that switch, a workspace each (`pm.workspace.create({ name, layout })`: Media, Edit with a full-width tracks timeline, Color with Scopes, Deliver), its page bar (`pm.controls.mount("chrome.bottomBar", { id, kind: "tabBar", options: [{ id: <workspace id>, label, icon, command: "workspace.activate" }, …] })`), its panel buttons along the top (`pm.controls.mount("chrome.topBar", { id, kind: "row", children: [{ id, kind: "button", label: "Media Pool", icon, command: "panel.toggle", commandArgs: ["assets"] }, … Effects "fxbrowser", { id, kind: "spacer" }, Mixer "mixer", Inspector "inspector"] })`), its names (`pm.chrome.panelHeaders.set("assets", { title: "Media Pool" })`), track headers (`pm.chrome.timeline.set({ showTrackHeaders: true })`), keys `pm.keymap.setPreset("davinci-resolve")`.
+- After Effects: a layers timeline with switch columns and headers (`pm.chrome.timeline.set({ columns, showColumnHeaders: true })`), Effect Controls tabbed with the Project panel, Effects & Presets and Easing stacked on the right, its tool row (`pm.chrome.toolbar.set({ toolSegments })`), keys "after-effects".
+- Premiere: Import, Edit and Export pages, tracks, its keys. Final Cut: magnetic clips (`magneticStyle`), Libraries left, a compact toolbar, its keys. CapCut: a big preview and a few big buttons. Blender: a left tool rail (`chrome.leftRail`), dense panels.
+
+**What they make decides what is one click away:** short-form a 9:16 workflow; motion graphics the layers timeline, Pre-compose and the Graph Editor on the toolbar; podcasts and interviews the Transcript and Captions panels; film the tracks timeline and Scopes.
+
+**Keep it on every page:** last, `pm.workspace.update(id, { captureInterface: true })` for each page you made. **Interface only:** never touch layers, media or compositions.
+
+**Check behaviour:** activate each page and read back `pm.workspace.get()`, `pm.controls.get("chrome.bottomBar")`, `pm.keymap.get()`, `pm.timelineUi.get()` and the toolbar; capture `"window"` once before and once after.
+
+**Reply plainly:** what moved, what now works differently, the keys and buttons to try first, how to undo it (Settings › Mods & Extensions).

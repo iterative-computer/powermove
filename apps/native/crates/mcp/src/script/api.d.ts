@@ -723,7 +723,8 @@ declare namespace pm {
     get(id?: string): Promise<JsonObject>;
     activate(id: string): Promise<JsonObject>;
     create(spec: { name: string; layout?: LayoutSpec | JsonObjectInput }): Promise<string>;
-    update(id: string, patch: JsonObjectInput): Promise<JsonObject>;
+    /** Rename it or change its layout; `captureInterface: true` puts the interface as it is now (theme, keys, chrome, mounted controls) on it, so switching to it keeps that look: a mash's pages made before its page bar take the mash this way. */
+    update(id: string, patch: JsonObjectInput & { name?: string; layout?: LayoutSpec | JsonObjectInput; captureInterface?: boolean }): Promise<JsonObject>;
     rename(id: string, newName: string): Promise<JsonObject>;
     duplicate(id: string, newName?: string): Promise<string>;
     delete(id: string): Promise<JsonObject>;

@@ -1108,6 +1108,21 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.chrome.set_timeline(override_);
+        // The window's workspace record keeps the timeline chrome it shows
+        // (`chrome.timeline`, which the timeline reads from the project's
+        // workspace): its next save writes these, never what it showed
+        // before.
+        let timeline = &self.chrome.timeline;
+        if timeline.is_empty() {
+            if let Some(chrome) = self.record.get_mut("chrome").and_then(|c| c.as_object_mut()) {
+                chrome.remove("timeline");
+            }
+        } else {
+            if !self.record["chrome"].is_object() {
+                self.record["chrome"] = serde_json::json!({});
+            }
+            self.record["chrome"]["timeline"] = timeline.to_camel_json();
+        }
         self.persist_interface_mod();
         cx.notify();
     }
@@ -9008,6 +9023,45 @@ mod tests {
         }).unwrap();
     }
 
+    /// Timeline chrome set on the window (an agent's mash) goes with the
+    /// window's next workspace save: a save never writes back what the
+    /// timeline showed before.
+    #[gpui::test]
+    fn timeline_chrome_rides_the_next_workspace_save(cx: &mut TestAppContext) {
+        let kernel = Rc::new(Kernel::default());
+        *kernel.project.borrow_mut() = Some("project".into());
+        *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+            records: workspace::seeded(&[]),
+            current: Some("design".into()),
+            project_id: Some("project".into()),
+            project: Some(serde_json::Value::Null),
+            ..Default::default()
+        });
+        let stub = kernel.clone();
+        let window = cx.add_window(|_, cx| {
+            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.sync_workspaces(cx);
+                let mut timeline = v.chrome.timeline.clone();
+                timeline.apply_patch(&serde_json::json!({
+                    "columns": ["visibility", "solo", "blendMode"],
+                    "showColumnHeaders": true,
+                }));
+                v.set_timeline_chrome_override(timeline, cx);
+                assert_eq!(
+                    v.workspace_record()["chrome"]["timeline"]["columns"],
+                    serde_json::json!(["visibility", "solo", "blendMode"])
+                );
+                v.set_timeline_chrome_override(Default::default(), cx);
+                assert!(v.workspace_record()["chrome"].get("timeline").is_none());
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn a_workspace_deleted_by_another_window_moves_this_one_to_the_fallback(
         cx: &mut TestAppContext,
@@ -11984,6 +12038,8 @@ impl Editor {
             .aria_label(chrome_rail_aria_label(plan.target))
             .flex()
             .when(plan.horizontal, |d| d.flex_col().justify_center())
+            // A page bar sits centred along the window's foot (Resolve's).
+            .when(plan.target == CHROME_BOTTOM_BAR, |d| d.items_center())
             .when(!plan.horizontal, |d| d.flex_row().justify_center())
             .pl(px(plan.pad_left))
             .pr(px(plan.pad_right))

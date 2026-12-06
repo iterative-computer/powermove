@@ -12732,6 +12732,16 @@ fn chord(e: &NSEvent) -> String {
     s
 }
 
+thread_local! {
+    /// PopupWindow pointers that decline key focus (flyouts) and their weak
+    /// Popup owners. Stored outside objc2 ivars because AppKit invokes
+    /// `canBecomeKeyWindow` and `resignKeyWindow` during
+    /// `super::initWithContentRect:...` and `[super dealloc]` when ivars are
+    /// not yet (or no longer) initialized.
+    static POPUP_NON_KEY: RefCell<std::collections::HashSet<usize>> = RefCell::default();
+    static POPUP_OWNERS: RefCell<HashMap<usize, std::rc::Weak<RefCell<Popup>>>> = RefCell::default();
+}
+
 define_class!(
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
@@ -12740,13 +12750,18 @@ define_class!(
     struct PopupWindow;
     impl PopupWindow {
         #[unsafe(method(canBecomeKeyWindow))]
-        fn can_key(&self) -> bool { self.ivars().accepts_keys.get() }
+        fn can_key(&self) -> bool {
+            let ptr = self as *const Self as usize;
+            !POPUP_NON_KEY.with(|set| set.borrow().contains(&ptr))
+        }
         #[unsafe(method(canBecomeMainWindow))]
         fn can_main(&self) -> bool { false }
         #[unsafe(method(resignKeyWindow))]
         fn resign_key(&self) {
             unsafe { let _: () = msg_send![super(self), resignKeyWindow]; }
-            if let Some(popup) = self.ivars().popup.borrow().upgrade()
+            let ptr = self as *const Self as usize;
+            let owner = POPUP_OWNERS.with(|map| map.borrow().get(&ptr).and_then(|w| w.upgrade()));
+            if let Some(popup) = owner
                 && let Ok(mut popup) = popup.try_borrow_mut()
                 && popup.model.grouped && popup.model.open
             {
@@ -12755,9 +12770,41 @@ define_class!(
         }
     }
 );
+impl PopupWindow {
+    fn set_accepts_keys(&self, accepts: bool) {
+        let ptr = self as *const Self as usize;
+        self.ivars().ptr.set(ptr);
+        POPUP_NON_KEY.with(|set| {
+            if accepts {
+                set.borrow_mut().remove(&ptr);
+            } else {
+                set.borrow_mut().insert(ptr);
+            }
+        });
+    }
+    fn set_owner(&self, owner: std::rc::Weak<RefCell<Popup>>) {
+        let ptr = self as *const Self as usize;
+        self.ivars().ptr.set(ptr);
+        POPUP_OWNERS.with(|map| {
+            map.borrow_mut().insert(ptr, owner);
+        });
+    }
+}
 struct PopupWindowState {
-    accepts_keys: Cell<bool>,
-    popup: RefCell<std::rc::Weak<RefCell<Popup>>>,
+    ptr: Cell<usize>,
+}
+impl Drop for PopupWindowState {
+    fn drop(&mut self) {
+        let ptr = self.ptr.get();
+        if ptr != 0 {
+            POPUP_NON_KEY.with(|set| {
+                set.borrow_mut().remove(&ptr);
+            });
+            POPUP_OWNERS.with(|map| {
+                map.borrow_mut().remove(&ptr);
+            });
+        }
+    }
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -13884,8 +13931,7 @@ impl Popup {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(width as f64 + 2. * POPUP_SHADOW_PAD, height as f64 + 2. * POPUP_SHADOW_PAD));
         let window: Retained<PopupWindow> = unsafe {
             msg_send![super(PopupWindow::alloc(mtm).set_ivars(PopupWindowState {
-                accepts_keys: Cell::new(true),
-                popup: RefCell::new(std::rc::Weak::new()),
+                ptr: Cell::new(0),
             })),initWithContentRect:frame,styleMask:NSWindowStyleMask::Borderless,backing:NSBackingStoreType::Buffered,defer:false]
         };
         unsafe {
@@ -13991,7 +14037,7 @@ impl Popup {
                 chrome.clear.setTarget(Some(&target));
             }
             *p.list.ivars().borrow_mut() = Rc::downgrade(&popup);
-            *p.window.ivars().popup.borrow_mut() = Rc::downgrade(&popup);
+            p.window.set_owner(Rc::downgrade(&popup));
         }
         popup.borrow_mut().me = Rc::downgrade(&popup);
         popup.borrow_mut().target = Some(target);
@@ -16247,7 +16293,7 @@ impl Popup {
             {
                 let mut popup = flyout.borrow_mut();
                 popup.flyout_parent = Some(self.me.clone());
-                popup.window.ivars().accepts_keys.set(false);
+                popup.window.set_accepts_keys(false);
                 popup.set_searchable(false);
             }
             flyout

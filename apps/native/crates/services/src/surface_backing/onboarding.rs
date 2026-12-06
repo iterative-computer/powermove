@@ -75,6 +75,17 @@ pub enum Step {
     /// the agent step's sign-ins.
     Account,
     Agent,
+    /// "Your interface": the section that opens on what the agent will
+    /// make of the answers that follow.
+    InterfaceIntro,
+    /// What the person will make with Powermove (several).
+    Purpose,
+    /// How much they have edited (one).
+    Expertise,
+    /// The editors the person is switching from, to mash into Powermove.
+    SwitchFrom,
+    /// A model and the request that asks the agent for that mash.
+    Mashup,
     Transcription,
     Workspace,
     Starting,
@@ -156,7 +167,12 @@ impl Onboarding {
             Step::Welcome => Step::Timeline,
             Step::Timeline => Step::Account,
             Step::Account => Step::Agent,
-            Step::Agent => Step::Transcription,
+            Step::Agent => Step::InterfaceIntro,
+            Step::InterfaceIntro => Step::Purpose,
+            Step::Purpose => Step::Expertise,
+            Step::Expertise => Step::SwitchFrom,
+            Step::SwitchFrom => Step::Mashup,
+            Step::Mashup => Step::Transcription,
             Step::Transcription => Step::Workspace,
             _ => return Err(invalid("onboarding cannot advance")),
         };
@@ -167,7 +183,12 @@ impl Onboarding {
             Step::Timeline => Step::Welcome,
             Step::Account => Step::Timeline,
             Step::Agent => Step::Account,
-            Step::Transcription => Step::Agent,
+            Step::InterfaceIntro => Step::Agent,
+            Step::Purpose => Step::InterfaceIntro,
+            Step::Expertise => Step::Purpose,
+            Step::SwitchFrom => Step::Expertise,
+            Step::Mashup => Step::SwitchFrom,
+            Step::Transcription => Step::Mashup,
             Step::Workspace => Step::Transcription,
             _ => return Err(invalid("onboarding cannot go back")),
         };

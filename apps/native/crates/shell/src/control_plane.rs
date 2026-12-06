@@ -593,6 +593,19 @@ fn normalize_timeline_column(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The workspace record carries its timeline chrome (`chrome.timeline`, as
+/// v1–3 stored it): the record is what the project's workspace becomes, and
+/// the timeline reads its columns, headers and metrics from there.
+fn carry_timeline_chrome(record: &mut Value, timeline: &TimelineChromeOverride) {
+    if timeline.is_empty() {
+        return;
+    }
+    if !record["chrome"].is_object() {
+        record["chrome"] = json!({});
+    }
+    record["chrome"]["timeline"] = timeline.to_camel_json();
+}
+
 impl TimelineChromeOverride {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -1185,13 +1198,14 @@ impl EditorControlPlane {
 
     /// Activates workspace `id` (or built-in preset if not yet stored).
     pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
-        let record = self
+        let mut record = self
             .get_workspace(id)
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
-        let resolved_id = workspace::record_id(&record).unwrap_or(id);
+        let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
+        let resolved_id = resolved_id.as_str();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
                 serde_json::from_value(mod_val.clone())
@@ -1202,6 +1216,7 @@ impl EditorControlPlane {
                 let _ = self.restore_ui_snapshot(&snap);
                 return Err(err);
             }
+            carry_timeline_chrome(&mut record, &bundle.chrome.timeline);
             if self.chrome.floating_panels.is_empty() {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
@@ -1292,15 +1307,55 @@ impl EditorControlPlane {
         });
         let mut record = workspace::write(&l, &base);
         workspace::write_floating_panels(&mut record, &self.chrome.floating_panels);
+        // A workspace made from a customised interface keeps its look:
+        // activating it puts that look on, where a workspace with no look
+        // of its own resets to stock (an agent's mash made then saved as a
+        // workspace stays on when it switches to it).
+        self.capture_interface(&mut record)?;
         self.upsert_record(record.clone());
         Ok(record)
     }
 
-    /// Updates an existing workspace record's `name` or `layout` fields.
+    /// Puts the interface as it is now (theme, keys, chrome, control styles)
+    /// on `record`, so activating the workspace puts it back on; a stock
+    /// interface leaves the record with no look of its own.
+    fn capture_interface(&self, record: &mut Value) -> Result<(), String> {
+        let current = crate::interface_mod::PersistedInterfaceMod::from_control_plane(self);
+        let stock = current.theme.is_none()
+            && current.keymap.is_none()
+            && current.controls == ControlStyleRegistry::default()
+            && current.chrome == EditorChromeState {
+                floating_panels: current.chrome.floating_panels.clone(),
+                ..EditorChromeState::default()
+            };
+        if stock {
+            if let Some(map) = record.as_object_mut() {
+                map.remove("interfaceMod");
+            }
+        } else {
+            record["interfaceMod"] = serde_json::to_value(&current).map_err(|e| e.to_string())?;
+            carry_timeline_chrome(record, &current.chrome.timeline);
+        }
+        Ok(())
+    }
+
+    /// Updates an existing workspace record's `name` or `layout` fields, and
+    /// with `captureInterface: true` puts the interface as it is now on it
+    /// (a mash's pages, made before the page bar that switches between
+    /// them, all keep the mash).
     pub fn update_workspace(&mut self, id: &str, patch: &Value) -> Result<Value, String> {
         let mut record = self
             .get_workspace(id)
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        if patch.get("captureInterface").and_then(Value::as_bool) == Some(true) {
+            if record.get("builtin").and_then(Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "{} is built in and keeps Powermove's interface: create a workspace for the page",
+                    workspace::record_name(&record)
+                ));
+            }
+            self.capture_interface(&mut record)?;
+        }
         if let Some(name) = patch.get("name").and_then(Value::as_str) {
             let valid = crate::layout::layout_name(name).map_err(|e| e.to_string())?;
             record["name"] = json!(valid);
@@ -2121,6 +2176,71 @@ mod tests {
                 .window,
             0x1D1D1D
         );
+    }
+
+    /// A mash applied before its workspace is made survives switching to
+    /// that workspace; a built-in workspace still resets to stock.
+    #[test]
+    fn a_workspace_made_from_a_customised_interface_keeps_its_look() {
+        let mut plane = EditorControlPlane::default();
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "magneticStyle": true, "clipRadius": 6 }));
+        plane.chrome.timeline = timeline.clone();
+        let mut header = PanelHeaderOverride::default();
+        header.title = Some("Libraries".into());
+        plane.chrome.panel_headers.insert("assets".into(), header);
+        let created = plane.create_workspace("AE × FCP", None).unwrap();
+        let id = workspace::record_id(&created).unwrap().to_owned();
+        assert!(created.get("interfaceMod").is_some());
+        assert_eq!(
+            created["chrome"]["timeline"]["magneticStyle"],
+            json!(true),
+            "the record the project's workspace becomes carries the timeline's chrome"
+        );
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.timeline, timeline);
+        assert_eq!(
+            plane.chrome.panel_headers["assets"].title.as_deref(),
+            Some("Libraries")
+        );
+        plane.activate_workspace("design").unwrap();
+        assert_eq!(plane.chrome.timeline, Default::default());
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.timeline, timeline, "back on it, the look returns");
+        // A stock interface makes a workspace with no look of its own.
+        let mut stock = EditorControlPlane::default();
+        let plain = stock.create_workspace("Plain", None).unwrap();
+        assert!(plain.get("interfaceMod").is_none());
+    }
+
+    /// A mash's pages, made before the look and the page bar that switches
+    /// between them, take the look afterwards and keep it as they switch.
+    #[test]
+    fn pages_made_before_the_mash_take_it_when_captured() {
+        let mut plane = EditorControlPlane::default();
+        let edit = plane.create_workspace("Edit page", None).unwrap();
+        let motion = plane.create_workspace("Motion page", None).unwrap();
+        let (edit, motion) = (
+            workspace::record_id(&edit).unwrap().to_owned(),
+            workspace::record_id(&motion).unwrap().to_owned(),
+        );
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "showColumnHeaders": true }));
+        plane.chrome.timeline = timeline.clone();
+        // Before the capture, switching pages drops the look.
+        plane.activate_workspace(&motion).unwrap();
+        assert_eq!(plane.chrome.timeline, Default::default());
+        plane.chrome.timeline = timeline.clone();
+        for id in [&edit, &motion] {
+            let record = plane.update_workspace(id, &json!({ "captureInterface": true })).unwrap();
+            assert!(record.get("interfaceMod").is_some());
+        }
+        plane.activate_workspace(&edit).unwrap();
+        assert_eq!(plane.chrome.timeline, timeline);
+        plane.activate_workspace(&motion).unwrap();
+        assert_eq!(plane.chrome.timeline, timeline, "the look holds across the pages");
+        // A built-in workspace keeps Powermove's own interface.
+        assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
     }
 
     #[test]

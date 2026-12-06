@@ -473,6 +473,8 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
+    /// First run's editor mash waits for the project being created.
+    pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -1885,6 +1887,7 @@ impl Controller {
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
+            mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -5680,6 +5683,46 @@ impl Controller {
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
+            // A mounted page tab (a mash's page bar, Resolve's) switches to
+            // its workspace, as the script's pm.workspace.activate does; a
+            // mounted panel button (Resolve's interface toolbar: Media Pool,
+            // Effects, Inspector…) shows its panel, or hides it when it
+            // shows. The command arrives while the Editor updates: deferred,
+            // as v4.platform's ops are, so they can update it.
+            "workspace.activate" | "panel.toggle" => {
+                let Some(id) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
+                else {
+                    return false;
+                };
+                let toggle = cmd.name == "panel.toggle";
+                let this = cx.entity().downgrade();
+                window.defer(cx, move |_, cx| {
+                    let Some(this) = this.upgrade() else { return };
+                    this.update(cx, |v, cx| {
+                        let result = if toggle {
+                            let input = serde_json::json!({ "panelId": id });
+                            v.handle_control_plane_ext_request("ext.layout.close", &input, cx)
+                                .or_else(|_| {
+                                    v.handle_control_plane_ext_request(
+                                        "ext.layout.open",
+                                        &input,
+                                        cx,
+                                    )
+                                })
+                        } else {
+                            v.handle_control_plane_ext_request(
+                                "ext.workspace.activate",
+                                &serde_json::json!({ "id": id }),
+                                cx,
+                            )
+                        };
+                        if let Err(err) = result {
+                            v.message = err;
+                        }
+                        cx.notify();
+                    });
+                });
+            }
             "quit" => cx.defer(crate::lifecycle::begin_quit),
             // Close Project always closes the open project and returns this
             // window to Home (even if a page like Settings is showing). On
@@ -6127,6 +6170,28 @@ impl Controller {
                     self.bring_workspace(window, cx);
                 } else if let Some(library) = self.library(cx) {
                     self.workspace_after_open = true;
+                    library.update(cx, |v, cx| {
+                        let _ = v.controller.refresh();
+                        let _ = v.controller.begin_new(
+                            String::new(),
+                            None,
+                            &crate::project_library::default_format(),
+                        );
+                        let _ = v.controller.create();
+                        v.pump(cx);
+                    });
+                }
+            }
+            // First run's editor mash: the Agent panel needs a project, so
+            // with none open a blank one comes first.
+            "firstRunInterfaceMash" => {
+                let Some(mash) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
+                    return false;
+                };
+                if self.session.is_some() {
+                    self.send_interface_mash(mash, window, cx);
+                } else if let Some(library) = self.library(cx) {
+                    self.mash_after_open = Some(mash);
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(

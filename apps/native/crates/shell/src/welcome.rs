@@ -170,6 +170,112 @@ pub struct Frame {
     /// under it, sending `choose:<id>`. Tab gives each the keys in turn and
     /// Space presses it; Return stays the default's.
     pub tiles: bool,
+    /// The choices are checkboxes, not radios: every id here shows the
+    /// accent's check, and a press sends `choose:<id>` to toggle it.
+    pub multi: bool,
+    pub picks: Vec<String>,
+    /// A request for the agent, editable, in the picture's place (the
+    /// editor mash): the Agent panel on the stage's other half, its
+    /// composer holding the request.
+    pub request: Option<Request>,
+    /// The agent at work on a request sent earlier in onboarding: its
+    /// button in the window's top-right corner, sending `agent` (back to
+    /// the request and its progress).
+    pub agent: Option<AgentButton>,
+    /// A step of onboarding's "Your interface" section: the field turns
+    /// violet and the section's accent takes the buttons and picks.
+    pub section: bool,
+    /// What a section will ask, in order: a card of numbered rows.
+    pub numbered: Vec<String>,
+    /// Chips under the line, grouped by what they come from (an editor's
+    /// strengths): a press sends `chip:<id>`; a picked one is filled with
+    /// the accent and checked.
+    pub chips: Vec<ChipGroup>,
+    /// The agent's plan for a sent request: its tasks and how far each is.
+    pub tasks: Option<Tasks>,
+}
+/// One line of chips, after its mark.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChipGroup {
+    /// An app mark (`app:…`) or a symbol, as `Choice::mark`.
+    pub mark: Option<String>,
+    pub chips: Vec<Chip>,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chip {
+    pub id: String,
+    pub label: String,
+    pub picked: bool,
+}
+/// A plan as a card of rows: its heading ("Sonnet 5.5’s plan · 2 of 6"),
+/// then each task with its state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tasks {
+    pub title: String,
+    pub items: Vec<(String, TaskState)>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskState {
+    #[default]
+    Queued,
+    Working,
+    Done,
+}
+/// The agent request on the stage's other half: the Agent panel's composer
+/// alone, one to one with it (its surface, draft and row of "+", the model
+/// and reasoning pill, and Send). Typed edits send `field:request:<text>`,
+/// Send sends `send`. Once sent, the editor preview generates in its place
+/// (`sent`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Request {
+    /// The composer's name, read by VoiceOver.
+    pub title: String,
+    pub text: String,
+    /// A new revision puts `text` into the field even while it is typed in.
+    pub revision: u64,
+    /// The pill's model part: the model's name and its provider's mark,
+    /// and the models its menu offers (`choose:<id>`), the chosen ticked.
+    pub model: String,
+    pub mark: Option<String>,
+    pub models: Vec<MenuRow>,
+    /// The pill's reasoning part: the level's name, and the model's levels
+    /// (`effort:<id>`). Empty for a model with no levels.
+    pub effort: Option<String>,
+    pub efforts: Vec<MenuRow>,
+    /// Send can run now: the model is connected and there is a request.
+    /// Otherwise its square stays dim and presses nothing.
+    pub can_send: bool,
+    /// The field's hint while it is empty.
+    pub placeholder: String,
+    pub sent: Option<Sent>,
+}
+/// One row of a composer pill's menu.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuRow {
+    /// The action a press sends.
+    pub action: String,
+    pub label: String,
+    pub mark: Option<String>,
+    pub checked: bool,
+}
+/// A sent request: the editor preview (`welcome_view::preview`'s
+/// `mash:<ids>`) generating under the panel-build dots, and the agent's
+/// status over it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sent {
+    pub preview: String,
+    pub status: String,
+    /// A check forms under the dots in the preview's place: what it makes
+    /// shows once Powermove opens.
+    pub check: bool,
+}
+/// The agent's button in the window's top-right corner while it works.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentButton {
+    /// VoiceOver's name and the tooltip ("Agent · Generating your interface").
+    pub label: String,
+    /// Words beside the mark, in the button ("Your interface · queued").
+    pub text: Option<String>,
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.

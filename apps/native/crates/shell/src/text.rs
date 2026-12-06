@@ -414,6 +414,16 @@ impl TextField {
         self.await_keyboard();
         cx.notify();
     }
+    /// Focused with the caret after its text, so typing carries it on.
+    pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
+        if !self.slot.has_keyboard() {
+            self.slot.begin_editing();
+        }
+        let end = self.slot.value().encode_utf16().count();
+        self.slot.set_selection(end, end);
+        self.await_keyboard();
+        cx.notify();
+    }
     /// Where the first line's text starts in the field.
     fn text_origin(&self) -> (f32, f32) {
         if self.kind == TextKind::Composer {

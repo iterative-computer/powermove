@@ -264,3 +264,167 @@ pub fn picture(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderI
     let buffer = image::RgbaImage::from_raw(width, height, rgba)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
+
+/// An app installed on this Mac, found by its file name's start and its
+/// bundle id's (`"Adobe After Effects|com.adobe.AfterEffects"`): in
+/// /Applications, a folder inside it (Resolve's, Adobe's) or ~/Applications,
+/// the newest by name.
+fn installed_app(spec: &str) -> Option<String> {
+    let (name, bundle) = spec.split_once('|')?;
+    let mut roots = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(std::path::Path::new(&home).join("Applications"));
+    }
+    let mut found: Vec<std::path::PathBuf> = vec![];
+    let mut look = |dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>, deeper: bool| {
+        let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+        let mut folders = vec![];
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if file.ends_with(".app") {
+                if file.starts_with(name) {
+                    found.push(path);
+                }
+            } else if deeper && path.is_dir() {
+                folders.push(path);
+            }
+        }
+        folders
+    };
+    for root in &roots {
+        for folder in look(root, &mut found, true) {
+            look(&folder, &mut found, false);
+        }
+    }
+    found.sort();
+    found.into_iter().rev().find_map(|path| {
+        let path = path.to_string_lossy().into_owned();
+        let id = objc2_foundation::NSBundle::bundleWithPath(&NSString::from_str(&path))?
+            .bundleIdentifier()?
+            .to_string();
+        id.starts_with(bundle).then_some(path)
+    })
+}
+
+/// The app's own icon `points` square at the window's scale, its squircle
+/// (824 of the icon's 1024-point canvas) filling the square; `None` when the
+/// app isn't installed. Cached per app and size.
+pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
+    thread_local! {
+        static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+    }
+    let side = (points * scale).ceil().max(1.) as isize;
+    let key = (spec.to_owned(), side as u32);
+    if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let draw = || -> Option<Arc<RenderImage>> {
+        let path = installed_app(spec)?;
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path));
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                side,
+                side,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                side * 4,
+                32,
+            )?
+        };
+        let rep = rep.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())?;
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        ctx.setImageInterpolation(NSImageInterpolation::High);
+        let canvas = side as f64;
+        let grown = canvas * 1024. / 824.;
+        let at = (canvas - grown) / 2.;
+        icon.drawInRect(NSRect::new(NSPoint::new(at, at), NSSize::new(grown, grown)));
+        ctx.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        let data = rep.bitmapData();
+        if data.is_null() {
+            return None;
+        }
+        let len = (side * side * 4) as usize;
+        let mut pixels = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        // Premultiplied RGBA → straight BGRA (GPUI's sprite format).
+        for p in pixels.chunks_exact_mut(4) {
+            let a = p[3];
+            if a > 0 && a < 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                }
+            }
+            p.swap(0, 2);
+        }
+        let buffer = image::RgbaImage::from_raw(side as u32, side as u32, pixels)?;
+        Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+    };
+    let image = draw();
+    ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
+    image
+}
+
+/// A mark that may be an installed app's icon: `"app:<name>|<bundle id>|<symbol>"`
+/// is that app's icon, else (not installed) the copy bundled in
+/// `assets/editors`, else its symbol. Returns the icon
+/// element, or the symbol to draw instead.
+pub fn app_mark(mark: &str, points: f32, window: &Window) -> Result<AnyElement, String> {
+    let Some(spec) = mark.strip_prefix("app:") else {
+        return Err(mark.to_owned());
+    };
+    let (app, fallback) = spec.rsplit_once('|').unwrap_or((spec, "app"));
+    let scale = window.scale_factor();
+    match app_icon_image(app, points, scale).or_else(|| bundled_icon_image(app, points, scale)) {
+        Some(image) => Ok(img(ImageSource::Render(image))
+            .flex_none()
+            .size(px(points))
+            .into_any_element()),
+        None => Err(fallback.to_owned()),
+    }
+}
+
+/// The copy of an editor's icon bundled in `assets/editors` (see its
+/// ATTRIBUTION.md), for when the editor isn't installed: its squircle filling
+/// the square, resampled once to `points` at the window's scale.
+fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
+    thread_local! {
+        static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+    }
+    let bundle = spec.split_once('|').map_or(spec, |(_, id)| id);
+    let bytes: &'static [u8] = match bundle {
+        "com.blackmagic-design.DaVinciResolve" => include_bytes!("../assets/editors/davinci-resolve.png"),
+        "com.adobe.AfterEffects" => include_bytes!("../assets/editors/after-effects.png"),
+        "com.adobe.PremierePro" => include_bytes!("../assets/editors/premiere-pro.png"),
+        "com.apple.FinalCut" => include_bytes!("../assets/editors/final-cut-pro.png"),
+        "com.lemon.lvoverseas" => include_bytes!("../assets/editors/capcut.png"),
+        "org.blenderfoundation.blender" => include_bytes!("../assets/editors/blender.png"),
+        _ => return None,
+    };
+    let side = (points * scale).ceil().max(1.) as u32;
+    let key = (bundle.to_owned(), side);
+    if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let decode = || -> Option<Arc<RenderImage>> {
+        let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+        let mut fitted = image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
+        // GPUI's sprites are BGRA.
+        for p in fitted.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new([image::Frame::new(fitted)])))
+    };
+    let image = decode();
+    ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
+    image
+}

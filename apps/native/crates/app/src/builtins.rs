@@ -744,6 +744,14 @@ impl Controller {
         }
         let runtime = Arc::new(runtime);
         self.builtins.runtime = Some(runtime.clone());
+        // The window's timeline columns, set before its panels started.
+        let window_timeline = &self.builtins.timeline_chrome;
+        if let Some(columns) = &window_timeline.columns {
+            runtime.set_window_timeline_chrome(&json!({
+                "columns": columns,
+                "showColumnHeaders": window_timeline.show_column_headers.unwrap_or(false),
+            }));
+        }
         if let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |timeline, _| timeline.set_outline_runtime(&runtime));
         }
@@ -848,6 +856,11 @@ impl Controller {
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
+            }
+            if shown && let Some(mash) = self.mash_after_open.take() {
+                self.host
+                    .borrow()
+                    .send_command("firstRunInterfaceMash", vec![mash]);
             }
         }
     }
@@ -1701,6 +1714,11 @@ impl Controller {
             self.sync_keymap();
             if crate::first_run::take_workspace_request() {
                 self.host.borrow().send_command("firstRunWorkspace", vec![]);
+            }
+            if let Some(mash) = crate::first_run_mash::take_request() {
+                self.host
+                    .borrow()
+                    .send_command("firstRunInterfaceMash", vec![mash]);
             }
         }
         // Background restored tabs wait for the front tab's first frame.
@@ -3037,6 +3055,57 @@ impl Controller {
                         "Connect an agent, then send the request in the Agent panel".into()
                     }
                     Err(_) => "Could not start the workspace transfer. Try again.".into(),
+                };
+                v.drain_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Onboarding's editor mash: the Agent panel opens and a new thread on
+    /// the model chosen asks for it (`interfaceMash`: `prompt`, `provider`,
+    /// `model`). Sent at once when that provider is signed in; else it waits
+    /// in the composer, where the panel shows how to connect.
+    pub(crate) fn send_interface_mash(
+        &mut self,
+        mash: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = |key: &str| mash[key].as_str().unwrap_or_default().to_owned();
+        let (prompt, provider, model, effort) =
+            (text("prompt"), text("provider"), text("model"), text("effort"));
+        if prompt.trim().is_empty() {
+            return;
+        }
+        window.activate();
+        self.show_builtin("agent", window, cx);
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        // The panel's backing opens with its window: wait for it off the
+        // main thread, then start the thread there too (it saves).
+        let started = cx.background_executor().spawn(async move {
+            let mut result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
+            for _ in 0..50 {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
+            }
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = started.await;
+            let _ = this.update(cx, |v, cx| {
+                v.message = match result {
+                    Ok(true) => "Your agent is mashing your editors into Powermove".into(),
+                    Ok(false) => {
+                        "Connect your agent, then send the request in the Agent panel".into()
+                    }
+                    Err(_) => "Could not start the editor mash. Send it from the Agent panel."
+                        .into(),
                 };
                 v.drain_builtins(cx);
                 cx.notify();
@@ -6091,6 +6160,19 @@ impl Controller {
         next_hidden_panel_headers: std::collections::BTreeSet<String>,
         cx: &mut Context<Self>,
     ) {
+        // The timeline's columns and their headers show from this window
+        // (the panel reads the rest of its chrome from these tokens).
+        if let Some(runtime) = &self.builtins.runtime {
+            let mut window = serde_json::Map::new();
+            if let Some(columns) = &next_timeline_chrome.columns {
+                window.insert("columns".into(), json!(columns));
+                window.insert(
+                    "showColumnHeaders".into(),
+                    json!(next_timeline_chrome.show_column_headers.unwrap_or(false)),
+                );
+            }
+            runtime.set_window_timeline_chrome(&Value::Object(window));
+        }
         self.builtins.timeline_chrome = next_timeline_chrome;
         self.builtins.interface_mods = next_interface_mods;
         self.builtins.hidden_panel_headers = next_hidden_panel_headers;
