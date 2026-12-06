@@ -2400,7 +2400,9 @@ impl Scene {
                     continue;
                 }
                 let mut o = Op::new(
-                    format!("{}:{i}", if strong { "downbeat" } else { "beat" }),
+                    // `grid:` so the painter runs it through the tracks
+                    // as it does the time grid.
+                    format!("grid:{}:{i}", if strong { "downbeat" } else { "beat" }),
                     "rect",
                     Rect::new(x, h, m.border as f64, v.height - h),
                     if strong { c.accent } else { c.secondary },

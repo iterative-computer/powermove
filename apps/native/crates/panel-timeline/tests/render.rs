@@ -100,8 +100,8 @@ fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
     s.beats = (0..16).map(|i| i as f64 * 0.5).collect();
     s.downbeats = (0..4).map(|i| i as f64 * 2.).collect();
     let f = s.prepare(viewport(&t), &t).unwrap();
-    let beats: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("beat:")).collect();
-    let bars: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("downbeat:")).collect();
+    let beats: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("grid:beat:")).collect();
+    let bars: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("grid:downbeat:")).collect();
     assert!(!bars.is_empty() && !beats.is_empty());
     assert!(bars.iter().all(|o| o.color == t.colors.accent && o.opacity > 0.2));
     assert!(beats.iter().all(|o| o.opacity < bars[0].opacity));
