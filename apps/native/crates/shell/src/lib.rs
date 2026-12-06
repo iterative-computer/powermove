@@ -27,7 +27,6 @@ pub use control_plane::{
 pub mod interface_mod;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 #[cfg(target_os = "macos")]
-pub mod interface_setup_view;
 #[cfg(target_os = "macos")]
 pub mod ease;
 #[cfg(target_os = "macos")]

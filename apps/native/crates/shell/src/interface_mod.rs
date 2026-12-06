@@ -197,45 +197,10 @@ impl PersistedInterfaceMod {
     }
 }
 
-/// Infers a friendly studio name from the active workspace, accent, and chrome state.
-pub fn infer_studio_name(
-    explicit: Option<&str>,
-    workspace_name: &str,
-    accent_hex: &str,
-    has_bottom_rail: bool,
-    has_left_rail: bool,
-    flat_chrome: bool,
-) -> String {
-    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return name.to_owned();
-    }
-    let ws_lower = workspace_name.to_ascii_lowercase();
-    if ws_lower.contains("resolve") || accent_hex.eq_ignore_ascii_case("#E64B3D") || has_bottom_rail {
-        return "DaVinci Resolve Studio".into();
-    }
-    if ws_lower.contains("after") || accent_hex.eq_ignore_ascii_case("#2D8CEB") {
-        return "After Effects Studio".into();
-    }
-    if ws_lower.contains("premiere") || accent_hex.eq_ignore_ascii_case("#4F7FFF") {
-        return "Premiere Pro Studio".into();
-    }
-    if ws_lower.contains("blender") || has_left_rail {
-        return "Blender Studio".into();
-    }
-    if ws_lower.contains("capcut") || accent_hex.eq_ignore_ascii_case("#00C4CC") {
-        return "CapCut Minimal".into();
-    }
-    if ws_lower.contains("final-cut") || ws_lower.contains("final cut") || accent_hex.eq_ignore_ascii_case("#0A84FF") {
-        return "Final Cut Pro Studio".into();
-    }
-    if flat_chrome {
-        return if !workspace_name.is_empty() && !ws_lower.eq("default") {
-            format!("{workspace_name} Studio")
-        } else {
-            "Custom Interface Mod".into()
-        };
-    }
-    "Default Powermove".into()
+/// The interface's name in Settings › Mods & Extensions: what the person
+/// was given ("Your interface") while one is on, Powermove's own otherwise.
+pub fn interface_name(active: bool) -> String {
+    if active { "Your interface" } else { "Default Powermove" }.into()
 }
 
 /// Builds the live Settings › Mods & Extensions snapshot from editor state.
@@ -270,14 +235,8 @@ pub fn build_interface_mods_fact(
     let studio_active =
         flat_chrome_active || has_timeline || has_status_bar || has_headers;
 
-    let active_name = infer_studio_name(
-        studio_name,
-        workspace_name,
-        &accent,
-        has_bottom_rail,
-        has_left_rail,
-        studio_active,
-    );
+    let _ = (studio_name, workspace_name);
+    let active_name = interface_name(studio_active);
 
     let mut parts: Vec<&str> = Vec::new();
     if has_theme {
@@ -330,7 +289,7 @@ pub fn build_interface_mods_fact(
         let saved_name = saved["name"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Saved Interface Mod");
+            .unwrap_or("Your interface");
         let saved_sub = saved["subtitle"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -367,225 +326,6 @@ pub fn build_interface_mods_fact(
         "flatChrome": flat_chrome_active,
         "mods": mods,
     })
-}
-
-/// Builds a live blended `PersistedInterfaceMod` from the Onboarding multi-select
-/// editor choices (e.g. `["davinci-resolve", "after-effects"]`).
-pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfaceMod, String) {
-    use pm_design::{ControlStyle, UiComponentSpec, UiMountMode};
-
-    let has = |id: &str| apps.iter().any(|a| a.eq_ignore_ascii_case(id));
-    let mut labels: Vec<&str> = Vec::new();
-    for (id, short) in [
-        ("davinci-resolve", "Resolve"),
-        ("after-effects", "After Effects"),
-        ("premiere-pro", "Premiere Pro"),
-        ("blender", "Blender"),
-        ("capcut", "CapCut"),
-        ("final-cut-pro", "Final Cut Pro"),
-    ] {
-        if has(id) {
-            labels.push(short);
-        }
-    }
-    if labels.is_empty() {
-        return (PersistedInterfaceMod::default(), "default".into());
-    }
-    let studio_name = if labels.len() == 1 {
-        format!("{} Studio", labels[0])
-    } else {
-        labels.join(" × ")
-    };
-
-    let primary = apps.first().map(String::as_str).unwrap_or("default");
-    let mut controls = ControlStyleRegistry::default();
-    let mut theme = ThemeOverride::default();
-    let mut chrome = ChromeOverrides::default();
-
-    // Base theme + controls from primary app (Resolve / AE / Premiere / Blender / CapCut / FCP).
-    match primary {
-        "davinci-resolve" => {
-            let _ = controls.apply_preset("davinci-resolve");
-            theme = ThemeOverride::davinci_resolve_preset();
-        }
-        "after-effects" => {
-            let _ = controls.apply_preset("after-effects");
-            theme = ThemeOverride::after_effects_preset();
-        }
-        "premiere-pro" => {
-            let _ = controls.apply_preset("premiere-pro");
-            theme = ThemeOverride::premiere_pro_preset();
-        }
-        "blender" => {
-            let _ = controls.apply_preset("blender");
-            theme.mode = Some("dark".into());
-            let _ = theme.patch_tokens(
-                Some(Scheme::Dark),
-                [
-                    ("colors.window", "#1D1D1D"),
-                    ("colors.panel", "#303030"),
-                    ("colors.panel_secondary", "#262626"),
-                    ("colors.accent", "#E87D0D"),
-                    ("metrics.panel_radius", "4"),
-                    ("metrics.control_radius", "3"),
-                    ("metrics.gap", "2"),
-                ],
-            );
-        }
-        "capcut" => {
-            let _ = controls.apply_preset("capcut");
-            theme.mode = Some("dark".into());
-            let _ = theme.patch_tokens(
-                Some(Scheme::Dark),
-                [
-                    ("colors.window", "#121215"),
-                    ("colors.panel", "#1C1C21"),
-                    ("colors.accent", "#00C4CC"),
-                    ("metrics.panel_radius", "8"),
-                    ("metrics.control_radius", "6"),
-                ],
-            );
-        }
-        "final-cut-pro" | "fcp" | "fcpx" => {
-            let _ = controls.apply_preset("final-cut-pro");
-            theme = ThemeOverride::final_cut_pro_preset();
-            chrome.toolbar.hidden = vec!["tools".into(), "add".into()];
-            chrome.toolbar.style = Some("unifiedCompact".into());
-            chrome.toolbar.centered = Some(Vec::new());
-            chrome.toolbar.item_overrides.insert(
-                "export".into(),
-                crate::control_plane::ToolbarItemOverride {
-                    label: Some(String::new()),
-                    icon: Some("square.and.arrow.up".into()),
-                    tooltip: Some("Share".into()),
-                    badge: None,
-                    hidden: None,
-                },
-            );
-            chrome.panel_headers.insert(
-                "assets".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    title: Some("Libraries".into()),
-                    ..Default::default()
-                },
-            );
-            chrome.panel_headers.insert(
-                "timeline".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    hidden: Some(true),
-                    ..Default::default()
-                },
-            );
-            chrome.panel_headers.insert(
-                "viewer".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    hidden: Some(true),
-                    ..Default::default()
-                },
-            );
-            chrome.timeline.gutter_width = Some(0.0);
-            chrome.timeline.show_headers = Some(false);
-            chrome.timeline.show_mode_switch = Some(false);
-            chrome.timeline.show_timecode = Some(false);
-            chrome.timeline.show_transport = Some(false);
-            chrome.timeline.show_comp_tabs = Some(false);
-            chrome.timeline.magnetic_style = Some(true);
-        }
-        _ => {
-            theme.mode = Some("dark".into());
-        }
-    }
-
-    // Add DaVinci Resolve bottom page switcher rail if Resolve is in the blend.
-    if has("davinci-resolve") {
-        let spec_json = json!({
-            "kind": "tabBar",
-            "id": "resolve-page-bar",
-            "label": "Workspace Pages",
-            "options": [
-                { "id": "media", "label": "Media", "icon": "photo.on.rectangle", "command": "workspace.activate" },
-                { "id": "cut", "label": "Cut", "icon": "scissors", "command": "workspace.activate" },
-                { "id": "edit", "label": "Edit", "icon": "film", "command": "workspace.activate", "active": true },
-                { "id": "fusion", "label": "Fusion", "icon": "sparkles", "command": "workspace.activate" },
-                { "id": "color", "label": "Color", "icon": "paintpalette", "command": "workspace.activate" },
-                { "id": "deliver", "label": "Deliver", "icon": "paperplane", "command": "export" }
-            ]
-        });
-        if let Ok(spec) = serde_json::from_value::<UiComponentSpec>(spec_json) {
-            let _ = controls.mount("chrome.bottomBar", UiMountMode::Replace, spec);
-        }
-        chrome.status_bar.visible = Some(false);
-    } else {
-        chrome.toolbar.hide_extension_items = Some(true);
-    }
-
-    // Add Blender left tool rail if Blender is in the blend.
-    if has("blender") {
-        let spec_json = json!({
-            "kind": "column",
-            "id": "blender-left-rail",
-            "label": "Tools",
-            "children": [
-                { "kind": "iconButton", "id": "rail-tool-select", "label": "Select", "icon": "cursorarrow", "command": "toolSelect" },
-                { "kind": "iconButton", "id": "rail-tool-transform", "label": "Transform", "icon": "arrow.up.and.down.and.arrow.left.and.right", "command": "toolTransform" },
-                { "kind": "iconButton", "id": "rail-tool-shape", "label": "Shape", "icon": "square.on.circle", "command": "toolShape" },
-                { "kind": "iconButton", "id": "rail-tool-pen", "label": "Pen", "icon": "pencil.tip", "command": "toolPen" },
-                { "kind": "iconButton", "id": "rail-tool-text", "label": "Text", "icon": "textformat", "command": "toolText" }
-            ]
-        });
-        if let Ok(spec) = serde_json::from_value::<UiComponentSpec>(spec_json) {
-            let _ = controls.mount("chrome.leftRail", UiMountMode::Replace, spec);
-        }
-    }
-
-    // Flat underline mode tabs for Resolve / After Effects / Premiere Pro.
-    if has("davinci-resolve") || has("after-effects") || has("premiere-pro") {
-        controls.controls.insert(
-            "timeline:mode".into(),
-            ControlStyle {
-                variant: Some("underline".into()),
-                radius: Some(0.0),
-                ..Default::default()
-            },
-        );
-    }
-
-    // Keymap priority: AE > Premiere > Resolve > FCP.
-    let keymap_preset = if has("after-effects") {
-        Some("after-effects")
-    } else if has("premiere-pro") {
-        Some("premiere-pro")
-    } else if has("davinci-resolve") {
-        Some("davinci-resolve")
-    } else if has("final-cut-pro") {
-        Some("final-cut-pro")
-    } else {
-        None
-    };
-    let keymap = keymap_preset.and_then(|p| keymap::apply_preset(p).ok().map(|k| keymap::to_value(&k)));
-
-    let workspace_preset = if has("davinci-resolve") {
-        "davinci-resolve"
-    } else if has("after-effects") {
-        "after-effects"
-    } else if has("premiere-pro") {
-        "premiere-pro"
-    } else if has("final-cut-pro") {
-        "final-cut-pro"
-    } else {
-        "default"
-    };
-
-    let bundle = PersistedInterfaceMod {
-        version: INTERFACE_MOD_VERSION,
-        theme: (theme != ThemeOverride::default()).then_some(theme),
-        chrome,
-        controls,
-        keymap,
-        suspended_mods: BTreeMap::new(),
-        studio_name: Some(studio_name),
-    };
-    (bundle, workspace_preset.into())
 }
 
 #[cfg(test)]
@@ -795,6 +535,8 @@ mod tests {
             2,
         );
         assert_eq!(ae_fact["hasMods"], json!(true));
-        assert_eq!(ae_fact["activeName"], json!("After Effects Studio"));
+        // A stored studio name from the old editor mash never shows: the
+        // person's interface is "Your interface".
+        assert_eq!(ae_fact["activeName"], json!("Your interface"));
     }
 }

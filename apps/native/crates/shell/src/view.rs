@@ -485,16 +485,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         use serde_json::json;
-        if let Some(preset) = id.strip_prefix("mod.preset.") {
-            if enabled {
-                let (bundle, ws) =
-                    crate::interface_mod::build_onboarding_blend(&[preset.to_owned()], "");
-                self.apply_persisted_interface_mod(bundle, Some(&ws), cx)?;
-            } else {
-                self.reset_interface_mods(cx)?;
-            }
-            return Ok(());
-        }
         match id {
             "mod.studio" => {
                 if !enabled {
