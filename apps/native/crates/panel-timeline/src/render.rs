@@ -494,6 +494,9 @@ pub struct Scene {
     /// seconds, drawn through the tracks behind the markers.
     pub beats: Vec<f64>,
     pub downbeats: Vec<f64>,
+    /// A filmstrip clip's name sits in a band under its frames (a pro
+    /// editor's clips: `trackHeaders: "detailed"`), not over them.
+    pub names_below: bool,
     pub bars: Vec<Bar>,
     stagger: std::sync::Arc<HashMap<String, Vec<crate::stagger::Band>>>,
     transitions: std::sync::Arc<HashMap<String, Vec<TransitionCapsule>>>,
@@ -1002,6 +1005,7 @@ impl Scene {
         let seconds = |ms: &Vec<u64>| ms.iter().map(|m| *m as f64 / 1000.).collect::<Vec<_>>();
         scene.beats = seconds(&model.chrome.beats);
         scene.downbeats = seconds(&model.chrome.downbeats);
+        scene.names_below = model.chrome.detailed_track_headers;
         if let Some(previous) = previous {
             scene.stagger = previous.stagger.clone();
             scene.preview_selection(std::sync::Arc::new(SceneSelection::new(
@@ -1296,6 +1300,7 @@ impl Scene {
             markers: vec![],
             beats: vec![],
             downbeats: vec![],
+            names_below: false,
             bars: vec![],
             stagger: Default::default(),
             transitions,
@@ -2092,6 +2097,7 @@ impl Scene {
                         t,
                         ops,
                         waveforms.as_deref_mut(),
+                        self.names_below,
                     )
                 });
                 if let (Some(clip), Some(strip)) = (clip, strip) {
@@ -2159,6 +2165,7 @@ impl Scene {
                         t,
                         ops,
                         waveforms.as_deref_mut(),
+                        self.names_below,
                     ) {
                         self.paint_stagger(clip, strip, v, t, ops);
                         self.paint_transitions(clip, strip, v, t, ops);
@@ -2642,6 +2649,7 @@ fn paint_clip(
     t: &Tokens,
     ops: &mut Vec<Op>,
     waveforms: Option<&mut WaveformCache>,
+    names_below: bool,
 ) -> Option<Rect> {
     let m = t.metrics;
     let colors = &t.colors;
@@ -2903,12 +2911,13 @@ fn paint_clip(
             // The name keeps its own band on the strip's colour along the
             // top; the frames fill the strip under it.
             let rim = 2. * m.border as f64;
+            let top = if names_below { r.y + rim } else { r.y + band };
             let mut o = Op::new(
                 format!("clip-strip:{}", c.id),
                 "filmstrip",
                 Rect::new(
                     r.x + rim,
-                    r.y + band,
+                    top,
                     (r.width - 2. * rim).max(0.),
                     (r.height - band - rim).max(0.),
                 ),
@@ -2927,7 +2936,11 @@ fn paint_clip(
                 // Over a filmstrip: the name in its band, clear of the frames.
                 Some(band) => Rect::new(
                     n.x + lead + offline_w,
-                    r.y + m.border as f64,
+                    if names_below {
+                        r.y + r.height - band - m.border as f64
+                    } else {
+                        r.y + m.border as f64
+                    },
                     (n.width - lead - offline_w - reserve).max(0.),
                     band,
                 ),

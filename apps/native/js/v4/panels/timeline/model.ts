@@ -151,6 +151,8 @@ export interface TimelineFrame {
   focused?: boolean;
   mode: Mode;
   showTypeBadges?: boolean;
+  /** "detailed": track headers as a pro editor draws them (badge, name, clip count, S/M). */
+  trackHeaders?: "detailed";
   columns?: string[];
   showColumnHeaders?: boolean;
   toolbarDensity?: "compact" | "comfortable";

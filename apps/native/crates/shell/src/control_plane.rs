@@ -602,6 +602,10 @@ pub struct TimelineChromeOverride {
     /// `pm.audio.beats` finds them. Downbeats draw stronger, numbered by bar.
     #[serde(default, alias = "beatGrid", skip_serializing_if = "Option::is_none")]
     pub beat_grid: Option<BeatGrid>,
+    /// "detailed": track headers as a pro editor draws them (a V1/A1 badge,
+    /// the track's name, its clip count or Solo and Mute). Absent: Powermove's.
+    #[serde(default, alias = "trackHeaders", skip_serializing_if = "Option::is_none")]
+    pub track_headers: Option<String>,
 }
 
 /// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
@@ -785,6 +789,9 @@ impl TimelineChromeOverride {
         if let Some(grid) = p.get("beatGrid").or_else(|| p.get("beat_grid")) {
             self.beat_grid = BeatGrid::parse(grid);
         }
+        if let Some(style) = p.get("trackHeaders").or_else(|| p.get("track_headers")) {
+            self.track_headers = style.as_str().filter(|s| *s == "detailed").map(str::to_owned);
+        }
     }
 
     pub fn to_camel_json(&self) -> Value {
@@ -812,6 +819,7 @@ impl TimelineChromeOverride {
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
             "beatGrid": self.beat_grid,
+            "trackHeaders": self.track_headers,
         })
     }
 }

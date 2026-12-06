@@ -139,6 +139,8 @@ pub struct TimelineChrome {
     pub toolbar_density: ToolbarDensity,
     pub columns: Option<Vec<String>>,
     pub show_column_headers: bool,
+    /// `trackHeaders: "detailed"`: track headers as a pro editor draws them.
+    pub detailed_track_headers: bool,
     /// The beat grid's beats and downbeats, in whole milliseconds
     /// (`chrome.timeline.beatGrid`).
     pub beats: Vec<u64>,
@@ -185,6 +187,7 @@ impl TimelineChrome {
             }
         };
         Self {
+            detailed_track_headers: matches!(field("trackHeaders"), Some(pm_model::Value::String(v)) if v == "detailed"),
             beats: times("beats"),
             downbeats: times("downbeats"),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),

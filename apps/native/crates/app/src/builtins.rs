@@ -757,6 +757,9 @@ impl Controller {
         if let Some(grid) = &window_timeline.beat_grid {
             window.insert("beatGrid".into(), json!(grid));
         }
+        if let Some(style) = &window_timeline.track_headers {
+            window.insert("trackHeaders".into(), json!(style));
+        }
         if !window.is_empty() {
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }
@@ -6220,6 +6223,9 @@ impl Controller {
             }
             if let Some(grid) = &next_timeline_chrome.beat_grid {
                 window.insert("beatGrid".into(), json!(grid));
+            }
+            if let Some(style) = &next_timeline_chrome.track_headers {
+                window.insert("trackHeaders".into(), json!(style));
             }
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }

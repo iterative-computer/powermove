@@ -4554,6 +4554,9 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
+    if input["trackHeaders"] == json!("detailed") {
+        out.insert("trackHeaders".into(), json!("detailed"));
+    }
     // Beat and bar lines (seconds), at most 4000 of each.
     if input["beatGrid"].is_object() {
         let times = |key: &str| -> Vec<f64> {

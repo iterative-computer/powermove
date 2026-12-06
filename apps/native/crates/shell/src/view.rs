@@ -4574,12 +4574,19 @@ impl Editor {
                         items.extend(slot(alias, w, cx));
                     }
                     let column = slot_column(items, &self.extension_slot_heights, key.clone());
-                    let height = self
-                        .extension_slot_heights
-                        .borrow()
-                        .get(&key)
-                        .copied()
-                        .unwrap_or_default();
+                    // A control mounted on this edge (`panel.<id>.<edge>`, e.g. a
+                    // transport row under the viewer) takes its room too.
+                    let mounted = self
+                        .controls
+                        .components
+                        .contains_key(&format!("panel.{id}.{edge}"));
+                    let heights = self.extension_slot_heights.borrow();
+                    let height = heights.get(&key).copied().unwrap_or_default()
+                        + if mounted {
+                            heights.get(&format!("mount:{id}.{edge}")).copied().unwrap_or_default()
+                        } else {
+                            0.
+                        };
                     (column, height)
                 });
             panel_slots.insert(id.to_owned(), slots);
@@ -5308,6 +5315,40 @@ impl Editor {
             let multi = tabs.len() > 1;
             let [(top_slot, top_height), (bottom_slot, bottom_height)] =
                 panel_slots.remove(&id).unwrap_or([(None, 0.), (None, 0.)]);
+            // Controls mounted on the panel's edges (`panel.<id>.top` /
+            // `.bottom`) beside what extensions put there.
+            let with_mounted = |edge: &str, slot: Option<Div>| -> Option<Div> {
+                let target = format!("panel.{id}.{edge}");
+                let Some(mount) = self.controls.components.get(&target) else {
+                    return slot;
+                };
+                let rendered = kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                );
+                let row = div()
+                    .w_full()
+                    .px(px(m.inset))
+                    .py(px(m.gap / 2.))
+                    .child(rendered)
+                    .into_any_element();
+                let mounted = slot_column(
+                    vec![row],
+                    &self.extension_slot_heights,
+                    format!("mount:{id}.{edge}"),
+                );
+                match (slot, mounted) {
+                    (Some(slot), Some(mounted)) => Some(if edge == "top" {
+                        div().w_full().flex_none().flex().flex_col().child(slot).child(mounted)
+                    } else {
+                        div().w_full().flex_none().flex().flex_col().child(mounted).child(slot)
+                    }),
+                    (slot, mounted) => slot.or(mounted),
+                }
+            };
+            let top_slot = with_mounted("top", top_slot);
+            let bottom_slot = with_mounted("bottom", bottom_slot);
             let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
             let tab_title = |tab: &str| {
                 header_mod_for(tab)

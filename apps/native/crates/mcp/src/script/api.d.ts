@@ -762,8 +762,8 @@ declare namespace pm {
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
-      /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. */
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null }): Promise<JsonObject>;
+      /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. `trackHeaders: "detailed"`: track headers as a pro editor draws them (a V1/A1 badge, the track's name, its clip count, Solo and Mute on audio tracks), two lines from a 40-point `rowHeight`. */
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null; trackHeaders?: "detailed" | null }): Promise<JsonObject>;
     }
   }
 
