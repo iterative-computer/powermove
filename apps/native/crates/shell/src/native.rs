@@ -1143,9 +1143,9 @@ define_class!(
                 return;
             }
             if let Some(id) = sender.identifier() {
-                let name = id.to_string();
+                let (name, args) = command_and_args(&id.to_string());
                 if !name.is_empty() && is_protected_command(&name).is_none() {
-                    self.send(Command { name, args: vec![], token: None });
+                    self.send(Command { name, args, token: None });
                 }
             }
         }
@@ -2112,6 +2112,20 @@ mod toolbar_tag_tests {
     }
     /// The bar shows every slot but Home (the strip's first cell) once, in
     /// the order the toolbar lays out.
+    /// A top-bar page tab runs its command with the page it names, as the
+    /// window's rails do; a plain command runs with none.
+    #[test]
+    fn a_toolbar_control_carries_its_command_arguments() {
+        let id = format!("workspace.activate{}{}", super::COMMAND_ARGS, serde_json::json!("ws1"));
+        assert_eq!(
+            super::command_and_args(&id),
+            ("workspace.activate".to_owned(), vec![serde_json::json!("ws1")])
+        );
+        let id = format!("agent.ask{}{}", super::COMMAND_ARGS, serde_json::json!(["Cut it", 2]));
+        assert_eq!(super::command_and_args(&id).1, vec![serde_json::json!("Cut it"), serde_json::json!(2)]);
+        assert_eq!(super::command_and_args("timeline.tool:split"), ("timeline.tool:split".to_owned(), vec![]));
+    }
+
     #[test]
     fn the_toolbar_order_holds_every_slot_once() {
         let shown: Vec<_> = super::TOOLBAR_ORDER
@@ -4808,12 +4822,45 @@ fn resolve_component_style(
     r
 }
 
+/// A toolbar control's identifier read back as its command and arguments.
+fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
+    let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
+        return (id.to_owned(), vec![]);
+    };
+    let args = match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(other) => vec![other],
+        Err(_) => vec![],
+    };
+    (name.to_owned(), args)
+}
+
+/// Separates a toolbar control's command from its arguments in the
+/// identifier `extToolbarAct:` reads (`command` + this + JSON).
+const COMMAND_ARGS: char = '\u{1f}';
+
 fn wire_component_command(view: &NSView, target: &Target, command: Option<&str>, fallback_id: &str) {
+    wire_component_command_with(view, target, command, fallback_id, None);
+}
+
+/// As the window's own rails do (`kit`): the command runs with `args`
+/// (an array spreads into several arguments).
+fn wire_component_command_with(
+    view: &NSView,
+    target: &Target,
+    command: Option<&str>,
+    fallback_id: &str,
+    args: Option<&serde_json::Value>,
+) {
     if let Some(cmd) = command
         && !cmd.trim().is_empty()
         && is_protected_command(cmd).is_none()
     {
-        view.setIdentifier(Some(&NSString::from_str(cmd)));
+        let id = match args {
+            Some(args) => format!("{cmd}{COMMAND_ARGS}{args}"),
+            None => cmd.to_owned(),
+        };
+        view.setIdentifier(Some(&NSString::from_str(&id)));
         unsafe {
             let _: () = msg_send![view, setTarget: target];
             let _: () = msg_send![view, setAction: sel!(extToolbarAct:)];
@@ -4929,7 +4976,7 @@ fn build_native_component_view(
             btn.setToolTip(Some(&NSString::from_str(tip)));
             btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
             btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
-            wire_component_command(&btn, target, spec.command.as_deref(), &spec.id);
+            wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
             btn.update_metrics();
             btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
@@ -4955,7 +5002,10 @@ fn build_native_component_view(
                 btn.setAccessibilityLabel(Some(&NSString::from_str(&opt.label)));
                 btn.setAccessibilityIdentifier(Some(&NSString::from_str(&opt.id)));
                 let cmd = opt.command.as_deref().or(spec.command.as_deref());
-                wire_component_command(&btn, target, cmd, &opt.id);
+                // A tab or segment runs its command with the spec's
+                // arguments, else its own id (a page bar's page).
+                let args = spec.command_args.clone().unwrap_or_else(|| serde_json::json!(opt.id));
+                wire_component_command_with(&btn, target, cmd, &opt.id, Some(&args));
                 btn.update_metrics();
                 btn.paint_layer();
                 stack.addArrangedSubview(&btn);
@@ -5010,7 +5060,7 @@ fn build_native_component_view(
             btn.setToolTip(Some(&NSString::from_str(tip)));
             btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
             btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
-            wire_component_command(&btn, target, spec.command.as_deref(), &spec.id);
+            wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
             btn.update_metrics();
             btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
@@ -6908,13 +6958,10 @@ impl Host {
                     if lower == "settings" || lower == "toolbar.settings" || hidden_set.contains(&lower) {
                         return false;
                     }
-                    // Centering "title" only works cleanly when there are visible leading
-                    // controls to balance it; otherwise keep title anchored next to traffic lights.
-                    if lower == "title" && !has_leading_ext {
-                        let tools_visible = !hidden_set.contains("tools");
-                        let add_visible = !hidden_set.contains("add");
-                        return tools_visible || add_visible;
-                    }
+                    // A centred title is asked for by name (Resolve and Final Cut
+                    // centre the project's name in an otherwise quiet bar), so it
+                    // centres whatever else is shown.
+                    let _ = has_leading_ext;
                     true
                 })
                 .map(|id| NSString::from_str(id))
