@@ -3722,8 +3722,8 @@ fn panel_fit(
         }
         let (min_w, min_h) = match id.as_str() {
             "viewer" => (360., 220.),
-            // Its suggestions and composer need the room.
-            "agent" => (260., 300.),
+            // Its heading, three suggestions and the composer need the room.
+            "agent" => (280., 420.),
             "timeline" => (480., 150.),
             _ => (200., 120.),
         };
