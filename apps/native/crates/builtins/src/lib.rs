@@ -1963,6 +1963,9 @@ impl Builtins {
         self.forks
             .shared()
             .insert(panel.into(), (fork.into(), graph.clone()));
+        // The fork runs now: a parked built-in's first show must not start
+        // it a second time (`unpark` would, under the same identity).
+        self.broker.parked.shared().remove(panel);
         self.start(panel, fork_source(fork, graph, panel))
     }
     /// The fork went away: the shipped panel comes back.

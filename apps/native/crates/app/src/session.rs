@@ -3532,8 +3532,25 @@ impl Controller {
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
-                        (answer, hidden)
+                        // Development builds left running unattended (review
+                        // runs on an isolated profile, `PM_NATIVE_AUTO_RECOVER=1`)
+                        // answer Recover themselves: nothing is lost and no one
+                        // has to be at the window. Release builds always ask.
+                        let auto = cfg!(debug_assertions)
+                            && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some()
+                            && recovery
+                                .alert
+                                .buttons
+                                .iter()
+                                .any(|b| b.action == crate::surfaces::recovery::Action::Recover);
+                        let answer = if auto {
+                            let (tx, rx) = async_channel::bounded(1);
+                            let _ = tx.try_send(Some(crate::surfaces::recovery::Action::Recover));
+                            rx
+                        } else {
+                            recovery.alert.clone().background_sheet(&v.host.borrow().window, cx)
+                        };
+                        (answer, hidden && !auto)
                     });
                     // Release the process-wide transition fence while waiting on
                     // unbounded human UI input; re-acquire before kernel commit/cancel.
