@@ -7017,6 +7017,17 @@ impl Host {
                 });
             }
         }
+        // Keep an explicit script tool subset when a source fork republishes
+        // its declaration or another extension refreshes the toolbar.
+        if let Some(segments) = &override_.tool_segments {
+            let segments = segments.iter().filter_map(|name| tool_index_from_name(name))
+                .map(|i| TOOLS[i].0.to_owned()).collect::<Vec<_>>();
+            if let Some(entry) = mods.iter_mut().find(|m| m.target == "tools") {
+                entry.segments = Some(segments);
+            } else {
+                mods.push(ExtensionToolbarMod { target: "tools".into(), segments: Some(segments), ..Default::default() });
+            }
+        }
         self.control_toolbar_mods = mods;
 
         let (custom_items, custom_spacers) = parse_control_custom_items(&override_.custom_items);

@@ -2506,7 +2506,7 @@ impl Controller {
         {
             // The stored workspace with the extensions' `timeline.chrome`
             // over it: one decode for both.
-            let workspace = self.builtins.runtime.as_ref().map(|rt| rt.timeline_published(p.clone()).workspace).unwrap_or_else(|| p.workspace.clone());
+            let workspace = self.builtins.runtime.as_ref().map(|rt| rt.timeline_published(p.clone()).workspace.clone()).unwrap_or_else(|| p.workspace.clone());
             t = timeline_chrome(t, &workspace);
         }
         {
