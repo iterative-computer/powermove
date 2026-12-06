@@ -6664,10 +6664,11 @@ impl Host {
         for item in self._toolbar.items().to_vec() {
             self.apply_toolbar_appearance(&item);
         }
-        if !self.control_styles.is_empty() {
-            let registry = self.control_styles.clone();
-            self.apply_control_styles_inner(&registry, true);
-        }
+        // A source fork may have omitted cached native items while the
+        // control registry was reset. Reapply even an empty registry now
+        // that those items are mounted again so their stock glass returns.
+        let registry = self.control_styles.clone();
+        self.apply_control_styles_inner(&registry, true);
         toolbar_source::sync(self);
         self.update_task_pill();
         self.paint_agent_status(self.agent_status.clone(), true);
@@ -10160,6 +10161,37 @@ impl Host {
         assert!(self._delegate.ivars().home.isDescendantOf(&self.tabs));
         capture(self, "reset");
         println!("PASS title chrome: home, project title, settings gear glass and title-bar fallback");
+
+        // Mod Off resets the control registry before the stock toolbar
+        // declaration returns. The omitted items are still cached, so both
+        // the menu item and the agent button must recover their glass.
+        let original = self._target.ivars().toolbar_declaration.borrow().clone();
+        let stock_styles = self.control_styles.clone();
+        let mut flat = stock_styles.clone();
+        flat.apply_preset("after-effects").unwrap();
+        self.apply_control_styles(&flat);
+        let add = |host: &Self| host._toolbar.items().iter()
+            .find(|i| i.itemIdentifier().to_string() == "add").expect("Add item");
+        assert!(!add(self).isBordered(), "preset flattens Add");
+        assert!(!agent_launcher_button(&self._toolbar).unwrap().isBordered(),
+            "preset flattens Agent");
+        self.set_toolbar_declaration(Some(vec![
+            serde_json::json!({"id":"title","kind":"builtin:title"}),
+            serde_json::json!({"id":"tools","kind":"builtin:tools"}),
+            serde_json::json!({"id":"export","kind":"builtin:export"}),
+        ]));
+        assert!(self._toolbar.items().iter().all(|i| i.itemIdentifier().to_string() != "add"));
+        assert!(agent_launcher_item(&self._toolbar).is_none());
+        self.apply_control_styles(&stock_styles);
+        self.set_toolbar_declaration(original);
+        let restored = add(self);
+        assert!(restored.isBordered() && restored.action().is_none()
+            && restored.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some(),
+            "restored Add must be the stock glass menu, not the cached flat button");
+        assert!(agent_launcher_button(&self._toolbar).unwrap().isBordered(),
+            "restored Agent must wear stock glass");
+        capture(self, "source-reset");
+        println!("PASS toolbar source reset: omitted Add and Agent regain native glass");
     }
     pub fn smoke_validate(&self) {
         assert!(!self.window.isVisible(), "Smoke window became visible");
