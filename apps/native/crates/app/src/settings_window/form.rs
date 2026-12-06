@@ -84,6 +84,10 @@ fn give_way(view: &NSView) {
         for child in stack.arrangedSubviews().iter() {
             give_way(&child);
         }
+    } else if view.downcast_ref::<SettingsLine>().is_some() {
+        for child in view.subviews().iter() {
+            give_way(&child);
+        }
     }
     // Buttons and pop-ups only: a switch or a field keeps its size.
     let Some(button) = view.downcast_ref::<NSButton>() else {
@@ -115,7 +119,21 @@ pub(crate) struct Form {
     reveal: Option<String>,
     recorder: Option<Id>,
     memory_reload: Option<FormControl>,
+    control_tx: async_channel::Sender<(u64, Id, Kind, Value)>,
+    control_rx: Option<async_channel::Receiver<(u64, Id, Kind, Value)>>,
+    scroll_rx: Option<async_channel::Receiver<()>>,
+    scroll_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    lazy_groups: Vec<Id>,
     app_icon: agent_app_icons::AppIcon,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        let center = unsafe { NSNotificationCenter::defaultCenter() };
+        for observer in &self.scroll_observers {
+            unsafe { center.removeObserver(observer.as_ref()) };
+        }
+    }
 }
 
 impl Form {
@@ -163,6 +181,31 @@ impl Form {
                 .widthAnchor()
                 .constraintLessThanOrEqualToConstant(page_max_width()),
         ]);
+        let (control_tx, control_rx) = async_channel::unbounded();
+        let (scroll_tx, scroll_rx) = async_channel::bounded(1);
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        clip.setPostsFrameChangedNotifications(true);
+        let notify = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            let _ = scroll_tx.try_send(());
+        });
+        let center = unsafe { NSNotificationCenter::defaultCenter() };
+        let scroll_observers = unsafe {
+            vec![
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSViewBoundsDidChangeNotification),
+                    Some(&clip),
+                    None,
+                    &notify,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSViewFrameDidChangeNotification),
+                    Some(&clip),
+                    None,
+                    &notify,
+                ),
+            ]
+        };
         Self {
             scroll: scroll.retain(),
             document,
@@ -171,6 +214,11 @@ impl Form {
             reveal: None,
             recorder: None,
             memory_reload: None,
+            control_tx,
+            control_rx: Some(control_rx),
+            scroll_rx: Some(scroll_rx),
+            scroll_observers,
+            lazy_groups: Vec::new(),
             app_icon: agent_app_icons::installed_app_icon,
         }
     }
@@ -182,6 +230,7 @@ impl Form {
         self.publication = None;
         self.recorder = None;
         self.memory_reload = None;
+        self.lazy_groups.clear();
     }
 
     pub(crate) fn show_memory_status(
@@ -255,9 +304,45 @@ impl Form {
             self.reset();
         }
         self.memory_reload = None;
+        if let Some(rx) = self.control_rx.take() {
+            cx.spawn(async move |owner, cx| {
+                while let Ok((generation, id, kind, value)) = rx.recv().await {
+                    if owner
+                        .update(cx, |owner, cx| {
+                            owner.settings_control(generation, id, kind, value, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(rx) = self.scroll_rx.take() {
+            cx.spawn(async move |owner, cx| {
+                while rx.recv().await.is_ok() {
+                    if owner
+                        .update(cx, |owner, cx| {
+                            let tokens =
+                                crate::settings_window::base_tokens(&owner.host.borrow().tokens);
+                            if let Some(form) = owner.builtins.settings_form.as_mut() {
+                                form.sync_visible_rows(&tokens, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let recorder = self.layout(&publication, tokens, Some(cx));
         self.publication = Some(publication);
-        self.apply_reveal();
+        if self.apply_reveal() {
+            self.sync_visible_rows(tokens, cx);
+        }
         if self.recorder != recorder
             && let Some(widget) = recorder.and_then(|id| self.widgets.get(&id))
             && let Some(window) = self.scroll.window().filter(|window| window.isKeyWindow())
@@ -278,24 +363,147 @@ impl Form {
             .nodes()
             .values()
             .find(|node| semantic(node) == Some("settings.detail"));
+        let prev_revision = self
+            .publication
+            .as_ref()
+            .filter(|p| p.generation == publication.generation)
+            .map(|p| p.surface.revision());
+        let clip_bounds = self.scroll.contentView().bounds();
+        let viewport_h = if clip_bounds.size.height > 100. {
+            clip_bounds.size.height
+        } else {
+            870.
+        };
+        let vis_top = (clip_bounds.origin.y - 500.).max(0.);
+        let vis_bottom = clip_bounds.origin.y + viewport_h + 500.;
         let mut render = Render {
             surface,
             widgets: &mut self.widgets,
             seen: HashSet::new(),
             scroll: &self.scroll,
             generation: publication.generation,
+            prev_revision,
+            prev_recorder: self.recorder,
             recorder: None,
+            control_tx: self.control_tx.clone(),
             tokens,
             cx,
             app_icon: self.app_icon,
+            lazy_groups: Vec::new(),
+            estimated_y: page_top(),
+            vis_top,
+            vis_bottom,
         };
         let views = detail
             .map(|node| render.children(&node.children))
             .unwrap_or_default();
         self.document.set(&views);
-        let Render { seen, recorder, .. } = render;
+        let Render {
+            seen,
+            recorder,
+            lazy_groups,
+            ..
+        } = render;
+        self.lazy_groups = lazy_groups;
         self.widgets.retain(|id, _| seen.contains(id));
         recorder
+    }
+
+    fn sync_visible_rows(&mut self, tokens: &pm_design::Tokens, cx: &mut Context<Controller>) {
+        if self.lazy_groups.is_empty() {
+            return;
+        }
+        let Some(publication) = self.publication.as_ref() else {
+            return;
+        };
+        let surface = &publication.surface;
+        let clip = self.scroll.contentView();
+        let vis = clip.bounds();
+        if vis.size.height <= 0. {
+            return;
+        }
+        let mount_top = (vis.origin.y - 500.).max(0.);
+        let mount_bot = vis.origin.y + vis.size.height + 500.;
+        let keep_top = (vis.origin.y - 1100.).max(0.);
+        let keep_bot = vis.origin.y + vis.size.height + 1100.;
+        let rh = row_height();
+        let step = rh + 1.;
+        let groups = self.lazy_groups.clone();
+        let mut dropped_roots = Vec::new();
+        for group_id in groups {
+            let Some(group_node) = surface.node(group_id) else {
+                continue;
+            };
+            let Some(Widget::Group(mut group)) = self.widgets.remove(&group_id) else {
+                continue;
+            };
+            let rect = group
+                .box_view
+                .convertRect_toView(group.box_view.bounds(), Some(&clip));
+            let card_top = rect.origin.y;
+            let total = group_node.children.len();
+            let mut desired: Vec<(usize, Id)> = Vec::new();
+            for (i, &row_id) in group_node.children.iter().enumerate() {
+                let y0 = card_top + i as f64 * step;
+                let y1 = y0 + rh;
+                let in_mount = y1 >= mount_top && y0 <= mount_bot;
+                let already = group.mounted_ids.contains(&row_id);
+                let in_keep = already && y1 >= keep_top && y0 <= keep_bot;
+                let has_rec = self
+                    .recorder
+                    .is_some_and(|rec| subtree_contains(surface, row_id, rec));
+                if in_mount || in_keep || has_rec {
+                    desired.push((i, row_id));
+                }
+            }
+            let same = desired.len() == group.mounted_ids.len()
+                && desired
+                    .iter()
+                    .all(|(_, id)| group.mounted_ids.contains(id));
+            if !same {
+                let desired_set: HashSet<Id> = desired.iter().map(|(_, id)| *id).collect();
+                for &old_id in &group.mounted_ids {
+                    if !desired_set.contains(&old_id) {
+                        dropped_roots.push(old_id);
+                    }
+                }
+                let mut render = Render {
+                    surface,
+                    widgets: &mut self.widgets,
+                    seen: HashSet::new(),
+                    scroll: &self.scroll,
+                    generation: publication.generation,
+                    prev_revision: Some(surface.revision()),
+                    prev_recorder: self.recorder,
+                    recorder: None,
+                    control_tx: self.control_tx.clone(),
+                    tokens,
+                    cx: Some(cx),
+                    app_icon: self.app_icon,
+                    lazy_groups: Vec::new(),
+                    estimated_y: card_top,
+                    vis_top: mount_top,
+                    vis_bottom: mount_bot,
+                };
+                let mut mounted = Vec::with_capacity(desired.len());
+                for (index, row_id) in &desired {
+                    if let Some(view) = render.node(*row_id) {
+                        mounted.push((*index, *row_id, view));
+                    }
+                }
+                group.set_lazy(total, mounted);
+            }
+            self.widgets.insert(group_id, Widget::Group(group));
+        }
+        for root_id in dropped_roots {
+            let mut stack = vec![root_id];
+            while let Some(id) = stack.pop() {
+                self.widgets.remove(&id);
+                if let Some(node) = surface.node(id) {
+                    stack.extend(&node.children);
+                }
+            }
+        }
     }
 
     pub(crate) fn reveal(&mut self, section: &str) {
@@ -303,8 +511,8 @@ impl Form {
         self.apply_reveal();
     }
 
-    fn apply_reveal(&mut self) {
-        let Some(target) = &self.reveal else { return };
+    fn apply_reveal(&mut self) -> bool {
+        let Some(target) = &self.reveal else { return false };
         let Some(view) = self
             .publication
             .as_ref()
@@ -317,7 +525,7 @@ impl Form {
             .and_then(|node| self.widgets.get(&node.id))
             .map(Widget::view)
         else {
-            return;
+            return false;
         };
         self.document.stack.layoutSubtreeIfNeeded();
         let clip = self.scroll.contentView();
@@ -325,6 +533,7 @@ impl Form {
         clip.scrollToPoint(NSPoint::new(0., (rect.origin.y - page_top()).max(0.)));
         self.scroll.reflectScrolledClipView(&clip);
         self.reveal = None;
+        true
     }
 }
 
@@ -542,7 +751,15 @@ fn disabled(node: &Node) -> bool {
 }
 
 fn constraints(items: &[Retained<NSLayoutConstraint>]) {
-    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(items));
+    if !items.is_empty() {
+        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(items));
+    }
+}
+
+fn deactivate_constraints(items: &[Retained<NSLayoutConstraint>]) {
+    if !items.is_empty() {
+        NSLayoutConstraint::deactivateConstraints(&NSArray::from_retained_slice(items));
+    }
 }
 
 fn set_document(scroll: &NSScrollView, document: &NSView) {
@@ -586,6 +803,166 @@ define_class!(
     }
 );
 
+struct LineState {
+    spacing: std::cell::Cell<f64>,
+    children: std::cell::RefCell<Vec<(Retained<NSView>, f64)>>,
+}
+
+fn measure_leaf(view: &NSView, min_width: f64) -> NSSize {
+    let size = if let Some(line) = view.downcast_ref::<SettingsLine>() {
+        line.intrinsicContentSize()
+    } else {
+        let s = view.intrinsicContentSize();
+        if s.width >= 0. && s.height >= 0. {
+            s
+        } else {
+            view.fittingSize()
+        }
+    };
+    NSSize::new(size.width.max(min_width).ceil(), size.height.max(0.).ceil())
+}
+
+fn invalidate_manual_ancestors(view: &NSView) {
+    let mut cur = unsafe { view.superview() };
+    while let Some(parent) = cur {
+        if parent.downcast_ref::<SettingsLine>().is_some()
+            || parent.downcast_ref::<SettingsFastRow>().is_some()
+        {
+            parent.invalidateIntrinsicContentSize();
+            parent.setNeedsLayout(true);
+            cur = unsafe { parent.superview() };
+        } else {
+            break;
+        }
+    }
+}
+
+define_class!(
+    /// Lightweight flipped horizontal container laying out its children directly
+    /// in `layout()` with zero per-child AutoLayout constraints.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMSettingsLine"]
+    #[ivars = LineState]
+    struct SettingsLine;
+
+    impl SettingsLine {
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool { true }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            let children = self.ivars().children.borrow();
+            if children.is_empty() {
+                return NSSize::ZERO;
+            }
+            let spacing = self.ivars().spacing.get();
+            let mut width = 0.;
+            let mut height: f64 = 0.;
+            for (i, (child, min_w)) in children.iter().enumerate() {
+                let s = measure_leaf(child, *min_w);
+                if i > 0 {
+                    width += spacing;
+                }
+                width += s.width;
+                height = height.max(s.height);
+            }
+            NSSize::new(width, height)
+        }
+
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            let children = self.ivars().children.borrow();
+            if children.is_empty() {
+                return;
+            }
+            let bounds = self.bounds();
+            let spacing = self.ivars().spacing.get();
+            let sizes: Vec<NSSize> = children
+                .iter()
+                .map(|(c, min_w)| measure_leaf(c, *min_w))
+                .collect();
+            let total_gaps = spacing * children.len().saturating_sub(1) as f64;
+            let total_w: f64 = sizes.iter().map(|s| s.width).sum::<f64>() + total_gaps;
+            let excess = (total_w - bounds.size.width).max(0.);
+            let mut x = 0.;
+            for (i, ((child, _), size)) in children.iter().zip(&sizes).enumerate() {
+                let mut w = size.width;
+                if excess > 0. && i + 1 == children.len() {
+                    w = (w - excess).max(0.);
+                }
+                let h = size.height.min(bounds.size.height);
+                let y = ((bounds.size.height - h) / 2.).round();
+                child.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
+                x += w + spacing;
+            }
+        }
+    }
+);
+
+struct HorizontalLine {
+    view: Retained<SettingsLine>,
+    children: Vec<(*const NSView, f64)>,
+}
+
+impl HorizontalLine {
+    fn new(mtm: objc2::MainThreadMarker, spacing: f64) -> Self {
+        let view: Retained<SettingsLine> = unsafe {
+            msg_send![
+                super(SettingsLine::alloc(mtm).set_ivars(LineState {
+                    spacing: std::cell::Cell::new(spacing),
+                    children: std::cell::RefCell::new(Vec::new()),
+                })),
+                init
+            ]
+        };
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        Self {
+            view,
+            children: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, views: Vec<(Retained<NSView>, f64)>) {
+        if self.children.len() == views.len()
+            && self
+                .children
+                .iter()
+                .zip(&views)
+                .all(|(&(a, mw_a), (b, mw_b))| std::ptr::eq(a, &**b) && (mw_a - *mw_b).abs() < 0.01)
+        {
+            return;
+        }
+        let wanted: HashSet<*const NSView> =
+            views.iter().map(|(v, _)| &**v as *const NSView).collect();
+        for existing in self.view.subviews().iter() {
+            if !wanted.contains(&(&*existing as *const NSView)) {
+                existing.removeFromSuperview();
+            }
+        }
+        let existing: HashSet<*const NSView> = self
+            .view
+            .subviews()
+            .iter()
+            .map(|v| &*v as *const NSView)
+            .collect();
+        for (child, _) in &views {
+            child.setTranslatesAutoresizingMaskIntoConstraints(true);
+            let ptr = &**child as *const NSView;
+            if !existing.contains(&ptr) {
+                self.view.addSubview(child);
+            }
+        }
+        self.children = views.iter().map(|(v, mw)| (&**v as *const NSView, *mw)).collect();
+        *self.view.ivars().children.borrow_mut() = views;
+        self.view.invalidateIntrinsicContentSize();
+        self.view.setNeedsLayout(true);
+    }
+}
+
 struct Pile {
     stack: Retained<NSStackView>,
     horizontal: bool,
@@ -626,36 +1003,55 @@ impl Pile {
 
     fn set(&self, views: &[Retained<NSView>]) {
         let old = self.stack.arrangedSubviews();
-        if old.iter().zip(views).all(|(a, b)| std::ptr::eq(&*a, &**b)) && old.len() == views.len() {
+        if old.len() == views.len()
+            && old.iter().zip(views).all(|(a, b)| std::ptr::eq(&*a, &**b))
+        {
             return;
         }
+        let wanted: HashSet<*const NSView> = views.iter().map(|v| &**v as *const NSView).collect();
+        let mut current: Vec<*const NSView> = Vec::with_capacity(old.len());
+        let mut present: HashSet<*const NSView> = HashSet::with_capacity(old.len());
         for previous in old.iter() {
-            if !views.iter().any(|view| std::ptr::eq(&*previous, &**view)) {
+            let ptr = &*previous as *const NSView;
+            if !wanted.contains(&ptr) {
                 self.stack.removeArrangedSubview(&previous);
                 previous.removeFromSuperview();
+            } else {
+                current.push(ptr);
+                present.insert(ptr);
             }
         }
+        let inset = if self.horizontal {
+            0.
+        } else {
+            let e = self.stack.edgeInsets();
+            -(e.left + e.right)
+        };
+        let mut new_widths = Vec::new();
         for (index, view) in views.iter().enumerate() {
-            let current = self.stack.arrangedSubviews();
-            if index < current.len() && std::ptr::eq(&*current.objectAtIndex(index), &**view) {
+            let ptr = &**view as *const NSView;
+            if current.get(index) == Some(&ptr) {
                 continue;
             }
-            let already = current.iter().any(|at| std::ptr::eq(&*at, &**view));
+            let already = present.contains(&ptr);
             if already {
                 self.stack.removeArrangedSubview(view);
+                if let Some(pos) = current.iter().position(|&p| p == ptr) {
+                    current.remove(pos);
+                }
             }
             self.stack
                 .insertArrangedSubview_atIndex(view, index as isize);
+            current.insert(index, ptr);
+            present.insert(ptr);
             if !self.horizontal && !already {
-                let inset = self.stack.edgeInsets();
-                view.widthAnchor()
-                    .constraintEqualToAnchor_constant(
-                        &self.stack.widthAnchor(),
-                        -(inset.left + inset.right),
-                    )
-                    .setActive(true);
+                new_widths.push(
+                    view.widthAnchor()
+                        .constraintEqualToAnchor_constant(&self.stack.widthAnchor(), inset),
+                );
             }
         }
+        constraints(&new_widths);
     }
 }
 
@@ -663,12 +1059,19 @@ pub(super) struct CardStyle {
     radius: std::cell::Cell<f64>,
     filled: std::cell::Cell<bool>,
     bordered: std::cell::Cell<bool>,
+    separators: std::cell::Cell<bool>,
+    fast_rows: std::cell::Cell<bool>,
+    row_height: std::cell::Cell<f64>,
+    row_count: std::cell::Cell<usize>,
+    /// Mounted rows paired with their logical row index (`0..row_count`).
+    ordered: std::cell::RefCell<Vec<(usize, Retained<NSView>)>>,
 }
 
 define_class!(
-    /// Settings card container: draws its own rounded surface and 1-device-pixel
-    /// inset hairline border so all four sides and corners render uniformly
-    /// (avoiding AppKit `NSBox`'s 9-slice 0.5pt top/left edge dropout).
+    /// Settings card container: draws its own rounded surface, 1-device-pixel
+    /// inset hairline border (avoiding AppKit `NSBox`'s 9-slice 0.5pt top/left
+    /// edge dropout), and optional 1pt row dividers directly without creating
+    /// separator subviews or constraints.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSettingsCard"]
@@ -679,45 +1082,114 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool { true }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _: NSRect) {
-            let style = self.ivars();
-            if !style.filled.get() {
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            if !self.ivars().fast_rows.get() {
                 return;
             }
+            let width = self.bounds().size.width;
+            let rh = self.ivars().row_height.get();
+            let step = rh + 1.;
+            let ordered = self.ivars().ordered.borrow();
+            for (index, row) in ordered.iter() {
+                if row.isHidden() {
+                    continue;
+                }
+                let y = *index as f64 * step;
+                row.setFrame(NSRect::new(NSPoint::new(0., y), NSSize::new(width, rh)));
+            }
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let style = self.ivars();
             let bounds = self.bounds();
             if bounds.size.width <= 0. || bounds.size.height <= 0. {
                 return;
             }
-            let radius = style.radius.get();
-            let fill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                bounds, radius, radius,
-            );
-            pm_shell::settings_window::form_background(true).setFill();
-            fill.fill();
+            if style.filled.get() {
+                let radius = style.radius.get();
+                let fill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    bounds, radius, radius,
+                );
+                pm_shell::settings_window::form_background(true).setFill();
+                fill.fill();
 
-            if style.bordered.get() {
-                let scale = self
-                    .window()
-                    .map(|w| w.backingScaleFactor())
-                    .filter(|s| *s >= 1.)
-                    .unwrap_or(2.);
-                let stroke = (1. / scale).max(0.5);
-                let half = stroke / 2.;
-                let rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x + half, bounds.origin.y + half),
-                    NSSize::new(
-                        (bounds.size.width - stroke).max(0.),
-                        (bounds.size.height - stroke).max(0.),
-                    ),
-                );
-                let inner_r = (radius - half).max(0.);
-                let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    rect, inner_r, inner_r,
-                );
-                border.setLineWidth(stroke);
-                NSColor::separatorColor().setStroke();
-                border.stroke();
+                if style.bordered.get() {
+                    let scale = self
+                        .window()
+                        .map(|w| w.backingScaleFactor())
+                        .filter(|s| *s >= 1.)
+                        .unwrap_or(2.);
+                    let stroke = (1. / scale).max(0.5);
+                    let half = stroke / 2.;
+                    let rect = NSRect::new(
+                        NSPoint::new(bounds.origin.x + half, bounds.origin.y + half),
+                        NSSize::new(
+                            (bounds.size.width - stroke).max(0.),
+                            (bounds.size.height - stroke).max(0.),
+                        ),
+                    );
+                    let inner_r = (radius - half).max(0.);
+                    let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        rect, inner_r, inner_r,
+                    );
+                    border.setLineWidth(stroke);
+                    NSColor::separatorColor().setStroke();
+                    border.stroke();
+                }
+            }
+            if style.separators.get() {
+                let inset = row_inset();
+                let width = (bounds.size.width - 2. * inset).max(0.);
+                if width > 0. {
+                    let min_y = dirty.origin.y - 1.;
+                    let max_y = dirty.origin.y + dirty.size.height + 1.;
+                    if style.fast_rows.get() {
+                        let count = style.row_count.get();
+                        let rh = style.row_height.get();
+                        let step = rh + 1.;
+                        if count >= 2 && step > 1. {
+                            let first = ((min_y / step).floor().max(0.) as usize).min(count - 1);
+                            let last = ((max_y / step).ceil().max(0.) as usize).min(count - 1);
+                            NSColor::separatorColor().setFill();
+                            for i in first..last {
+                                let y = i as f64 * step + rh;
+                                if y >= min_y && y <= max_y {
+                                    NSBezierPath::fillRect(NSRect::new(
+                                        NSPoint::new(inset, y),
+                                        NSSize::new(width, 1.),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let ordered = style.ordered.borrow();
+                        if ordered.len() >= 2 {
+                            NSColor::separatorColor().setFill();
+                            let mut prev_bottom: Option<f64> = None;
+                            for (_, sub) in ordered.iter() {
+                                if sub.isHidden() {
+                                    continue;
+                                }
+                                let frame = sub.frame();
+                                if let Some(y) = prev_bottom
+                                    && y >= min_y
+                                    && y <= max_y
+                                {
+                                    NSBezierPath::fillRect(NSRect::new(
+                                        NSPoint::new(inset, y),
+                                        NSSize::new(width, 1.),
+                                    ));
+                                }
+                                prev_bottom = Some(frame.origin.y + frame.size.height);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -731,6 +1203,11 @@ impl SettingsCard {
                     radius: std::cell::Cell::new(radius),
                     filled: std::cell::Cell::new(true),
                     bordered: std::cell::Cell::new(true),
+                    separators: std::cell::Cell::new(false),
+                    fast_rows: std::cell::Cell::new(false),
+                    row_height: std::cell::Cell::new(0.),
+                    row_count: std::cell::Cell::new(0),
+                    ordered: std::cell::RefCell::new(Vec::new()),
                 })),
                 init
             ]
@@ -745,76 +1222,198 @@ impl SettingsCard {
         self.ivars().bordered.set(bordered);
         self.setNeedsDisplay(true);
     }
+
+    fn set_separators(&self, separators: bool) {
+        self.ivars().separators.set(separators);
+    }
 }
 
 struct Group {
     box_view: Retained<SettingsCard>,
-    rows: Pile,
-    separators: Vec<Retained<NSView>>,
+    rows: Vec<*const NSView>,
+    mounted_ids: HashSet<Id>,
+    total_rows: usize,
+    fast_mode: bool,
+    lazy: bool,
+    layout: Vec<Retained<NSLayoutConstraint>>,
 }
 
 impl Group {
     fn new(mtm: objc2::MainThreadMarker) -> Self {
         let box_view = SettingsCard::new(mtm, group_radius());
         box_view.set_chrome(true, false);
-        let rows = Pile::new(mtm, false, 0., 0., 0.);
-        box_view.addSubview(&rows.stack);
-        constraints(&[
-            rows.stack
-                .leadingAnchor()
-                .constraintEqualToAnchor(&box_view.leadingAnchor()),
-            rows.stack
-                .trailingAnchor()
-                .constraintEqualToAnchor(&box_view.trailingAnchor()),
-            rows.stack
-                .topAnchor()
-                .constraintEqualToAnchor(&box_view.topAnchor()),
-            rows.stack
-                .bottomAnchor()
-                .constraintEqualToAnchor(&box_view.bottomAnchor()),
-        ]);
+        box_view.set_separators(true);
         Self {
             box_view,
-            rows,
-            separators: Vec::new(),
+            rows: Vec::new(),
+            mounted_ids: HashSet::new(),
+            total_rows: 0,
+            fast_mode: false,
+            lazy: false,
+            layout: Vec::new(),
         }
+    }
+
+    /// Viewport-lazy fixed-height group (used for long shortcut groups): reserves
+    /// exact full card height with one constraint while attaching only the rows
+    /// near the visible scroll viewport.
+    fn set_lazy(&mut self, total: usize, mounted: Vec<(usize, Id, Retained<NSView>)>) {
+        let rh = row_height();
+        let wanted: HashSet<*const NSView> = mounted
+            .iter()
+            .map(|(_, _, v)| &**v as *const NSView)
+            .collect();
+        for existing in self.box_view.subviews().iter() {
+            if !wanted.contains(&(&*existing as *const NSView)) {
+                existing.removeFromSuperview();
+            }
+        }
+        let existing: HashSet<*const NSView> = self
+            .box_view
+            .subviews()
+            .iter()
+            .map(|v| &*v as *const NSView)
+            .collect();
+        let width = self.box_view.bounds().size.width;
+        let step = rh + 1.;
+        for (index, _, view) in &mounted {
+            view.setTranslatesAutoresizingMaskIntoConstraints(true);
+            let ptr = &**view as *const NSView;
+            if !existing.contains(&ptr) {
+                self.box_view.addSubview(view);
+            }
+            if width > 0. {
+                view.setFrame(NSRect::new(
+                    NSPoint::new(0., *index as f64 * step),
+                    NSSize::new(width, rh),
+                ));
+            }
+        }
+        if !self.fast_mode || self.total_rows != total {
+            deactivate_constraints(&self.layout);
+            self.layout.clear();
+            let total_h = total as f64 * rh + total.saturating_sub(1) as f64;
+            let hc = self
+                .box_view
+                .heightAnchor()
+                .constraintEqualToConstant(total_h);
+            constraints(&[hc.clone()]);
+            self.layout.push(hc);
+        }
+        self.fast_mode = true;
+        self.lazy = true;
+        self.total_rows = total;
+        self.mounted_ids = mounted.iter().map(|(_, id, _)| *id).collect();
+        self.rows = mounted
+            .iter()
+            .map(|(_, _, v)| &**v as *const NSView)
+            .collect();
+        self.box_view.ivars().fast_rows.set(true);
+        self.box_view.ivars().row_height.set(rh);
+        self.box_view.ivars().row_count.set(total);
+        *self.box_view.ivars().ordered.borrow_mut() =
+            mounted.into_iter().map(|(idx, _, v)| (idx, v)).collect();
+        self.box_view.setNeedsLayout(true);
+        self.box_view.setNeedsDisplay(true);
     }
 
     fn set(&mut self, views: Vec<Retained<NSView>>) {
-        let count = views.len().saturating_sub(1);
-        self.separators.truncate(count);
-        while self.separators.len() < count {
-            self.separators.push(separator(self.box_view.mtm()));
+        let all_fast = !views.is_empty()
+            && views.iter().all(|v| {
+                v.downcast_ref::<SettingsFastRow>()
+                    .is_some_and(|r| r.is_fast())
+            });
+        if self.fast_mode == all_fast
+            && self.total_rows == views.len()
+            && self.rows.len() == views.len()
+            && self
+                .rows
+                .iter()
+                .zip(&views)
+                .all(|(&a, b)| std::ptr::eq(a, &**b))
+        {
+            return;
         }
-        let mut spaced = Vec::with_capacity(views.len() + count);
-        for (i, view) in views.into_iter().enumerate() {
-            if i != 0 {
-                spaced.push(self.separators[i - 1].clone());
+        deactivate_constraints(&self.layout);
+        self.layout.clear();
+        let wanted: HashSet<*const NSView> = views.iter().map(|v| &**v as *const NSView).collect();
+        for existing in self.box_view.subviews().iter() {
+            if !wanted.contains(&(&*existing as *const NSView)) {
+                existing.removeFromSuperview();
             }
-            spaced.push(view);
         }
-        self.rows.set(&spaced);
+        let existing: HashSet<*const NSView> = self
+            .box_view
+            .subviews()
+            .iter()
+            .map(|v| &*v as *const NSView)
+            .collect();
+        let mut next = Vec::with_capacity(if all_fast { 1 } else { views.len() * 3 + 2 });
+        if all_fast {
+            let rh = row_height();
+            for view in &views {
+                view.setTranslatesAutoresizingMaskIntoConstraints(true);
+                let ptr = &**view as *const NSView;
+                if !existing.contains(&ptr) {
+                    self.box_view.addSubview(view);
+                }
+            }
+            let total_h = views.len() as f64 * rh + views.len().saturating_sub(1) as f64;
+            next.push(
+                self.box_view
+                    .heightAnchor()
+                    .constraintEqualToConstant(total_h),
+            );
+            self.box_view.ivars().fast_rows.set(true);
+            self.box_view.ivars().row_height.set(rh);
+            self.box_view.ivars().row_count.set(views.len());
+        } else {
+            self.box_view.ivars().fast_rows.set(false);
+            self.box_view.ivars().row_count.set(views.len());
+            for (i, view) in views.iter().enumerate() {
+                view.setTranslatesAutoresizingMaskIntoConstraints(false);
+                let ptr = &**view as *const NSView;
+                if !existing.contains(&ptr) {
+                    self.box_view.addSubview(view);
+                }
+                next.push(
+                    view.leadingAnchor()
+                        .constraintEqualToAnchor(&self.box_view.leadingAnchor()),
+                );
+                next.push(
+                    view.trailingAnchor()
+                        .constraintEqualToAnchor(&self.box_view.trailingAnchor()),
+                );
+                if i == 0 {
+                    next.push(
+                        view.topAnchor()
+                            .constraintEqualToAnchor(&self.box_view.topAnchor()),
+                    );
+                } else {
+                    next.push(
+                        view.topAnchor()
+                            .constraintEqualToAnchor_constant(&views[i - 1].bottomAnchor(), 1.),
+                    );
+                }
+            }
+            if let Some(last) = views.last() {
+                next.push(
+                    last.bottomAnchor()
+                        .constraintEqualToAnchor(&self.box_view.bottomAnchor()),
+                );
+            }
+        }
+        constraints(&next);
+        self.layout = next;
+        self.fast_mode = all_fast;
+        self.lazy = false;
+        self.total_rows = views.len();
+        self.mounted_ids.clear();
+        self.rows = views.iter().map(|v| &**v as *const NSView).collect();
+        *self.box_view.ivars().ordered.borrow_mut() = views.into_iter().enumerate().collect();
+        self.box_view.setNeedsLayout(true);
+        self.box_view.setNeedsDisplay(true);
     }
-}
-
-fn separator(mtm: objc2::MainThreadMarker) -> Retained<NSView> {
-    let view = NSView::new(mtm);
-    let line = NSBox::new(mtm);
-    line.setBoxType(NSBoxType::Separator);
-    line.setTranslatesAutoresizingMaskIntoConstraints(false);
-    view.setTranslatesAutoresizingMaskIntoConstraints(false);
-    view.addSubview(&line);
-    constraints(&[
-        line.leadingAnchor()
-            .constraintEqualToAnchor_constant(&view.leadingAnchor(), row_inset()),
-        line.trailingAnchor()
-            .constraintEqualToAnchor_constant(&view.trailingAnchor(), -row_inset()),
-        line.topAnchor().constraintEqualToAnchor(&view.topAnchor()),
-        line.bottomAnchor()
-            .constraintEqualToAnchor(&view.bottomAnchor()),
-        line.heightAnchor().constraintEqualToConstant(1.),
-    ]);
-    view
 }
 
 fn flexible_space(mtm: objc2::MainThreadMarker) -> Retained<NSView> {
@@ -919,16 +1518,613 @@ fn extension_badge_container(
     container
 }
 
-struct Row {
+struct FastRowState {
+    fast: std::cell::Cell<bool>,
+    gap: std::cell::Cell<f64>,
+    height: std::cell::Cell<f64>,
+    leading: std::cell::RefCell<Option<Retained<NSView>>>,
+    trailing: std::cell::RefCell<Vec<Retained<NSView>>>,
+}
+
+fn is_fast_leaf(view: &NSView) -> bool {
+    view.downcast_ref::<NSButton>().is_some()
+        || view.downcast_ref::<NSTextField>().is_some()
+        || view.downcast_ref::<SettingsLine>().is_some()
+}
+
+fn is_fast_row(leading: &Option<Retained<NSView>>, trailing: &[Retained<NSView>]) -> bool {
+    let lead_ok = leading.as_ref().is_none_or(|v| {
+        v.downcast_ref::<NSButton>().is_some() || v.downcast_ref::<NSTextField>().is_some()
+    });
+    lead_ok && !trailing.is_empty() && trailing.iter().all(|v| is_fast_leaf(v))
+}
+
+define_class!(
+    /// Settings row container: when holding simple single-line controls (such as
+    /// every Shortcuts row), lays out leading and trailing views directly in
+    /// `layout()` with zero AutoLayout constraints; falls back seamlessly to
+    /// AutoLayout whenever footers or complex controls are present.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMSettingsFastRow"]
+    #[ivars = FastRowState]
+    struct SettingsFastRow;
+
+    impl SettingsFastRow {
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool { true }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            let no_metric = unsafe { NSViewNoIntrinsicMetric };
+            if self.ivars().fast.get() {
+                NSSize::new(no_metric, self.ivars().height.get())
+            } else {
+                NSSize::new(no_metric, no_metric)
+            }
+        }
+
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            if !self.ivars().fast.get() {
+                return;
+            }
+            let bounds = self.bounds();
+            let inset = row_inset();
+            let gap = self.ivars().gap.get();
+            let h = bounds.size.height;
+            let avail = (bounds.size.width - 2. * inset).max(0.);
+            let leading = self.ivars().leading.borrow();
+            let trailing = self.ivars().trailing.borrow();
+
+            let lead_size = leading.as_ref().map(|v| measure_leaf(v, 0.));
+            let trail_sizes: Vec<NSSize> = trailing.iter().map(|v| measure_leaf(v, 0.)).collect();
+            let trail_gaps = gap * trailing.len().saturating_sub(1) as f64;
+            let total_trail: f64 = trail_sizes.iter().map(|s| s.width).sum::<f64>() + trail_gaps;
+            let lead_w = lead_size.map_or(0., |s| s.width);
+            let between = if leading.is_some() && !trailing.is_empty() {
+                gap
+            } else {
+                0.
+            };
+
+            let (actual_lead_w, trail_budget) = if lead_w + between + total_trail <= avail {
+                (lead_w, total_trail)
+            } else {
+                let min_trail = total_trail.min((avail * 0.35).max(st().value_least as f64));
+                let lw = lead_w.min((avail - between - min_trail).max(0.));
+                let tw = (avail - between - lw).max(0.).min(total_trail);
+                (lw, tw)
+            };
+
+            if let (Some(l), Some(ls)) = (leading.as_ref(), lead_size) {
+                let lh = ls.height.min(h);
+                let y = ((h - lh) / 2.).round();
+                l.setFrame(NSRect::new(
+                    NSPoint::new(inset, y),
+                    NSSize::new(actual_lead_w, lh),
+                ));
+            }
+
+            let excess = (total_trail - trail_budget).max(0.);
+            let mut right = bounds.size.width - inset;
+            for (i, (t, ts)) in trailing.iter().zip(&trail_sizes).enumerate().rev() {
+                let mut tw = ts.width;
+                if excess > 0. && i == trailing.len() - 1 {
+                    tw = (tw - excess).max(0.);
+                }
+                let th = ts.height.min(h);
+                let y = ((h - th) / 2.).round();
+                right -= tw;
+                t.setFrame(NSRect::new(NSPoint::new(right, y), NSSize::new(tw, th)));
+                right -= gap;
+            }
+        }
+    }
+);
+
+impl SettingsFastRow {
+    fn new(mtm: objc2::MainThreadMarker, gap: f64, height: f64) -> Retained<Self> {
+        let view: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(FastRowState {
+                    fast: std::cell::Cell::new(false),
+                    gap: std::cell::Cell::new(gap),
+                    height: std::cell::Cell::new(height),
+                    leading: std::cell::RefCell::new(None),
+                    trailing: std::cell::RefCell::new(Vec::new()),
+                })),
+                init
+            ]
+        };
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        view
+    }
+
+    fn is_fast(&self) -> bool {
+        self.ivars().fast.get()
+    }
+}
+
+struct DirectRow {
+    container: Retained<SettingsFastRow>,
+    top_line: Option<Retained<SettingsDocument>>,
+    title_line: Option<(Pile, Retained<NSView>)>,
+    padding: f64,
+    gap: f64,
+    line_height: f64,
+    last: (Option<*const NSView>, Vec<*const NSView>, Vec<*const NSView>),
+    height_constraint: Option<Retained<NSLayoutConstraint>>,
+    layout: Vec<Retained<NSLayoutConstraint>>,
+    top_layout: Vec<Retained<NSLayoutConstraint>>,
+}
+
+impl DirectRow {
+    fn new(mtm: objc2::MainThreadMarker, padding: f64, gap: f64, line_height: f64) -> Self {
+        let container = SettingsFastRow::new(mtm, gap, line_height + 2. * padding);
+        Self {
+            container,
+            top_line: None,
+            title_line: None,
+            padding,
+            gap,
+            line_height,
+            last: (None, Vec::new(), Vec::new()),
+            height_constraint: None,
+            layout: Vec::new(),
+            top_layout: Vec::new(),
+        }
+    }
+
+    fn set_title_with_help(&mut self, title: Retained<NSView>, help: Vec<Retained<NSView>>) -> Retained<NSView> {
+        let mtm = self.container.mtm();
+        let (title_line, title_space) = self.title_line.get_or_insert_with(|| {
+            let pile = Pile::new(mtm, true, space().xs as f64, 0., 0.);
+            pile.stack.setClippingResistancePriority_forOrientation(
+                NSLayoutPriorityDefaultLow,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+            pile.stack.setContentCompressionResistancePriority_forOrientation(
+                NSLayoutPriorityDefaultHigh - 1.,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+            (pile, flexible_space(mtm))
+        });
+        let line = std::iter::once(title)
+            .chain(help)
+            .chain([title_space.clone()])
+            .collect::<Vec<_>>();
+        title_line.set(&line);
+        Retained::into_super(title_line.stack.clone())
+    }
+
+    fn set(
+        &mut self,
+        leading: Option<Retained<NSView>>,
+        trailing: Vec<Retained<NSView>>,
+        footers: Vec<Retained<NSView>>,
+    ) {
+        let key = (
+            leading.as_deref().map(|v| v as *const NSView),
+            trailing.iter().map(|v| &**v as *const NSView).collect::<Vec<_>>(),
+            footers.iter().map(|v| &**v as *const NSView).collect::<Vec<_>>(),
+        );
+        if self.last == key {
+            return;
+        }
+        deactivate_constraints(&self.layout);
+        self.layout.clear();
+        deactivate_constraints(&self.top_layout);
+        self.top_layout.clear();
+
+        if footers.is_empty() && is_fast_row(&leading, &trailing) {
+            if let Some(hc) = self.height_constraint.take() {
+                hc.setActive(false);
+            }
+            for view in &trailing {
+                give_way(view);
+            }
+            let mut wanted: HashSet<*const NSView> = HashSet::new();
+            if let Some(l) = &leading {
+                wanted.insert(&**l as *const NSView);
+            }
+            for t in &trailing {
+                wanted.insert(&**t as *const NSView);
+            }
+            if let Some(top_line) = &self.top_line {
+                for sub in top_line.subviews().iter() {
+                    sub.removeFromSuperview();
+                }
+            }
+            for sub in self.container.subviews().iter() {
+                if !wanted.contains(&(&*sub as *const NSView)) {
+                    sub.removeFromSuperview();
+                }
+            }
+            let existing: HashSet<*const NSView> = self
+                .container
+                .subviews()
+                .iter()
+                .map(|v| &*v as *const NSView)
+                .collect();
+            if let Some(l) = &leading {
+                l.setTranslatesAutoresizingMaskIntoConstraints(true);
+                if !existing.contains(&(&**l as *const NSView)) {
+                    self.container.addSubview(l);
+                }
+            }
+            for t in &trailing {
+                t.setTranslatesAutoresizingMaskIntoConstraints(true);
+                if !existing.contains(&(&**t as *const NSView)) {
+                    self.container.addSubview(t);
+                }
+            }
+            self.container.ivars().fast.set(true);
+            *self.container.ivars().leading.borrow_mut() = leading;
+            *self.container.ivars().trailing.borrow_mut() = trailing;
+            self.container.invalidateIntrinsicContentSize();
+            self.container.setNeedsLayout(true);
+            self.last = key;
+            return;
+        }
+
+        self.container.ivars().fast.set(false);
+        *self.container.ivars().leading.borrow_mut() = None;
+        self.container.ivars().trailing.borrow_mut().clear();
+        if self.height_constraint.is_none() {
+            let hc = self
+                .container
+                .heightAnchor()
+                .constraintGreaterThanOrEqualToConstant(self.line_height + 2. * self.padding);
+            hc.setActive(true);
+            self.height_constraint = Some(hc);
+        }
+        if let Some(leading) = &leading {
+            leading.setTranslatesAutoresizingMaskIntoConstraints(false);
+            leading.setContentCompressionResistancePriority_forOrientation(
+                NSLayoutPriorityDefaultHigh - 1.,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+        }
+        // A row's controls give way before its title: a narrow column
+        // truncates a button's words, never the row's name.
+        for view in &trailing {
+            view.setTranslatesAutoresizingMaskIntoConstraints(false);
+            give_way(view);
+        }
+        for view in &footers {
+            view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        }
+
+        let inset = row_inset();
+        let mut next = Vec::with_capacity(16 + trailing.len() * 4 + footers.len() * 3);
+
+        if footers.is_empty() {
+            let mut wanted: HashSet<*const NSView> = HashSet::new();
+            if let Some(l) = &leading {
+                wanted.insert(&**l as *const NSView);
+            }
+            for t in &trailing {
+                wanted.insert(&**t as *const NSView);
+            }
+            if let Some(top_line) = &self.top_line {
+                for sub in top_line.subviews().iter() {
+                    sub.removeFromSuperview();
+                }
+            }
+            for sub in self.container.subviews().iter() {
+                if !wanted.contains(&(&*sub as *const NSView)) {
+                    sub.removeFromSuperview();
+                }
+            }
+            let existing: HashSet<*const NSView> = self
+                .container
+                .subviews()
+                .iter()
+                .map(|v| &*v as *const NSView)
+                .collect();
+            let add = |view: &NSView| {
+                if !existing.contains(&(view as *const NSView)) {
+                    self.container.addSubview(view);
+                }
+            };
+            if let Some(l) = &leading {
+                add(l);
+                next.push(
+                    l.leadingAnchor()
+                        .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
+                );
+                next.push(
+                    l.centerYAnchor()
+                        .constraintEqualToAnchor(&self.container.centerYAnchor()),
+                );
+                next.push(
+                    l.topAnchor()
+                        .constraintGreaterThanOrEqualToAnchor_constant(
+                            &self.container.topAnchor(),
+                            self.padding,
+                        ),
+                );
+                next.push(
+                    l.bottomAnchor()
+                        .constraintLessThanOrEqualToAnchor_constant(
+                            &self.container.bottomAnchor(),
+                            -self.padding,
+                        ),
+                );
+            }
+            for (i, t) in trailing.iter().enumerate() {
+                add(t);
+                next.push(
+                    t.centerYAnchor()
+                        .constraintEqualToAnchor(&self.container.centerYAnchor()),
+                );
+                next.push(
+                    t.topAnchor()
+                        .constraintGreaterThanOrEqualToAnchor_constant(
+                            &self.container.topAnchor(),
+                            self.padding,
+                        ),
+                );
+                next.push(
+                    t.bottomAnchor()
+                        .constraintLessThanOrEqualToAnchor_constant(
+                            &self.container.bottomAnchor(),
+                            -self.padding,
+                        ),
+                );
+                if i + 1 == trailing.len() {
+                    next.push(
+                        t.trailingAnchor()
+                            .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
+                    );
+                } else {
+                    next.push(
+                        t.trailingAnchor()
+                            .constraintEqualToAnchor_constant(&trailing[i + 1].leadingAnchor(), -self.gap),
+                    );
+                }
+            }
+            match (&leading, trailing.first()) {
+                (Some(l), Some(first_t)) => {
+                    next.push(
+                        l.trailingAnchor()
+                            .constraintLessThanOrEqualToAnchor_constant(&first_t.leadingAnchor(), -self.gap),
+                    );
+                }
+                (Some(l), None) => {
+                    next.push(
+                        l.trailingAnchor()
+                            .constraintLessThanOrEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
+                    );
+                }
+                (None, Some(first_t)) => {
+                    next.push(
+                        first_t
+                            .leadingAnchor()
+                            .constraintGreaterThanOrEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
+                    );
+                }
+                (None, None) => {}
+            }
+            constraints(&next);
+            self.layout = next;
+        } else {
+            let mtm = self.container.mtm();
+            let top_line = self.top_line.get_or_insert_with(|| {
+                let view: Retained<SettingsDocument> =
+                    unsafe { msg_send![SettingsDocument::alloc(mtm), init] };
+                view.setTranslatesAutoresizingMaskIntoConstraints(false);
+                view.heightAnchor()
+                    .constraintGreaterThanOrEqualToConstant(self.line_height)
+                    .setActive(true);
+                view
+            });
+            let top_ptr: *const NSView = top_line.as_ref() as &NSView;
+            let mut wanted_container: HashSet<*const NSView> = HashSet::new();
+            wanted_container.insert(top_ptr);
+            for f in &footers {
+                wanted_container.insert(&**f as *const NSView);
+            }
+            for sub in self.container.subviews().iter() {
+                if !wanted_container.contains(&(&*sub as *const NSView)) {
+                    sub.removeFromSuperview();
+                }
+            }
+            let mut wanted_top: HashSet<*const NSView> = HashSet::new();
+            if let Some(l) = &leading {
+                wanted_top.insert(&**l as *const NSView);
+            }
+            for t in &trailing {
+                wanted_top.insert(&**t as *const NSView);
+            }
+            for sub in top_line.subviews().iter() {
+                if !wanted_top.contains(&(&*sub as *const NSView)) {
+                    sub.removeFromSuperview();
+                }
+            }
+            let existing_container: HashSet<*const NSView> = self
+                .container
+                .subviews()
+                .iter()
+                .map(|v| &*v as *const NSView)
+                .collect();
+            if !existing_container.contains(&top_ptr) {
+                self.container.addSubview(top_line);
+            }
+            let existing_top: HashSet<*const NSView> = top_line
+                .subviews()
+                .iter()
+                .map(|v| &*v as *const NSView)
+                .collect();
+            let mut top_next = Vec::with_capacity(8 + trailing.len() * 4);
+            if let Some(l) = &leading {
+                if !existing_top.contains(&(&**l as *const NSView)) {
+                    top_line.addSubview(l);
+                }
+                top_next.push(
+                    l.leadingAnchor()
+                        .constraintEqualToAnchor(&top_line.leadingAnchor()),
+                );
+                top_next.push(
+                    l.centerYAnchor()
+                        .constraintEqualToAnchor(&top_line.centerYAnchor()),
+                );
+                top_next.push(
+                    l.topAnchor()
+                        .constraintGreaterThanOrEqualToAnchor(&top_line.topAnchor()),
+                );
+                top_next.push(
+                    l.bottomAnchor()
+                        .constraintLessThanOrEqualToAnchor(&top_line.bottomAnchor()),
+                );
+            }
+            for (i, t) in trailing.iter().enumerate() {
+                if !existing_top.contains(&(&**t as *const NSView)) {
+                    top_line.addSubview(t);
+                }
+                top_next.push(
+                    t.centerYAnchor()
+                        .constraintEqualToAnchor(&top_line.centerYAnchor()),
+                );
+                top_next.push(
+                    t.topAnchor()
+                        .constraintGreaterThanOrEqualToAnchor(&top_line.topAnchor()),
+                );
+                top_next.push(
+                    t.bottomAnchor()
+                        .constraintLessThanOrEqualToAnchor(&top_line.bottomAnchor()),
+                );
+                if i + 1 == trailing.len() {
+                    top_next.push(
+                        t.trailingAnchor()
+                            .constraintEqualToAnchor(&top_line.trailingAnchor()),
+                    );
+                } else {
+                    top_next.push(
+                        t.trailingAnchor()
+                            .constraintEqualToAnchor_constant(&trailing[i + 1].leadingAnchor(), -self.gap),
+                    );
+                }
+            }
+            match (&leading, trailing.first()) {
+                (Some(l), Some(first_t)) => {
+                    top_next.push(
+                        l.trailingAnchor()
+                            .constraintLessThanOrEqualToAnchor_constant(&first_t.leadingAnchor(), -self.gap),
+                    );
+                }
+                (Some(l), None) => {
+                    top_next.push(
+                        l.trailingAnchor()
+                            .constraintLessThanOrEqualToAnchor(&top_line.trailingAnchor()),
+                    );
+                }
+                (None, Some(first_t)) => {
+                    top_next.push(
+                        first_t
+                            .leadingAnchor()
+                            .constraintGreaterThanOrEqualToAnchor(&top_line.leadingAnchor()),
+                    );
+                }
+                (None, None) => {}
+            }
+            next.push(
+                top_line
+                    .leadingAnchor()
+                    .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
+            );
+            next.push(
+                top_line
+                    .trailingAnchor()
+                    .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
+            );
+            next.push(
+                top_line
+                    .topAnchor()
+                    .constraintEqualToAnchor_constant(&self.container.topAnchor(), self.padding),
+            );
+            let hair = pm_shell::scale().space.hair as f64;
+            for (i, f) in footers.iter().enumerate() {
+                if !existing_container.contains(&(&**f as *const NSView)) {
+                    self.container.addSubview(f);
+                }
+                next.push(
+                    f.leadingAnchor()
+                        .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
+                );
+                next.push(
+                    f.trailingAnchor()
+                        .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
+                );
+                if i == 0 {
+                    next.push(
+                        f.topAnchor()
+                            .constraintEqualToAnchor_constant(&top_line.bottomAnchor(), hair),
+                    );
+                } else {
+                    next.push(
+                        f.topAnchor()
+                            .constraintEqualToAnchor_constant(&footers[i - 1].bottomAnchor(), hair),
+                    );
+                }
+            }
+            if let Some(last) = footers.last() {
+                // The title is centred in its line, which leaves air above its text;
+                // a row with a line under the title gets the same air below it, so
+                // its text sits in the middle of the row.
+                next.push(last.bottomAnchor().constraintEqualToAnchor_constant(
+                    &self.container.bottomAnchor(),
+                    -(self.padding + title_air()),
+                ));
+            }
+            constraints(&top_next);
+            constraints(&next);
+            self.top_layout = top_next;
+            self.layout = next;
+        }
+        self.last = key;
+    }
+}
+
+struct IconCopyRow {
     body: Pile,
     line: Pile,
-    /// The title with its ⓘ, when the row has help, held to the leading
-    /// edge by a space after them.
-    title_line: Pile,
-    title_space: Retained<NSView>,
-    space: Retained<NSView>,
-    leading_container: Option<Retained<NSView>>,
-    app_copy: Option<Pile>,
+    title_line: Option<(Pile, Retained<NSView>)>,
+    leading_container: Retained<NSView>,
+    app_copy: Pile,
+}
+
+impl IconCopyRow {
+    fn set_title_with_help(&mut self, title: Retained<NSView>, help: Vec<Retained<NSView>>) -> Retained<NSView> {
+        let mtm = self.body.stack.mtm();
+        let (title_line, title_space) = self.title_line.get_or_insert_with(|| {
+            let pile = Pile::new(mtm, true, space().xs as f64, 0., 0.);
+            pile.stack.setClippingResistancePriority_forOrientation(
+                NSLayoutPriorityDefaultLow,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+            pile.stack.setContentCompressionResistancePriority_forOrientation(
+                NSLayoutPriorityDefaultHigh - 1.,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+            (pile, flexible_space(mtm))
+        });
+        let line = std::iter::once(title)
+            .chain(help)
+            .chain([title_space.clone()])
+            .collect::<Vec<_>>();
+        title_line.set(&line);
+        Retained::into_super(title_line.stack.clone())
+    }
+}
+
+enum Row {
+    Direct(DirectRow),
+    IconCopy(IconCopyRow),
 }
 
 impl Row {
@@ -952,11 +2148,12 @@ impl Row {
             (space.md as f64, space.xl as f64, agent_app_icons::size())
         } else {
             let space = pm_shell::scale().space;
-            (
+            return Self::Direct(DirectRow::new(
+                mtm,
                 row_padding(),
                 space.md as f64,
                 row_height() - 2. * row_padding(),
-            )
+            ));
         };
         let body = Pile::new(
             mtm,
@@ -971,51 +2168,38 @@ impl Row {
             .constraintGreaterThanOrEqualToConstant(line_height)
             .setActive(true);
         let leading_container = if let Some((letter, category, hero)) = extension_badge {
-            Some(extension_badge_container(
+            extension_badge_container(mtm, letter, category, hero, &body.stack, row_inset())
+        } else {
+            agent_app_icons::LeadingIcon::new(
                 mtm,
-                letter,
-                category,
-                hero,
+                agent_app.unwrap(),
+                app_icon,
                 &body.stack,
                 row_inset(),
-            ))
-        } else {
-            agent_app.map(|id| {
-                agent_app_icons::LeadingIcon::new(mtm, id, app_icon, &body.stack, row_inset())
-                    .container
-            })
+            )
+            .container
         };
-        let has_leading_copy = leading_container.is_some();
-        let title_line = Pile::new(mtm, true, space().xs as f64, 0., 0.);
-        // The title truncates before the row's controls give way (a stack
-        // view refuses to clip by default and would widen the window).
-        title_line
-            .stack
-            .setClippingResistancePriority_forOrientation(
-                NSLayoutPriorityDefaultLow,
-                NSLayoutConstraintOrientation::Horizontal,
-            );
-        title_line
-            .stack
-            .setContentCompressionResistancePriority_forOrientation(
-                NSLayoutPriorityDefaultHigh - 1.,
-                NSLayoutConstraintOrientation::Horizontal,
-            );
-        Self {
+        Self::IconCopy(IconCopyRow {
             body,
             line,
-            title_line,
-            title_space: flexible_space(mtm),
-            space: flexible_space(mtm),
+            title_line: None,
             leading_container,
-            app_copy: has_leading_copy.then(|| Pile::new(mtm, false, space().hair as f64, 0., 0.)),
-        }
+            app_copy: Pile::new(mtm, false, space().hair as f64, 0., 0.),
+        })
     }
 
     fn view(&self) -> &NSView {
-        self.leading_container
-            .as_deref()
-            .unwrap_or(&self.body.stack)
+        match self {
+            Self::Direct(row) => &row.container,
+            Self::IconCopy(row) => &row.leading_container,
+        }
+    }
+
+    fn set_title_with_help(&mut self, title: Retained<NSView>, help: Vec<Retained<NSView>>) -> Retained<NSView> {
+        match self {
+            Self::Direct(row) => row.set_title_with_help(title, help),
+            Self::IconCopy(row) => row.set_title_with_help(title, help),
+        }
     }
 
     fn set(
@@ -1024,64 +2208,48 @@ impl Row {
         trailing: Vec<Retained<NSView>>,
         footers: Vec<Retained<NSView>>,
     ) {
-        let mut views = Vec::new();
-        if let Some(leading) = leading {
-            leading.setContentCompressionResistancePriority_forOrientation(
-                NSLayoutPriorityDefaultHigh - 1.,
-                NSLayoutConstraintOrientation::Horizontal,
-            );
-            views.push(leading);
-        }
-        if let Some(copy) = &self.app_copy {
-            views.extend(footers);
-            copy.set(&views);
-            let mut views = vec![Retained::into_super(copy.stack.clone())];
-            for view in &trailing {
-                if let Some(stack) = view.downcast_ref::<NSStackView>() {
-                    // Let the description use the remaining width at the
-                    // action's intrinsic size before it starts wrapping.
-                    for control in stack.arrangedSubviews().iter() {
-                        control.setContentHuggingPriority_forOrientation(
+        match self {
+            Self::Direct(row) => row.set(leading, trailing, footers),
+            Self::IconCopy(row) => {
+                let mut views = Vec::new();
+                if let Some(leading) = leading {
+                    leading.setContentCompressionResistancePriority_forOrientation(
+                        NSLayoutPriorityDefaultHigh - 1.,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
+                    views.push(leading);
+                }
+                views.extend(footers);
+                row.app_copy.set(&views);
+                let mut views = vec![Retained::into_super(row.app_copy.stack.clone())];
+                for view in &trailing {
+                    if let Some(stack) = view.downcast_ref::<NSStackView>() {
+                        for control in stack.arrangedSubviews().iter() {
+                            control.setContentHuggingPriority_forOrientation(
+                                NSLayoutPriorityDefaultHigh,
+                                NSLayoutConstraintOrientation::Horizontal,
+                            );
+                        }
+                    } else if view.downcast_ref::<SettingsLine>().is_some() {
+                        for control in view.subviews().iter() {
+                            control.setContentHuggingPriority_forOrientation(
+                                NSLayoutPriorityDefaultHigh,
+                                NSLayoutConstraintOrientation::Horizontal,
+                            );
+                        }
+                    } else {
+                        view.setContentHuggingPriority_forOrientation(
                             NSLayoutPriorityDefaultHigh,
                             NSLayoutConstraintOrientation::Horizontal,
                         );
                     }
-                } else {
-                    view.setContentHuggingPriority_forOrientation(
-                        NSLayoutPriorityDefaultHigh,
-                        NSLayoutConstraintOrientation::Horizontal,
-                    );
                 }
+                views.extend(trailing);
+                row.line.set(&views);
+                row.body
+                    .set(&[Retained::into_super(row.line.stack.clone())]);
             }
-            views.extend(trailing);
-            self.line.set(&views);
-            self.body
-                .set(&[Retained::into_super(self.line.stack.clone())]);
-            return;
         }
-        views.push(self.space.clone());
-        // A row's controls give way before its title: a narrow column
-        // truncates a button's words, never the row's name.
-        for view in &trailing {
-            give_way(view);
-        }
-        views.extend(trailing);
-        self.line.set(&views);
-        // The title is centred in its line, which leaves air above its text;
-        // a row with a line under the title gets the same air below it, so
-        // its text sits in the middle of the row.
-        let mut insets = self.body.stack.edgeInsets();
-        insets.bottom = if footers.is_empty() {
-            insets.top
-        } else {
-            insets.top + title_air()
-        };
-        self.body.stack.setEdgeInsets(insets);
-        self.body.set(
-            &std::iter::once(Retained::into_super(self.line.stack.clone()))
-                .chain(footers)
-                .collect::<Vec<_>>(),
-        );
     }
 }
 
@@ -1439,6 +2607,7 @@ impl DisclosureRow {
 
 enum Widget {
     Pile(Pile),
+    Line(HorizontalLine),
     Group(Group),
     Header {
         body: Pile,
@@ -1483,6 +2652,7 @@ impl Widget {
     fn view(&self) -> &NSView {
         match self {
             Self::Pile(value) => &value.stack,
+            Self::Line(value) => &value.view,
             Self::Header { body, .. } => &body.stack,
             Self::Group(value) => &value.box_view,
             Self::Row(value) => value.view(),
@@ -1507,21 +2677,91 @@ impl Widget {
     }
 }
 
+fn subtree_contains(surface: &Surface, root: Id, target: Id) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if id == target {
+            return true;
+        }
+        if let Some(node) = surface.node(id) {
+            stack.extend(&node.children);
+        }
+    }
+    false
+}
+
+fn subtree_has_recorder(surface: &Surface, root: Id) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = surface.node(id) {
+            if layout(node) == "shortcutRecorder" {
+                return true;
+            }
+            stack.extend(&node.children);
+        }
+    }
+    false
+}
+
+/// Whether `group_node` is a long fixed-height Shortcuts card whose off-screen
+/// rows can be materialized lazily as the user scrolls.
+fn is_lazy_shortcut_group(surface: &Surface, group_node: &Node) -> bool {
+    if group_node.children.len() < 12 {
+        return false;
+    }
+    group_node.children.iter().all(|&row_id| {
+        let Some(row) = surface.node(row_id) else {
+            return false;
+        };
+        if !semantic(row).is_some_and(|s| s.starts_with("settings.shortcut.")) {
+            return false;
+        }
+        row.children.iter().all(|&cid| {
+            surface
+                .node(cid)
+                .is_some_and(|c| matches!(layout(c), "copy" | "nameButton" | "line"))
+        })
+    })
+}
+
 struct Render<'a, 'cx> {
     surface: &'a Surface,
     widgets: &'a mut HashMap<Id, Widget>,
     seen: HashSet<Id>,
     scroll: &'a NSScrollView,
     generation: u64,
+    prev_revision: Option<u64>,
+    prev_recorder: Option<Id>,
     recorder: Option<Id>,
+    control_tx: async_channel::Sender<(u64, Id, Kind, Value)>,
     tokens: &'a pm_design::Tokens,
     cx: Option<&'a mut Context<'cx, Controller>>,
     app_icon: agent_app_icons::AppIcon,
+    lazy_groups: Vec<Id>,
+    estimated_y: f64,
+    vis_top: f64,
+    vis_bottom: f64,
 }
 
 impl Render<'_, '_> {
     fn children(&mut self, ids: &[Id]) -> Vec<Retained<NSView>> {
         ids.iter().filter_map(|&id| self.node(id)).collect()
+    }
+
+    fn mark_seen_subtree(&mut self, id: Id) {
+        let mut stack = vec![id];
+        while let Some(next) = stack.pop() {
+            self.seen.insert(next);
+            if self.prev_recorder == Some(next) {
+                self.recorder = Some(next);
+            }
+            if matches!(self.widgets.get(&next), Some(Widget::Group(g)) if g.lazy) {
+                self.lazy_groups.push(next);
+            }
+            if let Some(node) = self.surface.node(next) {
+                stack.extend(&node.children);
+            }
+        }
     }
 
     fn node(&mut self, id: Id) -> Option<Retained<NSView>> {
@@ -1531,12 +2771,76 @@ impl Render<'_, '_> {
         if node.r#type == "text" && node.text.is_empty() && node.children.is_empty() {
             return None;
         }
+        if let Some(prev) = self.prev_revision
+            && self.surface.unchanged_since(id, prev)
+            && let Some(widget) = self.widgets.get(&id)
+        {
+            let view = widget.view().retain();
+            self.mark_seen_subtree(id);
+            return Some(view);
+        }
+        let created = !self.widgets.contains_key(&id);
         let mut widget = self
             .widgets
             .remove(&id)
             .unwrap_or_else(|| self.create(node, component));
         match &mut widget {
-            Widget::Group(group) => group.set(self.children(&node.children)),
+            Widget::Group(group) => {
+                if is_lazy_shortcut_group(self.surface, node) {
+                    let total = node.children.len();
+                    let rh = row_height();
+                    let step = rh + 1.;
+                    let card_h = total as f64 * rh + total.saturating_sub(1) as f64;
+                    let card_top = if !created && group.box_view.bounds().size.height > 0. {
+                        let clip = self.scroll.contentView();
+                        group
+                            .box_view
+                            .convertRect_toView(group.box_view.bounds(), Some(&clip))
+                            .origin
+                            .y
+                    } else {
+                        self.estimated_y
+                    };
+                    let mut mounted = Vec::new();
+                    for (i, &row_id) in node.children.iter().enumerate() {
+                        let y0 = card_top + i as f64 * step;
+                        let y1 = y0 + rh;
+                        if (y1 >= self.vis_top && y0 <= self.vis_bottom)
+                            || subtree_has_recorder(self.surface, row_id)
+                        {
+                            if let Some(view) = self.node(row_id) {
+                                mounted.push((i, row_id, view));
+                            }
+                        }
+                    }
+                    group.set_lazy(total, mounted);
+                    self.lazy_groups.push(id);
+                    self.estimated_y = card_top + card_h + section_spacing() + 28.;
+                } else {
+                    let children = self.children(&node.children);
+                    self.estimated_y +=
+                        children.len() as f64 * (row_height() + 1.) + section_spacing() + 28.;
+                    group.set(children);
+                }
+            }
+            Widget::Line(line) => {
+                let items: Vec<(Retained<NSView>, f64)> = node
+                    .children
+                    .iter()
+                    .filter_map(|&cid| {
+                        let min_w = self
+                            .surface
+                            .node(cid)
+                            .is_some_and(|n| {
+                                matches!(self::layout(n), "shortcutButton" | "shortcutRecorder")
+                            })
+                            .then(|| st().value_least as f64)
+                            .unwrap_or(0.);
+                        self.node(cid).map(|view| (view, min_w))
+                    })
+                    .collect();
+                line.set(items);
+            }
             Widget::DisclosureRow(row) => row.update(node, self.surface),
             Widget::Virtual(list) => list.update(node, self.surface, self.children(&node.children)),
             Widget::Row(row) => {
@@ -1566,12 +2870,7 @@ impl Render<'_, '_> {
                             }
                             leading = match title {
                                 Some(title) if !help.is_empty() => {
-                                    let line = std::iter::once(title)
-                                        .chain(help)
-                                        .chain([row.title_space.clone()])
-                                        .collect::<Vec<_>>();
-                                    row.title_line.set(&line);
-                                    Some(Retained::into_super(row.title_line.stack.clone()))
+                                    Some(row.set_title_with_help(title, help))
                                 }
                                 title => title,
                             };
@@ -1609,11 +2908,17 @@ impl Render<'_, '_> {
                 if matches!(kind, Some(Kind::Push)) && layout != "detailChevron" {
                     let title = button_title(self.surface, node);
                     control.set_title(&title);
+                    if !created {
+                        invalidate_manual_ancestors(control.view());
+                    }
                 }
                 if matches!(layout, "shortcutButton" | "shortcutRecorder") {
-                    control
-                        .view()
-                        .setAccessibilityLabel(Some(&NSString::from_str(label(node))));
+                    if !created {
+                        let desired = NSString::from_str(label(node));
+                        if control.view().accessibilityLabel().as_deref() != Some(&*desired) {
+                            control.view().setAccessibilityLabel(Some(&desired));
+                        }
+                    }
                     if layout == "shortcutRecorder" {
                         self.recorder = Some(id);
                     }
@@ -1633,6 +2938,9 @@ impl Render<'_, '_> {
                 let title = NSString::from_str(&title);
                 if field.stringValue() != title {
                     field.setStringValue(&title);
+                    if !created {
+                        invalidate_manual_ancestors(field);
+                    }
                 }
             }
             Widget::Path(path) => {
@@ -1719,10 +3027,18 @@ impl Render<'_, '_> {
         }
         let view = widget.view().retain();
         if let Some(id) = semantic(node) {
-            view.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+            let desired = NSString::from_str(id);
+            if created
+                || NSAccessibility::accessibilityIdentifier(&*view).as_deref() != Some(&*desired)
+            {
+                view.setAccessibilityIdentifier(Some(&desired));
+            }
         }
         if layout == "section" {
-            view.setAccessibilityLabel(Some(&NSString::from_str(label(node))));
+            let desired = NSString::from_str(label(node));
+            if created || view.accessibilityLabel().as_deref() != Some(&*desired) {
+                view.setAccessibilityLabel(Some(&desired));
+            }
         }
         self.seen.insert(id);
         self.widgets.insert(id, widget);
@@ -1916,7 +3232,7 @@ impl Render<'_, '_> {
                     always_trail: false,
                 }
             }
-            "line" => Widget::Pile(Pile::new(mtm, true, space().sm as f64, 0., 0.)),
+            "line" => Widget::Line(HorizontalLine::new(mtm, space().sm as f64)),
             "group" => Widget::Pile(Pile::new(mtm, false, space().md as f64, 0., 0.)),
             "section" => Widget::Pile(Pile::new(mtm, false, section_spacing(), 0., 0.)),
             "note" => Widget::Pile(Pile::new(
@@ -1972,9 +3288,10 @@ impl Render<'_, '_> {
         };
         let identifier = semantic(node).unwrap_or(name);
         let meta = metadata(node);
-        let (tx, rx) = async_channel::unbounded();
         let button_role = meta["pmKit"]["buttonRole"].as_str();
-        let control = FormControl::new(
+        let (id, generation) = (node.id, self.generation);
+        let tx = self.control_tx.clone();
+        let control = FormControl::new_callback(
             &ControlSpec {
                 kind,
                 label: if title.is_empty() { name } else { &title },
@@ -1993,7 +3310,9 @@ impl Render<'_, '_> {
                 well: false,
             },
             self.tokens,
-            tx,
+            move |value| {
+                let _ = tx.try_send((generation, id, kind, value));
+            },
         );
         let view = control.view();
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -2053,26 +3372,6 @@ impl Render<'_, '_> {
             view.widthAnchor()
                 .constraintEqualToConstant(st().filter_width as f64)
                 .setActive(true);
-        } else if matches!(layout(node), "shortcutButton" | "shortcutRecorder") {
-            view.widthAnchor()
-                .constraintGreaterThanOrEqualToConstant(st().value_least as f64)
-                .setActive(true);
-        }
-        let (id, generation) = (node.id, self.generation);
-        if let Some(cx) = self.cx.as_deref_mut() {
-            cx.spawn(async move |owner, cx| {
-                while let Ok(value) = rx.recv().await {
-                    if owner
-                        .update(cx, |owner, cx| {
-                            owner.settings_control(generation, id, kind, value, cx);
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
         }
         Widget::Control(control)
     }
@@ -2228,7 +3527,7 @@ fn text_label(
                     .and_then(|id| surface.node(id))
                     .is_some_and(|row| layout(row) == "row")
         });
-    let field = if nowrap || row_title {
+    let field = if nowrap || row_title || heading {
         let field = NSTextField::labelWithString(&title, mtm);
         field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         // An error keeps its words; a row's title holds against its

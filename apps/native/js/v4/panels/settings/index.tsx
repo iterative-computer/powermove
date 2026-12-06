@@ -1116,9 +1116,10 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
  * one letter matching hundreds of commands stays one page the host takes;
  * the rest are counted under them. */
 const SEARCH_ROWS = 40;
-/** Shortcut rows per commit: a row is about 5 KB of ops, a commit at most
- * 1 MiB. */
-const SHORTCUT_CHUNK = 60;
+/** Shortcut rows per commit: a row is about 2.2 KB of ops, keeping a commit
+ * well below the host's 1 MiB argument quota while loading the full command
+ * list in one commit. */
+const SHORTCUT_CHUNK = 280;
 function More({ count, title }: { count: number; title: string }) {
   if (count <= 0) return null;
   return (
@@ -1266,7 +1267,16 @@ function Shortcuts({
   }, [key, limit, all.length, shown.key]);
   if (!page) return null;
   const rows = all.slice(0, limit);
-  const menus = [...new Set(rows.map((row) => row.menu))];
+  const byMenu = new Map<string, import("./model").ShortcutRow[]>();
+  for (const row of rows) {
+    let list = byMenu.get(row.menu);
+    if (!list) {
+      list = [];
+      byMenu.set(row.menu, list);
+    }
+    list.push(row);
+  }
+  const menus = [...byMenu.keys()];
   const act = (op: "record" | "reset" | "clear", id: string) => {
     void model.perform({ type: "shortcut", op, id });
   };
@@ -1346,7 +1356,7 @@ function Shortcuts({
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
-              {rows.filter((row) => row.menu === menu).map(commandRow)}
+              {(byMenu.get(menu) ?? []).map(commandRow)}
             </UI.FormGroup>
           )}
         </div>
