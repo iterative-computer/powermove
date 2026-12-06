@@ -1530,7 +1530,11 @@ fn dispatch_local_control(
         }
 
         // --- TimelineUi ---
-        "timelineUi.get" => Ok(json!(cp.timeline_ui)),
+        "timelineUi.get" => {
+            cp.timeline_ui.columns = cp.editor.chrome.timeline.columns.clone()
+                .unwrap_or_else(|| TimelineUiState::default().columns);
+            Ok(json!(cp.timeline_ui))
+        },
         "timelineUi.set" => {
             let p = args.get("patch").unwrap_or(args);
             if let Some(n) = num_f(p, "pps") {
@@ -1578,7 +1582,7 @@ fn dispatch_local_control(
                 tl.columns = cols.clone();
                 cp.editor.chrome.set_timeline(tl);
                 cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
-                cp.timeline_ui.columns = cols.unwrap_or_default();
+                cp.timeline_ui.columns = cols.unwrap_or_else(|| TimelineUiState::default().columns);
             }
             if let Some(v) = p.get("currentTime").or_else(|| p.get("current_time"))
                 && !v.is_null()
