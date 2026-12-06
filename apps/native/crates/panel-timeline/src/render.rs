@@ -2862,13 +2862,15 @@ fn paint_clip(
         // A tall video row shows its clip as a filmstrip under its name
         // (Resolve's and Premiere's video tracks): the frames tile the strip
         // inside its rim, the name on a scrim along the top.
-        if let Some(asset) = c.filmstrip.as_ref().filter(|_| {
-            r.height >= FILMSTRIP_ROW && !offline && c.media == Media::Ready
-        }) {
-            // The name keeps its band on the strip's own colour; the frames
-            // fill the strip under it.
+        let strip_band = c
+            .filmstrip
+            .as_ref()
+            .filter(|_| r.height >= FILMSTRIP_ROW && !offline && c.media == Media::Ready)
+            .map(|_| (t.typography.body as f64 + 6.).min(r.height * 0.4));
+        if let (Some(asset), Some(band)) = (c.filmstrip.as_ref(), strip_band) {
+            // The name keeps its own band on the strip's colour along the
+            // top; the frames fill the strip under it.
             let rim = 2. * m.border as f64;
-            let band = (n.y + n.height - r.y).clamp(0., r.height * 0.45);
             let mut o = Op::new(
                 format!("clip-strip:{}", c.id),
                 "filmstrip",
@@ -2889,12 +2891,21 @@ fn paint_clip(
         let mut o = Op::new(
             format!("clip-content:{}", c.id),
             "text",
-            Rect::new(
-                n.x + lead + offline_w,
-                n.y,
-                (n.width - lead - offline_w - reserve).max(0.),
-                n.height,
-            ),
+            match strip_band {
+                // Over a filmstrip: the name in its band, clear of the frames.
+                Some(band) => Rect::new(
+                    n.x + lead + offline_w,
+                    r.y + m.border as f64,
+                    (n.width - lead - offline_w - reserve).max(0.),
+                    band,
+                ),
+                None => Rect::new(
+                    n.x + lead + offline_w,
+                    n.y,
+                    (n.width - lead - offline_w - reserve).max(0.),
+                    n.height,
+                ),
+            },
             ink,
         );
         o.text = Some(if c.media == Media::Loading {
