@@ -1152,7 +1152,12 @@ impl Editor {
         patch: crate::control_plane::PanelHeaderOverride,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.chrome.set_panel_header(panel_id, patch)?;
+        self.chrome.set_panel_header(panel_id, patch.clone())?;
+        // A swap still waiting to show carries this too, or it would put
+        // back what was there before when it lands.
+        if let Some(pending) = self.ink.pending.as_mut() {
+            let _ = pending.chrome.set_panel_header(panel_id, patch);
+        }
         self.sync_hidden_panel_headers_from_chrome();
         self.persist_interface_mod();
         cx.notify();
@@ -1165,7 +1170,10 @@ impl Editor {
         override_: crate::control_plane::ToolbarOverride,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.chrome.set_toolbar(override_)?;
+        self.chrome.set_toolbar(override_.clone())?;
+        if let Some(pending) = self.ink.pending.as_mut() {
+            let _ = pending.chrome.set_toolbar(override_);
+        }
         if let Some(h) = &self.host {
             h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
         }
@@ -1180,7 +1188,10 @@ impl Editor {
         override_: crate::control_plane::StatusBarOverride,
         cx: &mut Context<Self>,
     ) {
-        self.chrome.set_status_bar(override_);
+        self.chrome.set_status_bar(override_.clone());
+        if let Some(pending) = self.ink.pending.as_mut() {
+            pending.chrome.set_status_bar(override_);
+        }
         self.persist_interface_mod();
         cx.notify();
     }
@@ -1191,7 +1202,10 @@ impl Editor {
         override_: crate::control_plane::TimelineChromeOverride,
         cx: &mut Context<Self>,
     ) {
-        self.chrome.set_timeline(override_);
+        self.chrome.set_timeline(override_.clone());
+        if let Some(pending) = self.ink.pending.as_mut() {
+            pending.chrome.set_timeline(override_);
+        }
         // The window's workspace record keeps the timeline chrome it shows
         // (`chrome.timeline`, which the timeline reads from the project's
         // workspace): its next save writes these, never what it showed
