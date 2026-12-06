@@ -225,6 +225,61 @@ struct FlatSegmentButtonState {
     tokens: RefCell<Tokens>,
 }
 
+/// `rect` narrowed to one line of `font`, centred in it. AppKit draws an
+/// unbezeled field's text at the top of its frame.
+fn centered_text_rect(rect: NSRect, font: Option<Retained<NSFont>>) -> NSRect {
+    let Some(font) = font else {
+        return rect;
+    };
+    let line = (font.ascender() - font.descender() + font.leading()).ceil();
+    if rect.size.height <= line {
+        return rect;
+    }
+    let dy = ((rect.size.height - line) / 2.0).floor();
+    NSRect::new(
+        NSPoint::new(rect.origin.x, rect.origin.y + dy),
+        NSSize::new(rect.size.width, line),
+    )
+}
+
+define_class!(
+    /// A search field's cell that keeps its text vertically centred when a
+    /// flat interface style takes the bezel away. The magnifier stays
+    /// centred in the row; without this the text sat at the top of the
+    /// field, above it. Bezeled (stock) fields draw exactly as AppKit does.
+    #[unsafe(super(NSSearchFieldCell, NSTextFieldCell, NSActionCell, NSCell, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMCenteredSearchFieldCell"]
+    struct PMCenteredSearchFieldCell;
+
+    impl PMCenteredSearchFieldCell {
+        /// Also the editing frame: the caret and typed text follow it.
+        #[unsafe(method(drawingRectForBounds:))]
+        fn drawing_rect_for_bounds(&self, bounds: NSRect) -> NSRect {
+            let rect: NSRect = unsafe { msg_send![super(self), drawingRectForBounds: bounds] };
+            if self.isBezeled() || self.isBordered() {
+                return rect;
+            }
+            centered_text_rect(rect, self.font())
+        }
+    }
+);
+
+define_class!(
+    /// `NSSearchField` with [`PMCenteredSearchFieldCell`] as its cell.
+    #[unsafe(super(NSSearchField, NSTextField, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMCenteredSearchField"]
+    struct PMCenteredSearchField;
+
+    impl PMCenteredSearchField {
+        #[unsafe(method(cellClass))]
+        fn cell_class() -> &'static objc2::runtime::AnyClass {
+            PMCenteredSearchFieldCell::class()
+        }
+    }
+);
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -2324,7 +2379,9 @@ fn make_control(
             Control::Button(v)
         }
         Kind::Search => {
-            let v = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), NSRect::ZERO);
+            let v: Retained<PMCenteredSearchField> =
+                unsafe { msg_send![PMCenteredSearchField::alloc(mtm), initWithFrame: NSRect::ZERO] };
+            let v: Retained<NSSearchField> = v.into_super();
             v.setPlaceholderString(Some(&NSString::from_str(label)));
             v.setFont(Some(&NSFont::systemFontOfSize(body_size)));
             v.setSendsSearchStringImmediately(true);
