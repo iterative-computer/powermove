@@ -86,7 +86,7 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// export count and asks. `autoDownloadUpdates`: Settings › General ›
 /// Download Updates Automatically. `timelineSnapping`: the timeline's magnet
 /// (View ▸ Timeline Snapping), the person's for every project.
-pub const NATIVE_KEYS: [&str; 10] = [
+pub const NATIVE_KEYS: [&str; 11] = [
     "keymap",
     // The extensions a studio workspace turned on (`state::switch_studio`).
     "studioExtensions",
@@ -100,6 +100,9 @@ pub const NATIVE_KEYS: [&str; 10] = [
     // Who chose the look and the theme requests already acted on
     // (`pm_design::look::select`; the selected key is `activeTheme`).
     "themeRequests",
+    // Projects deleted from the Trash (Delete Forever, Empty Trash, or two
+    // weeks in the Trash): their rows, out of Home; every slot is kept.
+    "projectArchive",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.
@@ -219,7 +222,7 @@ pub struct LibrarySummary {
     pub quarantined: usize,
     pub index_rows: usize,
     pub trash_rows: usize,
-    /// Project slots not in the index or trash (kept, never dropped).
+    /// Project slots not in the index, trash or archive (kept, never dropped).
     pub orphan_slots: usize,
     /// Index rows without a slot.
     pub missing_slots: usize,
@@ -326,6 +329,11 @@ impl LibraryStore {
     /// `projectTrash` (`R.trashList`).
     pub fn trash(&self) -> Result<Vec<LibraryEntry>, LibraryError> {
         self.rows("projectTrash")
+    }
+
+    /// `projectArchive`: projects deleted from the Trash, slots kept.
+    pub fn archived(&self) -> Result<Vec<LibraryEntry>, LibraryError> {
+        self.rows("projectArchive")
     }
 
     /// The name project `id` was given while no window had it open: its
@@ -488,9 +496,11 @@ impl LibraryStore {
         let trash = self.trash()?;
         s.index_rows = index.len();
         s.trash_rows = trash.len();
+        let archived = self.archived()?;
         let listed: std::collections::BTreeSet<String> = index
             .iter()
             .chain(trash.iter())
+            .chain(archived.iter())
             .map(|e| e.id.clone())
             .collect();
         s.orphan_slots = slots.difference(&listed).count();

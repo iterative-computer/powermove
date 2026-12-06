@@ -23,8 +23,10 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
             "autoDownloadUpdates",
             "timelineSnapping",
             "themeRequests",
+            "projectArchive",
         ]
     );
+    assert!(!is_setting("projectArchive"));
     assert!(is_setting("themeRequests"));
     assert!(is_setting("timelineSnapping"));
     assert!(is_setting("autoDownloadUpdates"));

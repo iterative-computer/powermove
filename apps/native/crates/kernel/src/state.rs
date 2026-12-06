@@ -853,7 +853,7 @@ impl StateSnapshot {
     }
 }
 pub fn is_setting(key: &str) -> bool {
-    NATIVE_KEYS.contains(&key)
+    (NATIVE_KEYS.contains(&key) && key != "projectArchive")
         || (STATIC_KEYS.contains(&key)
             && !["projects", "projectTrash", "autosave", "takes"].contains(&key))
         || matches!(crate::library::parse_key(key), Some(crate::library::StoreKey::Dynamic { prefix, .. }) if matches!(prefix.as_str(), "agentModel" | "agentThreads" | "agentAttachment" | "ext"))

@@ -130,7 +130,7 @@ fn all_empty_states_use_v1_home_copy() {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here until you restore or permanently delete them."
+                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
                     .into(),
             action: None
         }
@@ -660,7 +660,7 @@ fn real_kernel_creates_renames_duplicates_and_focuses_existing_session() {
 }
 
 #[test]
-fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
+fn real_kernel_trash_restore_keeps_document_bytes_and_delete_forever_keeps_the_slot() {
     let (_dir, actor, mut service) = service();
     let session = create_real(&mut service);
     assert!(matches!(
@@ -682,16 +682,22 @@ fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
         .execute(Command::Trash(session.project.clone()))
         .unwrap();
     assert!(service.snapshot().unwrap().rows[0].trashed);
-    assert!(matches!(
-        service.execute(Command::Archive(session.project.clone())),
-        Err(Failure::Unsupported(_))
-    ));
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
-    assert!(service.snapshot().unwrap().rows[0].trashed);
     service
         .execute(Command::PutBack(session.project.clone()))
         .unwrap();
     assert!(!service.snapshot().unwrap().rows[0].trashed);
+    assert_eq!(std::fs::read(&slot).unwrap(), bytes);
+    // Delete Forever: the project leaves Home, and nothing is removed from
+    // disk (it is archived, not deleted).
+    service
+        .execute(Command::Trash(session.project.clone()))
+        .unwrap();
+    assert!(matches!(
+        service.execute(Command::Archive(session.project.clone())),
+        Ok(Outcome::Changed)
+    ));
+    assert!(service.snapshot().unwrap().rows.iter().all(|r| r.id != session.project));
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     actor.shutdown();
 }
