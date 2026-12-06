@@ -72,6 +72,8 @@ export interface Extension {
   type: ExtensionCategory;
   author?: string | null;
   attention?: "error" | "missing" | null;
+  /** Why it couldn't start, as the host reported it. */
+  attentionError?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
   enabled: boolean;
   about: string;

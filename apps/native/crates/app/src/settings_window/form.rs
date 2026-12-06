@@ -756,6 +756,7 @@ struct Group {
 impl Group {
     fn new(mtm: objc2::MainThreadMarker) -> Self {
         let box_view = SettingsCard::new(mtm, group_radius());
+        box_view.set_chrome(true, false);
         let rows = Pile::new(mtm, false, 0., 0., 0.);
         box_view.addSubview(&rows.stack);
         constraints(&[
@@ -1169,24 +1170,38 @@ impl VirtualList {
     fn update(&mut self, node: &Node, surface: &Surface, views: Vec<Retained<NSView>>) {
         let count = node.props.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         self.count.set(count);
-        let step = metadata(node)["rowHeight"]
+        let declared = metadata(node)["rowHeight"]
             .as_f64()
             .filter(|h| *h > 0.)
             .map(|h| h + 1.)
             .unwrap_or_else(list_row_height);
-        self.row_height.set(step);
         let start = node
             .props
             .get("range")
             .and_then(|v| v[0].as_u64())
             .unwrap_or(0) as usize;
+        let visible = views.len();
+        self.rows.set(views);
+        // Reserve what the mounted rows last laid out at (plus their 1pt
+        // divider), not the declared estimate, so the card ends at its last
+        // row. Never force a layout here: the rows aren't sized to the card yet.
+        let step = self
+            .rows
+            .rows
+            .stack
+            .arrangedSubviews()
+            .firstObject()
+            .map(|row| row.frame().size.height)
+            .filter(|h| *h > 0.)
+            .map(|h| h + 1.)
+            .unwrap_or(declared);
+        self.row_height.set(step);
         self.height
             .setConstant((count.min(LIST_ROWS) as f64 * step - 1.).max(0.));
-        let after = count.saturating_sub(start + views.len());
+        let after = count.saturating_sub(start + visible);
         self.before_height.setConstant(start as f64 * step);
         self.after_height.setConstant(after as f64 * step);
         self.scroll.setHasVerticalScroller(count > LIST_ROWS);
-        self.rows.set(views);
 
         let anchor = metadata(node)["anchorId"]
             .as_str()
