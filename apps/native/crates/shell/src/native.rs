@@ -7056,10 +7056,31 @@ impl Host {
         self._toolbar.setVisible(toolbar_visible);
         self.sync_settings_accessory(!toolbar_visible);
         // The gear itself is never hidden; only its glass can go.
+        let glass = override_.settings.as_ref().and_then(|s| s.glass) != Some(false);
         if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("settings")) {
-            let glass = override_.settings.as_ref().and_then(|s| s.glass) != Some(false);
-            if item.isBordered() != glass {
-                item.setBordered(glass);
+            if glass && item.view().is_some() {
+                // Back to a fresh stock gear: an item that hosted a view
+                // doesn't draw exactly as before once the view is removed.
+                let at = self
+                    ._toolbar
+                    .items()
+                    .iter()
+                    .position(|i| i.itemIdentifier().to_string() == "settings");
+                self._delegate.ivars().items.borrow_mut().remove("settings");
+                self._delegate.ivars().baselines.borrow_mut().remove("settings");
+                if let Some(at) = at {
+                    self._toolbar.removeItemAtIndex(at as isize);
+                    self._toolbar.insertItemWithItemIdentifier_atIndex(
+                        objc2_foundation::ns_string!("settings"),
+                        at as isize,
+                    );
+                }
+            } else if !glass && item.view().is_none() {
+                // Without its capsule AppKit draws an item's image larger
+                // than the bar's other icons; a plain button draws the gear
+                // at the size it has in glass (as the title-bar gear does).
+                item.setView(Some(&self.plain_settings_button()));
+                item.setBordered(false);
             }
             if item.isHidden() {
                 item.setHidden(false);
@@ -7196,6 +7217,24 @@ impl Host {
 
     }
 
+    /// The gear as a plain (glassless) button that opens Settings.
+    fn plain_settings_button(&self) -> Retained<NSButton> {
+        let mtm = self.window.mtm();
+        let button = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &toolbar_symbol("gearshape", "Settings", &self.tokens),
+                Some(&self._target),
+                Some(sel!(act:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setTag(TOOLBAR.iter().position(|n| *n == "settings").unwrap() as isize);
+        button.setToolTip(Some(&NSString::from_str("Settings")));
+        button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
+        button
+    }
+
     /// The Settings gear in the title bar's trailing corner while the
     /// toolbar is hidden (`show`), removed when the toolbar returns.
     fn sync_settings_accessory(&self, show: bool) {
@@ -7204,18 +7243,7 @@ impl Host {
             (true, None) => {
                 let mtm = self.window.mtm();
                 let height = f64::from(self.tokens.metrics.control);
-                let button = unsafe {
-                    NSButton::buttonWithImage_target_action(
-                        &toolbar_symbol("gearshape", "Settings", &self.tokens),
-                        Some(&self._target),
-                        Some(sel!(act:)),
-                        mtm,
-                    )
-                };
-                button.setBordered(false);
-                button.setTag(TOOLBAR.iter().position(|n| *n == "settings").unwrap() as isize);
-                button.setToolTip(Some(&NSString::from_str("Settings")));
-                button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
+                let button = self.plain_settings_button();
                 button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.titlebar.settings")));
                 let container = NSView::initWithFrame(
                     NSView::alloc(mtm),
@@ -10005,6 +10033,122 @@ impl Host {
         controls
             .get(index as usize)
             .is_some_and(|v| self.window.makeFirstResponder(Some(v)))
+    }
+    /// Smoke-only proof for chrome.toolbar home / projectTitle / settings on
+    /// the real window host (`PM_TITLE_CHROME_CAPTURE=<dir>` also writes PNGs
+    /// of the title bar per stage). Ends back on the default settings.
+    pub fn smoke_title_chrome(&mut self) {
+        use crate::control_plane::ToolbarOverride;
+        let Some(dir) = std::env::var_os("PM_TITLE_CHROME_CAPTURE").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        self.window.setSubtitle(objc2_foundation::ns_string!("Edited"));
+        *self.tabs_shown.borrow_mut() = Default::default();
+        self.sync_tabs();
+        let capture = |host: &Self, stage: &str| {
+            let Some(root) = host.window.contentView().and_then(|v| unsafe { v.superview() }) else {
+                return;
+            };
+            root.layoutSubtreeIfNeeded();
+            let b = root.bounds();
+            // The title bar strip only.
+            let strip = NSRect::new(
+                NSPoint::new(0., if root.isFlipped() { 0. } else { b.size.height - 60. }),
+                NSSize::new(b.size.width, 60.),
+            );
+            let Some(bitmap) = root.bitmapImageRepForCachingDisplayInRect(strip) else {
+                return;
+            };
+            root.cacheDisplayInRect_toBitmapImageRep(strip, &bitmap);
+            if let Some(png) = unsafe {
+                bitmap.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &objc2_foundation::NSDictionary::new(),
+                )
+            } {
+                let _ = std::fs::write(dir.join(format!("title-{stage}.png")), unsafe {
+                    png.as_bytes_unchecked()
+                });
+            }
+        };
+        let home_button = |host: &Self| {
+            host._delegate
+                .ivars()
+                .home
+                .ivars()
+                .label
+                .clone()
+                .downcast::<NSButton>()
+                .expect("Home is a button")
+        };
+        let settings = |host: &Self| {
+            host._delegate
+                .make_cached(objc2_foundation::ns_string!("settings"))
+                .expect("Settings item")
+        };
+        let base = ToolbarOverride::default();
+        self.apply_toolbar_override(&base);
+        capture(self, "default");
+        assert!(settings(self).isBordered(), "the gear starts in its glass");
+
+        let mut custom = base.clone();
+        custom
+            .apply_patch(&serde_json::json!({
+                "home": {"icon": "star", "tooltip": "Library", "command": "timeline.toggleSnapping"},
+                "projectTitle": {"showSubtitle": false, "showChevron": false},
+                "settings": {"glass": false}
+            }))
+            .unwrap();
+        self.apply_toolbar_override(&custom);
+        let home = home_button(self);
+        assert_eq!(home.toolTip().map(|t| t.to_string()).as_deref(), Some("Library"));
+        assert_eq!(
+            home.identifier().map(|i| i.to_string()).as_deref(),
+            Some("timeline.toggleSnapping"),
+            "Home runs the agent's command"
+        );
+        assert_eq!(home.action(), Some(sel!(extToolbarAct:)));
+        let gear = settings(self);
+        assert!(!gear.isBordered(), "the gear's glass is off");
+        assert!(!gear.isHidden(), "the gear itself stays");
+        assert!(gear.view().is_some(), "the glassless gear is a plain button at the bar's icon size");
+        capture(self, "custom");
+
+        custom.apply_patch(&serde_json::json!({"home": {"visible": false}})).unwrap();
+        self.apply_toolbar_override(&custom);
+        assert!(
+            !self._delegate.ivars().home.isDescendantOf(&self.tabs),
+            "a hidden Home leaves the strip"
+        );
+        capture(self, "no-home");
+
+        custom.apply_patch(&serde_json::json!({"visible": false})).unwrap();
+        self.apply_toolbar_override(&custom);
+        {
+            let accessory = self.settings_accessory.borrow();
+            let controller = accessory.as_ref().expect("the gear moves into the title bar");
+            let view = controller.view();
+            assert!(
+                view.subviews().iter().any(|v| {
+                    let id: Retained<NSString> = unsafe { msg_send![&*v, accessibilityIdentifier] };
+                    id.to_string() == "shell.titlebar.settings"
+                }),
+                "the title-bar gear is a Settings button"
+            );
+        }
+        capture(self, "toolbar-hidden");
+
+        self.apply_toolbar_override(&base);
+        assert!(self.settings_accessory.borrow().is_none(), "the title-bar gear leaves with the toolbar back");
+        assert!(settings(self).isBordered(), "the gear's glass returns");
+        assert!(settings(self).view().is_none(), "the stock gear item again");
+        let home = home_button(self);
+        assert_eq!(home.action(), Some(sel!(act:)));
+        assert!(self._delegate.ivars().home.isDescendantOf(&self.tabs));
+        capture(self, "reset");
+        println!("PASS title chrome: home, project title, settings gear glass and title-bar fallback");
     }
     pub fn smoke_validate(&self) {
         assert!(!self.window.isVisible(), "Smoke window became visible");
