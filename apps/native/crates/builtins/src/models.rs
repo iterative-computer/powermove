@@ -893,6 +893,13 @@ impl Backend {
                 }
             }
         }
+        // The page's own starting suggestions (`agentStarters` on the
+        // active workspace), set by an agent that shaped the interface.
+        if let Some(starters) = self.native.facts["agentStarters"].as_array()
+            && !starters.is_empty()
+        {
+            snapshot["starters"] = json!(starters);
+        }
         // The cuts still waiting for review, for the Review Cuts card.
         if let Some(published) = self.published() {
             let review = crate::cut_review::review(&published);

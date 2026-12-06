@@ -1116,6 +1116,14 @@ impl Controller {
             .map(|gizmo| gizmo.read(cx).vector_facts(editing_points))
             .unwrap_or_default();
         let mut facts = facts;
+        // The active page's own Agent suggestions (pm.workspace.update
+        // with agentStarters).
+        facts["agentStarters"] = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|s| s.read(cx).workspace_record()["agentStarters"].clone())
+            .unwrap_or(Value::Null);
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)

@@ -1382,6 +1382,22 @@ impl EditorControlPlane {
             let valid = crate::layout::layout_name(name).map_err(|e| e.to_string())?;
             record["name"] = json!(valid);
         }
+        if let Some(starters) = patch.get("agentStarters") {
+            if record.get("builtin").and_then(Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "{} is built in and keeps Powermove's Agent suggestions: create a workspace for the page",
+                    workspace::record_name(&record)
+                ));
+            }
+            match agent_starters(starters)? {
+                Some(starters) => record["agentStarters"] = starters,
+                None => {
+                    if let Some(map) = record.as_object_mut() {
+                        map.remove("agentStarters");
+                    }
+                }
+            }
+        }
         if patch.get("layout").is_some() {
             let mut l = workspace::layout(&record);
             l.apply_full_spec(&patch["layout"])?;
@@ -2139,6 +2155,34 @@ fn final_cut_pro_timeline() -> TimelineChromeOverride {
     }
 }
 
+
+/// A page's own Agent suggestions: up to three `{ label, prompt }`, a short
+/// label (at most 28 characters, it is a button) and the prompt it sends.
+/// `null` or `[]` gives the page Powermove's own suggestions back.
+fn agent_starters(value: &Value) -> Result<Option<Value>, String> {
+    let shape = "agentStarters is up to three { label, prompt }: a label of at most 28 characters and the prompt it sends";
+    if value.is_null() {
+        return Ok(None);
+    }
+    let list = value.as_array().ok_or(shape)?;
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if list.len() > 3 {
+        return Err(shape.into());
+    }
+    let mut out = vec![];
+    for item in list {
+        let label = item.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let prompt = item.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if label.is_empty() || prompt.is_empty() || label.chars().count() > 28 || prompt.chars().count() > 600 {
+            return Err(shape.into());
+        }
+        out.push(json!([label, prompt]));
+    }
+    Ok(Some(Value::Array(out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2286,6 +2330,30 @@ mod tests {
         assert_eq!(plane.chrome.timeline, timeline, "the look holds across the pages");
         // A built-in workspace keeps Powermove's own interface.
         assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
+    }
+
+    #[test]
+    fn a_page_keeps_its_own_agent_suggestions() {
+        let mut plane = EditorControlPlane::default();
+        let page = plane.create_workspace("Color page", None).unwrap();
+        let page = workspace::record_id(&page).unwrap().to_owned();
+        let starters = json!([{ "label": "Match these shots", "prompt": "Match the grade of every shot to the hero shot" }]);
+        let record = plane.update_workspace(&page, &json!({ "agentStarters": starters })).unwrap();
+        assert_eq!(
+            record["agentStarters"],
+            json!([["Match these shots", "Match the grade of every shot to the hero shot"]])
+        );
+        // Too many, an over-long label or a missing prompt is refused.
+        let long = json!([{ "label": "A label far too long to fit on a button", "prompt": "x" }]);
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": long })).is_err());
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": [{ "label": "Go" }] })).is_err());
+        let four = json!([{ "label": "a", "prompt": "a" }, { "label": "b", "prompt": "b" },
+            { "label": "c", "prompt": "c" }, { "label": "d", "prompt": "d" }]);
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": four })).is_err());
+        // null gives Powermove's own back; a built-in page keeps them.
+        let record = plane.update_workspace(&page, &json!({ "agentStarters": null })).unwrap();
+        assert!(record.get("agentStarters").is_none());
+        assert!(plane.update_workspace("design", &json!({ "agentStarters": starters })).is_err());
     }
 
     #[test]

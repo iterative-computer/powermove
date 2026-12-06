@@ -122,6 +122,9 @@ export interface Snapshot {
     choices: { id: string; value: string | null }[];
   };
   rows: { count: number; range: [number, number]; items: Row[] };
+  /** The page's own starting suggestions (label, prompt), set by an agent
+   * that shaped the interface; Powermove's own when absent. */
+  starters?: [label: string, prompt: string][];
   /** Cuts in the open composition still waiting for review (time: where the
    * join sits now), and how many were kept. */
   cutReview?: { cuts: ReviewCut[]; kept: number } | null;

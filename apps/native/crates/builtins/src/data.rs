@@ -284,6 +284,8 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
+            // A page's own Agent suggestions change with the page.
+            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",

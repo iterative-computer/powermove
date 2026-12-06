@@ -1470,7 +1470,10 @@ function Welcome({
         id="agent-suggestions"
         style={{ ...column, gap: t(compact ? "space.hair" : "metrics.gap") }}
       >
-        {suggestions(s.settings.access, n.extensionContext).map(
+        {(n.extensionContext || !s.starters?.length
+          ? suggestions(s.settings.access, n.extensionContext)
+          : s.starters
+        ).map(
           ([label, prompt]) => (
             <button
               key={label}

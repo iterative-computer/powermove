@@ -723,8 +723,8 @@ declare namespace pm {
     get(id?: string): Promise<JsonObject>;
     activate(id: string): Promise<JsonObject>;
     create(spec: { name: string; layout?: LayoutSpec | JsonObjectInput }): Promise<string>;
-    /** Rename it or change its layout; `captureInterface: true` puts the interface as it is now (theme, keys, chrome, mounted controls) on it, so switching to it keeps that look: a mash's pages made before its page bar take the mash this way. */
-    update(id: string, patch: JsonObjectInput & { name?: string; layout?: LayoutSpec | JsonObjectInput; captureInterface?: boolean }): Promise<JsonObject>;
+    /** Rename it or change its layout; `captureInterface: true` puts the interface as it is now (theme, keys, chrome, mounted controls) on it, so switching to it keeps that look: a mash's pages made before its page bar take the mash this way. `agentStarters` (up to three; labels of at most 28 characters) replaces the Agent panel's starting suggestions on this page with ones written for this person and page; null gives Powermove's back. */
+    update(id: string, patch: JsonObjectInput & { name?: string; layout?: LayoutSpec | JsonObjectInput; captureInterface?: boolean; agentStarters?: { label: string; prompt: string }[] | null }): Promise<JsonObject>;
     rename(id: string, newName: string): Promise<JsonObject>;
     duplicate(id: string, newName?: string): Promise<string>;
     delete(id: string): Promise<JsonObject>;
