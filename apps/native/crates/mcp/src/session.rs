@@ -233,6 +233,41 @@ pub struct McpSession {
     pub(crate) control_plane: crate::control_plane::SessionControlPlane,
     /// Captured UI control-plane snapshot before a script runs, for atomic rollback.
     pub(crate) script_ui: Option<crate::control_plane::UiControlSnapshot>,
+    /// Visible-interface verification: every UI mutation bumps the revision;
+    /// a whole-window capture after it marks it verified. The completion
+    /// gates (Aero's stop hook, host final verification) refuse to treat a
+    /// UI change as done while `ui_revision > ui_verified_revision`.
+    pub(crate) ui: UiVerification,
+}
+/// What this connection changed in the visible interface and whether the
+/// agent has looked at the whole window since (see [`McpSession::note_ui_change`]).
+#[derive(Clone, Debug, Default)]
+pub struct UiVerification {
+    pub revision: u64,
+    pub verified_revision: u64,
+    /// Distinct operations since the last verified capture (bounded).
+    pub pending: Vec<String>,
+}
+impl UiVerification {
+    pub fn unverified(&self) -> bool {
+        self.revision > self.verified_revision
+    }
+}
+/// Captures that show the whole window (or a whole-window surface), and so
+/// verify interface changes. A single panel or the toolbar alone does not.
+pub(crate) fn verifies_window(panel: &str) -> bool {
+    matches!(
+        panel.trim().to_ascii_lowercase().as_str(),
+        "window" | "editor" | "home" | "recents" | "trash" | "store"
+    )
+}
+/// Tools whose success changes what the person sees in the window.
+pub(crate) fn changes_visible_ui(name: &str, args: &Value) -> bool {
+    match name {
+        "publish_extensions" | "set_panel_layout" => true,
+        "panel_build" => args["event"] == "ready",
+        _ => false,
+    }
 }
 pub(crate) struct ScriptStaging {
     pub(crate) project: String,
@@ -338,7 +373,38 @@ impl McpSession {
             presented: Vec::new(),
             control_plane: crate::control_plane::SessionControlPlane::default(),
             script_ui: None,
+            ui: UiVerification::default(),
         }
+    }
+    /// Records a visible interface change (`what` is the op or tool name).
+    /// Mirrors it into the run's host completion receipt so host final
+    /// verification captures the window even for Claude Code / Codex runs.
+    pub(crate) fn note_ui_change(&mut self, what: &str) {
+        self.ui.revision += 1;
+        if self.ui.pending.len() < 24 && !self.ui.pending.iter().any(|p| p == what) {
+            self.ui.pending.push(what.to_owned());
+        }
+        let owner = self.active.as_ref().and_then(|a| a.owner.clone());
+        if let Some(owner) = owner
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.completion_ui_change(&owner, what);
+        }
+    }
+    /// Records a successful whole-window capture.
+    pub(crate) fn note_ui_capture(&mut self) {
+        self.ui.verified_revision = self.ui.revision;
+        self.ui.pending.clear();
+        let owner = self.active.as_ref().and_then(|a| a.owner.clone());
+        if let Some(owner) = owner
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.completion_ui_verified(&owner);
+        }
+    }
+    /// The interface verification state (for completion gates).
+    pub fn ui_verification(&self) -> &UiVerification {
+        &self.ui
     }
     /// Whether this session's close rolled its edits back (the run ended
     /// without keeping them): asked once, after `close`.
@@ -565,6 +631,12 @@ impl McpSession {
             return Ok(result);
         }
         let mut result = self.dispatch_inner(name, args)?;
+        if name == "capture_panel" && verifies_window(args["panelId"].as_str().unwrap_or_default())
+        {
+            self.note_ui_capture();
+        } else if changes_visible_ui(name, args) {
+            self.note_ui_change(name);
+        }
         attach_hold_note(name, &mut result, &mut self.hold_note);
         Ok(result)
     }

@@ -999,6 +999,68 @@ impl Editor {
         Ok(())
     }
 
+    /// Interface operations that mounted controls, key bindings and palette
+    /// entries can run as plain commands, so agent-built chrome (workspace
+    /// tabs, page bars, preset switchers, theme toggles) does something real
+    /// when clicked. A segmented/tab option sends its option id as the
+    /// argument; objects may carry `id`, `name` or `value`.
+    pub fn interface_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(
+            name,
+            "workspace.activate"
+                | "workspace.switch"
+                | "workspace.applyPreset"
+                | "layout.applyPreset"
+                | "controls.preset"
+                | "theme.setMode"
+        ) {
+            return false;
+        }
+        let wanted = match args.first() {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Object(map)) => ["id", "workspace", "preset", "mode", "name", "value"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(|v| v.as_str()).map(str::to_owned)),
+            _ => None,
+        };
+        let mut plane = self.control_plane();
+        let result = match (name, wanted.as_deref()) {
+            ("theme.setMode", mode) => {
+                plane.set_theme_mode(mode.filter(|m| !matches!(*m, "system" | "auto" | "")))
+            }
+            (_, None) => Err(format!("{name} needs an id (commandArgs or the option id).")),
+            ("workspace.activate" | "workspace.switch", Some(wanted)) => {
+                let found = plane
+                    .list_workspaces()
+                    .into_iter()
+                    .find(|w| w.id == wanted || w.name.eq_ignore_ascii_case(wanted))
+                    .map(|w| w.id);
+                match found {
+                    Some(id) => plane.activate_workspace(&id).map(|_| ()),
+                    // A page bar may name a layout preset rather than a saved
+                    // workspace (e.g. "after-effects"): apply it instead.
+                    None => plane.apply_named_preset(wanted).map_err(|_| {
+                        format!("No workspace or layout preset is named \u{201c}{wanted}\u{201d}.")
+                    }),
+                }
+            }
+            ("workspace.applyPreset" | "layout.applyPreset", Some(preset)) => {
+                plane.apply_named_preset(preset)
+            }
+            ("controls.preset", Some(preset)) => plane.controls_preset(preset).map(|_| ()),
+            _ => return false,
+        };
+        if let Err(error) = result.and_then(|_| self.apply_control_plane(&plane, cx)) {
+            self.status = error;
+        }
+        true
+    }
+
     fn prune_mounted_component_state(&mut self) {
         if self.controls.components.is_empty() {
             self.mounted_values.borrow_mut().clear();
@@ -2565,6 +2627,7 @@ impl Editor {
                     handled = false;
                 }
             }
+            name if self.interface_command(name, &cmd.args, cx) => {}
             name if name.starts_with("workspace:") => match self.workspaces.get(&name[10..]) {
                 Some(r) => {
                     let r = r.clone();

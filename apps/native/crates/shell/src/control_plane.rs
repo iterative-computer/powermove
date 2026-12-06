@@ -558,6 +558,89 @@ pub struct TimelineChromeOverride {
         skip_serializing_if = "Option::is_none"
     )]
     pub magnetic_style: Option<bool>,
+    /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
+    /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
+    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
+    /// swatch change together: video+sequence, image+captions,
+    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
+    /// share gray.
+    #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
+    pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
+    /// The timeline's current-time readout size in points.
+    #[serde(default, alias = "timecodeSize", skip_serializing_if = "Option::is_none")]
+    pub timecode_size: Option<f64>,
+}
+
+/// Layer kinds a `clipColors` entry may name.
+pub const CLIP_COLOR_KINDS: [&str; 13] = [
+    "text", "shape", "video", "sequence", "image", "captions", "audio", "solid",
+    "adjustment", "effect", "shader", "extension", "precomp",
+];
+
+/// Parses a `#rrggbb` / `rrggbb` colour.
+pub fn parse_hex_colour(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// Validates a timeline `columns` value: `null` resets to Powermove's
+/// default switch set; an array names columns (aliases accepted). An
+/// unknown name is an error that lists the valid ones — never silently
+/// dropped, so an agent can't mistake a typo for a missing feature.
+pub fn timeline_columns(val: &Value) -> Result<Option<Vec<String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "timeline columns must be an array of column names or null".to_owned())?;
+    let mut cols: Vec<String> = Vec::new();
+    let mut unknown = Vec::new();
+    for item in arr {
+        match item.as_str().and_then(normalize_timeline_column) {
+            Some(s) if !cols.iter().any(|c| c == s) => cols.push(s.to_owned()),
+            Some(_) => {}
+            None => unknown.push(item.to_string()),
+        }
+    }
+    if unknown.is_empty() {
+        Ok(Some(cols))
+    } else {
+        Err(format!(
+            "Unknown timeline column {}. Valid columns: {} (aliases: mode→blendMode, 3d→threeD, mblur→motionBlur, eye→visibility). Effect (fx), track matte and other switches not listed can be added by forking the built-in timeline (fork_builtin_extension id \"timeline\").",
+            unknown.join(", "),
+            TIMELINE_COLUMNS.join(", ")
+        ))
+    }
+}
+
+/// Validates a `clipColors` value (`null` resets).
+pub fn clip_colors(
+    val: &Value,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let map = val
+        .as_object()
+        .ok_or_else(|| "clipColors must map layer kinds to \"#rrggbb\" colours".to_owned())?;
+    let mut out = std::collections::BTreeMap::new();
+    for (kind, colour) in map {
+        let kind_l = kind.to_ascii_lowercase();
+        if !CLIP_COLOR_KINDS.contains(&kind_l.as_str()) {
+            return Err(format!(
+                "Unknown clipColors kind {kind}. Valid kinds: {}.",
+                CLIP_COLOR_KINDS.join(", ")
+            ));
+        }
+        let text = colour.as_str().unwrap_or_default();
+        let rgb = parse_hex_colour(text)
+            .ok_or_else(|| format!("clipColors.{kind} must be \"#rrggbb\", got {colour}."))?;
+        out.insert(kind_l, format!("#{rgb:06x}"));
+    }
+    Ok(Some(out))
 }
 
 pub const TIMELINE_COLUMNS: [&str; 12] = [
@@ -651,20 +734,10 @@ impl TimelineChromeOverride {
         if let Some(b) = flag("showEmptyPrompt", "show_empty_prompt") {
             self.show_empty_prompt = Some(b);
         }
-        if let Some(val) = p.get("columns") {
-            if val.is_null() {
-                self.columns = None;
-            } else if let Some(arr) = val.as_array() {
-                let mut cols = Vec::new();
-                for item in arr {
-                    if let Some(s) = item.as_str().and_then(normalize_timeline_column)
-                        && !cols.iter().any(|c| c == s)
-                    {
-                        cols.push(s.to_owned());
-                    }
-                }
-                self.columns = Some(cols);
-            }
+        if let Some(val) = p.get("columns")
+            && let Ok(cols) = timeline_columns(val)
+        {
+            self.columns = cols;
         }
         if let Some(b) = flag("showColumnHeaders", "show_column_headers") {
             self.show_column_headers = Some(b);
@@ -691,6 +764,27 @@ impl TimelineChromeOverride {
         {
             self.magnetic_style = Some(b);
         }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors"))
+            && let Ok(colours) = clip_colors(val)
+        {
+            self.clip_colors = colours;
+        }
+        if let Some(n) = num("timecodeSize", "timecode_size", 9.0, 48.0) {
+            self.timecode_size = Some(n);
+        }
+    }
+
+    /// [`Self::apply_patch`] that refuses a patch with an invalid
+    /// `columns` or `clipColors` instead of quietly skipping that part.
+    pub fn apply_checked(&mut self, p: &Value) -> Result<(), String> {
+        if let Some(val) = p.get("columns") {
+            timeline_columns(val)?;
+        }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors")) {
+            clip_colors(val)?;
+        }
+        self.apply_patch(p);
+        Ok(())
     }
 
     pub fn to_camel_json(&self) -> Value {
@@ -717,6 +811,8 @@ impl TimelineChromeOverride {
             "showColumnHeaders": self.show_column_headers.unwrap_or(false),
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
+            "clipColors": self.clip_colors,
+            "timecodeSize": self.timecode_size,
         })
     }
 }
@@ -2908,5 +3004,42 @@ mod tests {
             tb.item_overrides["export"].tooltip.as_deref(),
             Some("Share")
         );
+    }
+}
+
+#[cfg(test)]
+mod timeline_chrome_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_columns_are_an_error_not_a_silent_drop() {
+        assert_eq!(
+            timeline_columns(&json!(["eye", "3d", "mode", "shy", "mblur", "label"])).unwrap(),
+            Some(
+                ["visibility", "threeD", "blendMode", "shy", "motionBlur", "label"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let err = timeline_columns(&json!(["label", "trkMat"])).unwrap_err();
+        assert!(err.contains("\"trkMat\"") && err.contains("motionBlur"), "{err}");
+        assert_eq!(timeline_columns(&Value::Null).unwrap(), None);
+
+        let mut tl = TimelineChromeOverride::default();
+        assert!(tl.apply_checked(&json!({"columns":["fx"], "rowHeight": 30})).is_err());
+        assert_eq!(tl, TimelineChromeOverride::default(), "a refused patch changes nothing");
+    }
+
+    #[test]
+    fn clip_colours_and_timecode_size_round_trip() {
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_checked(&json!({"clipColors":{"Text":"#A0A0FF","video":"2f6fb0"},"timecodeSize":22}))
+            .unwrap();
+        let out = tl.to_camel_json();
+        assert_eq!(out["clipColors"], json!({"text":"#a0a0ff","video":"#2f6fb0"}));
+        assert_eq!(out["timecodeSize"], json!(22.0));
+        assert!(tl.apply_checked(&json!({"clipColors":{"text":"blue"}})).is_err());
+        assert!(tl.apply_checked(&json!({"clipColors":{"bogus":"#ffffff"}})).is_err());
     }
 }

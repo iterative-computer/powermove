@@ -64,6 +64,9 @@ pub struct Tools {
     /// another writer landed between one of its writes and the next read.
     script_written: Option<u64>,
     script_interleaved: bool,
+    /// The session's interface revision when this turn began: interface
+    /// changes made by earlier turns are not this turn's to verify.
+    ui_turn_base: u64,
     /// Runs between an edit's write and its check (tests: a competing
     /// writer, a project closed mid-edit).
     #[cfg(test)]
@@ -185,6 +188,7 @@ impl Tools {
             script_baselines: BTreeMap::new(),
             script_written: None,
             script_interleaved: false,
+            ui_turn_base: 0,
             #[cfg(test)]
             after_write: None,
             #[cfg(test)]
@@ -1220,6 +1224,19 @@ impl Tools {
                 )),
             }
         }
+        // Interface work is checked in the real window, not by the model's
+        // say-so: a change after the last whole-window capture fails.
+        let ui = self.session.ui_verification();
+        if ui.revision > self.ui_turn_base && ui.unverified() {
+            failures.push(failure(
+                Failing::UiUnverified,
+                format!(
+                    "{} Changed since the last capture: {}.",
+                    pm_agents::ui_gate::UNVERIFIED,
+                    ui.pending.join(", ")
+                ),
+            ));
+        }
         failures
     }
 
@@ -1767,8 +1784,12 @@ impl pm_agents::aero::Session for Tools {
     fn failures(&mut self) -> Vec<Failure> {
         Tools::failures(self)
     }
+    fn ui_changed(&self) -> bool {
+        self.session.ui_verification().revision > self.ui_turn_base
+    }
     fn begin(&mut self) {
         self.own.clear();
+        self.ui_turn_base = self.session.ui_verification().revision;
     }
     fn finish(&mut self) -> std::result::Result<(), String> {
         Tools::finish(self).map_err(|e| e.to_string())

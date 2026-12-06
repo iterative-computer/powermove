@@ -16,6 +16,13 @@ pub(crate) struct Receipt {
     pub(crate) health_ids: Vec<String>,
     pub(crate) changes: std::collections::BTreeMap<String, String>,
     limits: Vec<String>,
+    /// Visible interface changes (control-plane ops, panel layouts,
+    /// published extensions) and the revision the run last verified with a
+    /// whole-window capture. Interface changes never touch the document, so
+    /// they are tracked apart from `changed` (which drives document Undo).
+    pub(crate) ui_revision: u64,
+    pub(crate) ui_verified: u64,
+    pub(crate) ui_ops: Vec<String>,
 }
 /// Rows preserve the extension/panel pair from live registrations; ids are
 /// never inferred from display names or change-set ids.
@@ -61,6 +68,21 @@ fn document_scope(project: &str) -> Option<&str> {
     (!matches!(project, "" | "builtin-application" | "powermove-global")).then_some(project)
 }
 impl Automation {
+    /// A provider session changed the visible interface (`what` = op/tool).
+    pub(crate) fn completion_ui_change(&mut self, run: &str, what: &str) {
+        if let Some(receipt) = self.completion_receipt_mut(run) {
+            receipt.ui_revision += 1;
+            if receipt.ui_ops.len() < 32 && !receipt.ui_ops.iter().any(|op| op == what) {
+                receipt.ui_ops.push(what.to_owned());
+            }
+        }
+    }
+    /// A provider session captured the whole window after its changes.
+    pub(crate) fn completion_ui_verified(&mut self, run: &str) {
+        if let Some(receipt) = self.completion_receipt_mut(run) {
+            receipt.ui_verified = receipt.ui_revision;
+        }
+    }
     pub(crate) fn completion_receipt_mut(&mut self, run: &str) -> Option<&mut Receipt> {
         let root = self
             .completion_owners
@@ -208,6 +230,9 @@ impl Automation {
                     health_ids: vec![],
                     changes: Default::default(),
                     limits: vec![],
+                    ui_revision: 0,
+                    ui_verified: 0,
+                    ui_ops: vec![],
                 },
             );
             return Ok(Value::Null);
@@ -281,7 +306,10 @@ impl Automation {
         }
         match operation {
             "verify" => {
-                let changed = receipt.changed || !receipt.extensions.is_empty();
+                let ui_changed = receipt.ui_revision > 0;
+                let ui_unverified = receipt.ui_revision > receipt.ui_verified;
+                let ui_ops = receipt.ui_ops.clone();
+                let changed = receipt.changed || !receipt.extensions.is_empty() || ui_changed;
                 let mut errors = receipt
                     .limits
                     .iter()
@@ -369,6 +397,43 @@ impl Automation {
                         }
                     }
                 }
+                // Interface work is verified against the real window, never
+                // composition frames: capture it so the review pass sees
+                // exactly what the person sees, and fail the check when the
+                // run itself never looked after its last interface change.
+                let mut window_capture = false;
+                if ui_changed {
+                    match &self.surfaces {
+                        Some(surface) => match surface.call(
+                            "capture_panel",
+                            document_scope(project),
+                            &json!({"panelId":"window"}),
+                        ) {
+                            Ok(content) => {
+                                for block in content.as_array().into_iter().flatten() {
+                                    if block["type"] == "image" && block["data"].is_string() {
+                                        window_capture = true;
+                                        images.insert(
+                                            0,
+                                            json!({"data":block["data"],"mimeType":block["mimeType"],"surface":"window"}),
+                                        );
+                                    }
+                                }
+                                if !window_capture {
+                                    errors.push(json!("Final window capture returned no image; the interface changes could not be verified."));
+                                }
+                            }
+                            Err(e) => errors.push(json!(format!("Final window capture: {e}"))),
+                        },
+                        None => errors.push(json!("Live window capture is unavailable; the interface changes could not be verified.")),
+                    }
+                    if ui_unverified {
+                        errors.push(json!(format!(
+                            "The run changed the interface ({}) and finished without capturing the whole window afterwards. The first attached image is the current window: compare every requested surface, control and layout against the original request, fix anything missing or wrong, then capture_panel({{panelId:\"window\"}}) again to confirm.",
+                            ui_ops.join(", ")
+                        )));
+                    }
+                }
                 if let Some(initial) = &view {
                     let latest = self.original_view(project)?;
                     if latest.document != initial.document {
@@ -381,12 +446,17 @@ impl Automation {
                     }
                 }
                 Ok(
-                    json!({"changed":changed,"revision":revision,"errors":errors,"images":images,"extensionChangeSets":receipt.extensions,"extensions":extension_results(&receipt.changes,&workspace_evidence)}),
+                    json!({"changed":changed,"revision":revision,"errors":errors,"images":images,"extensionChangeSets":receipt.extensions,"extensions":extension_results(&receipt.changes,&workspace_evidence),"interface":{"changed":ui_changed,"verifiedByRun":!ui_unverified,"operations":ui_ops,"windowCaptured":window_capture}}),
                 )
             }
             "undo" => {
                 if !receipt.limits.is_empty() {
                     return Err(Error::conflict(receipt.limits.join(" ")));
+                }
+                if !receipt.changed && receipt.extensions.is_empty() && receipt.ui_revision > 0 {
+                    return Err(Error::conflict(
+                        "Interface changes are not part of document recovery. Revert them with Window ▸ Workspace or Undo Extension Change.",
+                    ));
                 }
                 if receipt.unsafe_undo || receipt.expected != revision {
                     return Err(Error::conflict(

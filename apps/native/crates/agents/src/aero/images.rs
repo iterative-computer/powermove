@@ -77,6 +77,33 @@ pub fn is_view(tool: &str, input: &str) -> bool {
     tool == "look" && serde_json::from_str::<Value>(input).is_ok_and(|value| value["op"] == "view")
 }
 
+/// `look` ops that capture the real window or a whole surface. Their whole
+/// point is for the model to see the pixels, so they open by default
+/// (an explicit `args.view: false` still keeps them in the store): a
+/// handle-only window capture let models "verify" UI work without looking.
+const SURFACE_LOOKS: &[&str] = &[
+    "window", "editor", "toolbar", "home", "recents", "trash", "store", "panel",
+];
+
+/// [`wants_view`] with the per-tool default: surface captures open unless
+/// the model passed `args.view: false`.
+pub fn view_choice(tool: &str, input: &str) -> (bool, String) {
+    let explicit = serde_json::from_str::<Value>(input)
+        .ok()
+        .and_then(|value| value["args"].get("view").cloned());
+    let (view, input) = wants_view(input);
+    if explicit.is_some() {
+        return (view, input);
+    }
+    let surface = tool == "look"
+        && serde_json::from_str::<Value>(&input).is_ok_and(|value| {
+            value["op"]
+                .as_str()
+                .is_some_and(|op| SURFACE_LOOKS.contains(&op))
+        });
+    (surface, input)
+}
+
 /// Stores a call's images and names each in its text. Unless the model asked
 /// to see them (and the turn has room), the pixels stay in the store.
 pub fn file(
@@ -116,7 +143,7 @@ pub fn file(
     let note = if shown {
         "Opened here; when they leave the conversation, look view opens them again by handle."
     } else if view {
-        "Not attached: this turn already has the most images one turn holds. Work from those, or open these with look view in the next message."
+        "Not attached: this turn already holds the most images one turn can (older captures from this turn are still in front of you). Keep working: compare against the latest capture you have, and say in your reply which surfaces you could not re-check."
     } else {
         "Not attached. Call look view with the handles you need to see."
     };
@@ -167,7 +194,7 @@ pub fn view(scope: &Path, input: &str, budget: &mut Budget) -> Result<ToolResult
     }
     if !budget.take(result.images.len()) {
         return Err(format!(
-            "This turn already has the most images one turn holds ({TURN_IMAGES}). Work from those, or open these in the next message."
+            "This turn already has the most images one turn holds ({TURN_IMAGES}). Keep working from the captures already open, and say in your reply which surfaces you could not re-check."
         ));
     }
     result.text = format!(

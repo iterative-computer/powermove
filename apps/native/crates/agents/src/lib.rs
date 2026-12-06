@@ -35,6 +35,7 @@ pub mod runtime;
 pub mod skills;
 pub mod trace;
 pub mod transport;
+pub mod ui_gate;
 pub mod user_mcp;
 pub mod visual;
 pub mod workspace;

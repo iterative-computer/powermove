@@ -43,6 +43,12 @@ pub trait Session: Send {
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<ToolResult, String>;
     fn failures(&mut self) -> Vec<Failure>;
+    /// Whether this turn changed the visible interface (layout, chrome,
+    /// controls, theme, published extensions): the gate then holds the
+    /// reply to [`crate::ui_gate`].
+    fn ui_changed(&self) -> bool {
+        false
+    }
     fn finish(&mut self) -> Result<(), String>;
     /// The flag Stop sets: the session starts no new mutation once it is set.
     fn halt(&mut self, _flag: Arc<AtomicBool>) {}
@@ -83,6 +89,8 @@ pub enum Failing {
     PlanCheck,
     Drafts,
     Extension,
+    UiUnverified,
+    UiShortfall,
     Unchecked,
 }
 
@@ -95,6 +103,14 @@ impl Failing {
             Failing::PlanCheck => ("plan check", "plan checks"),
             Failing::Drafts => ("unpublished draft", "unpublished drafts"),
             Failing::Extension => ("extension that didn't load", "extensions that didn't load"),
+            Failing::UiUnverified => (
+                "interface change not checked in the window",
+                "interface changes not checked in the window",
+            ),
+            Failing::UiShortfall => (
+                "requested interface part still missing",
+                "requested interface parts still missing",
+            ),
             Failing::Unchecked => ("check that couldn't run", "checks that couldn't run"),
         };
         if count == 1 { one } else { many }
@@ -584,7 +600,8 @@ type WorkerAnswer = (
 
 enum Work {
     Tool(ToolLease),
-    Check,
+    /// The completion check, with the reply the turn is about to end on.
+    Check(String),
     Begin,
 }
 
@@ -989,15 +1006,22 @@ fn drive(
                     budget.reset();
                     continue;
                 }
-                Work::Check => {
-                    if checks_tx
-                        .send(if skip_gate {
-                            Vec::new()
-                        } else {
-                            session.failures()
-                        })
-                        .is_err()
-                    {
+                Work::Check(reply) => {
+                    let failures = if skip_gate {
+                        Vec::new()
+                    } else {
+                        let mut failures = session.failures();
+                        if session.ui_changed()
+                            && crate::ui_gate::shortfall(&reply).is_some()
+                        {
+                            failures.push(Failure {
+                                kind: Failing::UiShortfall,
+                                detail: crate::ui_gate::SHORTFALL.into(),
+                            });
+                        }
+                        failures
+                    };
+                    if checks_tx.send(failures).is_err() {
                         break;
                     }
                     continue;
@@ -1008,7 +1032,7 @@ fn drive(
             let (view, input) = if coding::is_coding_tool(name) {
                 (false, tool.input_json().to_owned())
             } else {
-                images::wants_view(tool.input_json())
+                images::view_choice(name, tool.input_json())
             };
             let input = input.as_str();
             let routed = if coding::is_coding_tool(name) {
@@ -1360,7 +1384,7 @@ fn drive(
                     } else {
                         stop_hook = Some(question);
                         tool_tx
-                            .send(Work::Check)
+                            .send(Work::Check(text.clone()))
                             .map_err(|_| "Aero's completion check worker stopped.")?;
                     }
                 }

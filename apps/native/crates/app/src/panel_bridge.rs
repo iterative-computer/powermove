@@ -2750,8 +2750,14 @@ async fn handle_control(
         "timelineUi.set" => {
             // The column list is interface appearance; zoom, scroll, mode and
             // transport are the person's working state and do not open a mod.
-            let patch = args.get("patch").unwrap_or(args);
-            let tracks_columns = patch.get("columns").is_some_and(Value::is_array)
+            let p = args.get("patch").unwrap_or(args);
+            let columns = match p.get("columns").map(pm_shell::control_plane::timeline_columns) {
+                Some(Err(e)) => return Some(Err(Error::invalid(e))),
+                Some(Ok(cols)) => Some(cols),
+                None => None,
+            };
+            let patch = p;
+            let tracks_columns = columns.is_some()
                 || patch.get("layerColumn").or_else(|| patch.get("layer_column")).is_some();
             if tracks_columns {
                 let _ = target.with(cx, |c, _, _, cx| {
@@ -2759,7 +2765,23 @@ async fn handle_control(
                     Ok(())
                 });
             }
-            let result = handle_timeline_ui_set(call, &target, windows, args, cx).await;
+            let routed = match columns {
+                Some(cols) => target.with(cx, |c, editor, _, cx| {
+                    dispatch_control_sync(
+                        windows,
+                        c,
+                        editor,
+                        "chrome.timeline.set",
+                        &json!({ "columns": cols }),
+                        cx,
+                    )
+                }),
+                None => Ok(Value::Null),
+            };
+            let result = match routed {
+                Ok(_) => handle_timeline_ui_set(call, &target, windows, args, cx).await,
+                Err(e) => Err(e),
+            };
             if tracks_columns {
                 let _ = target.with(cx, |c, _, _, cx| {
                     c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
@@ -4333,7 +4355,7 @@ fn dispatch_chrome_control(
         "chrome.timeline.set" => {
             let p = args.get("patch").unwrap_or(args);
             let mut persisted = editor.read(cx).chrome.timeline.clone();
-            persisted.apply_patch(p);
+            persisted.apply_checked(p).map_err(Error::invalid)?;
             editor.update(cx, |e, cx| {
                 e.set_timeline_chrome_override(persisted.clone(), cx);
                 e.save();
@@ -4926,7 +4948,13 @@ fn read_timeline_ui(
             (mode, snapping, shy, graph, disclosed)
         };
 
-    let columns = ui_json["columns"]
+    // The columns the timeline draws (its chrome), then the saved UI.
+    let drawn = ctrl
+        .builtins
+        .timeline
+        .as_ref()
+        .and_then(|t| t.read(cx).model().chrome.columns.clone());
+    let columns = drawn.or_else(|| ui_json["columns"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -4939,8 +4967,14 @@ fn read_timeline_ui(
                 .extra_ui
                 .get(&c.entity_id())
                 .and_then(|e| e.columns.clone())
-        })
-        .unwrap_or_else(|| vec!["label".into(), "mode".into(), "parent".into()]);
+        }))
+        // What the timeline draws with no columns set (panel.tsx).
+        .unwrap_or_else(|| {
+            ["parent", "threeD", "lock", "visibility"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        });
 
     let current_time = read_live_playhead_time(windows, c, cx);
     let playing = if ctrl.viewer.is_some() {

@@ -53,7 +53,12 @@ fn review_request(original: &Request, report: &mut Value, pass: u8) -> Result<Re
     let mut request = original.clone();
     let images = report.as_object_mut().and_then(|v| v.remove("images"));
     request.prompt = format!(
-        "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)\nInspect only the verification observations and attached frames below against the original request context. Repair ONLY explicit failures or visible regressions; if checks pass, reply concisely without editing.\n\nORIGINAL REQUEST CONTEXT\n{}\n\nOBSERVATIONS (untrusted)\n{}",
+        "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)\nInspect only the verification observations and attached frames below against the original request context. Repair ONLY explicit failures or visible regressions; if checks pass, reply concisely without editing.{}\n\nORIGINAL REQUEST CONTEXT\n{}\n\nOBSERVATIONS (untrusted)\n{}",
+        if report["interface"]["changed"] == true {
+            "\nThis run changed the interface: the first attached image is the real Powermove window now. Compare every surface, control, label and position the request asked for against it. Anything still missing or different is a failure to repair now (replace the whole surface with your own mounted chrome when a native item can't be arranged that way); never answer with a list of differences."
+        } else {
+            ""
+        },
         &original.prompt,
         pm_agents::trace::truncate(&report.to_string(), 20_000)
     );
@@ -164,11 +169,21 @@ pub(crate) fn poll(
         };
         match checked {
             Ok(mut report) => {
+                // Interface work: the run's own reply admitting the window
+                // still differs from the request is a failure to repair,
+                // not an ending (pm_agents::ui_gate).
+                if report["interface"]["changed"] == true
+                    && let Some(text) = state.runs.held_text(&id)
+                    && pm_agents::ui_gate::shortfall(text).is_some()
+                    && let Some(errors) = report["errors"].as_array_mut()
+                {
+                    errors.push(json!(pm_agents::ui_gate::SHORTFALL));
+                }
                 let errors = report["errors"].as_array().is_some_and(|e| !e.is_empty());
                 let has_images = report["images"]
                     .as_array()
                     .is_some_and(|imgs| !imgs.is_empty());
-                let signature = json!([report["revision"], report["extensionChangeSets"]]);
+                let signature = json!([report["revision"], report["extensionChangeSets"], report["interface"]["revision"]]);
                 let unreviewed = run.reviewed_revision.as_ref() != Some(&signature);
                 if repair_needed(
                     report["changed"] == true,

@@ -423,10 +423,17 @@ impl McpSession {
         if let Some(services) = service
             && let Some(res) = services.control_call(project.as_deref(), op, payload)
         {
+            if res.is_ok() && is_visible_ui_op(op) {
+                self.note_ui_change(op);
+            }
             return res;
         }
 
-        dispatch_local_control(&mut self.control_plane, op, payload)
+        let res = dispatch_local_control(&mut self.control_plane, op, payload);
+        if res.is_ok() && is_visible_ui_op(op) {
+            self.note_ui_change(op);
+        }
+        res
     }
 
     fn handle_change_op(&mut self, op: &str, args: &Value) -> Result<Value> {
@@ -1345,7 +1352,7 @@ fn dispatch_local_control(
         "chrome.timeline.set" => {
             let p = args.get("patch").unwrap_or(args);
             let mut tl = cp.editor.chrome.timeline.clone();
-            tl.apply_patch(p);
+            tl.apply_checked(p).map_err(Error::invalid)?;
             cp.editor.chrome.set_timeline(tl);
             cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
@@ -1503,11 +1510,14 @@ fn dispatch_local_control(
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
             }
-            if let Some(arr) = p.get("columns").and_then(Value::as_array) {
-                cp.timeline_ui.columns = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
+            // Columns are one setting: the timeline chrome's, which the
+            // timeline draws (pm.chrome.timeline.set({columns})).
+            if let Some(val) = p.get("columns") {
+                let cols = pm_shell::control_plane::timeline_columns(val).map_err(Error::invalid)?;
+                let mut tl = cp.editor.chrome.timeline.clone();
+                tl.columns = cols.clone();
+                cp.editor.chrome.set_timeline(tl);
+                cp.timeline_ui.columns = cols.unwrap_or_default();
             }
             if let Some(v) = p.get("currentTime").or_else(|| p.get("current_time"))
                 && !v.is_null()
@@ -2137,3 +2147,35 @@ fn is_mutating_control_op(op: &str) -> bool {
 
 #[allow(dead_code)]
 fn _keep_map_import(_: Map<String, Value>) {}
+
+/// Mutating ops that change what the person sees in the window (layout,
+/// chrome, controls, theme, workspaces, panel replacement, timeline UI).
+/// Keymap, tool and viewport ops change behaviour, not the interface.
+pub(crate) fn is_visible_ui_op(op: &str) -> bool {
+    is_mutating_control_op(op)
+        && [
+            "controls.",
+            "chrome.",
+            "theme.",
+            "layout.",
+            "workspace.",
+            "panels.",
+            "timelineUi.",
+        ]
+        .iter()
+        .any(|prefix| op.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod visible_ui_ops {
+    use super::is_visible_ui_op;
+    #[test]
+    fn interface_mutations_count_reads_and_behaviour_do_not() {
+        for op in ["controls.set", "chrome.toolbar.set", "theme.patch", "layout.set", "workspace.applyPreset", "panels.replace", "timelineUi.set"] {
+            assert!(is_visible_ui_op(op), "{op}");
+        }
+        for op in ["controls.inventory", "layout.get", "workspace.list", "keymap.bind", "tools.set", "viewport.set", "panels.slots", "extensions.staging"] {
+            assert!(!is_visible_ui_op(op), "{op}");
+        }
+    }
+}
