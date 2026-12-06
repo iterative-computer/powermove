@@ -133,7 +133,7 @@ fn capture_builtin_panels() {
                 if panel == "timeline" && std::env::var_os("PM_TIMELINE_CAPTURE_LABEL_MODE").is_some() {
                     let next = pm_model::json::parse(r#"{"chrome":{"timeline":{"clipColorMode":"label","columns":["label","visibility","solo","lock","shy","parent"]}}}"#).unwrap();
                     r.kernel.call(PROJECT, pm_kernel::Request::new(
-                        pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: false }
+                        pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }
                     )).wait().unwrap().unwrap();
                     for (_, ticket) in r.runtime.publish() { wait_export_publication(ticket.unwrap()); }
                 }
