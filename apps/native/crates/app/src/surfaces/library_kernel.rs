@@ -235,9 +235,6 @@ impl KernelLibrary {
                     ));
                 }
                 changed(self.shell(ShellCall::Trash(id.clone()))?)?;
-                // Its Home poster and last frame go with it; Put Back renders a
-                // new one at the project's next save or close.
-                crate::poster::forget_all(&self.profile, &id);
                 Ok(Outcome::Changed)
             }
             Command::PutBack(id) => {
@@ -271,8 +268,6 @@ impl KernelLibrary {
         }
         for entry in trash {
             let row = self.row(&store, entry.raw, true)?;
-            // Trashed by any route (Home, an agent): its poster and last frame go too.
-            crate::poster::forget_all(&self.profile, &row.id);
             rows.push(row);
         }
         Ok(Snapshot { rows, recents })
