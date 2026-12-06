@@ -1473,7 +1473,11 @@ function Welcome({
         {(n.extensionContext || !s.starters?.length
           ? suggestions(s.settings.access, n.extensionContext)
           : s.starters
-        ).map(
+        )
+          // A short panel shows the first two whole rather than slicing a
+          // third under the composer.
+          .slice(0, compact ? 2 : 3)
+          .map(
           ([label, prompt]) => (
             <button
               key={label}
@@ -4721,7 +4725,9 @@ export function AgentView({
               ? {
                   scrollAnchor: "start",
                   scrollToken: s.threadId,
-                  scrollCompactBelow: 120,
+                  // The whole welcome (heading, line, three suggestions)
+                  // needs about this much; below it, the compact welcome.
+                  scrollCompactBelow: 240,
                 }
               : { scrollAnchor: "end", scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}` }),
           }}

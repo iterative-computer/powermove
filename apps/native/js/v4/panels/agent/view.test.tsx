@@ -103,8 +103,10 @@ test("the empty thread starts at the top of the conversation above the pinned co
   expect(compactTitle.fontSize).toEqual({ token: "typography.title" });
   expect(compactTitle.lineHeight).toEqual({ token: "typography.dense_leading" });
   expect(byId(root, "agent-welcome").props.style.gap).toEqual({ token: "space.hair" });
-  expect(has(root, "Arrange my workspace")).toBe(true);
-  expect(byLabel(root, "Arrange my workspace").props.style.minHeight).toEqual({ token: "metrics.hit" });
+  // A short panel shows two whole suggestions, never a third sliced under
+  // the composer.
+  expect(has(root, "Arrange my workspace")).toBe(false);
+  expect(byLabel(root, "Shape the scene").props.style.minHeight).toEqual({ token: "metrics.hit" });
   await root.drive(scroll.id, "scroll", { value: { compact: false } });
   expect(byId(root, "agent-welcome-description")).toBeDefined();
   root.dispose();
