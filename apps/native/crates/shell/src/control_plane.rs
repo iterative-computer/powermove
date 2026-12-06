@@ -1339,6 +1339,28 @@ impl EditorControlPlane {
         Ok(())
     }
 
+    /// A page that already carries an interface of its own (a mash's page,
+    /// captured with `captureInterface`) takes the interface as it is now,
+    /// so a later change on that page (taller tracks, a key) is still there
+    /// when the person comes back to it. Built-in workspaces never change.
+    /// Answers whether the active page took it.
+    pub fn recapture_active_page(&mut self) -> bool {
+        let Some(mut record) = self.get_workspace(&self.active_workspace_id.clone()) else {
+            return false;
+        };
+        if record.get("builtin").and_then(Value::as_bool) == Some(true)
+            || record.get("interfaceMod").is_none_or(Value::is_null)
+        {
+            return false;
+        }
+        let before = record.clone();
+        if self.capture_interface(&mut record).is_err() || record == before {
+            return false;
+        }
+        self.upsert_record(record);
+        true
+    }
+
     /// Updates an existing workspace record's `name` or `layout` fields, and
     /// with `captureInterface: true` puts the interface as it is now on it
     /// (a mash's pages, made before the page bar that switches between
@@ -2211,6 +2233,29 @@ mod tests {
         let mut stock = EditorControlPlane::default();
         let plain = stock.create_workspace("Plain", None).unwrap();
         assert!(plain.get("interfaceMod").is_none());
+    }
+
+    /// A change on a page that carries its own interface stays with it; a
+    /// built-in or plain page is never rewritten.
+    #[test]
+    fn a_later_change_on_a_captured_page_stays_with_it() {
+        let mut plane = EditorControlPlane::default();
+        let page = plane.create_workspace("Edit page", None).unwrap();
+        let page = workspace::record_id(&page).unwrap().to_owned();
+        plane.activate_workspace(&page).unwrap();
+        assert!(!plane.recapture_active_page(), "a plain page has no interface to keep");
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "showColumnHeaders": true }));
+        plane.chrome.timeline = timeline;
+        plane.update_workspace(&page, &json!({ "captureInterface": true })).unwrap();
+        let mut taller = plane.chrome.timeline.clone();
+        taller.apply_patch(&json!({ "rowHeight": 48 }));
+        plane.chrome.timeline = taller.clone();
+        assert!(plane.recapture_active_page());
+        plane.activate_workspace("design").unwrap();
+        assert!(!plane.recapture_active_page(), "built-in");
+        plane.activate_workspace(&page).unwrap();
+        assert_eq!(plane.chrome.timeline, taller, "the taller tracks came back with the page");
     }
 
     /// A mash's pages, made before the look and the page bar that switches

@@ -2742,7 +2742,22 @@ async fn handle_control(
         }
         _ => {
             let res = target.with(cx, |c, editor, _, cx| {
-                dispatch_control_sync(windows, c, editor, op, args, cx)
+                let res = dispatch_control_sync(windows, c, editor, op, args, cx);
+                // A change to the look's parts on a page with its own
+                // interface stays with that page.
+                if res.is_ok()
+                    && mutating
+                    && ["chrome.", "controls.", "keymap.", "theme."]
+                        .iter()
+                        .any(|p| op.starts_with(p))
+                {
+                    let mut plane = editor_plane_with_controller(c, editor, cx);
+                    if plane.recapture_active_page() {
+                        let _ = editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx));
+                        sync_editor_to_controller(c, editor, cx);
+                    }
+                }
+                res
             });
             if res.is_ok() && mutating {
                 let _ = target.settled(cx, |_, _, _, _| Ok(()));
