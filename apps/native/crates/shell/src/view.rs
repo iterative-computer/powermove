@@ -990,7 +990,13 @@ impl Editor {
         {
             let mut synced_rec = workspace::write(&plane.layout, &rec);
             workspace::write_floating_panels(&mut synced_rec, &plane.chrome.floating_panels);
+            // This is a programmatic state transition. Keep earlier grouped
+            // history until the new history entry decides whether it diverged.
+            let undo = std::mem::take(&mut self.panel_undo);
+            let redo = std::mem::take(&mut self.panel_redo);
             self.activate_record(synced_rec);
+            self.panel_undo = undo;
+            self.panel_redo = redo;
         }
 
         self.slides.armed = true;

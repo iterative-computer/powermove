@@ -5940,6 +5940,9 @@ fn live_interface_owners(ctrl: &Controller) -> std::collections::BTreeSet<String
             }
         }
         owners.extend(runtime.timeline_chrome_owners());
+        // A declared chrome source is an interface contribution even when it
+        // publishes no dock panel or classic toolbar item.
+        owners.extend(runtime.interface_sources().into_values());
     }
     owners
 }
@@ -6086,6 +6089,7 @@ fn legacy_stock_state(
     plane.workspaces = current.plane.workspaces.clone();
     plane.workspaces.retain(|r| pm_shell::workspace::record_id(r) != Some(pm_shell::workspace::FALLBACK));
     plane.workspaces.insert(0, record.clone());
+    plane.default_workspace_id = Some(pm_shell::workspace::FALLBACK.into());
     plane.workspace_trash = current.plane.workspace_trash.clone();
     plane.workspace_trash.retain(|id| id != pm_shell::workspace::FALLBACK);
     let mut clean = app.clone();
@@ -6769,7 +6773,7 @@ mod interface_mod_revert_tests {
         assert!(before.changes_since(&before).is_empty());
         assert!(pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["timeline"]})));
         assert!(pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["toolbar"]})));
-        for panel in ["timeline", "viewer", "toolbar"] {
+        for panel in ["timeline", "viewer", "toolbar", "status-bar", "panel-header"] {
             assert!(legacy_fork_manifest(&json!({"replaces":[panel]})));
         }
         assert!(!legacy_fork_manifest(&json!({"contributes":["themes"]})));
@@ -6821,6 +6825,17 @@ mod interface_mod_revert_tests {
         modified_plane.apply_keymap_preset("premiere-pro").unwrap();
         modified_plane.chrome.status_bar.visible = Some(false);
         modified_plane.chrome.timeline.row_height = Some(40.0);
+        modified_plane.chrome.toolbar.apply_patch(&json!({
+            "home":{"visible":false,"icon":"star"},
+            "projectTitle":{"showSubtitle":false},
+            "projectMenu":{"recent":false,"items":[{"builtin":"projectSettings"}]},
+            "settings":{"glass":false}
+        })).unwrap();
+        modified_plane.chrome.panel_headers.insert("timeline".into(),
+            pm_shell::control_plane::PanelHeaderOverride { title: Some("Custom".into()), ..Default::default() });
+        modified_plane.chrome.timeline.apply_checked(&json!({
+            "clipColors":{"text":"#123456"}, "clipColorMode":"label", "timecodeSize":24
+        })).unwrap();
         let modified_app = InterfaceAppState {
             keymap_setting: Some(pm_shell::keymap::to_value(&modified_plane.keymap)),
             panel_replacements: BTreeMap::from([("timeline".into(), "custom-timeline".into())]),
@@ -6833,10 +6848,10 @@ mod interface_mod_revert_tests {
             workspace_settings: BTreeMap::from([("workspace".into(),Some(json!("after-effects")))]),
             layer_column: Some(600.),
             columns: Some(vec!["solo".into()]),
-            legacy_interfaces: ["timeline-fork","look"].map(str::to_owned).into(),
+            legacy_interfaces: ["timeline-fork","look","toolbar-fork","status-bar-fork","panel-header-fork"].map(str::to_owned).into(),
             registered_extension_panels: ["anchor-point", "timeline"].map(str::to_owned).into(),
-            enabled_extensions: ["old-viewer","effect","timeline-fork","look"].map(str::to_owned).into(),
-            interface_extensions: ["old-viewer","timeline-fork","look"].map(str::to_owned).into(),
+            enabled_extensions: ["old-viewer","effect","timeline-fork","look","toolbar-fork","status-bar-fork","panel-header-fork"].map(str::to_owned).into(),
+            interface_extensions: ["old-viewer","timeline-fork","look","toolbar-fork","status-bar-fork","panel-header-fork"].map(str::to_owned).into(),
             ..Default::default()
         };
         let current = InterfaceBaseline::new(modified_plane.clone(), json!(modified_app), Some("Test Studio".into()));
@@ -6845,11 +6860,18 @@ mod interface_mod_revert_tests {
         );
         assert_eq!(target, baseline);
         assert_eq!(target_app, baseline_app);
-        assert_eq!(ids, vec!["look","timeline-fork"]);
+        assert_eq!(target.plane.chrome.toolbar, stock_plane.chrome.toolbar);
+        assert_eq!(target.plane.chrome.panel_headers, stock_plane.chrome.panel_headers);
+        assert_eq!(target.plane.chrome.timeline, stock_plane.chrome.timeline);
+        assert_eq!(target.plane.chrome.status_bar, stock_plane.chrome.status_bar);
+        assert_eq!(ids, vec!["look","panel-header-fork","status-bar-fork","timeline-fork","toolbar-fork"]);
         let saved_state: InterfaceBaseline = serde_json::from_value(saved["state"].clone()).unwrap();
         let saved_app: InterfaceAppState = serde_json::from_value(saved_state.app.clone()).unwrap();
         assert_eq!(saved_state, current);
         assert_eq!(saved_app, modified_app);
+        assert_eq!(saved_state.plane.chrome.toolbar, modified_plane.chrome.toolbar);
+        assert_eq!(saved_state.plane.chrome.panel_headers, modified_plane.chrome.panel_headers);
+        assert_eq!(saved_state.plane.chrome.timeline, modified_plane.chrome.timeline);
 
         let ops = modified_app.enabled_extensions.iter().map(|id| {
             StateOp::Extension(pm_kernel::state::ExtensionEntry {
@@ -6864,7 +6886,7 @@ mod interface_mod_revert_tests {
         assert_eq!(state.settings.get("keymap").map(model_to_json), baseline_app.keymap_setting);
         assert_eq!(state.settings.get(crate::looks::ACTIVE).map(model_to_json), baseline_app.active_look);
         assert_eq!(state.settings.get(crate::looks::REQUESTS).map(model_to_json), baseline_app.look_requests);
-        for id in ["look","timeline-fork"] { assert!(!state.extensions[id].enabled); }
+        for id in ["look","timeline-fork","toolbar-fork","status-bar-fork","panel-header-fork"] { assert!(!state.extensions[id].enabled); }
         for id in ["old-viewer","effect"] { assert!(state.extensions[id].enabled); }
         let tx = interface_restore_transaction(&state, &saved_app, &target_app, &ids, true).unwrap();
         kernel.state_transaction(tx).wait().unwrap().unwrap();
@@ -6872,7 +6894,7 @@ mod interface_mod_revert_tests {
         assert_eq!(state.settings.get("keymap").map(model_to_json), modified_app.keymap_setting);
         assert_eq!(state.settings.get(crate::looks::ACTIVE).map(model_to_json), modified_app.active_look);
         assert_eq!(state.settings.get(crate::looks::REQUESTS).map(model_to_json), modified_app.look_requests);
-        for id in ["look","timeline-fork","old-viewer","effect"] { assert!(state.extensions[id].enabled); }
+        for id in ["look","timeline-fork","old-viewer","effect","toolbar-fork","status-bar-fork","panel-header-fork"] { assert!(state.extensions[id].enabled); }
 
         let (legacy, legacy_app, ids, _) = suspend_interface_state(&current, &modified_app, None, &json!({}));
         assert_eq!(legacy.plane.theme, stock_plane.theme);
@@ -6893,7 +6915,7 @@ mod interface_mod_revert_tests {
         assert!(legacy_app.columns.is_none() && legacy_app.layer_column.is_none());
         assert_eq!(legacy_app.keymap_setting, None);
         assert_eq!(legacy_app.active_look, Some(json!("default")));
-        assert_eq!(ids, vec!["look", "timeline-fork"]);
+        assert_eq!(ids, vec!["look", "panel-header-fork", "status-bar-fork", "timeline-fork", "toolbar-fork"]);
         assert!(legacy_changes(&legacy_app, true).is_empty());
         assert!(legacy_changes(&modified_app, true).iter().any(|s| s == "layout"));
         assert!(legacy_changes(&modified_app, true).iter().any(|s| s == "extensions / forks"));
@@ -6901,7 +6923,7 @@ mod interface_mod_revert_tests {
         kernel.state_transaction(tx).wait().unwrap().unwrap();
         assert!(kernel.state().settings.get("keymap").is_none());
         assert_eq!(kernel.state().settings.get("workspace").map(model_to_json), Some(json!("design")));
-        for id in ["look","timeline-fork"] { assert!(!kernel.state().extensions[id].enabled); }
+        for id in ["look","timeline-fork","toolbar-fork","status-bar-fork","panel-header-fork"] { assert!(!kernel.state().extensions[id].enabled); }
         for id in ["old-viewer","effect"] { assert!(kernel.state().extensions[id].enabled); }
         actor.shutdown();
     }

@@ -140,7 +140,15 @@ pub struct TimelineChromeState {
     pub show_headers: bool,
     #[serde(default)]
     pub magnetic_style: bool,
+    #[serde(default)]
+    pub clip_colors: Option<BTreeMap<String, String>>,
+    #[serde(default = "default_clip_color_mode")]
+    pub clip_color_mode: String,
+    #[serde(default)]
+    pub timecode_size: Option<f64>,
 }
+
+fn default_clip_color_mode() -> String { "type".into() }
 
 fn default_true_bool() -> bool {
     true
@@ -205,6 +213,9 @@ impl TimelineChromeState {
         if let Some(b) = tl.magnetic_style {
             s.magnetic_style = b;
         }
+        s.clip_colors = tl.clip_colors.clone();
+        s.clip_color_mode = tl.clip_color_mode.clone().unwrap_or_else(default_clip_color_mode);
+        s.timecode_size = tl.timecode_size;
         s
     }
 }
@@ -229,6 +240,9 @@ impl Default for TimelineChromeState {
             show_column_headers: false,
             show_headers: true,
             magnetic_style: false,
+            clip_colors: None,
+            clip_color_mode: default_clip_color_mode(),
+            timecode_size: None,
         }
     }
 }
@@ -1563,6 +1577,7 @@ fn dispatch_local_control(
                 let mut tl = cp.editor.chrome.timeline.clone();
                 tl.columns = cols.clone();
                 cp.editor.chrome.set_timeline(tl);
+                cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
                 cp.timeline_ui.columns = cols.unwrap_or_default();
             }
             if let Some(v) = p.get("currentTime").or_else(|| p.get("current_time"))
@@ -2216,7 +2231,19 @@ pub(crate) fn is_visible_ui_op(op: &str) -> bool {
 
 #[cfg(test)]
 mod visible_ui_ops {
-    use super::is_visible_ui_op;
+    use super::{is_visible_ui_op, TimelineChromeState};
+    #[test]
+    fn timeline_chrome_state_reads_new_styles_and_existing_magnetic_fields() {
+        let mut tl = pm_shell::control_plane::TimelineChromeOverride::default();
+        tl.apply_checked(&serde_json::json!({
+            "clipColors":{"text":"#123456"}, "clipColorMode":"label",
+            "timecodeSize":24, "showHeaders":false, "magneticStyle":true
+        })).unwrap();
+        let state = serde_json::to_value(TimelineChromeState::from_override(&tl)).unwrap();
+        for key in ["clipColors", "clipColorMode", "timecodeSize", "showHeaders", "magneticStyle", "gutterWidth"] {
+            assert_eq!(state[key], tl.to_camel_json()[key], "{key}");
+        }
+    }
     #[test]
     fn interface_mutations_count_reads_and_behaviour_do_not() {
         for op in ["controls.set", "chrome.toolbar.set", "theme.patch", "layout.set", "workspace.applyPreset", "panels.replace", "timelineUi.set"] {

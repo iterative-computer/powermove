@@ -81,6 +81,7 @@ impl InterfaceBaseline {
             || before.chrome.floating_panels != plane.chrome.floating_panels
             || before.active_workspace_id != plane.active_workspace_id
             || before.workspaces != plane.workspaces || before.workspace_trash != plane.workspace_trash
+            || before.default_workspace_id != plane.default_workspace_id
         {
             parts.push("layout");
         }
@@ -910,6 +911,25 @@ mod tests {
         assert!(before.shell_changes(&modified).contains(&"panel headers"));
         assert!(before.shell_changes(&modified).contains(&"timeline"));
         assert!(before.shell_changes(&stock).is_empty());
+    }
+
+    #[test]
+    fn interface_baseline_tracks_new_title_chrome_without_other_changes() {
+        let stock = EditorControlPlane::default();
+        let before = InterfaceBaseline::new(stock.clone(), Value::Null, None);
+        let mut edited = stock.clone();
+        edited.chrome.toolbar.apply_patch(&json!({
+            "home":{"visible":false,"icon":"star"},
+            "projectTitle":{"visible":false},
+            "projectMenu":{"recentCount":2},
+            "settings":{"glass":false}
+        })).unwrap();
+        assert_eq!(before.shell_changes(&edited), vec!["toolbar"]);
+        let saved = InterfaceBaseline::new(edited, Value::Null, None);
+        let roundtrip: InterfaceBaseline = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert_eq!(roundtrip, saved);
+        assert_eq!(roundtrip.plane.chrome.toolbar.to_camel_json()["settings"]["glass"], false);
+        assert!(before.plane.chrome.toolbar.is_empty());
     }
 
     #[test]
