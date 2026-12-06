@@ -636,7 +636,7 @@ declare namespace pm {
 
   // #topic panels
   namespace panels {
-    /** The dock layout with registered panel ids. */
+    /** The dock layout with registered panel ids, and `fit`: how it fits the window as last drawn (each shown panel's size; `problems` naming panels too small to work in, tab titles cut short and tab strips that scroll; `otherPages`, the problems of every other page made here, laid out without showing it). */
     function layout(): Promise<JsonObject>;
     function setLayout(args: ToolArgs["set_panel_layout"]): Promise<JsonObject>;
     function open(args: ToolArgs["open_panel"]): Promise<JsonObject>;
@@ -668,7 +668,7 @@ declare namespace pm {
   namespace ui {
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
-    /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
+    /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
     function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */

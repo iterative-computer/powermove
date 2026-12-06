@@ -147,6 +147,11 @@ pub struct Editor {
     dismissed_panels: BTreeSet<String>,
     /// Docking area of the last render, in window points.
     dock_bounds: Rect,
+    /// What the last render could not fit: tab titles drawn cut short
+    /// (panel id, title as drawn) and tab strips that scroll (their ids).
+    /// `layout_check` reads it.
+    fit_clipped: Vec<(String, String)>,
+    fit_scrolling: Vec<Vec<String>>,
     gesture: Option<Gesture>,
     cancelled_press: bool,
     panel_undo: Vec<(Layout, Layout)>,
@@ -338,6 +343,8 @@ impl Editor {
             pending_restores: Vec::new(),
             dismissed_panels: workspace::dismissed_panels(&record),
             dock_bounds: Rect::default(),
+            fit_clipped: vec![],
+            fit_scrolling: vec![],
             gesture: None,
             cancelled_press: false,
             panel_undo: Vec::new(),
@@ -3392,6 +3399,57 @@ impl Editor {
         }
         serde_json::json!({"workspace":workspace,"docks":docks})
     }
+    /// How the last drawn layout fits the window, for an agent checking
+    /// its own interface: every shown panel's size, the ones too small to
+    /// work in, tab titles cut short, tab strips that scroll, and the
+    /// timeline's rows when its height leaves them cramped. `problems` is
+    /// empty when nothing needs fixing.
+    pub fn layout_check(&self, cx: &App) -> serde_json::Value {
+        let panels = self.panels(cx);
+        let (shown, mut problems) = panel_fit(&self.layout, &self.geometry, &panels);
+        for (id, label) in &self.fit_clipped {
+            problems.push(format!(
+                "the {} tab is drawn cut short (\"{label}\"): widen its group or move a tab out",
+                panels.title(id)
+            ));
+        }
+        for tabs in &self.fit_scrolling {
+            let titles: Vec<_> = tabs.iter().map(|t| panels.title(t)).collect();
+            problems.push(format!(
+                "the tabs {} do not fit their header and scroll: split them into two groups or widen it",
+                titles.join(", ")
+            ));
+        }
+        // Every other page made here, laid out in this window's docking
+        // area without showing it (tab titles are measured only as drawn).
+        let active = workspace::record_id(&self.record);
+        let pages: Vec<_> = self
+            .workspaces
+            .offered()
+            .into_iter()
+            .filter(|r| !workspace::is_builtin(r) && workspace::record_id(r) != active)
+            .map(|r| {
+                let layout = workspace::layout(r);
+                let geometry = layout.visible_geometry(
+                    self.dock_bounds,
+                    &self.tokens,
+                    &self.dock_natural_heights,
+                    &self.absent,
+                    None,
+                );
+                let (_, problems) = panel_fit(&layout, &geometry, &panels);
+                serde_json::json!({"id": workspace::record_id(r), "name": workspace::record_name(r),
+                    "problems": problems})
+            })
+            .collect();
+        let b = self.dock_bounds;
+        serde_json::json!({
+            "docks": {"w": b.w.round(), "h": b.h.round()},
+            "panels": shown,
+            "problems": problems,
+            "otherPages": pages,
+        })
+    }
     pub fn reserve_agent_panel(
         &mut self,
         id: &str,
@@ -3633,6 +3691,40 @@ fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
 /// Width of a header title at `size` in the medium weight, as the tab strip draws it.
 fn title_width(text: &str, size: f32, window: &Window) -> f32 {
     measure_tab_text(text, size, FontWeight::MEDIUM, window)
+}
+
+/// Every shown panel's size in `geometry` and the ones too small to work in.
+fn panel_fit(
+    layout: &Layout,
+    geometry: &Geometry,
+    panels: &crate::layout::Panels,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut shown = vec![];
+    let mut problems = vec![];
+    for p in &geometry.panels {
+        let Some(group) = layout.docks.get(p.dock).and_then(|d| d.groups.get(p.group)) else {
+            continue;
+        };
+        let id = group.active().to_string();
+        let (w, h) = (p.rect.w.round(), p.rect.h.round());
+        shown.push(serde_json::json!({"id": id, "title": panels.title(&id),
+            "tabs": group.tabs, "w": w, "h": h, "collapsed": group.collapsed}));
+        if group.collapsed {
+            continue;
+        }
+        let (min_w, min_h) = match id.as_str() {
+            "viewer" => (360., 220.),
+            "timeline" => (480., 150.),
+            _ => (200., 120.),
+        };
+        if w < min_w || h < min_h {
+            problems.push(format!(
+                "{} is {w}×{h} pt, too small to work in (needs at least {min_w}×{min_h}): give its dock more room or move it",
+                panels.title(&id)
+            ));
+        }
+    }
+    (shown, problems)
 }
 
 fn measure_tab_text(text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
@@ -5180,6 +5272,8 @@ impl Editor {
         };
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
+        let mut fit_clipped: Vec<(String, String)> = vec![];
+        let mut fit_scrolling: Vec<Vec<String>> = vec![];
         #[cfg(test)]
         self.rendered_tab_labels.clear();
         for p in ordered {
@@ -5611,6 +5705,9 @@ impl Editor {
                 };
                 let track = group.tab_track(viewport - gaps, &widths);
                 let scrolling = multi && track.scroll > 0.;
+                if scrolling {
+                    fit_scrolling.push(tabs.iter().map(|t| t.to_string()).collect());
+                }
                 let content = track.widths.iter().sum::<f32>() + gaps;
                 let limit = (content - viewport).max(0.);
                 let tab_key = tabs[0].clone();
@@ -5675,6 +5772,9 @@ impl Editor {
                     // Every title starts the tab's padding in: a title never moves.
                     let inset = if multi { TAB_PADDING } else { 0. };
                     let truncated = label.as_str() != tab_title(tab);
+                    if truncated {
+                        fit_clipped.push((tab.to_string(), label.clone()));
+                    }
                     let tab_left = span_x;
                     let span_width = if multi { drawn } else { *label_width };
                     spans.push((ti, span_x, span_x + span_width));
@@ -6636,6 +6736,8 @@ impl Editor {
             .borrow_mut()
             .retain(|id, _| self.layout.find(id).is_some());
         self.geometry.tabs = tab_spans;
+        self.fit_clipped = fit_clipped;
+        self.fit_scrolling = fit_scrolling;
         if !dragging && self.tab_slides.end() {
             w.request_animation_frame();
         }
@@ -7865,6 +7967,44 @@ mod keyboard_tests {
             Arc::new(()),
             || None,
         )
+    }
+
+    /// An agent reshaping the interface reads how its layout fits: a
+    /// squeezed column of five tabs is named as too small and as tabs that
+    /// do not fit, and a roomy layout reports nothing.
+    #[gpui::test]
+    fn the_layout_check_names_squeezed_panels_and_crowded_tabs(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor =
+                Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            editor.layout = Layout::preset("design");
+            editor
+        });
+        cx.run_until_parked();
+        let roomy = view.read_with(cx, |v, cx| v.layout_check(cx));
+        assert_eq!(roomy["problems"], serde_json::json!([]), "{roomy}");
+        assert!(roomy["panels"].as_array().is_some_and(|p| p.len() >= 3), "{roomy}");
+        view.update(cx, |v, cx| {
+            let right = v.layout.docks.iter_mut().find(|dock| dock.id == "right").unwrap();
+            right.size = Some(150.);
+            right.groups[0] = layout::Group {
+                tabs: ["inspector", "effects", "easing", "captions", "transcript"]
+                    .map(str::to_owned)
+                    .into(),
+                active: 0,
+                size: None,
+                collapsed: false,
+            };
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let squeezed = view.read_with(cx, |v, cx| v.layout_check(cx));
+        let problems: Vec<String> = serde_json::from_value(squeezed["problems"].clone()).unwrap();
+        assert!(problems.iter().any(|p| p.contains("too small")), "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("do not fit") || p.contains("cut short")),
+            "{problems:?}"
+        );
     }
 
     /// The owner closed the Colour panel from its menu and the next pointer

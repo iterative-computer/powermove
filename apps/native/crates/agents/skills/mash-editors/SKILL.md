@@ -29,6 +29,6 @@ Change what is where and how it works, radically; never how it looks. Powermove'
 
 **Interface only:** never touch layers, media or compositions.
 
-**Check behaviour without flipping pages:** read each page back with `pm.workspace.get(id)`, and read back `pm.workspace.get()`, `pm.controls.get("chrome.bottomBar")`, `pm.keymap.get()`, `pm.timelineUi.get()` and the toolbar; capture `"window"` once before and once after.
+**Check behaviour without flipping pages:** read each page back with `pm.workspace.get(id)`, and read back `pm.workspace.get()`, `pm.controls.get("chrome.bottomBar")`, `pm.keymap.get()`, `pm.timelineUi.get()` and the toolbar; capture `"window"` once before and once after. Then read `(await pm.ui.read("workspace")).fit`: its `problems` (this page) and each `otherPages[].problems` name squeezed panels, cut-short tabs and crowded headers. Fix every one and read again until all are empty; look at the after capture for cut-off labels too.
 
 **Reply plainly:** what moved, what works differently, the keys and buttons to try first, how to undo it (Settings › Mods & Extensions).

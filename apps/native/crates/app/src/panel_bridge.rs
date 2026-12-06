@@ -1522,6 +1522,7 @@ fn bounds(rect: layout::Rect) -> Value {
 fn live_layout(editor: &Entity<Editor>, cx: &App) -> Value {
     let editor = editor.read(cx);
     let mut digest = editor.layout_digest(cx);
+    digest["fit"] = editor.layout_check(cx);
     let panels = editor.panels(cx);
     digest["registeredPanels"] = json!(
         panels
