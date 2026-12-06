@@ -103,7 +103,9 @@ impl StageWindow {
             card.update(cx, |c, cx| c.set_frame(frame, cx));
             return;
         }
-        let tokens = card.read(cx).tokens.clone();
+        // The theme without a section's accent: the violet stays inside
+        // "Your interface".
+        let tokens = card.read(cx).base_tokens();
         let on_action = self.on_action.clone();
         let next = cx.new(|cx| {
             let mut c = WelcomeView::new(tokens, frame, on_action, cx);

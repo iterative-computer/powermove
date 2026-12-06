@@ -121,10 +121,6 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     // Begin is enabled from the first frame, and skips the animation.
     assert_eq!(welcome.default_action(), Some("begin"));
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("choose:tracks");
-    assert_eq!(flow.frame().chosen.as_deref(), Some("tracks"));
-    flow.action("continue");
     // The Powermove account, before the agents: an email first, Continue
     // waiting for one that could be an address, and Not now.
     let account = flow.frame();
@@ -148,8 +144,8 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     flow.action("back");
     titled(&flow.frame(), "Create your account");
     flow.action("back");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("continue");
+    titled(&flow.frame(), "Welcome to Powermove");
+    flow.action("begin");
     flow.action("not_now");
     flow.action("choose:claude");
     flow.action("continue");
@@ -162,7 +158,7 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert_eq!(choices["timelineMode"], "tracks");
+    assert_eq!(choices["timelineMode"], "layers");
     assert_eq!(choices["agent"]["provider"], "claude");
     assert_eq!(choices["workspaceImport"], serde_json::Value::Null);
     // Nothing is saved until the end: a closed window runs onboarding again.
@@ -271,8 +267,6 @@ fn an_existing_user_gets_the_copy_then_the_intro_and_every_step_then_home() {
     assert!(welcome.animate);
     titled(&welcome, "Welcome to Powermove");
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("continue");
     titled(&flow.frame(), "Create your account");
     flow.action("not_now");
     titled(&flow.frame(), "Choose your agent");
@@ -302,7 +296,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     assert!(start(&mut flow).is_empty());
     titled(&flow.frame(), "Welcome to Powermove");
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
+    titled(&flow.frame(), "Create your account");
     // Quit here. The copy is done and the original app's marker came
     // across; the next launch still leads to the steps.
     drop(flow);
@@ -1380,13 +1374,12 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
     assert_eq!(frame.default_action(), Some("open_native"));
 }
 
-/// A flow on the account step (Welcome, then the timeline's Continue).
+/// A flow on the account step (the Welcome's Begin).
 fn on_account() -> (tempfile::TempDir, Flow) {
     let (temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
     flow.action("begin");
-    flow.action("continue");
     titled(&flow.frame(), "Create your account");
     (temp, flow)
 }
@@ -1623,7 +1616,7 @@ fn change_and_escape_go_back_to_the_email_as_typed() {
     titled(&flow.frame(), "Create your account");
     // From the email, Back leaves the step.
     flow.action("back");
-    titled(&flow.frame(), "Choose your timeline");
+    titled(&flow.frame(), "Welcome to Powermove");
 }
 #[test]
 fn chosen_speech_models_download_in_the_order_asked() {
@@ -1868,7 +1861,7 @@ fn back_from_the_browser_cancels_google() {
         titled(&flow.frame(), "Create your account");
         // Back again leaves the step, as ever.
         flow.action("back");
-        titled(&flow.frame(), "Choose your timeline");
+        titled(&flow.frame(), "Welcome to Powermove");
     }
     let (_temp, mut flow) = on_account();
     flow.action("google");
@@ -2179,6 +2172,14 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     flow.action("choose:pro");
     assert_eq!(flow.frame().chosen.as_deref(), Some("pro"));
     flow.action("continue");
+    // Editing for a living: how they want to work, before their editor.
+    titled(&flow.frame(), "How do you want to work?");
+    assert_eq!(flow.frame().default_action(), None, "Continue waits for an answer");
+    flow.action("back");
+    titled(&flow.frame(), "How much have you edited?");
+    flow.action("continue");
+    flow.action("choose:both");
+    flow.action("continue");
     let frame = flow.frame();
     titled(&frame, "Switching from?");
     assert!(!frame.multi && frame.chosen.is_none(), "one editor");
@@ -2199,7 +2200,7 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     assert_eq!(request.model, "Opus 5.5");
     assert_eq!(request.effort.as_deref(), Some("High"));
     assert_eq!(request.efforts.len(), 5, "Claude's five levels");
-    assert!(request.text.is_empty(), "the composer starts empty");
+    assert!(request.text.starts_with("I make "), "the composer holds the prompt");
     assert!(request.sent.is_none());
     // Claude isn't signed in: the primary connects it first, and Send
     // (the composer's square) sends nothing yet.
@@ -2219,14 +2220,14 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     flow.action("choose:claude:claude-sonnet-5-5");
     flow.action("effort:max");
     assert_eq!(flow.frame().request.unwrap().effort.as_deref(), Some("Max"));
-    // A chip writes its words into the composer.
+    // A chip names that strength in the prompt.
     flow.action("chip:davinci-resolve:0");
-    assert_eq!(flow.frame().request.unwrap().text, "Resolve’s page bar");
+    assert!(flow.frame().request.unwrap().text.contains("DaVinci Resolve (page bar)"));
     flow.action("field:request:Resolve’s page bar. I live on P, S, R, T.");
     let frame = flow.frame();
     assert_eq!(frame.request.as_ref().unwrap().model, "Sonnet 5.5");
     assert!(frame.request.as_ref().unwrap().can_send);
-    assert_eq!(frame.default_action(), None, "the composer's Send sends");
+    assert_eq!(frame.default_action(), Some("send"), "a prompt to send: Send");
     // Send: the plan shows beside the check, Continue Setup moves on.
     flow.action("send");
     let frame = flow.frame();
@@ -2279,13 +2280,12 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
             "editors": ["davinci-resolve"],
             "purposes": ["youtube", "short-form"],
             "level": "pro",
+            "control": "both",
             "strengths": ["davinci-resolve:0"],
             "provider": "claude",
             "model": "claude-sonnet-5-5",
             "effort": "max",
-            "prompt": "I make YouTube videos and short-form social. Editing is my job. I’m \
-                       switching from DaVinci Resolve (page bar). Fit Powermove’s interface \
-                       to how I work.\n\nResolve’s page bar. I live on P, S, R, T.",
+            "prompt": "Resolve’s page bar. I live on P, S, R, T.",
         })
     );
 }
@@ -2304,7 +2304,9 @@ fn a_skipped_mash_is_not_sent_and_back_passes_it() {
     flow.action("continue");
     flow.action("choose:regular");
     flow.action("continue");
-    flow.action("choose:blender");
+    flow.action("choose:control");
+    flow.action("continue");
+    flow.action("choose:capcut");
     flow.action("continue");
     titled(&flow.frame(), "What do you love about it?");
     flow.action("skip");
@@ -2333,7 +2335,7 @@ fn new_to_editing_skips_switching_from() {
     flow.action("choose:new");
     flow.action("continue");
     let frame = flow.frame();
-    titled(&frame, "Anything it should know?");
+    titled(&frame, "Any finishing touches?");
     assert!(frame.chips.is_empty());
     flow.action("back");
     titled(&flow.frame(), "How much have you edited?");

@@ -1961,6 +1961,16 @@ impl NativeControl {
     pub fn width(&self) -> f32 {
         self.width
     }
+    /// Draws the control `zoom` times its size: AppKit scales its own
+    /// drawing (the view's unit square), never a picture of it, so it stays
+    /// sharp. A close-up of a real control (onboarding's Agent button).
+    /// Call once, before it is placed.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let view = self.control.view();
+        view.scaleUnitSquareToSize(NSSize::new(zoom as f64, zoom as f64));
+        self.width *= zoom;
+        self.height *= zoom;
+    }
     pub fn height(&self) -> f32 {
         self.height
     }

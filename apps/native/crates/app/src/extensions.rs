@@ -1703,7 +1703,19 @@ impl Controller {
         ticket: Task<pm_runtime_v8::Result<pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>>>,
         cx: &mut Context<Self>,
     ) {
-        self.panel_builds.entry(panel.clone()).or_default();
+        // Only an agent building this panel shows it forming. A page switch,
+        // a launch or a reload mounting a panel that already exists shows it
+        // as it is: arranging pages never replays the build.
+        let building = self.agent_panel_builds.contains_key(&panel)
+            || self
+                .agent_panel_builds
+                .values()
+                .any(|b| b.target.as_deref() == Some(panel.as_str()));
+        if building {
+            self.panel_builds.entry(panel.clone()).or_default();
+        } else {
+            self.panel_builds.remove(&panel);
+        }
         let document = self.extensions.doc_id;
         let epoch = self.extensions.native_epoch.clone();
         self.extensions.native_loading += 1;

@@ -263,6 +263,14 @@ pub struct MenuRow {
 /// status over it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sent {
+    /// The agent at work on it, as its Agent panel shows the thread: every
+    /// step so far, oldest first. Empty until its window has started it.
+    pub feed: Vec<FeedLine>,
+    /// Its run is still going.
+    pub working: bool,
+    /// The editor's own Agent panel on the thread, as it draws now (its
+    /// window, working unseen behind the steps), at the window's scale.
+    pub live: Option<LiveImage>,
     pub preview: String,
     pub status: String,
     /// A check forms under the dots in the preview's place: what it makes
@@ -276,6 +284,9 @@ pub struct AgentButton {
     pub label: String,
     /// Words beside the mark, in the button ("Your interface · queued").
     pub text: Option<String>,
+    /// What the agent is working through, shown in turn after the words
+    /// while a spinner turns in the mark's place.
+    pub steps: Vec<String>,
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.
@@ -557,5 +568,29 @@ mod tests {
         };
         assert_eq!(frame.stepped_choice(true), Some("tracks"));
         assert_eq!(frame.stepped_choice(false), None);
+    }
+}
+
+/// One step of the agent's work in a sent request's feed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedLine {
+    /// `thought`, `tool`, `answer`, or another step kind.
+    pub kind: String,
+    pub text: String,
+    pub running: bool,
+}
+
+/// A picture that changes as it is shown (a window drawn elsewhere), and
+/// its scale: frames compare by the picture itself, not its pixels.
+#[derive(Clone)]
+pub struct LiveImage(pub std::sync::Arc<gpui::RenderImage>, pub f32);
+impl PartialEq for LiveImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+}
+impl std::fmt::Debug for LiveImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveImage")
     }
 }

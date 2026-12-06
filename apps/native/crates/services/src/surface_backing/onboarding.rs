@@ -70,7 +70,6 @@ impl Choice {
 pub enum Step {
     Animation,
     Welcome,
-    Timeline,
     /// The Powermove account: sign in or create one (or not now), before
     /// the agent step's sign-ins.
     Account,
@@ -164,8 +163,7 @@ impl Onboarding {
     }
     pub fn advance(&mut self) -> Result<()> {
         self.step = match self.step {
-            Step::Welcome => Step::Timeline,
-            Step::Timeline => Step::Account,
+            Step::Welcome => Step::Account,
             Step::Account => Step::Agent,
             Step::Agent => Step::InterfaceIntro,
             Step::InterfaceIntro => Step::Purpose,
@@ -180,8 +178,7 @@ impl Onboarding {
     }
     pub fn back(&mut self) -> Result<()> {
         self.step = match self.step {
-            Step::Timeline => Step::Welcome,
-            Step::Account => Step::Timeline,
+            Step::Account => Step::Welcome,
             Step::Agent => Step::Account,
             Step::InterfaceIntro => Step::Agent,
             Step::Purpose => Step::InterfaceIntro,

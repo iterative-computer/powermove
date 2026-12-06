@@ -32,7 +32,7 @@ pub(crate) struct Editor {
     /// its symbol.
     pub mark: &'static str,
 }
-pub(crate) const EDITORS: [Editor; 6] = [
+pub(crate) const EDITORS: [Editor; 5] = [
     Editor {
         id: "davinci-resolve",
         name: "DaVinci Resolve",
@@ -102,18 +102,6 @@ pub(crate) const EDITORS: [Editor; 6] = [
         ],
         mark: "app:CapCut|com.lemon.lvoverseas|scissors",
     },
-    Editor {
-        id: "blender",
-        name: "Blender",
-        short: "Blender",
-        strengths: &[
-            "Left tool rail",
-            "Dense panels",
-            "Workspace tabs",
-            "Keyboard shortcuts",
-        ],
-        mark: "app:Blender|org.blenderfoundation.blender|cube",
-    },
 ];
 fn editor(id: &str) -> Option<&'static Editor> {
     EDITORS.iter().find(|e| e.id == id)
@@ -132,6 +120,28 @@ pub(crate) const PURPOSES: [(&str, &str, &str, &str); 8] = [
     ("3d", "3D & VFX", "cube", "3D and VFX"),
 ];
 /// How much someone has edited: its id, label, and the request's sentence.
+/// How someone who edits for real wants to work: id, label, its line, and
+/// what the request says.
+pub(crate) const CONTROLS: [(&str, &str, &str, &str); 3] = [
+    (
+        "agent",
+        "Let the agent do most of it",
+        "Ask for what you want; it does the editing.",
+        "I want the agent to handle most of the work.",
+    ),
+    (
+        "both",
+        "Both",
+        "Hand off what you like, do the rest yourself.",
+        "I want both: the agent doing the work I hand it, and every tool close at hand.",
+    ),
+    (
+        "control",
+        "Maximum control",
+        "Every tool and key at hand; the agent when you call it.",
+        "I want maximum control: every tool and key at hand, the agent only when I call it.",
+    ),
+];
 pub(crate) const LEVELS: [(&str, &str, &str); 4] = [
     ("new", "New to editing", "I’m new to editing."),
     ("some", "A few projects", "I’ve edited a few projects."),
@@ -235,6 +245,15 @@ pub(crate) struct Mash {
     /// The section step Skip was pressed on: Back from past the section
     /// returns there.
     pub skipped: Option<Onboard>,
+    /// How they want to work (`CONTROLS`), asked of those who edit regularly
+    /// or for a living.
+    pub control: Option<String>,
+    /// On "How much have you edited?", its second question (`control`).
+    pub asking_control: bool,
+    /// The agent's thread on the request, once a window has started it.
+    pub feed: Option<pm_builtins::InterfaceFeed>,
+    /// That window's Agent panel, as it draws now.
+    pub live: Option<pm_shell::welcome::LiveImage>,
 }
 impl Mash {
     /// The one editor they are switching from: picking another replaces it
@@ -245,6 +264,7 @@ impl Mash {
         }
         self.editors = vec![id.to_owned()];
         self.chips.clear();
+        self.rewrite();
         // A new editor: the request waits to be sent again.
         self.sent = false;
         self.resume = None;
@@ -258,11 +278,33 @@ impl Mash {
         } else {
             self.purposes.push(id.to_owned());
         }
+        self.rewrite();
         self.sent = false;
     }
     pub(crate) fn set_level(&mut self, id: &str) {
         if LEVELS.iter().any(|l| l.0 == id) {
             self.level = Some(id.to_owned());
+            if !self.edits_for_real() {
+                self.control = None;
+            }
+            self.rewrite();
+            self.sent = false;
+        }
+    }
+    /// An answer changed: the composer's prompt is written again from the
+    /// answers (what was typed into the old one goes with it).
+    fn rewrite(&mut self) {
+        self.edited = None;
+        self.revision += 1;
+    }
+    /// Edits regularly or for a living: asked how they want to work.
+    pub(crate) fn edits_for_real(&self) -> bool {
+        matches!(self.level.as_deref(), Some("regular" | "pro"))
+    }
+    pub(crate) fn set_control(&mut self, id: &str) {
+        if CONTROLS.iter().any(|c| c.0 == id) {
+            self.control = Some(id.to_owned());
+            self.rewrite();
             self.sent = false;
         }
     }
@@ -275,6 +317,18 @@ impl Mash {
     pub(crate) fn toggle_chip(&mut self, id: &str) {
         let Some(phrase) = chip_phrase(id) else { return };
         if !self.editors.iter().any(|e| id.starts_with(&format!("{e}:"))) {
+            return;
+        }
+        // The prompt as written from the answers: the chip changes the
+        // strengths it names.
+        if self.edited.is_none() {
+            match self.chips.iter().position(|c| c == id) {
+                Some(at) => {
+                    self.chips.remove(at);
+                }
+                None => self.chips.push(id.to_owned()),
+            }
+            self.revision += 1;
             return;
         }
         let words = self.edited.clone().unwrap_or_default();
@@ -313,17 +367,14 @@ impl Mash {
             _ => m.default_effort.to_owned(),
         }
     }
-    /// What the composer holds: the person's own words.
+    /// What the composer holds: the prompt the agent gets, written from
+    /// the answers until the person changes it.
     pub(crate) fn words(&self) -> String {
-        self.edited.clone().unwrap_or_default()
+        self.edited.clone().unwrap_or_else(|| written(self))
     }
-    /// The request the agent gets: every answer, then their own words.
+    /// The request the agent gets: the composer's prompt, as it stands.
     pub(crate) fn request(&self) -> String {
-        let context = written(self);
-        match self.words().trim() {
-            "" => context,
-            words => format!("{context}\n\n{words}"),
-        }
+        self.words().trim().to_owned()
     }
     /// Something to send: an answer to build on.
     pub(crate) fn has_answers(&self) -> bool {
@@ -370,6 +421,9 @@ pub(crate) fn written(mash: &Mash) -> String {
     }
     if let Some(level) = mash.level.as_deref().and_then(|id| LEVELS.iter().find(|l| l.0 == id)) {
         out.push(level.2.to_owned());
+    }
+    if let Some(control) = mash.control.as_deref().and_then(|id| CONTROLS.iter().find(|c| c.0 == id)) {
+        out.push(control.3.to_owned());
     }
     let editors: Vec<String> = mash
         .editors
@@ -501,6 +555,9 @@ pub(crate) fn purpose_frame(mash: &Mash, outline: pm_shell::welcome::Outline) ->
 
 /// "How much have you edited?": one of four.
 pub(crate) fn expertise_frame(mash: &Mash, outline: pm_shell::welcome::Outline) -> Frame {
+    if mash.asking_control {
+        return control_frame(mash, outline);
+    }
     Frame {
         surface: "S109-expertise".into(),
         back: Some("Back".into()),
@@ -521,6 +578,40 @@ pub(crate) fn expertise_frame(mash: &Mash, outline: pm_shell::welcome::Outline) 
         buttons: vec![
             Button {
                 enabled: mash.level.is_some(),
+                ..Button::new("continue", "Continue")
+            },
+            Button::new("skip", "Skip"),
+        ],
+        default: Some("continue".into()),
+        ..Frame::default()
+    }
+}
+
+/// "How do you want to work?", for those who edit regularly or for a living:
+/// the agent doing most of it, maximum control, or both.
+fn control_frame(mash: &Mash, outline: pm_shell::welcome::Outline) -> Frame {
+    Frame {
+        surface: "S109-control".into(),
+        back: Some("Back".into()),
+        eyebrow: eyebrow(Some(2)),
+        title: "How do you want to work?".into(),
+        line: "Powermove's agent can do the editing, or stay out of your way.".into(),
+        outline: Some(outline),
+        section: true,
+        choices: CONTROLS
+            .iter()
+            .map(|(id, label, detail, _)| Choice {
+                id: (*id).into(),
+                label: (*label).into(),
+                detail: Some((*detail).into()),
+                ..Choice::default()
+            })
+            .collect(),
+        chosen: mash.control.clone(),
+        preview: Some("welcome".into()),
+        buttons: vec![
+            Button {
+                enabled: mash.control.is_some(),
                 ..Button::new("continue", "Continue")
             },
             Button::new("skip", "Skip"),
@@ -587,6 +678,7 @@ pub(crate) fn mashup_frame(
     };
     let ready = connected(split(&chosen).0);
     let effort = mash.effort_for(agent);
+    let sendable = ready && mash.has_answers();
     let examples: Vec<String> = mash
         .editors
         .iter()
@@ -609,7 +701,7 @@ pub(crate) fn mashup_frame(
                 checked: m.id == chosen,
             })
             .collect(),
-        can_send: ready && mash.has_answers(),
+        can_send: sendable,
         placeholder: if examples.is_empty() {
             "Say what you want it to feel like…".into()
         } else {
@@ -627,6 +719,18 @@ pub(crate) fn mashup_frame(
             })
             .collect(),
         sent: mash.sent.then(|| Sent {
+            feed: mash
+                .feed
+                .iter()
+                .flat_map(|f| f.steps.iter())
+                .map(|s| pm_shell::welcome::FeedLine {
+                    kind: s.kind.clone(),
+                    text: s.text.clone(),
+                    running: s.running,
+                })
+                .collect(),
+            working: mash.feed.as_ref().is_none_or(|f| f.working),
+            live: mash.live.clone(),
             preview: "welcome".into(),
             status: format!("{} is building your interface", picked.label),
             check: true,
@@ -657,7 +761,7 @@ pub(crate) fn mashup_frame(
         };
     }
     let title = match mash.editors.len() {
-        0 => "Anything it should know?",
+        0 => "Any finishing touches?",
         _ => "What do you love about it?",
     };
     Frame {
@@ -667,9 +771,9 @@ pub(crate) fn mashup_frame(
         title: title.into(),
         outline: Some(outline),
         line: if mash.editors.is_empty() {
-            "Say it in your own words.".into()
+            String::new()
         } else {
-            "Tap what you’d keep, or say it in your own words.".into()
+            "Tap what you’d keep, or change the prompt.".into()
         },
         section: true,
         chips: mash
@@ -693,18 +797,26 @@ pub(crate) fn mashup_frame(
                     .collect(),
             })
             .collect(),
-        // The composer's Send sends. Not connected yet: the primary
-        // connects the chosen model's provider first (its row's Connect).
-        buttons: if ready {
-            vec![Button::new("skip", "Skip")]
-        } else {
+        // A prompt to send: Send is the primary (as the composer's square
+        // is), Skip the link under it; nothing to send, Skip alone. Not
+        // connected yet: the primary connects the chosen model's provider
+        // first (its row's Connect).
+        buttons: if !ready {
             vec![
                 Button::new(&format!("pill:{chosen}"), picked.connect),
                 Button::new("skip", "Skip"),
             ]
+        } else if sendable {
+            vec![Button::new("send", "Send"), Button::new("skip", "Skip")]
+        } else {
+            vec![Button::new("skip", "Skip")]
         },
         request: Some(request),
-        default: (!ready).then(|| format!("pill:{chosen}")),
+        default: Some(match (ready, sendable) {
+            (false, _) => format!("pill:{chosen}"),
+            (true, true) => "send".into(),
+            (true, false) => "skip".into(),
+        }),
         ..Frame::default()
     }
 }
@@ -727,10 +839,11 @@ pub(crate) fn can_run(
 /// "Your interface", back to the plan.
 pub(crate) fn agent_button(mash: &Mash, step: Onboard) -> Option<AgentButton> {
     (mash.sent && matches!(step, Onboard::Transcription | Onboard::Workspace)).then(|| {
-        let total = plan(mash).len();
+        let steps: Vec<String> = plan(mash).into_iter().map(|(title, _)| title).collect();
         AgentButton {
-            label: format!("Your interface · {total} tasks queued"),
+            label: format!("Your interface · {} tasks", steps.len()),
             text: Some("Your interface".into()),
+            steps,
         }
     })
 }
@@ -747,6 +860,7 @@ pub(crate) fn record(mash: &Mash, agent: &str) -> Option<serde_json::Value> {
         "editors": mash.editors,
         "purposes": mash.purposes,
         "level": mash.level,
+        "control": mash.control,
         "strengths": mash.chips,
         "provider": provider,
         "model": model,
@@ -790,16 +904,25 @@ mod tests {
              from DaVinci Resolve (page bar, media pool). Fit Powermove’s interface to how I \
              work."
         );
-        // Picked strengths narrow the editor's, and land in the composer.
+        // The composer holds that prompt; picked strengths narrow the
+        // editor's in it.
+        assert_eq!(mash.words(), mash.request());
         mash.toggle_chip("davinci-resolve:0");
-        mash.toggle_chip("davinci-resolve:1");
-        assert_eq!(mash.words(), "Resolve’s page bar, Resolve’s media pool");
-        mash.toggle_chip("davinci-resolve:1");
+        mash.toggle_chip("davinci-resolve:2");
+        assert!(mash.words().contains("DaVinci Resolve (page bar, "), "{}", mash.words());
+        mash.toggle_chip("davinci-resolve:2");
         assert!(mash.request().contains("DaVinci Resolve (page bar)"));
-        assert!(mash.request().ends_with("\n\nResolve’s page bar"));
+        // Typed over, it is theirs: a chip adds its words to the end…
+        mash.edited = Some("Keep it simple.".into());
+        mash.toggle_chip("davinci-resolve:1");
+        assert_eq!(mash.request(), "Keep it simple., Resolve’s media pool");
+        // …and a changed answer writes the prompt again.
+        mash.set_level("some");
+        assert!(mash.request().starts_with("I make YouTube videos"));
         // A chip of an editor not picked does nothing.
+        let chips = mash.chips.clone();
         mash.toggle_chip("blender:0");
-        assert_eq!(mash.chips, vec!["davinci-resolve:0".to_owned()]);
+        assert_eq!(mash.chips, chips);
         // One editor: another replaces it and its strengths.
         mash.pick("after-effects");
         assert_eq!(mash.editors, vec!["after-effects".to_owned()]);
@@ -848,10 +971,10 @@ mod tests {
         let frame = mashup_frame(&mash, "claude", &connected, false, outline());
         let request = frame.request.clone().unwrap();
         assert!(request.can_send, "Opus can run");
-        assert!(request.text.is_empty(), "the composer starts empty");
-        assert!(request.placeholder.starts_with("e.g. AE’s switch columns"));
-        assert_eq!(frame.default, None, "the composer's Send sends");
-        assert!(frame.buttons.iter().all(|b| b.id != "send"));
+        assert_eq!(request.text, mash.request(), "the composer holds the prompt sent");
+        assert!(request.text.contains("After Effects"));
+        assert_eq!(frame.default.as_deref(), Some("send"), "a prompt to send: Send");
+        assert_eq!(frame.buttons[0].label, "Send");
         assert!(agent_button(&mash, Onboard::Transcription).is_none());
         mash.sent = true;
         let frame = mashup_frame(&mash, "claude", &connected, false, outline());
@@ -873,7 +996,7 @@ mod tests {
         mash.set_level("new");
         assert!(mash.new_to_editing());
         let frame = mashup_frame(&mash, "aero", &BTreeMap::new(), true, outline());
-        assert_eq!(frame.title, "Anything it should know?");
+        assert_eq!(frame.title, "Any finishing touches?");
         assert!(frame.chips.is_empty());
         assert!(frame.request.unwrap().can_send, "what they make is enough");
         assert!(plan(&mash).iter().any(|(t, _)| t == "9:16 and 16:9 canvas presets"));
