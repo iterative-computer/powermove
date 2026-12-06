@@ -654,6 +654,7 @@ fn timeline_owned(name: &str) -> bool {
             | "timeline.addMarker"
             | "timeline.toggleHold"
             | "timeline.toggleSnapping"
+            | "timeline.toggleLink"
             | "timeline.toggleMode"
             | "timeline.moveTrackUp"
             | "timeline.moveTrackDown"
@@ -2754,6 +2755,7 @@ const DOCUMENT: &[&str] = &[
     "timeline.addMarker",
     "timeline.toggleHold",
     "timeline.toggleSnapping",
+    "timeline.toggleLink",
     "timeline.toggleMode",
     "timeline.toggleShy",
     "timeline.zoomIn",

@@ -630,6 +630,115 @@ impl TimelineModel {
         }
         Ok(plan)
     }
+    /// Link Clips (Resolve's ⌥⌘L, Premiere's Link): toggles the selected
+    /// video clips' sound between linked and unlinked. Unlinking puts a
+    /// clip's own sound on an audio layer of its own (same media, same
+    /// timing), which then moves and trims apart from its picture; the
+    /// picture's sound is silenced so it plays once. Linking it again folds
+    /// that audio layer back into its clip when the two are still in sync,
+    /// and says so when they are not.
+    pub fn toggle_link(&self, time: f64) -> Result<Plan, ModelError> {
+        let selected: Vec<_> = self
+            .selection
+            .layers()
+            .iter()
+            .filter_map(|id| self.index.layer(id))
+            .collect();
+        // A detached sound (or its clip) selected: link them back.
+        let mut relink = vec![];
+        for l in self.index.layers.iter() {
+            let Some(audio_id) = l.detached_audio.as_deref() else {
+                continue;
+            };
+            if selected.iter().any(|s| s.id == l.id || s.id == audio_id) {
+                relink.push((l, self.index.layer(audio_id)));
+            }
+        }
+        let mut commands: Vec<Command> = vec![];
+        if !relink.is_empty() {
+            for (video, audio) in relink {
+                let mut patch = Map::new();
+                patch.insert("audioMuted", Value::Bool(false));
+                patch.insert("detachedAudio", Value::Null);
+                if let Some(audio) = audio {
+                    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+                    if !(close(audio.from, video.from)
+                        && close(audio.duration, video.duration)
+                        && close(audio.trim, video.trim)
+                        && close(audio.speed, video.speed))
+                    {
+                        return Err(ModelError::KernelPlan(format!(
+                            "{}'s sound has been moved or trimmed apart from its picture: put it back in sync to link them",
+                            video.name.to_string_lossy()
+                        )));
+                    }
+                    commands.push(LayerCommand::Delete { layer_ids: vec![audio.id.clone()] }.into());
+                }
+                commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+            }
+            let mut plan = Plan::edit(commands, self.index.revision);
+            if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+                *slot = Some("Link Clips".into());
+            }
+            return Ok(plan);
+        }
+        // Otherwise unlink every selected clip that carries its own sound.
+        for video in selected.iter().filter(|l| {
+            l.kind == "video" && l.embedded_audio && l.detached_audio.is_none() && !l.effectively_locked
+        }) {
+            let Some(asset) = video.asset.clone() else {
+                continue;
+            };
+            // Audio layers play at their media's own rate.
+            if (video.speed - 1.).abs() > 1e-6 {
+                return Err(ModelError::KernelPlan(format!(
+                    "{} plays at {}%: its sound can be unlinked at 100% speed",
+                    video.name.to_string_lossy(),
+                    (video.speed * 100.).round()
+                )));
+            }
+            let id = pm_kernel::new_id("L");
+            let mut content = Map::new();
+            content.insert("asset", Value::from(asset));
+            content.insert("trim", Value::Number(video.trim.into()));
+            commands.push(
+                LayerCommand::Add(Box::new(pm_kernel::commands::layers::AddLayer {
+                    id: id.clone(),
+                    layer_type: "audio".into(),
+                    name: Some(video.name.to_string_lossy()),
+                    comp: None,
+                    from: Some(video.from),
+                    duration: Some(video.duration),
+                    content,
+                    properties: Map::new(),
+                    color: None,
+                    index: None,
+                    parent: None,
+                    blend: None,
+                    motion_blur: None,
+                    // An audio layer is silenced by being off.
+                    visible: Some(!video.audio_muted),
+                    shy: None,
+                    collapsed: None,
+                    track: None,
+                    time,
+                }))
+                .into(),
+            );
+            let mut patch = Map::new();
+            patch.insert("audioMuted", Value::Bool(true));
+            patch.insert("detachedAudio", Value::from(id));
+            commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+        }
+        if commands.is_empty() {
+            return Ok(Plan::default());
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Unlink Clips".into());
+        }
+        Ok(plan)
+    }
     /// Deletes every unlocked clip on a track lane in one undo step.
     pub fn delete_track_clips(
         &self,

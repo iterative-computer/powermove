@@ -73,7 +73,7 @@ pub fn linked_audio(index: &TimelineIndex, layout: &Layout) -> Vec<(usize, Vec<S
     for item in layout.items.iter().filter(|i| i.area == Area::Video) {
         if index
             .layer(&item.id)
-            .is_some_and(|l| l.kind == "video" && l.embedded_audio)
+            .is_some_and(|l| l.kind == "video" && l.embedded_audio && l.detached_audio.is_none())
         {
             lanes.entry(item.lane).or_default().push(item.id.clone());
         }

@@ -704,6 +704,7 @@ impl TimelineModel {
                 self.track_snap_disabled = !self.track_snap_disabled;
                 Plan::default()
             }
+            "timeline.toggleLink" => self.toggle_link(time)?,
             "timeline.removeMarker" => {
                 if let Some(marker) = self.index.marker_at(time) {
                     let id = marker

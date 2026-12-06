@@ -61,6 +61,10 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
 /// viewer and timeline view, selection, tabs): private to every agent session
 /// (w197), reachable only through `pm.ui.present` when the person asks.
 pub(crate) fn on_the_persons_view(command: &str) -> bool {
+    // Link Clips edits the project (an undoable change), not their view.
+    if command == "timeline.toggleLink" {
+        return false;
+    }
     command.starts_with("viewer.")
         || command.starts_with("timeline.")
         || command.starts_with("transport.")

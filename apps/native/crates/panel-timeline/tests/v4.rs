@@ -1618,3 +1618,63 @@ fn linked_audio_shows_a_clips_sound_under_it_and_acts_on_the_clip() {
         .map(|r| r["label"].as_str().unwrap().to_owned()).collect();
     assert_eq!(labels, ["V1", "A1"]);
 }
+
+/// Link Clips (⌥⌘L) unlinks a clip's sound onto an audio layer of its own
+/// that moves and trims apart from its picture, and links it back when it
+/// is still in sync; out of sync it says so and changes nothing.
+#[test]
+fn unlinking_gives_a_clips_sound_its_own_layer_and_linking_folds_it_back() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
+    {"id":"shot","name":"Interview","type":"video","from":1,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":2,"speed":1,"embeddedAudio":true}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    let select = |c: &mut TimelineClient, id: &str| {
+        block_on(c.call(SelectionCall::Layers { ids: vec![id.into()], add: false }.into())).unwrap();
+        v4::window(c, 0, 10).unwrap();
+    };
+    select(&mut c, "shot");
+    dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    let shot = c.model.index.layer("shot").unwrap();
+    assert!(shot.audio_muted, "its picture's sound is silenced");
+    let audio_id = shot.detached_audio.clone().expect("the sound has its own layer");
+    let audio = c.model.index.layer(&audio_id).unwrap();
+    assert_eq!((audio.kind.as_str(), audio.asset.as_deref()), ("audio", Some("A1")));
+    assert_eq!((audio.from, audio.duration, audio.trim), (1., 4., 2.));
+    assert_eq!(audio.name.to_string_lossy(), "Interview");
+
+    // In sync: linking folds it back into the clip.
+    select(&mut c, &audio_id);
+    dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    assert!(c.model.index.layer(&audio_id).is_none());
+    let shot = c.model.index.layer("shot").unwrap();
+    assert!(!shot.audio_muted && shot.detached_audio.is_none());
+
+    // Unlinked and then moved: linking is refused and nothing changes.
+    select(&mut c, "shot");
+    dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    let audio_id = c.model.index.layer("shot").unwrap().detached_audio.clone().unwrap();
+    block_on(c.call(pm_kernel::Call::Transact {
+        label: None,
+        body: pm_kernel::WriteBody::Commands(vec![
+            pm_kernel::commands::layers::LayerCommand::Set {
+                layer_id: audio_id.clone(),
+                patch: pm_kernel::commands::layers::LayerPatch { from: Some(1.5), ..Default::default() },
+            }
+            .into(),
+        ]),
+        expected_revision: None,
+    }))
+    .unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    select(&mut c, "shot");
+    assert!(dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).is_err());
+    assert!(c.model.index.layer(&audio_id).is_some());
+}

@@ -223,6 +223,13 @@
     "cmd+alt+shift+k",
     "ctrl+alt+k"
    ]
+  },
+  {
+   "command": "timeline.toggleLink",
+   "args": [],
+   "keys": [
+    "cmd+alt+l"
+   ]
   }
  ]
 }
