@@ -4255,22 +4255,10 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
         "workspace" => include_bytes!("../assets/onboarding/workspace.png"),
         "home" => include_bytes!("../assets/onboarding/home.png"),
         "effects" => include_bytes!("../assets/onboarding/effects.png"),
-        "editor-davinci-resolve" => {
-            include_bytes!("../assets/onboarding/editor-davinci-resolve.png")
+        // Third-party pictures the repository may not ship: read when present.
+        other if other.starts_with("editor-") || other.starts_with("window-") => {
+            crate::symbol::optional_asset(&format!("onboarding/{other}.png"))?
         }
-        "editor-after-effects" => include_bytes!("../assets/onboarding/editor-after-effects.png"),
-        "editor-premiere-pro" => include_bytes!("../assets/onboarding/editor-premiere-pro.png"),
-        "editor-final-cut-pro" => include_bytes!("../assets/onboarding/editor-final-cut-pro.png"),
-        "editor-capcut" => include_bytes!("../assets/onboarding/editor-capcut.png"),
-        "editor-blender" => include_bytes!("../assets/onboarding/editor-blender.png"),
-        "window-davinci-resolve" => {
-            include_bytes!("../assets/onboarding/window-davinci-resolve.png")
-        }
-        "window-after-effects" => include_bytes!("../assets/onboarding/window-after-effects.png"),
-        "window-premiere-pro" => include_bytes!("../assets/onboarding/window-premiere-pro.png"),
-        "window-final-cut-pro" => include_bytes!("../assets/onboarding/window-final-cut-pro.png"),
-        "window-capcut" => include_bytes!("../assets/onboarding/window-capcut.png"),
-        "window-blender" => include_bytes!("../assets/onboarding/window-blender.png"),
         _ => return None,
     };
     let decode = || {

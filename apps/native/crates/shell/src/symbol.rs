@@ -391,6 +391,22 @@ pub fn app_mark(mark: &str, points: f32, window: &Window) -> Result<AnyElement, 
     }
 }
 
+/// A picture the repository may not ship (third-party app icons and window
+/// pictures whose licences are still being cleared): read once from the
+/// crate's `assets/` folder when it is there (a checkout that has them),
+/// `None` otherwise, so builds never depend on it.
+pub(crate) fn optional_asset(rel: &str) -> Option<&'static [u8]> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static [u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(hit) = cache.lock().ok()?.get(rel) {
+        return *hit;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(rel);
+    let bytes = std::fs::read(path).ok().map(|b| &*Box::leak(b.into_boxed_slice()));
+    cache.lock().ok()?.insert(rel.to_owned(), bytes);
+    bytes
+}
 /// The copy of an editor's icon bundled in `assets/editors` (see its
 /// ATTRIBUTION.md), for when the editor isn't installed: its squircle filling
 /// the square, resampled once to `points` at the window's scale.
@@ -399,15 +415,15 @@ fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderI
         static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
     }
     let bundle = spec.split_once('|').map_or(spec, |(_, id)| id);
-    let bytes: &'static [u8] = match bundle {
-        "com.blackmagic-design.DaVinciResolve" => include_bytes!("../assets/editors/davinci-resolve.png"),
-        "com.adobe.AfterEffects" => include_bytes!("../assets/editors/after-effects.png"),
-        "com.adobe.PremierePro" => include_bytes!("../assets/editors/premiere-pro.png"),
-        "com.apple.FinalCut" => include_bytes!("../assets/editors/final-cut-pro.png"),
-        "com.lemon.lvoverseas" => include_bytes!("../assets/editors/capcut.png"),
-        "org.blenderfoundation.blender" => include_bytes!("../assets/editors/blender.png"),
+    let bytes: &'static [u8] = optional_asset(match bundle {
+        "com.blackmagic-design.DaVinciResolve" => "editors/davinci-resolve.png",
+        "com.adobe.AfterEffects" => "editors/after-effects.png",
+        "com.adobe.PremierePro" => "editors/premiere-pro.png",
+        "com.apple.FinalCut" => "editors/final-cut-pro.png",
+        "com.lemon.lvoverseas" => "editors/capcut.png",
+        "org.blenderfoundation.blender" => "editors/blender.png",
         _ => return None,
-    };
+    })?;
     let side = (points * scale).ceil().max(1.) as u32;
     let key = (bundle.to_owned(), side);
     if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
