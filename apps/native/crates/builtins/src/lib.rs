@@ -956,6 +956,16 @@ impl Builtins {
             let agent = backend.native.agent.clone().ok_or_else(closed)?;
             (agent, backend.native.agent_link.clone())
         };
+        // A window that just opened is still reading its sign-ins: wait for
+        // the answer (off the main thread), so a signed-in agent gets the
+        // request instead of a draft left waiting in its composer.
+        // (Before the accounts load, it reads as signed out too: only a
+        // connection ends the wait early.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !link.available(provider) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
         let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
             agent_host::run_effect(
                 &agent,
@@ -1041,6 +1051,8 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
+        // Onboarding watches this thread work while its steps go on.
+        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
         Ok(effect.is_some())
     }
     /// A panel's button asks the Agent (`agent.ask`): a new thread in this
@@ -4641,4 +4653,69 @@ impl Builtins {
         }
         (self.broker.wake)();
     }
+}
+
+/// The thread onboarding's request started (`send_agent_request`), and the
+/// agent state that holds it: onboarding shows it working.
+static INTERFACE_FEED: std::sync::Mutex<Option<(agent_host::SharedAgent, String)>> =
+    std::sync::Mutex::new(None);
+/// One line of the agent's work on the person's interface: its kind
+/// (`thought`, `tool`, `answer`…), what it says, and whether it is done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedStep {
+    pub kind: String,
+    pub text: String,
+    pub running: bool,
+}
+/// The agent building the person's interface, as onboarding shows it: every
+/// step so far, oldest first, and whether its run is still going.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InterfaceFeed {
+    pub steps: Vec<FeedStep>,
+    pub working: bool,
+}
+/// The interface request's thread as it stands, once a window has sent it.
+pub fn interface_feed() -> Option<InterfaceFeed> {
+    let (agent, thread) = INTERFACE_FEED.lock().ok()?.clone()?;
+    let state = agent.try_shared()?;
+    let session = state.panel.session(&thread).ok()?;
+    let step = |v: &serde_json::Value| -> Option<FeedStep> {
+        let kind = v["kind"].as_str().unwrap_or_default();
+        if kind == "answer-end" {
+            return None;
+        }
+        let text = [&v["label"], &v["text"], &v["toolName"]]
+            .iter()
+            .filter_map(|t| t.as_str())
+            .map(str::trim)
+            .find(|t| !t.is_empty())?
+            .to_owned();
+        // A host target marker is the panel's, never words.
+        if text.starts_with("POWERMOVE_") {
+            return None;
+        }
+        Some(FeedStep {
+            kind: kind.to_owned(),
+            text,
+            running: v["live"] == true || v["status"] == "running",
+        })
+    };
+    let mut steps = vec![];
+    for value in session.conversation.values() {
+        match value["role"].as_str() {
+            Some("trace") => steps.extend(
+                value["steps"].as_array().into_iter().flatten().filter_map(step),
+            ),
+            Some("assistant") => steps.extend(step(&serde_json::json!({
+                "kind": "answer",
+                "text": value["text"],
+            }))),
+            _ => {}
+        }
+    }
+    steps.extend(session.trace.rows.values().filter_map(step));
+    Some(InterfaceFeed {
+        steps,
+        working: session.run.is_some(),
+    })
 }

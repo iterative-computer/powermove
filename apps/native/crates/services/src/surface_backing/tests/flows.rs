@@ -54,9 +54,9 @@ fn choice() -> Choice {
 fn welcome() -> Onboarding {
     let mut o = Onboarding::new(true);
     o.welcome();
-    // Timeline, Account, Agent, Your Interface, What You'll Make, How Much
-    // You've Edited, Switching From, Mash, Transcription, Workspace.
-    for _ in 0..10 {
+    // Account, Agent, Your Interface, What You'll Make, How Much You've
+    // Edited, Switching From, Mash, Transcription, Workspace.
+    for _ in 0..9 {
         o.advance().unwrap();
     }
     o

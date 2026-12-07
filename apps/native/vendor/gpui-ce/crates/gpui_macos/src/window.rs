@@ -1749,12 +1749,32 @@ impl MacWindow {
             // waiting for activation. Ordering or moving them independently
             // interferes with the sheet transition and its input routing.
             if !is_sheet {
+                // Held (Powermove's first run over the app): the window waits
+                // off every display, drawing, until `release_held_windows`.
+                let holding = HOLD_WINDOWS.load(std::sync::atomic::Ordering::Acquire);
+                let held = matches!(kind, WindowKind::Normal) && holding;
+                if held {
+                    HELD.lock().unwrap_or_else(|p| p.into_inner()).push((
+                        native_window as usize,
+                        window_rect.origin.x,
+                        window_rect.origin.y,
+                    ));
+                } else if holding {
+                    // A held window's pop-up (its Agent): with it, off every
+                    // display, and never the key window until the hold ends.
+                    QUIET.lock().unwrap_or_else(|p| p.into_inner()).push(native_window as usize);
+                }
                 if show {
                     present(native_window, focus);
                 }
                 // The initializer can offset standalone windows when the main
                 // and primary screens differ.
-                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+                let origin = if held {
+                    Objc2NSPoint::new(-40_000., 40_000.)
+                } else {
+                    window_rect.origin
+                };
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: origin];
             }
             {
                 let mut window_state = window.0.lock();
@@ -1835,6 +1855,11 @@ impl MacWindow {
 /// shows lands above other apps.
 unsafe fn present(native_window: ObjcId, key: bool) {
     crate::launch::mark("order");
+    if is_held(native_window) {
+        // Behind everything, never the key window, while it is held.
+        let _: () = unsafe { msg_send![native_window, orderBack: std::ptr::null_mut::<Objc2Object>()] };
+        return;
+    }
     crate::child_window::present(
         unsafe { &*(native_window as *const objc2_app_kit::NSWindow) },
         key,
@@ -3195,6 +3220,61 @@ static OFFSCREEN_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 unsafe extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
 }
+/// Powermove: while held, new windows open off every display, keep drawing
+/// and never take the keys or the front (the first run's steps are up over
+/// the app, whose first window works behind them). `release_held_windows`
+/// puts each where it asked to be and brings the last one forward.
+static HOLD_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The held windows (their `NSWindow`s) and the top-left each asked for.
+static HELD: std::sync::Mutex<Vec<(usize, f64, f64)>> = std::sync::Mutex::new(Vec::new());
+pub fn hold_windows() {
+    HOLD_WINDOWS.store(true, std::sync::atomic::Ordering::Release);
+}
+/// Pop-ups opened during the hold: they follow their parent and never take
+/// the keys until it ends.
+static QUIET: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+fn is_held(window: ObjcId) -> bool {
+    HELD.lock()
+        .map(|held| held.iter().any(|(w, ..)| *w == window as usize))
+        .unwrap_or(false)
+        || QUIET
+            .lock()
+            .map(|quiet| quiet.contains(&(window as usize)))
+            .unwrap_or(false)
+}
+/// Ends the hold: each held window that is still open comes to where it
+/// asked to be and is shown, the last opened as key, then the pop-ups
+/// opened during the hold over them.
+pub fn release_held_windows() {
+    HOLD_WINDOWS.store(false, std::sync::atomic::Ordering::Release);
+    let quiet = std::mem::take(&mut *QUIET.lock().unwrap_or_else(|p| p.into_inner()));
+    let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|p| p.into_inner()));
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let open: Vec<usize> = app
+        .windows()
+        .iter()
+        .map(|w| &*w as *const objc2_app_kit::NSWindow as usize)
+        .collect();
+    let last = held.iter().rev().find(|(w, ..)| open.contains(w)).map(|(w, ..)| *w);
+    for (window, x, y) in held {
+        if !open.contains(&window) {
+            continue;
+        }
+        let native = window as ObjcId;
+        unsafe {
+            let _: () = msg_send![native, setFrameTopLeftPoint: Objc2NSPoint::new(x, y)];
+            present(native, Some(window) == last);
+        }
+    }
+    // Moved with their parents; shown again over them, through the same
+    // path as any other show (active-only for child windows).
+    for window in quiet.into_iter().filter(|w| open.contains(w)) {
+        unsafe { present(window as ObjcId, false) };
+    }
+}
 pub fn allow_offscreen_windows() {
     OFFSCREEN_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -3205,7 +3285,9 @@ unsafe extern "C" fn constrain_window_frame(
     rect: Objc2NSRect,
     screen: ObjcId,
 ) -> Objc2NSRect {
-    if OFFSCREEN_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+    if OFFSCREEN_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
+        || is_held(this as *const Objc2Object as ObjcId)
+    {
         return rect;
     }
     // A window at the status level or above (Powermove's first-run stage)
@@ -3943,7 +4025,9 @@ unsafe extern "C" fn window_did_change_occlusion_state(this: &Objc2Object, _: Se
 /// review checks see live frames without raising anything. Release builds
 /// always pause an occluded window's display link.
 fn draws_occluded() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_DRAW_OCCLUDED").is_some()
+    // Held windows work unseen behind the first run (the Agent captures them).
+    !HELD.lock().map(|h| h.is_empty()).unwrap_or(true)
+        || cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_DRAW_OCCLUDED").is_some()
 }
 
 unsafe extern "C" fn window_did_resize(this: &Objc2Object, _: Sel, _: ObjcId) {

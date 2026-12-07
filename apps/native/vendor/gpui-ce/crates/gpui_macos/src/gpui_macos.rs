@@ -39,7 +39,7 @@ mod platform;
 mod window;
 pub use window::register_cursor;
 #[cfg(feature = "frame-capture")]
-pub use window::{allow_offscreen_windows, split_cursor_is_custom};
+pub use window::{allow_offscreen_windows, hold_windows, release_held_windows, split_cursor_is_custom};
 mod window_appearance;
 
 pub(crate) use dispatcher::*;

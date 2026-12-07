@@ -3103,7 +3103,16 @@ impl Controller {
         if prompt.trim().is_empty() {
             return;
         }
-        window.activate();
+        // Sent from onboarding's steps, still up over this window: they keep
+        // the front and the keys, and show its Agent panel working.
+        if crate::first_run::onboarding_up() {
+            let this = cx.entity().downgrade();
+            crate::first_run::note_agent_window(Box::new(move |cx| {
+                this.upgrade()?.read(cx).builtins.windows.get("agent").copied()
+            }));
+        } else {
+            window.activate();
+        }
         self.show_builtin("agent", window, cx);
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
@@ -3125,7 +3134,7 @@ impl Controller {
             let result = started.await;
             let _ = this.update(cx, |v, cx| {
                 v.message = match result {
-                    Ok(true) => "Your agent is mashing your editors into Powermove".into(),
+                    Ok(true) => "Your agent is building your interface".into(),
                     Ok(false) => {
                         "Connect your agent, then send the request in the Agent panel".into()
                     }

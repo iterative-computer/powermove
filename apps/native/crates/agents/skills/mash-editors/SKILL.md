@@ -9,6 +9,8 @@ Change what is where and how it works, radically; never how it looks. Powermove'
 
 **Plan first** (your plan tool if any): a task per change, then "Check it".
 
+**Powermove is an agentic editor.** The fewer years someone has edited, the less they work by hand and the more they talk to the agent and have it do things: the less experienced, the closer and bigger the Agent panel, the more starters, the fewer manual tools in the way. Someone who edits regularly or for a living says how they want to work: "the agent to handle most of the work" (the Agent panel open and prominent on every page, starters for whole jobs, the manual tools a click away); "maximum control" (every tool, key and panel at hand, the Agent a key away, never in the way); "both" (the Agent open beside a full manual layout).
+
 **Their level decides how much is there:**
 - New to editing: their agent is their editor. The Agent panel ("agent") is the first tab on the right, tabbed with Properties (`pm.layout.tabWith("agent", "inspector")`, Agent showing), so they ask for what they want. Around it one simple page: a big viewer, the timeline in tracks, the Project panel; Effects, Easing, Color and Scopes closed (`pm.layout.close`); a top bar of only the project's name, the Agent and Export; Powermove's keys.
 - A few projects: the Agent panel beside Properties; two or three pages; the panels their work needs a click away.

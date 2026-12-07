@@ -165,6 +165,10 @@ pub enum Finished {
 #[derive(Debug)]
 pub enum Message {
     Event(Event),
+    /// The agent's thread on the interface request, as it stands.
+    Feed(Option<pm_builtins::InterfaceFeed>),
+    /// That thread's Agent panel, as its window draws it now.
+    Live(pm_shell::welcome::LiveImage),
     /// A provider's sign-in changed: its line on the agent step, `None`
     /// for not connected.
     Account(pm_agents::Provider, Option<String>),
@@ -236,6 +240,10 @@ pub enum Effect {
     SkipFolder,
     /// Open the library and the editor, applying the choices if there are any.
     Enter(Option<serde_json::Value>),
+    /// The interface request, sent: the library and the app's first window
+    /// open behind the steps now, and that window's Agent starts on it
+    /// (`firstRunInterfaceMash`) while setup goes on.
+    StartInterface(serde_json::Value),
     /// Look for original-app extensions the library doesn't have (read-only).
     ScanExtensions,
     /// Bring In Extensions: copy and check them on a worker.
@@ -632,6 +640,14 @@ impl Flow {
                 }
                 vec![]
             }
+            Message::Feed(feed) => {
+                self.choices.mash.feed = feed;
+                vec![]
+            }
+            Message::Live(image) => {
+                self.choices.mash.live = Some(image);
+                vec![]
+            }
             Message::AeroPlan(plan) => {
                 self.choices.aero = plan;
                 vec![]
@@ -998,8 +1014,10 @@ impl Flow {
         }
         if let Some(choice) = id.strip_prefix("choose:") {
             match onboarding.step {
-                Onboard::Timeline => self.choices.timeline = choice.into(),
                 Onboard::Purpose => self.choices.mash.toggle_purpose(choice),
+                Onboard::Expertise if self.choices.mash.asking_control => {
+                    self.choices.mash.set_control(choice)
+                }
                 Onboard::Expertise => self.choices.mash.set_level(choice),
                 Onboard::SwitchFrom => self.choices.mash.pick(choice),
                 // A model from the composer's menu.
@@ -1138,6 +1156,7 @@ impl Flow {
                 ) =>
             {
                 self.choices.mash.sent = false;
+                self.choices.mash.asking_control = false;
                 self.choices.mash.skipped = Some(onboarding.step);
                 while onboarding.step != Onboard::Transcription && onboarding.advance().is_ok() {}
             }
@@ -1154,6 +1173,15 @@ impl Flow {
             // New to editing: no editor to switch from.
             "continue" if onboarding.step == Onboard::Expertise => {
                 self.choices.mash.skipped = None;
+                // Editing for real: how they want to work comes first.
+                if self.choices.mash.edits_for_real() && !self.choices.mash.asking_control {
+                    self.choices.mash.asking_control = true;
+                    return vec![];
+                }
+                if self.choices.mash.asking_control && self.choices.mash.control.is_none() {
+                    return vec![];
+                }
+                self.choices.mash.asking_control = false;
                 if self.choices.mash.level.is_some() {
                     let _ = onboarding.advance();
                     if self.choices.mash.new_to_editing() {
@@ -1185,6 +1213,9 @@ impl Flow {
                 {
                     self.choices.mash.sent = true;
                     self.choices.mash.skipped = None;
+                    if let Some(record) = crate::first_run_mash::record(&self.choices.mash, &agent) {
+                        return vec![Effect::StartInterface(record)];
+                    }
                 }
             }
             "edit" if onboarding.step == Onboard::Mashup => {
@@ -1213,8 +1244,19 @@ impl Flow {
             "continue" => {
                 let _ = onboarding.advance();
             }
+            // Back from how they want to work: how much they have edited.
+            "back"
+                if onboarding.step == Onboard::Expertise && self.choices.mash.asking_control =>
+            {
+                self.choices.mash.asking_control = false;
+            }
             "back" => {
                 let _ = onboarding.back();
+                // Back onto "How much have you edited?" from past it: its
+                // last question.
+                if onboarding.step == Onboard::Expertise {
+                    self.choices.mash.asking_control = self.choices.mash.edits_for_real();
+                }
                 if onboarding.step == Onboard::Welcome {
                     onboarding.step = Onboard::Animation;
                 }
@@ -1558,21 +1600,6 @@ pub(crate) fn step_frame(
     };
     match step {
         Onboard::Animation | Onboard::Welcome => welcome_frame(),
-        Onboard::Timeline => continuing(Frame {
-            surface: "S108".into(),
-            back: Some("Back to Welcome".into()),
-            title: "Choose your timeline".into(),
-            outline: Some(steps_outline(Some(0))),
-            line: "Work the way you already do. Switch anytime.".into(),
-            choices: vec![
-                row("layers", "Layers", "A row for each element, like After Effects."),
-                row("tracks", "Tracks", "Clips share tracks, like Premiere Pro."),
-            ],
-            // The real timeline, in the mode chosen.
-            preview: Some(format!("timeline-{}", choices.timeline)),
-            chosen: Some(choices.timeline.clone()),
-            ..Frame::default()
-        }),
         // The Powermove account, before the agents' own sign-ins: create one
         // or log in (the app's one sign-in, as Home and Settings open it), or
         // carry on without one (no network, or later from Settings).
@@ -1582,8 +1609,8 @@ pub(crate) fn step_frame(
         Onboard::Account => {
             let mut frame = Frame {
                 surface: "S109".into(),
-                back: Some("Back to Timeline Choice".into()),
-                outline: Some(steps_outline(Some(1))),
+                back: Some("Back to Welcome".into()),
+                outline: Some(steps_outline(Some(0))),
                 line: "Your account remembers the extensions you install on each Mac, and lets you publish your own on the Store.".into(),
                 preview: Some("home".into()),
                 ..Frame::default()
@@ -1595,7 +1622,7 @@ pub(crate) fn step_frame(
             surface: "S109".into(),
             back: Some("Back to Account".into()),
             title: "Choose your agent".into(),
-            outline: Some(steps_outline(Some(2))),
+            outline: Some(steps_outline(Some(1))),
             line: "It builds what you ask for, in the editor.".into(),
             choices: vec![
                 // The tag stands in for the detail: one short line under the
@@ -1665,22 +1692,22 @@ pub(crate) fn step_frame(
             preview: Some("agent".into()),
             ..Frame::default()
         }),
-        Onboard::InterfaceIntro => crate::first_run_mash::intro_frame(steps_outline(Some(3))),
+        Onboard::InterfaceIntro => crate::first_run_mash::intro_frame(steps_outline(Some(2))),
         Onboard::Purpose => {
-            crate::first_run_mash::purpose_frame(&choices.mash, steps_outline(Some(3)))
+            crate::first_run_mash::purpose_frame(&choices.mash, steps_outline(Some(2)))
         }
         Onboard::Expertise => {
-            crate::first_run_mash::expertise_frame(&choices.mash, steps_outline(Some(3)))
+            crate::first_run_mash::expertise_frame(&choices.mash, steps_outline(Some(2)))
         }
         Onboard::SwitchFrom => {
-            crate::first_run_mash::switch_frame(&choices.mash, steps_outline(Some(3)))
+            crate::first_run_mash::switch_frame(&choices.mash, steps_outline(Some(2)))
         }
         Onboard::Mashup => crate::first_run_mash::mashup_frame(
             &choices.mash,
             &choices.agent_for(accounts),
             accounts,
             powermove.is_some() && matches!(choices.aero, AeroPlan::On(_)),
-            steps_outline(Some(3)),
+            steps_outline(Some(2)),
         ),
         Onboard::Transcription => {
             // Every model in the catalogue, the recommended one first
@@ -1756,7 +1783,7 @@ pub(crate) fn step_frame(
                 surface: "S109".into(),
                 back: Some("Back to Your Editors".into()),
                 title: "Speech to text".into(),
-                outline: Some(steps_outline(Some(4))),
+                outline: Some(steps_outline(Some(3))),
                 line: "Transcribe speech for captions and editing.".into(),
                 segments: Some(pm_shell::welcome::Segments {
                     label: "Transcribe with".into(),
@@ -1778,7 +1805,7 @@ pub(crate) fn step_frame(
             surface: "S110".into(),
             back: Some("Back to Speech to Text".into()),
             title: "You’re all set".into(),
-            outline: Some(steps_outline(Some(5))),
+            outline: Some(steps_outline(Some(4))),
             line: "Powermove is free and open source.".into(),
             // Two tiles, the whole tile the button: the mark and one label.
             choices: [
@@ -1803,7 +1830,7 @@ pub(crate) fn step_frame(
         Onboard::Starting | Onboard::Complete => Frame {
             surface: "S110".into(),
             title: "Opening Powermove".into(),
-            outline: Some(steps_outline(Some(5))),
+            outline: Some(steps_outline(Some(4))),
             status: Some("Opening Powermove…".into()),
             spinner: true,
             ..Frame::default()
@@ -1820,9 +1847,22 @@ fn account_line(status: &pm_agents::account::Status) -> Option<String> {
             Some(who) => format!("Connected · {who}"),
             None => "Connected".into(),
         }),
-        // The runtime's first download says how far it is.
-        State::Connecting if status.download.is_some() => status.detail.clone(),
-        State::Connecting => Some("Finish in your browser…".into()),
+        // Work under way, in a word: the row already names the agent, and
+        // the word sits in a pill of one width beside it (a ring fills with
+        // the download's percentage), so nothing beside it moves.
+        State::Connecting if status.download.is_some() => {
+            use pm_agents::account::Download;
+            match status.download? {
+                Download::Receiving { .. } => Some(match status.download?.fraction() {
+                    Some(f) => format!("{}%", (f * 100.).floor() as u64),
+                    None => "Fetching…".into(),
+                }),
+                Download::Verifying => Some("Verifying…".into()),
+                Download::Installing => Some("Installing…".into()),
+                Download::Failed(_) => status.detail.clone(),
+            }
+        }
+        State::Connecting => Some("Signing in…".into()),
         State::Checking => Some("Checking…".into()),
         State::Disconnected | State::Unavailable => None,
     }
@@ -1840,15 +1880,14 @@ fn account_updates(
         .collect()
 }
 
-/// The first run's five steps, the one under way (`None`: the Welcome).
+/// The first run's four steps, the one under way (`None`: the Welcome).
 fn steps_outline(current: Option<usize>) -> pm_shell::welcome::Outline {
     pm_shell::welcome::Outline {
-        steps: ["Timeline", "Account", "Agent", "Your Interface", "Speech Model"]
+        steps: ["Account", "Agent", "Your Interface", "Speech Model"]
             .map(str::to_owned)
             .to_vec(),
         // Each step's own line, shortened.
         notes: [
-            "Work the way you already do.",
             "Your Powermove account.",
             "It builds what you ask for, in the editor.",
             "Your agent builds Powermove around you.",
@@ -2140,6 +2179,23 @@ pub fn later_store(plan: &Plan, events: impl FnMut(Event) -> Result<()>) -> Resu
     ))
 }
 
+/// The steps are up over the app's first window, which opened early for the
+/// interface request: that window leaves the keys and the front to them.
+static ONBOARDING_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn onboarding_up() -> bool {
+    ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire)
+}
+type AgentWindow = Box<dyn Fn(&gpui::App) -> Option<gpui::AnyWindowHandle>>;
+thread_local! {
+    /// Where the window that took the interface request keeps its Agent
+    /// panel's window (`note_agent_window`).
+    static AGENT_WINDOW: RefCell<Option<AgentWindow>> = const { RefCell::new(None) };
+}
+/// The editor that took the interface request: how to find its Agent panel's
+/// window, which the steps show while they are up.
+pub(crate) fn note_agent_window(find: AgentWindow) {
+    AGENT_WINDOW.with(|w| *w.borrow_mut() = Some(find));
+}
 /// One window, one flow. With nothing to show, a later launch merges and opens.
 pub fn gate(
     plan: Plan,
@@ -2150,6 +2206,7 @@ pub fn gate(
     Box::new(move |finish, cx| {
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
+            started: Default::default(),
             library: Library {
                 plan: plan.clone(),
                 kernel,
@@ -2193,6 +2250,10 @@ struct Opened {
 const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
 #[derive(Clone)]
 struct Driver {
+    /// The app's first window opened early, for the interface request
+    /// (`start_interface`): the end of setup neither opens another nor sends
+    /// the request again.
+    started: Rc<std::cell::Cell<bool>>,
     library: Library,
     finish: pm_shell::Finish,
     pause: Arc<AtomicBool>,
@@ -2514,6 +2575,7 @@ impl Driver {
                     crate::migration_report::open(self.library.plan.profile.clone(), cx)
                 }
                 Effect::Enter(choices) => self.enter(choices, cx),
+                Effect::StartInterface(record) => self.start_interface(record, cx),
                 Effect::ScanExtensions => self.extensions(false),
                 Effect::RunExtensions => self.extensions(true),
                 // One small file, written before the library opens.
@@ -2587,6 +2649,108 @@ impl Driver {
         .detach();
     }
     /// Library first, then the MCP server, then windows. Off main until the last.
+    /// The interface request, sent: the library opens and the app's first
+    /// window with it, behind the steps, whose Agent takes the request at
+    /// once (`firstRunInterfaceMash`). The steps keep the keys; they show
+    /// the agent working (`interface_feed`) until setup ends.
+    fn start_interface(&self, record: serde_json::Value, cx: &mut gpui::App) {
+        if self.started.get() {
+            // Edited and sent again: the open window takes the new request.
+            crate::first_run_mash::note_request(Some(record));
+            return;
+        }
+        let library = self.library.clone();
+        let work = cx.background_executor().spawn(async move { library.open(None) });
+        let driver = self.clone();
+        cx.spawn(async move |cx| {
+            let result = work.await;
+            cx.update(|cx| match result {
+                Ok(_) => {
+                    if driver.started.replace(true) {
+                        return;
+                    }
+                    ONBOARDING_UP.store(true, std::sync::atomic::Ordering::Release);
+                    crate::first_run_mash::note_request(Some(record));
+                    // The app's windows open unseen: off every display,
+                    // drawing, never taking the keys, until setup ends.
+                    gpui_macos::hold_windows();
+                    (driver.finish)(cx);
+                    driver.watch_feed(cx);
+                    driver.watch_agent(cx);
+                }
+                Err(error) => {
+                    crate::error_log::shared(cx)
+                        .borrow_mut()
+                        .push("Library", &format!("{error:#}"));
+                }
+            });
+        })
+        .detach();
+    }
+    /// The editor's Agent panel window, working unseen: its picture copied
+    /// into the steps a few times a second, so they show the real panel.
+    fn watch_agent(&self, cx: &mut gpui::App) {
+        let driver = self.clone();
+        cx.spawn(async move |cx| {
+            while ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(160))
+                    .await;
+                let window = cx.update(|cx| {
+                    let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
+                    handle
+                        .update(cx, |_, window, _| {
+                            crate::platform::ns_window(window)
+                                .map(|ns| (ns.windowNumber() as u32, window.scale_factor()))
+                        })
+                        .ok()
+                        .flatten()
+                });
+                let Some((number, scale)) = window else {
+                    continue;
+                };
+                let image = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut rgba = crate::platform::capture_window(number)?;
+                        // GPUI's sprites are BGRA.
+                        for p in rgba.pixels_mut() {
+                            p.0.swap(0, 2);
+                        }
+                        Some(std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(rgba)])))
+                    })
+                    .await;
+                if let Some(image) = image {
+                    let live = pm_shell::welcome::LiveImage(image, scale);
+                    cx.update(|cx| driver.step(|flow| flow.message(Message::Live(live)), cx));
+                }
+            }
+        })
+        .detach();
+    }
+    /// The agent's thread, read into the steps while it works.
+    fn watch_feed(&self, cx: &mut gpui::App) {
+        let driver = self.clone();
+        cx.spawn(async move |cx| {
+            let mut last = None;
+            while ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let feed = cx
+                    .background_executor()
+                    .spawn(async { pm_builtins::interface_feed() })
+                    .await;
+                if feed.is_some() && feed != last {
+                    last = feed.clone();
+                    cx.update(|cx| {
+                        driver.step(|flow| flow.message(Message::Feed(feed)), cx)
+                    });
+                }
+            }
+        })
+        .detach();
+    }
     fn enter(&self, choices: Option<serde_json::Value>, cx: &mut gpui::App) {
         let library = self.library.clone();
         let work = cx
@@ -2615,12 +2779,24 @@ impl Driver {
         }
         // The editor that opens next starts the transfer (`firstRunWorkspace`).
         note_workspace_request(opened.bring_workspace);
-        // …and sends the editor mash to a new Agent thread (`firstRunInterfaceMash`).
-        crate::first_run_mash::note_request(opened.mash);
+        // …and sends the editor mash to a new Agent thread (`firstRunInterfaceMash`),
+        // unless the window that opened for it early has it already.
+        let early = self.started.replace(true);
+        ONBOARDING_UP.store(false, std::sync::atomic::Ordering::Release);
+        if early {
+            // The app's first window, at work behind the steps: it comes
+            // forward as they leave.
+            gpui_macos::release_held_windows();
+        }
+        if !early {
+            crate::first_run_mash::note_request(opened.mash);
+        }
         // Before anything else can call `show`: the first run never opens a
         // window again (the stage came back on a billing change).
         self.flow.borrow_mut().entered();
-        (self.finish)(cx);
+        if !early {
+            (self.finish)(cx);
+        }
         match self.window.borrow_mut().take() {
             Some(GateWindow::Welcome(handle)) => {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -3216,7 +3392,7 @@ mod step_frame_tests {
     fn step_titles_are_sentence_case() {
         let choices = Choices::default();
         let none = Default::default();
-        for step in [Onboard::Welcome, Onboard::Timeline, Onboard::Account, Onboard::Agent, Onboard::InterfaceIntro, Onboard::Purpose, Onboard::Expertise, Onboard::SwitchFrom, Onboard::Mashup, Onboard::Transcription, Onboard::Workspace] {
+        for step in [Onboard::Welcome, Onboard::Account, Onboard::Agent, Onboard::InterfaceIntro, Onboard::Purpose, Onboard::Expertise, Onboard::SwitchFrom, Onboard::Mashup, Onboard::Transcription, Onboard::Workspace] {
             let title = step_frame(step, &choices, &none, None, None).title;
             assert!(!title.ends_with('.'), "{title}");
             let words: Vec<_> = title.split(' ').skip(1).collect();

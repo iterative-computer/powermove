@@ -998,6 +998,10 @@ impl NativeTextSlot {
             let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
             scroll.setHasVerticalScroller(true);
             scroll.setAutohidesScrollers(true);
+            // Overlay scrollers take no width: with "always show scroll bars"
+            // a legacy scroller narrowed the text, which then wrapped onto a
+            // line the field's height (measured at the full width) left out.
+            scroll.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
             scroll.setDrawsBackground(false);
             v.setVerticallyResizable(true);
             v.setHorizontallyResizable(false);

@@ -77,11 +77,29 @@ pub struct WelcomeView {
     request_field: Option<(Entity<crate::text::TextField>, u64)>,
     /// The composer pill's open menu: `model` or `effort`.
     composer_menu: Option<&'static str>,
-    /// When (the view's clock) the sent request's editor began generating.
-    generating_since: Option<f64>,
     /// The theme's accent while a "Your interface" step lends the view the
     /// section's own.
     base_accent: Option<u32>,
+    /// When (the view's clock) the agent's plan first showed: its rows
+    /// come in one by one from then, as the agent decides them.
+    tasks_since: std::cell::Cell<Option<f64>>,
+    /// The Agent's sparkles on "Made for how you work", made on first show.
+    closeup: Option<Entity<crate::native_symbol::NativeSymbol>>,
+    /// Each row's working pill as it eases between widths and words.
+    pills: std::collections::HashMap<String, PillMotion>,
+}
+/// A row's working pill on its way to a new width (and, for a new kind of
+/// work, new words fading in).
+#[derive(Clone, Copy)]
+struct PillMotion {
+    from: f32,
+    to: f32,
+    /// When the width began to change (the view's clock).
+    moved: f64,
+    /// A percentage (`true`) or a word.
+    counting: bool,
+    /// When the words last changed kind.
+    worded: f64,
 }
 impl WelcomeView {
     pub fn set_extension_slot(&mut self, render: ExtensionSlot, cx: &mut Context<Self>) {
@@ -126,10 +144,14 @@ impl WelcomeView {
             tile_focus: vec![],
             request_field: None,
             composer_menu: None,
-            generating_since: None,
             base_accent: None,
+            tasks_since: Default::default(),
+            closeup: None,
+            pills: Default::default(),
         }
     }
+    /// A "Your interface" step takes the section's accent (its buttons,
+    /// checks and chips); any other step, the theme's again.
     /// A "Your interface" step takes the section's accent (its buttons,
     /// checks and chips); any other step, the theme's again.
     fn apply_section(&mut self) {
@@ -142,6 +164,16 @@ impl WelcomeView {
         } else if let Some(base) = self.base_accent.take() {
             self.tokens.colors.accent = base;
         }
+    }
+    /// The theme as the app set it, without a section's accent: what the
+    /// next step's card starts from (else the violet would carry past the
+    /// section).
+    pub fn base_tokens(&self) -> Tokens {
+        let mut tokens = self.tokens.clone();
+        if let Some(base) = self.base_accent {
+            tokens.colors.accent = base;
+        }
+        tokens
     }
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
     /// own pictures in GPUI, so the wave distorts them with the card, and
@@ -256,6 +288,9 @@ impl WelcomeView {
         }
         if frame.animate && !self.frame.animate {
             self.started = self.now();
+        }
+        if frame.tasks.is_none() {
+            self.tasks_since.set(None);
         }
         self.frame = frame;
         self.apply_section();
@@ -602,6 +637,21 @@ impl WelcomeView {
         let t = self.tokens.clone();
         let (c, m) = (&t.colors, &t.metrics);
         let time = if self.clock.is_some() { 0. } else { self.time() };
+        // The rows arrive one by one, each easing in, a "Planning" row
+        // spinning under the last until all are there: the agent deciding
+        // them. A capture or reduced motion shows them all at once.
+        let age = match self.clock.is_some() || t.accessibility.reduce_motion {
+            true => f64::INFINITY,
+            false => {
+                let now = self.time();
+                let since = self.tasks_since.get().unwrap_or(now);
+                self.tasks_since.set(Some(since));
+                now - since
+            }
+        };
+        let arrived = |index: usize| ((age - TASK_PACE * (index as f64 + 1.)) / 0.35).clamp(0., 1.) as f32;
+        let shown = (0..tasks.items.len()).take_while(|i| arrived(*i) > 0.).count();
+        let planning = shown < tasks.items.len();
         let mut card = div()
             .id("welcome-tasks-card")
             .role(Role::List)
@@ -609,7 +659,8 @@ impl WelcomeView {
             .flex_col()
             .rounded(px(wt().list_radius))
             .bg(rgba(alpha(c.text, ink().well)));
-        for (index, (title, state)) in tasks.items.iter().enumerate() {
+        for (index, (title, state)) in tasks.items.iter().enumerate().take(shown) {
+            let into = arrived(index);
             if index > 0 {
                 card = card.child(kit.separator().ml(px(wt().list_inset)));
             }
@@ -645,6 +696,8 @@ impl WelcomeView {
                     .flex()
                     .items_center()
                     .gap(px(m.gap + 2.))
+                    .opacity(into)
+                    .pl(px(wt().list_inset + 8. * (1. - into)))
                     .child(div().flex_none().size(px(16.)).child(mark))
                     .child(
                         div()
@@ -657,6 +710,29 @@ impl WelcomeView {
                                 c.text
                             }))
                             .child(title.clone()),
+                    ),
+            );
+        }
+        if planning {
+            if shown > 0 {
+                card = card.child(kit.separator().ml(px(wt().list_inset)));
+            }
+            card = card.child(
+                div()
+                    .id("welcome-task-planning")
+                    .role(Role::ListItem)
+                    .aria_label("Planning")
+                    .h(px(36.))
+                    .px(px(wt().list_inset))
+                    .flex()
+                    .items_center()
+                    .gap(px(m.gap + 2.))
+                    .child(div().flex_none().size(px(16.)).child(spinner(time, &t)))
+                    .child(
+                        div()
+                            .text_size(px(ts().base))
+                            .text_color(rgb(c.muted))
+                            .child("Planning…"),
                     ),
             );
         }
@@ -950,6 +1026,24 @@ impl WelcomeView {
             .any(|c| c.pill.is_some() || c.status.is_some());
         let multi = self.frame.multi;
         let long = choices.len() > LIST_ROWS_SHOWN;
+        // Rows with a mark: each tile stands as far from the card's side as
+        // from its top and bottom, its corner concentric with the card's.
+        let marked = choices.iter().any(|c| c.mark.is_some());
+        let mark_gap = (wt().list_row - wt().icon_tile) / 2.;
+        let tile_radius = t.radius.nested(wt().list_radius, 6.);
+        let card_radius = if marked {
+            t.radius.around(tile_radius, mark_gap)
+        } else {
+            wt().list_radius
+        };
+        let row_inset = if marked { mark_gap } else { wt().list_inset };
+        // A row's work under way (an agent's download): its pill spins.
+        let spinning = !t.accessibility.reduce_motion
+            && choices.iter().any(|c| c.status.as_deref().is_some_and(status_working));
+        if spinning && self.clock.is_none() {
+            window.request_animation_frame();
+        }
+        let time = if self.clock.is_some() || !spinning { 0. } else { self.time() };
         let mut group = div()
             .id("welcome-choices")
             .debug_selector(|| "welcome-choices".into())
@@ -957,7 +1051,7 @@ impl WelcomeView {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(wt().list_radius))
+            .rounded(px(card_radius))
             .rounded_smoothing(t.radius.smoothing)
             .overflow_hidden()
             .bg(rgba(alpha(c.text, ink().well)));
@@ -990,7 +1084,52 @@ impl WelcomeView {
                 })
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
         }
+        let now = if self.clock.is_some() { 0. } else { self.time() };
+        let mut easing = false;
         for (index, choice) in choices.iter().enumerate() {
+            // A working pill hugs its words, the same room either side: its
+            // width eases to each new one, and new work fades its words in.
+            let pill_motion = choice
+                .status
+                .as_deref()
+                .filter(|s| status_working(s))
+                .map(|status| {
+                    let words = status.trim_end_matches('…');
+                    let width = PILL_PAD + 11. + PILL_GAP + pill_text_width(words, window) + PILL_PAD;
+                    let counting = status.ends_with('%');
+                    let reduce = t.accessibility.reduce_motion || self.clock.is_some();
+                    let motion = self.pills.entry(choice.id.clone()).or_insert(PillMotion {
+                        from: width,
+                        to: width,
+                        moved: now,
+                        counting,
+                        worded: now - 1.,
+                    });
+                    let ease = |since: f64, span: f64| {
+                        let x = ((now - since) / span).clamp(0., 1.) as f32;
+                        1. - (1. - x).powi(3)
+                    };
+                    let current = motion.from + (motion.to - motion.from) * ease(motion.moved, 0.24);
+                    if (motion.to - width).abs() > 0.25 {
+                        *motion = PillMotion { from: current, to: width, moved: now, ..*motion };
+                    }
+                    if motion.counting != counting {
+                        motion.counting = counting;
+                        motion.worded = now;
+                    }
+                    let shown = motion.from + (motion.to - motion.from) * ease(motion.moved, 0.24);
+                    let words_in = ease(motion.worded, 0.2);
+                    if !reduce && (now - motion.moved < 0.24 || now - motion.worded < 0.2) {
+                        easing = true;
+                    }
+                    if reduce { (width, 1.) } else { (shown, words_in) }
+                });
+            if choice.status.as_deref().is_none_or(|s| !status_working(s)) {
+                self.pills.remove(&choice.id);
+            }
+            if easing {
+                window.request_animation_frame();
+            }
             let selected = if multi {
                 self.frame.picks.contains(&choice.id)
             } else {
@@ -1003,7 +1142,7 @@ impl WelcomeView {
                 group = group.child(
                     div()
                         .flex_none()
-                        .ml(px(wt().list_inset))
+                        .ml(px(row_inset))
                         .h(px(0.5))
                         .bg(rgba(alpha(c.text, ink().edge))),
                 );
@@ -1054,7 +1193,7 @@ impl WelcomeView {
                 div()
                     .flex_none()
                     .size(px(wt().icon_tile))
-                    .rounded(px(t.radius.nested(wt().list_radius, 6.)))
+                    .rounded(px(tile_radius))
                     .bg(rgba(alpha(c.text, ink().well)))
                     .flex()
                     .items_center()
@@ -1072,8 +1211,11 @@ impl WelcomeView {
             // detail on one line. A tag alone (Powermove's agent) stands in
             // for the detail, under the name.
             let inline_tag = choice.badge.is_some() && choice.detail.is_some();
-            // A long list's rows are all two lines at one height.
-            let one_line = inline_tag || long;
+            // A long list's rows are all two lines at one height; a row with
+            // a button or a status at its end keeps its detail on one line
+            // beside it, never wrapped under a long status.
+            let one_line =
+                inline_tag || long || choice.status.is_some() || choice.pill.is_some();
             let tag = |badge: String, size: f32| {
                 div()
                     .flex_none()
@@ -1121,7 +1263,8 @@ impl WelcomeView {
                 .flex_none()
                 .min_h(px(wt().list_row))
                 .when(long, |d| d.h(px(wt().list_row)))
-                .px(px(wt().list_inset))
+                .pl(px(row_inset))
+                .pr(px(wt().list_inset))
                 .py(px(8.))
                 .flex()
                 .items_center()
@@ -1166,12 +1309,53 @@ impl WelcomeView {
                         .child(subtitle),
                 )
                 .children(choice.status.clone().map(|status| {
+                    // Work under way (Installing…, Downloading · 40%): a
+                    // capsule like the Connect it replaced, spinning. A
+                    // settled line (Connected · who) stays quiet text.
+                    let working = status_working(&status);
+                    // A percentage fills a ring; other work spins one.
+                    let fraction = status
+                        .strip_suffix('%')
+                        .and_then(|n| n.parse::<f32>().ok())
+                        .map(|n| (n / 100.).clamp(0., 1.));
+                    let words = status.trim_end_matches('…').to_owned();
+                    let (width, words_in) = pill_motion.unwrap_or((0., 1.));
                     div()
                         .flex_none()
+                        .max_w(px(wt().column / 2.))
                         .whitespace_nowrap()
                         .text_size(px(ts().xs))
                         .text_color(rgb(c.secondary))
-                        .child(status)
+                        .when(working, |d| {
+                            // Its words' width and the same room either
+                            // side; digits all one width, so a count only
+                            // moves it when it gains a digit, and then
+                            // smoothly.
+                            d.w(px(width))
+                                .h(px(22.))
+                                .px(px(PILL_PAD))
+                                .flex()
+                                .items_center()
+                                .gap(px(PILL_GAP))
+                                .rounded_full()
+                                .bg(rgba(alpha(c.text, ink().edge)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(match fraction {
+                                    Some(f) => progress_ring(f, &t, 11.).into_any_element(),
+                                    None => spinner_sized(time, &t, 11.).into_any_element(),
+                                })
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .when(working, |d| {
+                                    d.font_features(tabular_digits())
+                                        .opacity(words_in)
+                                        .mt(px(3. * (1. - words_in)))
+                                })
+                                .when(!working, |d| d.min_w(px(0.)).truncate())
+                                .child(if working { words } else { status }),
+                        )
                 }))
                 .children(pill)
                 .when(multi && !actions, |d| {
@@ -1298,7 +1482,13 @@ impl WelcomeView {
         // As tall as the draft, as the Agent panel's composer grows: its
         // lines wrap in the width the field learns once painted, so a
         // height that changes then draws again.
-        let height = field.read(cx).composer_height(window);
+        // Room for four lines at least, and a line more than the draft
+        // measures: its wrap never leaves a line under a scroller.
+        let line = t.typography.body * 1.5;
+        let fit = move |field: &crate::text::TextField, window: &mut Window| {
+            (field.composer_height(window) + line).max(4. * line + 14.)
+        };
+        let height = fit(field.read(cx), window);
         let measured = field.clone();
         div()
             .w_full()
@@ -1307,7 +1497,7 @@ impl WelcomeView {
             .child(
                 canvas(
                     move |_, window, cx| {
-                        let now = measured.read(cx).composer_height(window);
+                        let now = fit(measured.read(cx), window);
                         if (now - height).abs() > 0.5 {
                             let handle = window.window_handle();
                             cx.defer(move |cx| {
@@ -1328,23 +1518,39 @@ impl WelcomeView {
     /// draft written straight on it, then `space.xl` under it one row of
     /// "+", the pill (`[mark] Model ⌄  Effort ⌄`, each part opening its
     /// menu) and Send's rounded square at the end, `space.md` off the
-    /// bottom. Once sent, the editor generates in its place (`sent_card`).
+    /// bottom. Once sent, it stays: the prompt as sent, read only, and a
+    /// spinner in Send's place while the agent waits for Powermove to open.
     fn request_card(
         &mut self,
         request: &welcome::Request,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(sent) = &request.sent {
+        let sent = request.sent.is_some();
+        if sent {
             self.request_field = None;
             self.composer_menu = None;
-            return self.sent_card(request, sent, window);
         }
-        self.generating_since = None;
         let t = self.tokens.clone();
         let c = &t.colors;
         let m = &t.metrics;
-        let editor = self.request_editor(request, window, cx);
+        let editor = if sent {
+            // Sent, the composer is empty again, as the Agent panel's is:
+            // the prompt is the thread's first message above it.
+            div()
+                .id("welcome-request-sent")
+                .debug_selector(|| "welcome-request-sent".into())
+                .w_full()
+                .px(px(t.space.md + 7.))
+                .pt(px(t.space.md + 7.))
+                .text_size(px(t.typography.body))
+                .line_height(relative(1.5))
+                .text_color(rgb(c.muted))
+                .child("Ask, edit, build anything.")
+                .into_any_element()
+        } else {
+            self.request_editor(request, window, cx)
+        };
         let ready = request.can_send;
         let symbol = |name: &str, size: f32, ink: u32, window: &mut Window| {
             crate::symbol::symbol(name, size, Weight::Regular, ink, window)
@@ -1367,12 +1573,14 @@ impl WelcomeView {
                 .rounded(px(m.inner_radius))
                 .when(open == Some(id), |d| d.bg(rgba(alpha(c.text, ink().well))))
                 .hover_style(|s| s.bg(rgba(alpha(c.text, ink().well))))
-                .cursor_pointer()
+                .when(!sent, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                        v.composer_menu =
+                            if v.composer_menu == Some(id) { None } else { Some(id) };
+                        cx.notify();
+                    }))
+                })
                 .children(children)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.composer_menu = if v.composer_menu == Some(id) { None } else { Some(id) };
-                    cx.notify();
-                }))
         };
         let chevron = |window: &mut Window| {
             div()
@@ -1424,6 +1632,24 @@ impl WelcomeView {
                 ],
                 cx,
             )
+        });
+        // Sent: the agent has it, and works once Powermove opens.
+        let spin = sent && !t.accessibility.reduce_motion;
+        if spin && self.clock.is_none() {
+            window.request_animation_frame();
+        }
+        let waiting = sent.then(|| {
+            div()
+                .id("welcome-request-waiting")
+                .debug_selector(|| "welcome-request-waiting".into())
+                .role(Role::ProgressIndicator)
+                .aria_label(request.sent.as_ref().map(|s| s.status.clone()).unwrap_or_default())
+                .flex_none()
+                .size(px(m.hit))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(spinner(if spin && self.clock.is_none() { self.time() } else { 0. }, &t))
         });
         let send = div()
             .id("welcome-request-send")
@@ -1563,9 +1789,16 @@ impl WelcomeView {
                     .child(model_part)
                     .children(effort_part)
                     .child(div().flex_1())
-                    .child(send),
+                    .when_some(waiting, |d, w| d.child(w))
+                    .when(!sent, |d| d.child(send)),
             )
             .children(menu);
+        let composer = match &request.sent {
+            Some(sent_request) => {
+                self.agent_panel(request, sent_request, composer.into_any_element(), window)
+            }
+            None => composer.into_any_element(),
+        };
         // On the stage's other half, centred on the column's span (the
         // mark down to the primary), at the column's room.
         div()
@@ -1581,214 +1814,206 @@ impl WelcomeView {
             .child(composer)
             .into_any_element()
     }
-    /// A sent request: the model badge and the person's message above the
-    /// editor preview generating under the panel-build dots (the dot matrix
-    /// refining, the aurora drifting over it), as an agent-built panel forms
-    /// in the app. It keeps forming: the editor finishes it once Powermove
-    /// opens.
-    fn sent_card(
-        &mut self,
+    /// A sent request as the editor's Agent panel shows its thread: the
+    /// panel's header, the prompt as the first message, the agent's steps
+    /// streaming in under it (its thinking, the tools it runs, what it
+    /// says), the newest at the bottom, and the composer under them.
+    fn agent_panel(
+        &self,
         request: &welcome::Request,
         sent: &welcome::Sent,
+        composer: AnyElement,
         window: &mut Window,
     ) -> AnyElement {
-        let t = self.tokens.clone();
-        let c = &t.colors;
-        let reduced = t.accessibility.reduce_motion;
-        let now = self.now();
-        // A pinned clock (a capture) counts from the view's start.
-        let start = if self.clock.is_some() { 0. } else { now };
-        let since = *self.generating_since.get_or_insert(start);
-        let age = (now - since).max(0.) as f32;
-        if !reduced && self.clock.is_none() {
-            window.request_animation_frame();
-        }
-        let radius = 16. * wt().window_scale;
-        let picture_id = resolve_preview_id(&sent.preview);
-        let (w, h) = picture(&picture_id)
-            .map(|(_, (pw, ph))| {
-                (
-                    pw as f32 / 2. * wt().window_scale,
-                    ph as f32 / 2. * wt().window_scale,
-                )
-            })
-            .unwrap_or((500. * wt().window_scale, 640. * wt().window_scale));
-        // Coarse dots first, refining for a breath, then breathing between
-        // two densities while it works: never resolved here.
-        let detail = if age < 2.4 {
-            2.8 * pm_design::dots::detail(age / 2.4 * pm_design::dots::REFINE_SECONDS) / 4.
-        } else {
-            2.8 + 0.4 * ((age - 2.4) * 0.9).sin()
-        };
-        // The editor shows through the dots as they refine, never all the
-        // way: it is still being made.
-        let resolve = if age < 2.4 {
-            0.45 * pm_design::dots::resolve(age / 2.4 * pm_design::dots::RESOLVE_SECONDS)
-        } else {
-            0.45 + 0.1 * ((age - 2.4) * 0.9).sin()
-        };
-        // "Your interface": a check forms in the dots in the editor's place,
-        // the aurora drifting over the whole field in the section's light;
-        // what it makes shows once Powermove opens.
-        if sent.check {
-            let light = pm_design::mix(c.accent, crate::scale().colors.white, 0.5);
-            let check = div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(!reduced, |d| {
-                    d.filter(vec![Filter::DotMatrix {
-                        detail,
-                        resolve,
-                        accent: light,
-                    }])
-                })
-                .when(reduced, |d| d.opacity(0.85))
-                .child(crate::symbol::symbol(
-                    "checkmark.circle",
-                    200.,
-                    Weight::Regular,
-                    crate::scale().colors.white,
-                    window,
-                ));
-            let aurora = div().absolute().inset_0().when(!reduced, |d| {
-                d.filter(vec![Filter::DotAurora {
-                    age,
-                    opening: (age / 0.48).clamp(0., 1.),
-                    fade: (age / 0.24).clamp(0., 1.) * 0.6,
-                    palette: pm_design::dots::aurora_palette(light, crate::scale().colors.white, c.accent),
-                }])
-            });
+        // The editor's own Agent panel, copied from its window as it draws
+        // now (working unseen behind the steps), at its own size.
+        if let Some(live) = &sent.live {
+            let size = live.0.size(0);
+            let scale = live.1.max(1.);
             return div()
-                .id("welcome-generating")
-                .debug_selector(|| "welcome-generating".into())
-                .role(Role::Group)
-                .aria_label(sent.status.clone())
-                .absolute()
-                .inset_0()
-                .child(check)
-                .child(aurora)
+                .id("welcome-agent-panel")
+                .debug_selector(|| "welcome-agent-panel".into())
+                .role(Role::Image)
+                .aria_label("Your agent, building your interface")
+                .flex_none()
+                .w(px(size.width.0 as f32 / scale))
+                .h(px(size.height.0 as f32 / scale))
+                .child(img(ImageSource::Render(live.0.clone())).size_full())
                 .into_any_element();
         }
-        // The editor's window alone (not its shadow on the stage) forms in
-        // dots: clipped to its rectangle, the window placed back at its
-        // corner inside.
-        let editor = preview(&sent.preview, window).unwrap_or_else(|| div().into_any_element());
-        let slot = || {
-            div()
-                .absolute()
-                .left(px(wt().window_left))
-                .top(px(wt().window_top))
-                .w(px(w))
-                .h(px(h))
-                .rounded(px(radius))
-                .overflow_hidden()
+        let t = self.tokens.clone();
+        let (c, m) = (&t.colors, &t.metrics);
+        let moving = !t.accessibility.reduce_motion && self.clock.is_none();
+        if moving && sent.working {
+            window.request_animation_frame();
+        }
+        let time = if moving { self.time() } else { 0. };
+        let symbol = |name: &str, size: f32, ink: u32, window: &mut Window| {
+            crate::symbol::symbol(name, size, Weight::Regular, ink, window)
         };
-        let editor = slot()
-            .shadow(window_shadow())
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(radius))
-                    .overflow_hidden()
-                    .when(!reduced, |d| {
-                        d.filter(vec![Filter::DotMatrix {
-                            detail,
-                            resolve,
-                            accent: c.accent,
-                        }])
-                    })
-                    .when(reduced, |d| d.opacity(0.6))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(-wt().window_left))
-                            .top(px(-wt().window_top))
-                            .w(px(wt().window_left + w))
-                            .h(px(wt().window_top + h))
-                            .child(editor),
-                    ),
-            );
-        let aurora = slot().when(!reduced, |d| {
-            d.filter(vec![Filter::DotAurora {
-                age,
-                opening: (age / 0.48).clamp(0., 1.),
-                fade: (age / 0.24).clamp(0., 1.) * 0.45,
-                palette: pm_design::dots::aurora_palette(c.accent, c.text, c.muted),
-            }])
-        });
-        // The model it went to, in a dark capsule over the message so both
-        // the provider mark and model name stay crisp on the warm orange field.
-        let mark = request.mark.as_deref().map(|name| {
-            if name == "powermove" {
-                crate::brand::app_icon(13., true, window.scale_factor()).into_any_element()
-            } else {
-                let ink = if name == "provider.claude" {
-                    crate::scale().colors.brand_claude
-                } else {
-                    c.text
-                };
-                crate::symbol::symbol(name, 12., Weight::Regular, ink, window).into_any_element()
-            }
-        });
-        let field_surface = rgba(alpha(c.panel, 0.88));
-        let field_edge = hsla(0., 0., 1., 0.18);
-        let model = div()
-            .id("welcome-request-sent-model")
-            .debug_selector(|| "welcome-request-model".into())
-            .role(Role::Label)
-            .aria_label(request.model.clone())
-            .absolute()
-            .top(px(12.))
-            .right(px(REQUEST_INSET))
-            .px(px(9.))
-            .py(px(3.))
-            .rounded_full()
-            .bg(field_surface)
-            .border(px(0.5))
-            .border_color(field_edge)
+        let header = div()
             .flex()
             .items_center()
-            .gap(px(5.))
-            .text_size(px(ts().xs))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(c.text))
-            .children(mark)
-            .child(request.model.clone());
-        let message = div()
-            .id("welcome-request-message")
-            .debug_selector(|| "welcome-request-message".into())
-            .role(Role::Label)
-            .aria_label(request.text.clone())
-            .absolute()
-            .top(px(40.))
-            .right(px(REQUEST_INSET))
-            .max_w(px(wt().half - 2. * REQUEST_INSET))
-            .px(px(12.))
-            .py(px(8.))
-            .rounded(px(12.))
-            .bg(field_surface)
-            .border(px(0.5))
-            .border_color(field_edge)
-            .text_size(px(ts().sm))
-            .line_height(px(17.))
-            .text_color(rgb(c.text))
-            .line_clamp(2)
-            .child(request.text.clone());
+            .gap(px(t.space.sm))
+            .h(px(m.hit))
+            .px(px(t.space.xs))
+            .child(
+                div()
+                    .text_size(px(t.typography.body))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(c.text))
+                    .child("Agent"),
+            )
+            .child(
+                div()
+                    .text_size(px(t.typography.body))
+                    .text_color(rgb(c.secondary))
+                    .child("Your interface"),
+            )
+            .child(div().flex_1())
+            .when(sent.working, |d| d.child(spinner_sized(time, &t, 12.)));
+        let prompt = div()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(relative(0.85))
+                    .px(px(t.space.md))
+                    .py(px(t.space.sm))
+                    .rounded(px(m.composer_radius.max(10.)))
+                    .bg(rgba(alpha(c.text, ink().well)))
+                    .text_size(px(t.typography.body))
+                    .line_height(relative(1.45))
+                    .text_color(rgb(c.text))
+                    .line_clamp(4)
+                    .child(request.text.clone()),
+            );
+        let line = |step: &welcome::FeedLine, window: &mut Window| -> AnyElement {
+            match step.kind.as_str() {
+                "answer" => div()
+                    .text_size(px(t.typography.body))
+                    .line_height(relative(1.45))
+                    .text_color(rgb(c.text))
+                    .line_clamp(6)
+                    .child(step.text.clone())
+                    .into_any_element(),
+                "thought" => div()
+                    .text_size(px(t.typography.body))
+                    .line_height(relative(1.45))
+                    .italic()
+                    .text_color(rgb(c.muted))
+                    .line_clamp(3)
+                    .child(step.text.clone())
+                    .into_any_element(),
+                _ => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .child(div().flex_none().size(px(12.)).child(if step.running {
+                        spinner_sized(time, &t, 12.).into_any_element()
+                    } else {
+                        symbol("checkmark", 10., c.muted, window).into_any_element()
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(t.typography.body))
+                            .text_color(rgb(c.secondary))
+                            .child(step.text.clone()),
+                    )
+                    .into_any_element(),
+            }
+        };
+        // The newest steps at the bottom; the oldest leave over the top.
+        const SHOWN: usize = 14;
+        let skip = sent.feed.len().saturating_sub(SHOWN);
+        let mut steps: Vec<AnyElement> =
+            sent.feed.iter().skip(skip).map(|s| line(s, window)).collect();
+        if sent.feed.is_empty() {
+            steps.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .child(spinner_sized(time, &t, 12.))
+                    .child(
+                        div()
+                            .text_size(px(t.typography.body))
+                            .text_color(rgb(c.muted))
+                            .child("Starting…"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let transcript = div()
+            .id("welcome-agent-thread")
+            .debug_selector(|| "welcome-agent-thread".into())
+            .role(Role::List)
+            .h(px(320.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .gap(px(t.space.md))
+            .px(px(t.space.xs))
+            .child(prompt)
+            .children(steps);
         div()
-            .id("welcome-generating")
-            .debug_selector(|| "welcome-generating".into())
+            .id("welcome-agent-panel")
+            .debug_selector(|| "welcome-agent-panel".into())
             .role(Role::Group)
-            .aria_label(sent.status.clone())
+            .aria_label("Agent")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.sm))
+            .p(px(t.space.sm))
+            .rounded(px(m.composer_radius + t.space.sm))
+            .bg(rgb(c.panel))
+            .border(px(m.border))
+            .border_color(rgb(c.hairline))
+            .shadow(window_shadow())
+            .child(header)
+            .child(transcript)
+            .child(composer)
+            .into_any_element()
+    }
+    /// "Made for how you work": the Agent's sparkles alone on the stage,
+    /// drawn by AppKit as the SF Symbol and bouncing layer by layer (still
+    /// when Reduce Motion is on).
+    fn agent_closeup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let still = self.tokens.accessibility.reduce_motion;
+        let symbol = self
+            .closeup
+            .get_or_insert_with(|| {
+                cx.new(|_| {
+                    crate::native_symbol::NativeSymbol::new(
+                        "sparkles",
+                        150.,
+                        0xffffff,
+                        if still {
+                            crate::native_symbol::SymbolMotion::None
+                        } else {
+                            crate::native_symbol::SymbolMotion::Bounce
+                        },
+                        "Agent",
+                        window,
+                    )
+                })
+            })
+            .clone();
+        div()
+            .id("welcome-agent-closeup")
+            .debug_selector(|| "welcome-agent-closeup".into())
+            .role(Role::Image)
+            .aria_label("The Agent's sparkles")
             .absolute()
             .inset_0()
-            .child(editor)
-            .child(aurora)
-            .child(model)
-            .child(message)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(symbol)
             .into_any_element()
     }
     /// The agent's button in the window's top-right corner while it works
@@ -1804,6 +2029,33 @@ impl WelcomeView {
         let c = &t.colors;
         let label = button.label.clone();
         let words = button.text.clone();
+        // At work: a spinner in the sparkles' place, and the plan's steps in
+        // turn after the words, each fading in as it comes up.
+        let working = !button.steps.is_empty();
+        let moving = working && !t.accessibility.reduce_motion;
+        if moving && self.clock.is_none() {
+            window.request_animation_frame();
+        }
+        let time = if moving && self.clock.is_none() { self.time() } else { 0. };
+        const EACH: f64 = 2.6;
+        let step = working.then(|| {
+            let at = (time / EACH).floor() as usize % button.steps.len();
+            let into = (time % EACH) / EACH;
+            // In over the first fifth, out over the last tenth.
+            let opacity = if moving {
+                ((into / 0.2).min((1. - into) / 0.1)).clamp(0., 1.) as f32
+            } else {
+                1.
+            };
+            div()
+                .min_w(px(0.))
+                .max_w(px(260.))
+                .truncate()
+                .text_size(px(ts().sm))
+                .text_color(rgb(c.secondary))
+                .opacity(opacity)
+                .child(format!("{}…", button.steps[at]))
+        });
         div()
             .id("welcome-agent")
             .debug_selector(|| "welcome-agent".into())
@@ -1815,7 +2067,7 @@ impl WelcomeView {
             .right(px(12.))
             .h(px(30.))
             .when(words.is_none(), |d| d.w(px(30.)).rounded(px(8.)))
-            .when(words.is_some(), |d| d.pl(px(10.)).pr(px(14.)).gap(px(6.)).rounded_full())
+            .when(words.is_some(), |d| d.pl(px(10.)).pr(px(14.)).gap(px(7.)).rounded_full())
             .bg(rgba(alpha(c.panel, 0.88)))
             .border(px(0.5))
             .border_color(hsla(0., 0., 1., 0.18))
@@ -1824,29 +2076,21 @@ impl WelcomeView {
             .flex()
             .items_center()
             .justify_center()
-            .child(crate::symbol::symbol(
-                "sparkles",
-                14.,
-                Weight::Regular,
-                c.text,
-                window,
-            ))
+            .child(if working {
+                spinner_sized(time, &t, 13.).into_any_element()
+            } else {
+                crate::symbol::symbol("sparkles", 14., Weight::Regular, c.text, window)
+                    .into_any_element()
+            })
             .children(words.map(|w| {
                 div()
+                    .flex_none()
                     .text_size(px(ts().sm))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(c.text))
                     .child(w)
             }))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(5.))
-                    .right(px(5.))
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(rgb(crate::scale().colors.welcome_section_accent)),
-            )
+            .children(step)
             .on_click(cx.listener(|v, _, _, cx| v.act("agent", cx)))
             .into_any_element()
     }
@@ -2161,6 +2405,13 @@ impl WelcomeView {
         }
         if let Some(tasks) = &frame.tasks {
             controls = controls.child(self.tasks(&kit, tasks));
+            // Its rows are still arriving: draw on.
+            if self.clock.is_none() && !t.accessibility.reduce_motion {
+                let since = self.tasks_since.get().unwrap_or_else(|| self.time());
+                if self.time() - since < TASK_PACE * (tasks.items.len() as f64 + 1.) + 0.4 {
+                    window.request_animation_frame();
+                }
+            }
         }
         if let Some(segments) = &frame.segments {
             // Centred in the column, as the title and the line over it.
@@ -2425,6 +2676,9 @@ impl WelcomeView {
                     .justify_center()
                     .child(div().w(px(wt().column)).child(card)),
             ),
+            (None, None) if frame.preview.as_deref() == Some("agent-closeup") => {
+                right.child(self.agent_closeup(window, cx))
+            }
             (None, None) => right.children(frame.preview.as_deref().and_then(|id| preview(id, window))),
         }
         .when(!top_slots.is_empty(), |d| {
@@ -3874,9 +4128,145 @@ fn check(size: f32, p: f32) -> impl IntoElement + use<> {
     )
     .size(px(size))
 }
+/// "Your interface"'s field: the orange field's make in violet, a lit top
+/// to a deep base, a soft light from the upper left and the same grain.
+fn section_field() -> Div {
+    let colors = &crate::scale().colors;
+    let light = div()
+        .absolute()
+        .left(px(-140.))
+        .top(px(-200.))
+        .size(px(420.))
+        .rounded_full()
+        .shadow(vec![BoxShadow {
+            color: hsla(250. / 360., 1., 0.85, 0.36).into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(220.),
+            spread_radius: px(40.),
+            inset: false,
+        }]);
+    let mut grain = div().absolute().inset_0().opacity(0.07).overflow_hidden();
+    if let Some((image, (w, h))) = picture("grain") {
+        let (w, h) = (w as f32 / 2., h as f32 / 2.);
+        let (columns, rows) = ((wt().half / w).ceil() as usize, (900. / h).ceil() as usize);
+        for row in 0..rows {
+            for column in 0..columns {
+                grain = grain.child(
+                    img(ImageSource::Render(image.clone()))
+                        .absolute()
+                        .left(px(column as f32 * w))
+                        .top(px(row as f32 * h))
+                        .w(px(w))
+                        .h(px(h)),
+                );
+            }
+        }
+    }
+    div()
+        .debug_selector(|| "welcome-section-field".into())
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .bg(linear_gradient(
+            160.,
+            linear_color_stop(rgb(colors.welcome_section_light), 0.),
+            linear_color_stop(rgb(colors.welcome_section_deep), 1.),
+        ))
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            180.,
+            linear_color_stop(hsla(250. / 360., 0.7, 0.08, 0.), 0.45),
+            linear_color_stop(hsla(250. / 360., 0.7, 0.08, 0.42), 1.),
+        )))
+        .child(light)
+        .child(grain)
+}
+/// Seconds between the agent's plan rows arriving.
+const TASK_PACE: f64 = 0.9;
+/// A working pill's room either side, and between its ring and words.
+const PILL_PAD: f32 = 8.;
+const PILL_GAP: f32 = 5.;
+fn tabular_digits() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+/// A working pill's words' width, as the pill sets them (its size and
+/// weight, digits all one width).
+fn pill_text_width(words: &str, window: &mut Window) -> f32 {
+    let style = window.text_style();
+    let font = Font {
+        family: pm_design::TEXT_FONT.into(),
+        weight: FontWeight::MEDIUM,
+        features: tabular_digits(),
+        ..style.font()
+    };
+    let run = TextRun {
+        len: words.len(),
+        font,
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(words.to_owned().into(), px(ts().xs), &[run])
+            .width,
+    )
+    .ceil()
+}
+/// A ring `fraction` full, from twelve o'clock, over a faint track.
+pub fn progress_ring(fraction: f32, tokens: &Tokens, size: f32) -> impl IntoElement + use<> {
+    let (colour, track) = (tokens.colors.secondary, tokens.colors.text);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = f64::from(size) / 2. - 1.;
+            let centre = bounds.center();
+            let at = |turn: f64| {
+                let angle = (turn - 0.25) * std::f64::consts::TAU;
+                centre
+                    + point(
+                        px((angle.cos() * radius) as f32),
+                        px((angle.sin() * radius) as f32),
+                    )
+            };
+            const SEGMENTS: usize = 32;
+            let mut ring = PathBuilder::stroke(px(1.5));
+            ring.move_to(at(0.));
+            for segment in 1..=SEGMENTS {
+                ring.line_to(at(segment as f64 / SEGMENTS as f64));
+            }
+            if let Ok(path) = ring.build() {
+                window.paint_path(path, rgba(alpha(track, 0.18)));
+            }
+            let end = f64::from(fraction.clamp(0., 1.));
+            if end > 0. {
+                let mut arc = PathBuilder::stroke(px(1.5));
+                arc.move_to(at(0.));
+                let steps = ((SEGMENTS as f64 * end).ceil() as usize).max(1);
+                for step in 1..=steps {
+                    arc.line_to(at(end * step as f64 / steps as f64));
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(colour));
+                }
+            }
+        },
+    )
+    .flex_none()
+    .size(px(size))
+}
+/// A row's status that is work under way, not a settled line.
+fn status_working(status: &str) -> bool {
+    status.ends_with('…') || status.ends_with('%')
+}
 pub fn spinner(time: f64, tokens: &Tokens) -> impl IntoElement + use<> {
+    spinner_sized(time, tokens, tokens.typography.reading)
+}
+/// The spinner at `size` points (a row's status pill keeps it small).
+pub fn spinner_sized(time: f64, tokens: &Tokens, size: f32) -> impl IntoElement + use<> {
     let colour = tokens.colors.secondary;
-    let size = tokens.typography.reading;
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -3980,219 +4370,7 @@ fn field() -> Div {
 
 /// "Your interface"'s field: the orange field's make in violet, a lit top
 /// to a deep base, a soft light from the upper left and the same grain.
-fn section_field() -> Div {
-    let colors = &crate::scale().colors;
-    let light = div()
-        .absolute()
-        .left(px(-140.))
-        .top(px(-200.))
-        .size(px(420.))
-        .rounded_full()
-        .shadow(vec![BoxShadow {
-            color: hsla(250. / 360., 1., 0.85, 0.36).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(220.),
-            spread_radius: px(40.),
-            inset: false,
-        }]);
-    let mut grain = div().absolute().inset_0().opacity(0.07).overflow_hidden();
-    if let Some((image, (w, h))) = picture("grain") {
-        let (w, h) = (w as f32 / 2., h as f32 / 2.);
-        let (columns, rows) = ((wt().half / w).ceil() as usize, (900. / h).ceil() as usize);
-        for row in 0..rows {
-            for column in 0..columns {
-                grain = grain.child(
-                    img(ImageSource::Render(image.clone()))
-                        .absolute()
-                        .left(px(column as f32 * w))
-                        .top(px(row as f32 * h))
-                        .w(px(w))
-                        .h(px(h)),
-                );
-            }
-        }
-    }
-    div()
-        .debug_selector(|| "welcome-section-field".into())
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .bg(linear_gradient(
-            160.,
-            linear_color_stop(rgb(colors.welcome_section_light), 0.),
-            linear_color_stop(rgb(colors.welcome_section_deep), 1.),
-        ))
-        .child(div().absolute().inset_0().bg(linear_gradient(
-            180.,
-            linear_color_stop(hsla(250. / 360., 0.7, 0.08, 0.), 0.45),
-            linear_color_stop(hsla(250. / 360., 0.7, 0.08, 0.42), 1.),
-        )))
-        .child(light)
-        .child(grain)
-}
 
-/// The editor's top-right corner up close (the intro to "Your interface"):
-/// its toolbar's glass tools, the Agent button lit, its tooltip, and the
-/// editor soft behind.
-fn agent_closeup(window: &Window) -> AnyElement {
-    let colors = &crate::scale().colors;
-    let white = colors.white;
-    let edge = |a: f32| hsla(0., 0., 1., a);
-    let glyph = |name: &str, size: f32| -> AnyElement {
-        crate::symbol::symbol(name, size, Weight::Regular, white, window).into_any_element()
-    };
-    let behind = picture("welcome").map(|(image, (w, h))| {
-        let width = 640.;
-        div()
-            .absolute()
-            .left(px(-60.))
-            .top(px(330.))
-            .w(px(width))
-            .h(px(width * h as f32 / w as f32))
-            .rounded(px(30.))
-            .overflow_hidden()
-            .opacity(0.7)
-            .filter(vec![Filter::Blur(px(4.))])
-            .child(img(ImageSource::Render(image)).size_full())
-    });
-    let tool = |name: &str, on: bool| {
-        div()
-            .size(px(58.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(on, |d| d.bg(edge(0.12)))
-            .child(glyph(name, 24.))
-    };
-    let tools = div()
-        .flex()
-        .gap(px(6.))
-        .p(px(8.))
-        .rounded_full()
-        .bg(edge(0.07))
-        .border(px(1.))
-        .border_color(edge(0.12))
-        .child(tool("cursorarrow", true))
-        .child(tool("scope", false))
-        .child(tool("square.on.circle", false));
-    let agent = div()
-        .relative()
-        .size(px(84.))
-        .rounded_full()
-        .bg(edge(0.1))
-        .border(px(1.))
-        .border_color(edge(0.28))
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(250. / 360., 1., 0.74, 0.22).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(6.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(250. / 360., 1., 0.74, 0.55).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(46.),
-                spread_radius: px(8.),
-                inset: false,
-            },
-        ])
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(glyph("sparkles", 36.))
-        .child(
-            div()
-                .absolute()
-                .top(px(9.))
-                .right(px(9.))
-                .size(px(14.))
-                .rounded_full()
-                .bg(rgb(colors.welcome_field_light))
-                .border(px(2.5))
-                .border_color(rgb(colors.welcome_ground)),
-        );
-    let corner = div()
-        .absolute()
-        .left(px(-20.))
-        .right(px(34.))
-        .top(px(150.))
-        .h(px(270.))
-        .overflow_fade(Edges::<AbsoluteLength> {
-            top: px(0.).into(),
-            bottom: px(0.).into(),
-            left: px(150.).into(),
-            right: px(0.).into(),
-        })
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(rgb(colors.welcome_ground))
-                .rounded_tr(px(44.))
-                .border(px(1.))
-                .border_color(edge(0.16))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top_0()
-                        .h(px(118.))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(22.))
-                        .pr(px(30.))
-                        .child(tools)
-                        .child(agent),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(118.))
-                        .bottom_0()
-                        .bg(rgb(pm_design::mix(colors.welcome_ground, white, 0.04)))
-                        .border_t(px(1.))
-                        .border_color(edge(0.08))
-                        .pt(px(26.))
-                        .pl(px(116.))
-                        .text_size(px(ts().x3l))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(pm_design::mix(white, colors.welcome_ground, 0.45)))
-                        .child("RGB ⌃"),
-                ),
-        );
-    let tip = div()
-        .absolute()
-        .right(px(56.))
-        .top(px(282.))
-        .px(px(16.))
-        .py(px(8.))
-        .rounded(px(12.))
-        .bg(hsla(240. / 360., 0.03, 0.12, 0.94))
-        .border(px(1.))
-        .border_color(edge(0.16))
-        .text_size(px(ts().xl))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(white))
-        .child("Agent");
-    div()
-        .id("welcome-agent-closeup")
-        .debug_selector(|| "welcome-agent-closeup".into())
-        .role(Role::Image)
-        .aria_label("The Agent button, top right in the editor")
-        .absolute()
-        .inset_0()
-        .children(behind)
-        .child(corner)
-        .child(tip)
-        .into_any_element()
-}
 
 /// The windows of the editors picked, stacked in the order picked: the
 /// newest in front, the older ones showing their title bars above it.
@@ -4298,10 +4476,7 @@ fn resolve_preview_id(id: &str) -> String {
 /// app on a synthetic project, framed on the step's subject) floating on the
 /// field at a little under its size, with its own corners, a hairline rim and
 /// a soft shadow, running off the field's right and bottom edges.
-fn preview(id: &str, window: &Window) -> Option<AnyElement> {
-    if id == "agent-closeup" {
-        return Some(agent_closeup(window));
-    }
+fn preview(id: &str, _window: &Window) -> Option<AnyElement> {
     if let Some(ids) = id.strip_prefix("stack:") {
         return window_stack(ids);
     }

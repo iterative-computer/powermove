@@ -486,9 +486,10 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         // (still, step, the timeline chosen, the Powermove account signed in)
         let shots = [
             ("1-welcome", None, "layers", None),
-            ("2-timeline-layers", Some(Step::Timeline), "layers", None),
-            ("2b-timeline-tracks", Some(Step::Timeline), "tracks", None),
             ("3-agent", Some(Step::Agent), "layers", None),
+            ("3c-interface", Some(Step::InterfaceIntro), "layers", None),
+            ("3d-agent-downloading", Some(Step::Agent), "layers", None),
+            ("3e-agent-installing", Some(Step::Agent), "layers", None),
             ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
             ("4-speech-model", Some(Step::Transcription), "layers", None),
             ("5-all-set", Some(Step::Workspace), "layers", None),
@@ -506,7 +507,12 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                                     timeline: timeline.into(),
                                     ..Default::default()
                                 },
-                                &Default::default(),
+                                // A runtime's first download, under way.
+                                &match name {
+                                    "3d-agent-downloading" => [("claude".to_owned(), "7%".to_owned())].into(),
+                                    "3e-agent-installing" => [("claude".to_owned(), "Installing…".to_owned())].into(),
+                                    _ => Default::default(),
+                                },
                                 powermove,
                                 None,
                             ),
