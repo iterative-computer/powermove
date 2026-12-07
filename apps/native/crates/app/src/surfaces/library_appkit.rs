@@ -13,13 +13,21 @@ pub fn show_link(link: &objc2_app_kit::NSButton, form: &super::form::NewProjectF
     } else {
         NSControlStateValueOff
     });
-    link.setImage(
-        NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(symbol),
-            None,
-        )
-        .as_deref(),
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        None,
     );
+    link.setImage(image.as_deref());
+    // Locked: the chain in the label ink; unlocked: faint.
+    let tint = if form.linked == Some(true) {
+        objc2_app_kit::NSColor::labelColor()
+    } else {
+        objc2_app_kit::NSColor::tertiaryLabelColor()
+    };
+    link.setContentTintColor(Some(&tint));
+    // A momentary-change button draws its alternate image while pressed:
+    // the same symbol, so it never blanks under the pointer.
+    link.setAlternateImage(image.as_deref());
 }
 
 /// S018 native fields; publication/validation remain NewProjectForm-owned.
@@ -80,7 +88,9 @@ pub fn new_project_sheet(
     sheet.button("link", "", !form.submitting, false, false);
     let link = sheet.buttons["link"].clone();
     link.setBordered(false);
-    link.setButtonType(NSButtonType::PushOnPushOff);
+    // The chain's tint shows the lock (`show_link`), so the button is
+    // momentary: a borderless on/off button would also draw its On state.
+    link.setButtonType(NSButtonType::MomentaryChange);
     show_link(&link, form);
     sheet.trailing(&link);
     if let Some(error) = errors.size {
