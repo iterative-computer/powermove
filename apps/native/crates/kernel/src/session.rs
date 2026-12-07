@@ -122,6 +122,13 @@ pub enum ShellCall {
     CompactAll,
     Trash(String),
     Restore(String),
+    /// Delete Forever / Empty Trash: these Trash rows (all of them when
+    /// `None`) leave Home for `projectArchive`; their slots stay on disk.
+    /// Replies `Changed(true)` when any row moved.
+    Archive(Option<Vec<String>>),
+    /// Archives Trash rows deleted before this Unix-ms time (Home's
+    /// two-week Trash). Replies `Changed(true)` when any row moved.
+    ExpireTrash(f64),
     Duplicate {
         project: String,
         id: String,
@@ -1287,6 +1294,26 @@ impl Kernel {
                 w.flush().map_err(failure)?;
                 Ok(ShellReply::Changed(true))
             }
+            ShellCall::Archive(ids) => {
+                if let Some(ids) = &ids
+                    && self.sessions.values().any(|s| {
+                        ids.contains(&s.handle.project)
+                            || matches!(&s.destination, Destination::Library(p) if ids.contains(p))
+                    })
+                {
+                    return Err(failure("Close the project before deleting it"));
+                }
+                let w = self.library.as_ref().ok_or_else(|| failure("No library"))?;
+                Ok(ShellReply::Changed(w.archive(ids.as_deref()).map_err(failure)? > 0))
+            }
+            ShellCall::ExpireTrash(cutoff) => Ok(ShellReply::Changed(
+                self.library
+                    .as_ref()
+                    .ok_or_else(|| failure("No library"))?
+                    .expire_trash(cutoff)
+                    .map_err(failure)?
+                    > 0,
+            )),
             ShellCall::Restore(id) => Ok(ShellReply::Changed(
                 self.library
                     .as_ref()

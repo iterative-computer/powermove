@@ -8068,3 +8068,55 @@ fn profile_hygiene_replays_only_a_published_settings_transaction() {
     assert!(!dir.path("store/settings.pending").exists());
     assert!(!dir.path("store/.settings-stage").exists());
 }
+
+#[test]
+fn delete_forever_empty_trash_and_two_week_expiry_archive_rows_and_keep_slots() {
+    let dir = common::TempDir::new("archive");
+    let mut k = kernel(&dir.0);
+    for id in ["A", "B", "C"] {
+        let h = open(&mut k, id, SessionSource::New(value()));
+        edit(&mut k, id, 50.0);
+        k.shell(ShellCall::Close(h)).unwrap();
+        k.shell(ShellCall::Trash(id.into())).unwrap();
+    }
+    let store = LibraryStore::open(&dir.0);
+    assert_eq!(store.trash().unwrap().len(), 3);
+
+    // Two weeks: only rows deleted before the cutoff leave the Trash.
+    let ShellReply::Changed(false) = k.shell(ShellCall::ExpireTrash(0.)).unwrap() else {
+        panic!("nothing is older than the epoch")
+    };
+    assert_eq!(store.trash().unwrap().len(), 3);
+
+    // Delete Forever: one row moves to the archive; its slots stay.
+    let ShellReply::Changed(true) = k.shell(ShellCall::Archive(Some(vec!["A".into()]))).unwrap()
+    else {
+        panic!()
+    };
+    let ids = |rows: Vec<pm_kernel::library::LibraryEntry>| {
+        let mut ids: Vec<_> = rows.into_iter().map(|r| r.id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(store.trash().unwrap()), ["B", "C"]);
+    assert_eq!(ids(store.archived().unwrap()), ["A"]);
+    assert!(store.load("A").unwrap().unwrap().history.is_some(), "slots are kept");
+    assert!(store.archived().unwrap()[0].raw.get("archivedAt").is_some());
+    // An archived project can't come back through Restore.
+    let ShellReply::Changed(false) = k.shell(ShellCall::Restore("A".into())).unwrap() else {
+        panic!()
+    };
+
+    // Expiry past now archives the rest; Empty Trash then has nothing to do.
+    let ShellReply::Changed(true) = k.shell(ShellCall::ExpireTrash(f64::MAX)).unwrap() else {
+        panic!()
+    };
+    assert!(store.trash().unwrap().is_empty());
+    assert_eq!(ids(store.archived().unwrap()), ["A", "B", "C"]);
+    let ShellReply::Changed(false) = k.shell(ShellCall::Archive(None)).unwrap() else {
+        panic!()
+    };
+    assert!(store.projects().unwrap().is_empty());
+    let summary = store.summary().unwrap();
+    assert_eq!(summary.orphan_slots, 0, "archived slots are accounted for");
+}

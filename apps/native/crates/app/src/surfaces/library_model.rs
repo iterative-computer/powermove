@@ -273,7 +273,7 @@ pub fn empty_state(query: &Query) -> EmptyState {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here until you restore or permanently delete them."
+                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
                     .into(),
             action: None,
         }
@@ -355,6 +355,22 @@ pub fn delete_alert(name: &str) -> Alert<bool> {
         vec![
             Button::new("Cancel", false).default().cancel(),
             Button::new("Delete Forever", true).destructive(),
+        ],
+    )
+    .critical()
+}
+pub fn empty_trash_alert(count: usize) -> Alert<bool> {
+    let what = if count == 1 {
+        "the project".to_owned()
+    } else {
+        format!("all {count} projects")
+    };
+    Alert::new(
+        format!("Delete {what} in the Trash forever?"),
+        "They’re archived in Powermove’s storage and can’t be opened from Home again. Projects are also deleted automatically after two weeks in the Trash.",
+        vec![
+            Button::new("Cancel", false).default().cancel(),
+            Button::new("Empty Trash", true).destructive(),
         ],
     )
     .critical()

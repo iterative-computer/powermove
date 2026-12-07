@@ -1045,9 +1045,10 @@ fn place_file(from: &Path, target: &Path, entry: &disk::FileEntry, native: &Path
     disk::sync_staged(&File::open(target.parent().unwrap())?)?;
     Ok(())
 }
-const PROJECT_FAMILIES: [&str; 9] = [
+const PROJECT_FAMILIES: [&str; 10] = [
     "projects",
     "projectTrash",
+    "projectArchive",
     "autosave",
     "project",
     "projectJournal",

@@ -2308,6 +2308,37 @@ impl Render for ProjectLibrary {
                     }))
             }))
             .child(div().flex_1())
+            // In the Trash: Empty Trash…, a text action like the sort. It
+            // asks first; projects also leave after two weeks on their own.
+            .children(
+                (section == Section::Deleted && self.controller.trash_count() > 0).then(|| {
+                    kit.wash(
+                        div()
+                            .id("home-empty-trash")
+                            .debug_selector(|| "home-empty-trash".into())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .h(px(m.control))
+                            .px(px(t.space.md + t.space.hair))
+                            .rounded(px(t.radius.md))
+                            .role(Role::Button)
+                            .tab_index(0)
+                            .aria_label("Empty Trash…")
+                            .text_role(&t, Text::Body)
+                            .text_color(rgb(c.muted))
+                            .child(kit.symbol("trash", m.symbol_toolbar, Weight::Regular, c.muted))
+                            .child("Empty Trash…")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let _ = v.controller.empty_trash();
+                                v.pump(cx);
+                            })),
+                        kit::key("home-empty-trash"),
+                        t.radius.md,
+                    )
+                }),
+            )
             // The sort is a text action: it opens our menu.
             .child(
                 kit.wash(
