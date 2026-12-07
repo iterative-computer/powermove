@@ -1,10 +1,88 @@
 {
- "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02; Cohere Transcribe no longer recommended: it smooths over ums and restarts, owner decision 2026-12-03; Parakeet Unified EN no longer recommended: Parakeet Ultra replaced it as the default)",
+ "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02), Cohere Transcribe 2 Nano and Cohere Transcribe 2 (w260, 2026-12-07: Nano first, the default for new installs and the only recommended model; Cohere Transcribe 2 replaced Cohere Transcribe 03-2026, which smoothed over ums and restarts; Parakeet Ultra, the default before, stays)",
  "models": [
+  {
+   "id": "cohere-transcribe-2.0-nano",
+   "name": "Cohere Transcribe 2 Nano",
+   "description": "Keeps the ums, restarts and repeats, and times each word. 14 languages.",
+   "family": "cohere",
+   "languages": "multi",
+   "languageCodes": [
+    "en",
+    "fr",
+    "de",
+    "it",
+    "es",
+    "pt",
+    "el",
+    "nl",
+    "pl",
+    "zh",
+    "ja",
+    "ko",
+    "vi",
+    "ar"
+   ],
+   "detectsLanguage": true,
+   "timing": "word",
+   "speed": 0.85,
+   "accuracy": 0.95,
+   "recommended": true,
+   "featured": true,
+   "wordTimestamps": true,
+   "license": "Apache 2.0 · Cohere",
+   "files": [
+    {
+     "name": "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+     "size": 334728224,
+     "sha256": "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
+     "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+    }
+   ]
+  },
+  {
+   "id": "cohere-transcribe-2.0",
+   "name": "Cohere Transcribe 2",
+   "description": "More accurate than Nano on noisy audio and outside English, and about three times slower. Keeps the ums and restarts. 14 languages.",
+   "family": "cohere",
+   "languages": "multi",
+   "languageCodes": [
+    "en",
+    "fr",
+    "de",
+    "it",
+    "es",
+    "pt",
+    "el",
+    "nl",
+    "pl",
+    "zh",
+    "ja",
+    "ko",
+    "vi",
+    "ar"
+   ],
+   "detectsLanguage": true,
+   "timing": "word",
+   "speed": 0.6,
+   "accuracy": 0.96,
+   "recommended": false,
+   "featured": true,
+   "wordTimestamps": true,
+   "license": "Apache 2.0 · Cohere",
+   "files": [
+    {
+     "name": "cohere-transcribe-2.0-Q4_K_M.gguf",
+     "size": 1404711296,
+     "sha256": "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
+     "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q4_K_M.gguf"
+    }
+   ]
+  },
   {
    "id": "parakeet-ultra",
    "name": "Parakeet Ultra",
-   "description": "Keeps every um, restart and repeat. 25 languages.",
+   "description": "Fast, in 25 European languages.",
    "family": "parakeet",
    "languages": "multi",
    "languageCodes": [
@@ -38,7 +116,7 @@
    "timing": "word",
    "speed": 0.79,
    "accuracy": 0.92,
-   "recommended": true,
+   "recommended": false,
    "featured": true,
    "wordTimestamps": true,
    "license": "CC BY 4.0 · Moondream, from NVIDIA Parakeet",
@@ -366,45 +444,6 @@
      "size": 218447552,
      "sha256": "e13c7f5d0952b056a027cfffec13e3a3a134d1608babed24f983568f141e297c",
      "url": "https://huggingface.co/handy-computer/canary-180m-flash-gguf/resolve/b147f9dc52b59f0998e410540a84727bd86457fd/canary-180m-flash-Q8_0.gguf"
-    }
-   ]
-  },
-  {
-   "id": "cohere-transcribe-03-2026",
-   "name": "Cohere Transcribe",
-   "description": "Accurate on clean speech in 14 languages, and slower. Smooths over ums and restarts, so it is not the one for cutting dialogue.",
-   "family": "cohere",
-   "languages": "multi",
-   "languageCodes": [
-    "en",
-    "fr",
-    "de",
-    "es",
-    "it",
-    "pt",
-    "nl",
-    "pl",
-    "el",
-    "ar",
-    "ja",
-    "zh",
-    "vi",
-    "ko"
-   ],
-   "detectsLanguage": false,
-   "timing": "none",
-   "speed": 0.63,
-   "accuracy": 0.92,
-   "recommended": false,
-   "featured": false,
-   "wordTimestamps": false,
-   "license": "Apache 2.0 · Cohere",
-   "files": [
-    {
-     "name": "cohere-transcribe-03-2026-Q5_K_M.gguf",
-     "size": 1770270208,
-     "sha256": "14d02f1ad6dd77b3a60f82639879012c3adb4fe25c50a5a47a2c4c661daf1558",
-     "url": "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/dfa4adebb64f3076b7b6b90b721275cc069cb421/cohere-transcribe-03-2026-Q5_K_M.gguf"
     }
    ]
   }

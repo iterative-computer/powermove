@@ -1161,25 +1161,29 @@ mod tests {
     #[test]
     fn the_pinned_catalog_is_mains() {
         let models = catalog();
-        assert_eq!(models.len(), 8);
-        // Main's catalogue, but for owner decisions: Parakeet Ultra, which
-        // keeps every filler and restart, leads it (2026-12-02), so it is the
-        // default for a new install (the first model ready, as `reselect`
-        // picks it), and it is the only model recommended: not Nemotron
-        // (2026-11-25), nor Cohere Transcribe, which smooths over fillers
-        // (2026-12-03), nor Parakeet Unified EN, the old default.
+        assert_eq!(models.len(), 9);
+        // Main's catalogue, but for owner decisions: Cohere Transcribe 2
+        // Nano, which keeps every filler and restart and was the most
+        // accurate on the editing clips (w260, 2026-12-07), leads it, so it is
+        // the default for a new install (the first model ready, as `reselect`
+        // picks it), and it is the only model recommended: not Parakeet
+        // Ultra (the default before it), Nemotron (2026-11-25) or Parakeet
+        // Unified EN (the default before Ultra).
         let first = &models[0];
-        assert_eq!(first.id, "parakeet-ultra");
+        assert_eq!(first.id, "cohere-transcribe-2.0-nano");
         assert!(first.recommended && first.featured && first.word_timestamps);
-        let unified = &models[1];
-        assert_eq!(unified.id, "parakeet-unified-en-0.6b");
+        assert!(first.detects_language && first.language_codes.len() == 14);
+        assert_eq!(first.timing, "word");
+        assert_eq!(models[1].id, "cohere-transcribe-2.0");
+        assert!(models.iter().all(|m| m.id != "cohere-transcribe-03-2026"));
+        let unified = models.iter().find(|m| m.id == "parakeet-unified-en-0.6b").unwrap();
         assert_eq!(unified.lag, Some([0.32, 0.2, 0.]));
         let recommended: Vec<_> = models
             .iter()
             .filter(|m| m.recommended)
             .map(|m| m.id.as_str())
             .collect();
-        assert_eq!(recommended, ["parakeet-ultra"]);
+        assert_eq!(recommended, ["cohere-transcribe-2.0-nano"]);
         for model in catalog_with_aligner() {
             let file = &model.files[0];
             assert!(file.url.starts_with("https://huggingface.co/"), "{}", file.url);
@@ -1187,7 +1191,7 @@ mod tests {
             assert!(file.url.contains("/resolve/") && !file.url.contains("/resolve/main/"));
             assert_eq!(file.sha256.len(), 64);
         }
-        let ultra = first;
+        let ultra = models.iter().find(|m| m.id == "parakeet-ultra").unwrap();
         assert_eq!(ultra.timing, "word");
         assert!(ultra.detects_language && ultra.language_codes.len() == 25);
         assert!(models.iter().all(|m| !m.is_aligner()));
@@ -1213,8 +1217,8 @@ mod tests {
     }
     fn editing_catalog(dir: &Path) -> Vec<Model> {
         vec![
-            local(dir, "parakeet-ultra", &[1u8; 6000]),
-            local(dir, "parakeet-unified-en-0.6b", &[2u8; 5000]),
+            local(dir, "cohere-transcribe-2.0-nano", &[1u8; 6000]),
+            local(dir, "parakeet-ultra", &[2u8; 5000]),
             local(dir, "wav2vec2-base-960h", &[3u8; 4000]),
         ]
     }
@@ -1228,8 +1232,7 @@ mod tests {
         );
     }
     /// A new install: the first model downloaded is the one in use, picked
-    /// for the person, and the aligner arrives after it unasked. Downloading
-    /// Ultra from Settings then leaves Unified in use: nothing switches.
+    /// for the person, and the aligner arrives after it unasked.
     #[test]
     fn a_fresh_profile_gets_the_aligner_with_its_model() {
         let root = scratch("fresh-default");
@@ -1239,7 +1242,7 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
-        store.download_in_turn(vec!["parakeet-ultra".into()]);
+        store.download_in_turn(vec!["cohere-transcribe-2.0-nano".into()]);
         for _ in 0..500 {
             if store.aligner_file().is_some() {
                 break;
@@ -1249,7 +1252,7 @@ mod tests {
         wait_idle(&store);
         assert!(!store.aligner_arriving());
         let status = store.status();
-        assert_eq!(status["activeModelId"], "parakeet-ultra", "{status}");
+        assert_eq!(status["activeModelId"], "cohere-transcribe-2.0-nano", "{status}");
         assert_eq!(status["activeModelChosen"], false);
         assert!(store.aligner_file().is_some(), "{status}");
         // The aligner's own landing brings nothing more.
@@ -1263,29 +1266,29 @@ mod tests {
         let root = scratch("existing-default");
         let models = root.join("models");
         let store = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
-        store.download("parakeet-unified-en-0.6b").unwrap();
-        wait(&store, "parakeet-unified-en-0.6b");
-        wait_idle(&store);
         store.download("parakeet-ultra").unwrap();
         wait(&store, "parakeet-ultra");
-        // A profile from before the flag: Unified, picked for the person.
+        wait_idle(&store);
+        store.download("cohere-transcribe-2.0-nano").unwrap();
+        wait(&store, "cohere-transcribe-2.0-nano");
+        // A profile from before Nano led: Ultra, picked for the person.
         std::fs::write(
             models.join("settings.json"),
-            r#"{"activeModelId":"parakeet-unified-en-0.6b","language":"auto"}"#,
+            r#"{"activeModelId":"parakeet-ultra","language":"auto"}"#,
         )
         .unwrap();
         let again = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
         let status = again.status();
-        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
         assert_eq!(status["activeModelChosen"], false);
         // Other settings keep the model and leave the choice unmarked.
         again.set_language("en").unwrap();
         assert_eq!(again.status()["activeModelChosen"], false);
-        again.set_active("parakeet-unified-en-0.6b").unwrap();
+        again.set_active("parakeet-ultra").unwrap();
         assert_eq!(again.status()["activeModelChosen"], true);
         let third = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
         let status = third.status();
-        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
         assert_eq!(status["activeModelChosen"], true);
         std::fs::remove_dir_all(root).unwrap();
     }
