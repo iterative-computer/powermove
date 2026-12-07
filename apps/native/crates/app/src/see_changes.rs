@@ -8,7 +8,9 @@
 //! turn's first step, undone on a copy), never from a record of our own.
 use crate::session::Controller;
 use gpui::{AppContext, Context};
-use pm_kernel::{Call, Caller, HistoryCall, KernelHandle, Published, Reply, Request, Writer};
+use pm_kernel::{
+    Call, Caller, ChangeCause, HistoryCall, KernelHandle, Origin, Published, Reply, Request, Writer,
+};
 use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -31,6 +33,13 @@ pub struct State {
     kept: HashSet<Writer>,
     /// (document, revision, writers) last reviewed.
     seen: Option<(u64, u64, Vec<Writer>)>,
+    /// The document whose edits `agent_at` and `person_at` follow.
+    edits_of: u64,
+    /// The revision of the agent's newest edit.
+    agent_at: u64,
+    /// The revision of the person's newest edit: once it is past the
+    /// agent's, they have moved on and the turn's marks are taken as kept.
+    person_at: u64,
     task: Option<gpui::Task<()>>,
 }
 
@@ -402,6 +411,48 @@ pub fn start_of(layers: &[Value], id: &str) -> Option<f64> {
     layers.iter().find(|l| l["id"] == id).and_then(|l| l["from"].as_f64())
 }
 
+impl State {
+    /// Follows who edited last: a person's own edit after the agent's (a
+    /// committed edit from the interface) settles the turn's marks, so the
+    /// change bar leaves once they carry on editing. A later agent edit
+    /// brings the marks back.
+    fn follow_edits(&mut self, p: &Published) {
+        let document = p.snapshot.doc_id;
+        if self.edits_of != document {
+            (self.edits_of, self.agent_at, self.person_at) = (document, 0, 0);
+        }
+        for change in p.changes.iter().filter(|c| c.doc_id == document) {
+            let (ChangeCause::Edit { origin, .. }
+            | ChangeCause::Write { origin, .. }
+            | ChangeCause::Restore { origin, .. }) = &change.cause
+            else {
+                continue;
+            };
+            let at = match origin {
+                Origin::Agent | Origin::Mcp => &mut self.agent_at,
+                // The person's own edit to a composition: not a panel, the
+                // workspace or a write the app makes for them.
+                Origin::Interface
+                    if matches!(change.cause, ChangeCause::Edit { .. }) && edits_layers(change) =>
+                {
+                    &mut self.person_at
+                }
+                _ => continue,
+            };
+            *at = (*at).max(change.revision);
+        }
+    }
+}
+
+/// Whether `change` writes a composition's layers (`comps/…` or the root's
+/// `layers`).
+fn edits_layers(change: &pm_kernel::Change) -> bool {
+    use pm_model::PathPart;
+    change.ops.iter().any(|op| {
+        matches!(op.path().first(), Some(PathPart::Key(k)) if *k == "comps" || *k == "layers")
+    })
+}
+
 impl Controller {
     /// Builds the review for the newest publication on a worker, when the
     /// document or the latest agent turn moved since the last one.
@@ -414,13 +465,15 @@ impl Controller {
         }
         let project = session.project.clone();
         let document = p.snapshot.doc_id;
+        self.review.follow_edits(&p);
+        let moved_on = self.review.person_at > self.review.agent_at;
         let writers: Vec<Writer> = self
             .mcp
             .latest_turn(&project, document)
             .map(|t| t.writers.iter().map(|(w, _)| *w).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| !self.review.kept.contains(w))
+            .filter(|w| !self.review.kept.contains(w) && !moved_on)
             .collect();
         let key = (document, p.revision(), writers.clone());
         if self.review.seen.as_ref() == Some(&key) {
