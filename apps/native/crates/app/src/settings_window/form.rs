@@ -122,6 +122,8 @@ pub(crate) struct Form {
     control_tx: async_channel::Sender<(u64, Id, Kind, Value)>,
     control_rx: Option<async_channel::Receiver<(u64, Id, Kind, Value)>>,
     scroll_rx: Option<async_channel::Receiver<()>>,
+    relayout_tx: async_channel::Sender<()>,
+    page: Retained<SettingsPage>,
     scroll_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     lazy_groups: Vec<Id>,
     app_icon: agent_app_icons::AppIcon,
@@ -139,8 +141,9 @@ impl Drop for Form {
 impl Form {
     pub(super) fn new(scroll: &NSScrollView) -> Self {
         let mtm = scroll.mtm();
-        let wrapper: Retained<SettingsDocument> =
-            unsafe { msg_send![SettingsDocument::alloc(mtm), init] };
+        let wrapper: Retained<SettingsPage> = unsafe {
+            msg_send![super(SettingsPage::alloc(mtm).set_ivars(PageState::default())), init]
+        };
         wrapper.setTranslatesAutoresizingMaskIntoConstraints(false);
         set_document(scroll, &wrapper);
         let document = Pile::new(mtm, false, section_spacing(), 0., 0.);
@@ -183,6 +186,7 @@ impl Form {
         ]);
         let (control_tx, control_rx) = async_channel::unbounded();
         let (scroll_tx, scroll_rx) = async_channel::bounded(1);
+        let relayout_tx = scroll_tx.clone();
         let clip = scroll.contentView();
         clip.setPostsBoundsChangedNotifications(true);
         clip.setPostsFrameChangedNotifications(true);
@@ -217,6 +221,8 @@ impl Form {
             control_tx,
             control_rx: Some(control_rx),
             scroll_rx: Some(scroll_rx),
+            relayout_tx,
+            page: wrapper.clone(),
             scroll_observers,
             lazy_groups: Vec::new(),
             app_icon: agent_app_icons::installed_app_icon,
@@ -327,7 +333,7 @@ impl Form {
                             let tokens =
                                 crate::settings_window::base_tokens(&owner.host.borrow().tokens);
                             if let Some(form) = owner.builtins.settings_form.as_mut() {
-                                form.sync_visible_rows(&tokens, cx);
+                                form.sync_visible_rows(&tokens, Some(cx));
                             }
                         })
                         .is_err()
@@ -340,8 +346,13 @@ impl Form {
         }
         let recorder = self.layout(&publication, tokens, Some(cx));
         self.publication = Some(publication);
-        if self.apply_reveal() {
-            self.sync_visible_rows(tokens, cx);
+        self.apply_reveal();
+        // A new page can move a lazy card (a filter removes what was above
+        // it) without the clip view scrolling: lay out now, and check the
+        // mounted rows against the card's real frame.
+        if !self.lazy_groups.is_empty() {
+            self.document.stack.layoutSubtreeIfNeeded();
+            self.sync_visible_rows(tokens, Some(cx));
         }
         if self.recorder != recorder
             && let Some(widget) = recorder.and_then(|id| self.widgets.get(&id))
@@ -406,10 +417,18 @@ impl Form {
         } = render;
         self.lazy_groups = lazy_groups;
         self.widgets.retain(|id, _| seen.contains(id));
+        self.page
+            .ivars()
+            .relayout
+            .replace((!self.lazy_groups.is_empty()).then(|| self.relayout_tx.clone()));
         recorder
     }
 
-    fn sync_visible_rows(&mut self, tokens: &pm_design::Tokens, cx: &mut Context<Controller>) {
+    fn sync_visible_rows(
+        &mut self,
+        tokens: &pm_design::Tokens,
+        mut cx: Option<&mut Context<Controller>>,
+    ) {
         if self.lazy_groups.is_empty() {
             return;
         }
@@ -478,7 +497,7 @@ impl Form {
                     recorder: None,
                     control_tx: self.control_tx.clone(),
                     tokens,
-                    cx: Some(cx),
+                    cx: cx.as_deref_mut(),
                     app_icon: self.app_icon,
                     lazy_groups: Vec::new(),
                     estimated_y: card_top,
@@ -511,8 +530,8 @@ impl Form {
         self.apply_reveal();
     }
 
-    fn apply_reveal(&mut self) -> bool {
-        let Some(target) = &self.reveal else { return false };
+    fn apply_reveal(&mut self) {
+        let Some(target) = &self.reveal else { return };
         let Some(view) = self
             .publication
             .as_ref()
@@ -525,7 +544,7 @@ impl Form {
             .and_then(|node| self.widgets.get(&node.id))
             .map(Widget::view)
         else {
-            return false;
+            return;
         };
         self.document.stack.layoutSubtreeIfNeeded();
         let clip = self.scroll.contentView();
@@ -533,7 +552,6 @@ impl Form {
         clip.scrollToPoint(NSPoint::new(0., (rect.origin.y - page_top()).max(0.)));
         self.scroll.reflectScrolledClipView(&clip);
         self.reveal = None;
-        true
     }
 }
 
@@ -634,6 +652,13 @@ pub(crate) fn capture(inputs: &std::path::Path, output: &std::path::Path) -> any
                     theme,
                     "settled",
                 );
+                form.borrow_mut().publication = Some(publication.clone());
+                let lazy = std::cell::RefCell::new(Ok(()));
+                appearance.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
+                    *lazy.borrow_mut() = lazy_rows_follow_their_card(&mut form.borrow_mut(), &tokens);
+                }));
+                lazy.into_inner()
+                    .with_context(|| format!("Settings fixture {name} ({theme})"))?;
                 let bitmap = scroll
                     .bitmapImageRepForCachingDisplayInRect(bounds)
                     .context("offscreen Settings bitmap")?;
@@ -655,10 +680,203 @@ pub(crate) fn capture(inputs: &std::path::Path, output: &std::path::Path) -> any
             })?;
         }
     }
+    recorder_keeps_focus_when_a_footer_appears(mtm)?;
+    eprintln!("SETTINGS_RECORDER_FOCUS ok");
     anyhow::ensure!(
         hidden_titles == 0,
         "Settings review found {hidden_titles} unusable row titles"
     );
+    Ok(())
+}
+
+/// Every lazy Shortcuts card has a mounted row, at its row's place, for each
+/// row inside the visible clip: after scrolling into the card, and after the
+/// card moves down the page with the clip view standing still (as a filter
+/// that changes what is above it does).
+#[cfg(debug_assertions)]
+fn lazy_rows_follow_their_card(form: &mut Form, tokens: &pm_design::Tokens) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    if form.lazy_groups.is_empty() {
+        return Ok(());
+    }
+    let check = |form: &Form, pass: &str| -> anyhow::Result<usize> {
+        let surface = &form.publication.as_ref().expect("a laid out form").surface;
+        let clip = form.scroll.contentView();
+        let visible = clip.bounds();
+        let step = row_height() + 1.;
+        let mut checked = 0;
+        for group_id in &form.lazy_groups {
+            let (Some(node), Some(Widget::Group(group))) =
+                (surface.node(*group_id), form.widgets.get(group_id))
+            else {
+                anyhow::bail!("{pass}: a lazy card left the form");
+            };
+            let card = group
+                .box_view
+                .convertRect_toView(group.box_view.bounds(), Some(&clip));
+            let ordered = group.box_view.ivars().ordered.borrow();
+            for (index, row_id) in node.children.iter().enumerate() {
+                let top = card.origin.y + index as f64 * step;
+                if top + row_height() < visible.origin.y
+                    || top > visible.origin.y + visible.size.height
+                {
+                    continue;
+                }
+                anyhow::ensure!(
+                    group.mounted_ids.contains(row_id),
+                    "{pass}: visible Shortcuts row {index} is blank (not mounted)"
+                );
+                let row = ordered
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, row)| row.frame())
+                    .with_context(|| format!("{pass}: row {index} has no view"))?;
+                anyhow::ensure!(
+                    (row.origin.y - index as f64 * step).abs() < 0.5 && row.size.width > 0.,
+                    "{pass}: row {index} is at {:?}, not its place in the card",
+                    row
+                );
+                checked += 1;
+            }
+        }
+        Ok(checked)
+    };
+    // Scroll the last lazy card's bottom into view.
+    let clip = form.scroll.contentView();
+    let first = *form.lazy_groups.last().expect("a lazy card");
+    let card_mid = match form.widgets.get(&first) {
+        Some(Widget::Group(group)) => {
+            let rect = group
+                .box_view
+                .convertRect_toView(group.box_view.bounds(), Some(&clip));
+            rect.origin.y + rect.size.height - clip.bounds().size.height / 2.
+        }
+        _ => anyhow::bail!("the lazy card has no view"),
+    };
+    clip.scrollToPoint(NSPoint::new(0., (card_mid - clip.bounds().size.height / 2.).max(0.)));
+    form.scroll.reflectScrolledClipView(&clip);
+    form.sync_visible_rows(tokens, None);
+    form.scroll.layoutSubtreeIfNeeded();
+    anyhow::ensure!(check(form, "scrolled")? > 0, "scrolled: no visible lazy rows to check");
+
+    // Move every card down a screen without scrolling the clip view. Only
+    // what the views themselves report (a lazy card's layout pass, the clip
+    // view's notifications) may bring the rows back.
+    let deliver = |form: &mut Form| {
+        let pending = form.scroll_rx.clone();
+        for _ in 0..8 {
+            if pending.as_ref().is_none_or(|rx| rx.try_recv().is_err()) {
+                break;
+            }
+            form.sync_visible_rows(tokens, None);
+            form.scroll.layoutSubtreeIfNeeded();
+        }
+    };
+    deliver(form);
+    // Far enough that rows kept from before (1100pt either side of the
+    // viewport) can't stand in for the ones now visible.
+    let shift = 3. * clip.bounds().size.height;
+    let mut insets = form.document.stack.edgeInsets();
+    insets.top += shift;
+    form.document.stack.setEdgeInsets(insets);
+    form.scroll.layoutSubtreeIfNeeded();
+    deliver(form);
+    let moved = check(form, "moved");
+    insets.top -= shift;
+    form.document.stack.setEdgeInsets(insets);
+    form.scroll.layoutSubtreeIfNeeded();
+    form.sync_visible_rows(tokens, None);
+    let moved = moved?;
+    anyhow::ensure!(moved > 0, "moved: no visible lazy rows to check");
+    eprintln!(
+        "SETTINGS_LAZY_ROWS {{\"cards\":{},\"moved_rows_checked\":{moved}}}",
+        form.lazy_groups.len()
+    );
+    Ok(())
+}
+
+/// A shortcut row's recorder keeps the keyboard when the row gains a
+/// conflict footer and when the footer goes: the controls are never moved
+/// to another superview.
+#[cfg(debug_assertions)]
+fn recorder_keeps_focus_when_a_footer_appears(
+    mtm: objc2::MainThreadMarker,
+) -> anyhow::Result<()> {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(480., 160.)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let content = window.contentView().expect("a window has a content view");
+    let mut row = DirectRow::new(mtm, row_padding(), 12., row_height() - 2. * row_padding());
+    content.addSubview(&row.container);
+    constraints(&[
+        row.container
+            .leadingAnchor()
+            .constraintEqualToAnchor(&content.leadingAnchor()),
+        row.container
+            .trailingAnchor()
+            .constraintEqualToAnchor(&content.trailingAnchor()),
+        row.container
+            .topAnchor()
+            .constraintEqualToAnchor(&content.topAnchor()),
+    ]);
+    let title: Retained<NSView> = Retained::into_super(Retained::into_super(
+        NSTextField::labelWithString(&NSString::from_str("Split Clip"), mtm),
+    ));
+    let recorder: Retained<NSView> = Retained::into_super(Retained::into_super(
+        unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Type a shortcut"),
+                None,
+                None,
+                mtm,
+            )
+        },
+    ));
+    let conflict: Retained<NSView> = Retained::into_super(Retained::into_super(
+        NSTextField::labelWithString(&NSString::from_str("⌘K is used by Cut"), mtm),
+    ));
+    let container = row.container.clone();
+    let focused = |pass: &str| -> anyhow::Result<()> {
+        let responder = window.firstResponder();
+        anyhow::ensure!(
+            responder.is_some_and(|r| std::ptr::eq(
+                &*r as *const NSResponder,
+                &*recorder as *const NSView as *const NSResponder
+            )),
+            "{pass}: the recorder lost the keyboard"
+        );
+        anyhow::ensure!(
+            unsafe { recorder.superview() }
+                .is_some_and(|s| std::ptr::eq(&*s, &*container as &NSView)),
+            "{pass}: the recorder moved out of its row"
+        );
+        Ok(())
+    };
+    row.set(Some(title.clone()), vec![recorder.clone()], Vec::new());
+    content.layoutSubtreeIfNeeded();
+    anyhow::ensure!(
+        window.makeFirstResponder(Some(&recorder)),
+        "the recorder refused the keyboard"
+    );
+    focused("recording")?;
+    row.set(Some(title.clone()), vec![recorder.clone()], vec![conflict.clone()]);
+    content.layoutSubtreeIfNeeded();
+    focused("conflict shown")?;
+    anyhow::ensure!(
+        conflict.frame().origin.y >= recorder.frame().origin.y + recorder.frame().size.height - 0.5,
+        "the conflict footer isn't under the recorder's line"
+    );
+    row.set(Some(title.clone()), vec![recorder.clone()], Vec::new());
+    content.layoutSubtreeIfNeeded();
+    focused("conflict cleared")?;
+    window.close();
     Ok(())
 }
 
@@ -779,15 +997,35 @@ fn set_document(scroll: &NSScrollView, document: &NSView) {
     ]);
 }
 
+#[derive(Default)]
+struct PageState {
+    relayout: std::cell::RefCell<Option<async_channel::Sender<()>>>,
+}
+
 define_class!(
+    /// The form's scroll document. After each of its layout passes it asks
+    /// the form to check its lazy Shortcuts rows against the cards' real
+    /// frames: content above a card can move it without the clip view
+    /// scrolling.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PMSettingsDocument"]
-    struct SettingsDocument;
+    #[name = "PMSettingsPage"]
+    #[ivars = PageState]
+    struct SettingsPage;
 
-    impl SettingsDocument {
+    impl SettingsPage {
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool { true }
+
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            if let Some(tx) = self.ivars().relayout.borrow().as_ref() {
+                let _ = tx.try_send(());
+            }
+        }
     }
 );
 
@@ -1651,7 +1889,10 @@ impl SettingsFastRow {
 
 struct DirectRow {
     container: Retained<SettingsFastRow>,
-    top_line: Option<Retained<SettingsDocument>>,
+    /// The row's first line, as a layout guide: the controls stay subviews of
+    /// the row in every layout, so a footer appearing (a shortcut conflict)
+    /// never detaches the focused recorder.
+    band: Option<Retained<NSLayoutGuide>>,
     title_line: Option<(Pile, Retained<NSView>)>,
     padding: f64,
     gap: f64,
@@ -1659,7 +1900,6 @@ struct DirectRow {
     last: (Option<*const NSView>, Vec<*const NSView>, Vec<*const NSView>),
     height_constraint: Option<Retained<NSLayoutConstraint>>,
     layout: Vec<Retained<NSLayoutConstraint>>,
-    top_layout: Vec<Retained<NSLayoutConstraint>>,
 }
 
 impl DirectRow {
@@ -1667,7 +1907,7 @@ impl DirectRow {
         let container = SettingsFastRow::new(mtm, gap, line_height + 2. * padding);
         Self {
             container,
-            top_line: None,
+            band: None,
             title_line: None,
             padding,
             gap,
@@ -1675,7 +1915,6 @@ impl DirectRow {
             last: (None, Vec::new(), Vec::new()),
             height_constraint: None,
             layout: Vec::new(),
-            top_layout: Vec::new(),
         }
     }
 
@@ -1717,50 +1956,41 @@ impl DirectRow {
         }
         deactivate_constraints(&self.layout);
         self.layout.clear();
-        deactivate_constraints(&self.top_layout);
-        self.top_layout.clear();
+        let fast = footers.is_empty() && is_fast_row(&leading, &trailing);
 
-        if footers.is_empty() && is_fast_row(&leading, &trailing) {
+        // Every view of the row is a direct subview in every layout: only
+        // views that left the row are removed, so a control keeps its place
+        // in the responder chain when the row changes shape.
+        let mut wanted: HashSet<*const NSView> = HashSet::new();
+        wanted.extend(leading.as_deref().map(|v| v as *const NSView));
+        wanted.extend(trailing.iter().map(|v| &**v as *const NSView));
+        wanted.extend(footers.iter().map(|v| &**v as *const NSView));
+        for sub in self.container.subviews().iter() {
+            if !wanted.contains(&(&*sub as *const NSView)) {
+                sub.removeFromSuperview();
+            }
+        }
+        let existing: HashSet<*const NSView> = self
+            .container
+            .subviews()
+            .iter()
+            .map(|v| &*v as *const NSView)
+            .collect();
+        for view in leading.iter().chain(&trailing).chain(&footers) {
+            view.setTranslatesAutoresizingMaskIntoConstraints(fast);
+            if !existing.contains(&(&**view as *const NSView)) {
+                self.container.addSubview(view);
+            }
+        }
+        // A row's controls give way before its title: a narrow column
+        // truncates a button's words, never the row's name.
+        for view in &trailing {
+            give_way(view);
+        }
+
+        if fast {
             if let Some(hc) = self.height_constraint.take() {
                 hc.setActive(false);
-            }
-            for view in &trailing {
-                give_way(view);
-            }
-            let mut wanted: HashSet<*const NSView> = HashSet::new();
-            if let Some(l) = &leading {
-                wanted.insert(&**l as *const NSView);
-            }
-            for t in &trailing {
-                wanted.insert(&**t as *const NSView);
-            }
-            if let Some(top_line) = &self.top_line {
-                for sub in top_line.subviews().iter() {
-                    sub.removeFromSuperview();
-                }
-            }
-            for sub in self.container.subviews().iter() {
-                if !wanted.contains(&(&*sub as *const NSView)) {
-                    sub.removeFromSuperview();
-                }
-            }
-            let existing: HashSet<*const NSView> = self
-                .container
-                .subviews()
-                .iter()
-                .map(|v| &*v as *const NSView)
-                .collect();
-            if let Some(l) = &leading {
-                l.setTranslatesAutoresizingMaskIntoConstraints(true);
-                if !existing.contains(&(&**l as *const NSView)) {
-                    self.container.addSubview(l);
-                }
-            }
-            for t in &trailing {
-                t.setTranslatesAutoresizingMaskIntoConstraints(true);
-                if !existing.contains(&(&**t as *const NSView)) {
-                    self.container.addSubview(t);
-                }
             }
             self.container.ivars().fast.set(true);
             *self.container.ivars().leading.borrow_mut() = leading;
@@ -1774,6 +2004,7 @@ impl DirectRow {
         self.container.ivars().fast.set(false);
         *self.container.ivars().leading.borrow_mut() = None;
         self.container.ivars().trailing.borrow_mut().clear();
+        self.container.invalidateIntrinsicContentSize();
         if self.height_constraint.is_none() {
             let hc = self
                 .container
@@ -1783,310 +2014,112 @@ impl DirectRow {
             self.height_constraint = Some(hc);
         }
         if let Some(leading) = &leading {
-            leading.setTranslatesAutoresizingMaskIntoConstraints(false);
             leading.setContentCompressionResistancePriority_forOrientation(
                 NSLayoutPriorityDefaultHigh - 1.,
                 NSLayoutConstraintOrientation::Horizontal,
             );
         }
-        // A row's controls give way before its title: a narrow column
-        // truncates a button's words, never the row's name.
-        for view in &trailing {
-            view.setTranslatesAutoresizingMaskIntoConstraints(false);
-            give_way(view);
-        }
-        for view in &footers {
-            view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        }
-
-        let inset = row_inset();
-        let mut next = Vec::with_capacity(16 + trailing.len() * 4 + footers.len() * 3);
-
-        if footers.is_empty() {
-            let mut wanted: HashSet<*const NSView> = HashSet::new();
-            if let Some(l) = &leading {
-                wanted.insert(&**l as *const NSView);
-            }
-            for t in &trailing {
-                wanted.insert(&**t as *const NSView);
-            }
-            if let Some(top_line) = &self.top_line {
-                for sub in top_line.subviews().iter() {
-                    sub.removeFromSuperview();
-                }
-            }
-            for sub in self.container.subviews().iter() {
-                if !wanted.contains(&(&*sub as *const NSView)) {
-                    sub.removeFromSuperview();
-                }
-            }
-            let existing: HashSet<*const NSView> = self
-                .container
-                .subviews()
-                .iter()
-                .map(|v| &*v as *const NSView)
-                .collect();
-            let add = |view: &NSView| {
-                if !existing.contains(&(view as *const NSView)) {
-                    self.container.addSubview(view);
-                }
-            };
-            if let Some(l) = &leading {
-                add(l);
-                next.push(
-                    l.leadingAnchor()
-                        .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
-                );
-                next.push(
-                    l.centerYAnchor()
-                        .constraintEqualToAnchor(&self.container.centerYAnchor()),
-                );
-                next.push(
-                    l.topAnchor()
-                        .constraintGreaterThanOrEqualToAnchor_constant(
-                            &self.container.topAnchor(),
-                            self.padding,
-                        ),
-                );
-                next.push(
-                    l.bottomAnchor()
-                        .constraintLessThanOrEqualToAnchor_constant(
-                            &self.container.bottomAnchor(),
-                            -self.padding,
-                        ),
-                );
-            }
-            for (i, t) in trailing.iter().enumerate() {
-                add(t);
-                next.push(
-                    t.centerYAnchor()
-                        .constraintEqualToAnchor(&self.container.centerYAnchor()),
-                );
-                next.push(
-                    t.topAnchor()
-                        .constraintGreaterThanOrEqualToAnchor_constant(
-                            &self.container.topAnchor(),
-                            self.padding,
-                        ),
-                );
-                next.push(
-                    t.bottomAnchor()
-                        .constraintLessThanOrEqualToAnchor_constant(
-                            &self.container.bottomAnchor(),
-                            -self.padding,
-                        ),
-                );
-                if i + 1 == trailing.len() {
-                    next.push(
-                        t.trailingAnchor()
-                            .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
-                    );
-                } else {
-                    next.push(
-                        t.trailingAnchor()
-                            .constraintEqualToAnchor_constant(&trailing[i + 1].leadingAnchor(), -self.gap),
-                    );
-                }
-            }
-            match (&leading, trailing.first()) {
-                (Some(l), Some(first_t)) => {
-                    next.push(
-                        l.trailingAnchor()
-                            .constraintLessThanOrEqualToAnchor_constant(&first_t.leadingAnchor(), -self.gap),
-                    );
-                }
-                (Some(l), None) => {
-                    next.push(
-                        l.trailingAnchor()
-                            .constraintLessThanOrEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
-                    );
-                }
-                (None, Some(first_t)) => {
-                    next.push(
-                        first_t
-                            .leadingAnchor()
-                            .constraintGreaterThanOrEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
-                    );
-                }
-                (None, None) => {}
-            }
-            constraints(&next);
-            self.layout = next;
-        } else {
-            let mtm = self.container.mtm();
-            let top_line = self.top_line.get_or_insert_with(|| {
-                let view: Retained<SettingsDocument> =
-                    unsafe { msg_send![SettingsDocument::alloc(mtm), init] };
-                view.setTranslatesAutoresizingMaskIntoConstraints(false);
-                view.heightAnchor()
-                    .constraintGreaterThanOrEqualToConstant(self.line_height)
-                    .setActive(true);
-                view
-            });
-            let top_ptr: *const NSView = top_line.as_ref() as &NSView;
-            let mut wanted_container: HashSet<*const NSView> = HashSet::new();
-            wanted_container.insert(top_ptr);
-            for f in &footers {
-                wanted_container.insert(&**f as *const NSView);
-            }
-            for sub in self.container.subviews().iter() {
-                if !wanted_container.contains(&(&*sub as *const NSView)) {
-                    sub.removeFromSuperview();
-                }
-            }
-            let mut wanted_top: HashSet<*const NSView> = HashSet::new();
-            if let Some(l) = &leading {
-                wanted_top.insert(&**l as *const NSView);
-            }
-            for t in &trailing {
-                wanted_top.insert(&**t as *const NSView);
-            }
-            for sub in top_line.subviews().iter() {
-                if !wanted_top.contains(&(&*sub as *const NSView)) {
-                    sub.removeFromSuperview();
-                }
-            }
-            let existing_container: HashSet<*const NSView> = self
-                .container
-                .subviews()
-                .iter()
-                .map(|v| &*v as *const NSView)
-                .collect();
-            if !existing_container.contains(&top_ptr) {
-                self.container.addSubview(top_line);
-            }
-            let existing_top: HashSet<*const NSView> = top_line
-                .subviews()
-                .iter()
-                .map(|v| &*v as *const NSView)
-                .collect();
-            let mut top_next = Vec::with_capacity(8 + trailing.len() * 4);
-            if let Some(l) = &leading {
-                if !existing_top.contains(&(&**l as *const NSView)) {
-                    top_line.addSubview(l);
-                }
-                top_next.push(
-                    l.leadingAnchor()
-                        .constraintEqualToAnchor(&top_line.leadingAnchor()),
-                );
-                top_next.push(
-                    l.centerYAnchor()
-                        .constraintEqualToAnchor(&top_line.centerYAnchor()),
-                );
-                top_next.push(
-                    l.topAnchor()
-                        .constraintGreaterThanOrEqualToAnchor(&top_line.topAnchor()),
-                );
-                top_next.push(
-                    l.bottomAnchor()
-                        .constraintLessThanOrEqualToAnchor(&top_line.bottomAnchor()),
-                );
-            }
-            for (i, t) in trailing.iter().enumerate() {
-                if !existing_top.contains(&(&**t as *const NSView)) {
-                    top_line.addSubview(t);
-                }
-                top_next.push(
-                    t.centerYAnchor()
-                        .constraintEqualToAnchor(&top_line.centerYAnchor()),
-                );
-                top_next.push(
-                    t.topAnchor()
-                        .constraintGreaterThanOrEqualToAnchor(&top_line.topAnchor()),
-                );
-                top_next.push(
-                    t.bottomAnchor()
-                        .constraintLessThanOrEqualToAnchor(&top_line.bottomAnchor()),
-                );
-                if i + 1 == trailing.len() {
-                    top_next.push(
-                        t.trailingAnchor()
-                            .constraintEqualToAnchor(&top_line.trailingAnchor()),
-                    );
-                } else {
-                    top_next.push(
-                        t.trailingAnchor()
-                            .constraintEqualToAnchor_constant(&trailing[i + 1].leadingAnchor(), -self.gap),
-                    );
-                }
-            }
-            match (&leading, trailing.first()) {
-                (Some(l), Some(first_t)) => {
-                    top_next.push(
-                        l.trailingAnchor()
-                            .constraintLessThanOrEqualToAnchor_constant(&first_t.leadingAnchor(), -self.gap),
-                    );
-                }
-                (Some(l), None) => {
-                    top_next.push(
-                        l.trailingAnchor()
-                            .constraintLessThanOrEqualToAnchor(&top_line.trailingAnchor()),
-                    );
-                }
-                (None, Some(first_t)) => {
-                    top_next.push(
-                        first_t
-                            .leadingAnchor()
-                            .constraintGreaterThanOrEqualToAnchor(&top_line.leadingAnchor()),
-                    );
-                }
-                (None, None) => {}
-            }
-            next.push(
-                top_line
-                    .leadingAnchor()
-                    .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
-            );
-            next.push(
-                top_line
-                    .trailingAnchor()
-                    .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
-            );
-            next.push(
-                top_line
-                    .topAnchor()
-                    .constraintEqualToAnchor_constant(&self.container.topAnchor(), self.padding),
-            );
-            let hair = pm_shell::scale().space.hair as f64;
-            for (i, f) in footers.iter().enumerate() {
-                if !existing_container.contains(&(&**f as *const NSView)) {
-                    self.container.addSubview(f);
-                }
-                next.push(
-                    f.leadingAnchor()
-                        .constraintEqualToAnchor_constant(&self.container.leadingAnchor(), inset),
-                );
-                next.push(
-                    f.trailingAnchor()
-                        .constraintEqualToAnchor_constant(&self.container.trailingAnchor(), -inset),
-                );
-                if i == 0 {
-                    next.push(
-                        f.topAnchor()
-                            .constraintEqualToAnchor_constant(&top_line.bottomAnchor(), hair),
-                    );
-                } else {
-                    next.push(
-                        f.topAnchor()
-                            .constraintEqualToAnchor_constant(&footers[i - 1].bottomAnchor(), hair),
-                    );
-                }
-            }
-            if let Some(last) = footers.last() {
-                // The title is centred in its line, which leaves air above its text;
-                // a row with a line under the title gets the same air below it, so
-                // its text sits in the middle of the row.
-                next.push(last.bottomAnchor().constraintEqualToAnchor_constant(
-                    &self.container.bottomAnchor(),
-                    -(self.padding + title_air()),
-                ));
-            }
-            constraints(&top_next);
-            constraints(&next);
-            self.top_layout = top_next;
-            self.layout = next;
-        }
+        let band = self
+            .band
+            .get_or_insert_with(|| {
+                let band = NSLayoutGuide::new();
+                self.container.addLayoutGuide(&band);
+                band
+            })
+            .clone();
+        self.layout = self.constrain(&band, leading.as_deref(), &trailing, &footers);
+        constraints(&self.layout);
         self.last = key;
+    }
+
+    /// The row's one constraint layout: the title and controls centred in the
+    /// first line, and any footers stacked under it.
+    fn constrain(
+        &self,
+        band: &NSLayoutGuide,
+        leading: Option<&NSView>,
+        trailing: &[Retained<NSView>],
+        footers: &[Retained<NSView>],
+    ) -> Vec<Retained<NSLayoutConstraint>> {
+        let container = &self.container;
+        let inset = row_inset();
+        let mut next = Vec::with_capacity(8 + (trailing.len() + 1) * 4 + footers.len() * 3);
+        next.push(
+            band.leadingAnchor()
+                .constraintEqualToAnchor_constant(&container.leadingAnchor(), inset),
+        );
+        next.push(
+            band.trailingAnchor()
+                .constraintEqualToAnchor_constant(&container.trailingAnchor(), -inset),
+        );
+        next.push(
+            band.topAnchor()
+                .constraintEqualToAnchor_constant(&container.topAnchor(), self.padding),
+        );
+        next.push(
+            band.heightAnchor()
+                .constraintGreaterThanOrEqualToConstant(self.line_height),
+        );
+        let in_band = |view: &NSView, next: &mut Vec<Retained<NSLayoutConstraint>>| {
+            next.push(view.centerYAnchor().constraintEqualToAnchor(&band.centerYAnchor()));
+            next.push(
+                view.topAnchor()
+                    .constraintGreaterThanOrEqualToAnchor(&band.topAnchor()),
+            );
+            next.push(
+                view.bottomAnchor()
+                    .constraintLessThanOrEqualToAnchor(&band.bottomAnchor()),
+            );
+        };
+        if let Some(l) = leading {
+            in_band(l, &mut next);
+            next.push(l.leadingAnchor().constraintEqualToAnchor(&band.leadingAnchor()));
+        }
+        for (i, t) in trailing.iter().enumerate() {
+            in_band(t, &mut next);
+            next.push(match trailing.get(i + 1) {
+                Some(after) => t
+                    .trailingAnchor()
+                    .constraintEqualToAnchor_constant(&after.leadingAnchor(), -self.gap),
+                None => t.trailingAnchor().constraintEqualToAnchor(&band.trailingAnchor()),
+            });
+        }
+        match (leading, trailing.first()) {
+            (Some(l), Some(first)) => next.push(
+                l.trailingAnchor()
+                    .constraintLessThanOrEqualToAnchor_constant(&first.leadingAnchor(), -self.gap),
+            ),
+            (Some(l), None) => next.push(
+                l.trailingAnchor()
+                    .constraintLessThanOrEqualToAnchor(&band.trailingAnchor()),
+            ),
+            (None, Some(first)) => next.push(
+                first
+                    .leadingAnchor()
+                    .constraintGreaterThanOrEqualToAnchor(&band.leadingAnchor()),
+            ),
+            (None, None) => {}
+        }
+        let hair = pm_shell::scale().space.hair as f64;
+        let mut above = band.bottomAnchor();
+        for f in footers {
+            next.push(f.leadingAnchor().constraintEqualToAnchor(&band.leadingAnchor()));
+            next.push(f.trailingAnchor().constraintEqualToAnchor(&band.trailingAnchor()));
+            next.push(f.topAnchor().constraintEqualToAnchor_constant(&above, hair));
+            above = f.bottomAnchor();
+        }
+        // The title is centred in its line, which leaves air above its text;
+        // a row with a line under the title gets the same air below it, so
+        // its text sits in the middle of the row.
+        let below = if footers.is_empty() {
+            self.padding
+        } else {
+            self.padding + title_air()
+        };
+        next.push(
+            above.constraintEqualToAnchor_constant(&container.bottomAnchor(), -below),
+        );
+        next
     }
 }
 
@@ -2355,11 +2388,12 @@ impl VirtualList {
         // row. Never force a layout here: the rows aren't sized to the card yet.
         let step = self
             .rows
-            .rows
-            .stack
-            .arrangedSubviews()
-            .firstObject()
-            .map(|row| row.frame().size.height)
+            .box_view
+            .ivars()
+            .ordered
+            .borrow()
+            .first()
+            .map(|(_, row)| row.frame().size.height)
             .filter(|h| *h > 0.)
             .map(|h| h + 1.)
             .unwrap_or(declared);

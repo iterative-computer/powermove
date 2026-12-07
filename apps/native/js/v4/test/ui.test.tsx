@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { recorder } from "./helpers";
 import * as UI from "../src/ui";
 import * as Kit from "../src/components";
-import { json } from "../src/protocol";
+import { json, validateJson, cloneJson } from "../src/protocol";
 test("all tagged public controls and new compositional controls export native semantic trees", async () => {
   const { root } = recorder();
   await root.render(
@@ -123,6 +123,42 @@ test("JSON serializer rejects nonfinite, cyclic data, accessors and class instan
   cycle.self = cycle;
   for (const value of [NaN, Infinity, cycle, new Date(), 1n])
     expect(() => json(value)).toThrow();
+});
+test("sparse arrays are accepted and keep their holes", () => {
+  // eslint-disable-next-line no-sparse-arrays
+  const sparse = [1, , 3];
+  expect(() => validateJson(sparse)).not.toThrow();
+  expect(() => validateJson({ rows: sparse })).not.toThrow();
+  const copy = json({ rows: sparse }) as { rows: unknown[] };
+  expect(copy.rows.length).toBe(3);
+  expect(1 in copy.rows).toBe(false);
+  expect(copy.rows[2]).toBe(3);
+  const cloned = cloneJson(copy as never) as { rows: unknown[] };
+  expect(1 in cloned.rows).toBe(false);
+  expect(JSON.stringify(cloned)).toBe('{"rows":[1,null,3]}');
+});
+test("a literal __proto__ key stays data through json and cloneJson", () => {
+  const input = JSON.parse('{"meta":{"__proto__":{"polluted":true},"a":1}}');
+  const copy = json(input) as Record<string, Record<string, unknown>>;
+  expect(Object.keys(copy.meta)).toEqual(["__proto__", "a"]);
+  const cloned = cloneJson(copy as never) as Record<string, Record<string, unknown>>;
+  expect(Object.keys(cloned.meta)).toEqual(["__proto__", "a"]);
+  expect(Object.getPrototypeOf(cloned.meta)).toBe(Object.prototype);
+  expect(Object.getOwnPropertyDescriptor(cloned.meta, "__proto__")?.value).toEqual({
+    polluted: true,
+  });
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+});
+test("inspected metadata keeps sparse arrays and literal __proto__ keys", async () => {
+  const { root } = recorder();
+  const metadata = JSON.parse('{"__proto__":{"x":1},"rows":[1]}');
+  metadata.rows[2] = 3;
+  await root.render(<div metadata={metadata} />);
+  const node = root.inspect().acceptedNodes.find((n) => "metadata" in n.props)!;
+  const meta = node.props.metadata as Record<string, unknown>;
+  expect(Object.keys(meta)).toEqual(["__proto__", "rows"]);
+  expect(Object.getOwnPropertyDescriptor(meta, "__proto__")?.value).toEqual({ x: 1 });
+  expect(1 in (meta.rows as unknown[])).toBe(false);
 });
 test("a field takes the label of either kind of row", async () => {
   const { root } = recorder();
