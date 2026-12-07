@@ -318,28 +318,35 @@ fn vector_panels_repeater_fade_has_two_independent_scrubs_and_linked_svg_has_no_
 
     select_layer(&kernel, "svg");
     let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
-    properties.svg_changed = json!({"svg":true});
     let snapshot = properties.snapshot(&mut inspector, 0., false).unwrap();
-    assert_eq!(
-        section(&snapshot, "vector-source")["vectorSource"],
-        json!({"fileName":"mark.svg","changed":true})
-    );
+    // A linked SVG lists no Source section, and Animators follow Transform.
+    let ids: Vec<_> = snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| section["id"].as_str().unwrap_or_default())
+        .collect();
+    assert!(!ids.contains(&"vector-source"));
+    if let (Some(transform), Some(animators)) = (
+        ids.iter().position(|id| *id == "transform"),
+        ids.iter().position(|id| *id == "vector-animators"),
+    ) {
+        assert_eq!(animators, transform + 1, "{ids:?}");
+    }
     assert!(!snapshot.to_string().contains("Skipped a feature."));
     assert!(!snapshot.to_string().contains("Import notes"));
-    assert!(
-        properties
-            .intent(
-                &mut inspector,
-                Caller::native(),
-                &json!({"type":"vector-action","action":"update-svg"}),
-                0.
-            )
-            .unwrap()
-            .is_none()
+    // Update from file is gone from the app: the old action queues nothing.
+    let _ = properties.intent(
+        &mut inspector,
+        Caller::native(),
+        &json!({"type":"vector-action","action":"update-svg"}),
+        0.,
     );
-    assert_eq!(
-        properties.commands.last().unwrap(),
-        &("vector.updateSvg".into(), vec![json!("svg")])
+    assert!(
+        !properties
+            .commands
+            .iter()
+            .any(|(name, _)| name == "vector.updateSvg")
     );
 }
 

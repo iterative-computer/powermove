@@ -370,7 +370,6 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
-    pub(crate) svg_sources: crate::svg_source::Watch,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -1850,7 +1849,6 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
-            svg_sources: Default::default(),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -2564,7 +2562,6 @@ impl Controller {
         if tool_ui_changed {
             self.emit_tool_state_events();
         }
-        self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
         }
@@ -5064,12 +5061,6 @@ impl Controller {
                 "command",
                 &serde_json::json!({ "name": &cmd.name, "args": &cmd.args }),
             );
-        }
-        if cmd.name == "vector.updateSvg" {
-            if let Some(layer) = cmd.args.first().and_then(serde_json::Value::as_str) {
-                self.update_linked_svg(layer.to_owned(), cx);
-            }
-            return true;
         }
         if cmd.name == crate::v4_quote::CITE_COMMAND {
             return self

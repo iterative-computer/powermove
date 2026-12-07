@@ -1040,7 +1040,7 @@ pub fn update_from_file(
         .retain_path(path, "image/svg+xml", &cancelled)
         .map_err(|err| err.to_string())?;
     if original.hash() != hash {
-        return Err("The SVG changed while it was being read. Try Update from file again.".into());
+        return Err("The SVG changed while it was being read. Try again.".into());
     }
     let metadata = json!({"name": file, "kind": "image", "format": "svg",
         "w": content.get("svgWidth").and_then(pm_model::Value::as_f64),
