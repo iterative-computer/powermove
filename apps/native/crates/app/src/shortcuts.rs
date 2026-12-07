@@ -115,9 +115,11 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
             (title.to_owned(), id, label, command, args)
         })
         .collect();
+    let mut seen: std::collections::HashSet<String> =
+        out.iter().map(|row| row.1.clone()).collect();
     for b in table {
         let id = row_id(&b.command, &b.args);
-        if out.iter().any(|row| row.1 == id) {
+        if !seen.insert(id.clone()) {
             continue;
         }
         let label = key_only_label(&b.command, &b.args).unwrap_or_else(|| b.command.clone());
@@ -133,12 +135,19 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
 pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value {
     let table = keymap::effective(map);
     let entries = commands(&table);
+    let mut chords_by_target: std::collections::HashMap<(&str, &[Value]), Vec<&str>> =
+        std::collections::HashMap::with_capacity(table.len());
+    for b in &table {
+        chords_by_target
+            .entry((b.command.as_str(), b.args.as_slice()))
+            .or_default()
+            .push(b.chord.as_str());
+    }
     let keys_of = |command: &str, args: &[Value]| -> Vec<String> {
-        let mut keys: Vec<String> = table
-            .iter()
-            .filter(|b| b.command == command && b.args == args)
-            .map(|b| b.chord.clone())
-            .collect();
+        let mut keys: Vec<String> = chords_by_target
+            .get(&(command, args))
+            .map(|list| list.iter().map(|c| (*c).to_owned()).collect())
+            .unwrap_or_default();
         // A menu item's own key, while the person has not changed it.
         if keys.is_empty() && args.is_empty() && !changed(map, command) {
             keys.extend(menu_key(command));
@@ -155,11 +164,14 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
         });
         keys
     };
+    let labels_by_target: std::collections::HashMap<(&str, &[Value]), &str> = entries
+        .iter()
+        .map(|e| ((e.3.as_str(), e.4.as_slice()), e.2.as_str()))
+        .collect();
     let label_of = |command: &str, args: &[Value]| {
-        entries
-            .iter()
-            .find(|e| e.3 == command && e.4 == args)
-            .map(|e| e.2.clone())
+        labels_by_target
+            .get(&(command, args))
+            .map(|label| (*label).to_owned())
             .unwrap_or_else(|| command.to_owned())
     };
     let rows: Vec<Value> = entries

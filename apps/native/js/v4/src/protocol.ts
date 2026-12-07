@@ -127,7 +127,26 @@ export function textRange(range: TextRange, length: number): TextRange {
     throw new RangeError("Invalid UTF-16 range");
   return [...range];
 }
-export function json(value: unknown): Json {
+type JsonRecordKind = "validate" | "detached" | "plain";
+function ownJson(record: object, key: string, value: Json) {
+  // A literal "__proto__" key is data, never the record's prototype.
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+/**
+ * The one walk over surface data. It checks the data is finite JSON in plain
+ * records, keeps array holes as holes and own "__proto__" keys as data, and
+ * builds a copy unless it is only validating.
+ */
+function walkJson(value: unknown, kind: JsonRecordKind): Json {
+  if (value === null || typeof value === "string" || typeof value === "boolean")
+    return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const build = kind !== "validate";
   const seen = new Set<object>();
   function visit(v: unknown): Json {
     if (v === null || typeof v === "string" || typeof v === "boolean") return v;
@@ -136,30 +155,74 @@ export function json(value: unknown): Json {
       throw new TypeError("Surface props must be finite JSON data");
     if (seen.has(v)) throw new TypeError("Cyclic surface prop");
     seen.add(v);
-    let result: Json;
-    if (Array.isArray(v)) result = v.map(visit);
-    else {
-      if (
-        Object.getPrototypeOf(v) !== Object.prototype &&
-        Object.getPrototypeOf(v) !== null
-      )
+    let result: Json = null;
+    if (Array.isArray(v)) {
+      const out = build ? new Array<Json>(v.length) : undefined;
+      for (let i = 0; i < v.length; i++) {
+        if (!(i in v)) continue;
+        const item = visit(v[i]);
+        if (out) out[i] = item;
+      }
+      if (out) result = out;
+    } else {
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null)
         throw new TypeError("Surface props must be plain records");
-      const record: Record<string, Json> = Object.create(null);
-      for (const [key, descriptor] of Object.entries(
-        Object.getOwnPropertyDescriptors(v),
-      )) {
-        if (!descriptor.enumerable) continue;
+      const record: Record<string, Json> | undefined = build
+        ? kind === "detached"
+          ? Object.create(null)
+          : {}
+        : undefined;
+      for (const key of Object.keys(v)) {
+        const descriptor = Object.getOwnPropertyDescriptor(v, key);
+        if (!descriptor || !descriptor.enumerable) continue;
         if (!("value" in descriptor))
           throw new TypeError("Surface props cannot contain accessors");
-        if (descriptor.value !== undefined)
-          record[key] = visit(descriptor.value);
+        if (descriptor.value === undefined) continue;
+        const item = visit(descriptor.value);
+        if (record) ownJson(record, key, item);
       }
-      result = record;
+      if (record) result = record;
     }
     seen.delete(v);
     return result;
   }
   return visit(value);
+}
+export function json(value: unknown): Json {
+  return walkJson(value, "detached");
+}
+/** Checks `value` the way `json` does without building a copy. */
+export function validateJson(value: unknown): void {
+  walkJson(value, "validate");
+}
+/** Copies accepted JSON into ordinary records, as `structuredClone` would. */
+export function cloneJson<T extends Json>(value: T): T {
+  return walkJson(value, "plain") as T;
+}
+export function sameJson(a: Json | undefined, b: Json | undefined): boolean {
+  if (a === b) return true;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  )
+    return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJson(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!sameJson(a[key], b[key])) return false;
+  }
+  return true;
 }
 /** Complete native worker envelope; generation is checked before any callback. */
 export interface NativeEvent {

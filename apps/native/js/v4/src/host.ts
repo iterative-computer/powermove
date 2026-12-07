@@ -1,6 +1,7 @@
 import {
   primitives,
   json,
+  sameJson,
   type Primitive,
   type Op,
   type Props,
@@ -167,14 +168,14 @@ export class Element {
   setAttribute(key: string, value: unknown) {
     if (key.startsWith("pm:")) key = key.slice(3);
     const v = json(value);
-    // A render builds every style object anew: a style equal to the one sent
-    // is not sent again (a long page re-sent all its rows' styles on any
-    // change, past the host's argument quota). Other props keep being sent,
-    // since a repeated value can mean "reset" (a field's text).
+    // A render builds style and metadata objects anew: an unchanged object is
+    // not sent again (a long page re-sent all its rows on any change, past the
+    // host's argument quota). Other props keep being sent, since a repeated
+    // value can mean "reset" (a field's text).
     if (
-      key === "style" &&
+      (key === "style" || key === "metadata") &&
       key in this.props &&
-      JSON.stringify(this.props[key]) === JSON.stringify(v)
+      sameJson(this.props[key], v)
     )
       return;
     this.props[key] = v;

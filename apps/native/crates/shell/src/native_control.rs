@@ -1364,8 +1364,24 @@ fn readable(v: f64) -> String {
         text
     }
 }
+enum ControlSink {
+    Channel(async_channel::Sender<Value>),
+    Callback(Box<dyn Fn(Value)>),
+}
+
+impl ControlSink {
+    fn emit(&self, value: Value) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.try_send(value);
+            }
+            Self::Callback(cb) => cb(value),
+        }
+    }
+}
+
 struct TargetState {
-    sender: async_channel::Sender<Value>,
+    sink: ControlSink,
     /// The rows the pop-up's menu shows now: what an action's index means.
     options: std::cell::RefCell<Vec<Value>>,
     /// The pop-up's menu is open.
@@ -1405,7 +1421,7 @@ define_class!(
                 Kind::Search=>{let text:Retained<NSString>=unsafe{msg_send![sender,stringValue]};let text=text.to_string();if let Some(field)=sender.downcast_ref::<NSView>(){search_hint(field,text.is_empty());}json!(text)},
             };
             if matches!(self.ivars().kind,Kind::Text){return;}
-            let _=self.ivars().sender.try_send(value);
+            self.ivars().sink.emit(value);
         }
         /// A plain field's text, as it is typed (NSControlTextEditingDelegate).
         #[unsafe(method(controlTextDidChange:))]
@@ -1415,7 +1431,7 @@ define_class!(
             let typed=field.stringValue().to_string();
             let text=if self.ivars().digits{typed.chars().filter(char::is_ascii_digit).take(6).collect()}else{typed.clone()};
             if text!=typed{field.setStringValue(&NSString::from_str(&text));}
-            let _=self.ivars().sender.try_send(json!(text));
+            self.ivars().sink.emit(json!(text));
         }
         #[unsafe(method(menuBegan:))]
         fn menu_began(&self,_:&AnyObject){self.ivars().tracking.set(true);}
@@ -1461,7 +1477,7 @@ define_class!(
                 if (!text||key=="Tab")&&let Some(window)=control.window(){
                     window.makeFirstResponder(self.ivars().content.as_deref().map(AsRef::as_ref));
                 }
-                let _=self.ivars().sender.try_send(json!({"key":key}));
+                self.ivars().sink.emit(json!({"key":key}));
             }
             key.is_some()
         }
@@ -2100,7 +2116,27 @@ impl FormControl {
         tokens: &pm_design::Tokens,
         sender: async_channel::Sender<Value>,
     ) -> Self {
-        let (control, target) = make_control(spec, tokens, None, true, sender);
+        let (control, target) =
+            make_control_with_sink(spec, tokens, None, true, ControlSink::Channel(sender));
+        Self {
+            control,
+            target,
+            seen: Default::default(),
+        }
+    }
+
+    pub fn new_callback(
+        spec: &ControlSpec<'_>,
+        tokens: &pm_design::Tokens,
+        callback: impl Fn(Value) + 'static,
+    ) -> Self {
+        let (control, target) = make_control_with_sink(
+            spec,
+            tokens,
+            None,
+            true,
+            ControlSink::Callback(Box::new(callback)),
+        );
         Self {
             control,
             target,
@@ -2158,6 +2194,16 @@ fn make_control(
     form: bool,
     sender: async_channel::Sender<Value>,
 ) -> (Control, Retained<Target>) {
+    make_control_with_sink(spec, t, content, form, ControlSink::Channel(sender))
+}
+
+fn make_control_with_sink(
+    spec: &ControlSpec<'_>,
+    t: &pm_design::Tokens,
+    content: Option<Retained<NSView>>,
+    form: bool,
+    sink: ControlSink,
+) -> (Control, Retained<Target>) {
     let ControlSpec {
         kind,
         label,
@@ -2182,7 +2228,7 @@ fn make_control(
     let target: Retained<Target> = unsafe {
         msg_send![
             super(Target::alloc(mtm).set_ivars(TargetState {
-                sender,
+                sink,
                 options: std::cell::RefCell::new(options.clone()),
                 tracking: std::cell::Cell::new(false),
                 pending: std::cell::RefCell::new(None),
@@ -2952,7 +2998,7 @@ impl NativeControl {
                 let next = range.nudge(now, matches!(key, "right" | "up"));
                 if next != now {
                     v.setDoubleValue(range.position(next));
-                    let _ = self._target.ivars().sender.try_send(json!(next));
+                    self._target.ivars().sink.emit(json!(next));
                 }
                 true
             }
@@ -3669,7 +3715,7 @@ impl PopupRows {
         let target: Retained<Target> = unsafe {
             msg_send![
                 super(Target::alloc(mtm).set_ivars(TargetState {
-                    sender,
+                    sink: ControlSink::Channel(sender),
                     options: std::cell::RefCell::new(options.to_vec()),
                     tracking: std::cell::Cell::new(false),
                     pending: std::cell::RefCell::new(None),
