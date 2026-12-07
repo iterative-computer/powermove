@@ -19,6 +19,41 @@ pub type SampleSource = std::rc::Rc<
     ) -> Result<async_channel::Receiver<Result<[f32; 4], String>>, String>,
 >;
 
+/// macOS's own colour sampler: the pointer becomes the system's magnifying
+/// eyedropper over the whole screen (v1's Electron EyeDropper did the same).
+/// The receiver gets the picked colour in extended sRGB, or an error when the
+/// person cancels (Esc). `None` when the system has no sampler.
+#[cfg(target_os = "macos")]
+fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>> {
+    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
+    objc2::runtime::AnyClass::get(c"NSColorSampler")?;
+    let (tx, rx) = async_channel::bounded(1);
+    let handler = block2::RcBlock::new(move |color: *mut NSColor| {
+        // SAFETY: AppKit passes a valid colour, or nil on cancel.
+        let picked = unsafe { color.as_ref() }
+            .and_then(|c| c.colorUsingColorSpace(&NSColorSpace::extendedSRGBColorSpace()))
+            .map(|c| {
+                [
+                    c.redComponent() as f32,
+                    c.greenComponent() as f32,
+                    c.blueComponent() as f32,
+                    c.alphaComponent() as f32,
+                ]
+            })
+            .ok_or_else(|| String::new());
+        let _ = tx.try_send(picked);
+    });
+    let sampler = NSColorSampler::new();
+    // SAFETY: the handler is called once, on the main thread; the sampler
+    // retains itself until the session ends.
+    unsafe { sampler.showSamplerWithSelectionHandler(&handler) };
+    Some(rx)
+}
+#[cfg(not(target_os = "macos"))]
+fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>> {
+    None
+}
+
 #[derive(Clone, Debug)]
 pub enum Edit {
     Begin,
@@ -49,6 +84,8 @@ pub struct Picker {
     previous: Color,
     hue: f32,
     pub sampling: bool,
+    /// The system sampler owns the pointer: clicks don't sample the viewer.
+    screen_sampling: bool,
     sample_source: Option<SampleSource>,
     generation: u64,
     status: String,
@@ -92,6 +129,7 @@ impl Picker {
                 color.clipped().hsv()[0]
             },
             sampling: false,
+            screen_sampling: false,
             sample_source,
             generation: 0,
             status: String::new(),
@@ -249,8 +287,39 @@ impl Picker {
             });
         });
     }
+    /// The eyedropper: the system sampler where there is one (any pixel on
+    /// screen, the pointer turned into a loupe); else the next click on the
+    /// composition viewer.
+    fn start_sampling(&mut self, cx: &mut Context<Self>) {
+        self.sampling = true;
+        self.generation += 1;
+        self.status.clear();
+        self.screen_sampling = false;
+        if cfg!(test) {
+            return;
+        }
+        if let Some(rx) = screen_sampler() {
+            self.screen_sampling = true;
+            let generation = self.generation;
+            cx.spawn(async move |this, cx| {
+                let result = rx.recv().await;
+                let _ = this.update(cx, |p, cx| {
+                    if !p.sampling || p.generation != generation {
+                        return;
+                    }
+                    match result {
+                        // Esc: the sampler is gone; nothing changes.
+                        Ok(Err(e)) if e.is_empty() => p.cancel_sample(cx),
+                        other => p.resolve_sample(generation, other, cx),
+                    }
+                });
+            })
+            .detach();
+        }
+    }
     fn cancel_sample(&mut self, cx: &mut Context<Self>) {
         self.sampling = false;
+        self.screen_sampling = false;
         self.status.clear();
         self.generation += 1;
         self.focus_value(cx);
@@ -284,6 +353,7 @@ impl Picker {
             return;
         }
         self.sampling = false;
+        self.screen_sampling = false;
         match result {
             Ok(Ok(mut c)) => {
                 // Electron's eyedropper changes RGB, retaining the chosen opacity.
@@ -997,7 +1067,7 @@ impl Render for Picker {
                         }
                         MouseButton::Left => {
                             p.cancelled_press = false;
-                            if p.sampling {
+                            if p.sampling && !p.screen_sampling {
                                 cx.stop_propagation();
                                 p.request_sample(e.position, cx);
                             }
@@ -1284,9 +1354,7 @@ impl Render for Picker {
                         cx.notify();
                     }
                     "enter" if p.focus_index == 2 => {
-                        p.sampling = true;
-                        p.generation += 1;
-                        p.status.clear();
+                        p.start_sampling(cx);
                         cx.notify();
                     }
                     "enter" => {
@@ -1364,9 +1432,7 @@ impl Render for Picker {
                         .on_click(cx.listener(|p, _, _, cx| {
                             p.apply_active(cx);
                             p.blur_fields(cx);
-                            p.sampling = true;
-                            p.generation += 1;
-                            p.status.clear();
+                            p.start_sampling(cx);
                             cx.emit(Edit::Sample);
                             cx.notify();
                         })),
@@ -1396,7 +1462,11 @@ impl Render for Picker {
                     ),
             )
             .when(self.sampling, |d| {
-                d.child("Click a composition pixel · Esc to cancel")
+                d.child(if self.screen_sampling {
+                    "Click any pixel on screen · Esc to cancel"
+                } else {
+                    "Click a composition pixel · Esc to cancel"
+                })
             })
             .child(
                 div()
