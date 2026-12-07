@@ -83,6 +83,19 @@ pub fn install(store: Store) {
 pub fn store() -> Option<&'static Store> {
     STORE.get()
 }
+/// Moves an existing profile to the model that replaces its own, once
+/// where it transcribes is known: the person's Cloud | Local choice, or,
+/// unset, the plan once the account has been read (`plan_known`).
+pub fn migrate(plan_known: bool) {
+    use pm_transcribe::store::Source;
+    let Some(store) = store() else {
+        return;
+    };
+    let source = store.source();
+    if source != Source::Unset || plan_known {
+        store.migrate(effective(source, plan()) == Source::Local);
+    }
+}
 /// The store's change callback: every Settings host publishes again.
 pub fn changed() {
     REVISION.fetch_add(1, Ordering::AcqRel);
@@ -281,23 +294,22 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
     rows.sort_by_key(|(installed, _)| !installed);
     rows.into_iter().map(|(_, r)| r).collect()
 }
-/// The models new installs started on before Cohere Transcribe 2 Nano led
-/// the catalogue: Parakeet Unified EN, then Parakeet Ultra.
-const OLD_DEFAULTS: [&str; 2] = ["parakeet-unified-en-0.6b", "parakeet-ultra"];
-/// The Models group's quiet line for a profile still on an old default it
-/// never chose: the editing model by name, beside its own Download row. Never
-/// a prompt, and the model in use stays until the person picks another.
+/// The Models group's quiet line while a profile moves to the model that
+/// replaces its own ([`Store::migrate`]) and it is downloading: the model in
+/// use stays until then. Never a prompt.
 pub(crate) fn note(status: &Value) -> Option<String> {
-    let active = status["activeModelId"].as_str()?;
-    if !OLD_DEFAULTS.contains(&active) || status["activeModelChosen"] == true {
+    let to = status["migratingTo"].as_str()?;
+    let models = status["models"].as_array()?;
+    let name = |id: &str| models.iter().find(|m| m["id"] == id)?["name"].as_str();
+    let target = models.iter().find(|m| m["id"] == to)?;
+    if target["state"] != "downloading" {
         return None;
     }
-    let models = status["models"].as_array()?;
-    let first = models
-        .iter()
-        .find(|m| m["recommended"] == true && m["role"] != "aligner")?;
-    let name = first["name"].as_str().filter(|_| first["id"] != active)?;
-    Some(format!("Recommended for editing: {name}"))
+    let to = target["name"].as_str()?;
+    Some(match status["activeModelId"].as_str().and_then(name) {
+        Some(now) => format!("Switching to {to} once it’s downloaded. {now} transcribes until then."),
+        None => format!("Switching to {to} once it’s downloaded."),
+    })
 }
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
 pub(crate) fn rows(status: &Value) -> Vec<Value> {
@@ -535,27 +547,30 @@ mod tests {
         assert_eq!(key["action"], "speech.cloud.key.remove");
         set_cloud_key(None);
     }
-    /// Only a profile on an old default it never chose hears about the
-    /// editing model; a choice, another model or Nano itself hears nothing.
+    /// The quiet line names the model a migration is downloading and the
+    /// one in use until it lands; nothing otherwise.
     #[test]
-    fn the_editing_model_is_named_only_to_profiles_on_an_old_default() {
-        let models = json!([
-            {"id":"cohere-transcribe-2.0-nano","name":"Cohere Transcribe 2 Nano","recommended":true,"state":"absent"},
-            {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":false,"state":"ready"},
-            {"id":"parakeet-unified-en-0.6b","name":"Parakeet Unified EN","recommended":false,"state":"ready"},
-            {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
+    fn a_migration_is_named_only_while_it_downloads() {
+        let models = |state: &str| json!([
+            {"id":"cohere-transcribe-2.0-nano","name":"Cohere Transcribe 2 Nano","state":state},
+            {"id":"parakeet-ultra","name":"Parakeet Ultra","state":"ready"}
         ]);
-        let status = |active: &str, chosen: bool| json!({"activeModelId":active,"activeModelChosen":chosen,"models":models});
-        for old in OLD_DEFAULTS {
-            assert_eq!(
-                note(&status(old, false)).as_deref(),
-                Some("Recommended for editing: Cohere Transcribe 2 Nano")
-            );
-            assert_eq!(note(&status(old, true)), None);
+        let status = |state: &str, active: Value, to: Value| {
+            json!({"activeModelId":active,"migratingTo":to,"models":models(state)})
+        };
+        let nano = json!("cohere-transcribe-2.0-nano");
+        assert_eq!(
+            note(&status("downloading", json!("parakeet-ultra"), nano.clone())).as_deref(),
+            Some("Switching to Cohere Transcribe 2 Nano once it’s downloaded. Parakeet Ultra transcribes until then.")
+        );
+        assert_eq!(
+            note(&status("downloading", Value::Null, nano.clone())).as_deref(),
+            Some("Switching to Cohere Transcribe 2 Nano once it’s downloaded.")
+        );
+        for state in ["absent", "error", "ready"] {
+            assert_eq!(note(&status(state, json!("parakeet-ultra"), nano.clone())), None);
         }
-        assert_eq!(note(&status("cohere-transcribe-2.0-nano", false)), None);
-        assert_eq!(note(&status("cohere-transcribe-2.0", false)), None);
-        assert_eq!(note(&json!({"activeModelId":null,"models":models})), None);
+        assert_eq!(note(&status("downloading", json!("parakeet-ultra"), Value::Null)), None);
     }
     /// Cloud | Local follows the plan until the person picks; Powermove
     /// Cloud's row offers Buy Aerolite on Free and says it is included on
