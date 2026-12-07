@@ -83,9 +83,8 @@ pub struct WelcomeView {
     /// When (the view's clock) the agent's plan first showed: its rows
     /// come in one by one from then, as the agent decides them.
     tasks_since: std::cell::Cell<Option<f64>>,
-    /// The editor's top-bar buttons in the Agent close-up: the real AppKit
-    /// controls, drawn twice their size.
-    closeup: Option<[Entity<NativeControl>; 3]>,
+    /// The Agent's sparkles on "Made for how you work", made on first show.
+    closeup: Option<Entity<crate::native_symbol::NativeSymbol>>,
     /// Each row's working pill as it eases between widths and words.
     pills: std::collections::HashMap<String, PillMotion>,
 }
@@ -1980,126 +1979,41 @@ impl WelcomeView {
             .child(composer)
             .into_any_element()
     }
-    /// The editor's top-right corner up close (the intro to "Your
-    /// interface"): its top bar's tools, the Agent button and Export, the
-    /// real glass buttons AppKit draws there, at twice their size, in the
-    /// window's corner, the viewer's bar under them.
+    /// "Made for how you work": the Agent's sparkles alone on the stage,
+    /// drawn by AppKit as the SF Symbol and bouncing layer by layer (still
+    /// when Reduce Motion is on).
     fn agent_closeup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        const ZOOM: f32 = 2.;
-        let t = self.tokens.clone();
-        let controls = self.closeup.get_or_insert_with(|| {
-            let make = |spec: ControlSpec<'_>, cx: &mut Context<Self>| {
-                cx.new(|cx| {
-                    let mut control = NativeControl::new(spec, &t, window, cx);
-                    control.set_zoom(ZOOM);
-                    control
+        let still = self.tokens.accessibility.reduce_motion;
+        let symbol = self
+            .closeup
+            .get_or_insert_with(|| {
+                cx.new(|_| {
+                    crate::native_symbol::NativeSymbol::new(
+                        "sparkles",
+                        150.,
+                        0xffffff,
+                        if still {
+                            crate::native_symbol::SymbolMotion::None
+                        } else {
+                            crate::native_symbol::SymbolMotion::Bounce
+                        },
+                        "Agent",
+                        window,
+                    )
                 })
-            };
-            let null = serde_json::Value::Null;
-            let spec = |kind, label, identifier, symbol, options| ControlSpec {
-                kind,
-                label,
-                identifier,
-                value: &null,
-                options,
-                disabled: false,
-                default: false,
-                destructive: false,
-                inline: false,
-                quiet: false,
-                pull: false,
-                tint: None,
-                symbol,
-                glass: true,
-                well: false,
-            };
-            let selected = serde_json::json!(0);
-            let tools = make(
-                ControlSpec {
-                    value: &selected,
-                    ..spec(
-                        Kind::Segmented,
-                        "Tools",
-                        "welcome-closeup-tools",
-                        None,
-                        vec![
-                            serde_json::json!({"symbol": "cursorarrow", "label": "Select"}),
-                            serde_json::json!({"symbol": "scope", "label": "Anchor Point"}),
-                            serde_json::json!({"symbol": "square.on.circle", "label": "Shapes"}),
-                        ],
-                    )
-                },
-                cx,
-            );
-            let agent = make(spec(Kind::Push, "", "welcome-closeup-agent", Some("sparkles"), vec![]), cx);
-            let export = make(
-                spec(Kind::Push, "Export", "welcome-closeup-export", Some("square.and.arrow.up"), vec![]),
-                cx,
-            );
-            [tools, agent, export]
-        });
-        let [tools, agent, export] = controls.clone();
-        let c = &t.colors;
-        let edge = |a: f32| hsla(0., 0., 1., a);
-        // The window's corner: its top bar, then the viewer's bar under it,
-        // cropped by the stage's edge on the left.
-        let corner = div()
-            .absolute()
-            .left(px(-20.))
-            .right(px(34.))
-            .top(px(150.))
-            .h(px(270.))
-            .overflow_fade(Edges::<AbsoluteLength> {
-                top: px(0.).into(),
-                bottom: px(0.).into(),
-                left: px(150.).into(),
-                right: px(0.).into(),
             })
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgb(c.window))
-                    .rounded_tr(px(44.))
-                    .border(px(1.))
-                    .border_color(edge(0.16))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top_0()
-                            .h(px(118.))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(22.))
-                            .pr(px(30.))
-                            .child(tools)
-                            .child(agent)
-                            .child(export),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px(118.))
-                            .bottom_0()
-                            .bg(rgb(c.panel))
-                            .border_t(px(1.))
-                            .border_color(rgb(c.hairline)),
-                    ),
-            );
+            .clone();
         div()
             .id("welcome-agent-closeup")
             .debug_selector(|| "welcome-agent-closeup".into())
             .role(Role::Image)
-            .aria_label("The Agent button, top right in the editor")
+            .aria_label("The Agent's sparkles")
             .absolute()
             .inset_0()
-            .child(corner)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(symbol)
             .into_any_element()
     }
     /// The agent's button in the window's top-right corner while it works

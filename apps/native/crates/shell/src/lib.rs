@@ -57,6 +57,7 @@ pub mod slot_stage;
 mod native;
 #[cfg(target_os = "macos")]
 pub mod native_control;
+pub mod native_symbol;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
 #[cfg(target_os = "macos")]

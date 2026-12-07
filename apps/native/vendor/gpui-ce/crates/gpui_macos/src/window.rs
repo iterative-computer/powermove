@@ -3243,7 +3243,8 @@ fn is_held(window: ObjcId) -> bool {
             .unwrap_or(false)
 }
 /// Ends the hold: each held window that is still open comes to where it
-/// asked to be; the last opened is made key and brought forward.
+/// asked to be and is shown, the last opened as key, then the pop-ups
+/// opened during the hold over them.
 pub fn release_held_windows() {
     HOLD_WINDOWS.store(false, std::sync::atomic::Ordering::Release);
     let quiet = std::mem::take(&mut *QUIET.lock().unwrap_or_else(|p| p.into_inner()));
@@ -3258,12 +3259,6 @@ pub fn release_held_windows() {
         .map(|w| &*w as *const objc2_app_kit::NSWindow as usize)
         .collect();
     let last = held.iter().rev().find(|(w, ..)| open.contains(w)).map(|(w, ..)| *w);
-    for window in quiet.into_iter().filter(|w| open.contains(w)) {
-        // Moved with its parent; shown again over it.
-        unsafe {
-            let _: () = msg_send![window as ObjcId, orderFront: std::ptr::null_mut::<Objc2Object>()];
-        }
-    }
     for (window, x, y) in held {
         if !open.contains(&window) {
             continue;
@@ -3271,12 +3266,13 @@ pub fn release_held_windows() {
         let native = window as ObjcId;
         unsafe {
             let _: () = msg_send![native, setFrameTopLeftPoint: Objc2NSPoint::new(x, y)];
-            if Some(window) == last {
-                present(native, true);
-            } else {
-                let _: () = msg_send![native, orderFront: std::ptr::null_mut::<Objc2Object>()];
-            }
+            present(native, Some(window) == last);
         }
+    }
+    // Moved with their parents; shown again over them, through the same
+    // path as any other show (active-only for child windows).
+    for window in quiet.into_iter().filter(|w| open.contains(w)) {
+        unsafe { present(window as ObjcId, false) };
     }
 }
 pub fn allow_offscreen_windows() {
