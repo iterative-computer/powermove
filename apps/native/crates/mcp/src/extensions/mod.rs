@@ -1199,6 +1199,104 @@ fn changed(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) -> Vec<
         .collect()
 }
 
+/// The file the app keeps of what following the shipped built-ins did, per
+/// fork: the shipped tree it last tried and whether that was taken.
+pub const FOLLOWED: &str = "followed-builtins.json";
+
+/// Keeps forks of built-in panels on the shipped built-ins, quietly. Run at
+/// launch: a fork whose built-in is unchanged is left alone (most updates
+/// touch none); one whose built-in changed is rebased and, when every file
+/// merges and the result builds, published in its place with no prompt.
+/// One that conflicts or doesn't build stays exactly as it was and is not
+/// tried again until a later update changes that built-in again. Returns
+/// what it did, per fork.
+pub fn follow_shipped(host: &dyn ExtensionHost) -> Result<Vec<Value>> {
+    follow_shipped_with(host, |_| {})
+}
+
+/// [`follow_shipped`], with `between` run after a fork is read for its
+/// rebase and before it is staged (a check's stand-in for the person saving
+/// the fork just then).
+fn follow_shipped_with(host: &dyn ExtensionHost, between: impl Fn(&str)) -> Result<Vec<Value>> {
+    let Some(builtins) = host.builtins() else {
+        return Ok(vec![]);
+    };
+    let roots = host.roots();
+    let record_path = host.history().join(FOLLOWED);
+    let mut record: serde_json::Map<String, Value> = fs::read(&record_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut outcomes = vec![];
+    for (id, dir) in folders(&roots) {
+        let base_dir = dir.join(FORK_BASE);
+        if !base_dir.is_dir() {
+            continue;
+        }
+        let Some(origin) = fs::read(dir.join("manifest.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|m| m["forkedFrom"].as_str().map(str::to_owned))
+            .and_then(|f| f.rsplit_once('@').map(|(o, _)| o.to_owned()))
+        else {
+            continue;
+        };
+        let shipped = builtins.join(&origin);
+        let (Ok(base_hash), Ok(shipped_hash)) = (tree_hash(&base_dir), tree_hash(&shipped)) else {
+            continue;
+        };
+        let tried = record.get(&id).and_then(|r| r["shipped"].as_str()) == Some(shipped_hash.as_str());
+        if base_hash == shipped_hash || tried {
+            continue;
+        }
+        // The fork as the rebase reads it. Promotion requires the live fork
+        // to still be exactly this, so a save made meanwhile is never
+        // overwritten by a rebase of the older files.
+        let Ok(original) = tree_hash(&dir) else { continue };
+        let work = host.history().join(format!(".follow-{id}"));
+        let _ = fs::remove_dir_all(&work);
+        let outcome = (|| -> Result<Value> {
+            let rebased = rebase(host, &id, &work.join("rebase"))?;
+            let conflicts = rebased["conflicts"].as_array().cloned().unwrap_or_default();
+            if !conflicts.is_empty() {
+                return Ok(json!({"id": id, "status": "kept", "conflicts": conflicts}));
+            }
+            between(&id);
+            let mut stage = prepare(host, &work.join("stage"), "powermove", &format!("follow-{id}"))?;
+            if stage.baseline.get(&id) != Some(&original) {
+                return Ok(json!({"id": id, "status": "kept", "changed": true}));
+            }
+            stage.baseline.insert(id.clone(), original.clone());
+            let staged = stage.staging.join(&id);
+            fs::remove_dir_all(&staged)?;
+            copy_tree(&work.join("rebase").join(&id), &staged)?;
+            match publish(host, &stage, &[json!({"id": id, "action": "updated"})]) {
+                Ok(_) => Ok(json!({"id": id, "status": "updated"})),
+                Err(error) if error.code == "revision_conflict" => {
+                    Ok(json!({"id": id, "status": "kept", "changed": true}))
+                }
+                Err(error) => Ok(json!({"id": id, "status": "kept", "error": error.to_string()})),
+            }
+        })()
+        .unwrap_or_else(|error| json!({"id": id, "status": "kept", "error": error.to_string()}));
+        let _ = fs::remove_dir_all(&work);
+        // A fork the person changed meanwhile is tried again next launch,
+        // against what they saved.
+        if outcome["changed"] != json!(true) {
+            record.insert(
+                id.clone(),
+                json!({"shipped": shipped_hash, "status": outcome["status"], "at": now_iso()}),
+            );
+        }
+        outcomes.push(outcome);
+    }
+    if !outcomes.is_empty() {
+        fs::create_dir_all(host.history())?;
+        fs::write(&record_path, pretty(&Value::Object(record)))?;
+    }
+    Ok(outcomes)
+}
+
 /// Three-way rebase of a user fork onto the shipped built-in, in the stage.
 /// The live fork is never touched; `conflicts` are left for the agent.
 pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, staging: &Path) -> Result<Value> {
@@ -1262,7 +1360,9 @@ pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, staging: &Path) -> Result
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    if current_version == base_version {
+    // Built-in versions don't always move with their files: what decides is
+    // whether the shipped files differ from the fork's base.
+    if current_version == base_version && base.files == current.files {
         return Err(invalid(format!(
             "Fork {fork_id} is already based on the shipped {origin}@{base_version}."
         )));
