@@ -94,7 +94,7 @@ fn an_open_settings_shows_a_finished_speech_model_without_reopening() {
     let shown = texts(&panels);
     assert!(shown.iter().any(|t| t == "In Use"), "{shown:?}");
     assert!(
-        shown.iter().any(|t| t == "4 KB · English only"),
+        shown.iter().any(|t| t == "4 KB · 14 languages"),
         "{shown:?}"
     );
     assert!(
