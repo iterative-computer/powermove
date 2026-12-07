@@ -3,7 +3,7 @@
 //! The worker owns all kernel and file work; this view renders its
 //! presentation and turns host effects into sheets and alerts on the editor
 //! window. Sidebar: search, Recents and Trash with counts, Store, the account
-//! at the foot. Main: the section with its count, grid/list, sort, Open… and
+//! at the foot. Main: the section with its count, grid/list, sort, Open File… and
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
 use crate::{
     library_surface::{
@@ -167,8 +167,9 @@ pub struct ProjectLibrary {
     search: Option<Entity<NativeControl>>,
     section_label: pm_shell::motion::RollingLabel,
     count_label: pm_shell::motion::RollingLabel,
-    /// New Project, the system's glass button: the header's one raised
-    /// action. The rest of the header is drawn.
+    /// Open File and New Project, the system's plain push buttons (no
+    /// glass). The rest of the header is drawn.
+    open_file: Option<Entity<NativeControl>>,
     new_project: Option<Entity<NativeControl>>,
     /// The project this window shows (its card reads Active).
     pub active: Option<String>,
@@ -281,6 +282,7 @@ impl ProjectLibrary {
             search: None,
             section_label: Default::default(),
             count_label: Default::default(),
+            open_file: None,
             new_project: None,
             active: None,
             announced_open: None,
@@ -2008,31 +2010,40 @@ impl Render for ProjectLibrary {
         // Newer work in the original app: one quiet line, never in the way.
         let recent = opening.is_none() && crate::recent_work::newer();
         if self.new_project.is_none() && pm_shell::text::available(window) {
-            let tokens = t.clone();
-            let new_project = cx.new(|cx| {
-                NativeControl::new(
-                    ControlSpec {
-                        kind: Kind::Push,
-                        label: "New Project",
-                        identifier: "home.header",
-                        value: &Value::Null,
-                        options: vec![],
-                        disabled: false,
-                        default: false,
-                        destructive: false,
-                        inline: false,
-                        quiet: false,
-                        pull: false,
-                        tint: None,
-                        symbol: Some("plus"),
-                        glass: true,
-                        well: false,
-                    },
-                    &tokens,
-                    window,
-                    cx,
-                )
-            });
+            let mut push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
+                let tokens = t.clone();
+                cx.new(|cx| {
+                    NativeControl::new(
+                        ControlSpec {
+                            kind: Kind::Push,
+                            label,
+                            identifier,
+                            value: &Value::Null,
+                            options: vec![],
+                            disabled: false,
+                            default: false,
+                            destructive: false,
+                            inline: false,
+                            quiet: false,
+                            pull: false,
+                            tint: None,
+                            symbol: Some(symbol),
+                            glass: false,
+                            well: false,
+                        },
+                        &tokens,
+                        window,
+                        cx,
+                    )
+                })
+            };
+            let open_file = push("home.open", "Open File…", "doc", cx);
+            cx.subscribe(&open_file, |v: &mut Self, _, _: &Value, cx| {
+                (v.sink)(Outbound::Command("open"), cx)
+            })
+            .detach();
+            self.open_file = Some(open_file);
+            let new_project = push("home.header", "New Project", "plus", cx);
             cx.subscribe(&new_project, |v: &mut Self, _, _: &Value, cx| {
                 (v.sink)(Outbound::Command("newProject"), cx)
             })
@@ -2080,15 +2091,23 @@ impl Render for ProjectLibrary {
                     side()
                         .justify_end()
                         .gap(px(t.space.sm))
-                        .child(
-                            Self::header_action(&kit, "home-open", "folder", "Open…", "Open… ⌘O")
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    (v.sink)(Outbound::Command("open"), cx)
-                                })),
-                        )
-                        // New Project is the header's one raised action:
-                        // the system's glass button. A window that cannot
-                        // host it (a test) keeps the quiet icon.
+                        // Open File and New Project are the system's plain
+                        // push buttons. A window that cannot host them (a
+                        // test) keeps the quiet icons.
+                        .child(match &self.open_file {
+                            Some(button) => button.clone().into_any_element(),
+                            None => Self::header_action(
+                                &kit,
+                                "home-open",
+                                "doc",
+                                "Open File…",
+                                "Open File… ⌘O",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                (v.sink)(Outbound::Command("open"), cx)
+                            }))
+                            .into_any_element(),
+                        })
                         .child(match &self.new_project {
                             Some(button) => button.clone().into_any_element(),
                             None => Self::header_action(
