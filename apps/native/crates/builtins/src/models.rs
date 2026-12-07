@@ -301,7 +301,6 @@ impl Backend {
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
-        self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
             .properties
             .focus_part(&self.native.facts["focusPart"]);

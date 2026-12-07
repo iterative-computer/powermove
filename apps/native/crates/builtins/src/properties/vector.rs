@@ -461,20 +461,6 @@ impl Properties {
         let kind = node.get("type").and_then(node_string).unwrap_or_default();
         let locked = !model.editable(layer);
         let mut sections = Vec::new();
-        if let Some(source) = data.and_then(|d| d.get("svgSource"))
-            && let Some(path) = source.get("path").and_then(node_string)
-            && let Some(file) = std::path::Path::new(path).file_name()
-        {
-            let mut section = self.vector_section("vector-source", "Source", vec![]);
-            section["vectorSource"] = json!({"fileName":file.to_string_lossy(),"changed":self.svg_changed[layer] == true});
-            section["vectorActions"] = json!([
-                action("update-svg", "Update from file"),
-                action("ungroup", "Ungroup")
-            ]);
-            section["note"] =
-                json!("Updating keeps your keyframes. Shapes are matched by their SVG id.");
-            sections.push(section);
-        }
         let path = PathContext::read(self, model, layer, time);
         let preset = kind == "shape" && data.and_then(|d| d.get("shape")).is_some();
         if let Some(context) = &path {
@@ -1434,14 +1420,6 @@ impl Properties {
             .clone();
         let kind = node.get("type").and_then(node_string).unwrap_or_default();
         let is_group = kind == "group";
-        if action == "update-svg"
-            && is_group
-            && node.get("d").and_then(|d| d.get("svgSource")).is_some()
-        {
-            self.commands
-                .push(("vector.updateSvg".into(), vec![json!(layer_id)]));
-            return Ok(None);
-        }
         if action == "ungroup" && is_group {
             return Ok(Some(transaction(
                 model,
