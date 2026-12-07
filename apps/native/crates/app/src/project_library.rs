@@ -94,6 +94,15 @@ pub enum Outbound {
     OpenEnded,
 }
 pub type Sink = Rc<dyn Fn(Outbound, &mut App)>;
+#[derive(Clone)]
+struct IdlePosterJob {
+    id: String,
+    size: (u32, u32),
+    duration: Option<f64>,
+    stamp: i64,
+    file: Option<PathBuf>,
+}
+
 pub struct ProjectLibrary {
     pub(crate) slot_owner: Option<WeakEntity<crate::session::Controller>>,
     pub controller: LibraryController<KernelLibraryPort>,
@@ -116,7 +125,7 @@ pub struct ProjectLibrary {
     /// Projects with no poster, waiting for one drawn at idle, and those
     /// already tried this session (a project that cannot be drawn is not
     /// tried again and again).
-    idle_posters: std::collections::VecDeque<(String, (u32, u32), Option<f64>)>,
+    idle_posters: std::collections::VecDeque<IdlePosterJob>,
     idle_tried: std::collections::HashSet<String>,
     /// Projects whose poster could not be drawn: their card says so.
     idle_failed: std::collections::HashSet<String>,
@@ -340,6 +349,12 @@ impl ProjectLibrary {
         for effect in self.controller.take_effects() {
             self.effect(effect, cx);
         }
+        if self.controller.opening().is_none()
+            && !self.idle_running
+            && !self.idle_posters.is_empty()
+        {
+            self.next_idle_poster(cx);
+        }
         cx.notify();
     }
     /// Sheets and alerts attach to the editor window Home is drawn in,
@@ -560,6 +575,11 @@ impl ProjectLibrary {
         .detach();
     }
     pub(crate) fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        // Drop off-screen pending idle renders so the newly visible section's
+        // cards render first; switching back re-queues any still missing.
+        for job in self.idle_posters.drain(..) {
+            self.idle_tried.remove(&job.id);
+        }
         let mut query = self.controller.query.clone();
         query.section = section;
         self.persist("projectsSection", section.key());
@@ -1129,24 +1149,28 @@ impl ProjectLibrary {
         cx.notify();
     }
     /// Home shows again: posters written since (a project saved or closed in
-    /// any window) are read from the cache once more.
+    /// any window) are read from the cache once more, and any missing or
+    /// previously failed posters are retried.
     pub fn show_posters(&mut self, source: ThumbnailSource) {
         self.thumbnails = Some(source);
         self.posters_read.clear();
         self.posters_started.retain(|(_, stamp)| *stamp != i64::MIN);
+        self.idle_posters.clear();
+        self.idle_tried.clear();
+        self.idle_failed.clear();
     }
     /// A project's thumbnail: the one v1 stored with it (a data URL, decoded
     /// once per source), else Home's own poster frame (`crate::poster`). A
     /// poster is read from the cache off the main thread on first sight, and
-    /// rendered (also off the main thread) when this window has the project
-    /// open and the cache has none or an older one. Until it arrives the
-    /// card shows its empty canvas, then the image fades in.
+    /// rendered (also off the main thread) when the cache has none or an older
+    /// one. Until it arrives the card shows its placeholder, then the image
+    /// fades in.
     fn thumbnail(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
         if let Some(source) = row.summary.as_ref().and_then(|s| s.thumbnail.as_deref()) {
-            if let Some((length, image)) = self.thumbs.get(&row.id)
+            if let Some((length, Some(image))) = self.thumbs.get(&row.id)
                 && *length == source.len()
             {
-                return image.clone();
+                return Some(image.clone());
             }
             let image = source
                 .strip_prefix("data:image/")
@@ -1164,9 +1188,11 @@ impl ProjectLibrary {
                         .ok()?;
                     Some(Arc::new(Image::from_bytes(format, bytes)))
                 });
-            self.thumbs
-                .insert(row.id.clone(), (source.len(), image.clone()));
-            return image;
+            if let Some(image) = image {
+                self.thumbs
+                    .insert(row.id.clone(), (source.len(), Some(image.clone())));
+                return Some(image);
+            }
         }
         let cached = self.thumbs.get(&row.id).cloned();
         let image = cached.as_ref().and_then(|(_, image)| image.clone());
@@ -1197,15 +1223,20 @@ impl ProjectLibrary {
                         .await;
                     let _ = this.update(cx, |v, cx| {
                         v.posters_read.insert(id.clone());
-                        if let Some((_, _, missing, _)) = &read {
-                            v.mark_missing(&id, *missing);
-                        }
-                        // The one already shown stays as it is.
-                        let shown = v.thumbs.get(&id).map(|(at, _)| *at as i64);
-                        if let Some((stamp, png, _, blank)) = read
-                            && shown != Some(stamp)
-                        {
-                            v.take_poster(id, stamp, png, blank);
+                        if let Some((stamp, png, missing, blank)) = read {
+                            v.mark_missing(&id, missing);
+                            // The one already shown stays as it is.
+                            let shown = v.thumbs.get(&id).map(|(at, _)| *at as i64);
+                            if shown != Some(stamp) {
+                                v.take_poster(id, stamp, png, blank);
+                            }
+                        } else {
+                            // No current poster on disk: drop any stale in-memory
+                            // entry so a fresh poster is rendered.
+                            v.thumbs.remove(&id);
+                            v.missing_media.remove(&id);
+                            v.flat.remove(&id);
+                            v.blank.remove(&id);
                         }
                         cx.notify();
                     });
@@ -1214,27 +1245,30 @@ impl ProjectLibrary {
             }
             return image;
         }
-        // None at all, and the project is not open anywhere: drawn at idle
-        // from its stored version (PM-285).
-        // A poster another build drew is drawn again too (it may show what
-        // an older build drew, the Media Offline card).
-        if cached.as_ref().is_none_or(|(at, image)| {
-            image.is_none() || *at as i64 == crate::poster::STALE
-        })
-            && self.active.as_deref() != Some(id.as_str())
-            && !row.open
-            && !row.trashed
-            && self.idle_tried.insert(id.clone())
-        {
+        // Taken by this build at or after the project last changed on disk.
+        let fresh = cached.as_ref().is_some_and(|(at, image)| {
+            image.is_some() && *at as i64 != crate::poster::STALE && *at as i64 >= stamp
+        });
+        let is_active = self.active.as_deref() == Some(id.as_str()) && renderer.is_some();
+        // Missing, stale (from another build), or older than the project's last
+        // edit: drawn at idle from its stored version, including trashed
+        // projects and projects open in another window (PM-285).
+        if !fresh && !is_active && self.idle_tried.insert(id.clone()) {
             let size = row.dimensions().unwrap_or((1920, 1080));
             let duration = row.summary.as_ref().and_then(|s| s.duration_seconds);
-            self.idle_posters.push_back((id.clone(), size, duration));
+            self.idle_posters.push_back(IdlePosterJob {
+                id: id.clone(),
+                size,
+                duration,
+                stamp,
+                file: row.file.clone(),
+            });
+            self.next_idle_poster(cx);
+        } else if !self.idle_running && !self.idle_posters.is_empty() {
             self.next_idle_poster(cx);
         }
-        // Taken at or after the project last changed on disk.
-        let fresh = cached.is_some_and(|(at, image)| image.is_some() && at as i64 >= stamp);
         if !fresh
-            && self.active.as_deref() == Some(id.as_str())
+            && is_active
             && let Some(renderer) = renderer
             && self.posters_started.insert((id.clone(), stamp))
         {
@@ -1252,7 +1286,11 @@ impl ProjectLibrary {
                     .await;
                 let _ = this.update(cx, |v, cx| {
                     if let Some((png, blank)) = png {
+                        v.idle_failed.remove(&id);
+                        v.mark_missing(&id, crate::mcp_services::poster_missed_media(&id));
                         v.take_poster(id, taken, png, blank);
+                    } else {
+                        v.idle_failed.insert(id);
                     }
                     cx.notify();
                 });
@@ -1288,9 +1326,9 @@ impl ProjectLibrary {
             .borrow_mut()
             .insert(fade, pm_design::motion::Animated::unit(0.));
     }
-    /// Draws the next waiting poster (one at a time, a moment after the last,
-    /// while Home shows and nothing is opening): the project's stored version
-    /// is read from the library and drawn from a publication registered
+    /// Draws the next waiting poster (one at a time, a short moment after the
+    /// last, while Home shows and nothing is opening): the project's stored
+    /// version is read from the library and drawn from a publication registered
     /// nowhere, so the project is not opened, edited or redated.
     fn next_idle_poster(&mut self, cx: &mut Context<Self>) {
         if self.idle_running || self.controller.opening().is_some() {
@@ -1302,50 +1340,94 @@ impl ProjectLibrary {
         let Some(factory) = source.factory.clone() else {
             return;
         };
-        let Some((id, size, duration)) = self.idle_posters.pop_front() else {
+        let Some(job) = self.idle_posters.pop_front() else {
             return;
         };
         let (dir, profile) = (source.dir.clone(), source.profile.clone());
+        let kernel = self.kernel.clone();
         self.idle_running = true;
         cx.spawn(async move |this, cx| {
-            // Idle: a breath after Home settled or the last poster.
+            // Brief breath so Home's layout and transitions stay responsive.
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(1200))
+                .timer(std::time::Duration::from_millis(150))
                 .await;
-            let Some(renderer) = this.update(cx, |_, _| factory(&id)).ok().flatten() else {
-                crate::diag::line(serde_json::json!({"poster": id, "renderer": "none"}));
+            let opening = this
+                .update(cx, |v, _| {
+                    if v.controller.opening().is_some() {
+                        v.idle_posters.push_front(job.clone());
+                        v.idle_running = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            if opening {
+                return;
+            }
+            let Some(renderer) = this.update(cx, |_, _| factory(&job.id)).ok().flatten() else {
+                crate::diag::line(serde_json::json!({"poster": job.id, "renderer": "none"}));
                 let _ = this.update(cx, |v, cx| {
                     v.idle_running = false;
+                    v.idle_failed.insert(job.id.clone());
+                    cx.notify();
                     v.next_idle_poster(cx);
                 });
                 return;
             };
-            let poster = id.clone();
-            let taken = crate::poster::now_ms();
+            let poster = job.id.clone();
+            let size = job.size;
+            let duration = job.duration;
+            let file = job.file.clone();
+            let taken = crate::poster::now_ms().max(job.stamp);
             let png = cx
                 .background_executor()
                 .spawn(async move {
-                    let stored = match pm_kernel::LibraryStore::open(&profile).load(&poster) {
-                        Ok(Some(stored)) => stored,
+                    let published = match pm_kernel::LibraryStore::open(&profile).load(&poster) {
+                        Ok(Some(stored)) => {
+                            Arc::new(pm_kernel::detached_publication(&poster, stored.project))
+                        }
                         other => {
-                            crate::diag::line(serde_json::json!({"poster": poster, "load": format!("{other:?}").chars().take(300).collect::<String>()}));
-                            return None;
+                            let from_file = file.as_deref().and_then(|path| {
+                                let opened = pm_kernel::project_io::open_project(
+                                    path,
+                                    pm_kernel::project_io::OpenOptions { verify_media: false },
+                                )
+                                .ok()?;
+                                let root = opened.document.root()?.to_value();
+                                Some(Arc::new(pm_kernel::detached_publication(&poster, root)))
+                            });
+                            match from_file.or_else(|| kernel.published(&poster)) {
+                                Some(published) => published,
+                                None => {
+                                    crate::diag::line(serde_json::json!({"poster": poster, "load": format!("{other:?}").chars().take(300).collect::<String>()}));
+                                    return None;
+                                }
+                            }
                         }
                     };
-                    let published = Arc::new(pm_kernel::detached_publication(&poster, stored.project));
-                    let png = crate::poster::write(&renderer, Some(published), &dir, &poster, taken, size, duration)?;
+                    let png = crate::poster::write(
+                        &renderer,
+                        Some(published),
+                        &dir,
+                        &poster,
+                        taken,
+                        size,
+                        duration,
+                    )?;
                     Some((png, crate::poster::blank(&crate::poster::files(&dir, &poster).1)))
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.idle_running = false;
                 if png.is_none() {
-                    v.idle_failed.insert(id.clone());
+                    v.idle_failed.insert(job.id.clone());
                     cx.notify();
                 }
                 if let Some((png, blank)) = png {
-                    v.mark_missing(&id, crate::mcp_services::poster_missed_media(&id));
-                    v.take_poster(id.clone(), taken, png, blank);
+                    v.idle_failed.remove(&job.id);
+                    v.mark_missing(&job.id, crate::mcp_services::poster_missed_media(&job.id));
+                    v.take_poster(job.id.clone(), taken, png, blank);
                     cx.notify();
                 }
                 v.next_idle_poster(cx);

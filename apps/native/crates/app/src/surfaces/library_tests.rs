@@ -678,16 +678,32 @@ fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
         .join("store")
         .join(format!("project.{}.json", session.project));
     let bytes = std::fs::read(&slot).unwrap();
+    let (poster_file, poster_stamp) = crate::poster::files(
+        &service.profile.join("caches").join("thumbnails"),
+        &session.project,
+    );
+    let (last_file, last_stamp) = crate::poster::last_frame_files(&service.profile, &session.project);
+    std::fs::create_dir_all(poster_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(last_file.parent().unwrap()).unwrap();
+    std::fs::write(&poster_file, b"poster").unwrap();
+    std::fs::write(&poster_stamp, "1\n0\n0.1.0 (1) posters 4\nlayers").unwrap();
+    std::fs::write(&last_file, b"last").unwrap();
+    std::fs::write(&last_stamp, "1\n0\n0.1.0 (1) posters 4\nsaved").unwrap();
     service
         .execute(Command::Trash(session.project.clone()))
         .unwrap();
     assert!(service.snapshot().unwrap().rows[0].trashed);
+    assert!(poster_file.exists(), "trashing keeps Home's cached poster");
+    assert!(poster_stamp.exists(), "trashing keeps Home's poster stamp");
+    assert!(last_file.exists(), "trashing keeps the project's last frame");
+    assert!(last_stamp.exists(), "trashing keeps the last-frame stamp");
     assert!(matches!(
         service.execute(Command::Archive(session.project.clone())),
         Err(Failure::Unsupported(_))
     ));
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     assert!(service.snapshot().unwrap().rows[0].trashed);
+    assert!(poster_file.exists(), "listing Trash keeps cached posters");
     service
         .execute(Command::PutBack(session.project.clone()))
         .unwrap();
