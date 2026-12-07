@@ -220,6 +220,23 @@ pub(crate) fn connect_engine_with_executable(
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
     }
+    // Forks of built-in panels follow the shipped built-ins quietly: only a
+    // launch after an update that changed one does any work, and only a clean
+    // merge that builds replaces the fork (no prompt either way).
+    {
+        let profile = tools.host.profile.clone();
+        std::thread::spawn(move || {
+            let extensions = crate::extension_authoring::AppExtensions::new(profile);
+            match pm_mcp::extensions::follow_shipped(&extensions) {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        eprintln!("Fork follows the shipped built-in: {outcome}");
+                    }
+                }
+                Err(error) => eprintln!("Following the shipped built-ins failed: {error}"),
+            }
+        });
+    }
     // Then every extension's history: first versions, then the person's saves.
     crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));

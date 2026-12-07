@@ -372,3 +372,81 @@ fn internal_editor_can_fork_and_publish_builtin_properties() {
         .unwrap();
     assert!(live.join("panel-properties-fork/manifest.json").is_file());
 }
+
+/// An update never asks anyone to update their forks: a built-in that
+/// didn't change leaves its fork alone, one that merges cleanly is taken
+/// silently, and one that conflicts leaves the fork exactly as it was and
+/// isn't tried again until the built-in changes again.
+#[test]
+fn forks_follow_the_shipped_built_ins_quietly() {
+    let f = Fixture::new();
+    let builtin = f.host.builtins.join("timeline");
+    fs::create_dir_all(&builtin).unwrap();
+    let manifest = json!({"id":"timeline","name":"Timeline","version":"1.0.0","apiVersion":4,"entry":"index.tsx","author":"powermove"}).to_string();
+    fs::write(builtin.join("manifest.json"), &manifest).unwrap();
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nd\ne\n").unwrap();
+    let stage = f.stage("run-1");
+    fork(&f.host, "timeline", None, &stage.staging).unwrap();
+    fs::write(stage.staging.join("timeline-fork/index.tsx"), "a\nB\nc\nd\ne\n").unwrap();
+    publish(&f.host, &stage, &[change("timeline-fork", "created")]).unwrap();
+    let live = f.live().join("timeline-fork/index.tsx");
+
+    // An update that didn't touch the timeline: nothing happens.
+    assert_eq!(follow_shipped(&f.host).unwrap(), Vec::<Value>::new());
+
+    // The timeline changed (its version did not): a clean merge is taken.
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nD\ne\n").unwrap();
+    let reloads = f.host.reloads.lock().unwrap().len();
+    let done = follow_shipped(&f.host).unwrap();
+    assert_eq!(done[0]["status"], "updated", "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "a\nB\nc\nD\ne\n");
+    assert!(f.host.reloads.lock().unwrap().len() > reloads, "open windows reload it");
+    assert_eq!(follow_shipped(&f.host).unwrap(), Vec::<Value>::new(), "once only");
+
+    // A change to the line the fork changed: the fork stays as it was.
+    fs::write(builtin.join("index.tsx"), "a\nX\nc\nD\ne\n").unwrap();
+    let done = follow_shipped(&f.host).unwrap();
+    assert_eq!(done[0]["status"], "kept", "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "a\nB\nc\nD\ne\n");
+    assert_eq!(follow_shipped(&f.host).unwrap(), Vec::<Value>::new(), "not retried");
+
+    // A later update that merges again is taken.
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nD\nE\n").unwrap();
+    let done = follow_shipped(&f.host).unwrap();
+    assert_eq!(done[0]["status"], "updated", "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "a\nB\nc\nD\nE\n");
+}
+
+/// A save to the fork while it is being rebased wins: the rebase of the
+/// older files is not published over it, and the fork is tried again (from
+/// what was saved) at the next launch.
+#[test]
+fn a_fork_saved_during_its_rebase_keeps_the_save() {
+    let f = Fixture::new();
+    let builtin = f.host.builtins.join("timeline");
+    fs::create_dir_all(&builtin).unwrap();
+    let manifest = json!({"id":"timeline","name":"Timeline","version":"1.0.0","apiVersion":4,"entry":"index.tsx","author":"powermove"}).to_string();
+    fs::write(builtin.join("manifest.json"), &manifest).unwrap();
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nd\ne\n").unwrap();
+    let stage = f.stage("run-1");
+    fork(&f.host, "timeline", None, &stage.staging).unwrap();
+    fs::write(stage.staging.join("timeline-fork/index.tsx"), "a\nB\nc\nd\ne\n").unwrap();
+    publish(&f.host, &stage, &[change("timeline-fork", "created")]).unwrap();
+    let live = f.live().join("timeline-fork/index.tsx");
+
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nD\ne\n").unwrap();
+    let done = super::follow_shipped_with(&f.host, |id| {
+        assert_eq!(id, "timeline-fork");
+        // The person saves the fork after the rebase read it.
+        fs::write(&live, "SAVED\nB\nc\nd\ne\n").unwrap();
+    })
+    .unwrap();
+    assert_eq!(done[0]["status"], "kept", "{done:?}");
+    assert_eq!(done[0]["changed"], true, "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "SAVED\nB\nc\nd\ne\n", "the save stands");
+
+    // Next launch: tried again, from what was saved.
+    let done = follow_shipped(&f.host).unwrap();
+    assert_eq!(done[0]["status"], "updated", "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "SAVED\nB\nc\nD\ne\n");
+}
