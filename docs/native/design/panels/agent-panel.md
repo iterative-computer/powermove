@@ -17,12 +17,14 @@ Behaviour source: `v1.2.0:apps/desktop/src/renderer/src/panels/AgentPanel.svelte
 v1.2.0: the titlebar launcher opens the agent **as a popover under the
 launcher, never in a dock**; pin or drag docks it into the workspace;
 closing the docked panel returns it to the popover (A470, A592–A597).
-Native keeps this exactly:
+Native keeps this, except that the Agent **starts pinned**: the Default
+workspace ships with it docked under Effects in the right dock
+(`DEFAULT_AGENT` tall). Closing it returns it to the popover as before.
 
 | Mode | Native form |
 |---|---|
-| **Popover** (default) | `NSPopover` from the toolbar **Agent** item (`sparkles`), behaviour `.transient` (Esc or a click outside closes it; the run continues). Size: width `m.agent_width`, height = min(2 × `m.agent_width`, window content height − `m.toolbar` − `m.status` − 2 × `m.gap`). Glass frame; **content on solid `c.floating`** (language §3: dense content inside glass is solid). |
-| **Docked** | a right-dock panel (`m.agent_width` default width, resizable, min `m.agent_width − m.value_column`), solid `c.panel`, shares the dock with Properties/Effects like any panel (v1.2.0 "fills its column when docked alone and keeps its resized height beside another panel"). |
+| **Popover** | `NSPopover` from the toolbar **Agent** item (`sparkles`), behaviour `.transient` (Esc or a click outside closes it; the run continues). Size: width `m.agent_width`, height = min(2 × `m.agent_width`, window content height − `m.toolbar` − `m.status` − 2 × `m.gap`). Glass frame; **content on solid `c.floating`** (language §3: dense content inside glass is solid). |
+| **Docked** (default) | a right-dock panel (`m.agent_width` default width, resizable, min `m.agent_width − m.value_column`), solid `c.panel`, shares the dock with Properties/Effects like any panel (v1.2.0 "fills its column when docked alone and keeps its resized height beside another panel"). |
 
 Pin button in the popover header → docks (undoable layout change). The
 toolbar Agent item while docked toggles the docked panel's visibility.

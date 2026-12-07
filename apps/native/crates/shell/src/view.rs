@@ -8847,7 +8847,7 @@ mod keyboard_tests {
             .update(&mut cx, |v, w, cx| {
                 assert_eq!(
                     v.panel_order,
-                    ["assets", "viewer", "inspector", "fxbrowser", "timeline"]
+                    ["assets", "viewer", "inspector", "fxbrowser", "agent", "timeline"]
                 );
                 let order = v.panel_order.clone();
                 for id in order.iter().chain(order.iter().take(1)) {
@@ -8869,6 +8869,8 @@ mod keyboard_tests {
         window
             .update(&mut cx, |v, w, cx| {
                 assert!(!v.panel_order.iter().any(|id| id == "fxbrowser"));
+                v.command(command("shellPanelPrevious"), w, cx);
+                assert!(v.panel_focus["agent"].is_focused(w));
                 v.command(command("shellPanelPrevious"), w, cx);
                 assert!(v.panel_focus["easing"].is_focused(w));
             })

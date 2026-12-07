@@ -156,6 +156,7 @@ fn a_drop_on_itself_is_already_here_and_off_every_zone_is_nowhere() {
 #[test]
 fn a_header_double_click_folds_a_panel_to_its_header_and_it_is_remembered() {
     let (mut l, t) = (Layout::preset("design"), tokens());
+    l.close_panel("agent").unwrap();
     assert!(l.toggle_collapsed("inspector"));
     let g = l.geometry(BOUNDS, &t);
     let (.., r) = placed(&l, &g, "inspector");

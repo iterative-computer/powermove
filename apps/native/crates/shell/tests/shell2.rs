@@ -112,7 +112,7 @@ fn drag_to_new_edge_dock_creates_it_and_reopens_collapsed_docks() {
     let right = d.docks.iter().find(|d| d.id == "right").unwrap();
     assert!(!right.collapsed);
     assert_eq!(right.groups[0].tabs, ["assets"]);
-    assert_eq!(right.groups.len(), 3);
+    assert_eq!(right.groups.len(), 4);
 }
 const DEFAULT_LEFT_FOR_TEST: f32 = pm_design::workspace::DEFAULT_LEFT;
 
@@ -133,8 +133,8 @@ fn tab_drop_inserts_at_index_and_same_group_reorders() {
         ["assets", "fxbrowser", "layer-effects"]
     );
     assert_eq!(l.docks[0].groups[0].active(), "fxbrowser");
-    // Properties and Agent remain after Effects moves.
-    assert_eq!(l.docks[3].groups.len(), 2);
+    // Properties, Easing and Agent remain after Effects moves.
+    assert_eq!(l.docks[3].groups.len(), 3);
     // Same group: insertion slot semantics on both sides of the source.
     l.move_panel_to(
         "assets",

@@ -192,7 +192,7 @@ fn same_dock_stack_move_keeps_original_destination_indices() {
             .iter()
             .map(Group::active)
             .collect::<Vec<_>>(),
-        ["inspector", "fxbrowser", "assets"]
+        ["inspector", "fxbrowser", "assets", "agent"]
     );
 }
 #[test]
