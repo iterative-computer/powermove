@@ -1592,6 +1592,8 @@ pub mod workspace {
     pub const DEFAULT_RIGHT: f32 = 300.;
     pub const DEFAULT_TIMELINE: f32 = 344.;
     pub const DEFAULT_EFFECTS: f32 = 268.;
+    /// The Agent, pinned under Effects in the Default workspace.
+    pub const DEFAULT_AGENT: f32 = 280.;
 }
 
 /// One tab, wherever a strip of them shows: the window's project tabs

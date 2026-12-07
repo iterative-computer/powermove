@@ -577,7 +577,7 @@ const extensionSymbols: Record<ExtensionCategory, string> = {
 };
 const extensionFilters = Object.keys(extensionFilterLabels) as ExtensionFilter[];
 const attentionLabel = (item: Extension) =>
-  item.attention === "missing" ? "Missing files" : "Needs attention";
+  item.attention === "missing" ? "Missing files" : "Couldn't start";
 
 function ExtensionRows({
   category,
@@ -620,7 +620,8 @@ function ExtensionRows({
             metadata={{
               rowCount: rows.length,
               rowFloor: Math.min(rows.length, 40),
-              rowHeight: 48,
+              // A row is a name over one secondary line: 44pt.
+              rowHeight: 44,
               rowHeightToken: "metrics.form_row",
               anchorId: anchorId ?? "",
             }}
@@ -651,15 +652,16 @@ function ExtensionRows({
                     metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
-                  {subtitle ? (
+                  {item.attention ? (
+                    // The status takes the subtitle's line: the row keeps one
+                    // height and its switch stays in the trailing column.
+                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    </text>
+                  ) : subtitle ? (
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
                   ) : null}
                   <div metadata={{ settingsLayout: "line" }}>
-                    {item.attention && (
-                      <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                        {attentionLabel(item)}
-                      </text>
-                    )}
                     <UI.Switch
                       {...(item.binding
                         ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
@@ -750,7 +752,10 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           </div>
           {detail.attention && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
-              <RowCopy title="Extension status" detail={attentionLabel(detail)} />
+              <RowCopy
+                title="Extension status"
+                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+              />
               {detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
@@ -874,23 +879,15 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
-      {/* Search */}
+      {/* Search on its own full-width line, the type beside it; the status
+          filter under them. "Needs attention" appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          options={extensionFilters.map((filter) => ({
-            id: filter,
-            label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-          }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
         <UI.TextField
-          label="Filter mods & extensions"
+          label="Search mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Filter mods & extensions",
+            placeholder: "Search mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
@@ -914,6 +911,24 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             }}
           />
         ) : null}
+      </div>
+      <div metadata={{ settingsLayout: "line" }}>
+        <UI.SegmentedControl
+          label="Extension status"
+          value={model.extensionFilter}
+          options={extensionFilters
+            .filter(
+              (filter) =>
+                filter !== "attention" ||
+                counts.attention > 0 ||
+                model.extensionFilter === "attention",
+            )
+            .map((filter) => ({
+              id: filter,
+              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
+            }))}
+          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
+        />
       </div>
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
       {showInterfaceModsList ? (() => {

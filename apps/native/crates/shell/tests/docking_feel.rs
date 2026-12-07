@@ -220,7 +220,9 @@ fn a_panel_moved_down_its_own_dock_stays_in_it() {
     // window's bottom, went under the timeline at full width.
     let t = tokens();
     for bounds in SIZES {
-        let l = Layout::preset("design");
+        let mut l = Layout::preset("design");
+        // Effects is the dock's last panel here, as the owner had it.
+        l.close_panel("agent").unwrap();
         let g = l.geometry(bounds, &t);
         let effects = rect_of(&l, bounds, "fxbrowser");
         let (ed, _, _) = l.find("fxbrowser").unwrap();
@@ -256,7 +258,7 @@ fn window_edges_dock_where_no_dock_stands_and_overshooting_still_counts() {
     let t = tokens();
     let bounds = SIZES[1];
     let mut l = Layout::preset("design");
-    for id in ["assets", "layer-effects", "inspector", "fxbrowser", "timeline", "easing"] {
+    for id in ["assets", "layer-effects", "inspector", "fxbrowser", "timeline", "easing", "agent"] {
         l.close_panel(id).unwrap();
     }
     let g = l.geometry(bounds, &t);

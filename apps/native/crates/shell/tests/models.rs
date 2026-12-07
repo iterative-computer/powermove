@@ -33,12 +33,17 @@ fn default_matches_approved_workspace() {
     let timeline = &g.panels[2].rect;
     let inspector = &g.panels[3].rect;
     let effects = &g.panels[4].rect;
+    let agent = &g.panels[5].rect;
+    assert_eq!(l.docks[3].groups[2].tabs, ["agent"]);
     assert_eq!(timeline.x, left.x);
     assert_eq!(timeline.w, left.w + m.dock_gap + viewer.w);
     assert_eq!(timeline.h, 344.);
     assert_eq!(inspector.y, left.y);
-    assert_eq!(effects.y + effects.h, timeline.y + timeline.h);
     assert_eq!(effects.h, 268.);
+    // The Agent starts pinned under Effects, level with the timeline's foot.
+    assert_eq!(agent.y, effects.y + effects.h + m.dock_gap);
+    assert_eq!(agent.y + agent.h, timeline.y + timeline.h);
+    assert_eq!(agent.h, 280.);
 }
 #[test]
 fn every_preset_and_small_window_is_bounded() {
@@ -448,14 +453,14 @@ fn maximizing_keeps_saved_layout_and_fills_workspace() {
             .geometry_with_maximized(bounds, &tokens(), None)
             .panels
             .len(),
-        5
+        6
     );
     assert_eq!(
         layout
             .geometry_with_maximized(bounds, &tokens(), Some("absent"))
             .panels
             .len(),
-        5
+        6
     );
 }
 

@@ -473,6 +473,86 @@ fn dismissing_the_aerolite_offer_persists_across_reopens() {
     let (reopened, cx2, _) = open(&mut cx2, &fixture);
     assert!(reopened.read_with(cx2, |v, _| v.offer_closed));
 }
+fn sample_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, 8, 8);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let pixels: Vec<u8> = (0..64)
+        .flat_map(|i| [(i * 4) as u8, 80, 160, 255])
+        .collect();
+    writer.write_image_data(&pixels).unwrap();
+    drop(writer);
+    out
+}
+#[::core::prelude::v1::test]
+fn trashed_projects_render_and_load_previews_and_malformed_thumbs_fall_through() {
+    let fixture = fixture();
+    // Move "first" to Trash through the real kernel.
+    fixture
+        .actor
+        .handle()
+        .shell(ShellCall::Trash("first".into()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx, _) = open(&mut cx, &fixture);
+    let png = sample_png();
+    let factory: Rc<dyn Fn(&str) -> Option<pm_compat_runner::FrameRenderer>> = {
+        let png = png.clone();
+        Rc::new(move |_| {
+            let png = png.clone();
+            Some(Arc::new(move |_| Ok(png.clone())))
+        })
+    };
+    let dir = fixture.profile.join("caches").join("thumbnails");
+    view.update(cx, |v, cx| {
+        v.show_posters(ThumbnailSource {
+            dir: dir.clone(),
+            profile: fixture.profile.clone(),
+            factory: Some(factory),
+            published: None,
+            renderer: None,
+        });
+        v.set_section(Section::Deleted, cx);
+    });
+    settle(&view, cx, |v| {
+        v.controller.rows.len() == 1 && v.controller.rows[0].id == "first"
+    });
+    // Advance GPUI's test clock past the idle breath and wait for the
+    // background poster render to complete and populate the card thumbnail.
+    let start = Instant::now();
+    loop {
+        cx.background_executor.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        if view.read_with(cx, |v, _| {
+            v.thumbs
+                .get("first")
+                .is_some_and(|(_, image)| image.is_some())
+        }) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "trashed project preview never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(view.read_with(cx, |v, _| !v.idle_failed.contains("first")));
+    let (poster_file, stamp_file) = crate::poster::files(&dir, "first");
+    assert!(poster_file.is_file(), "poster cached on disk for trashed project");
+    assert!(stamp_file.is_file(), "stamp cached on disk for trashed project");
+    // A malformed/empty v1 thumbnail string falls through to the cached poster
+    // rather than short-circuiting to None.
+    let loaded = view.update(cx, |v, cx| {
+        let mut row = v.controller.rows[0].clone();
+        row.summary.as_mut().unwrap().thumbnail = Some(String::new());
+        v.thumbnail(&row, cx).is_some()
+    });
+    assert!(loaded, "empty summary.thumbnail should fall through to cached poster");
+}
 struct Backed {
     view: Entity<ProjectLibrary>,
     fill: u32,

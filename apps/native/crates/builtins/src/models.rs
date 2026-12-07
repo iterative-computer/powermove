@@ -301,7 +301,6 @@ impl Backend {
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
-        self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
             .properties
             .focus_part(&self.native.facts["focusPart"]);
@@ -1067,7 +1066,14 @@ impl Backend {
                     // A D11 Stop turns it off for this run, not in the saved choice.
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
                     "isFork":is_fork,"replaces":replaces,
-                    "attention":attention,"author":author.filter(|name| name != "agent"),
+                    "attention":attention,
+                    "attentionError":(attention == Some("error")).then(|| host
+                        .and_then(|h| h.get("health"))
+                        .and_then(|h| h.get("error"))
+                        .and_then(pm_model::Value::as_str)
+                        // `Host("…")`: the host's own wrapper, not the reason.
+                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
             .collect::<Vec<_>>();

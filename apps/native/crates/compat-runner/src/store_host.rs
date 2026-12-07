@@ -201,7 +201,16 @@ impl StoreExtension {
             "vars":vars,"theme":{"scheme":"light","tokens":{}},"bundleUrl":found.id,
             "state":{"time":0,"playing":false,"revision":0,"generation":1,
                 "selection":{"layers":[],"keys":[],"chan":null}}});
-        let runner = StoreCompatRunner::new(&helper(), host, crate::STORE_BUNDLE, &init)?;
+        let helper = helper();
+        // A build without the bundled helper (a bare `cargo build`) would
+        // otherwise surface only "No such file or directory".
+        if !helper.is_file() {
+            return Err(Error::Host(format!(
+                "Store extension helper not found at {} (set PM_STORE_HELPER_BIN or build pm-store-helper)",
+                helper.display()
+            )));
+        }
+        let runner = StoreCompatRunner::new(&helper, host, crate::STORE_BUNDLE, &init)?;
         let reply = runner.json(&format!(
             "__storeCheck.activateGraph({})",
             json!(graph.to_json().to_string())

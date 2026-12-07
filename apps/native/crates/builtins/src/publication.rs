@@ -16,7 +16,7 @@ pub(crate) struct Inputs {
 impl Inputs {
     pub(crate) fn read(backend: &Backend) -> Option<Self> {
         let facts = match backend.panel_id.as_str() {
-            "inspector" => &["playing", "layerFailures", "focusPart", "vectorEdit", "vectorGhosts", "svgChanged"][..],
+            "inspector" => &["playing", "layerFailures", "focusPart", "vectorEdit", "vectorGhosts"][..],
             "viewer" => &[
                 "stage",
                 "effectiveQuality",

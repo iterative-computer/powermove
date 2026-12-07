@@ -497,6 +497,17 @@
   };
   const isId = (v) => typeof v === "string" && v.length > 0;
   const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  // `leading` is line height as a multiple of the size (1.15 by default), not
+  // pixels: 282 at size 231 made a line 282 sizes tall, a raster so large the
+  // renderer shrank the whole layer to fit its texture limit and drew it soft.
+  const leadingCheck = (style) => {
+    const l = style?.leading;
+    if (l === undefined) return;
+    if (typeof l === "number" && Number.isFinite(l) && l > 0 && l <= 10) return;
+    const size = typeof style.size === "number" && style.size > 0 ? style.size : null;
+    const hint = typeof l === "number" && l > 10 && size ? ` For ${l}px lines at size ${size}, pass leading: ${+(l / size).toFixed(3)}.` : "";
+    throw new Error(`leading is the line height as a multiple of the text size (1.15 by default), above 0 and at most 10; got ${l}.${hint}`);
+  };
   // The objects pm hands out, recognised by their own fields.
   const isLayerObj = (v) => isObj(v) && isId(v.id) && typeof v.type === "string" && "start" in v;
   const isMediaObj = (v) => isObj(v) && isId(v.id) && "kind" in v && "usedBy" in v;
@@ -9239,12 +9250,16 @@
         count: async (layer, o = {}) => countUp(layer, o),
         add: async (content, o = {}) => {
           const { name, start, duration, x, y, parent, ...style } = o;
+          leadingCheck(style);
           const properties = {};
           if (x !== undefined) properties["position.x"] = x;
           if (y !== undefined) properties["position.y"] = y;
           return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), ...(parent ? { parent } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
         },
-        set: async (layerId, patch) => void (await one({ type: "set_content", target: layerId, patch: { ...patch } })),
+        set: async (layerId, patch) => {
+          leadingCheck(patch);
+          await one({ type: "set_content", target: layerId, patch: { ...patch } });
+        },
       },
       captions: {
         generate: async (clips, o) => captionsFrom(clips, o),

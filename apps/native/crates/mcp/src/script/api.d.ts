@@ -1328,7 +1328,9 @@ interface Snapped { start: Seconds; end: Seconds; sentences: number; first: stri
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
   /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
-  tracking?: number; leading?: number; boxWidth?: number }
+  tracking?: number;
+  /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
+  leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
