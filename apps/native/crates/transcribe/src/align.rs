@@ -253,7 +253,7 @@ impl Aligner {
     /// Reads audio as it arrives: the network runs on each 15 s as soon as
     /// the second after it is here, so a long file never sits in memory.
     pub fn stream(&self) -> Stream<'_> {
-        Stream { aligner: self, samples: vec![], base: 0, received: 0, out: Emissions::default() }
+        Stream { aligner: self, samples: vec![], base: 0, received: 0, ready: 0, out: Emissions::default() }
     }
 
     /// One window through the network.
@@ -446,8 +446,13 @@ pub struct Stream<'a> {
     samples: Vec<f32>,
     base: usize,
     received: usize,
+    /// Cores whose audio is here, waiting to run together.
+    ready: usize,
     out: Emissions,
 }
+/// Cores run at once: the network is on the CPU while the speech model is
+/// on the GPU, and one core at a time left most of the CPU idle.
+const CORES_AT_ONCE: usize = 4;
 impl Stream<'_> {
     fn core() -> usize {
         (WINDOW_SECONDS * 16_000.) as usize / HOP * HOP
@@ -458,8 +463,11 @@ impl Stream<'_> {
     pub fn push(&mut self, more: &[f32]) {
         self.samples.extend_from_slice(more);
         self.received += more.len();
-        while self.received >= self.next_core() + Self::core() + Self::context() {
-            self.run_core(false);
+        while self.received >= self.next_core() + (self.ready + 1) * Self::core() + Self::context() {
+            self.ready += 1;
+            if self.ready == CORES_AT_ONCE {
+                self.run_cores(&[false; CORES_AT_ONCE]);
+            }
         }
         self.energy(false);
     }
@@ -467,26 +475,43 @@ impl Stream<'_> {
     fn next_core(&self) -> usize {
         self.out.frames() * HOP
     }
-    fn run_core(&mut self, last: bool) {
-        let at = self.next_core();
-        let from = at.saturating_sub(Self::context());
-        let to = (at + Self::core() + Self::context()).min(self.received);
-        let rows = self.aligner.forward(&self.samples[from - self.base..to - self.base]);
-        let first = from / HOP;
-        let end = if last { frames_for(self.received) } else { (at + Self::core()) / HOP };
-        for f in at / HOP..end.max(at / HOP) {
-            let local = f - first;
-            let row = if local < rows.len() / CLASSES {
-                rows[local * CLASSES..(local + 1) * CLASSES].to_vec()
-            } else if f > 0 {
-                self.out.probs[(f - 1) * CLASSES..f * CLASSES].to_vec()
-            } else {
-                let mut blank = vec![-20f32; CLASSES];
-                blank[BLANK] = 0.;
-                blank
-            };
-            self.out.probs.extend(row);
+    /// The next cores, one per flag (`true`: the audio's last), through the
+    /// network together, then their frames in order.
+    fn run_cores(&mut self, last: &[bool]) {
+        let start = self.next_core();
+        let spans: Vec<(usize, usize, usize)> = (0..last.len())
+            .map(|i| {
+                let at = start + i * Self::core();
+                let from = at.saturating_sub(Self::context());
+                (at, from, (at + Self::core() + Self::context()).min(self.received))
+            })
+            .collect();
+        let (aligner, samples, base) = (self.aligner, &self.samples, self.base);
+        let rows: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let runs: Vec<_> = spans
+                .iter()
+                .map(|&(_, from, to)| s.spawn(move || aligner.forward(&samples[from - base..to - base])))
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap_or_default()).collect()
+        });
+        for ((&(at, from, _), rows), &last) in spans.iter().zip(rows).zip(last) {
+            let first = from / HOP;
+            let end = if last { frames_for(self.received) } else { (at + Self::core()) / HOP };
+            for f in at / HOP..end.max(at / HOP) {
+                let local = f - first;
+                let row = if local < rows.len() / CLASSES {
+                    rows[local * CLASSES..(local + 1) * CLASSES].to_vec()
+                } else if f > 0 {
+                    self.out.probs[(f - 1) * CLASSES..f * CLASSES].to_vec()
+                } else {
+                    let mut blank = vec![-20f32; CLASSES];
+                    blank[BLANK] = 0.;
+                    blank
+                };
+                self.out.probs.extend(row);
+            }
         }
+        self.ready = 0;
         self.trim();
     }
     /// 10 ms energy for every frame whose 25 ms window has arrived.
@@ -519,9 +544,16 @@ impl Stream<'_> {
         }
     }
     pub fn finish(mut self) -> Emissions {
-        while self.out.frames() < frames_for(self.received) {
-            let last = self.next_core() + Self::core() >= self.received;
-            self.run_core(last);
+        // The cores left, as one at a time would run them: up to the one
+        // that reaches the end.
+        let mut last: Vec<bool> = vec![];
+        let mut at = self.next_core();
+        while at / HOP < frames_for(self.received) && last.last() != Some(&true) {
+            last.push(at + Self::core() >= self.received);
+            at += Self::core();
+        }
+        for batch in last.chunks(CORES_AT_ONCE) {
+            self.run_cores(batch);
         }
         self.energy(true);
         self.out
@@ -891,16 +923,24 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
             words[i].end = round(e);
         }
     }
-    // Words with nothing to say (a dash) sit between their timed neighbours.
+    // Words with nothing to say (a dash) sit between their timed neighbours;
+    // a word in a script the aligner can't spell (你好, مرحبا) keeps the
+    // speech model's own times, inside its neighbours.
     for i in 0..words.len() {
         if timed[i].is_none() {
             let before = (0..i)
                 .rev()
                 .find_map(|j| timed[j].map(|t| t.1))
                 .unwrap_or(first as f64 * FRAME_SECONDS);
-            let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(before);
-            words[i].start = round(before.min(after));
-            words[i].end = round(after.max(before));
+            let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(f64::INFINITY);
+            if words[i].text.chars().any(char::is_alphanumeric) {
+                let inside = |v: f64| v.max(before).min(after.max(before));
+                (words[i].start, words[i].end) = (round(inside(words[i].start)), round(inside(words[i].end)));
+            } else {
+                let after = if after.is_finite() { after } else { before };
+                words[i].start = round(before.min(after));
+                words[i].end = round(after.max(before));
+            }
         }
     }
 }
@@ -1046,6 +1086,11 @@ mod tests {
         let mut words = vec![word("a", 0., 0.1), word("—", 0.1, 0.2), word("a", 0.2, 0.3)];
         fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[1].start, words[1].end), (0.04, 0.1));
+        // A word in another script keeps its own times, inside its neighbours.
+        let mut mixed = vec![word("a", 0., 0.1), word("你好", 0.05, 0.09), word("a", 0.2, 0.3), word("世界", 0.13, 0.4)];
+        fit(&e, &energy_db(&samples), 0, &mut mixed);
+        assert_eq!((mixed[1].start, mixed[1].end), (0.05, 0.09));
+        assert_eq!((mixed[3].start, mixed[3].end), (0.13, 0.4));
         let mut long = vec![word("abcdefgh", 0., 0.1)];
         fit(&e, &energy_db(&samples), 0, &mut long);
         assert_eq!((long[0].start, long[0].end), (0., 0.1));

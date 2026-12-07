@@ -1466,7 +1466,7 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended model first (Parakeet Ultra, as onboarding lists it), then
+  // The recommended model first (Cohere Transcribe 2 Nano, as onboarding lists it), then
   // the rest in catalogue order.
   const speech = model.publication.speech
     .filter(

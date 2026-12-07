@@ -281,22 +281,22 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
     rows.sort_by_key(|(installed, _)| !installed);
     rows.into_iter().map(|(_, r)| r).collect()
 }
-/// The model new installs start on before Parakeet Ultra led the catalogue.
-const OLD_DEFAULT: &str = "parakeet-unified-en-0.6b";
-/// The Models group's quiet line for a profile still on the old default it
+/// The models new installs started on before Cohere Transcribe 2 Nano led
+/// the catalogue: Parakeet Unified EN, then Parakeet Ultra.
+const OLD_DEFAULTS: [&str; 2] = ["parakeet-unified-en-0.6b", "parakeet-ultra"];
+/// The Models group's quiet line for a profile still on an old default it
 /// never chose: the editing model by name, beside its own Download row. Never
 /// a prompt, and the model in use stays until the person picks another.
 pub(crate) fn note(status: &Value) -> Option<String> {
-    if status["activeModelId"] != OLD_DEFAULT || status["activeModelChosen"] == true {
+    let active = status["activeModelId"].as_str()?;
+    if !OLD_DEFAULTS.contains(&active) || status["activeModelChosen"] == true {
         return None;
     }
     let models = status["models"].as_array()?;
     let first = models
         .iter()
         .find(|m| m["recommended"] == true && m["role"] != "aligner")?;
-    let name = first["name"]
-        .as_str()
-        .filter(|_| first["id"] != OLD_DEFAULT)?;
+    let name = first["name"].as_str().filter(|_| first["id"] != active)?;
     Some(format!("Recommended for editing: {name}"))
 }
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
@@ -535,23 +535,26 @@ mod tests {
         assert_eq!(key["action"], "speech.cloud.key.remove");
         set_cloud_key(None);
     }
-    /// Only a profile on the old default it never chose hears about the
-    /// editing model; a choice, another model or Ultra itself hears nothing.
+    /// Only a profile on an old default it never chose hears about the
+    /// editing model; a choice, another model or Nano itself hears nothing.
     #[test]
-    fn the_editing_model_is_named_only_to_profiles_on_the_old_default() {
+    fn the_editing_model_is_named_only_to_profiles_on_an_old_default() {
         let models = json!([
-            {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":true,"state":"absent"},
-            {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":false,"state":"ready"},
+            {"id":"cohere-transcribe-2.0-nano","name":"Cohere Transcribe 2 Nano","recommended":true,"state":"absent"},
+            {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":false,"state":"ready"},
+            {"id":"parakeet-unified-en-0.6b","name":"Parakeet Unified EN","recommended":false,"state":"ready"},
             {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
         ]);
         let status = |active: &str, chosen: bool| json!({"activeModelId":active,"activeModelChosen":chosen,"models":models});
-        assert_eq!(
-            note(&status(OLD_DEFAULT, false)).as_deref(),
-            Some("Recommended for editing: Parakeet Ultra")
-        );
-        assert_eq!(note(&status(OLD_DEFAULT, true)), None);
-        assert_eq!(note(&status("parakeet-ultra", false)), None);
-        assert_eq!(note(&status("cohere-transcribe-03-2026", false)), None);
+        for old in OLD_DEFAULTS {
+            assert_eq!(
+                note(&status(old, false)).as_deref(),
+                Some("Recommended for editing: Cohere Transcribe 2 Nano")
+            );
+            assert_eq!(note(&status(old, true)), None);
+        }
+        assert_eq!(note(&status("cohere-transcribe-2.0-nano", false)), None);
+        assert_eq!(note(&status("cohere-transcribe-2.0", false)), None);
         assert_eq!(note(&json!({"activeModelId":null,"models":models})), None);
     }
     /// Cloud | Local follows the plan until the person picks; Powermove
