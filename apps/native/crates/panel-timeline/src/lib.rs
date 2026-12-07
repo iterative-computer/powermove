@@ -140,6 +140,9 @@ pub struct TimelineChrome {
     pub columns: Option<Vec<String>>,
     pub show_column_headers: bool,
     pub label_color_mode: bool,
+    /// `magneticStyle: true`: V1 is a magnetic storyline: deleting its
+    /// clips closes their gaps.
+    pub magnetic: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,6 +172,7 @@ impl TimelineChrome {
             _ => None,
         };
         Self {
+            magnetic: matches!(field("magneticStyle"), Some(pm_model::Value::Bool(true))),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),
             toolbar_density,
             columns,
