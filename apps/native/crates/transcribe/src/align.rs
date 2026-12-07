@@ -923,16 +923,24 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
             words[i].end = round(e);
         }
     }
-    // Words with nothing to say (a dash) sit between their timed neighbours.
+    // Words with nothing to say (a dash) sit between their timed neighbours;
+    // a word in a script the aligner can't spell (你好, مرحبا) keeps the
+    // speech model's own times, inside its neighbours.
     for i in 0..words.len() {
         if timed[i].is_none() {
             let before = (0..i)
                 .rev()
                 .find_map(|j| timed[j].map(|t| t.1))
                 .unwrap_or(first as f64 * FRAME_SECONDS);
-            let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(before);
-            words[i].start = round(before.min(after));
-            words[i].end = round(after.max(before));
+            let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(f64::INFINITY);
+            if words[i].text.chars().any(char::is_alphanumeric) {
+                let inside = |v: f64| v.max(before).min(after.max(before));
+                (words[i].start, words[i].end) = (round(inside(words[i].start)), round(inside(words[i].end)));
+            } else {
+                let after = if after.is_finite() { after } else { before };
+                words[i].start = round(before.min(after));
+                words[i].end = round(after.max(before));
+            }
         }
     }
 }
@@ -1078,6 +1086,11 @@ mod tests {
         let mut words = vec![word("a", 0., 0.1), word("—", 0.1, 0.2), word("a", 0.2, 0.3)];
         fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[1].start, words[1].end), (0.04, 0.1));
+        // A word in another script keeps its own times, inside its neighbours.
+        let mut mixed = vec![word("a", 0., 0.1), word("你好", 0.05, 0.09), word("a", 0.2, 0.3), word("世界", 0.13, 0.4)];
+        fit(&e, &energy_db(&samples), 0, &mut mixed);
+        assert_eq!((mixed[1].start, mixed[1].end), (0.05, 0.09));
+        assert_eq!((mixed[3].start, mixed[3].end), (0.13, 0.4));
         let mut long = vec![word("abcdefgh", 0., 0.1)];
         fit(&e, &energy_db(&samples), 0, &mut long);
         assert_eq!((long[0].start, long[0].end), (0., 0.1));
