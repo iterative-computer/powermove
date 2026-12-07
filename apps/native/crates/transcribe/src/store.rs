@@ -1045,7 +1045,11 @@ impl Store {
                 std::fs::write(part, b"").map_err(|e| e.to_string())?;
             }
             if size_of(part).unwrap_or(0) < file.size {
-                // No config, no credentials; a quiet minute is a stall.
+                // No config, no credentials; a quiet minute is a stall. curl
+                // writes to a pipe this process copies into `part`: when the
+                // app quits or dies, curl's next write fails and it exits, so
+                // a relaunch never finds a second writer on the same file.
+                let offset = size_of(part).unwrap_or(0);
                 let mut child: Child = Command::new("/usr/bin/curl")
                     .args([
                         "-q",
@@ -1056,26 +1060,27 @@ impl Store {
                         "--proto",
                         "=https,file",
                     ])
-                    .args([
-                        "--speed-limit",
-                        "1",
-                        "--speed-time",
-                        "60",
-                        "--continue-at",
-                        "-",
-                        "--output",
-                    ])
-                    .arg(part)
+                    .args(["--speed-limit", "1", "--speed-time", "60", "--continue-at"])
+                    .arg(offset.to_string())
+                    .args(["--output", "-"])
                     .arg(&file.url)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("The download couldn’t start: {e}"))?;
+                let mut body = child.stdout.take().expect("piped");
+                let mut sink = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(part)
+                    .map_err(|e| e.to_string())?;
+                let copier = std::thread::spawn(move || std::io::copy(&mut body, &mut sink));
                 let status = loop {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = copier.join();
                         return Err(CANCELLED.into());
                     }
                     received.store(before + size_of(part).unwrap_or(0), Ordering::Relaxed);
@@ -1085,6 +1090,8 @@ impl Store {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 };
+                let copied = copier.join().map_err(|_| "The download couldn’t be saved.".to_string())?;
+                copied.map_err(|e| format!("The download couldn’t be saved: {e}"))?;
                 if !status.success() {
                     let mut detail = String::new();
                     if let Some(mut err) = child.stderr.take() {
