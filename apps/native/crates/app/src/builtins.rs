@@ -4319,6 +4319,7 @@ impl Controller {
                         break 'pick Err("The editor window is unavailable.".into());
                     };
                     let popover_handle = self.builtins.windows.get("agent").copied();
+                    let tokens = self.host.borrow().tokens.clone();
                     self.builtins.agent_picking = true;
                     let gizmos = self.builtins.gizmos.clone();
                     // The box is attached only to the document it was drawn
@@ -4349,17 +4350,43 @@ impl Controller {
                                 editor.makeKeyWindow();
                             }
                         }
-                        let picked = pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
-                        if let Some(pm_shell::region_pick::Selection { rect, strokes }) = picked {
-                            let _ = editor_handle.update(cx, |_, window, cx| {
-                                let _ = this.update(cx, |v, cx| {
-                                    let now = v.session.as_ref().map(|s| s.project.clone())
-                                        .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
-                                    if document.is_some() && now == document {
-                                        v.attach_region(rect, strokes, project, thread, window, cx)
-                                    }
-                                });
-                            });
+                        use pm_shell::region_pick::Picked;
+                        let answers = pm_shell::region_pick::pick(&editor, &tokens);
+                        // What the area held is frozen when it is chosen, with
+                        // its picture: playback during markup changes neither.
+                        let mut moment = None;
+                        while let Ok(answer) = answers.recv().await {
+                            match answer {
+                                Picked::Chosen { rect, whole } => {
+                                    moment = editor_handle
+                                        .update(cx, |_, window, cx| {
+                                            this.update(cx, |v, cx| {
+                                                v.region_moment(rect, whole, window, cx)
+                                            })
+                                            .ok()
+                                        })
+                                        .ok()
+                                        .flatten();
+                                }
+                                Picked::Attached(selection) => {
+                                    let _ = this.update(cx, |v, cx| {
+                                        let now = v.session.as_ref().map(|s| s.project.clone())
+                                            .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
+                                        if let Some(moment) = moment.take()
+                                            && document.is_some()
+                                            && now == document
+                                        {
+                                            v.attach_region(moment, selection, project, thread, cx)
+                                        }
+                                    });
+                                    break;
+                                }
+                                Picked::Failed(message) => {
+                                    let _ = this.update(cx, |v, cx| v.region_failed(&message, cx));
+                                    break;
+                                }
+                                Picked::Cancelled => break,
+                            }
                         }
                         // The editor update flushes its deferred capture before
                         // the popover is ordered back in.

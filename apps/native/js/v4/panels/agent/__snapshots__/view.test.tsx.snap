@@ -1564,6 +1564,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -3714,6 +3715,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -5864,6 +5866,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -8012,6 +8015,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -12221,6 +12225,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -13936,6 +13941,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -15634,6 +15640,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -17941,6 +17948,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -19823,6 +19831,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -21755,6 +21764,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -23705,6 +23715,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -25839,6 +25850,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -27986,6 +27998,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -30208,6 +30221,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -32180,6 +32194,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -34130,6 +34145,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -35993,6 +36009,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -37864,6 +37881,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -40009,6 +40027,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -42159,6 +42178,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [
@@ -44309,6 +44329,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
         "label": "Capture Window",
         "metadata": {
           "symbol": "composer.capture",
+          "userGestureOnly": true,
         },
         "preventDefault": {
           "keydown": [

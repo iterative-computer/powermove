@@ -412,7 +412,8 @@ test("provider and model share one menu; effort and approvals each have their ow
   ]);
   // The capture button, right after Approvals, picks a region.
   const capture = byId(root, "agent-capture");
-  expect(capture.props.metadata).toEqual({ symbol: "composer.capture" });
+  // A person's own click only: the agent can't capture their screen.
+  expect(capture.props.metadata).toEqual({ symbol: "composer.capture", userGestureOnly: true });
   actions.length = 0;
   await root.drive(capture.id, "click");
   expect(actions).toEqual([{ type: "pickRegion" }]);

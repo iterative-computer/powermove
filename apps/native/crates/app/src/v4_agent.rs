@@ -577,6 +577,11 @@ impl SurfaceView {
         if view.disabled || view.component == Some(Component::SecureField) {
             return Err("This control is protected or disabled.".into());
         }
+        // A control that acts on the person's own screen (Capture Window)
+        // answers their own click or key only.
+        if self.prop(id, "metadata")["userGestureOnly"].as_bool() == Some(true) {
+            return Err("This control works only when the person clicks it.".into());
+        }
         let component = view.component;
         let number = view.number;
         let node_type = self.node_type(id).map(str::to_owned);
@@ -813,6 +818,28 @@ mod v4_agent_tests {
                         id: 5,
                         before: None,
                     },
+                    Op::Create {
+                        id: 6,
+                        r#type: "button".into(),
+                    },
+                    Op::SetProps {
+                        id: 6,
+                        patch: props(json!({
+                            "id": "agent-capture",
+                            "label": "Capture Window",
+                            "data-pm-component": "push-button",
+                            "metadata": { "symbol": "composer.capture", "userGestureOnly": true }
+                        })),
+                    },
+                    Op::SetListeners {
+                        id: 6,
+                        flags: listen("click"),
+                    },
+                    Op::InsertBefore {
+                        parent: 0,
+                        id: 6,
+                        before: None,
+                    },
                 ],
             })
             .unwrap();
@@ -848,13 +875,20 @@ mod v4_agent_tests {
                 let act_err = v
                     .agent_act(999, &json!({ "action": "click" }), window, cx)
                     .unwrap_err();
+                // The agent can't open a capture of the person's screen.
+                for action in ["click", "press"] {
+                    let refused = v
+                        .agent_act(6, &json!({ "action": action, "key": "Enter" }), window, cx)
+                        .unwrap_err();
+                    assert!(refused.contains("only when the person clicks"), "{refused}");
+                }
                 (reading, stale_payload, act_err)
             })
         });
 
         assert_eq!(reading.revision, 1);
         assert_eq!(reading.generation, 3);
-        assert_eq!(reading.controls.len(), 5);
+        assert_eq!(reading.controls.len(), 6);
         assert_eq!(reading.controls[0].fact["kind"], "Button");
         assert_eq!(reading.controls[0].fact["rect"]["width"], 80.0);
         assert_eq!(reading.controls[1].fact["kind"], "Slider");

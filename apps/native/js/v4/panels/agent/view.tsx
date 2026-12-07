@@ -4391,7 +4391,8 @@ function Composer({
             if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
           }}
-          metadata={{ symbol: "composer.capture" }}
+          // The agent can't press it: it captures the person's screen.
+          metadata={{ symbol: "composer.capture", userGestureOnly: true }}
           style={{
             ...hitBox,
             flexShrink: 0,
