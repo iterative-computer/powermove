@@ -1,4 +1,4 @@
-//! The transcribe.cpp C API (v0.3.1, header 57b1af43650f195d), loaded from the
+//! The transcribe.cpp C API (v0.6.0, header bbf5386cbd965136), loaded from the
 //! library main ships (`@transcribe-cpp/darwin-arm64-metal`). The library's
 //! `contract.json` and every struct size are checked before any call, so a
 //! drifted library refuses with a reason instead of faulting in native code.
@@ -9,20 +9,25 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub const VERSION: &str = "0.3.1";
-pub const HEADER_HASH: &str = "57b1af43650f195d";
+pub const VERSION: &str = "0.6.0";
+pub const HEADER_HASH: &str = "bbf5386cbd965136";
 pub const SAMPLE_RATE: usize = 16_000;
 const ERR_ABORTED: c_int = 13;
 const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
+const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
+/// Every um, restart and repeat as spoken, for models that can also tidy.
+const TRANSCRIPT_STYLE_VERBATIM: c_int = 1;
 
 #[repr(C)]
 struct ModelLoadParams {
     struct_size: u64,
     backend: c_int,
     device: *mut c_void,
+    no_mmap: bool,
+    metadata_only: bool,
 }
 #[repr(C)]
 struct SessionParams {
@@ -48,6 +53,7 @@ struct RunParams {
     n_vocabulary: i32,
     prompt: *const c_char,
     prefix: *const c_char,
+    transcript_style: c_int,
 }
 #[repr(C)]
 struct Capabilities {
@@ -154,7 +160,7 @@ fn reinstall(problem: impl std::fmt::Display) -> Error {
         "Transcription can’t start: {problem}. Reinstall Powermove."
     ))
 }
-/// '0.3.1' from '0.3.1.post2' or '0.3.1-beta' (the binding's own rule).
+/// '0.6.0' from '0.6.0.post2' or '0.6.0-beta' (the binding's own rule).
 fn base(version: &str) -> &str {
     let version = version.trim();
     let end = version
@@ -264,6 +270,8 @@ impl Runtime {
             struct_size: 0,
             backend: 0,
             device: std::ptr::null_mut(),
+            no_mmap: false,
+            metadata_only: false,
         };
         let mut handle = std::ptr::null_mut();
         // SAFETY: the init fills our checked-size struct; load reads it and the path.
@@ -275,11 +283,15 @@ impl Runtime {
                 "loading the model",
             )?;
         }
+        let supports: Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> bool> =
+            self.symbol("transcribe_model_supports")?;
         let mut model = Model {
             runtime: self,
             handle,
             session: std::ptr::null_mut(),
             languages: vec![],
+            // SAFETY: a query of the live model handle.
+            verbatim: unsafe { supports(handle, FEATURE_TRANSCRIPT_STYLE) },
         };
         model.languages = model.capabilities()?;
         let init: Symbol<unsafe extern "C" fn(*mut SessionParams)> =
@@ -312,6 +324,8 @@ pub struct Model<'a> {
     session: *mut c_void,
     /// The model's own language tags (Nemotron says de-DE where we say de).
     pub languages: Vec<String>,
+    /// The model can tidy its transcript, so runs ask for it verbatim.
+    verbatim: bool,
 }
 // SAFETY: transcribe.cpp handles are used from one thread at a time; `Model`
 // is moved to the transcription worker, never shared.
@@ -384,6 +398,9 @@ impl Model<'_> {
             let mut params: RunParams = std::mem::zeroed();
             init(&mut params);
             params.timestamps = TIMESTAMPS_AUTO;
+            if self.verbatim {
+                params.transcript_style = TRANSCRIPT_STYLE_VERBATIM;
+            }
             if let Some(language) = &language {
                 params.language = language.as_ptr();
             }
@@ -487,9 +504,9 @@ mod tests {
     use super::*;
     #[test]
     fn versions_compare_by_their_numeric_base() {
-        assert_eq!(base("0.3.1.post2"), "0.3.1");
-        assert_eq!(base("0.3.1-beta"), "0.3.1");
-        assert_eq!(base(" 0.3.1 "), "0.3.1");
+        assert_eq!(base("0.6.0.post2"), "0.6.0");
+        assert_eq!(base("0.6.0-beta"), "0.6.0");
+        assert_eq!(base(" 0.6.0 "), "0.6.0");
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {
@@ -502,22 +519,22 @@ mod tests {
         );
         std::fs::write(
             dir.join("contract.json"),
-            r#"{"version":"0.3.1","header_hash":"0000"}"#,
+            r#"{"version":"0.6.0","header_hash":"0000"}"#,
         )
         .unwrap();
         let err = Runtime::load(&dir).err().unwrap().to_string();
         assert!(
-            err.contains("built for header 0000, but its binding expects 57b1af43650f195d"),
+            err.contains("built for header 0000, but its binding expects bbf5386cbd965136"),
             "{err}"
         );
         std::fs::write(
             dir.join("contract.json"),
-            r#"{"version":"0.4.0","header_hash":"57b1af43650f195d"}"#,
+            r#"{"version":"0.7.0","header_hash":"bbf5386cbd965136"}"#,
         )
         .unwrap();
         let err = Runtime::load(&dir).err().unwrap().to_string();
         assert!(
-            err.contains("version 0.4.0, but its binding is 0.3.1"),
+            err.contains("version 0.7.0, but its binding is 0.6.0"),
             "{err}"
         );
         std::fs::remove_dir_all(dir).unwrap();
