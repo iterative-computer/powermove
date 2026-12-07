@@ -1546,12 +1546,8 @@ fn select_part_of_the_screen_asks_the_window_for_a_pick() {
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     panel.panels.take_platform_requests();
-    // It is a row of the composer's "+" menu.
-    panel.click("agent-add");
-    let menu = panel.request("agentMenu");
-    panel
-        .panels
-        .platform_reply(menu.id, Ok(json!("pickRegion")));
+    // It has its own button in the composer bar, after Approvals.
+    panel.click("agent-capture");
     let pick = panel.request("agent.pickRegion");
     let again = panel.panels.take_platform_requests();
     assert!(
