@@ -550,6 +550,284 @@ impl TimelineModel {
             ..Default::default()
         }
     }
+    /// The clips on V1, the primary track (the storyline), in time order:
+    /// (id, from, end).
+    fn primary_clips(&self) -> Vec<(String, f64, f64)> {
+        let layout = self.track_layout();
+        let mut clips: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == crate::tracks::Area::Video && i.lane == 0 && i.depth == 0)
+            .filter_map(|i| self.index.layer(&i.id))
+            .map(|l| (l.id.clone(), l.from, l.from + l.duration))
+            .collect();
+        clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+        clips
+    }
+    /// Where the primary track's last clip ends (Append).
+    pub fn storyline_end(&self) -> f64 {
+        self.primary_clips().iter().map(|c| c.2).fold(0., f64::max)
+    }
+    /// Room for `duration` seconds at `time` on V1, as a source edit makes
+    /// it: Insert splits the clip under `time` and
+    /// pushes V1 and every clip that starts at or after `time` later;
+    /// Overwrite clears exactly that span of V1. Returns the commands (lanes
+    /// pinned first, so new pieces keep their tracks) and V1's track number
+    /// for the clip that goes in. One undo step with the clip's own add.
+    pub fn storyline_room(
+        &self,
+        time: f64,
+        duration: f64,
+        insert: bool,
+    ) -> Result<(Vec<Command>, u32), ModelError> {
+        finite(time)?;
+        finite(duration)?;
+        let eps = 1. / self.index.fps.max(1.) / 4.;
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let primary = self.primary_clips();
+        let track = primary
+            .first()
+            .and_then(|(id, ..)| lanes.iter().find(|(l, _)| l == id).map(|(_, t)| *t))
+            .unwrap_or(0);
+        let mut commands: Vec<Command> = vec![pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into()];
+        let editable = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        if insert {
+            let mut moved: Vec<(String, f64)> = vec![];
+            for (id, from, end) in &primary {
+                if !editable(id) {
+                    continue;
+                }
+                if *from < time - eps && *end > time + eps {
+                    // The clip under the playhead splits; its tail moves on.
+                    let tail = pm_kernel::new_id("L");
+                    commands.push(
+                        pm_kernel::commands::timing::TimingCommand::Split {
+                            layer_ids: vec![id.clone()],
+                            time,
+                            new_ids: vec![tail.clone()],
+                        }
+                        .into(),
+                    );
+                    moved.push((tail, time));
+                } else if *from >= time - eps {
+                    moved.push((id.clone(), *from));
+                }
+            }
+            // Clips connected above or below that start at or after the
+            // playhead move with the storyline; ones across it stay.
+            for l in self.index.layers.iter() {
+                if l.group.is_some() || l.effectively_locked || primary.iter().any(|(id, ..)| *id == l.id) {
+                    continue;
+                }
+                if l.from >= time - eps {
+                    moved.push((l.id.clone(), l.from));
+                }
+            }
+            for (id, from) in moved {
+                commands.push(
+                    LayerCommand::Set {
+                        layer_id: id,
+                        patch: LayerPatch { from: Some(from + duration), ..Default::default() },
+                    }
+                    .into(),
+                );
+            }
+        } else {
+            let ids: Vec<String> = primary
+                .iter()
+                .filter(|(id, from, end)| editable(id) && *from < time + duration - eps && *end > time + eps)
+                .map(|(id, ..)| id.clone())
+                .collect();
+            if !ids.is_empty() {
+                commands.push(
+                    pm_kernel::commands::timing::TimingCommand::RemoveRange {
+                        layer_ids: ids,
+                        start: time,
+                        end: time + duration,
+                        close: false,
+                    }
+                    .into(),
+                );
+            }
+        }
+        Ok((commands, track))
+    }
+    /// Delete on a magnetic storyline (`magneticStyle`): the selection is
+    /// deleted, and only V1 closes up. Each later storyline clip moves up by
+    /// the deleted storyline time before it, with the clips explicitly
+    /// connected to it (parented to it, or its unlinked sound); nothing else
+    /// moves, and nothing unselected is removed or trimmed. `None` when
+    /// nothing selected is on V1.
+    pub fn magnetic_delete(&self, ids: &[String], time: f64) -> Option<Plan> {
+        let primary = self.primary_clips();
+        let unlocked = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        let gone: Vec<(f64, f64)> = primary
+            .iter()
+            .filter(|(id, ..)| ids.contains(id) && unlocked(id))
+            .map(|(_, from, end)| (*from, *end))
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        let eps = 1. / self.index.fps.max(1.) / 4.;
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let mut commands: Vec<Command> = vec![
+            pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into(),
+            LayerCommand::DeleteAt { layer_ids: ids.to_vec(), time }.into(),
+        ];
+        let mut moved = std::collections::HashSet::new();
+        for (id, from, _) in &primary {
+            if ids.contains(id) {
+                continue;
+            }
+            let shift: f64 = gone
+                .iter()
+                .filter(|(_, end)| *end <= from + eps)
+                .map(|(start, end)| end - start)
+                .sum();
+            let Some(clip) = self.index.layer(id).filter(|l| !l.effectively_locked) else {
+                continue;
+            };
+            if shift <= eps {
+                continue;
+            }
+            let connected = self.index.layers.iter().filter(|l| {
+                !ids.contains(&l.id)
+                    && !l.effectively_locked
+                    && (l.parent.as_deref() == Some(id.as_str())
+                        || clip.detached_audio.as_deref() == Some(l.id.as_str()))
+            }).map(|l| &**l);
+            for l in std::iter::once(clip).chain(connected) {
+                if moved.insert(l.id.clone()) {
+                    commands.push(
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch { from: Some(l.from - shift), ..Default::default() },
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Delete".into());
+        }
+        Some(plan)
+    }
+    /// Link Clips (⌥⌘L): toggles the selected
+    /// video clips' sound between linked and unlinked. Unlinking puts a
+    /// clip's own sound on an audio layer of its own (same media, same
+    /// timing), which then moves and trims apart from its picture; the
+    /// picture's sound is silenced so it plays once. Linking it again folds
+    /// that audio layer back into its clip when the two are still in sync,
+    /// and says so when they are not.
+    pub fn toggle_link(&self, time: f64) -> Result<Plan, ModelError> {
+        let selected: Vec<_> = self
+            .selection
+            .layers()
+            .iter()
+            .filter_map(|id| self.index.layer(id))
+            .collect();
+        // A detached sound (or its clip) selected: link them back.
+        let mut relink = vec![];
+        for l in self.index.layers.iter() {
+            let Some(audio_id) = l.detached_audio.as_deref() else {
+                continue;
+            };
+            if selected.iter().any(|s| s.id == l.id || s.id == audio_id) {
+                relink.push((l, self.index.layer(audio_id)));
+            }
+        }
+        let mut commands: Vec<Command> = vec![];
+        if !relink.is_empty() {
+            for (video, audio) in relink {
+                // The clip's own sound comes back as the separate sound
+                // last played: off (muted) stays muted. With that layer gone
+                // there is nothing to go by, and its sound plays again.
+                let muted = audio.is_some_and(|a| !a.visible || a.audio_muted);
+                let mut patch = Map::new();
+                patch.insert("audioMuted", Value::Bool(muted));
+                patch.insert("detachedAudio", Value::Null);
+                if let Some(audio) = audio {
+                    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+                    if !(close(audio.from, video.from)
+                        && close(audio.duration, video.duration)
+                        && close(audio.trim, video.trim)
+                        && close(audio.speed, video.speed))
+                    {
+                        return Err(ModelError::KernelPlan(format!(
+                            "{}'s sound has been moved or trimmed apart from its picture: put it back in sync to link them",
+                            video.name.to_string_lossy()
+                        )));
+                    }
+                    commands.push(LayerCommand::Delete { layer_ids: vec![audio.id.clone()] }.into());
+                }
+                commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+            }
+            let mut plan = Plan::edit(commands, self.index.revision);
+            if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+                *slot = Some("Link Clips".into());
+            }
+            return Ok(plan);
+        }
+        // Otherwise unlink every selected clip that carries its own sound.
+        for video in selected.iter().filter(|l| {
+            l.kind == "video" && l.embedded_audio && l.detached_audio.is_none() && !l.effectively_locked
+        }) {
+            let Some(asset) = video.asset.clone() else {
+                continue;
+            };
+            // Audio layers play at their media's own rate.
+            if (video.speed - 1.).abs() > 1e-6 {
+                return Err(ModelError::KernelPlan(format!(
+                    "{} plays at {}%: its sound can be unlinked at 100% speed",
+                    video.name.to_string_lossy(),
+                    (video.speed * 100.).round()
+                )));
+            }
+            let id = pm_kernel::new_id("L");
+            let mut content = Map::new();
+            content.insert("asset", Value::from(asset));
+            content.insert("trim", Value::Number(video.trim.into()));
+            commands.push(
+                LayerCommand::Add(Box::new(pm_kernel::commands::layers::AddLayer {
+                    id: id.clone(),
+                    layer_type: "audio".into(),
+                    name: Some(video.name.to_string_lossy()),
+                    comp: None,
+                    from: Some(video.from),
+                    duration: Some(video.duration),
+                    content,
+                    properties: Map::new(),
+                    color: None,
+                    index: None,
+                    parent: None,
+                    blend: None,
+                    motion_blur: None,
+                    // An audio layer is silenced by being off.
+                    visible: Some(!video.audio_muted),
+                    shy: None,
+                    collapsed: None,
+                    track: None,
+                    time,
+                }))
+                .into(),
+            );
+            let mut patch = Map::new();
+            patch.insert("audioMuted", Value::Bool(true));
+            patch.insert("detachedAudio", Value::from(id));
+            commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+        }
+        if commands.is_empty() {
+            return Ok(Plan::default());
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Unlink Clips".into());
+        }
+        Ok(plan)
+    }
     /// Deletes every unlocked clip on a track lane in one undo step.
     pub fn delete_track_clips(
         &self,

@@ -2930,6 +2930,66 @@ impl Controller {
             _ => {}
         }
     }
+    /// Insert, Overwrite or Append the selected media on V1 (the primary
+    /// track), clips end to end, in one Undo step with the room it needs
+    /// (`TimelineModel::storyline_room`).
+    pub(crate) fn edit_into_storyline(&mut self, command: &str, assets: &[String], cx: &mut Context<Self>) {
+        let Some(published) = &self.published else {
+            return;
+        };
+        if assets.is_empty() {
+            self.message = "Select media in the Project panel to edit it into the timeline.".into();
+            cx.notify();
+            return;
+        }
+        let Some(timeline) = self.builtins.timeline.clone() else {
+            return;
+        };
+        let append = command == "timeline.appendClip";
+        let insert = command != "timeline.overwriteClip";
+        let time = if append { timeline.read(cx).model().storyline_end() } else { self.time() };
+        let still = self.pro_media.preferences().placing();
+        let (layers, mut adds) =
+            match pm_builtins::media_import::place_items(published, assets, &[], time, None, still) {
+                Ok(placed) => placed,
+                Err(why) => {
+                    self.message = why;
+                    cx.notify();
+                    return;
+                }
+            };
+        let mut at = time;
+        for c in adds.iter_mut() {
+            if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = c {
+                add.from = Some(at);
+                at += add.duration.unwrap_or(0.);
+            }
+        }
+        let (room, track) = match timeline.read(cx).model().storyline_room(time, at - time, insert) {
+            Ok(room) => room,
+            Err(why) => {
+                self.message = why.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        for c in adds.iter_mut() {
+            if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = c {
+                add.track = Some(track);
+            }
+        }
+        let mut commands = room;
+        commands.extend(adds);
+        let label = match command {
+            "timeline.overwriteClip" => "Overwrite",
+            "timeline.appendClip" => "Append to Storyline",
+            _ => "Insert",
+        };
+        self.run_layer_plan(
+            crate::layer_commands::Plan { label: label.into(), commands, select: Some(layers), count_keys: None },
+            cx,
+        );
+    }
     /// The Project panel asks before removing unused media or deleting media
     /// with layer references. It applies approval in one Undo step.
     pub(crate) fn confirm_delete_media(
@@ -5856,6 +5916,21 @@ impl Controller {
             "save" => self.save(None, cx),
             "native.saveTake" => {
                 crate::takes_panel::dispatch(&cmd.name, || self.save_take(cx));
+            }
+            // Source edits: the media selected in the Project panel goes
+            // onto V1 at the playhead (Append: at the end of V1).
+            "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip" => {
+                if let Some(runtime) = self.builtins.runtime.clone() {
+                    let name = cmd.name.clone();
+                    cx.spawn(async move |this, cx| {
+                        let (assets, _) = cx
+                            .background_executor()
+                            .spawn(async move { runtime.project_timeline_items(false) })
+                            .await;
+                        let _ = this.update(cx, |v, cx| v.edit_into_storyline(&name, &assets, cx));
+                    })
+                    .detach();
+                }
             }
             "native.addCompositionToTimeline" | "native.addLayerFromAsset" => {
                 if let Some(runtime) = self.builtins.runtime.clone() {
