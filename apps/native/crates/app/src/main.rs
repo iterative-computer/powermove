@@ -601,6 +601,9 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);
+    // The app (never a headless host) moves an existing profile's speech
+    // model; an unset Cloud | Local choice waits for the plan (`cloud`).
+    pm_builtins::speech::migrate(false);
     // Set before any worker exists. This also disables shell NSUserDefaults restoration.
     unsafe {
         std::env::set_var("PM_NATIVE_SHELL_STATE", profile.join("shell-layouts.json"));

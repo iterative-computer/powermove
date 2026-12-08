@@ -914,6 +914,8 @@ struct Cloud {
     /// Powermove refused the session this launch: the quiet "Your session
     /// ended" until the person signs in again.
     ended: bool,
+    /// The stored session has been looked at this launch.
+    checked: bool,
 }
 impl Global for Cloud {}
 /// The account's billing, as Settings › Account shows it.
@@ -993,6 +995,7 @@ pub(crate) fn init_with(
         billing: Billed::default(),
         human,
         ended: false,
+        checked: false,
     });
     crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
         cx.global::<Cloud>().worker.clone(),
@@ -1023,6 +1026,7 @@ pub(crate) fn init_with(
             cx.update(|cx| {
                 let cloud = cx.global_mut::<Cloud>();
                 cloud.signed_in = signed;
+                cloud.checked = true;
                 // Offline: the cached account stays for display.
                 if let Ok(account) = account {
                     cloud.account = account.or(cloud.account.take().filter(|_| signed));
@@ -1231,6 +1235,12 @@ fn share_plan(cx: &App) {
         && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
             if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
+    // The plan is known once the session is looked at and, signed in, its
+    // billing read (offline counts): only then may an unset Cloud | Local
+    // choice move the profile's speech model.
+    if cloud.checked && (!signed_in || cloud.billing.state.is_some()) {
+        pm_builtins::speech::migrate(true);
+    }
 }
 /// Every editor republishes its built-ins, so Settings shows the change.
 fn changed(cx: &mut App) {
