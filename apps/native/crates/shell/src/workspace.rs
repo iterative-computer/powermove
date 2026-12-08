@@ -570,6 +570,11 @@ pub fn layout(record: &Value) -> Layout {
                 .collect()
         })
         .unwrap_or_default();
+    // Where hidden panes sat, so showing one again puts it back.
+    let closed = record
+        .pointer("/layout/closedPanels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     Layout {
         flex_bases,
         version: 1,
@@ -578,6 +583,7 @@ pub fn layout(record: &Value) -> Layout {
         full_width_bottom,
         horizontal_docks,
         row_groups,
+        closed,
     }
 }
 
@@ -708,6 +714,30 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
     l.insert("docks".into(), docks.into());
+    if layout.closed.is_empty() {
+        l.remove("closedPanels");
+    } else {
+        // Sizes as the kernel stores them (`rounded`): a float that reads
+        // back as an integer would make every later write look stale.
+        let size = |n: Option<f32>| n.map_or(Value::Null, rounded);
+        let closed: Map<String, Value> = layout
+            .closed
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    json!({
+                        "dock": p.dock,
+                        "dock_size": size(p.dock_size),
+                        "group": p.group,
+                        "tab": p.tab,
+                        "size": size(p.size),
+                    }),
+                )
+            })
+            .collect();
+        l.insert("closedPanels".into(), Value::Object(closed));
+    }
     if layout.full_width_bottom {
         l.insert("fullWidthBottom".into(), true.into());
     } else {
@@ -1061,6 +1091,18 @@ mod tests {
         assert_eq!(back, w);
         assert_eq!(w["layout"]["docks"][0]["size"], json!(312));
         assert_eq!(w["layout"]["docks"][3]["size"], json!(287.3));
+        // A hidden pane's place too: its sizes as integers when whole, or
+        // every later write would look stale against the kernel's copy.
+        let mut custom = l.clone();
+        custom.workspace = "mine".into();
+        let tl = custom.open_panels().into_iter().find(|id| *id == "timeline").unwrap().to_owned();
+        custom.close_panel(&tl).unwrap();
+        assert!(custom.closed.contains_key("timeline"));
+        let w = write(&custom, &preset("edit").unwrap());
+        let text = w.to_string();
+        let back: Value = serde_json::from_str(&text.replace(".0,", ",").replace(".0}", "}")).unwrap();
+        assert_eq!(back, w, "{text}");
+        assert_eq!(layout(&w).closed, custom.closed);
     }
 
     #[test]

@@ -753,7 +753,7 @@ fn engine_call(
         let mut n = state.lock().unwrap();
         let engine = n.engine.clone().ok_or("Engine service is not attached")?;
         if engine.metered(&n.generation, operation) {
-            if n.sync_calls >= n.limits.max_host_ops {
+            if n.sync_calls >= n.limits.max_engine_calls {
                 return Err("Engine operation quota".into());
             }
             n.sync_calls += 1;

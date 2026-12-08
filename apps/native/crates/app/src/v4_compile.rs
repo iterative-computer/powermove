@@ -73,6 +73,10 @@ impl TokenTable {
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
 }
+thread_local! {
+    /// The panel being compiled shows its words as written (the Agent's).
+    static KEEP_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
     let value = u32::from_str_radix(hex.get(..6)?, 16).ok()?;
@@ -91,6 +95,11 @@ pub struct Events {
     /// Takes files dropped from Finder (`data-pm-drop="files"`), and the
     /// panel's own items dragged onto it.
     pub file_drop: bool,
+    /// Takes items dragged from any panel (`data-pm-drop="items"`): an
+    /// extension's timeline taking its browser's clips.
+    pub item_drop: bool,
+    /// `onResize`: told its size when it is laid out at a new one.
+    pub resize: bool,
     /// Starts a drag of a panel item (`onDragStart`): onto the panel's own
     /// targets, the timeline or the viewer.
     pub drag_start: bool,
@@ -110,6 +119,9 @@ impl Events {
             wheel: has("wheel"),
             file_drop: (has("drop") || has("dragover"))
                 && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("files"),
+            resize: has("resize"),
+            item_drop: (has("drop") || has("dragover"))
+                && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("items"),
             key_down: has("keydown"),
             drag_start: has("dragstart"),
         }
@@ -243,6 +255,8 @@ pub struct NodeView {
     pub title: Option<SharedString>,
     pub row_count: Option<usize>,
     pub native: Option<SharedString>,
+    /// `<canvas ops>`: what an extension draws in it (`v4_draw`).
+    pub draw: Option<std::sync::Arc<[crate::v4_draw::Op]>>,
     pub kit: Kit,
     pub virtual_window: Option<pm_builtins::virtualization::Window>,
     /// What a dragged item is, for its drop targets (`metadata.item` as
@@ -498,6 +512,8 @@ impl Prepared {
         Self::new_for_panel(surface, "", table)
     }
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
+        // A conversation keeps its own words; every other panel shows the mod's.
+        KEEP_WORDS.set(panel_name == "agent");
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -1409,7 +1425,12 @@ fn compile(
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
         text: if !node.text.is_empty() {
-            Some(node.text.clone().into())
+            // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
+            Some(if KEEP_WORDS.get() {
+                node.text.clone().into()
+            } else {
+                pm_shell::strings::apply(&node.text).into_owned().into()
+            })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
         } else {
@@ -1452,6 +1473,9 @@ fn compile(
             .then(|| node.props.get("surface").and_then(Value::as_str))
             .flatten()
             .map(|s| s.to_owned().into()),
+        draw: (node.r#type == "canvas")
+            .then(|| crate::v4_draw::parse(node.props.get("ops"), &|v| table.color(v)))
+            .flatten(),
         kit: kit(node, component, panel, table),
         virtual_window,
         is_plain_text: node.r#type == "text" && node.props.is_empty() && node.children.is_empty(),

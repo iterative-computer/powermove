@@ -751,6 +751,12 @@ declare namespace pm {
       function get(): Promise<ToolbarState>;
       function set(patch: ToolbarPatch): Promise<ToolbarState>;
     }
+    /** The interface's words renamed for this mod: whole words and phrases as Powermove shows them (menus, panel tabs, panel text, status bar) to what you call them, such as { "Composition": "Project", "Layer": "Clip", "Layers": "Clips", "Properties": "Inspector" }. Display only. null removes one. */
+    namespace strings {
+      function get(): Promise<{ [word: string]: string }>;
+      function set(renames: { [word: string]: string | null }): Promise<{ [word: string]: string }>;
+      function clear(): Promise<{ [word: string]: string }>;
+    }
     namespace panelHeaders {
       function get(): Promise<JsonObject>;
       function set(panelId: string, patch: { title?: string | null; icon?: string | null; badge?: string | null; hidden?: boolean }): Promise<JsonObject>;
@@ -762,8 +768,8 @@ declare namespace pm {
     }
     namespace timeline {
       function get(): Promise<JsonObject>;
-      /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. `trackHeaders: "detailed"`: track headers as a pro editor draws them (a V1/A1 badge, the track's name, its clip count, Solo and Mute on audio tracks), two lines from a 40-point `rowHeight`. `linkedAudio: true`: in Tracks, each video clip's own sound shows as a linked clip on an audio track under it (A1 under V1, the audio tracks after), as Resolve and Premiere show it; selecting or moving either moves the clip, and the lane's Mute silences that sound. */
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null; trackHeaders?: "detailed" | null; linkedAudio?: boolean }): Promise<JsonObject>;
+      /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. `trackHeaders: "detailed"`: track headers as a pro editor draws them (a V1/A1 badge, the track's name, its clip count, Solo and Mute on audio tracks), two lines from a 40-point `rowHeight`. `linkedAudio: true`: in Tracks, each video clip's own sound shows as a linked clip on an audio track under it (A1 under V1, the audio tracks after), as Resolve and Premiere show it; selecting or moving either moves the clip, and the lane's Mute silences that sound. `rulerTimecode: true`: the ruler counts in timecode (00:00:05:00), as Resolve, Premiere and Final Cut label theirs. */
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null; trackHeaders?: "detailed" | null; linkedAudio?: boolean; rulerTimecode?: boolean }): Promise<JsonObject>;
     }
   }
 
@@ -1751,6 +1757,8 @@ type Command = HandEditOption & (
   | { type: "set_easing"; keyframes: readonly KeyframeId[]; curve: Ease }
   | { type: "set_expression"; target: LayerId; path: PropertyPath | EffectParamPath; expression: string | null }
   | { type: "set_content"; target: LayerId; patch: { [key: string]: Json } }
+  /** A mod's own data on a media asset (ratings, keywords, favourites): `ext: { "<mod id>": {…} }`, each namespace replaced whole, null removes it; undoable, saved with the project, read by nothing else. */
+  | { type: "set_media_ext"; asset: MediaId; ext: { [mod: string]: Json } }
   | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
   | { type: "set_composition"; patch: CompositionPatch }
   | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
@@ -1772,7 +1780,8 @@ type Command = HandEditOption & (
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
-  | { type: "edit_timing"; target: LayerId; action: "roll" | "slide" | "speed"; edge?: "in" | "out"; time?: Seconds; delta?: Seconds; speed?: number; ripple?: boolean; keepPitch?: boolean }
+  /** Clip timing as a timeline edits it, checked by the kernel like the built-in timeline's own edits: move (by delta), moveTo / moveEndTo (start or end at time), trimIn / trimOut (an edge to time, the source following), slip (sourceIn), rippleTrim (edge to time, later clips follow), split (at time; newId names the tail of one clip), removeRange (start..end; close: true pulls later clips back), track (each clip's track: lanes { id: n } or track n for targets; 0 is the first video track), roll, slide, speed. `targets` acts on several clips at once. */
+  | { type: "edit_timing"; target?: LayerId; targets?: readonly LayerId[]; action: "move" | "moveTo" | "moveEndTo" | "trimIn" | "trimOut" | "slip" | "rippleTrim" | "split" | "removeRange" | "track" | "roll" | "slide" | "speed"; edge?: "in" | "out"; time?: Seconds; delta?: Seconds; sourceIn?: Seconds; newId?: string; start?: Seconds; end?: Seconds; close?: boolean; track?: number; lanes?: { [layer: string]: number }; speed?: number; ripple?: boolean; keepPitch?: boolean }
   | { type: "edit_mask"; target: LayerId; action: "add" | "remove" | "set" | "reorder"; maskId?: MaskId; shape?: "rect" | "ellipse"; index?: number; time?: Seconds; patch?: { mode?: MaskMode; on?: boolean; inverted?: boolean; name?: string } }
   | { type: "set_scene_parameter"; name: string; label?: string; control?: string; value: Json; min?: number; max?: number; options?: readonly Json[] }
   | { type: "transform_layers"; transform: { [key: string]: Json }; state?: { [key: string]: Json } }

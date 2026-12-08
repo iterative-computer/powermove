@@ -314,9 +314,22 @@ define_class!(
                     self.ivars().hovered.set(inside);
                     self.paint_layer();
                     if inside && owner.isEnabled() && owner.isEnabledForSegment(idx as isize) {
-                        owner.setSelectedSegment(idx as isize);
+                        let seg = idx as isize;
+                        match owner.trackingMode() {
+                            // Toggles: the click flips this segment alone.
+                            NSSegmentSwitchTracking::SelectAny => {
+                                owner.setSelected_forSegment(!owner.isSelectedForSegment(seg), seg);
+                                owner.sync_flat_view();
+                            }
+                            _ => owner.setSelectedSegment(seg),
+                        }
                         unsafe {
                             owner.sendAction_to(owner.action(), owner.target().as_deref());
+                        }
+                        // Actions spring back once they have run.
+                        if owner.trackingMode() == NSSegmentSwitchTracking::Momentary {
+                            owner.setSelected_forSegment(false, seg);
+                            owner.sync_flat_view();
                         }
                     }
                     return;
@@ -680,7 +693,6 @@ impl PMFlatSegmentedView {
         }
 
         let control_enabled = owner.isEnabled();
-        let selected = owner.selectedSegment();
         for (i, btn) in buttons.iter().enumerate() {
             let seg = i as isize;
             let label = owner
@@ -690,7 +702,8 @@ impl PMFlatSegmentedView {
             let image = owner.imageForSegment(seg);
             let tip = owner.toolTipForSegment(seg).map(|s| s.to_string());
             let seg_enabled = control_enabled && owner.isEnabledForSegment(seg);
-            let seg_selected = selected == seg;
+            // Every lit segment, as a select-any control can light several.
+            let seg_selected = owner.isSelectedForSegment(seg);
             btn.update_content(
                 i,
                 &label,

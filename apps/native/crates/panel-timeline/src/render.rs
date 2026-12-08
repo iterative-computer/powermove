@@ -497,6 +497,8 @@ pub struct Scene {
     /// A filmstrip clip's name sits in a band under its frames (a pro
     /// editor's clips: `trackHeaders: "detailed"`), not over them.
     pub names_below: bool,
+    /// The ruler labels in timecode (`rulerTimecode`).
+    pub timecode: bool,
     pub bars: Vec<Bar>,
     stagger: std::sync::Arc<HashMap<String, Vec<crate::stagger::Band>>>,
     transitions: std::sync::Arc<HashMap<String, Vec<TransitionCapsule>>>,
@@ -1066,6 +1068,7 @@ impl Scene {
         scene.beats = seconds(&model.chrome.beats);
         scene.downbeats = seconds(&model.chrome.downbeats);
         scene.names_below = model.chrome.detailed_track_headers;
+        scene.timecode = model.chrome.ruler_timecode;
         if let Some(previous) = previous {
             scene.stagger = previous.stagger.clone();
             scene.preview_selection(std::sync::Arc::new(SceneSelection::new(
@@ -1361,6 +1364,7 @@ impl Scene {
             beats: vec![],
             downbeats: vec![],
             names_below: false,
+            timecode: false,
             bars: vec![],
             stagger: Default::default(),
             transitions,
@@ -2300,13 +2304,15 @@ impl Scene {
     /// Seconds between ruler labels: the first nice step at least 60 pt
     /// apart, counting frames once a frame is 40 pt wide (then `true`).
     fn label_step(&self, v: Viewport) -> (f64, bool) {
+        // Timecode labels are wider: they stand further apart.
+        let apart = if self.timecode { 84. } else { 60. };
         let frames = v.pps / self.fps >= 40.;
         let step = if frames {
-            (60. / (v.pps / self.fps)).ceil() / self.fps
+            (apart / (v.pps / self.fps)).ceil() / self.fps
         } else {
             [1., 5., 10., 15., 30., 60., 120., 300., 600., 1800., 3600.]
                 .into_iter()
-                .find(|s| s * v.pps >= 60.)
+                .find(|s| s * v.pps >= apart)
                 .unwrap_or(3600.)
         };
         (step, frames)
@@ -2436,7 +2442,9 @@ impl Scene {
                 c.muted,
             );
             let seconds = time.floor() as u64;
-            o.text = Some(if frames {
+            o.text = Some(if self.timecode {
+                ruler_timecode(time, self.fps)
+            } else if frames {
                 format!(
                     "{}:{:02}:{:02}",
                     seconds / 60,
@@ -4299,5 +4307,31 @@ mod audio_source_range_tests {
         let map = std::sync::Arc::from([0., -2.]);
         let source = crate::waveform::mapped(&map, 2.);
         assert_eq!(sample(&w, 1., source(1.), source(1.5)), 0.);
+    }
+}
+
+/// A ruler label in timecode, hours:minutes:seconds:frames (`rulerTimecode`).
+pub fn ruler_timecode(time: f64, fps: f64) -> String {
+    let fps = fps.round().max(1.) as u64;
+    let frames = (time.max(0.) * fps as f64).round() as u64;
+    let (seconds, frame) = (frames / fps, frames % fps);
+    format!(
+        "{:02}:{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        frame
+    )
+}
+
+#[cfg(test)]
+mod ruler_timecode_tests {
+    #[test]
+    fn timecode_labels_count_hours_minutes_seconds_and_frames() {
+        assert_eq!(super::ruler_timecode(0., 30.), "00:00:00:00");
+        assert_eq!(super::ruler_timecode(5., 30.), "00:00:05:00");
+        assert_eq!(super::ruler_timecode(14.5, 30.), "00:00:14:15");
+        assert_eq!(super::ruler_timecode(3725. + 2. / 24., 24.), "01:02:05:02");
+        assert_eq!(super::ruler_timecode(10., 29.97), "00:00:10:00");
     }
 }

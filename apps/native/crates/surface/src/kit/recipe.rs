@@ -102,7 +102,25 @@ impl Component {
         Self::ALL.iter().chain(Self::ADDITIONS).copied()
     }
     pub fn of(node: &Node) -> Option<Self> {
-        serde_json::from_value(node.props.get("data-pm-component")?.clone()).ok()
+        if let Some(kind) = node.props.get("data-pm-component") {
+            return serde_json::from_value(kind.clone()).ok();
+        }
+        // A plain `<input>` an extension writes (no binding,
+        // no other control kind) is a text field, or a number field with
+        // `control: "number"`: drawn and typed into as the kit's own, its
+        // `onInput` and `onChange` sent the text.
+        let control = node.props.get("control").and_then(serde_json::Value::as_str);
+        let plain = !node.props.contains_key("binding")
+            && !node.props.contains_key("checked")
+            && matches!(control, None | Some("text" | "number"));
+        match node.r#type.as_str() {
+            "input" if plain => Some(if control == Some("number") {
+                Self::NumberField
+            } else {
+                Self::TextField
+            }),
+            _ => None,
+        }
     }
     pub fn interactive(self) -> bool {
         matches!(

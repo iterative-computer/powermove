@@ -400,6 +400,9 @@ mod tests {
             },
             timeline: Default::default(),
             floating_panels,
+            strings: [("Composition".to_owned(), "Project".to_owned())].into_iter().collect(),
+            panel_replacements: [("timeline".to_owned(), "my-timeline".to_owned())].into_iter().collect(),
+            extensions: ["my-timeline".to_owned()].into_iter().collect(),
         };
 
         let mut controls = ControlStyleRegistry::default();

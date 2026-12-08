@@ -1582,6 +1582,7 @@ impl Controller {
             self.extensions
                 .panel_replacements
                 .insert(builtin_id.to_owned(), replacement_id.to_owned());
+            self.remember_replacement(builtin_id, Some(replacement_id), cx);
             self.extensions.replaced_dock_tabs.remove(builtin_id);
             cx.notify();
             return Ok(serde_json::json!({
@@ -1603,8 +1604,21 @@ impl Controller {
                 .map(String::as_str)
                 .unwrap_or(builtin_id);
             let mut swapped = false;
+            // Already in the layout: the built-in's tabs go; never a second copy.
+            let present = plane
+                .layout
+                .docks
+                .iter()
+                .any(|d| d.groups.iter().any(|g| g.tabs.iter().any(|t| t == replacement_id)));
             for dock in &mut plane.layout.docks {
                 for group in &mut dock.groups {
+                    if present {
+                        let before = group.tabs.len();
+                        group.tabs.retain(|t| t != current_tab);
+                        swapped |= group.tabs.len() != before;
+                        group.active = group.active.min(group.tabs.len().saturating_sub(1));
+                        continue;
+                    }
                     for tab in &mut group.tabs {
                         if tab == current_tab {
                             *tab = replacement_id.to_owned();
@@ -1612,7 +1626,9 @@ impl Controller {
                         }
                     }
                 }
+                dock.groups.retain(|g| !g.tabs.is_empty());
             }
+            let swapped = swapped || present;
             if !swapped && let Some(dock) = plane.layout.docks.iter_mut().find(|d| d.id != "center") {
                 dock.groups.push(pm_shell::layout::Group {
                     tabs: vec![replacement_id.to_owned()],
@@ -1629,6 +1645,7 @@ impl Controller {
         self.extensions
             .panel_replacements
             .insert(builtin_id.to_owned(), replacement_id.to_owned());
+        self.remember_replacement(builtin_id, Some(replacement_id), cx);
         if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |_, cx| cx.notify());
         }
@@ -1644,6 +1661,195 @@ impl Controller {
         }))
     }
 
+    /// Keeps (or forgets) a replacement with the interface mod, so the
+    /// extension panel stands in for the built-in again after a restart.
+    fn remember_replacement(&mut self, builtin_id: &str, replacement: Option<&str>, cx: &mut Context<Self>) {
+        let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        editor.update(cx, |e, _| {
+            let changed = match replacement {
+                Some(id) => e.chrome.panel_replacements.insert(builtin_id.to_owned(), id.to_owned()).as_deref() != Some(id),
+                None => e.chrome.panel_replacements.remove(builtin_id).is_some(),
+            };
+            if changed {
+                e.save();
+            }
+        });
+    }
+    /// An extension panel started: the built-ins the interface mod has it
+    /// stand in for are replaced again (after a restart, or a republish).
+    pub(crate) fn restore_remembered_replacements(&mut self, panel: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let wanted: Vec<String> = editor
+            .read(cx)
+            .chrome
+            .panel_replacements
+            .iter()
+            .filter(|(builtin, id)| {
+                id.as_str() == panel && self.extensions.panel_replacements.get(*builtin).map(String::as_str) != Some(panel)
+            })
+            .map(|(builtin, _)| builtin.clone())
+            .collect();
+        for builtin in wanted {
+            let _ = self.replace_builtin_panel(&builtin, panel, cx);
+        }
+    }
+    /// Puts the window in step with the interface showing: each extension an
+    /// agent published for a mod (`mod-extensions.json`) is on exactly while
+    /// the interface uses it (its `extensions`, the built-ins it stands in
+    /// for, the panels on its page) and off otherwise, keys, menus and all;
+    /// and the built-ins are replaced exactly as it says. Turning a mod off
+    /// or showing a page without it leaves nothing of it running.
+    pub(crate) fn reconcile_interface(&mut self, cx: &mut Context<Self>) {
+        // Asked from inside the editor's or this controller's own update:
+        // it reads and changes both, so it runs once those are done.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |v, cx| v.reconcile_interface_now(cx));
+        });
+    }
+    fn reconcile_interface_now(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let file = self.profile.join("mod-extensions.json");
+        let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        let mut registry: std::collections::BTreeSet<String> = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        // Published since the last look: part of the mod being built now.
+        let fresh: Vec<String> = match &self.extensions.mod_seen {
+            Some((seen, _)) => registry.difference(seen).cloned().collect(),
+            None => vec![],
+        };
+        // A built-in page is no mod: what is published while one shows is
+        // an ordinary extension (an effect, a panel), never turned off with
+        // a page.
+        let on_builtin_page = editor.read_with(cx, |e, _| {
+            let id = e.layout.workspace.as_str();
+            pm_shell::workspace::preset(id).is_some()
+                || pm_shell::workspace::named_preset_record(id).is_some()
+        });
+        if on_builtin_page && !fresh.is_empty() {
+            for id in &fresh {
+                registry.remove(id);
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&registry) {
+                let _ = std::fs::write(&file, bytes);
+            }
+        } else if !fresh.is_empty() {
+            editor.update(cx, |e, _| {
+                e.chrome.extensions.extend(fresh.iter().cloned());
+                e.save();
+            });
+        }
+        self.extensions.mod_seen = Some((registry.clone(), stamp));
+        // In use: what the mod showing names (its extensions and the panels
+        // standing in for built-ins), nothing else.
+        let (replacements, wanted) = editor.read_with(cx, |e, _| {
+            let mut wanted: std::collections::BTreeSet<String> = e.chrome.extensions.clone();
+            wanted.extend(e.chrome.panel_replacements.values().cloned());
+            (e.chrome.panel_replacements.clone(), wanted)
+        });
+        // Which built-in each mod panel stood in for, before this pass.
+        let stood_for: std::collections::BTreeMap<String, String> = self
+            .extensions
+            .panel_replacements
+            .iter()
+            .chain(self.extensions.replaced_dock_tabs.iter())
+            .map(|(builtin, panel)| (panel.clone(), builtin.clone()))
+            .collect();
+        // Only a panel already running stands in now; one still starting
+        // takes its place when it does (`restore_remembered_replacements`).
+        let running: std::collections::BTreeSet<String> = self
+            .extensions
+            .host
+            .as_ref()
+            .map(|host| {
+                host.surfaces()
+                    .into_iter()
+                    .filter_map(|s| s["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (builtin, live) in self.extensions.panel_replacements.clone() {
+            match replacements.get(&builtin) {
+                None => {
+                    let _ = self.restore_builtin_panel(&builtin, cx);
+                }
+                Some(want) if *want != live => {
+                    if running.contains(want) {
+                        let _ = self.replace_builtin_panel(&builtin, want, cx);
+                    } else {
+                        let _ = self.restore_builtin_panel(&builtin, cx);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for (builtin, want) in &replacements {
+            if !self.extensions.panel_replacements.contains_key(builtin) && running.contains(want) {
+                let _ = self.replace_builtin_panel(builtin, want, cx);
+            }
+        }
+        // A mod panel left in the layout with its mod gone goes: the built-in
+        // it stood for takes its tab (or it closes, where that is there too).
+        let mut plane = editor.read(cx).control_plane();
+        let mut changed = false;
+        for dock in &mut plane.layout.docks {
+            let present: std::collections::BTreeSet<String> =
+                dock.groups.iter().flat_map(|g| g.tabs.iter().cloned()).collect();
+            for group in &mut dock.groups {
+                let mut tabs = Vec::with_capacity(group.tabs.len());
+                for tab in group.tabs.drain(..) {
+                    if registry.contains(&tab) && !wanted.contains(&tab) {
+                        changed = true;
+                        if let Some(builtin) = stood_for.get(&tab)
+                            && !present.contains(builtin)
+                            && !tabs.contains(builtin)
+                        {
+                            tabs.push(builtin.clone());
+                        }
+                        continue;
+                    }
+                    if !tabs.contains(&tab) {
+                        tabs.push(tab);
+                    } else {
+                        changed = true;
+                    }
+                }
+                group.tabs = tabs;
+                group.active = group.active.min(group.tabs.len().saturating_sub(1));
+            }
+            let before = dock.groups.len();
+            dock.groups.retain(|g| !g.tabs.is_empty());
+            changed |= dock.groups.len() != before;
+        }
+        if changed {
+            let _ = editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx));
+        }
+        // Then the extensions: a panel is put back before its realm closes.
+        let state = self.kernel.state();
+        let ops: Vec<_> = registry
+            .iter()
+            .filter_map(|id| {
+                let entry = state.extensions.get(id).filter(|e| e.installed)?;
+                let want = wanted.contains(id);
+                (entry.enabled != want)
+                    .then(|| pm_kernel::state::StateOp::Extension(entry.switched(want)))
+            })
+            .collect();
+        if !ops.is_empty() {
+            drop(self.kernel.state_transaction(pm_kernel::state::StateTransaction {
+                expected_revision: None,
+                ops,
+            }));
+        }
+    }
     /// Restores a previously replaced built-in panel (`builtin_id`).
     /// `"settings"` is always protected and refused.
     pub fn restore_builtin_panel(
@@ -1655,6 +1861,7 @@ impl Controller {
         validate_restore_builtin_target(builtin_id)?;
 
         let prior_replacement = self.extensions.panel_replacements.remove(builtin_id);
+        self.remember_replacement(builtin_id, None, cx);
         let dock_replacement = self.extensions.replaced_dock_tabs.remove(builtin_id);
 
         if let Some(rep_id) = dock_replacement

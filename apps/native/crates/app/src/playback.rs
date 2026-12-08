@@ -321,6 +321,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
     let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
     let mut last_playing_event = None::<bool>;
+    // The playhead as extensions last heard it (`time`), and when.
+    let mut last_time_event = None::<(f64, std::time::Instant)>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
     let mut vsync = None::<f64>;
@@ -447,6 +449,22 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 }),
                             );
                         }
+                    }
+                    // The playhead for extensions (`events.on("time")`): about
+                    // thirty times a second while it moves, and wherever it
+                    // lands when stopped, so a panel never polls for it.
+                    let seconds = clock.media_time.get() as f64
+                        / pm_protocol::common::TICKS_PER_SECOND as f64;
+                    let due = match last_time_event {
+                        None => true,
+                        Some((at, when)) => {
+                            (seconds - at).abs() > 1e-6
+                                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
+                        }
+                    };
+                    if due && let Some(runtime) = &v.builtins.runtime {
+                        last_time_event = Some((seconds, std::time::Instant::now()));
+                        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
                     }
                     // Playing, the head and timecode show the time at the vsync this
                     // tick lands on. A sample's own time only moves when a new one

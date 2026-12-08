@@ -109,6 +109,26 @@ pub struct BuiltinPanel {
     /// Shown in its own window rather than docked.
     pub window: bool,
 }
+/// Plans pm.edit's typed commands into kernel commands against a published
+/// snapshot. The app installs it (the planner lives with the agent scripts
+/// that share it), so extension panels write with everything agents can.
+pub type EditPlanner = dyn Fn(
+        &pm_kernel::Snapshot,
+        &[String],
+        &[Value],
+        f64,
+        Option<&pm_kernel::state::StateSnapshot>,
+    ) -> std::result::Result<Vec<pm_kernel::Command>, String>
+    + Send
+    + Sync;
+pub static EDIT_PLANNER: std::sync::OnceLock<Box<EditPlanner>> = std::sync::OnceLock::new();
+/// An asset's waveform peaks (`media.waveform`), read by the app's
+/// waveform cache: `Ok(None)` while being read.
+pub type WaveformReader = dyn Fn(Option<&pm_model::Node>, &str, f64, f64, usize) -> std::result::Result<Option<Vec<f32>>, String>
+    + Send
+    + Sync;
+pub static WAVEFORM_READER: std::sync::OnceLock<Box<WaveformReader>> = std::sync::OnceLock::new();
+
 pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
     std::sync::LazyLock::new(|| {
         let list: Vec<Value> = serde_json::from_str(include_str!("../../../js/v4/app/panels.json"))
@@ -4568,6 +4588,9 @@ fn timeline_patch(input: &Value) -> Value {
     }
     if input["linkedAudio"] == json!(true) {
         out.insert("linkedAudio".into(), json!(true));
+    }
+    if input["rulerTimecode"] == json!(true) {
+        out.insert("rulerTimecode".into(), json!(true));
     }
     if input["trackHeaders"] == json!("detailed") {
         out.insert("trackHeaders".into(), json!("detailed"));

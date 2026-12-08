@@ -25,6 +25,60 @@ impl Key {
     }
 }
 
+/// Readable audio originals by asset id, as the timeline last had them
+/// (extensions' `media.waveform` reads through them).
+static SOURCES: Mutex<Option<std::collections::BTreeMap<String, PathBuf>>> = Mutex::new(None);
+pub fn set_sources(sources: &std::collections::BTreeMap<String, PathBuf>) {
+    *SOURCES.lock().unwrap_or_else(|e| e.into_inner()) = Some(sources.clone());
+}
+/// `asset`'s waveform as `count` peaks (0–1, as a timeline draws them)
+/// across media seconds `from`..`to`: `Ok(None)` while it is read (ask
+/// again), an error when the asset has no readable audio.
+pub fn peaks(
+    root: Option<&pm_model::Node>,
+    asset: &str,
+    from: f64,
+    to: f64,
+    count: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let path = SOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.get(asset).cloned())
+        .ok_or("This media has no readable audio (or isn't in the timeline's sources yet)")?;
+    let record = root.and_then(|root| root.get("assets")?.get(asset));
+    let key = Key::of(path, record);
+    match lookup(&key) {
+        None => Err("This media has no readable audio".into()),
+        Some(None) => {
+            std::thread::spawn(move || {
+                let _ = read(&key);
+            });
+            Ok(None)
+        }
+        Some(Some(levels)) => {
+            let count = count.clamp(1, 4096);
+            let (from, to) = (from.max(0.), to.max(from));
+            let step = (to - from) / count as f64;
+            Ok(Some(
+                (0..count)
+                    .map(|i| {
+                        let t0 = from + i as f64 * step;
+                        let (peak, _) = pm_panel_timeline::waveform::column(
+                            &levels.combined,
+                            levels.rate,
+                            t0,
+                            t0 + step,
+                        );
+                        pm_panel_timeline::waveform::perceptual(peak)
+                    })
+                    .collect(),
+            ))
+        }
+    }
+}
+
 /// Finest buckets per second of media: a clip zoomed in to a few frames
 /// still has real data under each column; coarser zooms read the pyramid
 /// built from it (`pm_panel_timeline::waveform::Levels`).

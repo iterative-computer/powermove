@@ -71,6 +71,30 @@ pub fn record_versions(
 }
 /// The versions an agent publication records: before it, the person's
 /// unrecorded edits; after it, each change with its summary and change set.
+/// The extensions agents published for interface mods, kept beside the
+/// user extensions folder (`<profile>/mod-extensions.json`): the app turns
+/// them on and off with the mod that uses them.
+pub fn mod_extensions_file(host: &dyn ExtensionHost) -> Option<PathBuf> {
+    Some(host.roots().last()?.parent()?.join("mod-extensions.json"))
+}
+pub fn note_mod_extensions(host: &dyn ExtensionHost, declared: &[Value]) {
+    let Some(file) = mod_extensions_file(host) else { return };
+    let mut ids: std::collections::BTreeSet<String> = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for change in declared {
+        let Some(id) = change["id"].as_str() else { continue };
+        if change["action"] == "removed" {
+            ids.remove(id);
+        } else {
+            ids.insert(id.to_owned());
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&ids) {
+        let _ = std::fs::write(&file, bytes);
+    }
+}
 pub fn record_publication(
     host: &dyn ExtensionHost,
     declared: &[Value],

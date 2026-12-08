@@ -42,6 +42,8 @@ import type {
   PanelHeaderAction,
   PanelHeaderPatch,
   Shell,
+  Viewer,
+  Messages,
   SlotId,
   Slots,
   StatusBar,
@@ -435,7 +437,7 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
     descriptor: {
       ...descriptor,
       icon: descriptor.icon ?? null,
-      tooltip: descriptor.tooltip ?? descriptor.label,
+      tooltip: descriptor.tooltip ?? descriptor.label ?? descriptor.id,
       active: !!descriptor.active,
       badge: descriptor.badge ?? null,
       menu: menu?.map(lower),
@@ -850,6 +852,20 @@ const shellApi: Shell = {
     platform("ext.shell.exec", { program, args, ...opts }),
 };
 
+const messagesApi: Messages = {
+  send: (channel, data = null) => platform("ext.messages.send", { channel, data }),
+  on: (channel, handler) =>
+    eventsApi.on(`message:${channel}` as EditorEventName, (payload: any) =>
+      handler(payload?.data ?? null, String(payload?.from ?? "")),
+    ),
+};
+const viewerApi: Viewer = {
+  skim: (time) => platform("ext.viewer.skim", { time: time ?? null }),
+  skimming: () =>
+    platform("ext.viewer.skimming", {}) as Promise<{ skimming: boolean; audioSkimming: boolean }>,
+  setSkimming: (state) => platform("ext.viewer.setSkimming", (state ?? {}) as Json),
+};
+
 // ---- Timeline Chrome & Clip Painter ------------------------------------------
 
 let clipPainter: ((clips: Json[]) => unknown) | null = null;
@@ -921,6 +937,8 @@ async function mountExtension(
     clipboard: clipboardApi,
     media: mediaApi,
     shell: shellApi,
+    viewer: viewerApi,
+    messages: messagesApi,
   };
   (globalThis as any).__powermove_runtime = RUNTIME;
   const graph = JSON.parse(text);
@@ -996,6 +1014,8 @@ async function mountExtension(
     clipboard: clipboardApi,
     media: mediaApi,
     shell: shellApi,
+    viewer: viewerApi,
+    messages: messagesApi,
   });
   if (typeof namespace.view === "function") {
     const View = namespace.view;

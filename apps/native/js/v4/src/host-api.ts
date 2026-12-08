@@ -29,6 +29,13 @@ export type HostOperation =
   | { type: "unsubscribe"; subscription: string }
   | { type: "command"; command: string; args: Json }
   | { type: "edit"; label: string; commands: EditCommand[] }
+  | {
+      type: "gesture";
+      action: "begin" | "step" | "commit" | "cancel";
+      label?: string;
+      gesture?: number;
+      commands?: Json[];
+    }
   | { type: "settings.get"; key: string }
   | { type: "settings.set"; key: string; value: Json };
 export interface HostRequest extends HostIdentity {
@@ -183,6 +190,42 @@ export class HostClient {
     )
       return Promise.reject(new TypeError("Invalid edit transaction"));
     return this.request(data);
+  }
+  /** pm.edit's typed commands (the `Command` union agent scripts use:
+   * set_layer, edit_timing, add_layer, delete_layers, set_content…) as one
+   * undoable transaction. */
+  apply(label: string, commands: Json[]) {
+    return this.edit(label, [{ command: "commands", args: { commands } }]);
+  }
+  /** A media asset's waveform as `count` peaks (0–1) across media seconds
+   * `from`–`to`, to draw a clip's sound: `{ peaks }`, or `{ pending: true }`
+   * while it is read (ask again shortly). */
+  async waveform(asset: string, from: number, to: number, count: number) {
+    const ack = await this.command("media.waveform", { asset, from, to, count });
+    return ack.value as { peaks?: number[]; pending?: boolean };
+  }
+  /** Selects clips by id (`add` keeps the rest selected), as clicking them does. */
+  select(ids: string[], add = false) {
+    return this.command("selection.set", { ids, add });
+  }
+  /** A live edit, such as a drag: `begin` it, `step` it with the commands it
+   * stands for now (each step replaces the last; plan from where the drag
+   * began, with absolute times), then `commit` it as one Undo step or
+   * `cancel` it to put everything back. */
+  async beginGesture(label: string): Promise<number> {
+    const ack = await this.request({ type: "gesture", action: "begin", label });
+    const id = (ack.value as { gesture?: number } | undefined)?.gesture;
+    if (typeof id !== "number") throw new Error("No gesture");
+    return id;
+  }
+  stepGesture(gesture: number, commands: Json[]) {
+    return this.request({ type: "gesture", action: "step", gesture, commands });
+  }
+  commitGesture(gesture: number) {
+    return this.request({ type: "gesture", action: "commit", gesture });
+  }
+  cancelGesture(gesture: number) {
+    return this.request({ type: "gesture", action: "cancel", gesture });
   }
   getSetting(key: string) {
     return this.request({ type: "settings.get", key });

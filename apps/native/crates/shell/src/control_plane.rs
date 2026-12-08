@@ -610,6 +610,10 @@ pub struct TimelineChromeOverride {
     /// under it (Resolve, Premiere): a view of the same clip.
     #[serde(default, alias = "linkedAudio", skip_serializing_if = "Option::is_none")]
     pub linked_audio: Option<bool>,
+    /// The ruler counts in timecode (00:00:05:00), as Resolve, Premiere and
+    /// Final Cut label theirs, not minutes and seconds.
+    #[serde(default, alias = "rulerTimecode", skip_serializing_if = "Option::is_none")]
+    pub ruler_timecode: Option<bool>,
 }
 
 /// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
@@ -796,6 +800,9 @@ impl TimelineChromeOverride {
         if let Some(on) = p.get("linkedAudio").or_else(|| p.get("linked_audio")) {
             self.linked_audio = on.as_bool().filter(|on| *on);
         }
+        if let Some(on) = p.get("rulerTimecode").or_else(|| p.get("ruler_timecode")) {
+            self.ruler_timecode = on.as_bool().filter(|on| *on);
+        }
         if let Some(style) = p.get("trackHeaders").or_else(|| p.get("track_headers")) {
             self.track_headers = style.as_str().filter(|s| *s == "detailed").map(str::to_owned);
         }
@@ -828,6 +835,7 @@ impl TimelineChromeOverride {
             "beatGrid": self.beat_grid,
             "trackHeaders": self.track_headers,
             "linkedAudio": self.linked_audio.unwrap_or(false),
+            "rulerTimecode": self.ruler_timecode.unwrap_or(false),
         })
     }
 }
@@ -857,6 +865,20 @@ pub struct EditorChromeState {
     pub timeline: TimelineChromeOverride,
     #[serde(default, alias = "floatingPanels", skip_serializing_if = "BTreeMap::is_empty")]
     pub floating_panels: BTreeMap<String, FloatingPanelRect>,
+    /// The interface's words renamed (`pm.chrome.strings`): whole words and
+    /// phrases as shown, to what this mod calls them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strings: BTreeMap<String, String>,
+    /// Built-in panels this mod's extension panels stand in for
+    /// (`pm.panels.replace`): built-in id to the extension panel's id, put
+    /// back in place each time that panel starts.
+    #[serde(default, alias = "panelReplacements", skip_serializing_if = "BTreeMap::is_empty")]
+    pub panel_replacements: BTreeMap<String, String>,
+    /// The extensions this mod runs (its panels and background extensions):
+    /// on while it is, off when it is turned off or a page without it is
+    /// shown.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub extensions: std::collections::BTreeSet<String>,
 }
 
 impl EditorChromeState {
@@ -1320,6 +1342,14 @@ impl EditorControlPlane {
             }
         } else {
             let snap = self.capture_ui_snapshot();
+            // Leaving a page whose mod set the keys: Powermove's own keys
+            // come back with Powermove's own interface.
+            let leaving_mod = self
+                .get_workspace(&self.active_workspace_id.clone())
+                .is_some_and(|r| r.get("interfaceMod").is_some_and(|m| !m.is_null()));
+            if leaving_mod {
+                self.keymap = keymap::Keymap::default();
+            }
             let reset_result = (|| -> Result<(), String> {
                 if matches!(
                     resolved_id,
@@ -2375,6 +2405,30 @@ mod tests {
         let mut stock = EditorControlPlane::default();
         let plain = stock.create_workspace("Plain", None).unwrap();
         assert!(plain.get("interfaceMod").is_none());
+    }
+
+    /// Leaving a mod's page for a plain one leaves none of the mod running:
+    /// its words, the built-ins its extensions stand in for, the extensions
+    /// it owns and its keys; coming back brings all of them back.
+    #[test]
+    fn leaving_a_mods_page_turns_the_whole_mod_off() {
+        let mut plane = EditorControlPlane::default();
+        plane.chrome.strings.insert("Layer".into(), "Clip".into());
+        plane.chrome.panel_replacements.insert("timeline".into(), "fcp-timeline".into());
+        plane.chrome.extensions.insert("fcp-keys".into());
+        plane.keymap = keymap::Keymap { preset: "final-cut-pro".into(), bindings: vec![] };
+        let created = plane.create_workspace("Final Cut", None).unwrap();
+        let id = workspace::record_id(&created).unwrap().to_owned();
+        plane.activate_workspace(&id).unwrap();
+        plane.activate_workspace("design").unwrap();
+        assert!(plane.chrome.strings.is_empty());
+        assert!(plane.chrome.panel_replacements.is_empty());
+        assert!(plane.chrome.extensions.is_empty());
+        assert_eq!(plane.keymap, keymap::Keymap::default(), "Powermove's own keys");
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.panel_replacements["timeline"], "fcp-timeline");
+        assert!(plane.chrome.extensions.contains("fcp-keys"));
+        assert_eq!(plane.chrome.strings["Layer"], "Clip");
     }
 
     /// A change on a page that carries its own interface stays with it; a

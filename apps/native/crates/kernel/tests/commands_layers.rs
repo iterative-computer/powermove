@@ -2531,3 +2531,56 @@ fn a_layer_is_3d_once_its_composition_marks_it() {
     assert!(!s.queries().is_3d_layer(None, "box", 0.).unwrap());
     assert!(s.queries().is_3d_layer(None, "nobody", 0.).is_err());
 }
+
+/// A mod's own data (`ext.<mod id>`) lives on the layer beside its content:
+/// each namespace is replaced whole or removed by null, it follows a split
+/// to the tail, it undoes, and it leaves the content alone.
+#[test]
+fn a_mods_ext_data_rides_with_the_layer() {
+    let mut s = store();
+    let set = |patch: &str| pm_kernel::ContentCommand::Set {
+        layer_id: "clip".into(),
+        patch: parse(patch).unwrap().as_object().unwrap().clone(),
+        time: 0.0,
+    };
+    run(&mut s, set(r#"{"ext": {"fcp": {"storyline": true, "anchor": 1.5}, "other": {"x": 1}}}"#));
+    let clip = layer(&s, "clip");
+    assert_eq!(get(&clip, &["ext", "fcp", "anchor"]).as_f64(), Some(1.5));
+    assert_eq!(get(&clip, &["ext", "other", "x"]).as_f64(), Some(1.0));
+    assert_eq!(num(&clip, &["d", "trim"]), 1.0, "the content is untouched");
+    run(&mut s, set(r#"{"ext": {"fcp": {"storyline": false}, "other": null}}"#));
+    let clip = layer(&s, "clip");
+    assert_eq!(get(&clip, &["ext", "fcp"]).get("anchor"), None, "a namespace is replaced whole");
+    assert_eq!(get(&clip, &["ext"]).get("other"), None, "null removes a namespace");
+    run(
+        &mut s,
+        TimingCommand::Split { layer_ids: vec!["clip".into()], time: 3.0, new_ids: vec!["tail".into()] },
+    );
+    assert_eq!(get(&layer(&s, "tail"), &["ext", "fcp", "storyline"]).as_bool(), Some(false));
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(get(&layer(&s, "clip"), &["ext", "fcp", "anchor"]).as_f64(), Some(1.5));
+    let bad = refused(&mut s, set(r#"{"ext": 5}"#), Origin::Interface);
+    assert!(matches!(bad, CommandError::Invalid(_)), "{bad:?}");
+}
+
+/// A mod's own data on a media asset (`ext.<mod id>`): set, replaced whole,
+/// removed by null, undone, and refused for media that isn't there.
+#[test]
+fn a_mods_ext_data_rides_with_the_media() {
+    let mut s = store();
+    let set = |asset: &str, ext: &str| pm_kernel::MediaCommand::SetExt {
+        asset_id: asset.into(),
+        ext: parse(ext).unwrap(),
+    };
+    let ext = |s: &DocumentStore| {
+        s.root().unwrap().get("assets").unwrap().get("a1").unwrap().get("ext").map(|n| n.to_value())
+    };
+    run(&mut s, set("a1", r#"{"fcp": {"favorite": true, "keywords": ["bridge"]}}"#));
+    assert_eq!(get(&ext(&s).unwrap(), &["fcp", "favorite"]).as_bool(), Some(true));
+    run(&mut s, set("a1", r#"{"fcp": null}"#));
+    assert!(ext(&s).unwrap().get("fcp").is_none());
+    s.undo().unwrap();
+    assert_eq!(get(&ext(&s).unwrap(), &["fcp", "favorite"]).as_bool(), Some(true), "undoable");
+    assert!(matches!(refused(&mut s, set("nope", r#"{"fcp": {}}"#), Origin::Interface), CommandError::Invalid(_)));
+}

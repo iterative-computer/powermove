@@ -227,11 +227,12 @@ pub fn status_line(dirty: bool, saved_path: bool, layers: usize, keyframes: usiz
         plural(layers, "layer"),
         plural(keyframes, "keyframe")
     );
-    match (dirty, saved_path) {
+    let line = match (dirty, saved_path) {
         (true, _) => format!("Edited · {counts}"),
         (false, true) => format!("Saved · {counts}"),
         (false, false) => counts,
-    }
+    };
+    pm_shell::strings::apply(&line).into_owned()
 }
 
 #[cfg(test)]

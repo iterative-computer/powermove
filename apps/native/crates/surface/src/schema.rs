@@ -17,6 +17,7 @@ pub fn validate(kind: &str, key: &str, value: &Value) -> Result<(), String> {
         "resource" => matches!(kind, "img" | "canvas" | "frame"),
         "surface" => matches!(kind, "canvas" | "frame" | "Glass"),
         "time" => kind == "frame",
+        "ops" => kind == "canvas",
         "source" => matches!(kind, "markdown" | "code" | "webview"),
         "language" => kind == "code",
         "material" => matches!(kind, "Glass" | "material"),
@@ -28,6 +29,7 @@ pub fn validate(kind: &str, key: &str, value: &Value) -> Result<(), String> {
     }
     let valid = match key {
         "metadata" => value.is_object(),
+        "ops" => value.is_array(),
         "resource" | "surface" | "source" => value.is_string(),
         "time" => value.as_f64().is_some_and(f64::is_finite),
         "count" | "anchor" if value.is_number() => {

@@ -1750,6 +1750,19 @@ fn overwrite_clears_its_span_of_the_storyline_only() {
     assert_eq!(c.model.storyline_end(), 12.);
 }
 
+/// The storyline is V1 alone: its clips ripple when trimmed on a magnetic
+/// timeline; titles and music connected to it don't.
+#[test]
+fn the_storyline_is_the_primary_track_only() {
+    let (_actor, c) = storyline_client(true);
+    for id in ["a", "b", "c"] {
+        assert!(c.model.on_storyline(id), "{id}");
+    }
+    for id in ["title", "music", "missing"] {
+        assert!(!c.model.on_storyline(id), "{id}");
+    }
+}
+
 /// On a magnetic storyline, deleting a V1 clip closes its gap and the clips
 /// after it move up; elsewhere Delete leaves the gap.
 #[test]

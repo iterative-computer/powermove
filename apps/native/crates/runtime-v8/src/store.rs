@@ -613,7 +613,7 @@ fn dispatch(
     }
 }
 fn limits_wire(l: &Limits) -> Value {
-    json!({"heap":l.heap_bytes,"external":l.external_bytes,"source":l.max_source_bytes,"host_ops":l.max_host_ops,"op_bytes":l.max_op_bytes,"ops":l.max_ops,"response":l.max_response_bytes,"engine_response":l.max_engine_response_bytes,"timeout_ms":l.host_timeout.as_millis() as u64,"queue":l.queue_capacity})
+    json!({"heap":l.heap_bytes,"external":l.external_bytes,"source":l.max_source_bytes,"host_ops":l.max_host_ops,"engine_calls":l.max_engine_calls,"op_bytes":l.max_op_bytes,"ops":l.max_ops,"response":l.max_response_bytes,"engine_response":l.max_engine_response_bytes,"timeout_ms":l.host_timeout.as_millis() as u64,"queue":l.queue_capacity})
 }
 fn limits_read(v: &Value) -> Result<Limits> {
     let response = number(v, "response")? as usize;
@@ -629,6 +629,11 @@ fn limits_read(v: &Value) -> Result<Limits> {
         external_bytes: number(v, "external")? as usize,
         max_source_bytes: number(v, "source")? as usize,
         max_host_ops: number(v, "host_ops")? as usize,
+        // Absent from a peer that predates it: the old shared bound.
+        max_engine_calls: match v.get("engine_calls") {
+            Some(_) => number(v, "engine_calls")? as usize,
+            None => number(v, "host_ops")? as usize,
+        },
         max_op_bytes: number(v, "op_bytes")? as usize,
         max_ops: number(v, "ops")? as usize,
         max_response_bytes: response,

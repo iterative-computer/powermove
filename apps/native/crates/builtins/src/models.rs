@@ -1301,7 +1301,8 @@ impl Backend {
         let id = Self::node_str(layer.get("id")).unwrap_or_default();
         let name = Self::node_str(layer.get("name")).unwrap_or_default();
         let kind = Self::node_str(layer.get("type")).unwrap_or_default();
-        let start = Self::node_num(layer.get("start"))
+        let start = Self::node_num(layer.get("from"))
+            .or_else(|| Self::node_num(layer.get("start")))
             .or_else(|| Self::node_num(layer.get("s")))
             .unwrap_or(0.0);
         let duration = Self::node_num(layer.get("dur"))
@@ -1357,6 +1358,9 @@ impl Backend {
                             .or_else(|| Self::node_str(fx.get("type")))
                             .unwrap_or_default(),
                         "enabled": Self::node_bool(fx.get("on"), true),
+                        // Its settings as stored: each parameter's value
+                        // (`v`) and keyframes (`kf`).
+                        "params": fx.get("p").map(|p| crate::data::wire(&p.to_value())),
                     })
                 })
                 .collect(),
@@ -1396,6 +1400,14 @@ impl Backend {
             },
             "content": content,
             "effects": effects,
+            // Where its media plays from, its track (Tracks: 0 is the first
+            // video track) and the mods' own data (`ext.<mod id>`).
+            "sourceIn": d
+                .and_then(|d| d.get("trim"))
+                .and_then(|t| Self::node_num(Some(t)).or_else(|| Self::node_num(t.get("v")))),
+            "speed": Self::node_num(d.and_then(|d| d.get("speed"))),
+            "track": Self::node_num(layer.get("track")),
+            "ext": layer.get("ext").map(|n| crate::data::wire(&n.to_value())),
         })
     }
 
@@ -1520,6 +1532,7 @@ impl Backend {
                     "fps": Self::node_num(asset.get("fps")),
                     "duration": Self::node_num(asset.get("dur")).or_else(|| Self::node_num(asset.get("duration"))),
                     "folderId": Self::node_str(asset.get("folder")),
+                    "ext": asset.get("ext").map(|n| crate::data::wire(&n.to_value())),
                 })
             })
             .collect()

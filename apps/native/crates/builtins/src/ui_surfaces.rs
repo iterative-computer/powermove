@@ -276,7 +276,14 @@ pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
         let valid = match operation {
             "toolbar.set" => {
                 short_text(&item["id"])
-                    && short_text(&item["label"])
+                    // An icon-only button needs no label (its tooltip names it).
+                    && (short_text(&item["label"])
+                        || (item["icon"].is_string()
+                            && (item["label"].is_null() || item["label"].as_str().is_some_and(|l| l.len() <= 64))))
+                    && optional(item, "group", short_text)
+                    && optional(item, "stateKey", |v| {
+                        v.as_str().is_some_and(|s| s.starts_with("panels.") && s.len() <= 80)
+                    })
                     && optional(item, "zone", |v| one_of(v, &TOOLBAR_ZONES))
                     && optional(item, "variant", |v| {
                         one_of(v, &["default", "accent", "subtle"])

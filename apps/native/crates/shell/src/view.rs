@@ -89,6 +89,8 @@ pub struct Editor {
     scene: Entity<WorkspaceView>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
     pub layout: Layout,
+    /// The mod state last sent for reconciling (`interface.reconcile`).
+    reconciled: Option<u64>,
     agent_build_slots: HashMap<String, (serde_json::Value, f32)>,
     pub tokens: Tokens,
     /// The look this window shows (`Editor::apply_look`); its tokens are
@@ -313,6 +315,7 @@ impl Editor {
             agent_build_slots: HashMap::new(),
             integration: None,
             layout,
+            reconciled: None,
             tokens,
             look: crate::theme::app_look(),
             host,
@@ -487,6 +490,11 @@ impl Editor {
         use serde_json::json;
         match id {
             "mod.studio" => {
+                // Already off: its saved copy stays the mod (never the stock
+                // look it shows now).
+                if !enabled && self.suspended_mods.contains_key("mod.studio") {
+                    return Ok(());
+                }
                 if !enabled {
                     let fact = self.interface_mods_fact();
                     let name = fact["activeName"]
@@ -3494,6 +3502,7 @@ impl Editor {
             full_width_bottom: self.layout.full_width_bottom,
             horizontal_docks: self.layout.horizontal_docks.clone(),
             row_groups: self.layout.row_groups.clone(),
+            closed: Default::default(),
         };
         layout.validate()?;
         let taken: Vec<String> = self
@@ -4062,6 +4071,32 @@ mod control_focus_tests {
 }
 impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The key window's mod renames the interface's words; the menu bar
+        // is built again with them. (One menu bar: a window behind never
+        // takes it over, or two windows would rebuild it in turn.)
+        if w.is_window_active() && crate::strings::set(&self.chrome.strings) {
+            crate::install_menus();
+        }
+        // What this page's mod runs (its extensions and the built-ins they
+        // stand in for) changed: the app puts the window in step.
+        let wanted = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.chrome.panel_replacements.hash(&mut h);
+            self.chrome.extensions.hash(&mut h);
+            for dock in &self.layout.docks {
+                for group in &dock.groups {
+                    group.tabs.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        if self.reconciled != Some(wanted)
+            && let Some(host) = &self.host
+        {
+            self.reconciled = Some(wanted);
+            host.borrow().send_command("interface.reconcile", vec![]);
+        }
         let scrolling = if matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved) {
             self.guard_panel_drag(cx, |editor, _| editor.drag_edge_scroll(w)).unwrap_or(false)
         } else {
@@ -5357,7 +5392,7 @@ impl Editor {
                 header_mod_for(tab)
                     .and_then(|patch| patch.title.as_deref())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| panels.title(tab).to_owned())
+                    .unwrap_or_else(|| crate::strings::apply(panels.title(tab)).into_owned())
             };
             let tab_decoration = |tab: &str| {
                 let patch = header_mod_for(tab);

@@ -965,14 +965,25 @@ impl pm_shell::integration::Integration for Bridge {
             if v.builtins.agent_docked {
                 v.builtins.agent_parked = false;
             }
+            // Docked again (a pane toggle that had closed it shows it once
+            // more): the popover it went back to closes, as Pin's does, or it
+            // stays open unseen and keeps the toolbar's Agent item hidden.
+            if v.builtins.agent_docked && !was_docked && v.builtins.windows.contains_key("agent") {
+                v.close_agent(cx);
+            }
             // Closing the docked Agent (its tab, its own Close) returns it to
             // its popover, as the original app's did; the toolbar item's
             // park hides it in place instead.
+            // Read once the Agent is out of the workspace; an extension's
+            // close that is still on its way stays noted.
+            let by_extension = !v.builtins.agent_docked
+                && std::mem::take(&mut v.builtins.agent_closed_by_extension);
             if crate::builtins::returns_to_popover(
                 was_docked,
                 v.builtins.agent_docked,
                 v.builtins.agent_parked,
-            ) {
+            ) && !by_extension
+            {
                 v.host.borrow().send_command("agent", vec![]);
             }
             if let Some(runtime) = &v.builtins.runtime {
@@ -1023,6 +1034,7 @@ impl pm_shell::integration::Integration for Bridge {
                 || v.extensions.panel_replacements.contains_key("viewer")
             {
                 gone |= v.builtins.viewer_place.take().is_some();
+                v.builtins.gizmo_place = None;
             }
             if gone && let Some(wake) = &v.playback_wake {
                 let _ = wake.try_send(());
@@ -5927,6 +5939,7 @@ impl Controller {
                     self.confirm_speech_delete(id, cx);
                 }
             }
+            "interface.reconcile" => self.reconcile_interface(cx),
             "modToggle" => {
                 if let (Some(id), Some(enabled)) = (
                     cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned),

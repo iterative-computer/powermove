@@ -122,28 +122,58 @@ define_class!(
             handle_menu_item(self, item);
         }
         #[unsafe(method(cut:))]
-        fn cut(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn cut(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(copy:))]
-        fn copy(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn copy(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(paste:))]
-        fn paste(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn paste(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(selectAll:))]
-        fn select_all(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn select_all(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(undo:))]
-        fn undo(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn undo(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(redo:))]
-        fn redo(&self, item: &NSMenuItem) {
-            handle_menu_item(self, item);
+        fn redo(&self, item: Option<&NSMenuItem>) {
+            // Powermove: sent with no menu item (an action sent up the
+            // responder chain that nothing before took), there is nothing
+            // to run.
+            if let Some(item) = item {
+                handle_menu_item(self, item);
+            }
         }
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {

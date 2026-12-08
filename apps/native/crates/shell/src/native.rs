@@ -1149,6 +1149,35 @@ define_class!(
                 }
             }
         }
+        /// A segment of an extension's toolbar cluster (`group`): its
+        /// command is the segment's place in the control's identifier.
+        #[unsafe(method(extGroupAct:))]
+        fn ext_group_act(&self, sender: &NSSegmentedControl) {
+            // Toggles (select-any) say which segment flipped against the lit
+            // states they were built with (its tag's bits); actions, which.
+            let segment = if sender.trackingMode() == NSSegmentSwitchTracking::SelectAny {
+                let before = sender.tag();
+                let flipped = (0..sender.segmentCount().min(62)).find(|&i| {
+                    sender.isSelectedForSegment(i) != (before >> i & 1 == 1)
+                });
+                let Some(i) = flipped else { return };
+                sender.setTag(before ^ (1 << i));
+                i
+            } else {
+                sender.selectedSegment()
+            };
+            if segment < 0 {
+                return;
+            }
+            let Some(ids) = sender.identifier() else { return };
+            let ids = ids.to_string();
+            if let Some(id) = ids.split(GROUP_SEPARATOR).nth(segment as usize) {
+                let (name, args) = command_and_args(id);
+                if !name.is_empty() && is_protected_command(&name).is_none() {
+                    self.send(Command { name, args, token: None });
+                }
+            }
+        }
         #[unsafe(method(extToolbarMenuAct:))]
         fn ext_toolbar_menu_act(&self, sender: &NSMenuItem) {
             self.act_named(sel!(actNamed:), sender);
@@ -3843,6 +3872,14 @@ define_class!(
             self.ivars().desired_size.get()
         }
 
+        /// Its frame is what it paints. NSButton's bezel insets would have
+        /// Auto Layout grow the frame around a 28pt alignment rect, and the
+        /// fill with it: a tall box beside the bar's other buttons.
+        #[unsafe(method(alignmentRectInsets))]
+        fn alignment_rect_insets(&self) -> NSEdgeInsets {
+            NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 0. }
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             unsafe {
@@ -4843,6 +4880,8 @@ fn bind_panel_state(
     bound
 }
 
+/// Between a toolbar cluster's segment commands in its identifier.
+const GROUP_SEPARATOR: char = '\u{1e}';
 /// A toolbar control's identifier read back as its command and arguments.
 fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
     let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
@@ -5439,9 +5478,7 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> Too
 
     let add_item = find("add").expect("Add item");
     let add_view = add_item.view();
-    let add_flat_btn = add_view
-        .as_ref()
-        .and_then(|v| v.downcast_ref::<PMFlatToolbarButton>());
+    let add_flat_btn = flat_button_in(add_view.as_deref());
     let add_is_flat_replacement = add_flat_btn.is_some();
     let add_menu_item_count = if let Some(btn) = add_flat_btn {
         let click_menu = btn.ivars().click_menu.borrow();
@@ -5581,6 +5618,29 @@ fn toolbar_menu_for(
             .and_then(|item| item.downcast::<objc2_app_kit::NSMenuToolbarItem>().ok())
             .map(|item| item.menu())
     })
+}
+
+/// `view` in a stack that centres it at its own size, as the bar's
+/// extension items sit.
+fn centered_toolbar_view(mtm: MainThreadMarker, view: &NSView) -> Retained<NSView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(0.);
+    // Its height is its own: a stack still stretches a view that hugs loosely.
+    view.setContentHuggingPriority_forOrientation(1000., NSLayoutConstraintOrientation::Vertical);
+    stack.addArrangedSubview(view);
+    Retained::into_super(stack)
+}
+
+/// The flat button an item shows, directly or centred in its stack.
+fn flat_button_in(view: Option<&NSView>) -> Option<Retained<PMFlatToolbarButton>> {
+    let view = view?;
+    if let Some(btn) = view.downcast_ref::<PMFlatToolbarButton>() {
+        return Some(objc2::Message::retain(btn));
+    }
+    let first = view.downcast_ref::<NSStackView>()?.arrangedSubviews().firstObject()?;
+    first.downcast::<PMFlatToolbarButton>().ok()
 }
 
 fn swap_toolbar_item_in_place(
@@ -5973,8 +6033,12 @@ fn apply_toolbar_controls_on_delegate(
                 if let Some(mount) = mount {
                     let composed = compose_mounted(mount, &btn_view);
                     item.setView(Some(&composed));
-                } else {
-                    item.setView(Some(&btn_view));
+                } else if flat_button_in(item.view().as_deref())
+                    .is_none_or(|b| !std::ptr::eq(Retained::as_ptr(&b).cast::<NSView>(), Retained::as_ptr(&btn_view)))
+                {
+                    // Held at its own height: the toolbar stretches an item's
+                    // view to the bar, which made a square button a tall box.
+                    item.setView(Some(&centered_toolbar_view(mtm, &btn_view)));
                 }
             } else if let Some(mount) = mount {
                 if let Some(b) = &base {
@@ -6294,6 +6358,10 @@ impl ToolbarDelegate {
             stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
             stack.setSpacing(4.0);
             stack.setAlignment(NSLayoutAttribute::CenterY);
+            // The last strip keeps clear of the Settings item after it.
+            if name == "extToolbarTrailing" {
+                stack.setEdgeInsets(NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 8. });
+            }
             item.setView(Some(&stack));
             item.setLabel(&NSString::from_str("Extensions"));
             item.setAutovalidates(false);
@@ -6445,6 +6513,9 @@ impl Host {
         self.open_panels = open;
         let bound = bind_panel_state(&self.unbound_controls, &self.open_panels);
         self.apply_control_styles_inner(&bound, false);
+        if self.ext_toolbar_items.iter().any(|i| i.state_key.is_some()) {
+            self.sync_toolbar_items();
+        }
     }
 
     fn apply_control_styles_inner(
@@ -6556,6 +6627,14 @@ impl Host {
         if !hide {
             root.layoutSubtreeIfNeeded();
         }
+        fn subviews_all(view: &NSView) -> Vec<Retained<NSView>> {
+            let mut out = Vec::new();
+            for sub in view.subviews().to_vec() {
+                out.extend(subviews_all(&sub));
+                out.push(sub);
+            }
+            out
+        }
         fn walk(view: &NSView, in_toolbar: bool, hide: bool) {
             let cls = objc2::runtime::AnyObject::class(view)
                 .name()
@@ -6564,7 +6643,31 @@ impl Host {
             let subviews = view.subviews();
             let is_glass =
                 cls.contains("NSGlassEffectView") || cls.contains("NSGlassEffectContainerView");
-            if tb && is_glass {
+            // A group's capsule, and the glass AppKit builds inside it, stay.
+            if view
+                .identifier()
+                .is_some_and(|id| id.to_string() == "pm.toolbar.group")
+            {
+                return;
+            }
+            // A bordered item's platter stays: AppKit draws the item (the
+            // protected Settings gear) through it, so hiding its glass hid
+            // the gear. Items restyled flat are unbordered and have none.
+            if cls.contains("NSToolbarPlatterView") {
+                if !hide {
+                    for sub in subviews_all(view) {
+                        if sub.isHidden() {
+                            sub.setHidden(false);
+                        }
+                    }
+                }
+                return;
+            }
+            // The bar's own glass renderer stays: on macOS 26 and later it
+            // draws the bordered items' platters with the items inside them,
+            // so hiding it took the Settings gear off the bar.
+            let renderer = cls.contains("NSCoreHostingView") && cls.contains("NSGlassEffectContainerView");
+            if tb && is_glass && !renderer {
                 if hide {
                     if subviews.is_empty() {
                         view.setHidden(true);
@@ -6753,7 +6856,111 @@ impl Host {
             let ext_resolved = self.control_styles.resolve(t, "button", "toolbar", "toolbar.ext");
             let ext_flat = ext_resolved.wants_flat_native_replacement() || self.toolbar_wants_glass_hidden();
             tb_item.setBordered(false);
-            for entry in items {
+            let lit = |entry: &ExtensionToolbarItem| {
+                entry.active
+                    || entry
+                        .state_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("panels."))
+                        .is_some_and(|panel| self.open_panels.contains(panel))
+            };
+            let mut index = 0;
+            while index < items.len() {
+                let entry = items[index];
+                // A cluster: this item and the ones after it in its group.
+                if let Some(group) = entry.group.as_deref().filter(|g| !g.is_empty()) {
+                    let members: Vec<&ExtensionToolbarItem> = items[index..]
+                        .iter()
+                        .take_while(|e| e.group.as_deref() == Some(group))
+                        .copied()
+                        .collect();
+                    index += members.len();
+                    // As the Tools group: Powermove's capsule segmented control,
+                    // even segments, the glyphs at their size.
+                    let control = crate::native_control::SegmentedControl::new(
+                        mtm,
+                        NSControlSize::Regular,
+                        members.len(),
+                    );
+                    // Toggles that follow a pane (`stateKey`) keep their lit
+                    // segments; plain actions spring back.
+                    let toggles = members.iter().any(|m| m.state_key.is_some());
+                    control.setTrackingMode(if toggles {
+                        NSSegmentSwitchTracking::SelectAny
+                    } else {
+                        NSSegmentSwitchTracking::Momentary
+                    });
+                    for (i, member) in members.iter().enumerate() {
+                        let i = i as isize;
+                        if let Some(icon) = &member.icon
+                            && let Some(img) = extension_toolbar_image(icon, &member.tooltip, t)
+                        {
+                            control.setImage_forSegment(Some(&img), i);
+                            control.setImageScaling_forSegment(NSImageScaling::ScaleNone, i);
+                        }
+                        if member.label.is_empty() {
+                            control.setWidth_forSegment(TOOL_SEGMENT, i);
+                        } else {
+                            control.setLabel_forSegment(&NSString::from_str(&member.label), i);
+                        }
+                        control.setToolTip_forSegment(Some(&NSString::from_str(&member.tooltip)), i);
+                        control.setEnabled_forSegment(!member.disabled, i);
+                        control.setSelected_forSegment(lit(member), i);
+                    }
+                    let bits = members
+                        .iter()
+                        .take(62)
+                        .enumerate()
+                        .fold(0isize, |b, (i, m)| if lit(m) { b | 1 << i } else { b });
+                    control.setTag(bits);
+                    let ids: Vec<&str> = members.iter().map(|m| m.command.as_str()).collect();
+                    control.setIdentifier(Some(&NSString::from_str(
+                        &ids.join(&GROUP_SEPARATOR.to_string()),
+                    )));
+                    unsafe {
+                        control.setTarget(Some(target));
+                        control.setAction(Some(sel!(extGroupAct:)));
+                    }
+                    control.sizeToFit();
+                    // A flat bar draws the cluster in its own flat style, at
+                    // its buttons' height, so it sits level with them.
+                    if ext_flat {
+                        let seg = self.control_styles.resolve(t, "segmented", "toolbar", "toolbar.ext");
+                        control.set_flat_style(Some((&seg, t)));
+                        let height = f64::from(seg.height.unwrap_or(t.metrics.control)).round().max(26.);
+                        control.setTranslatesAutoresizingMaskIntoConstraints(false);
+                        control.heightAnchor().constraintEqualToConstant(height).setActive(true);
+                        stack.addArrangedSubview(&control);
+                        continue;
+                    }
+                    // One glass capsule behind the cluster, as the toolbar's
+                    // own groups have (macOS 26 and later; earlier, the
+                    // control's own bezel).
+                    let size = control.fittingSize();
+                    // A flat bar (its own glass hidden) takes the control bare.
+                    if !self.toolbar_wants_glass_hidden()
+                        && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+                    {
+                        let glass = NSGlassEffectView::initWithFrame(
+                            NSGlassEffectView::alloc(mtm),
+                            NSRect::new(NSPoint::ZERO, size),
+                        );
+                        glass.setCornerRadius(size.height / 2.);
+                        // Kept when a flat toolbar hides its own glass: this
+                        // capsule is the group's, holding its control.
+                        glass.setIdentifier(Some(objc2_foundation::ns_string!("pm.toolbar.group")));
+                        control.setFrame(NSRect::new(NSPoint::ZERO, size));
+                        glass.setContentView(Some(&control));
+                        glass.setTranslatesAutoresizingMaskIntoConstraints(false);
+                        glass.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
+                        glass.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
+                        stack.addArrangedSubview(&glass);
+                    } else {
+                        stack.addArrangedSubview(&control);
+                    }
+                    continue;
+                }
+                index += 1;
                 let title = match &entry.badge {
                     Some(badge) if !badge.is_empty() => format!("{} ({badge})", entry.label),
                     _ => entry.label.clone(),
@@ -6779,9 +6986,18 @@ impl Host {
                         btn.setAction(Some(sel!(extToolbarAct:)));
                     }
                     btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
-                    btn.setAccessibilityLabel(Some(&NSString::from_str(&entry.label)));
-                    if entry.active || entry.variant == "accent" {
+                    btn.setAccessibilityLabel(Some(&NSString::from_str(if entry.label.is_empty() {
+                        &entry.tooltip
+                    } else {
+                        &entry.label
+                    })));
+                    if lit(entry) || entry.variant == "accent" {
                         btn.set_is_accent(true);
+                    }
+                    // A shown pane's toggle reads as on, whatever fill the
+                    // theme gives the bar's buttons.
+                    if lit(entry) {
+                        btn.set_selected(true);
                     }
                     btn.set_externally_disabled(entry.disabled);
                     if !entry.menu.is_empty() {
@@ -6835,7 +7051,7 @@ impl Host {
                 btn.setControlSize(NSControlSize::Regular);
                 btn.setIdentifier(Some(&NSString::from_str(&entry.command)));
                 btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
-                if entry.active || entry.variant == "accent" {
+                if lit(entry) || entry.variant == "accent" {
                     btn.setContentTintColor(Some(&native_color(t.colors.accent)));
                 } else if entry.variant == "subtle" {
                     btn.setBordered(false);
@@ -7578,6 +7794,8 @@ fn parse_control_custom_items(
                 .to_owned(),
             disabled: v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false),
             menu: Vec::new(),
+            group: v.get("group").and_then(|x| x.as_str()).map(str::to_owned),
+            state_key: v.get("stateKey").and_then(|x| x.as_str()).map(str::to_owned),
         });
     }
     (items, spacers)
@@ -7797,6 +8015,11 @@ pub struct ExtensionToolbarItem {
     pub variant: String,
     pub disabled: bool,
     pub menu: Vec<ExtensionMenuItem>,
+    /// Items sharing a group draw as one capsule of segments (Final Cut's
+    /// toolbar clusters), in order.
+    pub group: Option<String>,
+    /// `"panels.<id>"`: lit while that panel is in the window.
+    pub state_key: Option<String>,
 }
 
 /// Layer 1: a macOS menu bar item contributed by a v4 extension.
@@ -8706,6 +8929,9 @@ pub struct Host {
     observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     registration: Option<gpui_macos::composition::CompositionRegistration>,
     monitor: Option<Retained<AnyObject>>,
+    /// The keyboard and mouse monitor's handler: a key the app sends itself
+    /// (`synthetic_key`) goes through it as AppKit sends the person's.
+    key_monitor: Option<block2::RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent>>,
     resolver: Resolver,
     /// Extension rows, kept apart so a new keymap replaces only the base.
     contributed: Vec<crate::keyboard::Binding>,
@@ -8970,6 +9196,7 @@ impl Host {
             observer: None,
             registration: None,
             monitor: None,
+            key_monitor: None,
             resolver: Resolver::with(crate::keymap::current()),
             contributed: vec![],
             recording: false,
@@ -9530,6 +9757,7 @@ impl Host {
                 &handler,
             )
         };
+        host.borrow_mut().key_monitor = Some(handler.clone());
         let sender = host.borrow().sender.clone();
         let changed = block2::RcBlock::new(
             move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -11629,6 +11857,16 @@ impl Host {
     /// The highest zoom the display can show `dimensions` at.
     pub fn viewer_zoom_limit(&self, dimensions: [f64; 2]) -> f64 {
         zoom_limit(dimensions, self.window.backingScaleFactor())
+    }
+    /// What a key the app sends itself needs: this window and the shell's
+    /// key monitor (take them, then send with no borrow of the host held).
+    pub fn synthetic_key_target(
+        &self,
+    ) -> (
+        Retained<NSWindow>,
+        Option<block2::RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent>>,
+    ) {
+        (self.window.clone(), self.key_monitor.clone())
     }
     pub fn add_bindings(&mut self, bindings: impl IntoIterator<Item = crate::keyboard::Binding>) {
         self.contributed.extend(bindings);
@@ -17054,7 +17292,7 @@ pub fn install_menus() {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(label),
+                &NSString::from_str(&crate::strings::apply(label)),
                 Some(sel!(act:)),
                 &NSString::from_str(&key),
             )
@@ -17066,7 +17304,10 @@ pub fn install_menus() {
     };
     let mut index = 0;
     for (title, items) in menus {
-        let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        let submenu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(&crate::strings::apply(title)),
+        );
         // These menus dim a row whose command cannot run now (`validateMenuItem`).
         // Every menu validates its rows (`validateMenuItem`): those in
         // `STATEFUL_MENUS` dim a command that cannot run now, and all of
@@ -17092,7 +17333,7 @@ pub fn install_menus() {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
-                    &NSString::from_str(&spec.label),
+                    &NSString::from_str(&crate::strings::apply(&spec.label)),
                     Some(selector),
                     &NSString::from_str(&key),
                 )
@@ -17232,7 +17473,7 @@ pub fn install_menus() {
         let top = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(title),
+                &NSString::from_str(&crate::strings::apply(title)),
                 None,
                 &NSString::from_str(""),
             )
@@ -17247,6 +17488,21 @@ pub fn install_menus() {
         }
     }
     app.setMainMenu(Some(&root));
+    // What the app adds to the bar (the viewer's View section) goes back in.
+    MENUS_INSTALLED.with(|hooks| {
+        for hook in hooks.borrow().iter() {
+            hook();
+        }
+    });
+}
+
+thread_local! {
+    static MENUS_INSTALLED: RefCell<Vec<Box<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+}
+/// Runs `hook` each time the menu bar is built again (a mod's words, a new
+/// keymap), so items the app adds to it come back.
+pub fn on_menus_installed(hook: Box<dyn Fn()>) {
+    MENUS_INSTALLED.with(|hooks| hooks.borrow_mut().push(hook));
 }
 /// App name for unbundled dev runs. A bundle's Info.plist names the app; a bare
 /// binary would otherwise show its executable name — or the launching

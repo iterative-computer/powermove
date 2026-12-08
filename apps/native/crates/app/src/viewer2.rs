@@ -354,152 +354,13 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
                 init
             ]
         };
-        let mut items = vec![];
-        let mut skim_delegate = None;
-        if let Some(view) = view_menu(mtm) {
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let output =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
-            for mode in OutputMode::ALL {
-                let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
-                output.addItem(&item);
-                items.push((Action::Output(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Output",
-                Action::Output(OutputMode::Sdr),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&output));
-            view.addItem(&parent);
-            let media =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
-            for (mode, label) in MEDIA_MODES {
-                let item = menu_item(mtm, label, Action::Media(mode), &target, "");
-                media.addItem(&item);
-                items.push((Action::Media(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Media",
-                Action::Media(MediaMode::Automatic),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&media));
-            view.addItem(&parent);
-            let channels =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
-            for (mode, label, _) in CHANNELS {
-                let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
-                channels.addItem(&item);
-                items.push((Action::Channels(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Channels",
-                Action::Channels(Channels::Rgb),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&channels));
-            view.addItem(&parent);
-            for (label, action) in [
-                ("Toggle Proxies", Action::ToggleProxies),
-                ("Show Rulers", Action::Rulers),
-                ("Show Grid", Action::Grid),
-                ("Clear Guides", Action::ClearGuides),
-                GUIDE_TOGGLES[0],
-                GUIDE_TOGGLES[1],
-                ("Show Safe Areas", Action::SafeAreas),
-                ("Show Guides", Action::Guides),
-                ("Popout Viewer", Action::Popout),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "");
-                view.addItem(&item);
-                items.push((action, item));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            for (label, action) in [
-                ("Render Selection", Action::RenderSelection),
-                ("Keep Rendered", Action::KeepRendered),
-                ("Delete Rendered Frames", Action::DeleteRendered),
-            ] {
-                view.addItem(&menu_item(mtm, label, action, &target, ""));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
-            let display_only: Retained<DisplayOnly> =
-                unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
-            skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
-                &*display_only,
-            )));
-            for (label, action, shift) in [
-                ("Skimming", Action::Skimming, false),
-                ("Audio Skimming", Action::AudioSkimming, true),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "s");
-                let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
-                if shift {
-                    mask |= objc2_app_kit::NSEventModifierFlags::Shift;
-                }
-                item.setKeyEquivalentModifierMask(mask);
-                skim.addItem(&item);
-                items.push((action, item));
-            }
-            let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&skim));
-            view.addItem(&parent);
-            skim_delegate = Some(display_only);
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
-            view.addItem(&menu_item(
-                mtm,
-                "Interpret Footage…",
-                Action::InterpretFootage,
-                &target,
-                "",
-            ));
-            let interpret = NSMenu::initWithTitle(
-                NSMenu::alloc(mtm),
-                &NSString::from_str("Interpret Selection As"),
-            );
-            interpret.addItem(&menu_item(
-                mtm,
-                "As the File Says",
-                Action::Interpret(None),
-                &target,
-                "",
-            ));
-            for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
-                let action = Action::Interpret(Some(index));
-                interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
-            }
-            interpret.addItem(&NSMenuItem::separatorItem(mtm));
-            interpret.addItem(&menu_item(
-                mtm,
-                "Crop to Clean Aperture",
-                Action::CleanAperture,
-                &target,
-                "",
-            ));
-            let parent = menu_item(
-                mtm,
-                "Interpret Selection As",
-                Action::Interpret(None),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&interpret));
-            view.addItem(&parent);
-        }
+        let (items, skim_delegate) = match view_menu(mtm) {
+            Some(view) => add_section(mtm, &view, &target),
+            None => (vec![], None),
+        };
+        // The shell builds the menu bar again when a mod renames its words
+        // or the keymap changes: the section goes back into the new View menu.
+        pm_shell::on_menus_installed(Box::new(reinstall_section));
         MENU.with(|m| {
             *m.borrow_mut() = Some(Menu {
                 _target: target,
@@ -524,13 +385,198 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
             m.controllers.push(weak);
         }
     });
+    // The checkmarks say the choice from the start: it may have loaded
+    // before this menu existed, and they were only set when it changed.
+    let skimming = entity.read(cx).skimming;
+    update_skim_checks(skimming.on, skimming.audio);
 }
+/// The Viewer section of View: output, media, channels, guides, rendering,
+/// Skimming and interpretation. Returns the items whose checks follow state.
+fn add_section(
+    mtm: MainThreadMarker,
+    view: &NSMenu,
+    target: &MenuTarget,
+) -> (Vec<(Action, Retained<NSMenuItem>)>, Option<Retained<DisplayOnly>>) {
+    let mut items = vec![];
+    let mut skim_delegate = None;
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let output =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
+    for mode in OutputMode::ALL {
+        let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
+        output.addItem(&item);
+        items.push((Action::Output(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Output",
+        Action::Output(OutputMode::Sdr),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&output));
+    view.addItem(&parent);
+    let media =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
+    for (mode, label) in MEDIA_MODES {
+        let item = menu_item(mtm, label, Action::Media(mode), &target, "");
+        media.addItem(&item);
+        items.push((Action::Media(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Media",
+        Action::Media(MediaMode::Automatic),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&media));
+    view.addItem(&parent);
+    let channels =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
+    for (mode, label, _) in CHANNELS {
+        let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
+        channels.addItem(&item);
+        items.push((Action::Channels(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Channels",
+        Action::Channels(Channels::Rgb),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&channels));
+    view.addItem(&parent);
+    for (label, action) in [
+        ("Toggle Proxies", Action::ToggleProxies),
+        ("Show Rulers", Action::Rulers),
+        ("Show Grid", Action::Grid),
+        ("Clear Guides", Action::ClearGuides),
+        GUIDE_TOGGLES[0],
+        GUIDE_TOGGLES[1],
+        ("Show Safe Areas", Action::SafeAreas),
+        ("Show Guides", Action::Guides),
+        ("Popout Viewer", Action::Popout),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "");
+        view.addItem(&item);
+        items.push((action, item));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    for (label, action) in [
+        ("Render Selection", Action::RenderSelection),
+        ("Keep Rendered", Action::KeepRendered),
+        ("Delete Rendered Frames", Action::DeleteRendered),
+    ] {
+        view.addItem(&menu_item(mtm, label, action, &target, ""));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
+    let display_only: Retained<DisplayOnly> =
+        unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
+    skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
+        &*display_only,
+    )));
+    for (label, action, shift) in [
+        ("Skimming", Action::Skimming, false),
+        ("Audio Skimming", Action::AudioSkimming, true),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "s");
+        let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
+        if shift {
+            mask |= objc2_app_kit::NSEventModifierFlags::Shift;
+        }
+        item.setKeyEquivalentModifierMask(mask);
+        skim.addItem(&item);
+        items.push((action, item));
+    }
+    let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&skim));
+    view.addItem(&parent);
+    skim_delegate = Some(display_only);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
+    view.addItem(&menu_item(
+        mtm,
+        "Interpret Footage…",
+        Action::InterpretFootage,
+        &target,
+        "",
+    ));
+    let interpret = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str("Interpret Selection As"),
+    );
+    interpret.addItem(&menu_item(
+        mtm,
+        "As the File Says",
+        Action::Interpret(None),
+        &target,
+        "",
+    ));
+    for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
+        let action = Action::Interpret(Some(index));
+        interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
+    }
+    interpret.addItem(&NSMenuItem::separatorItem(mtm));
+    interpret.addItem(&menu_item(
+        mtm,
+        "Crop to Clean Aperture",
+        Action::CleanAperture,
+        &target,
+        "",
+    ));
+    let parent = menu_item(
+        mtm,
+        "Interpret Selection As",
+        Action::Interpret(None),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&interpret));
+    view.addItem(&parent);
+    (items, skim_delegate)
+}
+
+/// After the shell rebuilt the menu bar: the section again, its checks as
+/// they were.
+fn reinstall_section() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(view) = view_menu(mtm) else { return };
+    MENU.with(|m| {
+        if let Some(m) = &mut *m.borrow_mut() {
+            let (items, delegate) = add_section(mtm, &view, &m._target);
+            m.items = items;
+            m._skim_delegate = delegate;
+        }
+    });
+    let (on, audio) = LAST_SKIM.with(|s| s.get());
+    update_skim_checks(on, audio);
+    if let Some((output, media, channels, rulers_grid, safe, guides, popout)) =
+        LAST_CHECKS.with(|c| c.get())
+    {
+        update_checks(output, media, channels, rulers_grid, safe, guides, popout);
+    }
+}
+thread_local! { static LAST_SKIM: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) }; }
+type Checks = (OutputMode, MediaMode, Channels, [bool; 2], bool, bool, bool);
+thread_local! { static LAST_CHECKS: std::cell::Cell<Option<Checks>> = const { std::cell::Cell::new(None) }; }
+
 fn view_menu(_: MainThreadMarker) -> Option<Retained<NSMenu>> {
     let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.mainMenu()?
         .itemArray()
         .iter()
-        .find(|i| i.title().to_string() == "View")?
+        .find(|i| {
+            let title = i.title().to_string();
+            title == "View" || title == pm_shell::strings::apply("View")
+        })?
         .submenu()
 }
 fn menu_item(
@@ -580,6 +626,9 @@ pub fn update_checks(
     guides: bool,
     popout: bool,
 ) {
+    LAST_CHECKS.with(|c| {
+        c.set(Some((output, media, channels, [rulers, grid], safe, guides, popout)))
+    });
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {
@@ -616,6 +665,7 @@ pub fn update_checks(
 
 /// Checkmarks of View ▸ Skimming.
 pub fn update_skim_checks(skimming: bool, audio: bool) {
+    LAST_SKIM.with(|s| s.set((skimming, audio)));
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {

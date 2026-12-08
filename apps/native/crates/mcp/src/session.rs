@@ -3272,6 +3272,9 @@ fn publish(
     let record = crate::extensions::publish(extensions, stage, &declared)?;
     if let Some(record) = &record {
         crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
+        // What an agent publishes belongs to the interface mod it builds:
+        // the app turns it off with the mod (`mod-extensions.json`).
+        crate::extensions::note_mod_extensions(extensions, &declared);
     }
     // Promotion is committed now. Record it before renewing staging: a
     // subsequent staging/disk failure must not lose result recovery.

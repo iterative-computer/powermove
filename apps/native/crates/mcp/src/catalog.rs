@@ -232,8 +232,27 @@ pub fn catalog() -> &'static Value {
             }
         }
         transition_fields(&mut value);
+        // A double-click for computer_use_panel (open, apply), as a person's.
+        if let Some(tools) = value["tools"].as_array_mut()
+            && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")
+            && let Some(actions) = tool["inputSchema"]["properties"]["action"]["enum"].as_array_mut()
+            && !actions.iter().any(|a| a == "doubleClick")
+        {
+            actions.insert(1, Value::String("doubleClick".into()));
+        }
+        // The window's native top bar: a click on panelId "toolbar".
+        if let Some(tools) = value["tools"].as_array_mut()
+            && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")
+            && let Some(text) = tool["description"].as_str()
+            && !text.contains("\"toolbar\"")
+        {
+            tool["description"] = Value::String(format!(
+                "{text}\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them."
+            ));
+        }
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
-        value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch"]);
+        value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
+        value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
         value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
         // A reparent keeps the layer's pose at `time` (w263: pm parents
         // at the layer's start, not wherever the playhead is).

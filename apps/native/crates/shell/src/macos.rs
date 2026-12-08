@@ -156,8 +156,18 @@ pub fn capture_app(device: metal::Device, run: impl FnOnce(&mut App) + 'static) 
 /// `release:` (the real button is up while a background review drags).
 pub(crate) static REVIEW_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Held by input the app dispatches itself (`computer_use_panel`: an
+/// agent's or a tester's drag) from its press to its release, while the real
+/// button is up.
+static SYNTHETIC_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_synthetic_button_held(held: bool) {
+    SYNTHETIC_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
 pub fn left_button_held() -> bool {
     if cfg!(debug_assertions) && REVIEW_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    if SYNTHETIC_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     #[link(name = "CoreGraphics", kind = "framework")]

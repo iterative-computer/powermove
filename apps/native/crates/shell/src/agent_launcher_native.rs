@@ -52,6 +52,27 @@ define_class!(
             let a = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(<NSTrackingArea as objc2::AllocAnyThread>::alloc(),self.bounds(),NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect,Some(self),None) };
             self.addTrackingArea(&a);
         }
+        /// Flat-styled, it is as big as the bar's other flat buttons (their
+        /// height, square), not its image's size.
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_size(&self) -> NSSize {
+            let flat = self.ivars().control_style.borrow().as_ref().map(|style| {
+                let tokens = self.ivars().tokens.borrow();
+                f64::from(style.height.unwrap_or(tokens.metrics.control)).round().max(26.)
+            });
+            match flat {
+                Some(side) => NSSize::new(side, side),
+                None => unsafe { msg_send![super(self), intrinsicContentSize] },
+            }
+        }
+        #[unsafe(method(alignmentRectInsets))]
+        fn alignment_insets(&self) -> objc2_foundation::NSEdgeInsets {
+            if self.ivars().control_style.borrow().is_some() {
+                objc2_foundation::NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 0. }
+            } else {
+                unsafe { msg_send![super(self), alignmentRectInsets] }
+            }
+        }
         #[unsafe(method(mouseEntered:))]
         fn entered(&self, _: &NSEvent) {
             self.ivars().hovered.set(true);
@@ -159,6 +180,7 @@ impl AgentButton {
             return;
         }
         *self.ivars().control_style.borrow_mut() = next;
+        self.invalidateIntrinsicContentSize();
         self.paint_control_style();
         if self.ivars().control_style.borrow().is_none() {
             self.paint();

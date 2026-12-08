@@ -46,6 +46,19 @@ pub enum HostOperation {
         label: String,
         commands: Vec<EditCommand>,
     },
+    /// A live edit (a drag): `begin` (with a label) answers `{ gesture }`;
+    /// `step` replaces its whole body with `commands` (pm.edit's typed
+    /// commands); `commit` makes it one Undo step; `cancel` puts it back.
+    #[serde(rename = "gesture")]
+    Gesture {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commands: Option<Vec<Value>>,
+    },
     #[serde(rename = "settings.get")]
     GetSetting { key: String },
     #[serde(rename = "settings.set")]
@@ -250,6 +263,12 @@ pub(crate) fn validate_operation(operation: &HostOperation) -> Result<(), String
                 && commands.len() <= 256
                 && commands.iter().all(|c| !c.command.is_empty())
         }
+        HostOperation::Gesture { action, gesture, commands, .. } => match action.as_str() {
+            "begin" => true,
+            "step" => gesture.is_some() && commands.as_ref().is_some_and(|c| c.len() <= 4096),
+            "commit" | "cancel" => gesture.is_some(),
+            _ => false,
+        },
         HostOperation::GetSetting { key } | HostOperation::SetSetting { key, .. } => {
             !key.is_empty()
         }

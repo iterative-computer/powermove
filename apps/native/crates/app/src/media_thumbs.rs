@@ -28,6 +28,10 @@ fn posters() -> &'static Mutex<HashMap<String, String>> {
     static POSTERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     POSTERS.get_or_init(Default::default)
 }
+/// `asset`'s poster key (`thumb/…`), once its poster is made.
+pub fn poster_key(asset: &str) -> Option<String> {
+    posters().lock().ok()?.get(asset).cloned()
+}
 /// The `n`th filmstrip frame (0–7) of `asset`'s video, once made.
 pub fn filmstrip_frame(asset: &str, n: usize) -> Option<PathBuf> {
     let key = posters().lock().ok()?.get(asset).cloned()?;
@@ -460,6 +464,67 @@ fn filmstrip(dir: &Path, digest: &str, path: &Path, ffmpeg: Option<&Path>) -> Op
     for n in 0..STRIP_FRAMES {
         register(&format!("thumb/{digest}/f{n}"), frame_file(n));
     }
+    // Skim frames: a frame for every quarter second (at most 240), for
+    // views that skim a clip (an extension's browser or timeline).
+    let _ = skim_frames(dir, digest, path, ffmpeg);
+    Some(())
+}
+
+const SKIM_W: usize = 320;
+const SKIM_H: usize = 180;
+const SKIM_MOST: usize = 240;
+/// Poster key → (frames, seconds they span).
+fn skims() -> &'static Mutex<HashMap<String, (usize, f64)>> {
+    static SKIMS: OnceLock<Mutex<HashMap<String, (usize, f64)>>> = OnceLock::new();
+    SKIMS.get_or_init(Default::default)
+}
+/// The key of the skim frame nearest `seconds` into the media behind
+/// `poster` (`thumb/<digest>`), once its skim frames are made.
+pub fn skim_key(poster: &str, seconds: f64) -> Option<String> {
+    let (count, duration) = *skims().lock().ok()?.get(poster)?;
+    if count == 0 || !seconds.is_finite() {
+        return None;
+    }
+    let n = ((seconds.max(0.) / duration.max(1e-6)) * count as f64).floor() as usize;
+    Some(format!("{poster}/s{}", n.min(count - 1)))
+}
+/// The skim frame `fraction` (0–1) of the way through the media.
+pub fn skim_key_along(poster: &str, fraction: f64) -> Option<String> {
+    let (_, duration) = *skims().lock().ok()?.get(poster)?;
+    skim_key(poster, fraction.clamp(0., 1.) * duration)
+}
+fn skim_frames(dir: &Path, digest: &str, path: &Path, ffmpeg: Option<&Path>) -> Option<()> {
+    let duration = pm_media::probe::probe(path).ok()?.probe.duration().filter(|d| *d > 0.)?;
+    let count = ((duration * 4.).ceil() as usize).clamp(8, SKIM_MOST);
+    let file = |n: usize| dir.join(format!("{digest}-s{n}.png"));
+    let made = (0..count).all(|n| file(n).is_file());
+    if !made {
+        let out = std::process::Command::new(ffmpeg?)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vf"])
+            .arg(format!(
+                "fps={count}/{duration:.3},scale={SKIM_W}:{SKIM_H}:force_original_aspect_ratio=increase,crop={SKIM_W}:{SKIM_H}"
+            ))
+            .args(["-frames:v", &count.to_string(), "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .output()
+            .ok()?;
+        let size = SKIM_W * SKIM_H * 4;
+        if !out.status.success() || out.stdout.len() < size {
+            return None;
+        }
+        let got = (out.stdout.len() / size).min(count);
+        for n in 0..count {
+            // A short decode repeats its last frame to the end.
+            let at = n.min(got - 1) * size;
+            write_png_sized(&file(n), &out.stdout[at..at + size], SKIM_W as u32, SKIM_H as u32)?;
+        }
+    }
+    let poster = format!("thumb/{digest}");
+    for n in 0..count {
+        register(&format!("{poster}/s{n}"), file(n));
+    }
+    skims().lock().ok()?.insert(poster, (count, duration));
     Some(())
 }
 

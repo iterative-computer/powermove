@@ -115,6 +115,10 @@ export interface BuiltinEnv {
   media?: Media;
   /** Layer 6: Finder reveal, open files/URLs, and command execution. */
   shell?: Shell;
+  /** The viewer: skim it to a time, as a timeline's skimmer does. */
+  viewer?: Viewer;
+  /** Messages between extensions (a browser telling a timeline what to edit). */
+  messages?: Messages;
 }
 
 /** Context passed to `export function activate(ctx: ActivateContext)`. */
@@ -147,6 +151,8 @@ export interface ActivateContext {
   clipboard: Clipboard;
   media: Media;
   shell: Shell;
+  viewer: Viewer;
+  messages: Messages;
 }
 
 // ---- Layer 1: Shell & Window Chrome Hooks ------------------------------------
@@ -176,7 +182,14 @@ export interface ToolbarMenuItem {
 
 export interface ToolbarItem {
   id: string;
-  label: string;
+  /** Leave it out (with an `icon`) for an icon-only button; `tooltip` names it. */
+  label?: string;
+  /** Items sharing a group, in order, draw as one capsule of segments
+   * (Final Cut's toolbar clusters) instead of separate buttons. */
+  group?: string;
+  /** `"panels.<id>"`: the button is lit while that panel is in the window
+   * (a Browser or Inspector switch). */
+  stateKey?: string;
   /** SF Symbol name (e.g. "sparkles", "folder", "wand.and.stars"). */
   icon?: string;
   tooltip?: string;
@@ -745,6 +758,7 @@ export type EditorEventName =
   | "document"
   | "layout"
   | "tool"
+  | "skimming"
   | "command"
   | "exportStart"
   | "exportComplete";
@@ -1016,6 +1030,29 @@ export interface Themes {
   /** Asks to show this extension's theme, unless the person has chosen a
    * look; acts once per published source. `null` withdraws your request. */
   activate(id: string | null): void;
+}
+
+/** Messages between extensions, by channel: what one sends, every
+ * extension listening on that channel gets, at once. */
+export interface Messages {
+  send(channel: string, data?: Json): Promise<unknown>;
+  /** `from` is the sending panel's id. Returns a disposer. */
+  on(channel: string, handler: (data: Json, from: string) => unknown): () => void;
+}
+
+/** The editor's viewer. */
+export interface Viewer {
+  /** Show the frame at `time` (composition seconds) without moving the
+   * playhead, as a timeline's skimmer does; `null` lets go (the viewer shows
+   * the playhead's frame again). Space plays from the skimmer while it is on. */
+  skim(time: number | null): Promise<unknown>;
+  /** The person's View ▸ Skimming and Audio Skimming choices, the ones the
+   * menu checks and the skimmer follows (`events.on("skimming")` hears them
+   * change). */
+  skimming(): Promise<{ skimming: boolean; audioSkimming: boolean }>;
+  /** Turns them on or off, as the menu does: one saved choice, the menu's
+   * checkmarks follow. A skim while skimming is off shows nothing. */
+  setSkimming(state: { skimming?: boolean; audioSkimming?: boolean }): Promise<unknown>;
 }
 
 export interface Commands {

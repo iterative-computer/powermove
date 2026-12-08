@@ -231,6 +231,7 @@ mod tests {
             full_width_bottom: false,
             horizontal_docks: Vec::new(),
             row_groups: Default::default(),
+            closed: Default::default(),
             docks: vec![
                 Dock {
                     id: "left".into(),

@@ -26,6 +26,9 @@ use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+/// Commands accepted beyond the published list (`OPERATIONS` stays the
+/// frozen catalog's): documented in the script types.
+pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -438,7 +441,10 @@ fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
     } else {
         raw.clone()
     };
-    let Some(kind) = source["type"].as_str().filter(|k| OPERATIONS.contains(k)) else {
+    let Some(kind) = source["type"]
+        .as_str()
+        .filter(|k| OPERATIONS.contains(k) || MORE_OPERATIONS.contains(k))
+    else {
         let Some(given) = source["type"].as_str() else {
             return Err(invalid());
         };
@@ -640,6 +646,21 @@ pub(crate) fn plan_snapshot(
         None,
     )
     .map(|edits| edits.batch)
+}
+
+/// Kernel commands for pm.edit's typed commands, planned against a
+/// published snapshot: the write path extensions share with agent scripts.
+pub fn plan_for_extension(
+    snapshot: &pm_kernel::Snapshot,
+    selection: &[String],
+    raw: &[Value],
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+) -> std::result::Result<Vec<Command>, String> {
+    let cleaned = clean_commands(raw).map_err(|e| e.to_string())?;
+    plan_snapshot(snapshot, selection, &cleaned, time, state)
+        .map(|batch| batch.commands)
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn plan_edits(
@@ -1065,8 +1086,81 @@ fn plan_on_store(
             // sides of a cut move together), Slide a clip between its
             // neighbours, and Speed/Duration with Maintain Audio Pitch.
             "edit_timing" => {
-                let id = target()?;
                 let action = required(&c, "action")?;
+                // Several clips at once: `targets` (else `target`).
+                let many = || -> Result<Vec<String>> {
+                    if c["targets"].is_array() {
+                        targets(&c, &p, &batch.selection)
+                    } else {
+                        Ok(vec![target()?])
+                    }
+                };
+                let edge = || match c["edge"].as_str() {
+                    Some("in") => Ok(TimeEdge::In),
+                    Some("out") => Ok(TimeEdge::Out),
+                    _ => Err(Error::invalid("The edge is \"in\" or \"out\"")),
+                };
+                let at = |k: &str| {
+                    c[k].as_f64()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| Error::invalid(format!("{k} must be a finite number")))
+                };
+                // The clip-level timing edits a timeline makes (a drag, a
+                // trim, a blade, a lift), each checked by the kernel as the
+                // built-in timeline's are.
+                let generic = match action.as_str() {
+                    "move" => Some(TimingCommand::Move { layer_ids: many()?, delta: at("delta")? }),
+                    "moveTo" => Some(TimingCommand::MoveInTo { layer_ids: many()?, time: at("time")? }),
+                    "moveEndTo" => Some(TimingCommand::MoveOutTo { layer_ids: many()?, time: at("time")? }),
+                    "trimIn" => Some(TimingCommand::TrimIn { layer_ids: many()?, time: at("time")? }),
+                    "trimOut" => Some(TimingCommand::TrimOut { layer_ids: many()?, time: at("time")? }),
+                    "slip" => Some(TimingCommand::Slip { layer_id: target()?, source_in: at("sourceIn")? }),
+                    "rippleTrim" => Some(TimingCommand::RippleTrim { layer_ids: many()?, edge: edge()?, time: at("time")? }),
+                    "split" => {
+                        let ids = many()?;
+                        let new_ids: Vec<String> = match (&c["newId"], ids.len()) {
+                            (Value::String(id), 1) => vec![id.clone()],
+                            _ => ids.iter().map(|_| pm_kernel::new_id("L")).collect(),
+                        };
+                        data = json!({"ids":ids,"action":"split","newIds":new_ids});
+                        Some(TimingCommand::Split { layer_ids: ids, time: at("time")?, new_ids })
+                    }
+                    "removeRange" => Some(TimingCommand::RemoveRange {
+                        layer_ids: many()?,
+                        start: at("start")?,
+                        end: at("end")?,
+                        close: c["close"].as_bool().unwrap_or(false),
+                    }),
+                    // Which track each clip sits on (0 is the first video
+                    // track), held as the timeline shows them.
+                    "track" => {
+                        let lanes: Vec<(String, u32)> = match c["lanes"].as_object() {
+                            Some(lanes) => lanes
+                                .iter()
+                                .map(|(id, n)| {
+                                    n.as_u64()
+                                        .map(|n| (id.clone(), n as u32))
+                                        .ok_or_else(|| Error::invalid("A lane is a track number from 0"))
+                                })
+                                .collect::<Result<_>>()?,
+                            None => {
+                                let n = c["track"]
+                                    .as_u64()
+                                    .ok_or_else(|| Error::invalid("track is a track number from 0"))?;
+                                many()?.into_iter().map(|id| (id, n as u32)).collect()
+                            }
+                        };
+                        Some(TimingCommand::PinTracks { lanes })
+                    }
+                    _ => None,
+                };
+                if let Some(command) = generic {
+                    if data.is_null() {
+                        data = json!({"action":action});
+                    }
+                    command.into()
+                } else {
+                let id = target()?;
                 data = json!({"id":id,"action":action});
                 match action.as_str() {
                     "roll" => TimingCommand::Roll {
@@ -1097,10 +1191,20 @@ fn plan_on_store(
                     .into(),
                     other => {
                         return Err(Error::invalid(format!(
-                            "Unknown timing action {other}: roll, slide or speed"
+                            "Unknown timing action {other}: move, moveTo, moveEndTo, trimIn, trimOut, slip, rippleTrim, split, removeRange, track, roll, slide or speed"
                         )));
                     }
                 }
+                }
+            }
+            // A mod's own data on a media asset (`ext.<mod id>`).
+            "set_media_ext" => {
+                let asset = required(&c, "asset")?;
+                if !c["ext"].is_object() {
+                    return Err(Error::invalid("ext is an object of mod namespaces"));
+                }
+                data = json!({"asset":asset});
+                pm_kernel::MediaCommand::SetExt { asset_id: asset, ext: model(&c["ext"]) }.into()
             }
             "set_content" => {
                 let id = target()?;
@@ -1745,6 +1849,7 @@ pub fn describe(c: &Value) -> String {
         "edit_vector" => "Edit vector",
         "edit_mask" => "Edit mask",
         "edit_timing" => "Edit timing",
+        "set_media_ext" => "Change media",
         "add_captions" => "Add Captions",
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",

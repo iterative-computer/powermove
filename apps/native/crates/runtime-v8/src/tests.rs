@@ -1601,7 +1601,7 @@ fn unmetered_operations_do_not_spend_the_engine_operation_quota() {
     engine.mode.store(3, Ordering::Relaxed);
     let f = fixture_with(|c| {
         c.engine = Some(engine.clone());
-        c.limits.max_host_ops = 4;
+        c.limits.max_engine_calls = 4;
     });
     let r = f.pool.realm(RealmKind::Compat).unwrap();
     assert_eq!(

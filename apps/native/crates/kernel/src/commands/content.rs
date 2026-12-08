@@ -59,6 +59,43 @@ fn set_content(
     layers::safe_patch(patch, "content patch")?;
     let layer_type = values::text(&layer, "type").unwrap_or_default().to_owned();
     let mut patch = patch.clone();
+    // A mod's own data (`ext.<mod id>`): kept on the layer beside its
+    // content, through undo, save, split and copies, and read by nothing
+    // else, so the project plays the same without the mod. Each namespace
+    // given is replaced whole; null removes it.
+    if let Some(ext) = patch.remove("ext") {
+        let Value::Object(spaces) = ext else {
+            return Err(CommandError::Invalid("ext is an object of mod namespaces".into()));
+        };
+        for (space, value) in spaces.iter() {
+            let name = space.to_string_lossy();
+            if name.is_empty() || name.len() > 64 {
+                return Err(CommandError::Invalid("An ext namespace is a mod id".into()));
+            }
+            let mut p = loc.path();
+            p.extend(["ext".into(), name.as_str().into()]);
+            if value.is_null() {
+                cx.remove(p)?;
+            } else {
+                if cx.lookup(&{
+                    let mut q = loc.path();
+                    q.push("ext".into());
+                    q
+                })
+                .is_none()
+                {
+                    let mut q = loc.path();
+                    q.push("ext".into());
+                    cx.set(q, Value::Object(Map::new()))?;
+                }
+                cx.set(p, value.clone())?;
+            }
+        }
+        if patch.is_empty() {
+            return Ok(());
+        }
+    }
+    let (loc, layer) = cx.layer_mut_checked(layer_id)?;
     // `normalizeAudioLevelPatch`.
     let mut clears_level = false;
     if matches!(layer_type.as_str(), "video" | "precomp") {

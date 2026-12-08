@@ -352,6 +352,9 @@ pub struct Host {
     /// toolbar item has parked it (hidden, its place kept).
     pub agent_docked: bool,
     pub agent_shown: bool,
+    /// An extension closed the docked Agent (its own toggle): it goes away,
+    /// not back to its popover as when the person closes its tab.
+    pub agent_closed_by_extension: bool,
     pub agent_parked: bool,
     pub(crate) agent_working: bool,
     /// Where the Agent popover was last put down, from its editor's
@@ -386,6 +389,10 @@ pub struct Host {
     /// The viewer panel's rect (its bar is the top `metrics.header`), for the
     /// bar's native timecode layer while playing.
     pub viewer_place: Option<pm_shell::layout::Rect>,
+    /// Where the gizmos last drew the viewer. Kept apart from `viewer_place`,
+    /// which each layout pass clears: comparing against that redrew the
+    /// gizmos every pass, and their notify asked for the next frame forever.
+    pub gizmo_place: Option<pm_shell::layout::Rect>,
     frame_outline: crate::playback::FrameOutline,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
     /// The window's open panels, and closed built-ins whose isolates are going.
@@ -760,6 +767,9 @@ impl Controller {
         if window_timeline.linked_audio == Some(true) {
                 window.insert("linkedAudio".into(), json!(true));
             }
+        if window_timeline.ruler_timecode == Some(true) {
+            window.insert("rulerTimecode".into(), json!(true));
+        }
             if let Some(style) = &window_timeline.track_headers {
             window.insert("trackHeaders".into(), json!(style));
         }
@@ -1747,7 +1757,19 @@ impl Controller {
         if full {
             self.start_builtins(cx);
             self.probe_builtin_media(cx);
+            // Extension panels may draw the project's media where no Project
+            // grid asks for it: make the pictures for them too.
+            if !self.extensions.surfaces.is_empty() || !self.extensions.panel_replacements.is_empty() {
+                self.thumbs.on = true;
+            }
             self.want_thumbnails(cx);
+            // An agent published a mod's extension: the window takes it in.
+            let stamp = std::fs::metadata(self.profile.join("mod-extensions.json"))
+                .and_then(|m| m.modified())
+                .ok();
+            if self.extensions.mod_seen.as_ref().is_none_or(|(_, seen)| *seen != stamp) {
+                self.reconcile_interface(cx);
+            }
         }
         if self.builtins.updating {
             self.builtins.again = Some(full || self.builtins.again == Some(true));
@@ -1985,7 +2007,11 @@ impl Controller {
                     Ok(generation) => v.builtin_did_mount(&runtime, id, generation, cx),
                     Err(error) => {
                         v.drain_builtins(cx);
-                        if !v.builtins.recovery_in_progress_or_failed(&id) {
+                        // A built-in an extension stands in for was stopped
+                        // on purpose.
+                        if !v.builtins.recovery_in_progress_or_failed(&id)
+                            && !v.extensions.panel_replacements.contains_key(&id)
+                        {
                             v.message = format!("Panel {id} could not start: {error}");
                         }
                         cx.notify();
@@ -2530,7 +2556,7 @@ impl Controller {
                     t.metrics.border,
                 );
             } else {
-                let place_changed = self.builtins.viewer_place != Some(bounds);
+                let place_changed = self.builtins.gizmo_place.replace(bounds) != Some(bounds);
                 self.builtins.viewer_place = Some(bounds);
                 self.follow_guide_look(&t);
                 let body_h = (bounds.h - t.metrics.header).max(1.);
@@ -3665,6 +3691,10 @@ impl Controller {
                         // The panel learns where it is shown now (the
                         // popover's header has Pin, the docked one does not).
                         v.update_builtins(cx);
+                        // Docked again while it opened: the dock has it.
+                        if agent && v.builtins.agent_docked {
+                            v.close_agent(cx);
+                        }
                     }
                     Err(error) => v.message = error.to_string(),
                 }
@@ -4749,6 +4779,8 @@ impl Controller {
                 }
                 "ext.workspace.closePanel" => {
                     if let Some(id) = request.input["id"].as_str() {
+                        self.builtins.agent_closed_by_extension |=
+                            id == "agent" && self.builtins.open.contains(id);
                         self.host
                             .borrow()
                             .send_command(&format!("panel:close:{id}"), vec![]);
@@ -4766,6 +4798,7 @@ impl Controller {
                 "ext.workspace.togglePanel" => {
                     if let Some(id) = request.input["id"].as_str() {
                         let cmd = if self.builtins.open.contains(id) {
+                            self.builtins.agent_closed_by_extension |= id == "agent";
                             format!("panel:close:{id}")
                         } else {
                             format!("panel:show:{id}")
@@ -4975,6 +5008,46 @@ impl Controller {
                     let clip = crate::platform::text_clipboard();
                     let text = request.input["text"].as_str().unwrap_or_default();
                     clip(Some(text)).map(|_| Value::Null)
+                }
+                // A message from one extension to the others listening on
+                // its channel (`messages.on`): no files, no polling.
+                "ext.messages.send" => {
+                    let channel = request.input["channel"].as_str().unwrap_or_default();
+                    if channel.is_empty() || channel.len() > 128 {
+                        Err("A message needs a channel (1–128 characters).".to_owned())
+                    } else if request.input["data"].to_string().len() > 1 << 20 {
+                        Err("A message is at most 1 MB.".to_owned())
+                    } else {
+                        runtime.emit_event(
+                            &format!("message:{channel}"),
+                            &json!({ "data": request.input["data"].clone(), "from": request.panel }),
+                        );
+                        Ok(Value::Null)
+                    }
+                }
+                "ext.viewer.skim" => {
+                    // An extension's timeline skims the viewer as the
+                    // built-in one does: the frame at a time, the playhead
+                    // left where it is; null lets go.
+                    let seconds = request.input["time"].as_f64().filter(|t| t.is_finite() && *t >= 0.);
+                    self.skim(seconds, crate::skimming::input());
+                    if let Some(wake) = &self.playback_wake {
+                        let _ = wake.try_send(());
+                    }
+                    Ok(Value::Null)
+                }
+                "ext.viewer.skimming" => Ok(json!({
+                    "skimming": self.skimming.on,
+                    "audioSkimming": self.skimming.audio,
+                })),
+                "ext.viewer.setSkimming" => {
+                    let on = request.input["skimming"].as_bool().unwrap_or(self.skimming.on);
+                    let audio = request.input["audioSkimming"].as_bool().unwrap_or(self.skimming.audio);
+                    if (on, audio) != (self.skimming.on, self.skimming.audio) {
+                        self.skimming.audio = audio;
+                        self.set_skimming(on, cx);
+                    }
+                    Ok(Value::Null)
                 }
                 "ext.media.importFiles" => {
                     let paths: Vec<std::path::PathBuf> = request.input["paths"]
@@ -6246,6 +6319,9 @@ impl Controller {
             }
             if next_timeline_chrome.linked_audio == Some(true) {
                 window.insert("linkedAudio".into(), json!(true));
+            }
+            if next_timeline_chrome.ruler_timecode == Some(true) {
+                window.insert("rulerTimecode".into(), json!(true));
             }
             if let Some(style) = &next_timeline_chrome.track_headers {
                 window.insert("trackHeaders".into(), json!(style));

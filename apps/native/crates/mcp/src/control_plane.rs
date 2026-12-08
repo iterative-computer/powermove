@@ -1293,6 +1293,27 @@ fn dispatch_local_control(
                 .map_err(Error::invalid)?;
             Ok(toolbar_json(&cp.editor.chrome.toolbar))
         }
+        "chrome.strings.get" => Ok(json!(cp.editor.chrome.strings)),
+        "chrome.strings.set" => {
+            let map = args.get("strings").unwrap_or(args);
+            let map = map.as_object().ok_or_else(|| Error::invalid("strings is { word: replacement }"))?;
+            for (from, to) in map {
+                match to {
+                    Value::Null => {
+                        cp.editor.chrome.strings.remove(from);
+                    }
+                    Value::String(to) => {
+                        cp.editor.chrome.strings.insert(from.clone(), to.clone());
+                    }
+                    _ => return Err(Error::invalid("Each rename is a word or phrase to a word or phrase (null removes it)")),
+                }
+            }
+            Ok(json!(cp.editor.chrome.strings))
+        }
+        "chrome.strings.clear" => {
+            cp.editor.chrome.strings.clear();
+            Ok(json!(cp.editor.chrome.strings))
+        }
         "chrome.panelHeaders.get" => Ok(json!(cp.editor.chrome.panel_headers)),
         "chrome.panelHeaders.set" => {
             let panel_id = req_str_any(args, &["panelId", "id"])?;

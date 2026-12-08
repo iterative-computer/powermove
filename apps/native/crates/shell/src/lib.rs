@@ -1,5 +1,8 @@
 //! Shell contracts run headlessly; AppKit/GPUI presentation is macOS-only.
 pub mod agent_launcher;
+pub mod strings;
+pub mod synthetic_click;
+pub mod synthetic_key;
 /// Settings › General › "Open projects in": Separate windows (the default,
 /// owner 2026-11-25) or Tabs. The app sets it from the setting at launch and
 /// whenever it changes; the next project opened follows it.
@@ -93,13 +96,14 @@ pub use native::agent_chooser::Spec as ChooserSpec;
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
-    ExtensionToolbarMod, bring_forward, install_menus,
+    ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed,
     quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
 };
 pub(crate) use macos::open_settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
     Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
+    set_synthetic_button_held,
     run_with_device, smoke, tokens,
 };
 #[cfg(debug_assertions)]

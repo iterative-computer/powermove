@@ -244,6 +244,20 @@
    "keys": [
     "f10"
    ]
+  },
+  {
+   "command": "timeline.zoomIn",
+   "args": [],
+   "keys": [
+    "cmd+="
+   ]
+  },
+  {
+   "command": "timeline.zoomOut",
+   "args": [],
+   "keys": [
+    "cmd+-"
+   ]
   }
  ]
 }

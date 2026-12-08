@@ -319,6 +319,41 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
 }
 
+/// A drawn canvas that skims (Final Cut's timeline): entering it and moving
+/// over it with no button down say where in it the pointer is, in its own
+/// points, beside `{ u, v }`. Without them every skim read its start.
+#[gpui::test]
+fn a_canvas_hovered_hears_where_the_pointer_is(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let ops = node_ops(
+        1,
+        0,
+        "canvas",
+        json!({"id":"strip","ops":[{"t":"rect","x":0,"y":0,"w":10,"h":10,"color":"#fff"}],"style":{"width":400,"height":100}}),
+        &["pointerenter", "pointermove", "pointerleave"],
+    );
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let b = bounds(&mut vcx, "strip");
+    let at = b.origin + point(px(300.), px(40.));
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(at + point(px(10.), px(0.)), None, Modifiers::none());
+    vcx.run_until_parked();
+    let log: Vec<(String, serde_json::Value)> = view.update(&mut vcx, |v, _| {
+        v.log.drain(..).map(|(_, e, d)| (e, d.value.unwrap_or_default())).collect()
+    });
+    let enter = log.iter().find(|(e, _)| e == "pointerenter").expect("an enter");
+    // The test platform reports the mouse at the window's corner when it
+    // draws; AppKit reports where it is. Either way the enter has a place.
+    assert!(enter.1["x"].is_number() && enter.1["width"].is_number(), "{log:?}");
+    let moved = log.iter().rfind(|(e, _)| e == "pointermove").expect("a hover move");
+    assert_eq!(moved.1["x"].as_f64().map(f64::round), Some(310.), "{log:?}");
+    assert_eq!(moved.1["width"].as_f64().map(f64::round), Some(400.));
+    assert!(moved.1["u"].as_f64().is_some_and(|u| (u - 0.775).abs() < 0.01), "{log:?}");
+}
+
 #[gpui::test]
 fn double_click_right_click_hover_wheel_and_pinch_reach_their_listeners(cx: &mut TestAppContext) {
     let rig = rig("viewer", 1);

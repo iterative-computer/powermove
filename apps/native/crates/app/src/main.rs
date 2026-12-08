@@ -186,6 +186,7 @@ mod updates;
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
+mod v4_draw;
 mod v4_native;
 mod v4_quote;
 mod v4_view;
@@ -410,6 +411,14 @@ fn main() -> Result<()> {
         .and_then(|plist| std::fs::read_to_string(plist).ok());
     // Which app this is (Powermove or Powermove Preview), before any path.
     preview::identify(info_plist.as_deref());
+    // Extension panels edit with pm.edit's typed commands, planned as the
+    // agent's scripts are.
+    let _ = pm_builtins::WAVEFORM_READER.set(Box::new(|root, asset, from, to, count| {
+        crate::waveforms::peaks(root, asset, from, to, count)
+    }));
+    let _ = pm_builtins::EDIT_PLANNER.set(Box::new(|snapshot, selection, raw, time, state| {
+        pm_mcp::commands::plan_for_extension(snapshot, selection, raw, time, state)
+    }));
     {
         if let Some(refusal) = profile_refusal(
             &args,

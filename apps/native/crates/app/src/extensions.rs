@@ -321,6 +321,9 @@ pub struct Extensions {
     pub(crate) forks: BTreeMap<String, (String, String)>,
     /// Programmatic panel replacements (`builtin_id -> replacement_id`) from `pm.panels.replace`.
     pub(crate) panel_replacements: BTreeMap<String, String>,
+    /// The mod extensions (`mod-extensions.json`) as last reconciled, and
+    /// the file's time then: ones that appear after are the current mod's.
+    pub(crate) mod_seen: Option<(std::collections::BTreeSet<String>, Option<std::time::SystemTime>)>,
     /// Programmatic dock-tab swaps (`builtin_id -> replacement_id`) when replacing non-v4 panels.
     pub(crate) replaced_dock_tabs: BTreeMap<String, String>,
     /// Surface ids this window has mounted, and whether the first scan is done:
@@ -442,6 +445,7 @@ impl Default for Extensions {
             control_styles: Rc::default(),
             forks: BTreeMap::new(),
             panel_replacements: BTreeMap::new(),
+            mod_seen: None,
             replaced_dock_tabs: BTreeMap::new(),
             mounted_once: BTreeSet::new(),
             booted: false,
@@ -1597,6 +1601,28 @@ impl Controller {
             self.builtins.keep_surface(id);
             let (runtime, extension, graph) =
                 (runtime.clone(), id.clone(), rebuilt["graph"].clone());
+            // The built-in slots it fills (`pm.panels.replace`) run their own
+            // copy: each takes the new version too, or the old one keeps
+            // running there beside it.
+            let slots: Vec<String> = self
+                .extensions
+                .panel_replacements
+                .iter()
+                .filter(|(_, rep)| rep.as_str() == id.as_str())
+                .map(|(builtin, _)| builtin.clone())
+                .collect();
+            for builtin in slots {
+                if pm_builtins::builtin_panel(&builtin).is_none() {
+                    continue;
+                }
+                self.builtins.keep_surface(&builtin);
+                let (runtime, target, fork, graph) =
+                    (runtime.clone(), builtin.clone(), id.clone(), graph.clone());
+                let ticket = cx
+                    .background_executor()
+                    .spawn(async move { runtime.replace(&target, &fork, &graph) });
+                self.await_panel(builtin, id.clone(), ticket, cx);
+            }
             let ticket = cx.background_executor().spawn(async move {
                 let hot = runtime.hot(&extension).ok().and_then(|ticket| {
                     let deadline = std::time::Instant::now() + HOT_HANDOFF;
@@ -1735,7 +1761,17 @@ impl Controller {
                         if let Some(build) = v.panel_builds.get_mut(&panel) {
                             build.published([0], true);
                         }
-                        v.surface_ready(panel, generation)
+                        // A mount a republish replaced failed before this one
+                        // started: its message is out of date now.
+                        if v.message.starts_with(&format!("{source} could not start")) {
+                            v.message.clear();
+                        }
+                        v.surface_ready(panel.clone(), generation);
+                        v.restore_remembered_replacements(&panel, cx);
+                        // An extension panel may draw the project's media
+                        // (its posters, filmstrips and skim frames) where
+                        // no Project grid ever asks for them.
+                        v.show_thumbnails(cx);
                     }
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
@@ -2620,7 +2656,9 @@ impl Controller {
             .filter_map(|c| {
                 Some(Binding {
                     id: format!("{V4_OWNER}{}", target(c)),
-                    chord: c["key"].as_str()?.to_owned(),
+                    // As the keymap writes chords: "P" and "Shift+R" are "p"
+                    // and "shift+r".
+                    chord: pm_shell::keymap::normalize(c["key"].as_str()?)?,
                     command: target(c),
                     args: vec![],
                     priority: 300,
@@ -2700,7 +2738,23 @@ impl Controller {
                 .filter_map(|item| {
                     let panel = item["panel"].as_str()?;
                     let id = item["id"].as_str()?;
-                    let label = item["label"].as_str().unwrap_or(id).to_owned();
+                    // No label (or only invisible characters) with an icon:
+                    // an icon-only button, its tooltip naming it.
+                    let label = item["label"]
+                        .as_str()
+                        .map(|l| {
+                            l.chars()
+                                .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'))
+                                .collect::<String>()
+                                .trim()
+                                .to_owned()
+                        })
+                        .unwrap_or_default();
+                    let label = if label.is_empty() && item["icon"].as_str().is_none() {
+                        id.to_owned()
+                    } else {
+                        label
+                    };
                     Some(pm_shell::ExtensionToolbarItem {
                         id: id.to_owned(),
                         tooltip: item["tooltip"].as_str().unwrap_or(&label).to_owned(),
@@ -2717,6 +2771,8 @@ impl Controller {
                             .as_array()
                             .map(|items| parse_chrome_menu(V4_TOOLBAR_MENU, panel, items))
                             .unwrap_or_default(),
+                        group: item["group"].as_str().map(str::to_owned),
+                        state_key: item["stateKey"].as_str().map(str::to_owned),
                     })
                 })
                 .collect();
@@ -2902,6 +2958,8 @@ impl Controller {
                             variant: "default".into(),
                             disabled: false,
                             menu: Vec::new(),
+                            group: None,
+                            state_key: None,
                         });
                 }
                 choices.push(Choice {

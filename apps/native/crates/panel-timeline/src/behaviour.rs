@@ -644,6 +644,11 @@ impl TimelineModel {
         clips.sort_by(|a, b| a.1.total_cmp(&b.1));
         clips
     }
+    /// Whether `id` is on V1, the primary track: on a magnetic storyline
+    /// (`magneticStyle`) a plain trim of it ripples, as in Final Cut.
+    pub fn on_storyline(&self, id: &str) -> bool {
+        self.primary_clips().iter().any(|(clip, ..)| clip == id)
+    }
     /// Where the primary track's last clip ends (Append, Final Cut's E).
     pub fn storyline_end(&self) -> f64 {
         self.primary_clips().iter().map(|c| c.2).fold(0., f64::max)

@@ -228,6 +228,20 @@ impl Backend {
             "defaults": defaults,
         })
     }
+    /// pm.edit's typed commands as kernel commands, planned on the
+    /// published document with its selection and the playhead.
+    pub(crate) fn plan_typed(&self, typed: &[Value]) -> Result<Vec<pm_kernel::Command>, String> {
+        if typed.is_empty() {
+            return Ok(vec![]);
+        }
+        let planner = crate::EDIT_PLANNER
+            .get()
+            .ok_or("Typed edits are unavailable in this host")?;
+        let published = self.published().ok_or("No open project")?;
+        let selection = published.selection.layers().to_vec();
+        let state = self.kernel.state();
+        planner(&published.snapshot, &selection, typed, self.time(), Some(&state))
+    }
     pub(crate) fn published(&self) -> Option<Arc<Published>> {
         if self.application {
             None
@@ -764,6 +778,11 @@ impl Backend {
                 }
                 match &item.request.operation {
                     HostOperation::Command { command, .. } => self.command_reply(command),
+                    HostOperation::Gesture { action, .. } if action == "begin" => match &ack.reply {
+                        Reply::Gesture(id) => Ok(json!({ "gesture": id })),
+                        _ => Err("gesture acknowledgement".into()),
+                    },
+                    HostOperation::Gesture { .. } => Ok(json!({ "revision": ack.revision })),
                     _ => self.projection(),
                 }
             });
@@ -910,7 +929,10 @@ impl KernelData for Data {
     }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
-        if matches!(&request.operation, HostOperation::Command { .. } | HostOperation::Edit { .. }) {
+        if matches!(
+            &request.operation,
+            HostOperation::Command { .. } | HostOperation::Edit { .. } | HostOperation::Gesture { .. }
+        ) {
             b.last_publication = None;
         }
         if b.retired {
@@ -935,6 +957,8 @@ impl KernelData for Data {
                         | "panel.project"
                         | "tool.get"
                         | "tool.setDefaults"
+                        | "selection.set"
+                        | "media.waveform"
                 ) || command.starts_with("export."))
             }
             _ => false,
@@ -1019,9 +1043,45 @@ impl KernelData for Data {
                     });
                     asynchronous = true;
                 }
+                HostOperation::Gesture { action, label, gesture, commands } => {
+                    let caller = b.caller;
+                    let call: pm_kernel::Call = match action.as_str() {
+                        "begin" => pm_kernel::GestureCall::Begin {
+                            label: label.clone().unwrap_or_else(|| "Edit".into()),
+                        }
+                        .into(),
+                        "step" => pm_kernel::GestureCall::Step {
+                            gesture: gesture.ok_or("A step names its gesture")?,
+                            body: pm_kernel::WriteBody::Commands(
+                                b.plan_typed(commands.as_deref().unwrap_or_default())?,
+                            ),
+                            replace: true,
+                        }
+                        .into(),
+                        "commit" => pm_kernel::GestureCall::Commit {
+                            gesture: gesture.ok_or("A commit names its gesture")?,
+                        }
+                        .into(),
+                        "cancel" => pm_kernel::GestureCall::Cancel {
+                            gesture: gesture.ok_or("A cancel names its gesture")?,
+                        }
+                        .into(),
+                        other => return Err(format!("Unknown gesture action {other}: begin, step, commit or cancel")),
+                    };
+                    kernel = Some(pm_kernel::Request::new(caller, call));
+                }
                 HostOperation::Edit { label, commands } => {
                     let mut all = vec![];
                     for command in commands {
+                        // pm.edit's typed commands: everything an agent's
+                        // script can do, as one undoable transaction.
+                        if command.command == "commands" {
+                            let typed = command.args["commands"]
+                                .as_array()
+                                .ok_or("commands is a list of pm.edit commands")?;
+                            all.extend(b.plan_typed(typed)?);
+                            continue;
+                        }
                         if command.command == "preset.apply" {
                             let saved = b
                                 .presets
@@ -1115,6 +1175,34 @@ impl KernelData for Data {
                     if kernel.is_none() {
                         return b.projection();
                     }
+                }
+                // An asset's waveform as peaks, for a panel that draws its
+                // own clips: `{ peaks }`, or `{ pending: true }` while read.
+                HostOperation::Command { command, args } if command == "media.waveform" => {
+                    let reader = crate::WAVEFORM_READER.get().ok_or("Waveforms are unavailable in this host")?;
+                    let asset = args["asset"].as_str().ok_or("media.waveform takes { asset, from, to, count }")?;
+                    let published = b.published().ok_or("No open project")?;
+                    let from = args["from"].as_f64().unwrap_or(0.);
+                    let to = args["to"].as_f64().ok_or("media.waveform needs `to` (media seconds)")?;
+                    let count = args["count"].as_u64().unwrap_or(100) as usize;
+                    return Ok(match reader(published.snapshot.root(), asset, from, to, count)? {
+                        Some(peaks) => json!({ "peaks": peaks }),
+                        None => json!({ "pending": true }),
+                    });
+                }
+                // Selecting clips by id, as clicking them does.
+                HostOperation::Command { command, args } if command == "selection.set" => {
+                    let ids: Vec<String> = args["ids"]
+                        .as_array()
+                        .ok_or("selection.set takes { ids: [...] }")?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    let add = args["add"].as_bool().unwrap_or(false);
+                    kernel = Some(pm_kernel::Request::new(
+                        b.caller,
+                        pm_kernel::SelectionCall::Layers { ids, add },
+                    ));
                 }
                 HostOperation::Command { command, args } if command == "tool.get" => {
                     return Ok(b.tool_snapshot(b.published().as_ref()));

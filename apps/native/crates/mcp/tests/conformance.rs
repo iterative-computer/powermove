@@ -1699,3 +1699,51 @@ fn colour_effects_add_by_id_and_a_wrong_id_names_the_right_ones() {
         assert!(listed.contains(&id), "{id} in {listed:?}");
     }
 }
+
+/// `edit_timing` makes a timeline's clip edits (what extension timelines
+/// and agent scripts write): move, trims, split, ripple, lift and tracks.
+#[test]
+fn edit_timing_makes_a_timelines_clip_edits() {
+    let clip = |id: &str, from: f64| {
+        json!({"id":id,"type":"video","name":id,"from":from,"dur":4,"on":true,"lock":false,
+            "parent":null,"group":null,"fx":[],"masks":[],"d":{"asset":"m","trim":0,"speed":1},"p":{}})
+    };
+    let project = json!({"id":"p","name":"p","compId":"root","w":100,"h":100,"fps":30,"dur":20,
+        "assets":{"m":{"id":"m","kind":"video","name":"m.mov","dur":30}},"comps":{},
+        "layers":[clip("a",0.),clip("b",4.),clip("c",8.)]});
+    let run = |edits: Value| {
+        let edits = edits.as_array().unwrap().clone();
+        let batch = pm_mcp::commands::plan(&project, &[], &edits, 0.).unwrap();
+        let mut store = pm_kernel::DocumentStore::new_untitled(
+            pm_model::json::parse(&project.to_string()).unwrap(),
+        );
+        store.transact("Edit", pm_kernel::Origin::Agent, &batch.commands).unwrap();
+        let after = store.root().unwrap().to_value();
+        let comp = after.get("comps").and_then(|c| c.get("root")).unwrap_or(&after);
+        let layers = comp.get("layers").unwrap().as_array().unwrap().clone();
+        layers
+            .iter()
+            .map(|l| {
+                let s = |k: &str| l.get(k).and_then(pm_model::Value::as_f64).unwrap_or(-1.);
+                (l.get("id").unwrap().as_str().unwrap().to_owned(), s("from"), s("dur"), s("track"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let find = |all: &[(String, f64, f64, f64)], id: &str| {
+        all.iter().find(|l| l.0 == id).cloned().unwrap_or_else(|| panic!("no {id}"))
+    };
+    let all = run(json!([{"type":"edit_timing","target":"c","action":"moveTo","time":12}]));
+    assert_eq!(find(&all, "c").1, 12.);
+    let all = run(json!([{"type":"edit_timing","targets":["a","b"],"action":"move","delta":1}]));
+    assert_eq!((find(&all, "a").1, find(&all, "b").1), (1., 5.));
+    let all = run(json!([{"type":"edit_timing","target":"b","action":"trimOut","time":6}]));
+    assert_eq!(find(&all, "b").2, 2.);
+    let all = run(json!([{"type":"edit_timing","target":"b","action":"split","time":6,"newId":"b2"}]));
+    assert_eq!((find(&all, "b").2, find(&all, "b2").1), (2., 6.));
+    let all = run(json!([{"type":"edit_timing","target":"a","action":"rippleTrim","edge":"out","time":2}]));
+    assert_eq!((find(&all, "a").2, find(&all, "b").1), (2., 2.), "later clips follow a ripple");
+    let all = run(json!([{"type":"edit_timing","targets":["c"],"action":"track","track":2}]));
+    assert_eq!(find(&all, "c").3, 2.);
+    let bad = json!({"type":"edit_timing","target":"a","action":"trimIn"});
+    assert!(pm_mcp::commands::plan(&project, &[], &[bad], 0.).is_err(), "a trim needs its time");
+}

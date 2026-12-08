@@ -9727,6 +9727,11 @@
           get: async () => control("chrome.toolbar.get", {}),
           set: async (patch) => control("chrome.toolbar.set", { patch: patch ?? {} }),
         },
+        strings: {
+          get: async () => control("chrome.strings.get", {}),
+          set: async (strings) => control("chrome.strings.set", { strings }),
+          clear: async () => control("chrome.strings.clear", {}),
+        },
         panelHeaders: {
           get: async () => control("chrome.panelHeaders.get", {}),
           set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),

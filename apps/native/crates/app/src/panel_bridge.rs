@@ -1190,6 +1190,43 @@ async fn handle(
                 .spawn(async move { grab.encode() })
                 .await
         }
+        // The window's top bar is native AppKit controls: a click finds the
+        // control under the point and fires it as a click does.
+        "computer_use_panel" if panel.eq_ignore_ascii_case("toolbar") => {
+            if args["action"] != "click" {
+                return Err(Error::invalid(
+                    "The toolbar takes clicks: action \"click\" with one point (window points, as capture_panel(\"toolbar\") shows them).",
+                ));
+            }
+            let point = args["points"]
+                .as_array()
+                .and_then(|p| p.first())
+                .and_then(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
+                .ok_or_else(|| Error::invalid("Give one point: points: [{ x, y }]."))?;
+            let (ns_window, _) =
+                target.with(cx, |c, _, _, cx| Ok(c.read(cx).host.borrow().synthetic_key_target()))?;
+            let clicked = pm_shell::synthetic_click::click(&ns_window, point.0, point.1);
+            cx.background_executor().timer(EVENT_PACING * 4).await;
+            use pm_shell::synthetic_click::Clicked;
+            let facts = match clicked {
+                Clicked::Control { kind, name, segment } => json!({
+                    "panelId": "toolbar",
+                    "clicked": { "kind": kind, "name": name, "segment": segment },
+                    "note": "Capture the window to see what it did.",
+                }),
+                Clicked::Nothing => json!({
+                    "panelId": "toolbar",
+                    "clicked": null,
+                    "note": "No control under that point.",
+                }),
+                Clicked::Menu(name) => {
+                    return Err(Error::invalid(format!(
+                        "{name} opens a menu, which waits for a person; use its menu bar command or key instead."
+                    )));
+                }
+            };
+            Ok(json!([{ "type": "text", "text": facts.to_string() }]))
+        }
         "computer_use_panel" if panel == AGENT => Err(Error::invalid(
             "The Agent popover takes interact_panel actions by control ref; pointer input reaches docked panels only.",
         )),
@@ -1228,10 +1265,49 @@ async fn handle(
             })?;
             let mut pressed: Option<Point<Pixels>> = None;
             let mut outcome = Ok(());
+            // A press goes to this window as AppKit delivers a key, outside
+            // any GPUI update (its handler runs one of its own).
+            let (ns_window, key_monitor) =
+                target.with(cx, |c, _, _, cx| Ok(c.read(cx).host.borrow().synthetic_key_target()))?;
             for step in steps {
                 if let Err(e) = call.live() {
                     outcome = Err(e);
                     break;
+                }
+                if let Step::Type(text) = &step {
+                    gpui_macos::feel::note_now("key");
+                    pm_shell::synthetic_key::type_text(&ns_window, key_monitor.as_ref(), text);
+                    cx.background_executor().timer(EVENT_PACING).await;
+                    continue;
+                }
+                if let Step::Press(chord) = &step {
+                    gpui_macos::feel::note_now("key");
+                    // As a real press: the shell's keys first (the person's
+                    // keymap and every extension's keys). A Command chord they
+                    // don't take is the menu bar's key equivalent, which a key
+                    // sent to the window never reaches: run what the keymap
+                    // gives it, as the menu does.
+                    let Some(taken) = pm_shell::synthetic_key::send(&ns_window, key_monitor.as_ref(), chord) else {
+                        outcome = Err(Error::invalid("Unsupported key."));
+                        break;
+                    };
+                    if let Some((name, args)) = (!taken && chord.split('+').any(|m| m == "cmd"))
+                        .then(|| chord_command(chord))
+                        .flatten()
+                    {
+                        let ran = target.settled(cx, |_, editor, window, cx| {
+                            editor.update(cx, |e, cx| {
+                                e.command(pm_shell::Command { name, args, token: None }, window, cx)
+                            });
+                            Ok(())
+                        });
+                        if let Err(e) = ran {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                    cx.background_executor().timer(EVENT_PACING).await;
+                    continue;
                 }
                 // Each event lands on a fresh frame's hitboxes and listeners
                 // (a press installs its pointer capture while drawing).
@@ -1242,8 +1318,14 @@ async fn handle(
                     match step {
                         Step::Event(event) => {
                             match &event {
-                                PlatformInput::MouseDown(e) => pressed = Some(e.position),
-                                PlatformInput::MouseUp(_) => pressed = None,
+                                PlatformInput::MouseDown(e) => {
+                                    pressed = Some(e.position);
+                                    pm_shell::set_synthetic_button_held(true);
+                                }
+                                PlatformInput::MouseUp(_) => {
+                                    pressed = None;
+                                    pm_shell::set_synthetic_button_held(false);
+                                }
                                 PlatformInput::MouseMove(e) if pressed.is_some() => {
                                     pressed = Some(e.position)
                                 }
@@ -1272,9 +1354,25 @@ async fn handle(
                             window.dispatch_event(event, cx);
                             crate::session::DISPATCHING.set(None);
                         }
+                        Step::Press(_) | Step::Type(_) => {}
                         Step::Key(keystroke) => {
                             gpui_macos::feel::note_now("key");
-                            window.dispatch_keystroke(keystroke, cx);
+                            // A Command chord is the menu bar's key equivalent
+                            // on a real keyboard, which a keystroke sent to the
+                            // window never reaches: run what the person's keys
+                            // give it, as the menu does.
+                            let menu = keystroke
+                                .modifiers
+                                .platform
+                                .then(|| menu_chord_command(&keystroke))
+                                .flatten();
+                            if let Some((name, args)) = menu {
+                                editor.update(cx, |e, cx| {
+                                    e.command(pm_shell::Command { name, args, token: None }, window, cx)
+                                });
+                            } else {
+                                window.dispatch_keystroke(keystroke, cx);
+                            }
                         }
                     }
                     Ok(())
@@ -1300,6 +1398,7 @@ async fn handle(
                     Ok(())
                 });
             }
+            pm_shell::set_synthetic_button_held(false);
             outcome?;
             menus.handled(call, &target, &panel, cx).await?;
             until(call, &target, cx, ACTION, |c, _, cx| {
@@ -1419,7 +1518,9 @@ fn check_points(
     if c.read(cx).host.borrow().window.attachedSheet().is_some() {
         return Err(covered());
     }
-    let typing = matches!(args["action"].as_str(), Some("type" | "press"));
+    // Typing needs a field; a key press goes where a person's would (the
+    // panel's keys, then the window's keymap).
+    let typing = args["action"].as_str() == Some("type");
     for point in points {
         let under = view.and_then(|v| v.read(cx).agent_target(*point));
         if under.as_ref().is_some_and(|t| t.protected) {
@@ -2448,7 +2549,7 @@ fn fit(rgba: Vec<u8>, w: u32, h: u32, max: u32) -> (Vec<u8>, u32, u32) {
 /// `preparePanelInput`), in window points.
 fn input_points(args: &Value, rect: layout::Rect) -> Result<Vec<Point<Pixels>>> {
     let action = args["action"].as_str().unwrap_or_default();
-    if !["click", "drag", "scroll", "press", "type"].contains(&action) {
+    if !["click", "doubleClick", "drag", "scroll", "press", "type"].contains(&action) {
         return Err(Error::invalid("Unsupported computer-use action."));
     }
     let points = args["points"].as_array().cloned().unwrap_or_default();
@@ -2500,8 +2601,12 @@ fn input_points(args: &Value, rect: layout::Rect) -> Result<Vec<Point<Pixels>>> 
     }
     Ok(out)
 }
-fn key_name(key: &str) -> Option<&'static str> {
-    Some(match key {
+/// The keystroke `press` sends: a named key ("Enter", "ArrowLeft") or a
+/// chord as the keymap writes it ("j", "shift+backspace", "cmd+b", "f9",
+/// "space"), so a run can work the person's keys. Chords that quit, close or
+/// hide the app are refused.
+fn key_name(key: &str) -> Option<String> {
+    let named = match key {
         "Enter" => "enter",
         "Escape" => "escape",
         "Tab" => "tab",
@@ -2511,12 +2616,74 @@ fn key_name(key: &str) -> Option<&'static str> {
         "ArrowDown" => "down",
         "ArrowLeft" => "left",
         "ArrowRight" => "right",
-        _ => return None,
-    })
+        "Space" => "space",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    let chord = key.trim().to_ascii_lowercase();
+    let (mods, last) = match chord.strip_suffix("++") {
+        Some(head) => (head, "+"),
+        None => chord.rsplit_once('+').unwrap_or(("", chord.as_str())),
+    };
+    let mods: Vec<&str> = mods.split('+').filter(|m| !m.is_empty()).collect();
+    if !mods
+        .iter()
+        .all(|m| ["cmd", "shift", "alt", "ctrl", "fn"].contains(m))
+    {
+        return None;
+    }
+    let base = match last {
+        "enter" | "escape" | "tab" | "backspace" | "delete" | "up" | "down" | "left"
+        | "right" | "space" | "home" | "end" | "pageup" | "pagedown" => true,
+        f if f.len() >= 2
+            && f.starts_with('f')
+            && f[1..].parse::<u8>().is_ok_and(|n| (1..=20).contains(&n)) =>
+        {
+            true
+        }
+        c => c.chars().count() == 1 && !c.chars().all(char::is_whitespace),
+    };
+    let quits = mods.contains(&"cmd")
+        && ["q", "w", "h", "m"].contains(&last)
+        && !mods.contains(&"ctrl");
+    (base && !quits).then_some(chord)
 }
 enum Step {
     Event(PlatformInput),
     Key(Keystroke),
+    /// A key pressed as the person presses one (`press`): a chord.
+    Press(String),
+    /// Text typed as the person types it (`type`), into what has focus.
+    Type(String),
+}
+/// The command `chord` runs in the person's keymap, if any.
+fn chord_command(chord: &str) -> Option<(String, Vec<Value>)> {
+    let chord = pm_shell::keymap::normalize(chord)?;
+    pm_shell::keymap::current()
+        .into_iter()
+        .filter(|b| b.chord == chord)
+        .max_by_key(|b| b.priority)
+        .map(|b| (b.command, b.args))
+}
+/// The command a Command chord runs in the person's keymap, if any.
+fn menu_chord_command(keystroke: &Keystroke) -> Option<(String, Vec<Value>)> {
+    let m = keystroke.modifiers;
+    let mut text = String::new();
+    for (on, name) in [(m.platform, "cmd"), (m.control, "ctrl"), (m.alt, "alt"), (m.shift, "shift")] {
+        if on {
+            text.push_str(name);
+            text.push('+');
+        }
+    }
+    text.push_str(&keystroke.key);
+    let chord = pm_shell::keymap::normalize(&text)?;
+    pm_shell::keymap::current()
+        .into_iter()
+        .filter(|b| b.chord == chord)
+        .max_by_key(|b| b.priority)
+        .map(|b| (b.command, b.args))
 }
 /// Real input through the window's own event path (hit testing, focus,
 /// gestures), paced like a person's pointer and keyboard.
@@ -2596,21 +2763,29 @@ fn input_steps(args: &Value, points: &[Point<Pixels>]) -> Vec<Step> {
         modifiers,
         click_count: 1,
     })));
+    // A double-click is a second press and release, counted as the second.
+    if args["action"] == "doubleClick" {
+        steps.push(Step::Event(PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: last,
+            modifiers,
+            click_count: 2,
+            first_mouse: false,
+        })));
+        steps.push(Step::Event(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: last,
+            modifiers,
+            click_count: 2,
+        })));
+    }
     if args["action"] == "type" {
-        for ch in args["text"].as_str().unwrap_or_default().chars() {
-            let text = ch.to_string();
-            steps.push(Step::Key(Keystroke {
-                modifiers,
-                key: text.clone(),
-                key_char: Some(text),
-            }));
-        }
+        steps.push(Step::Type(args["text"].as_str().unwrap_or_default().to_owned()));
     }
     if args["action"] == "press"
         && let Some(key) = key_name(args["key"].as_str().unwrap_or_default())
-        && let Ok(keystroke) = Keystroke::parse(key)
     {
-        steps.push(Step::Key(keystroke));
+        steps.push(Step::Press(key));
     }
     steps
 }
@@ -2650,11 +2825,20 @@ mod tests {
             one.unwrap_err().message,
             "A drag requires at least two points."
         );
-        let key = input_points(
-            &json!({"action":"press","key":"F13","points":[{"x":1,"y":1}]}),
-            rect(),
-        );
-        assert_eq!(key.unwrap_err().message, "Unsupported key.");
+        for refused in ["cmd+q", "cmd+w", "hyper+x", "f21", ""] {
+            let key = input_points(
+                &json!({"action":"press","key":refused,"points":[{"x":1,"y":1}]}),
+                rect(),
+            );
+            assert_eq!(key.unwrap_err().message, "Unsupported key.", "{refused}");
+        }
+        for chord in ["j", "shift+backspace", "cmd+b", "F9", "cmd+=", "Space", "ArrowLeft", "cmd++"] {
+            let points = input_points(
+                &json!({"action":"press","key":chord,"points":[{"x":1,"y":1}]}),
+                rect(),
+            );
+            assert!(points.is_ok(), "{chord}");
+        }
         let scroll = input_points(
             &json!({"action":"scroll","deltaY":2500,"points":[{"x":1,"y":1}]}),
             rect(),
@@ -2670,8 +2854,8 @@ mod tests {
         assert!(matches!(steps[0], Step::Event(PlatformInput::MouseMove(_))));
         assert!(matches!(steps[1], Step::Event(PlatformInput::MouseDown(_))));
         assert!(matches!(steps[2], Step::Event(PlatformInput::MouseUp(_))));
-        assert!(matches!(&steps[3], Step::Key(k) if k.key_char.as_deref() == Some("a")));
-        assert_eq!(steps.len(), 5);
+        assert!(matches!(&steps[3], Step::Type(t) if t == "ab"));
+        assert_eq!(steps.len(), 4);
     }
     #[test]
     fn wide_captures_shrink_to_the_limit() {
@@ -3072,7 +3256,10 @@ fn dispatch_control_sync(
         | "chrome.statusBar.get"
         | "chrome.statusBar.set"
         | "chrome.timeline.get"
-        | "chrome.timeline.set" => dispatch_chrome_control(windows, c, editor, op, args, cx),
+        | "chrome.timeline.set"
+        | "chrome.strings.get"
+        | "chrome.strings.set"
+        | "chrome.strings.clear" => dispatch_chrome_control(windows, c, editor, op, args, cx),
         "keymap.get"
         | "keymap.presets"
         | "keymap.setPreset"
@@ -3536,7 +3723,10 @@ fn dispatch_layout_control(
                     .layout
                     .set_active_tab(&panel)
                     .map_err(|e| Error::invalid(e.to_string()))?;
-            } else if pm_shell::layout::PANELS.contains(&panel.as_str()) {
+            } else if pm_shell::layout::PANELS.contains(&panel.as_str())
+                || plane.layout.closed.contains_key(&panel) && panels.contains(&panel)
+            {
+                // A pane hidden from this workspace goes back where it was.
                 plane
                     .layout
                     .show_panel(&panel, &panels)
@@ -4148,6 +4338,41 @@ fn dispatch_chrome_control(
                 })
                 .map_err(Error::invalid)?;
             sync_editor_to_controller(c, editor, cx);
+            Ok(out)
+        }
+        "chrome.strings.get" => Ok(json!(editor.read(cx).chrome.strings)),
+        "chrome.strings.set" | "chrome.strings.clear" => {
+            let next: std::collections::BTreeMap<String, String> = if op == "chrome.strings.clear" {
+                Default::default()
+            } else {
+                let map = args.get("strings").unwrap_or(args);
+                let map = map.as_object().ok_or_else(|| Error::invalid("strings is { word: replacement }"))?;
+                let mut next = editor.read(cx).chrome.strings.clone();
+                for (from, to) in map {
+                    match to {
+                        Value::Null => {
+                            next.remove(from);
+                        }
+                        Value::String(to) if from.len() <= 200 && to.len() <= 200 => {
+                            next.insert(from.clone(), to.clone());
+                        }
+                        _ => return Err(Error::invalid("Each rename is a word or phrase to a word or phrase (null removes it)")),
+                    }
+                }
+                if next.len() > 2000 {
+                    return Err(Error::invalid("At most 2000 renames"));
+                }
+                next
+            };
+            let out = editor.update(cx, |e, cx| {
+                e.chrome.strings = next;
+                e.save();
+                cx.notify();
+                json!(e.chrome.strings)
+            });
+            sync_editor_to_controller(c, editor, cx);
+            // Every view redraws with the words.
+            cx.refresh_windows();
             Ok(out)
         }
         "chrome.panelHeaders.get" => Ok(json!(editor.read(cx).chrome.panel_headers)),

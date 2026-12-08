@@ -116,6 +116,13 @@ impl Controller {
             cx.defer(move |cx| timeline.update(cx, |t, cx| t.skimming_changed(cx)));
         }
         crate::viewer2::update_skim_checks(self.skimming.on, self.skimming.audio);
+        // Extensions' timelines follow the same choice (`viewer.skimming`).
+        if let Some(runtime) = &self.builtins.runtime {
+            runtime.emit_event(
+                "skimming",
+                &serde_json::json!({ "skimming": self.skimming.on, "audioSkimming": self.skimming.audio }),
+            );
+        }
         cx.notify();
     }
 }

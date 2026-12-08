@@ -109,6 +109,11 @@ pub struct Limits {
     pub external_bytes: usize,
     pub max_source_bytes: usize,
     pub max_host_ops: usize,
+    /// Synchronous engine calls one task may make (an extension's
+    /// `activate` registering its keys, menus and toolbar). Apart from
+    /// `max_host_ops`, which bounds what is held at once (timers, requests in
+    /// flight): a long registration is no runaway.
+    pub max_engine_calls: usize,
     pub max_op_bytes: usize,
     pub max_ops: usize,
     pub max_response_bytes: usize,
@@ -132,6 +137,7 @@ impl Default for Limits {
             external_bytes: 32 * 1024 * 1024,
             max_source_bytes: 8 * 1024 * 1024,
             max_host_ops: 64,
+            max_engine_calls: 4096,
             max_op_bytes: 1024 * 1024,
             max_ops: 4096,
             max_response_bytes: 8 * 1024 * 1024,

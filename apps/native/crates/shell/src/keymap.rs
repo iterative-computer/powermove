@@ -592,6 +592,21 @@ mod tests {
             (j[0].command.as_str(), j[0].priority),
             ("shuttleBackward", 90)
         );
+        // Final Cut's B is the Blade; it and Resolve zoom the timeline on
+        // Command-= and Command-minus.
+        let final_cut = effective(&Keymap {
+            preset: "final-cut-pro".into(),
+            bindings: vec![],
+        });
+        assert_eq!(keys(&final_cut, "timeline.tool:split", json!([])), ["b"]);
+        for id in ["final-cut-pro", "davinci-resolve"] {
+            let table = effective(&Keymap {
+                preset: id.into(),
+                bindings: vec![],
+            });
+            assert_eq!(keys(&table, "timeline.zoomIn", json!([]))[0], "cmd+=", "{id}");
+            assert_eq!(keys(&table, "timeline.zoomOut", json!([]))[0], "cmd+-", "{id}");
+        }
         // The palette keeps Command-K in every preset.
         assert!(
             premiere

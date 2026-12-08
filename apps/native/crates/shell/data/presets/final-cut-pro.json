@@ -303,6 +303,27 @@
    "keys": [
     "e"
    ]
+  },
+  {
+   "command": "timeline.tool:split",
+   "args": [],
+   "keys": [
+    "b"
+   ]
+  },
+  {
+   "command": "timeline.zoomIn",
+   "args": [],
+   "keys": [
+    "cmd+="
+   ]
+  },
+  {
+   "command": "timeline.zoomOut",
+   "args": [],
+   "keys": [
+    "cmd+-"
+   ]
   }
  ]
 }

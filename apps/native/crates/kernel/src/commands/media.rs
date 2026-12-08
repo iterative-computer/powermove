@@ -48,6 +48,10 @@ pub enum MediaCommand {
     RemoveAsset { asset_id: String },
     /// Rename an asset. Label "Rename Media".
     RenameAsset { asset_id: String, name: String },
+    /// A mod's own data on a media asset (`ext.<mod id>`: ratings,
+    /// keywords, favourites), as on a layer: each namespace replaced whole,
+    /// `null` removes it; Powermove reads none of it. Label "Change Media".
+    SetExt { asset_id: String, ext: Value },
     /// Set or clear an asset's Interpret Footage overrides (`interpret`).
     /// Label "Interpret Footage".
     SetInterpretation {
@@ -70,6 +74,7 @@ impl MediaCommand {
             MediaCommand::AddCopy { .. } => "Paste",
             MediaCommand::RemoveAsset { .. } => "Remove Media",
             MediaCommand::RenameAsset { .. } => "Rename Media",
+            MediaCommand::SetExt { .. } => "Change Media",
             MediaCommand::SetInterpretation { .. } => "Interpret Footage",
             MediaCommand::SetAssetFolder { .. } => "Move to Folder",
         }
@@ -118,6 +123,34 @@ impl MediaCommand {
                 cx.set(vec!["assets".into(), asset_id.as_str().into()], entry)
             }
             MediaCommand::RemoveAsset { asset_id } => remove_asset(cx, asset_id),
+            MediaCommand::SetExt { asset_id, ext } => {
+                let asset = vec!["assets".into(), asset_id.as_str().into()];
+                if cx.lookup(&asset).is_none() {
+                    return Err(CommandError::Invalid("Media not found".into()));
+                }
+                let Value::Object(spaces) = ext else {
+                    return Err(CommandError::Invalid("ext is an object of mod namespaces".into()));
+                };
+                let mut root = asset.clone();
+                root.push("ext".into());
+                for (space, value) in spaces.iter() {
+                    let name = space.to_string_lossy();
+                    if name.is_empty() || name.len() > 64 {
+                        return Err(CommandError::Invalid("An ext namespace is a mod id".into()));
+                    }
+                    let mut path = root.clone();
+                    path.push(name.as_str().into());
+                    if value.is_null() {
+                        cx.remove(path)?;
+                    } else {
+                        if cx.lookup(&root).is_none() {
+                            cx.set(root.clone(), Value::Object(Default::default()))?;
+                        }
+                        cx.set(path, value.clone())?;
+                    }
+                }
+                Ok(())
+            }
             MediaCommand::RenameAsset { asset_id, name } => {
                 let path = vec!["assets".into(), asset_id.as_str().into(), "name".into()];
                 if cx.lookup(&path[..2]).is_none() {

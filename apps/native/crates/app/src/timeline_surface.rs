@@ -1199,6 +1199,7 @@ impl TimelineSurface {
         sources: BTreeMap<String, PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        crate::waveforms::set_sources(&sources);
         if *self.sources != sources {
             self.sources = Arc::new(sources);
             self.rebuild_presentation(cx);
@@ -3865,7 +3866,13 @@ impl TimelineSurface {
                     };
                     if tool == EditTool::Roll || mods.alt {
                         Spec::Roll(edge)
-                    } else if tool == EditTool::Ripple || tracks && mods.control {
+                    } else if tool == EditTool::Ripple
+                        || tracks && mods.control
+                        // A storyline clip's edge ripples on a magnetic
+                        // timeline (Final Cut): no gap opens, nothing is
+                        // overwritten.
+                        || tracks && self.model.chrome.magnetic && self.model.on_storyline(&layer)
+                    {
                         Spec::Ripple(edge)
                     } else {
                         Spec::Trim(edge)

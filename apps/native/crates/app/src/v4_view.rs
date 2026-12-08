@@ -564,6 +564,12 @@ pub struct SurfaceView {
     /// Counts demand changes, so only the last one's settle draws again.
     demand_changes: u64,
     anchors: Rc<RefCell<HashMap<Id, Bounds<Pixels>>>>,
+    /// The last size each `onResize` canvas was told of.
+    sizes: Rc<RefCell<HashMap<Id, (f32, f32)>>>,
+    /// Frames still to draw after a new tree: its native controls take their
+    /// places and focus from a paint after the one that laid them out, and
+    /// an idle window draws no other.
+    settle: u8,
     truncated: Rc<RefCell<HashMap<Id, bool>>>,
     /// The height a sheet's body wants, measured as it is laid out.
     sheet_fit: Rc<std::cell::Cell<f32>>,
@@ -841,6 +847,8 @@ impl SurfaceView {
             origin: Rc::new(Cell::new(Point::default())),
             demand_changes: 0,
             anchors: Default::default(),
+            sizes: Default::default(),
+            settle: 0,
             truncated: Default::default(),
             sheet_fit: Default::default(),
             follow: Default::default(),
@@ -1435,10 +1443,14 @@ impl SurfaceView {
             gpui_macos::feel::note_now("panel.install");
         }
         self.parked = None;
+        self.settle = 3;
         self.shown = compiled.ticket;
         if self.publication.generation != compiled.publication.generation {
             // Another realm's tree: its node ids are not the last frame's.
             self.painted_groups.borrow_mut().clear();
+            // Its canvases are told their size afresh (`onResize`): the new
+            // script has heard nothing yet, though the bounds are the same.
+            self.sizes.borrow_mut().clear();
             self.wheel_finish(false, cx);
             self.restart(cx);
         }
@@ -3334,9 +3346,33 @@ impl SurfaceView {
         &mut self,
         id: Id,
         event: &'static str,
-        detail: EventDetail,
+        mut detail: EventDetail,
         cx: &mut Context<Self>,
     ) {
+        // On a drawn canvas: where in it, in its own points. A hover move's
+        // `{ u, v }` keeps them: without them a skimming canvas read 0 (its
+        // start) on every move, and held the viewer there.
+        if self.prepared.node(id).is_some_and(|n| n.draw.is_some())
+            && let (Some(b), Some(x), Some(y)) =
+                (self.anchors.borrow().get(&id).copied(), detail.x, detail.y)
+        {
+            let origin = self.origin.get();
+            let mut value = match detail.value.take() {
+                Some(serde_json::Value::Object(o)) => o,
+                Some(other) => {
+                    detail.value = Some(other);
+                    serde_json::Map::new()
+                }
+                None => serde_json::Map::new(),
+            };
+            if detail.value.is_none() {
+                value.insert("x".into(), (x + f32::from(origin.x - b.origin.x) as f64).into());
+                value.insert("y".into(), (y + f32::from(origin.y - b.origin.y) as f64).into());
+                value.insert("width".into(), (f32::from(b.size.width) as f64).into());
+                value.insert("height".into(), (f32::from(b.size.height) as f64).into());
+                detail.value = Some(serde_json::Value::Object(value));
+            }
+        }
         #[cfg(test)]
         self.log.push((id, event.into(), detail.clone()));
         let p = &self.publication;
@@ -6207,6 +6243,43 @@ impl SurfaceView {
             children.push(div().flex_none().h(px(after as f32)).into_any_element());
         }
         children.extend(self.cull.record(id));
+        // An extension's own drawing (`<canvas ops>`), with its bounds kept
+        // so its pointer events say where in it they land; `onResize` hears
+        // of each new size.
+        if let Some(ops) = &node.draw {
+            let anchors = self.anchors.clone();
+            let resized = node.events.resize.then(|| (cx.entity().downgrade(), self.sizes.clone()));
+            children.push(
+                canvas(
+                    move |bounds, _, cx| {
+                        anchors.borrow_mut().insert(id, bounds);
+                        if let Some((view, sizes)) = &resized {
+                            let size = (f32::from(bounds.size.width).round(), f32::from(bounds.size.height).round());
+                            if sizes.borrow_mut().insert(id, size) != Some(size) {
+                                let view = view.clone();
+                                cx.defer(move |cx| {
+                                    let _ = view.update(cx, |v, cx| {
+                                        let detail = EventDetail {
+                                            value: Some(serde_json::json!({ "width": size.0, "height": size.1 })),
+                                            ..Default::default()
+                                        };
+                                        v.send(id, "resize", detail, cx);
+                                    });
+                                });
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element(),
+            );
+            children.push(crate::v4_draw::element(
+                ops,
+                &SharedString::from(pm_design::MONO_FONT),
+            ));
+        }
         if let Some(surface) = &node.native
             && let Some(view) = self.natives.views.borrow().get(surface.as_ref())
         {
@@ -6737,6 +6810,55 @@ impl SurfaceView {
                     v.end_drag(cx);
                 }));
         }
+        // Items dragged from any panel (`data-pm-drop="items"`): moves over
+        // it are `dragover` and the release is `drop`, each saying where in
+        // it (`x`, `y`, its own points), what (`item`, `label`) and from
+        // which panel.
+        if events.item_drop {
+            let target = rgb(self.table.tokens.colors.selected_fill);
+            let anchors = self.anchors.clone();
+            let detail_of = move |drag: &PanelDrag, at: Point<Pixels>, bounds: Option<Bounds<Pixels>>| {
+                let (x, y) = bounds.map_or((0., 0.), |b| {
+                    (f32::from(at.x - b.origin.x) as f64, f32::from(at.y - b.origin.y) as f64)
+                });
+                EventDetail {
+                    value: Some(serde_json::json!({
+                        "x": x, "y": y,
+                        "item": drag.item.as_ref().map(|s| s.to_string()),
+                        "label": drag.label.to_string(),
+                        "panel": drag.panel,
+                    })),
+                    ..Default::default()
+                }
+            };
+            let over = detail_of.clone();
+            element = element
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_drag_over::<PanelDrag>(move |style, _, _, _| style.bg(target))
+                .on_drag_move(cx.listener(move |v, event: &DragMoveEvent<PanelDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let detail = over(event.drag(cx), event.event.position, Some(event.bounds));
+                    v.send(id, "dragover", detail, cx);
+                }))
+                .on_drop(cx.listener(move |v, drag: &PanelDrag, window, cx| {
+                    cx.stop_propagation();
+                    let bounds = v.anchors.borrow().get(&id).copied();
+                    let detail = detail_of(drag, window.mouse_position(), bounds);
+                    v.send(id, "drop", detail, cx);
+                    v.end_drag(cx);
+                }));
+        }
         // A panel item lifts after the drag threshold: the panel learns of
         // it (`dragstart`), and the timeline, the viewer and the panel's own
         // targets take it.
@@ -6936,7 +7058,7 @@ impl SurfaceView {
         }
         let group = node.hover_group;
         if wash || events.hover || group {
-            element = element.on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
+            element = element.on_hover(cx.listener(move |v, hovered: &bool, window, cx| {
                 // The pointer crossed a group: draw again, which finds the
                 // groups under it (`hovered_groups`).
                 if group {
@@ -6954,7 +7076,11 @@ impl SurfaceView {
                     } else {
                         "pointerleave"
                     };
-                    v.pointer(id, event, EventDetail::default(), cx);
+                    // Where the pointer came in or left, as a browser's
+                    // mouseenter says (a skimming canvas starts there).
+                    let detail =
+                        v.detail(window.mouse_position(), None, 0, 0, window.modifiers());
+                    v.pointer(id, event, detail, cx);
                 }
             }));
         }
@@ -7825,6 +7951,10 @@ fn ink_of(color: Hsla) -> u32 {
 
 impl Render for SurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settle > 0 {
+            self.settle -= 1;
+            window.request_animation_frame();
+        }
         // Split pills set their parts' ink again as they are built.
         self.pill_ink.borrow_mut().clear();
         let painted = std::mem::take(&mut *self.painted_groups.borrow_mut());
@@ -8853,7 +8983,9 @@ mod tests {
 /// Whether the left button is down as the hardware has it (macOS); tests
 /// have no hardware button and follow their events alone.
 fn button_held() -> bool {
-    if cfg!(test) {
+    // Input `computer_use_panel` sends through the window (a review's or an
+    // agent's drag) holds no real button: its events say what is held.
+    if cfg!(test) || crate::session::DISPATCHING.get().is_some() {
         true
     } else {
         pm_shell::left_button_held()
