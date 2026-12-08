@@ -278,7 +278,9 @@ impl NewProjectForm {
         if self.linked == Some(true) {
             ("link", LINK_AX, "Unlock Aspect Ratio")
         } else {
-            ("link.slash", LINK_AX, "Lock Aspect Ratio")
+            // SF Symbols has no `link.slash`: an unlocked link is the same
+            // chain, drawn faint (`show_link`).
+            ("link", LINK_AX, "Lock Aspect Ratio")
         }
     }
     /// Native width/height notifications call this for the edited dimension.

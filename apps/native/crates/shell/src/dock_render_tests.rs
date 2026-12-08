@@ -8,10 +8,21 @@ use std::{cell::Cell, sync::Arc};
 const PANELS: [&str; 5] = ["ext.logos", "fxbrowser", "easing", "ext.pixel", "ext.notes"];
 type Probe = (String, Bounds<Pixels>, Bounds<Pixels>);
 
-struct DockFixture(Rc<RefCell<Vec<Probe>>>, bool);
+struct DockFixture(Rc<RefCell<Vec<Probe>>>, bool, RefCell<crate::integration::HeaderPlans>);
 
 impl crate::integration::Integration for DockFixture {
     fn observe(&self, _: &mut Context<Editor>) {}
+    fn panel_header_plans(&self, _: &App) -> crate::integration::HeaderPlans {
+        self.2.borrow().clone()
+    }
+    fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, _: &mut App) {
+        *self.2.borrow_mut() = facts.iter().map(|region| {
+            let tabs: Vec<_> = region["tabs"].as_array().unwrap().iter().map(|tab| {
+                (tab["id"].as_str().unwrap().to_owned(), tab["title"].as_str().unwrap().to_owned())
+            }).collect();
+            (region["key"].as_str().unwrap().to_owned(), (tabs.clone(), tabs))
+        }).collect();
+    }
     fn command(&self, _: &Command, _: &mut Window, _: &mut App) -> bool {
         false
     }
@@ -136,7 +147,7 @@ fn solo_scopes_header_shows_the_shell_title_and_custom_controls(cx: &mut gpui::T
     let (view, cx) = cx.add_window_view(|_, cx| {
         let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
         let mut editor = Editor::new(tokens, None, cx);
-        editor.integration = Some(Rc::new(DockFixture(recorded, true)));
+        editor.integration = Some(Rc::new(DockFixture(recorded, true, RefCell::default())));
         let right = editor
             .layout
             .docks
@@ -152,9 +163,12 @@ fn solo_scopes_header_shows_the_shell_title_and_custom_controls(cx: &mut gpui::T
         editor
     });
     cx.run_until_parked();
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
     view.read_with(cx, |editor, _| {
         let (dock, group, _) = editor.layout.find("scopes").unwrap();
         assert_eq!(editor.rendered_tab_labels[&(dock, group)].len(), 1);
+        assert!(editor.painted_header_tabs.borrow().contains_key(&(dock, group)));
     });
     assert!(probes.borrow().iter().any(|(label, _, _)| label == "Waveform"));
 }
@@ -175,7 +189,7 @@ fn assert_tabbed_header_fits(cx: &mut gpui::TestAppContext, active: usize, id: &
     let (view, cx) = cx.add_window_view(|_, cx| {
         let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
         let mut editor = Editor::new(tokens, None, cx);
-        editor.integration = Some(Rc::new(DockFixture(recorded, true)));
+        editor.integration = Some(Rc::new(DockFixture(recorded, true, RefCell::default())));
         editor.layout.close_panel("assets").unwrap();
         let right = editor
             .layout
@@ -193,7 +207,13 @@ fn assert_tabbed_header_fits(cx: &mut gpui::TestAppContext, active: usize, id: &
         editor
     });
     cx.run_until_parked();
-    let panel = view.read_with(cx, |editor, _| editor.panel_rect(id).unwrap());
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let panel = view.read_with(cx, |editor, _| {
+        let (dock, group, _) = editor.layout.find(id).unwrap();
+        assert!(editor.painted_header_tabs.borrow().contains_key(&(dock, group)));
+        editor.panel_rect(id).unwrap()
+    });
     assert!(panel.w <= 250.);
     let frames = probes.borrow();
     for &label in labels {
@@ -233,7 +253,7 @@ fn dock_render_follows_wheel_and_momentum() {
             .open_window(size(px(1000.), px(600.)), |_, cx| {
                 cx.new(|cx| {
                     let mut editor = Editor::new(tokens, None, cx);
-                    editor.integration = Some(Rc::new(DockFixture(probes.clone(), false)));
+                    editor.integration = Some(Rc::new(DockFixture(probes.clone(), false, RefCell::default())));
                     let right = editor
                         .layout
                         .docks
@@ -253,6 +273,8 @@ fn dock_render_follows_wheel_and_momentum() {
                 })
             })
             .unwrap();
+        cx.run_until_parked();
+        window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_until_parked();
         let start = window
             .update(&mut cx, |e, _, _| e.panel_rect("fxbrowser").unwrap())
@@ -293,6 +315,7 @@ fn dock_render_follows_wheel_and_momentum() {
             let image = cx.capture_screenshot(window.into()).unwrap();
             let rects = window
                 .update(&mut cx, |editor, _, _| {
+                    assert!(!editor.painted_header_tabs.borrow().is_empty());
                     PANELS.map(|id| {
                         (
                             id,

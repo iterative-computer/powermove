@@ -2,6 +2,8 @@ import { render, options, type ComponentChild, type VNode } from "preact";
 import { Host, EMPTY_STRING } from "./host";
 import {
   json,
+  validateJson,
+  cloneJson,
   type Ack,
   type EventPlan,
   type EventDetail,
@@ -31,7 +33,7 @@ options.vnode = (vnode: VNode) => {
     } else {
       if (key === "dangerouslySetInnerHTML")
         throw new TypeError("Native surfaces do not accept HTML");
-      if (value !== undefined) json(value);
+      if (value !== undefined) validateJson(value);
       // Prevent Preact's DOM property names/style/false-attribute rules from changing native data.
       const name = key === "value" || key.startsWith("pm:") ? key : `pm:${key}`;
       props[name] = value === "" ? EMPTY_STRING : value;
@@ -107,7 +109,8 @@ export class SurfaceRoot {
   readonly host = new Host();
   private revision = 0;
   private chain: Promise<unknown> = Promise.resolve();
-  private snapshot: SnapshotNode[] = [];
+  private snapshotNodes = new Map<number, SnapshotNode>();
+  private snapshotParents = new Map<number, number>();
   private inputs = new Map<number, InputObservation>();
   private captures = new Map<number, number>();
   private observationSequence = 0;
@@ -181,7 +184,22 @@ export class SurfaceRoot {
   }
   /** Accepted props are immutable; nodes projects the latest native input value. */
   inspect() {
-    const nodes = structuredClone(this.snapshot);
+    const acceptedNodes = [...this.snapshotNodes.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((n) => ({
+        id: n.id,
+        type: n.type,
+        children: [...n.children],
+        props: cloneJson(n.props),
+        text: n.text,
+      }));
+    const nodes = acceptedNodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      children: [...n.children],
+      props: cloneJson(n.props),
+      text: n.text,
+    }));
     for (const node of nodes) {
       const input = this.inputs.get(node.id);
       if (input) node.props.value = input.value;
@@ -190,7 +208,7 @@ export class SurfaceRoot {
       revision: this.revision,
       generation: this.generation,
       nodes,
-      acceptedNodes: structuredClone(this.snapshot),
+      acceptedNodes,
       inputs: Object.fromEntries(structuredClone([...this.inputs])),
       fenced: this.host.poisoned !== null,
       disposed: this.disposed,
@@ -202,7 +220,7 @@ export class SurfaceRoot {
     revision = this.revision,
   ) {
     this.check();
-    const node = this.snapshot.find((n) => n.id === id);
+    const node = this.snapshotNodes.get(id);
     if (
       revision !== this.revision ||
       !node ||
@@ -238,7 +256,7 @@ export class SurfaceRoot {
     if (
       !Number.isSafeInteger(pointer) ||
       pointer < 0 ||
-      !this.snapshot.some((n) => n.id === id)
+      !this.snapshotNodes.has(id)
     )
       throw new Error("Invalid pointer capture");
     this.captures.set(pointer, id);
@@ -264,12 +282,13 @@ export class SurfaceRoot {
         ? target
         : (this.captures.get(detail.pointerId) ?? target);
     const path: number[] = [];
-    let node = this.snapshot.find((n) => n.id === target);
-    if (!node) throw new Error("Missing surface drive target");
-    while (node) {
-      path.push(node.id);
-      const id: number = node.id;
-      node = this.snapshot.find((n) => n.children.includes(id));
+    let current: number | undefined = this.snapshotNodes.has(target)
+      ? target
+      : undefined;
+    if (current === undefined) throw new Error("Missing surface drive target");
+    while (current !== undefined) {
+      path.push(current);
+      current = this.snapshotParents.get(current);
     }
     const deliveries: EventPlan["deliveries"] = [];
     let preventDefault = false;
@@ -388,21 +407,18 @@ export class SurfaceRoot {
   /** The accepted revision that last changed each node or its children. */
   private changedAt = new Map<number, number>();
   private unchangedSince(id: number, revision: number) {
-    const nodes = new Map(this.snapshot.map((n) => [n.id, n]));
     const pending = [id];
     while (pending.length) {
       const next = pending.pop()!;
-      const node = nodes.get(next);
+      const node = this.snapshotNodes.get(next);
       if (!node || (this.changedAt.get(next) ?? 0) > revision) return false;
       pending.push(...node.children);
     }
     return true;
   }
   private accept(ops: import("./protocol").Op[]) {
-    const nodes = new Map(this.snapshot.map((n) => [n.id, n]));
-    const parents = new Map<number, number>();
-    for (const node of nodes.values())
-      for (const child of node.children) parents.set(child, node.id);
+    const nodes = this.snapshotNodes;
+    const parents = this.snapshotParents;
     const touch = (id: number | undefined) => {
       if (id !== undefined) this.changedAt.set(id, this.revision);
     };
@@ -440,6 +456,8 @@ export class SurfaceRoot {
         const remove = (id: number) => {
           for (const child of nodes.get(id)?.children ?? []) remove(child);
           nodes.delete(id);
+          parents.delete(id);
+          this.changedAt.delete(id);
           this.inputs.delete(id);
           this.acceptedListeners.delete(id);
           for (const [pointer, target] of this.captures)
@@ -449,13 +467,16 @@ export class SurfaceRoot {
         if (parent) parent.children.splice(parent.children.indexOf(op.id), 1);
         remove(op.id);
       } else if (op.op === "setText") nodes.get(op.id)!.text = op.text;
-      else if (op.op === "setListeners")
-        this.acceptedListeners.set(op.id, structuredClone(op.flags));
-      else {
+      else if (op.op === "setListeners") {
+        const copied: Record<string, import("./protocol").ListenerFlags> = {};
+        for (const [k, v] of Object.entries(op.flags))
+          copied[k] = { ...v, keys: [...v.keys] };
+        this.acceptedListeners.set(op.id, copied);
+      } else {
         const node = nodes.get(op.id)!;
         for (const [key, value] of Object.entries(op.patch)) {
           if (value === null) delete node.props[key];
-          else node.props[key] = structuredClone(value);
+          else node.props[key] = cloneJson(value);
           if (key === "value") {
             const input = this.inputs.get(op.id);
             if (input && value !== input.value) {
@@ -465,9 +486,6 @@ export class SurfaceRoot {
         }
       }
     }
-    this.snapshot = [...nodes.values()].sort((a, b) => a.id - b.id);
-    for (const id of this.changedAt.keys())
-      if (!nodes.has(id)) this.changedAt.delete(id);
   }
   dispose(): Promise<void> {
     if (this.disposal) return this.disposal;

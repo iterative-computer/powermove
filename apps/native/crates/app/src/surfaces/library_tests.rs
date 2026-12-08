@@ -130,7 +130,7 @@ fn all_empty_states_use_v1_home_copy() {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here until you restore or permanently delete them."
+                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
                     .into(),
             action: None
         }
@@ -660,7 +660,7 @@ fn real_kernel_creates_renames_duplicates_and_focuses_existing_session() {
 }
 
 #[test]
-fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
+fn real_kernel_trash_restore_keeps_document_bytes_and_delete_forever_keeps_the_slot() {
     let (_dir, actor, mut service) = service();
     let session = create_real(&mut service);
     assert!(matches!(
@@ -678,20 +678,43 @@ fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
         .join("store")
         .join(format!("project.{}.json", session.project));
     let bytes = std::fs::read(&slot).unwrap();
+    let (poster_file, poster_stamp) = crate::poster::files(
+        &service.profile.join("caches").join("thumbnails"),
+        &session.project,
+    );
+    let (last_file, last_stamp) = crate::poster::last_frame_files(&service.profile, &session.project);
+    std::fs::create_dir_all(poster_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(last_file.parent().unwrap()).unwrap();
+    std::fs::write(&poster_file, b"poster").unwrap();
+    std::fs::write(&poster_stamp, "1\n0\n0.1.0 (1) posters 4\nlayers").unwrap();
+    std::fs::write(&last_file, b"last").unwrap();
+    std::fs::write(&last_stamp, "1\n0\n0.1.0 (1) posters 4\nsaved").unwrap();
     service
         .execute(Command::Trash(session.project.clone()))
         .unwrap();
     assert!(service.snapshot().unwrap().rows[0].trashed);
-    assert!(matches!(
-        service.execute(Command::Archive(session.project.clone())),
-        Err(Failure::Unsupported(_))
-    ));
+    assert!(poster_file.exists(), "trashing keeps Home's cached poster");
+    assert!(poster_stamp.exists(), "trashing keeps Home's poster stamp");
+    assert!(last_file.exists(), "trashing keeps the project's last frame");
+    assert!(last_stamp.exists(), "trashing keeps the last-frame stamp");
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     assert!(service.snapshot().unwrap().rows[0].trashed);
+    assert!(poster_file.exists(), "listing Trash keeps cached posters");
     service
         .execute(Command::PutBack(session.project.clone()))
         .unwrap();
     assert!(!service.snapshot().unwrap().rows[0].trashed);
+    assert_eq!(std::fs::read(&slot).unwrap(), bytes);
+    // Delete Forever: the project leaves Home, and nothing is removed from
+    // disk (it is archived, not deleted).
+    service
+        .execute(Command::Trash(session.project.clone()))
+        .unwrap();
+    assert!(matches!(
+        service.execute(Command::Archive(session.project.clone())),
+        Ok(Outcome::Changed)
+    ));
+    assert!(service.snapshot().unwrap().rows.iter().all(|r| r.id != session.project));
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     actor.shutdown();
 }

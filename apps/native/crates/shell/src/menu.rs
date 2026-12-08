@@ -9,7 +9,13 @@ pub struct Equivalent {
     pub label: String,
 }
 pub fn equivalents() -> Vec<Equivalent> {
-    serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    equivalents_ref().to_vec()
+}
+fn equivalents_ref() -> &'static [Equivalent] {
+    static EQUIVALENTS: std::sync::OnceLock<Vec<Equivalent>> = std::sync::OnceLock::new();
+    EQUIVALENTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    })
 }
 /// A command whose key the menu bar itself matches (Save, Undo). A key the
 /// person records for it becomes the menu item's own (`menus`).
@@ -24,10 +30,10 @@ pub fn is_fixed(command: &str) -> bool {
 /// The key a menu-bar command has when the person has not changed it.
 pub fn equivalent_accelerator(command: &str) -> Option<String> {
     let command = if command == "closeProject" { "closeTab" } else { command };
-    equivalents()
-        .into_iter()
+    equivalents_ref()
+        .iter()
         .find(|e| e.command == command)
-        .map(|e| e.accelerator)
+        .map(|e| e.accelerator.clone())
 }
 #[derive(Clone, Debug)]
 pub struct Item {

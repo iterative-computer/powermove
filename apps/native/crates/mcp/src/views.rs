@@ -398,6 +398,7 @@ fn project_state_from_document(
     for (index, layer_node) in matching.iter().skip(offset).take(limit) {
         let l = node_json(Some(layer_node));
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
+        if let Some(label) = l.get("labelColor") { item["labelColor"] = label.clone(); }
         // Its transitions, so an agent can see what set_transition made
         // (type, dur, pairing); they were nowhere in the state (w188).
         for (edge, key) in [("in", "transitionIn"), ("out", "transitionOut")] {
@@ -651,6 +652,7 @@ pub(crate) fn timeline_from_snapshot(
             l["on"].clone()
         };
         let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, queries: &mut Option<pm_kernel::queries::QueryContext>| -> Result<f64> {
                 let channel = &l["d"][key];
@@ -737,6 +739,7 @@ pub fn timeline_data(
             l["on"].clone()
         };
         let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, mirror: &mut DocumentStore| -> Result<f64> {
                 let channel = &l["d"][key];

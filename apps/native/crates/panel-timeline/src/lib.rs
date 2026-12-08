@@ -153,6 +153,7 @@ pub struct TimelineChrome {
     /// (`chrome.timeline.beatGrid`).
     pub beats: Vec<u64>,
     pub downbeats: Vec<u64>,
+    pub label_color_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +206,7 @@ impl TimelineChrome {
             toolbar_density,
             columns,
             show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
+            label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
         }
     }
 }

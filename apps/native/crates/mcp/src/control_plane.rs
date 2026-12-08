@@ -140,7 +140,15 @@ pub struct TimelineChromeState {
     pub show_headers: bool,
     #[serde(default)]
     pub magnetic_style: bool,
+    #[serde(default)]
+    pub clip_colors: Option<BTreeMap<String, String>>,
+    #[serde(default = "default_clip_color_mode")]
+    pub clip_color_mode: String,
+    #[serde(default)]
+    pub timecode_size: Option<f64>,
 }
+
+fn default_clip_color_mode() -> String { "type".into() }
 
 fn default_true_bool() -> bool {
     true
@@ -205,6 +213,9 @@ impl TimelineChromeState {
         if let Some(b) = tl.magnetic_style {
             s.magnetic_style = b;
         }
+        s.clip_colors = tl.clip_colors.clone();
+        s.clip_color_mode = tl.clip_color_mode.clone().unwrap_or_else(default_clip_color_mode);
+        s.timecode_size = tl.timecode_size;
         s
     }
 }
@@ -229,6 +240,9 @@ impl Default for TimelineChromeState {
             show_column_headers: false,
             show_headers: true,
             magnetic_style: false,
+            clip_colors: None,
+            clip_color_mode: default_clip_color_mode(),
+            timecode_size: None,
         }
     }
 }
@@ -264,6 +278,8 @@ pub(crate) struct SessionControlPlane {
     pub timeline_chrome: TimelineChromeState,
     pub panel_replacements: BTreeMap<String, String>,
     pub sub_transactions: Vec<SubTransaction>,
+    interface_undo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
+    interface_redo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
 }
 
 impl Default for SessionControlPlane {
@@ -279,6 +295,8 @@ impl Default for SessionControlPlane {
             timeline_chrome: TimelineChromeState::default(),
             panel_replacements: BTreeMap::new(),
             sub_transactions: Vec::new(),
+            interface_undo: Vec::new(),
+            interface_redo: Vec::new(),
         }
     }
 }
@@ -353,6 +371,45 @@ impl McpSession {
         self.control_plane.restore_snapshot(snap)
     }
 
+    /// One history entry per completed script/tool, not per operation.
+    /// The live host owns the window's history; headless sessions keep their own.
+    pub(crate) fn record_interface_change(&mut self, before: UiControlSnapshot) -> Result<bool> {
+        let after = self.capture_ui_snapshot();
+        if before == after { return Ok(false); }
+        if let (Some(b), Some(a)) = (&before.host_snapshot, &after.host_snapshot) {
+            let project = self.active.as_ref().and_then(|s| s.project.clone());
+            let service = self.host.lock().map_err(|_| Error::unavailable("headless host stopped"))?.services.clone();
+            if let Some(service) = service
+                && let Some(result) = service.record_ui_history(project.as_deref(), b, a)
+            {
+                result?;
+                return Ok(true);
+            }
+        }
+        let cp = &mut self.control_plane;
+        cp.interface_redo.clear();
+        if cp.interface_undo.len() == 32 { cp.interface_undo.remove(0); }
+        cp.interface_undo.push((before, after));
+        Ok(true)
+    }
+
+    /// Headless history is separate from document history.
+    #[allow(dead_code)]
+    pub(crate) fn restore_interface_history(&mut self, redo: bool) -> Result<bool> {
+        let from = if redo { &self.control_plane.interface_redo } else { &self.control_plane.interface_undo };
+        let Some((before, after)) = from.last().cloned() else { return Ok(false); };
+        self.restore_ui_snapshot(if redo { &after } else { &before })?;
+        let cp = &mut self.control_plane;
+        if redo {
+            cp.interface_redo.pop();
+            cp.interface_undo.push((before, after));
+        } else {
+            cp.interface_undo.pop();
+            cp.interface_redo.push((before, after));
+        }
+        Ok(true)
+    }
+
     /// Executes a `script.control` call against `McpServices` (if present) or `self.control_plane`.
     pub(crate) fn script_control_call(&mut self, args: &Value) -> Result<Value> {
         let op = args["op"]
@@ -423,10 +480,17 @@ impl McpSession {
         if let Some(services) = service
             && let Some(res) = services.control_call(project.as_deref(), op, payload)
         {
+            if res.is_ok() && is_visible_ui_op(op) {
+                self.note_ui_change(op);
+            }
             return res;
         }
 
-        dispatch_local_control(&mut self.control_plane, op, payload)
+        let res = dispatch_local_control(&mut self.control_plane, op, payload);
+        if res.is_ok() && is_visible_ui_op(op) {
+            self.note_ui_change(op);
+        }
+        res
     }
 
     fn handle_change_op(&mut self, op: &str, args: &Value) -> Result<Value> {
@@ -829,6 +893,9 @@ fn dispatch_local_control(
     args: &Value,
 ) -> Result<Value> {
     match op {
+        "ui.tree" => Ok(crate::interface_tree::build(&cp.editor, crate::interface_tree::Facts {
+            sources: cp.panel_replacements.clone(), ..Default::default()
+        }, args)),
         "tools.get" => Ok(tool_get_value(cp)),
         "tools.set" => {
             let tool = req_str_any(args, &["tool", "id"])?;
@@ -1366,7 +1433,7 @@ fn dispatch_local_control(
         "chrome.timeline.set" => {
             let p = args.get("patch").unwrap_or(args);
             let mut tl = cp.editor.chrome.timeline.clone();
-            tl.apply_patch(p);
+            tl.apply_checked(p).map_err(Error::invalid)?;
             cp.editor.chrome.set_timeline(tl);
             cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
@@ -1484,7 +1551,11 @@ fn dispatch_local_control(
         }
 
         // --- TimelineUi ---
-        "timelineUi.get" => Ok(json!(cp.timeline_ui)),
+        "timelineUi.get" => {
+            cp.timeline_ui.columns = cp.editor.chrome.timeline.columns.clone()
+                .unwrap_or_else(|| TimelineUiState::default().columns);
+            Ok(json!(cp.timeline_ui))
+        },
         "timelineUi.set" => {
             let p = args.get("patch").unwrap_or(args);
             if let Some(n) = num_f(p, "pps") {
@@ -1524,11 +1595,15 @@ fn dispatch_local_control(
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
             }
-            if let Some(arr) = p.get("columns").and_then(Value::as_array) {
-                cp.timeline_ui.columns = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
+            // Columns are one setting: the timeline chrome's, which the
+            // timeline draws (pm.chrome.timeline.set({columns})).
+            if let Some(val) = p.get("columns") {
+                let cols = pm_shell::control_plane::timeline_columns(val).map_err(Error::invalid)?;
+                let mut tl = cp.editor.chrome.timeline.clone();
+                tl.columns = cols.clone();
+                cp.editor.chrome.set_timeline(tl);
+                cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
+                cp.timeline_ui.columns = cols.unwrap_or_else(|| TimelineUiState::default().columns);
             }
             if let Some(v) = p.get("currentTime").or_else(|| p.get("current_time"))
                 && !v.is_null()
@@ -2153,8 +2228,54 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "controls.inventory"
                 | "media.wait"
                 | "script.help"
+                | "ui.tree"
+                | "theme.schema"
         )
 }
 
 #[allow(dead_code)]
 fn _keep_map_import(_: Map<String, Value>) {}
+
+/// Mutating ops that change what the person sees in the window (layout,
+/// chrome, controls, theme, workspaces, panel replacement, timeline UI).
+/// Keymap, tool and viewport ops change behaviour, not the interface.
+pub(crate) fn is_visible_ui_op(op: &str) -> bool {
+    is_mutating_control_op(op)
+        && [
+            "controls.",
+            "chrome.",
+            "theme.",
+            "layout.",
+            "workspace.",
+            "panels.",
+            "timelineUi.",
+        ]
+        .iter()
+        .any(|prefix| op.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod visible_ui_ops {
+    use super::{is_visible_ui_op, TimelineChromeState};
+    #[test]
+    fn timeline_chrome_state_reads_new_styles_and_existing_magnetic_fields() {
+        let mut tl = pm_shell::control_plane::TimelineChromeOverride::default();
+        tl.apply_checked(&serde_json::json!({
+            "clipColors":{"text":"#123456"}, "clipColorMode":"label",
+            "timecodeSize":24, "showHeaders":false, "magneticStyle":true
+        })).unwrap();
+        let state = serde_json::to_value(TimelineChromeState::from_override(&tl)).unwrap();
+        for key in ["clipColors", "clipColorMode", "timecodeSize", "showHeaders", "magneticStyle", "gutterWidth"] {
+            assert_eq!(state[key], tl.to_camel_json()[key], "{key}");
+        }
+    }
+    #[test]
+    fn interface_mutations_count_reads_and_behaviour_do_not() {
+        for op in ["controls.set", "chrome.toolbar.set", "theme.patch", "layout.set", "workspace.applyPreset", "panels.replace", "timelineUi.set"] {
+            assert!(is_visible_ui_op(op), "{op}");
+        }
+        for op in ["controls.inventory", "layout.get", "workspace.list", "keymap.bind", "tools.set", "viewport.set", "panels.slots", "extensions.staging"] {
+            assert!(!is_visible_ui_op(op), "{op}");
+        }
+    }
+}

@@ -346,6 +346,7 @@ fn open_editor_window(
             let (host, rx) = native::Host::install(window, &device, t.clone());
             if !visible {
                 host.borrow().smoke_validate();
+                host.borrow_mut().smoke_title_chrome();
             }
             let window_id = if visible {
                 restore.as_ref().map_or_else(next_window_id, |s| s.id)

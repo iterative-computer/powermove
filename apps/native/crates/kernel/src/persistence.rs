@@ -484,6 +484,50 @@ impl LibraryWriter {
         ])?;
         Ok(true)
     }
+    /// Delete from the Trash: the Trash rows of `ids` (every row when
+    /// `None`) move to `projectArchive`, out of Home for good. Document,
+    /// history, workspace and media slots are all kept; nothing on disk is
+    /// removed. Returns how many rows moved.
+    pub fn archive(&self, ids: Option<&[String]>) -> Result<usize, LibraryError> {
+        self.archive_where(|row| {
+            ids.is_none_or(|ids| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| ids.iter().any(|i| i == id))
+            })
+        })
+    }
+    /// Archives the Trash rows deleted before `cutoff_ms` (Unix ms). A row
+    /// without `deletedAt` stays.
+    pub fn expire_trash(&self, cutoff_ms: f64) -> Result<usize, LibraryError> {
+        self.archive_where(|row| {
+            row.get("deletedAt")
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at < cutoff_ms)
+        })
+    }
+    fn archive_where(&self, pick: impl Fn(&Value) -> bool) -> Result<usize, LibraryError> {
+        let trash = self.rows("projectTrash")?;
+        let (gone, kept): (Vec<_>, Vec<_>) = trash.into_iter().partition(|r| pick(r));
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let now = crate::locks::now_ms() as f64;
+        let mut archive = self.rows("projectArchive")?;
+        for mut row in gone.iter().cloned() {
+            let id = row.get("id").and_then(Value::as_str).map(str::to_owned);
+            archive.retain(|r| r.get("id").and_then(Value::as_str) != id.as_deref());
+            if let Value::Object(m) = &mut row {
+                m.insert("archivedAt", Value::Number(now));
+            }
+            archive.insert(0, row);
+        }
+        self.batch(vec![
+            ("projectArchive".into(), Some(Value::Array(archive))),
+            ("projectTrash".into(), Some(Value::Array(kept))),
+        ])?;
+        Ok(gone.len())
+    }
     pub fn restore(&self, id: &str) -> Result<bool, LibraryError> {
         let mut trash = self.rows("projectTrash")?;
         let Some(index) = trash

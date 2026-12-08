@@ -36,6 +36,10 @@ pub trait ExtensionHost: Send + Sync {
     fn history(&self) -> PathBuf;
     /// The shipped built-in extension sources, read-only.
     fn builtins(&self) -> Option<PathBuf>;
+    /// Whether a shipped surface is eligible for replacement by a fork.
+    fn can_fork_builtin(&self, _id: &str) -> bool {
+        true
+    }
     /// The frozen manifest parser (apiVersion 1–4), normalized.
     fn manifest(&self, raw: &Value) -> std::result::Result<Value, String>;
     /// Compile with the app's own toolchain and activate in a throwaway runtime.
@@ -394,6 +398,25 @@ fn now_iso() -> String {
 }
 
 // ---- stage -------------------------------------------------------------------
+
+/// Interface mods own only interface-contributing extensions, not creative
+/// effects/transitions/layers/media-only packages.
+pub fn is_interface_manifest(manifest: &Value) -> bool {
+    manifest["replaces"].as_array().is_some_and(|ids| ids.iter().any(|id| {
+        id.as_str().is_some_and(|id| {
+            !pm_builtins::is_protected_surface(id)
+                && (pm_builtins::builtin_panel(id).is_some()
+                    || matches!(id, "toolbar" | "status-bar" | "panel-header" | "menu-bar" | "timeline-chrome"))
+        })
+    }))
+        || manifest["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| {
+            matches!(kind.as_str(), Some(
+                "themes" | "looks" | "toolbar" | "status" | "statusBar" | "menus"
+                | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"
+                | "commands" | "panels" | "inspector"
+            ))
+        }))
+}
 
 /// A run's private copy of the user's extensions and the hashes it started from.
 #[derive(Clone, Debug)]
@@ -1098,20 +1121,24 @@ pub fn fork(
         .ok_or_else(|| Error::unavailable(crate::catalog::backing("fork_builtin_extension")))?;
     let builtins = fs::canonicalize(&builtins)?;
     let source = builtins.join(id);
-    if !source.join("manifest.json").is_file() {
+    let exists = source.join("manifest.json").is_file();
+    if !exists || !host.can_fork_builtin(id) {
         let mut ids = Vec::new();
         for entry in sorted(&builtins)? {
             if let Ok(name) = entry.file_name().into_string()
                 && extension_id(&name)
+                && host.can_fork_builtin(&name)
                 && entry.path().join("manifest.json").is_file()
             {
                 ids.push(name);
             }
         }
-        return Err(invalid(format!(
-            "Unknown built-in extension: {id}. Forkable ids: {}",
-            ids.join(", ")
-        )));
+        let reason = if exists {
+            format!("Built-in extension {id} is protected and cannot be forked.")
+        } else {
+            format!("Unknown built-in extension: {id}.")
+        };
+        return Err(invalid(format!("{reason} Forkable ids: {}", ids.join(", "))));
     }
     let tree = read_tree(&source, None, &mut Budget { files: 0, bytes: 0 })?;
     let raw = manifest_object(tree.files.get("manifest.json"), "built-in")?;
@@ -1208,6 +1235,13 @@ pub const FOLLOWED: &str = "followed-builtins.json";
 /// tried again until a later update changes that built-in again. Returns
 /// what it did, per fork.
 pub fn follow_shipped(host: &dyn ExtensionHost) -> Result<Vec<Value>> {
+    follow_shipped_with(host, |_| {})
+}
+
+/// [`follow_shipped`], with `between` run after a fork is read for its
+/// rebase and before it is staged (a check's stand-in for the person saving
+/// the fork just then).
+fn follow_shipped_with(host: &dyn ExtensionHost, between: impl Fn(&str)) -> Result<Vec<Value>> {
     let Some(builtins) = host.builtins() else {
         return Ok(vec![]);
     };
@@ -1239,6 +1273,10 @@ pub fn follow_shipped(host: &dyn ExtensionHost) -> Result<Vec<Value>> {
         if base_hash == shipped_hash || tried {
             continue;
         }
+        // The fork as the rebase reads it. Promotion requires the live fork
+        // to still be exactly this, so a save made meanwhile is never
+        // overwritten by a rebase of the older files.
+        let Ok(original) = tree_hash(&dir) else { continue };
         let work = host.history().join(format!(".follow-{id}"));
         let _ = fs::remove_dir_all(&work);
         let outcome = (|| -> Result<Value> {
@@ -1247,21 +1285,33 @@ pub fn follow_shipped(host: &dyn ExtensionHost) -> Result<Vec<Value>> {
             if !conflicts.is_empty() {
                 return Ok(json!({"id": id, "status": "kept", "conflicts": conflicts}));
             }
-            let stage = prepare(host, &work.join("stage"), "powermove", &format!("follow-{id}"))?;
+            between(&id);
+            let mut stage = prepare(host, &work.join("stage"), "powermove", &format!("follow-{id}"))?;
+            if stage.baseline.get(&id) != Some(&original) {
+                return Ok(json!({"id": id, "status": "kept", "changed": true}));
+            }
+            stage.baseline.insert(id.clone(), original.clone());
             let staged = stage.staging.join(&id);
             fs::remove_dir_all(&staged)?;
             copy_tree(&work.join("rebase").join(&id), &staged)?;
             match publish(host, &stage, &[json!({"id": id, "action": "updated"})]) {
                 Ok(_) => Ok(json!({"id": id, "status": "updated"})),
+                Err(error) if error.code == "revision_conflict" => {
+                    Ok(json!({"id": id, "status": "kept", "changed": true}))
+                }
                 Err(error) => Ok(json!({"id": id, "status": "kept", "error": error.to_string()})),
             }
         })()
         .unwrap_or_else(|error| json!({"id": id, "status": "kept", "error": error.to_string()}));
         let _ = fs::remove_dir_all(&work);
-        record.insert(
-            id.clone(),
-            json!({"shipped": shipped_hash, "status": outcome["status"], "at": now_iso()}),
-        );
+        // A fork the person changed meanwhile is tried again next launch,
+        // against what they saved.
+        if outcome["changed"] != json!(true) {
+            record.insert(
+                id.clone(),
+                json!({"shipped": shipped_hash, "status": outcome["status"], "at": now_iso()}),
+            );
+        }
         outcomes.push(outcome);
     }
     if !outcomes.is_empty() {

@@ -577,7 +577,7 @@ const extensionSymbols: Record<ExtensionCategory, string> = {
 };
 const extensionFilters = Object.keys(extensionFilterLabels) as ExtensionFilter[];
 const attentionLabel = (item: Extension) =>
-  item.attention === "missing" ? "Missing files" : "Needs attention";
+  item.attention === "missing" ? "Missing files" : "Couldn't start";
 
 function ExtensionRows({
   category,
@@ -620,6 +620,8 @@ function ExtensionRows({
             metadata={{
               rowCount: rows.length,
               rowFloor: Math.min(rows.length, 40),
+              // A row is a name over one secondary line: 44pt.
+              rowHeight: 44,
               rowHeightToken: "metrics.form_row",
               anchorId: anchorId ?? "",
             }}
@@ -628,53 +630,63 @@ function ExtensionRows({
                 model.viewport(category, event.range[0], event.range[1] - event.range[0]);
             }}
           >
-            {rows.slice(...range).map((item) => (
-              <div
-                key={item.id}
-                id={`settings.extension.${item.id}`}
-                role="listitem"
-                label={item.name}
-                metadata={{ settingsLayout: "row" }}
-              >
-                <UI.PushButton
-                  tabIndex={-1}
+            {rows.slice(...range).map((item) => {
+              const subtitle = [item.author, item.source].filter(Boolean).join(" · ");
+              const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
+              return (
+                <div
+                  key={item.id}
+                  id={`settings.extension.${item.id}`}
+                  role="listitem"
                   label={item.name}
-                  children={[]}
-                  metadata={{ settingsLayout: "nameButton" }}
-                  onClick={() => model.viewExtension(item.id)}
-                />
-                <div metadata={{ settingsLayout: "line" }}>
-                  <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>
-                    {[item.author, item.source].filter(Boolean).join(" · ")}
-                  </text>
-                  {item.attention && (
-                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                      {attentionLabel(item)}
-                    </text>
-                  )}
-                  <UI.Switch
-                    {...(item.binding
-                      ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
-                      : { disabled: true as const })}
+                  metadata={{
+                    settingsLayout: "row",
+                    extensionBadge: badge,
+                    extensionCategory: category,
+                  }}
+                >
+                  <UI.PushButton
+                    tabIndex={-1}
                     label={item.name}
-                    value={item.enabled}
-                    onChange={(event) => {
-                      if (typeof event.value === "boolean")
-                        void model.perform({
-                          type: "extension.enabled",
-                          id: item.id,
-                          enabled: event.value,
-                        });
-                    }}
-                  />
-                  <Button
-                    label="Details"
-                    accessibilityLabel={`Details for ${item.name}`}
+                    children={[]}
+                    metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
+                  {item.attention ? (
+                    // The status takes the subtitle's line: the row keeps one
+                    // height and its switch stays in the trailing column.
+                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    </text>
+                  ) : subtitle ? (
+                    <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
+                  ) : null}
+                  <div metadata={{ settingsLayout: "line" }}>
+                    <UI.Switch
+                      {...(item.binding
+                        ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
+                        : { disabled: true as const })}
+                      label={item.name}
+                      value={item.enabled}
+                      onChange={(event) => {
+                        if (typeof event.value === "boolean")
+                          void model.perform({
+                            type: "extension.enabled",
+                            id: item.id,
+                            enabled: event.value,
+                          });
+                      }}
+                    />
+                    <UI.PushButton
+                      label={`Details for ${item.name}`}
+                      children={[]}
+                      metadata={{ settingsLayout: "detailChevron", symbol: "chevron.right" }}
+                      onClick={() => model.viewExtension(item.id)}
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </virtual-list>
         ) : null}
       </UI.FormGroup>
@@ -684,7 +696,11 @@ function ExtensionRows({
 function Extensions({ model, bindings }: SettingsPanelProps) {
   const detail = model.detail;
   // Its page as every Settings page: named groups, each a card of rows.
-  if (detail)
+  if (detail) {
+    const detailBadge = detail.name.trim().slice(0, 1).toUpperCase() || "E";
+    const detailMeta = [detail.author, detail.source, detail.type]
+      .filter(Boolean)
+      .join(" · ");
     return (
       // Its groups spaced as the page spaces its own.
       <div
@@ -692,22 +708,54 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         label={detail.name}
         metadata={{ settingsLayout: "section" }}
       >
-        <div metadata={{ settingsLayout: "line" }}>
+        <div metadata={{ settingsLayout: "backBar" }}>
           <UI.PushButton
             label="Extensions"
-            metadata={{ symbol: "chevron.left" }}
+            metadata={{ settingsLayout: "backButton", symbol: "chevron.left" }}
             onClick={() => model.closeDetail()}
           >
             Extensions
           </UI.PushButton>
         </div>
-        <Group title={detail.name}>
+        <Group title={detail.name} untitled>
+          <div
+            role="group"
+            label={detail.name}
+            metadata={{
+              settingsLayout: "row",
+              extensionBadge: detailBadge,
+              extensionCategory: detail.type,
+              extensionHero: true,
+            }}
+          >
+            <RowCopy title={detail.name} detail={detailMeta || undefined} />
+            <UI.Switch
+              {...(detail.binding
+                ? { binding: detail.binding, disabled: !model.services || model.pending.has(detail.id) }
+                : { disabled: true as const })}
+              label={detail.name}
+              value={detail.enabled}
+              onChange={(event) => {
+                if (typeof event.value === "boolean")
+                  void model.perform({
+                    type: "extension.enabled",
+                    id: detail.id,
+                    enabled: event.value,
+                  });
+              }}
+            />
+          </div>
+        </Group>
+        <Group title="Details">
           <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
             <RowCopy title="About" detail={detail.about} />
           </div>
           {detail.attention && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
-              <RowCopy title="Extension status" detail={attentionLabel(detail)} />
+              <RowCopy
+                title="Extension status"
+                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+              />
               {detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
@@ -793,6 +841,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         )}
       </div>
     );
+  }
   const counts = model.extensionCounts;
   const state = model.publication.extensionsState;
   const modState = model.publication.interfaceMods ?? {
@@ -830,20 +879,55 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
-      {/* Search */}
+      {/* Search on its own full-width line, the type beside it; the status
+          filter under them. "Needs attention" appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
-          label="Filter mods & extensions"
+          label="Search mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Filter mods & extensions",
+            placeholder: "Search mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
           onInput={(event) => {
             if (typeof event.value === "string") model.filterExtensions(event.value);
           }}
+        />
+        {model.extensionTypeOptions.length > 2 ? (
+          <UI.PopUpButton
+            label="Extension Type"
+            binding={bindings.extensionType}
+            value={model.extensionType}
+            options={model.extensionTypeOptions.map((type) => ({
+              v: type,
+              label: type === "All Types" ? "All types" : type,
+            }))}
+            onChange={(event) => {
+              const type = event.value as ExtensionType;
+              if (model.extensionTypeOptions.includes(type))
+                model.filterExtensions(model.extensionQuery, type);
+            }}
+          />
+        ) : null}
+      </div>
+      <div metadata={{ settingsLayout: "line" }}>
+        <UI.SegmentedControl
+          label="Extension status"
+          value={model.extensionFilter}
+          options={extensionFilters
+            .filter(
+              (filter) =>
+                filter !== "attention" ||
+                counts.attention > 0 ||
+                model.extensionFilter === "attention",
+            )
+            .map((filter) => ({
+              id: filter,
+              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
+            }))}
+          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
         />
       </div>
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
@@ -1032,9 +1116,10 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
  * one letter matching hundreds of commands stays one page the host takes;
  * the rest are counted under them. */
 const SEARCH_ROWS = 40;
-/** Shortcut rows per commit: a row is about 5 KB of ops, a commit at most
- * 1 MiB. */
-const SHORTCUT_CHUNK = 60;
+/** Shortcut rows per commit: a row is about 2.2 KB of ops, keeping a commit
+ * well below the host's 1 MiB argument quota while loading the full command
+ * list in one commit. */
+const SHORTCUT_CHUNK = 280;
 function More({ count, title }: { count: number; title: string }) {
   if (count <= 0) return null;
   return (
@@ -1182,7 +1267,16 @@ function Shortcuts({
   }, [key, limit, all.length, shown.key]);
   if (!page) return null;
   const rows = all.slice(0, limit);
-  const menus = [...new Set(rows.map((row) => row.menu))];
+  const byMenu = new Map<string, import("./model").ShortcutRow[]>();
+  for (const row of rows) {
+    let list = byMenu.get(row.menu);
+    if (!list) {
+      list = [];
+      byMenu.set(row.menu, list);
+    }
+    list.push(row);
+  }
+  const menus = [...byMenu.keys()];
   const act = (op: "record" | "reset" | "clear", id: string) => {
     void model.perform({ type: "shortcut", op, id });
   };
@@ -1262,7 +1356,7 @@ function Shortcuts({
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
-              {rows.filter((row) => row.menu === menu).map(commandRow)}
+              {(byMenu.get(menu) ?? []).map(commandRow)}
             </UI.FormGroup>
           )}
         </div>
@@ -1372,7 +1466,7 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended model first (Parakeet Ultra, as onboarding lists it), then
+  // The recommended model first (Cohere Transcribe 2 Nano, as onboarding lists it), then
   // the rest in catalogue order.
   const speech = model.publication.speech
     .filter(

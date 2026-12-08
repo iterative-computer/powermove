@@ -440,6 +440,7 @@ record! {
         scale_linked: bool = "scaleLinked",
         three_d: bool = "threeD",
         color: JsString = "color",
+        label_color: Nullable<JsString> = "labelColor",
         blend: Prop<BlendMode> = "blend",
         mblur: Prop<bool> = "mblur",
         group: Nullable<JsString> = "group",

@@ -93,6 +93,9 @@ pub fn preset(id: &str) -> Option<Value> {
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
                         // Easing tabs with Effects, under Properties.
                         tab("easing"),
+                        // The Agent starts pinned to the workspace; closing
+                        // it returns it to the toolbar popover.
+                        panel("agent", Some(DEFAULT_AGENT)),
                     ],
                 ),
             ],
@@ -936,7 +939,11 @@ impl Store {
                 self.records.retain(|r| record_id(r) != Some(id));
                 self.trashed.push(id.clone());
             }
-            Write::Default(id) => self.default = Some(id.clone()),
+            Write::Default(id) => self.default = id.clone(),
+            Write::Catalog { after, trash, .. } => {
+                self.records = after.clone();
+                self.trashed = trash.clone();
+            }
         }
     }
 }
@@ -952,8 +959,11 @@ pub enum Write {
     Upsert(Value),
     /// Moves a record to `workspaceTrash` (v1's `WS.remove`).
     Archive(String),
+    /// A control-plane catalog change. The kernel applies only the record
+    /// changes between these snapshots, preserving unrelated workspace edits.
+    Catalog { before: Vec<Value>, after: Vec<Value>, trash: Vec<String> },
     /// New projects start with this workspace (`defaultWorkspace`).
-    Default(String),
+    Default(Option<String>),
 }
 
 #[cfg(test)]

@@ -31,7 +31,6 @@ pub struct Properties {
     vector_point_scope: Value,
     vector_point_generation: u64,
     pub vector_ghosts: Value,
-    pub svg_changed: Value,
     vector_stagger_open: bool,
     vector_stagger_frames: i32,
     vector_stagger_order: String,
@@ -342,8 +341,14 @@ impl Properties {
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
             let audio = kind == "audio";
-            let vector_sections = self.vector_sections(model, &layer, time)?;
+            let mut vector_sections = self.vector_sections(model, &layer, time)?;
             let vector_shape = vector_sections.iter().any(|section| section["id"] == "vector-fill");
+            // Animators sit under Transform, not ahead of the layer's own
+            // properties.
+            let animators = vector_sections
+                .iter()
+                .position(|section| section["id"] == "vector-animators")
+                .map(|i| vector_sections.remove(i));
             sections.extend(vector_sections);
             if model.selected_layers().len() == 1 && !audio && studio.is_none() && !vector_shape {
                 sections.extend(self.transition_sections(model, &layer, time)?);
@@ -1427,6 +1432,13 @@ impl Properties {
                     section["action"] = json!("release-precomp");
                 }
                 sections.push(section);
+            }
+            if let Some(animators) = animators {
+                let at = sections
+                    .iter()
+                    .position(|section| section["id"] == "transform")
+                    .map_or(sections.len(), |i| i + 1);
+                sections.insert(at, animators);
             }
         } else {
             let mut rows = vec![];

@@ -69,6 +69,8 @@ pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
 pub mod region_pick;
+#[cfg(target_os = "macos")]
+pub mod window_capture;
 pub mod settings_window;
 #[cfg(target_os = "macos")]
 pub mod icons;
@@ -110,7 +112,7 @@ pub use macos::{
 pub use macos::capture_app;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry};
+pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
 #[cfg(target_os = "macos")]
 pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, apply_tabs_mode, editor_window_tabbing, front_window_id,

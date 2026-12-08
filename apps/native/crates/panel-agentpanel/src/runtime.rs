@@ -248,6 +248,17 @@ impl ProviderRuns {
                 )
         })
     }
+    /// The final reply of a held successful turn (what the run is about to
+    /// settle on), for host completion checks.
+    pub fn held_text(&self, run: &str) -> Option<&str> {
+        self.runs.iter().find_map(|r| match &r.held {
+            Some(Event::Completed {
+                result: RunResult::Success { text, .. },
+                ..
+            }) if r.target.run.as_deref() == Some(run) => Some(text.as_str()),
+            _ => None,
+        })
+    }
     pub fn complete(&mut self, run: &str) {
         if let Some(running) = self.live_mut(run).filter(|r| r.held.is_some()) {
             running.release = true;

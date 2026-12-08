@@ -1679,8 +1679,56 @@ fn unlinking_gives_a_clips_sound_its_own_layer_and_linking_folds_it_back() {
     assert!(c.model.index.layer(&audio_id).is_some());
 }
 
+/// Relinking keeps the sound as it was last heard: a clip whose separate
+/// sound was turned off comes back muted, and one that was muted before it
+/// was unlinked stays muted through the round trip.
+#[test]
+fn relinking_keeps_a_muted_sound_muted() {
+    for muted_before in [false, true] {
+        let value = parse(&format!(r#"{{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{{}},"assets":{{}},"layers":[
+        {{"id":"shot","name":"Interview","type":"video","from":1,"dur":4,"on":true,"p":{{}},"d":{{"asset":"A1","trim":2,"speed":1,"embeddedAudio":true,"audioMuted":{muted_before}}}}}
+        ]}}"#)).unwrap();
+        let actor = KernelActor::spawn(KernelConfig::default());
+        block_on(actor.handle().open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+        let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+        dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+        let select = |c: &mut TimelineClient, id: &str| {
+            block_on(c.call(SelectionCall::Layers { ids: vec![id.into()], add: false }.into())).unwrap();
+            v4::window(c, 0, 10).unwrap();
+        };
+        select(&mut c, "shot");
+        dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+        v4::window(&mut c, 0, 10).unwrap();
+        let audio_id = c.model.index.layer("shot").unwrap().detached_audio.clone().unwrap();
+        assert_eq!(c.model.index.layer(&audio_id).unwrap().visible, !muted_before);
+        if !muted_before {
+            // The person turns the separate sound off.
+            block_on(c.call(pm_kernel::Call::Transact {
+                label: None,
+                body: pm_kernel::WriteBody::Commands(vec![
+                    pm_kernel::commands::layers::LayerCommand::Set {
+                        layer_id: audio_id.clone(),
+                        patch: pm_kernel::commands::layers::LayerPatch { visible: Some(false), ..Default::default() },
+                    }
+                    .into(),
+                ]),
+                expected_revision: None,
+            }))
+            .unwrap();
+            v4::window(&mut c, 0, 10).unwrap();
+        }
+        select(&mut c, &audio_id);
+        dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+        v4::window(&mut c, 0, 10).unwrap();
+        let shot = c.model.index.layer("shot").unwrap();
+        assert!(shot.detached_audio.is_none() && c.model.index.layer(&audio_id).is_none());
+        assert!(shot.audio_muted, "muted before: {muted_before}; the relinked clip stays muted");
+    }
+}
+
 fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
     let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":20,"work":[0,20],"comps":{},"assets":{},"layers":[
+    {"id":"caption","name":"Caption","type":"shape","from":9,"dur":1,"on":true,"p":{},"parent":"c"},
     {"id":"title","name":"Title","type":"shape","from":5,"dur":2,"on":true,"p":{}},
     {"id":"a","name":"A","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":0}},
     {"id":"b","name":"B","type":"video","from":4,"dur":4,"on":true,"p":{},"d":{"asset":"A2","trim":0}},
@@ -1763,20 +1811,37 @@ fn the_storyline_is_the_primary_track_only() {
     }
 }
 
-/// On a magnetic storyline, deleting a V1 clip closes its gap and the clips
-/// after it move up; elsewhere Delete leaves the gap.
+/// On a magnetic storyline, Delete removes only the selection and V1
+/// closes up: the clips after it move up, with the clips connected to them;
+/// an overlay inside the deleted span and the music bed are neither removed
+/// nor trimmed nor moved. Elsewhere Delete leaves the gap.
 #[test]
 fn deleting_on_a_magnetic_storyline_closes_the_gap() {
     let (_actor, mut c) = storyline_client(true);
     assert!(c.model.chrome.magnetic);
+    assert_eq!(c.model.index.layer("caption").unwrap().parent.as_deref(), Some("c"));
     block_on(c.call(SelectionCall::Layers { ids: vec!["b".into()], add: false }.into())).unwrap();
     v4::window(&mut c, 0, 10).unwrap();
     dispatch(&mut c, json!({"type":"command","command":"delete"})).unwrap();
     v4::window(&mut c, 0, 10).unwrap();
     assert!(c.model.index.layer("b").is_none());
     assert_eq!(from_of(&c, "c"), 4., "the storyline closed up");
+    assert_eq!(from_of(&c, "caption"), 5., "a clip connected to it moved with it");
     assert_eq!(from_of(&c, "a"), 0.);
-    assert_eq!(c.model.index.layer("music").unwrap().duration, 12., "the music bed stays whole");
+    let title = c.model.index.layer("title").expect("an unselected overlay in the span stays");
+    assert_eq!((title.from, title.duration), (5., 2.), "neither trimmed nor moved");
+    let music = c.model.index.layer("music").unwrap();
+    assert_eq!((music.from, music.duration), (0., 12.), "the music bed stays whole");
+
+    // A selection on and off V1: both go; only V1's time closes up.
+    let (_actor3, mut both) = storyline_client(true);
+    block_on(both.call(SelectionCall::Layers { ids: vec!["a".into(), "title".into()], add: false }.into())).unwrap();
+    v4::window(&mut both, 0, 10).unwrap();
+    dispatch(&mut both, json!({"type":"command","command":"delete"})).unwrap();
+    v4::window(&mut both, 0, 10).unwrap();
+    assert!(both.model.index.layer("a").is_none() && both.model.index.layer("title").is_none());
+    assert_eq!((from_of(&both, "b"), from_of(&both, "c")), (0., 4.));
+    assert_eq!(from_of(&both, "music"), 0.);
 
     let (_actor2, mut plain) = storyline_client(false);
     block_on(plain.call(SelectionCall::Layers { ids: vec!["b".into()], add: false }.into())).unwrap();

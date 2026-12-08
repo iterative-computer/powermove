@@ -159,6 +159,7 @@ test("focus order follows the thread bar, conversation and the composer's one ro
     "agent-model",
     "agent-effort",
     "agent-access",
+    "agent-capture",
     "agent-send",
   ]);
   expect(byId(root, "agent-conversation").props.label).toBe(
@@ -402,11 +403,8 @@ test("provider and model share one menu; effort and approvals each have their ow
     ["Auto", false],
     ["Full access", false],
   ]);
-  // "+": attachments only.
-  expect(asked[4]!.map((o) => o.label)).toEqual([
-    "Add Files…",
-    "Select Part of the Screen",
-  ]);
+  // "+": files only; capturing the window is its own button.
+  expect(asked[4]!.map((o) => o.label)).toEqual(["Add Files…"]);
   expect(actions).toEqual([
     { type: "setProvider", provider: "claude" },
     { type: "setModel", model: "gpt-6-mini", effort: "high" },
@@ -414,6 +412,13 @@ test("provider and model share one menu; effort and approvals each have their ow
     { type: "setAccess", access: "auto" },
     { type: "attach" },
   ]);
+  // The capture button, right after Approvals, picks a region.
+  const capture = byId(root, "agent-capture");
+  // A person's own click only: the agent can't capture their screen.
+  expect(capture.props.metadata).toEqual({ symbol: "composer.capture", userGestureOnly: true });
+  actions.length = 0;
+  await root.drive(capture.id, "click");
+  expect(actions).toEqual([{ type: "pickRegion" }]);
   // Full access highlights the composer's Approvals button in warning ink.
   p.snapshot.settings.access = "full";
   await root.render(
@@ -2230,7 +2235,7 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
   expect(segmented(root)).toEqual([]);
   const options = byId(root, "agent-options");
   const kids = options.children.map((id: number) => root.inspect().nodes.find((n) => n.id === id)!);
-  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", null, "agent-send"]);
+  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", "agent-capture", null, "agent-send"]);
   expect(byId(root, "agent-chooser").props.metadata).toEqual({ pill: "group" });
   const inside = (id: string) => {
     const part = byId(root, id);

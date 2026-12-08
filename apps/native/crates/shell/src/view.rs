@@ -85,6 +85,27 @@ struct MountedInputTarget {
     command_args: Option<serde_json::Value>,
 }
 
+/// Shell-owned history entries. An interface step restores the app's complete
+/// control-plane delta; layout-only drags retain their existing history.
+#[derive(Clone)]
+enum PanelHistoryEntry {
+    Layout(Layout, Layout),
+    Interface {
+        before: Layout,
+        after: Layout,
+        restore: Rc<dyn Fn(bool, &mut App) -> bool>,
+    },
+}
+impl PanelHistoryEntry {
+    fn before(&self) -> &Layout {
+        match self { Self::Layout(before, _) | Self::Interface { before, .. } => before }
+    }
+    fn after(&self) -> &Layout {
+        match self { Self::Layout(_, after) | Self::Interface { after, .. } => after }
+    }
+    fn interface(&self) -> bool { matches!(self, Self::Interface { .. }) }
+}
+
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
@@ -156,8 +177,9 @@ pub struct Editor {
     fit_scrolling: Vec<Vec<String>>,
     gesture: Option<Gesture>,
     cancelled_press: bool,
-    panel_undo: Vec<(Layout, Layout)>,
-    panel_redo: Vec<(Layout, Layout)>,
+    panel_undo: Vec<PanelHistoryEntry>,
+    panel_redo: Vec<PanelHistoryEntry>,
+    interface_history_pending: bool,
     focus: FocusHandle,
     panel_focus: HashMap<String, FocusHandle>,
     panel_order: Vec<String>,
@@ -208,6 +230,8 @@ pub struct Editor {
     /// Hover washes of the panel tabs.
     motion: crate::motion::Motion<u64>,
     header_tools_widths: Rc<RefCell<HashMap<String, f32>>>,
+    // GPUI prepaint reports actual authored tab bounds, in window points.
+    painted_header_tabs: Rc<RefCell<HashMap<(usize, usize), (Vec<String>, Vec<(usize, Rect)>)>>>,
     extension_slot_heights: Rc<RefCell<HashMap<String, f32>>>,
     chrome_rail_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
     chrome_rail_rects: HashMap<String, Rect>,
@@ -216,6 +240,9 @@ pub struct Editor {
     pub controls: pm_design::ControlStyleRegistry,
     pub suspended_mods: std::collections::BTreeMap<String, serde_json::Value>,
     pub studio_name: Option<String>,
+    pub interface_baseline: Option<crate::interface_mod::InterfaceBaseline>,
+    /// Derived app-side difference labels, not an additional source of truth.
+    pub interface_app_changes: Vec<String>,
     interface_mod_revision: std::cell::Cell<u64>,
     component_cmd_tx: Option<async_channel::Sender<Command>>,
     component_notify_tx: Option<async_channel::Sender<bool>>,
@@ -352,6 +379,7 @@ impl Editor {
             cancelled_press: false,
             panel_undo: Vec::new(),
             panel_redo: Vec::new(),
+            interface_history_pending: false,
             focus: cx.focus_handle(),
             panel_focus: HashMap::new(),
             ringed_panel: None,
@@ -380,6 +408,7 @@ impl Editor {
             tab_scrolls: HashMap::new(),
             motion: Default::default(),
             header_tools_widths: Rc::default(),
+            painted_header_tabs: Rc::default(),
             extension_slot_heights: Rc::default(),
             chrome_rail_sizes: Rc::default(),
             chrome_rail_rects: HashMap::new(),
@@ -388,6 +417,8 @@ impl Editor {
             controls: Default::default(),
             suspended_mods: Default::default(),
             studio_name: None,
+            interface_baseline: None,
+            interface_app_changes: Vec::new(),
             interface_mod_revision: std::cell::Cell::new(1),
             component_cmd_tx: None,
             component_notify_tx: None,
@@ -417,8 +448,10 @@ impl Editor {
             let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
         self.chrome = persisted.chrome;
+        self.sync_hidden_panel_headers_from_chrome();
         self.controls = persisted.controls;
         self.suspended_mods = persisted.suspended_mods;
+        self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
         self.prune_mounted_component_state();
         if let Some(km_val) = persisted.keymap {
@@ -453,6 +486,7 @@ impl Editor {
             crate::interface_mod::PersistedInterfaceMod::from_control_plane(&self.control_plane());
         bundle.suspended_mods = self.suspended_mods.clone();
         bundle.studio_name = self.studio_name.clone();
+        bundle.baseline = self.interface_baseline.clone();
         if let Err(err) = bundle.save_atomic(&mod_path) {
             eprintln!("Warning: could not persist interface-mod.json: {err}");
         }
@@ -462,13 +496,15 @@ impl Editor {
     pub fn interface_mods_fact(&self) -> serde_json::Value {
         let plane = self.control_plane();
         let workspace_name = workspace::record_name(&self.record);
-        let mut fact = crate::interface_mod::build_interface_mods_fact(
+        let mut fact = crate::interface_mod::build_interface_mods_fact_with_baseline(
             &plane,
             &self.tokens,
             workspace_name,
             self.studio_name.as_deref(),
             &self.suspended_mods,
             self.interface_mod_revision.get(),
+            self.interface_baseline.as_ref(),
+            &self.interface_app_changes,
         );
         // The active page's own Agent suggestions travel with the interface,
         // so the app never reads this view to find them.
@@ -521,6 +557,9 @@ impl Editor {
                     let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
                     self.chrome = crate::control_plane::EditorChromeState::default();
                     self.chrome.toolbar.hide_extension_items = Some(true);
+                    self.sync_hidden_panel_headers_from_chrome();
+                    self.chrome_rail_sizes.borrow_mut().clear();
+                    self.chrome_rail_rects.clear();
                     self.controls = pm_design::ControlStyleRegistry::default();
                     self.studio_name = None;
                     self.prune_mounted_component_state();
@@ -648,6 +687,8 @@ impl Editor {
     /// Resets all active and suspended interface mods back to stock Powermove.
     pub fn reset_interface_mods(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.suspended_mods.clear();
+        self.interface_baseline = None;
+        self.interface_app_changes.clear();
         self.studio_name = None;
         self.chrome = crate::control_plane::EditorChromeState::default();
         self.chrome.toolbar.hide_extension_items = Some(true);
@@ -681,6 +722,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
+        if self.interface_baseline.is_none() {
+            self.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
+                self.control_plane(), serde_json::Value::Null, self.studio_name.clone(),
+            ));
+        }
         if let Some(theme) = bundle.theme {
             crate::theme::set_override(theme).map_err(|e| e.0)?;
         } else {
@@ -723,7 +769,12 @@ impl Editor {
         } else {
             preset_id
         };
-        if let Some(rec) = crate::workspace::preset(target_id) {
+        if let Some(mut rec) = crate::workspace::preset(target_id)
+            .or_else(|| crate::workspace::named_preset_record(target_id))
+        {
+            if !self.chrome.timeline.is_empty() {
+                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
+            }
             self.activate_record(rec);
         }
         Ok(())
@@ -906,6 +957,7 @@ impl Editor {
             keymap: crate::keymap::active_keymap(),
             workspaces: self.workspaces.records.clone(),
             active_workspace_id: self.layout.workspace.clone(),
+            default_workspace_id: self.workspaces.default.clone(),
             workspace_trash: self.workspaces.trashed.clone(),
             controls: self.controls.clone(),
         }
@@ -1003,30 +1055,21 @@ impl Editor {
         let prev_records = self.workspaces.records.clone();
         let prev_trashed = self.workspaces.trashed.clone();
 
-        for id in &plane.workspace_trash {
-            if !prev_trashed.iter().any(|t| t == id) {
-                self.outbox.push(workspace::Write::Archive(id.clone()));
-            }
+        let prev_default = self.workspaces.default.clone();
+        if prev_records != plane.workspaces || prev_trashed != plane.workspace_trash {
+            self.outbox.push(workspace::Write::Catalog {
+                before: prev_records, after: plane.workspaces.clone(), trash: plane.workspace_trash.clone(),
+            });
         }
-        for rec in &plane.workspaces {
-            let changed = match workspace::record_id(rec) {
-                Some(id) => {
-                    prev_records
-                        .iter()
-                        .find(|p| workspace::record_id(p) == Some(id))
-                        != Some(rec)
-                }
-                None => !prev_records.contains(rec),
-            };
-            if changed {
-                self.outbox.push(workspace::Write::Upsert(rec.clone()));
-            }
+        if prev_default != plane.default_workspace_id {
+            self.outbox.push(workspace::Write::Default(plane.default_workspace_id.clone()));
         }
 
         let store = Rc::make_mut(&mut self.workspaces);
         store.records = plane.workspaces.clone();
         store.current = Some(plane.active_workspace_id.clone());
         store.trashed = plane.workspace_trash.clone();
+        store.default = plane.default_workspace_id.clone();
 
         let active_rec = plane
             .workspaces
@@ -1044,7 +1087,13 @@ impl Editor {
         {
             let mut synced_rec = workspace::write(&plane.layout, &rec);
             workspace::write_floating_panels(&mut synced_rec, &plane.chrome.floating_panels);
+            // This is a programmatic state transition. Keep earlier grouped
+            // history until the new history entry decides whether it diverged.
+            let undo = std::mem::take(&mut self.panel_undo);
+            let redo = std::mem::take(&mut self.panel_redo);
             self.activate_record(synced_rec);
+            self.panel_undo = undo;
+            self.panel_redo = redo;
         }
 
         self.slides.armed = true;
@@ -1069,6 +1118,68 @@ impl Editor {
         self.save();
         cx.notify();
         Ok(())
+    }
+
+    /// Interface operations that mounted controls, key bindings and palette
+    /// entries can run as plain commands, so agent-built chrome (workspace
+    /// tabs, page bars, preset switchers, theme toggles) does something real
+    /// when clicked. A segmented/tab option sends its option id as the
+    /// argument; objects may carry `id`, `name` or `value`.
+    pub fn interface_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(
+            name,
+            "workspace.activate"
+                | "workspace.switch"
+                | "workspace.applyPreset"
+                | "layout.applyPreset"
+                | "controls.preset"
+                | "theme.setMode"
+        ) {
+            return false;
+        }
+        let wanted = match args.first() {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Object(map)) => ["id", "workspace", "preset", "mode", "name", "value"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(|v| v.as_str()).map(str::to_owned)),
+            _ => None,
+        };
+        let mut plane = self.control_plane();
+        let result = match (name, wanted.as_deref()) {
+            ("theme.setMode", mode) => {
+                plane.set_theme_mode(mode.filter(|m| !matches!(*m, "system" | "auto" | "")))
+            }
+            (_, None) => Err(format!("{name} needs an id (commandArgs or the option id).")),
+            ("workspace.activate" | "workspace.switch", Some(wanted)) => {
+                let found = plane
+                    .list_workspaces()
+                    .into_iter()
+                    .find(|w| w.id == wanted || w.name.eq_ignore_ascii_case(wanted))
+                    .map(|w| w.id);
+                match found {
+                    Some(id) => plane.activate_workspace(&id).map(|_| ()),
+                    // A page bar may name a layout preset rather than a saved
+                    // workspace (e.g. "after-effects"): apply it instead.
+                    None => plane.apply_named_preset(wanted).map_err(|_| {
+                        format!("No workspace or layout preset is named \u{201c}{wanted}\u{201d}.")
+                    }),
+                }
+            }
+            ("workspace.applyPreset" | "layout.applyPreset", Some(preset)) => {
+                plane.apply_named_preset(preset)
+            }
+            ("controls.preset", Some(preset)) => plane.controls_preset(preset).map(|_| ()),
+            _ => return false,
+        };
+        if let Err(error) = result.and_then(|_| self.apply_control_plane(&plane, cx)) {
+            self.status = error;
+        }
+        true
     }
 
     fn prune_mounted_component_state(&mut self) {
@@ -1762,6 +1873,7 @@ impl Editor {
                 .map(|i| i.disabled(cx))
                 .unwrap_or_default(),
             workspace_history: [false; 2],
+            interface_history: [false; 2],
             transition_refusal: self
                 .integration
                 .as_ref()
@@ -1784,6 +1896,10 @@ impl Editor {
             state.workspace_history = [
                 self.can_restore_panel_drop(false),
                 self.can_restore_panel_drop(true),
+            ];
+            state.interface_history = [
+                state.workspace_history[0] && self.panel_undo.last().is_some_and(PanelHistoryEntry::interface),
+                state.workspace_history[1] && self.panel_redo.last().is_some_and(PanelHistoryEntry::interface),
             ];
         }
         state
@@ -2532,7 +2648,7 @@ impl Editor {
         );
         if let Some(redo) = panel_history_direction(&cmd.name)
             && self.shell_history_focus(window, cx)
-            && self.restore_panel_drop(redo)
+            && self.restore_panel_drop(redo, cx)
         {
             if let (Some(token), Some(host)) = (cmd.token, &self.host) {
                 host.borrow_mut().resolve(token, true);
@@ -2669,6 +2785,7 @@ impl Editor {
                     handled = false;
                 }
             }
+            name if self.interface_command(name, &cmd.args, cx) => {}
             name if name.starts_with("workspace:") => match self.workspaces.get(&name[10..]) {
                 Some(r) => {
                     let r = r.clone();
@@ -2722,7 +2839,7 @@ impl Editor {
             aim: None,
             chip: None,
             live,
-            geometry: self.geometry.clone(),
+            geometry: self.geometry_with_painted_tabs(),
             scrolled: HashMap::new(),
             lifted: false,
             scroll_tick: None,
@@ -2747,6 +2864,8 @@ impl Editor {
     /// Hit-test cheaply per pointer move. Solve the prospective layout only
     /// when the destination changes, never to display that layout itself.
     fn retarget(&mut self, scrolled: bool) {
+        let painted = matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved && !d.lifted && d.original == self.layout)
+            .then(|| self.geometry_with_painted_tabs());
         let Some(Gesture::Panel(drag)) = &mut self.gesture else {
             return;
         };
@@ -2758,7 +2877,7 @@ impl Editor {
             self.slides.snap();
             self.tab_slides.snap();
             if drag.original == self.layout {
-                drag.geometry = self.geometry.clone();
+                if let Some(painted) = painted { drag.geometry = painted; }
             }
             self.reveal_motion = None;
             self.reveal_panel = None;
@@ -2855,8 +2974,25 @@ impl Editor {
     pub fn dividers(&self) -> &[layout::Divider] {
         &self.geometry.dividers
     }
+    fn geometry_with_painted_tabs(&self) -> Geometry {
+        let mut geometry = self.geometry.clone();
+        for (&key, (ids, tabs)) in self.painted_header_tabs.borrow().iter() {
+            if self.layout.docks.get(key.0).and_then(|d| d.groups.get(key.1))
+                .is_some_and(|group| &group.tabs == ids)
+            {
+                geometry.tabs.insert(key, tabs.iter().map(|(index, r)| (*index, r.x, r.x + r.w)).collect());
+            }
+        }
+        geometry
+    }
+
     pub fn tab_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, tab) = self.layout.find(id)?;
+        if let Some((ids, painted)) = self.painted_header_tabs.borrow().get(&(dock, group))
+            && ids == &self.layout.docks[dock].groups[group].tabs
+        {
+            return painted.iter().find(|(i, _)| *i == tab).map(|(_, rect)| *rect);
+        }
         let p = self
             .geometry
             .panels
@@ -3002,7 +3138,7 @@ impl Editor {
         // a side column's edge or between its panels; over the middle of
         // the workspace it stays floating (`Layout::floating_drop_target`).
         let preview = self.layout.floating_drop_target(
-            &self.geometry,
+            &self.geometry_with_painted_tabs(),
             self.dock_bounds,
             at.0,
             at.1,
@@ -3041,7 +3177,7 @@ impl Editor {
         if self
             .panel_undo
             .last()
-            .is_some_and(|(_, after)| *after != before)
+            .is_some_and(|entry| *entry.after() != before)
         {
             self.panel_undo.clear();
         }
@@ -3049,7 +3185,7 @@ impl Editor {
         if self.panel_undo.len() == 32 {
             self.panel_undo.remove(0);
         }
-        self.panel_undo.push((before, self.layout.clone()));
+        self.panel_undo.push(PanelHistoryEntry::Layout(before, self.layout.clone()));
         self.slides.snap();
         self.tab_slides.snap();
     }
@@ -3059,32 +3195,68 @@ impl Editor {
             && self.host.as_ref().is_none_or(|h| h.borrow().shell_owns_history())
     }
     fn can_restore_panel_drop(&self, redo: bool) -> bool {
-        if self.gesture.is_some() {
+        if self.gesture.is_some() || self.interface_history_pending {
             return false;
         }
         if redo {
-            self.panel_redo.last().is_some_and(|(before, _)| *before == self.layout)
+            self.panel_redo.last().is_some_and(|entry| *entry.before() == self.layout)
         } else {
-            self.panel_undo.last().is_some_and(|(_, after)| *after == self.layout)
+            self.panel_undo.last().is_some_and(|entry| *entry.after() == self.layout)
         }
     }
-    fn restore_panel_drop(&mut self, redo: bool) -> bool {
+
+    /// A script publishes one undo entry after its mutations have settled.
+    /// The callback is deferred out of the Editor borrow before restoring
+    /// Controller, kernel UI state and shell together.
+    pub fn record_interface_history(
+        &mut self,
+        before: Layout,
+        after: Layout,
+        restore: Rc<dyn Fn(bool, &mut App) -> bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel_undo.last().is_some_and(|entry| *entry.after() != before) {
+            self.panel_undo.clear();
+        }
+        self.panel_redo.clear();
+        if self.panel_undo.len() == 32 { self.panel_undo.remove(0); }
+        self.panel_undo.push(PanelHistoryEntry::Interface { before, after, restore });
+        cx.notify();
+    }
+
+    fn restore_panel_drop(&mut self, redo: bool, cx: &mut Context<Self>) -> bool {
         if !self.can_restore_panel_drop(redo) {
             return false;
         }
-        let (from, to) = if redo {
-            (&mut self.panel_redo, &mut self.panel_undo)
-        } else {
-            (&mut self.panel_undo, &mut self.panel_redo)
-        };
-        let Some((before, after)) = from.pop() else {
-            return false;
-        };
-        self.layout = if redo { after.clone() } else { before.clone() };
-        to.push((before, after));
-        self.slides.snap();
-        self.tab_slides.snap();
-        self.save();
+        let from = if redo { &mut self.panel_redo } else { &mut self.panel_undo };
+        let Some(entry) = from.pop() else { return false; };
+        match &entry {
+            PanelHistoryEntry::Layout(before, after) => {
+                self.layout = if redo { after.clone() } else { before.clone() };
+                let to = if redo { &mut self.panel_undo } else { &mut self.panel_redo };
+                to.push(entry);
+                self.slides.snap();
+                self.tab_slides.snap();
+                self.save();
+            }
+            PanelHistoryEntry::Interface { restore, .. } => {
+                let restore = restore.clone();
+                self.interface_history_pending = true;
+                let editor = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let ok = restore(redo, cx);
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |e, cx| {
+                            e.interface_history_pending = false;
+                            // Failed restores do not consume history.
+                            let to = if redo == ok { &mut e.panel_undo } else { &mut e.panel_redo };
+                            to.push(entry);
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        }
         true
     }
     /// Ends the drag in progress as a release does: a panel moved lands
@@ -3356,6 +3528,10 @@ impl Editor {
             })
             .map(|p| p.rect)
     }
+    pub fn interface_dock_bounds(&self) -> BTreeMap<String, Rect> {
+        self.geometry.side_docks.iter().filter_map(|(index, rect)|
+            self.layout.docks.get(*index).map(|dock| (dock.id.clone(), *rect))).collect()
+    }
     /// The window-point rect of a mounted window chrome rail (`chrome.topBar`,
     /// `chrome.bottomBar`, `chrome.leftRail`, `chrome.rightRail`) in the last
     /// layout pass; `None` when unmounted or hidden.
@@ -3530,8 +3706,12 @@ impl Editor {
         } else {
             record["extensions"] = extensions.into();
         }
+        let undo = std::mem::take(&mut self.panel_undo);
+        let redo = std::mem::take(&mut self.panel_redo);
         self.activate_record(record);
-        let write = workspace::Write::Default(layout.workspace.clone());
+        self.panel_undo = undo;
+        self.panel_redo = redo;
+        let write = workspace::Write::Default(Some(layout.workspace.clone()));
         Rc::make_mut(&mut self.workspaces).apply(&write);
         self.outbox.push(write);
         cx.notify();
@@ -3651,6 +3831,10 @@ impl Editor {
         }
     }
     /// The status bar's workspace pop-up: presets (current checked) and saved ones.
+    pub fn status_workspace_menu(&self, position: Point<Pixels>) {
+        self.workspace_menu(position);
+    }
+
     fn workspace_menu(&self, position: Point<Pixels>) {
         let Some(h) = &self.host else { return };
         // Built-ins, then saved workspaces (a quiet separator between).
@@ -4239,6 +4423,8 @@ impl Editor {
         };
         let toolbar_strip_h = if has_toolbar_strip { m.control } else { 0. };
         if let Some(home) = self.integration.clone().and_then(|i| i.home(w, cx)) {
+            if let Some(i) = &self.integration { i.publish_panel_header_regions(vec![], cx); }
+            self.painted_header_tabs.borrow_mut().clear();
             let top = native_top + toolbar_strip_h;
             let toolbar_strip = build_toolbar_strip(native_top, cx);
             return self
@@ -5325,6 +5511,9 @@ impl Editor {
             w: (f32::from(viewport.width) - left_rail_w - right_rail_w).max(0.),
             h: (f32::from(viewport.height) - bottom_reserved - bottom_margin).max(0.),
         };
+        let header_plans = self.integration.as_ref().map(|i| i.panel_header_plans(cx)).unwrap_or_default();
+        let mut header_facts = Vec::new();
+        self.painted_header_tabs = Rc::default();
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
         let mut fit_clipped: Vec<(String, String)> = vec![];
@@ -5344,8 +5533,24 @@ impl Editor {
                     (surface == &id || !self.panel_order.contains(surface))
                         && !native_panels.bodies.iter().any(|(key, _)| key == surface)
                 });
-            let tabs = group.tabs.clone();
-            let active = group.active.min(tabs.len() - 1);
+            let native_tabs = group.tabs.clone();
+            let protected = native_tabs.iter().any(|id| pm_design::is_protected_ui_target(id).is_some());
+            let region_key = header_region_key("docked", &native_tabs);
+            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
+            let native_title = |tab: &str| {
+                header_mod_for(tab)
+                    .and_then(|patch| patch.title.as_deref())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::strings::apply(panels.title(tab)).into_owned())
+            };
+            let source: Vec<_> = native_tabs.iter().map(|tab| (tab.clone(), native_title(tab))).collect();
+            let plan = (!protected).then(|| header_plans.get(&region_key)).flatten()
+                .filter(|(native, plan)| native == &source && valid_header_plan(plan, &native_tabs))
+                .map(|(_, plan)| plan);
+            let tabs: Vec<String> = plan.map(|plan| plan.iter().map(|(id, _)| id.clone()).collect())
+                .unwrap_or_else(|| native_tabs.clone());
+            let active = tabs.iter().position(|tab| tab == &id).unwrap_or(0);
+            let track_group = layout::Group { tabs: tabs.clone(), active, ..group.clone() };
             // Folded to its header (a double-click on the header).
             let hide_header = self.group_header_hidden(group);
             let header_height = if hide_header { 0. } else { m.header };
@@ -5387,12 +5592,9 @@ impl Editor {
             };
             let top_slot = with_mounted("top", top_slot);
             let bottom_slot = with_mounted("bottom", bottom_slot);
-            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
             let tab_title = |tab: &str| {
-                header_mod_for(tab)
-                    .and_then(|patch| patch.title.as_deref())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| crate::strings::apply(panels.title(tab)).into_owned())
+                plan.and_then(|p| p.iter().find(|(id, _)| id == tab))
+                    .map(|(_, title)| title.clone()).unwrap_or_else(|| native_title(tab))
             };
             let tab_decoration = |tab: &str| {
                 let patch = header_mod_for(tab);
@@ -5436,6 +5638,20 @@ impl Editor {
                 })
                 .collect();
             let header_rect = self.geometry.header_rect(&p, &t);
+            if !protected {
+                header_facts.push(serde_json::json!({
+                    "key": region_key, "kind": "docked", "active": id,
+                    "tabs": native_tabs.iter().map(|tab| {
+                        let (icon, badge) = tab_decoration(tab);
+                        serde_json::json!({"id":tab,"title":native_title(tab),"icon":icon,"badge":badge,"closable":layout::closable(tab)})
+                    }).collect::<Vec<_>>(),
+                    "hidden":hide_header,"collapsed":collapsed,
+                    "maximized":self.maximized_panel.is_some(),"bounds":header_rect,
+                    "visible":!hide_header, "dock":self.layout.docks[p.dock].id, "group":p.group,
+                    "actions": self.integration.as_ref().map(|i| i.panel_header_actions(&id,cx).into_iter()
+                        .map(|a| serde_json::json!({"id":a.id,"label":a.label,"icon":a.icon,"tooltip":a.tooltip,"active":a.active,"command":a.command})).collect::<Vec<_>>()).unwrap_or_default(),
+                }));
+            }
             let header_offset = if hide_header {
                 0.
             } else {
@@ -5614,7 +5830,7 @@ impl Editor {
                 .integration
                 .as_ref()
                 .is_some_and(|i| i.paints_own_ground(&id, cx));
-            let custom_title = header_mod_for(&id).is_some_and(|patch| {
+            let custom_title = tab_title(&id) != native_title(&id) || header_mod_for(&id).is_some_and(|patch| {
                 patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
             });
             let custom = self
@@ -5736,6 +5952,13 @@ impl Editor {
             let shell_title = !header_replaced
                 && !explicit_empty_title
                 && (multi || custom.is_none() || id == "scopes" || custom_title);
+            if !protected && let Some(facts) = header_facts.last_mut() {
+                facts["customTools"] = serde_json::json!(custom.is_some());
+                facts["shellTitle"] = serde_json::json!(shell_title);
+                facts["headerStyle"] = serde_json::json!(header_style);
+                facts["tabStyle"] = serde_json::json!(tab_style);
+                facts["stickyOffset"] = serde_json::json!(header_offset);
+            }
             if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }
@@ -5786,20 +6009,20 @@ impl Editor {
                 let gaps = TAB_SPACING * tabs.len().saturating_sub(1) as f32;
                 let fits_without =
                     tab_viewport_width(p.rect.w - tab_inset, tools, false, restore, &t);
-                let overflow = multi && group.tab_track(fits_without - gaps, &widths).scroll > 0.;
+                let overflow = multi && track_group.tab_track(fits_without - gaps, &widths).scroll > 0.;
                 let viewport = if overflow {
                     tab_viewport_width(p.rect.w - tab_inset, tools, true, restore, &t)
                 } else {
                     fits_without
                 };
-                let track = group.tab_track(viewport - gaps, &widths);
+                let track = track_group.tab_track(viewport - gaps, &widths);
                 let scrolling = multi && track.scroll > 0.;
                 if scrolling {
                     fit_scrolling.push(tabs.iter().map(|t| t.to_string()).collect());
                 }
                 let content = track.widths.iter().sum::<f32>() + gaps;
                 let limit = (content - viewport).max(0.);
-                let tab_key = tabs[0].clone();
+                let tab_key = native_tabs[0].clone();
                 let offset = if scrolling {
                     let state = self.tab_scrolls.entry(tab_key.clone()).or_default();
                     state.reveal(&id, active, viewport, &track.widths, limit);
@@ -5810,6 +6033,11 @@ impl Editor {
                 };
                 let clip_width = viewport;
                 let (first, visible) = visible_tabs(&track.widths, offset, viewport);
+                if !protected && let Some(facts) = header_facts.last_mut() {
+                    facts["overflow"] = serde_json::json!(overflow);
+                    facts["scroll"] = serde_json::json!({"offset":offset,"limit":limit,"viewport":viewport,
+                        "first":first,"visibleCount":visible});
+                }
                 let single_width = (p.rect.w - tools - m.inset - m.gap * 2.).max(0.);
                 let measure_label =
                     |label: &str| measure_tab_text(label, label_size, label_weight, w);
@@ -5866,7 +6094,8 @@ impl Editor {
                     }
                     let tab_left = span_x;
                     let span_width = if multi { drawn } else { *label_width };
-                    spans.push((ti, span_x, span_x + span_width));
+                    let logical_index = native_tabs.iter().position(|id| id == tab).unwrap();
+                    spans.push((logical_index, span_x, span_x + span_width));
                     span_x += drawn + TAB_SPACING;
                     // A tab given a new place in its strip slides to it.
                     let slide = self.tab_slides.offset(
@@ -5893,6 +6122,7 @@ impl Editor {
                             });
                     }
                     let tabid = tab.clone();
+                    let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
                     let ghost = lifted.is_some_and(|d| d.id == *tab || (d.stack && d.id == id));
@@ -5920,14 +6150,10 @@ impl Editor {
                         .tab_index(0)
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             if event.is_keyboard() {
-                                // `p` is from the last layout pass (see `Layout::placed`).
-                                if let Some(g) = this
-                                    .layout
-                                    .docks
-                                    .get_mut(p.dock)
-                                    .and_then(|d| d.groups.get_mut(p.group))
-                                {
-                                    g.active = ti;
+                                // Resolve the identity in the current layout,
+                                // not the authored visual index from this frame.
+                                if let Some((dock, group, index)) = this.layout.find(&keyboard_id) {
+                                    this.layout.docks[dock].groups[group].active = index;
                                 }
                                 this.save();
                                 cx.notify();
@@ -6169,7 +6395,34 @@ impl Editor {
                         ),
                     );
                 }
-                tab_spans.insert((p.dock, p.group), spans);
+                // The row's children are the actual GPUI native tab primitives,
+                // in the authored order. Record their prepaint bounds, clipped
+                // by the current header and scroll viewport.
+                if plan.is_some() && !hide_header {
+                    let cache = self.painted_header_tabs.clone();
+                    let key = (p.dock, p.group);
+                    let ids = native_tabs.clone();
+                    let indices: Vec<_> = spans.iter().map(|s| s.0).collect();
+                    cache.borrow_mut().insert(key, (ids.clone(), vec![]));
+                    row = row.on_children_prepainted(move |bounds, window, _| {
+                        let clip = window.content_mask().bounds;
+                        let mut painted: Vec<_> = indices.iter().copied().zip(bounds).filter_map(|(i, b)| {
+                            let left = b.origin.x.max(clip.origin.x);
+                            let right = b.bottom_right().x.min(clip.bottom_right().x);
+                            let top = b.origin.y.max(clip.origin.y);
+                            let bottom = b.bottom_right().y.min(clip.bottom_right().y);
+                            (right > left && bottom > top).then(|| (i, Rect {
+                                x:left.into(),y:top.into(),w:(right-left).into(),h:(bottom-top).into(),
+                            }))
+                        }).collect();
+                        painted.sort_by(|a,b| a.1.x.total_cmp(&b.1.x));
+                        cache.borrow_mut().insert(key, (ids.clone(), painted));
+                    });
+                    // Never use the native estimates for an authored region.
+                    tab_spans.insert(key, vec![]);
+                } else {
+                    tab_spans.insert((p.dock, p.group), spans);
+                }
                 if multi {
                     let strip = div()
                         .id(format!("tab-strip-{}-{}", p.dock, p.group))
@@ -7299,6 +7552,7 @@ impl Editor {
             })
             .flatten();
         let mut has_center = false;
+        let mut status_slot_ids = Vec::new();
         let mut status_zones = [
             ("left", "statusBar.left"),
             ("center", "statusBar.center"),
@@ -7306,6 +7560,9 @@ impl Editor {
         ]
             .map(|(side, slot_id)| {
                 let slots = slot(slot_id, w, cx);
+                if !slots.is_empty() {
+                    status_slot_ids.push(slot_id);
+                }
                 let items = status_items(&status_items_list, side);
                 if slots.is_empty() && items.is_empty() {
                     return None;
@@ -7430,6 +7687,12 @@ impl Editor {
                 .and_then(|p| p.title.as_deref())
                 .unwrap_or_else(|| panels.title(float_id))
                 .to_owned();
+            let float_tabs = vec![float_id.clone()];
+            let region_key = header_region_key("floating", &float_tabs);
+            let native_title = title.clone();
+            let title = header_plans.get(&region_key)
+                .filter(|(source, p)| source.as_slice() == [(float_id.clone(), native_title.clone())] && valid_header_plan(p, &float_tabs))
+                .map(|(_, p)| p[0].1.clone()).unwrap_or(title);
             let icon = header_mod.and_then(|p| p.icon.as_deref());
             let badge = header_mod
                 .and_then(|p| p.badge.as_deref())
@@ -7441,6 +7704,13 @@ impl Editor {
             } else {
                 m.header
             };
+            header_facts.push(serde_json::json!({
+                "key":region_key,"kind":"floating","active":float_id,
+                "tabs":[{"id":float_id,"title":native_title,"icon":icon,"badge":badge,"closable":false}],
+                "hidden":hide_header,"visible":!hide_header,"collapsed":false,"maximized":false,
+                "headerStyle":float_header_style,
+                "bounds":{"x":float_rect.x,"y":float_rect.y,"w":float_rect.width,"h":header_h}
+            }));
             let body = self
                 .integration
                 .as_ref()
@@ -7639,11 +7909,11 @@ impl Editor {
                 float_panel.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
             );
         }
+        if let Some(i) = &self.integration {
+            i.publish_panel_header_regions(header_facts, cx);
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
-        }
-        if !status_visible {
-            return root.into_any_element();
         }
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
@@ -7680,6 +7950,53 @@ impl Editor {
                 "statusBar",
                 "chrome.statusBar",
             );
+        let status_bounds = Rect {
+            x: 0.,
+            y: f32::from(viewport.height) - effective_status_h,
+            w: f32::from(viewport.width),
+            h: effective_status_h,
+        };
+        let status_state = serde_json::json!({
+            "visible": status_visible,
+            "chrome": self.chrome.status_bar,
+            "slots": status_slot_ids,
+            "state": left,
+            "offline": offline,
+            "dimensions": dimensions,
+            "workspace": workspace,
+            "items": (["left", "center", "right"].into_iter()
+                .flat_map(|side| status_items(&status_items_list, side)).collect::<Vec<_>>()),
+            "leadingMount": sb_leading_mount,
+            "trailingMount": sb_trailing_mount,
+            "componentState": component_state,
+            "nativeStyleOverride": ws_style.has_override || status_bar_style.has_override,
+            "workspaceStyle": ws_style,
+            "statusStyle": status_bar_style,
+        });
+        let mut chrome_mounts = crate::integration::ChromeMounts::new();
+        if sb_leading_mount.is_some() || sb_trailing_mount.is_some() {
+            let mount_kit = Rc::new(
+                crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+                    .with_controls(&self.controls),
+            );
+            for (id, mount) in [("statusBar.leading", sb_leading_mount), ("statusBar.trailing", sb_trailing_mount)] {
+                if let Some(mount) = mount {
+                    let (kit, spec, state, interaction) = (
+                        mount_kit.clone(), mount.component.clone(),
+                        component_state.clone(), component_interaction.clone(),
+                    );
+                    chrome_mounts.insert(id.into(), Rc::new(move || {
+                        kit.render_component_interactive(&spec, &state, &interaction)
+                    }));
+                }
+            }
+        }
+        let status_surface = self.integration.as_ref().and_then(|i| {
+            i.status_bar_surface(status_state, status_bounds, &self.workspace_focus, chrome_mounts, w, cx)
+        });
+        if !status_visible {
+            return root.into_any_element();
+        }
         let leading_el = if let Some(mount) = sb_leading_mount {
             let mounted = kit.render_component_interactive(
                 &mount.component,
@@ -7837,7 +8154,7 @@ impl Editor {
                         .child(workspace.to_string())
                         .child(crate::symbol::symbol(
                             "chevron.up.chevron.down",
-                            m.symbol_inline - 2.,
+                            m.status_workspace_symbol,
                             crate::symbol::Weight::Medium,
                             ws_chevron,
                             w,
@@ -7927,12 +8244,12 @@ impl Editor {
         if let Some(f) = self.ink.filter("status", std::time::Instant::now(), c.accent, c.panel) {
             status_bar = status_bar.filter(vec![f]);
         }
-        root.child(
-            status_bar
-                .child(leading_el)
-                .children(status_center)
-                .child(trailing_el),
-        )
+        let status_bar = if let Some(surface) = status_surface {
+            status_bar.child(div().size_full().child(surface))
+        } else {
+            status_bar.child(leading_el).children(status_center).child(trailing_el)
+        };
+        root.child(status_bar)
         .into_any_element()
     }
 }
@@ -8919,7 +9236,7 @@ mod keyboard_tests {
             .update(&mut cx, |v, w, cx| {
                 assert_eq!(
                     v.panel_order,
-                    ["assets", "viewer", "inspector", "fxbrowser", "timeline"]
+                    ["assets", "viewer", "inspector", "fxbrowser", "agent", "timeline"]
                 );
                 let order = v.panel_order.clone();
                 for id in order.iter().chain(order.iter().take(1)) {
@@ -8941,6 +9258,8 @@ mod keyboard_tests {
         window
             .update(&mut cx, |v, w, cx| {
                 assert!(!v.panel_order.iter().any(|id| id == "fxbrowser"));
+                v.command(command("shellPanelPrevious"), w, cx);
+                assert!(v.panel_focus["agent"].is_focused(w));
                 v.command(command("shellPanelPrevious"), w, cx);
                 assert!(v.panel_focus["easing"].is_focused(w));
             })
@@ -10078,6 +10397,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn interface_history_restores_one_group_per_shell_undo_and_redo(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, Rc::new(Kernel::default())));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |v, _| v.capture_ui_snapshot());
+        let mut changed = before.clone();
+        changed.control_plane.layout.docks[0].size = Some(280.);
+        changed.control_plane.chrome.status_bar.visible = Some(false);
+        changed.control_plane.chrome.timeline.timecode_size = Some(24.);
+        let mut after = changed.clone();
+        after.control_plane.chrome.status_bar.visible = Some(true);
+        for (b, a) in [(before.clone(),changed.clone()),(changed.clone(),after.clone())] {
+            let weak = view.downgrade();
+            let (old,new) = (b.control_plane.layout.clone(),a.control_plane.layout.clone());
+            view.update(cx, |v,cx| {
+                v.restore_ui_snapshot(&a,cx).unwrap();
+                v.record_interface_history(old,new,Rc::new(move |redo,cx| {
+                    weak.upgrade().is_some_and(|v|v.update(cx, |v,cx|
+                        v.restore_ui_snapshot(if redo {&a} else {&b},cx).is_ok()))
+                }),cx);
+            });
+        }
+        for (command, expected) in [("undo",&changed),("undo",&before),("redo",&changed),("redo",&after)] {
+            cx.update(|w,cx| view.update(cx, |v,cx| {
+                assert!(v.menu_state_with_focus(w,cx).interface_history[usize::from(command == "redo")]);
+                v.command(crate::native::Command { name:command.into(),args:vec![],token:None },w,cx);
+            }));
+            cx.run_until_parked();
+            view.read_with(cx, |v,_| {
+                let actual = v.capture_ui_snapshot();
+                assert_eq!(actual.control_plane.layout, expected.control_plane.layout);
+                assert_eq!(actual.control_plane.chrome, expected.control_plane.chrome);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn panel_away_show_extension_from_menu_reveals_its_body(cx: &mut TestAppContext) {
         let kernel = Rc::new(Kernel::default());
         kernel.contributed.borrow_mut().push(("fixture.pexels".into(), "Pexels".into()));
@@ -11078,8 +11433,15 @@ mod tests {
         use gpui::MouseButton;
 
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+            e
+        });
         cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(!v.painted_header_tabs.borrow().is_empty()));
         let before = view.read_with(cx, |v, _| v.layout.clone());
         let writes = view.read_with(cx, |v, _| v.outbox.len());
         let from = view.read_with(cx, |v, _| tab_middle(v, "inspector"));
@@ -11356,6 +11718,14 @@ mod tests {
     /// An extension's body is a native surface placed from a rect.
     struct NativeBody {
         aliases: bool,
+        authored: bool,
+        reversed: bool,
+        plans: RefCell<crate::integration::HeaderPlans>,
+    }
+    impl NativeBody {
+        fn new(aliases: bool, authored: bool, reversed: bool) -> Self {
+            Self { aliases, authored, reversed, plans: RefCell::default() }
+        }
     }
     impl crate::integration::Integration for NativeBody {
         fn observe(&self, _: &mut gpui::Context<Editor>) {}
@@ -11370,6 +11740,20 @@ mod tests {
             _: &mut App,
         ) -> Option<AnyElement> {
             None
+        }
+        fn panel_header_plans(&self, _: &App) -> crate::integration::HeaderPlans {
+            self.plans.borrow().clone()
+        }
+        fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, _: &mut App) {
+            if !self.authored { return; }
+            *self.plans.borrow_mut() = facts.iter().map(|f| {
+                let mut tabs: Vec<_> = f["tabs"].as_array().unwrap().iter().map(|tab| {
+                    (tab["id"].as_str().unwrap().to_owned(), tab["title"].as_str().unwrap().to_owned())
+                }).collect();
+                let source = tabs.clone();
+                if self.reversed { tabs.reverse(); }
+                (f["key"].as_str().unwrap().to_owned(), (source, tabs))
+            }).collect();
         }
         fn native_panel(&self, id: &str, _: &App) -> bool {
             id == "inspector" || (self.aliases && id == "assets")
@@ -11387,10 +11771,165 @@ mod tests {
     }
 
     #[gpui::test]
+    fn panel_header_authored_order_uses_actual_tab_hits(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, true)));
+            e
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panel:tabwith:inspector:agent", cx));
+            assert!(v.shell_command("panel:activate:inspector", cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let from = view.read_with(cx, |v, _| {
+            let (d, g, index) = v.layout.find("agent").unwrap();
+            let x = v.tab_rect("agent").unwrap().x;
+            let other = v.tab_rect("inspector").unwrap().x;
+            let (ids, painted) = &v.painted_header_tabs.borrow()[&(d, g)];
+            assert_eq!(ids, &v.layout.docks[d].groups[g].tabs);
+            assert!(painted.iter().any(|(i, r)| *i == index && r.x == x));
+            let inspector_index = v.layout.find("inspector").unwrap().2;
+            assert_eq!(x < other, index > inspector_index);
+            let geometry = v.geometry_with_painted_tabs();
+            for (tab_index, rect) in painted {
+                let target = v.layout.drop_target(&geometry, v.dock_bounds,
+                    rect.x + rect.w * 0.1, rect.y + rect.h * 0.5, &v.tokens).unwrap().target;
+                assert_eq!(target, layout::DropTarget::Tab {dock:d,group:g,index:*tab_index});
+            }
+            let (last_index, last) = painted.last().unwrap();
+            let target = v.layout.drop_target(&geometry, v.dock_bounds,
+                last.x + last.w * 0.9, last.y + last.h * 0.5, &v.tokens).unwrap().target;
+            assert_eq!(target, layout::DropTarget::Tab {dock:d,group:g,index:last_index+1});
+            tab_middle(v, "agent")
+        });
+        press(cx, from);
+        cx.simulate_mouse_up(at(from), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d, g, _) = v.layout.find("agent").unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].active(), "agent");
+        });
+    }
+
+    #[gpui::test]
+    fn panel_header_authored_reorders_then_docks_as_a_separate_group(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+            e
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panel:tabwith:inspector:agent", cx));
+            assert!(v.shell_command("panel:activate:inspector", cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (first, second, from, to) = view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find("agent").unwrap();
+            let tabs = &v.layout.docks[d].groups[g].tabs;
+            assert_eq!(tabs.len(), 2);
+            assert!(v.painted_header_tabs.borrow().contains_key(&(d,g)));
+            let last = v.tab_rect(&tabs[1]).unwrap();
+            (tabs[0].clone(), tabs[1].clone(), tab_middle(v,&tabs[0]),
+                (last.x+last.w*0.85,last.y+last.h*0.5))
+        });
+        press(cx, from);
+        pull(cx, from, to);
+        rest(cx, &view);
+        cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (from, to) = view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find(&first).unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].tabs, [second.clone(),first.clone()]);
+            assert!(v.tab_rect(&second).unwrap().x < v.tab_rect(&first).unwrap().x);
+            let left = stack_rect(v, "assets");
+            (tab_middle(v,&first), (left.x+left.w*0.5,left.y+left.h*0.92))
+        });
+        press(cx, from);
+        pull(cx, from, to);
+        rest(cx, &view);
+        cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find(&first).unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].tabs, [first]);
+            assert_eq!(v.layout.docks[d].id, "left");
+        });
+    }
+
+    #[gpui::test]
+    fn panel_header_authored_overflow_hidden_and_floating_regions(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true, ..Default::default()
+        });
+        let probe = Rc::new(NativeBody::new(false, true, false));
+        let bridge = probe.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(bridge);
+            e
+        });
+        view.update(cx, |v, cx| {
+            v.layout = Layout::preset("design");
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            v.layout.docks[d].size = Some(215.);
+            v.layout.docks[d].groups[g].tabs.extend(["anchor", "three-long-extra-tabs", "four-extra-tabs"].map(str::to_owned));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (d,g,_) = v.layout.find("inspector").unwrap();
+            let cache = v.painted_header_tabs.borrow();
+            let (ids, painted) = &cache[&(d,g)];
+            assert_eq!(ids.len(), 4);
+            assert!(!painted.is_empty() && painted.len() < ids.len(), "clipped tab geometry: {painted:?}");
+            assert_eq!(v.geometry_with_painted_tabs().tabs[&(d,g)].len(), painted.len());
+        });
+        view.update(cx, |v, cx| {
+            v.set_panel_header_override("timeline", crate::control_plane::PanelHeaderOverride {
+                hidden: Some(true), ..Default::default()
+            }, cx).unwrap();
+            // Floating chrome follows the same private-region lifecycle, but
+            // retains its original native Dock button.
+            v.chrome.floating_panels.insert("color".into(), crate::control_plane::FloatingPanelRect {
+                x: 260., y: 180., width: 230., height: 150., visible: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.tab_rect("timeline").is_none(), "hidden tab has no hit rectangle");
+            assert!(probe.plans.borrow().keys().any(|key| key.starts_with("floating:")));
+        });
+        view.update(cx, |v, cx| {
+            v.chrome.floating_panels.remove("color");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!probe.plans.borrow().keys().any(|key| key.starts_with("floating:")));
+    }
+
+    #[gpui::test]
     fn panel_calm_native_slot_is_published_once_per_body(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
-            e.integration = Some(Rc::new(NativeBody { aliases: true }));
+            e.integration = Some(Rc::new(NativeBody::new(true, false, false)));
             e
         });
         cx.run_until_parked();
@@ -11415,10 +11954,13 @@ mod tests {
             );
             let (view, cx) = cx.add_window_view(|_, cx| {
                 let mut e = Editor::new(tokens, None, cx);
-                e.integration = Some(Rc::new(NativeBody { aliases: false }));
+                e.integration = Some(Rc::new(NativeBody::new(false, true, false)));
                 e
             });
             cx.run_until_parked();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| assert!(!v.painted_header_tabs.borrow().is_empty()));
             crate::drag::set_frame_time(Some(std::time::Instant::now()));
             let m = view.read_with(cx, |v, _| v.tokens.metrics);
             let edge = m.border.max(m.splitter_reach);
@@ -11475,7 +12017,7 @@ mod tests {
                 None,
                 cx,
             );
-            e.integration = Some(Rc::new(NativeBody { aliases: false }));
+            e.integration = Some(Rc::new(NativeBody::new(false, false, false)));
             e
         });
         // The column outgrows its viewport: a saved group height taller than
@@ -12055,7 +12597,7 @@ mod library_capture_tests {
 #[path = "dock_render_tests.rs"]
 mod dock_render_tests;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ExtensionStatusBarItem {
     pub id: String,
     pub side: String,
@@ -12146,6 +12688,20 @@ fn parse_status_bar_override_item(value: &serde_json::Value) -> Option<Extension
             .unwrap_or(!command.is_empty()),
         command,
     })
+}
+
+/// Stable under activation and tab reordering; a changed membership creates
+/// a different region. The broker additionally fences removed incarnations.
+fn header_region_key(kind: &str, tabs: &[String]) -> String {
+    let mut ids = tabs.to_vec();
+    ids.sort();
+    format!("{kind}:{}", serde_json::to_string(&ids).unwrap())
+}
+
+fn valid_header_plan(plan: &[(String, String)], tabs: &[String]) -> bool {
+    plan.len() == tabs.len()
+        && plan.iter().map(|(id, _)| id).collect::<BTreeSet<_>>() == tabs.iter().collect()
+        && tabs.iter().all(|id| pm_design::is_protected_ui_target(id).is_none())
 }
 
 fn panel_header_alias(id: &str) -> Option<&'static str> {
@@ -12964,6 +13520,19 @@ mod chrome_rail_tests {
 
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
+
+                // 4. Onboarding's named preset must write the whole workspace,
+                // not just the shell's theme and controls.
+                let before = v.control_plane();
+                let (bundle, preset) = crate::interface_mod::build_onboarding_blend(
+                    &["after-effects".into()], "");
+                v.apply_persisted_interface_mod(bundle, Some(&preset), cx).unwrap();
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "after-effects");
+                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
+                    before.active_workspace_id);
+                assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");
             })
             .unwrap();
     }

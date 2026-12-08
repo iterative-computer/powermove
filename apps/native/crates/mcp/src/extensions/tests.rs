@@ -416,3 +416,37 @@ fn forks_follow_the_shipped_built_ins_quietly() {
     assert_eq!(done[0]["status"], "updated", "{done:?}");
     assert_eq!(fs::read_to_string(&live).unwrap(), "a\nB\nc\nD\nE\n");
 }
+
+/// A save to the fork while it is being rebased wins: the rebase of the
+/// older files is not published over it, and the fork is tried again (from
+/// what was saved) at the next launch.
+#[test]
+fn a_fork_saved_during_its_rebase_keeps_the_save() {
+    let f = Fixture::new();
+    let builtin = f.host.builtins.join("timeline");
+    fs::create_dir_all(&builtin).unwrap();
+    let manifest = json!({"id":"timeline","name":"Timeline","version":"1.0.0","apiVersion":4,"entry":"index.tsx","author":"powermove"}).to_string();
+    fs::write(builtin.join("manifest.json"), &manifest).unwrap();
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nd\ne\n").unwrap();
+    let stage = f.stage("run-1");
+    fork(&f.host, "timeline", None, &stage.staging).unwrap();
+    fs::write(stage.staging.join("timeline-fork/index.tsx"), "a\nB\nc\nd\ne\n").unwrap();
+    publish(&f.host, &stage, &[change("timeline-fork", "created")]).unwrap();
+    let live = f.live().join("timeline-fork/index.tsx");
+
+    fs::write(builtin.join("index.tsx"), "a\nb\nc\nD\ne\n").unwrap();
+    let done = super::follow_shipped_with(&f.host, |id| {
+        assert_eq!(id, "timeline-fork");
+        // The person saves the fork after the rebase read it.
+        fs::write(&live, "SAVED\nB\nc\nd\ne\n").unwrap();
+    })
+    .unwrap();
+    assert_eq!(done[0]["status"], "kept", "{done:?}");
+    assert_eq!(done[0]["changed"], true, "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "SAVED\nB\nc\nd\ne\n", "the save stands");
+
+    // Next launch: tried again, from what was saved.
+    let done = follow_shipped(&f.host).unwrap();
+    assert_eq!(done[0]["status"], "updated", "{done:?}");
+    assert_eq!(fs::read_to_string(&live).unwrap(), "SAVED\nB\nc\nD\ne\n");
+}

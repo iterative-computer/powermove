@@ -311,6 +311,7 @@ impl McpSession {
             presented: Vec::new(),
             control_plane: crate::control_plane::SessionControlPlane::default(),
             script_ui: None,
+            ui: self.ui.clone(),
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

@@ -19,6 +19,13 @@ pub struct PanelHeaderButton {
     pub command: String,
 }
 
+/// Source tabs and authored tabs, both ordered. The shell will not apply an
+/// old authoring result after a native membership, order or title change.
+pub type HeaderPlans = std::collections::BTreeMap<String, (Vec<(String, String)>, Vec<(String, String)>)>;
+
+/// Host-owned components embedded at an authored chrome node's semantic id.
+pub type ChromeMounts = std::collections::BTreeMap<String, Rc<dyn Fn() -> AnyElement>>;
+
 pub trait Integration {
     fn observe(&self, cx: &mut gpui::Context<crate::view::Editor>);
     /// A re-ink swapped the editor to UI an edit asked for earlier
@@ -58,6 +65,12 @@ pub trait Integration {
     fn panel_header_actions(&self, _id: &str, _cx: &App) -> Vec<PanelHeaderButton> {
         Vec::new()
     }
+    /// Private per-window chrome regions. The native tab primitives retain
+    /// their interaction and accessibility handlers; authored roots own order and text.
+    fn panel_header_plans(&self, _cx: &App) -> HeaderPlans {
+        Default::default()
+    }
+    fn publish_panel_header_regions(&self, _facts: Vec<serde_json::Value>, _cx: &mut App) {}
     fn panel_header_mods(&self, _cx: &App) -> Vec<crate::view::PanelHeaderMod> {
         Vec::new()
     }
@@ -69,6 +82,18 @@ pub trait Integration {
         Vec<crate::view::ExtensionStatusBarMod>,
     ) {
         Default::default()
+    }
+    /// Forkable window status strip. The shell retains placement and native fallback.
+    fn status_bar_surface(
+        &self,
+        _state: serde_json::Value,
+        _bounds: Rect,
+        _workspace_focus: &gpui::FocusHandle,
+        _mounts: ChromeMounts,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
     }
     fn extension_slot(
         &self,

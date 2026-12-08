@@ -612,6 +612,8 @@ pub struct TimelineSurface {
     project: String,
     tokens: Tokens,
     controls: ControlStyleRegistry,
+    clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
+    clip_style_scope: Option<(u64, Option<String>)>,
     delegate: Rc<dyn Delegate>,
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
@@ -811,7 +813,26 @@ const END_ROOM: f64 = 48.;
 /// The room a fitted view leaves after the composition's end (v1
 /// `frameView`), so the last strips' ends stand clear of the row scroller.
 const FIT_ROOM: f64 = 40.;
+
+/// A view fitted to the entire composition follows its available width.
+/// A person who zoomed or scrolled away from Fit keeps their working view.
+fn fitted_pps(width: f64, column: f64, duration: f64) -> Option<f64> {
+    (width > 0. && duration > 0.).then(|| {
+        (((width - column).max(1.) - FIT_ROOM).max(1.) / duration).clamp(PPS.0, PPS.1)
+    })
+}
+
+fn follows_time_fit(pps: f64, scroll: f64, width: f64, column: f64, duration: f64) -> bool {
+    scroll.abs() < 1e-9
+        && fitted_pps(width, column, duration).is_some_and(|fit| (fit - pps).abs() < 1e-6)
+}
+
 impl TimelineSurface {
+    fn follows_time_fit(&self) -> bool {
+        follows_time_fit(self.view.pps, self.view.scroll_time,
+            f32::from(self.bounds.size.width) as f64, self.view.layer_column, self.model.index.duration)
+    }
+
     pub fn new(
         kernel: KernelHandle,
         project: String,
@@ -866,6 +887,8 @@ impl TimelineSurface {
             project: project.clone(),
             tokens: tokens.clone(),
             controls,
+            clip_styles: Default::default(),
+            clip_style_scope: None,
             delegate,
             outline,
             client: None,
@@ -1216,15 +1239,43 @@ impl TimelineSurface {
             let follows = new <= 0.5
                 || (self.view.layer_column <= 0.5 && new > 0.5)
                 || ((self.view.layer_column - old).abs() < 0.5 && old != new);
+            let fitted = self.follows_time_fit();
             self.tokens = tokens;
             if follows && (self.view.layer_column - new).abs() >= 0.5 {
                 self.view.layer_column = new;
                 self.outline.column.set(new as f32);
-                self.changed(false, cx);
+                if fitted {
+                    self.fit_time(cx);
+                } else {
+                    self.changed(false, cx);
+                }
             }
             self.frame = None;
             self.rebuild_presentation(cx);
         }
+    }
+    /// An interface mod's gutter is appearance, not the current time/scroll.
+    pub(crate) fn restore_interface_column(&mut self, saved: Option<f64>, cx: &mut Context<Self>) {
+        let fitted = self.follows_time_fit();
+        self.view.column_chosen = saved.is_some();
+        self.view.layer_column = saved.unwrap_or_else(|| default_layer_column(&self.tokens.metrics));
+        self.outline.column.set(self.view.layer_column as f32);
+        if fitted { self.fit_time(cx); } else { self.changed(false, cx); }
+    }
+
+    pub(crate) fn set_clip_styles(&mut self, styles: Arc<pm_panel_timeline::render::ClipStyles>,
+        scope: Option<(u64, Option<String>)>, cx: &mut Context<Self>) {
+        if (Arc::ptr_eq(&self.clip_styles, &styles) || *self.clip_styles == *styles) && self.clip_style_scope == scope { return; }
+        self.clip_styles = styles;
+        self.clip_style_scope = scope;
+        if let Some(scene) = &self.scene {
+            let next = self.with_focus(scene.clone());
+            self.outline.set_scene(Some(next.clone()));
+            self.scene = Some(next);
+        }
+        self.rows = None;
+        self.frame = None;
+        cx.notify();
     }
     pub(crate) fn set_control_styles(
         &mut self,
@@ -1531,10 +1582,10 @@ impl TimelineSurface {
     }
 
     pub fn fit_time(&mut self, cx: &mut Context<Self>) {
-        let width = (f32::from(self.bounds.size.width) as f64 - self.view.layer_column).max(1.);
-        if self.model.index.duration > 0. {
-            self.view.pps =
-                ((width - FIT_ROOM).max(1.) / self.model.index.duration).clamp(PPS.0, PPS.1);
+        if let Some(pps) = fitted_pps(f32::from(self.bounds.size.width) as f64,
+            self.view.layer_column, self.model.index.duration)
+        {
+            self.view.pps = pps;
             self.view.scroll_time = 0.;
             self.changed(true, cx);
         }
@@ -2642,9 +2693,13 @@ impl TimelineSurface {
     ) -> Option<Arc<Frame>> {
         let mut moved = self.bounds != bounds;
         if moved {
+            // A mod can resize the dock (or change its gutter) while the
+            // timeline has never been zoomed. Follow Fit, not a stale number
+            // of pixels per second from the mod's width.
+            let refit = self.bounds.size.width != bounds.size.width && self.follows_time_fit();
             self.bounds = bounds;
             self.frame = None;
-            if !self.fitted && self.model.index.duration > 0. {
+            if (!self.fitted || refit) && self.model.index.duration > 0. {
                 self.fit_time(cx);
             }
             self.clamp_scroll();
@@ -6697,6 +6752,11 @@ impl TimelineSurface {
     fn with_focus(&self, scene: Arc<Scene>) -> Arc<Scene> {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
+        let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
+            *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
+            self.clip_styles.clone()
+        } else { Default::default() };
+        next.set_clip_appearance(styles, self.model.chrome.label_color_mode);
         next.select_transition(
             self.transition_selected
                 .as_ref()
@@ -7745,12 +7805,38 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
     Arc::ptr_eq(&old.index, &next.index)
         && std::ptr::eq(old.rows(), next.rows())
         && old.mode == next.mode
+        && old.chrome == next.chrome
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
         && old.graph_merge == next.graph_merge
         && old.focused_group == next.focused_group
         && old.reveal_serial == next.reveal_serial
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_chrome_change_invalidates_timeline_layout() {
+    let mut old = TimelineModel::default();
+    old.chrome.columns = Some(vec!["label".into()]);
+    let mut next = old.clone();
+    assert!(same_timeline_layout(&old, &next));
+    next.chrome.columns = None;
+    assert!(!same_timeline_layout(&old, &next));
+}
+
+#[cfg(test)]
+mod chrome_layout_tests {
+    use super::{TimelineModel, same_timeline_layout};
+
+    #[test]
+    fn workspace_chrome_change_is_not_a_selection_only_timeline_update() {
+        let old = TimelineModel::default();
+        let mut next = old.clone();
+        assert!(same_timeline_layout(&old, &next));
+        next.chrome.columns = Some(vec!["label".into(), "blendMode".into()]);
+        assert!(!same_timeline_layout(&old, &next));
+    }
 }
 
 fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) -> Option<Arc<Graph>> {
@@ -10223,6 +10309,14 @@ fn paint_with_controls(
         .clip
         .map(|c| Bounds::new(at(c.x, c.y), size(px(c.width as f32), px(c.height as f32))));
     let draw = |window: &mut Window, cx: &mut App| match op.shape {
+        "symbol" => {
+            if let Some(name) = op.detail["symbol"].as_str()
+                && let Some(image) = pm_shell::symbol::rasterize(name, b.width as f32,
+                    pm_shell::symbol::Weight::Regular, op.color, window.scale_factor())
+            {
+                let _ = window.paint_image(area, area, Corners::default(), 0., image, 0, false);
+            }
+        }
         "vector-live" => {
             let period = op.detail["period"].as_f64().unwrap_or(1.).max(1.);
             let phase = op.detail["phase"].as_f64().unwrap_or_default();
@@ -11364,6 +11458,19 @@ mod cull_tests {
             covered,
             decorative: false,
         }
+    }
+
+    #[test]
+    fn interface_resize_refits_only_a_fitted_timeline() {
+        use super::{fitted_pps, follows_time_fit};
+        let stock = fitted_pps(1116., 320., 12.).unwrap();
+        let modified = fitted_pps(1046., 330., 12.).unwrap();
+        assert_eq!(stock, 63.);
+        assert!((modified - 56.333333333333336).abs() < 1e-9);
+        assert!(follows_time_fit(stock, 0., 1116., 320., 12.));
+        assert!(follows_time_fit(modified, 0., 1046., 330., 12.));
+        assert!(!follows_time_fit(150., 0., 1046., 330., 12.), "manual zoom");
+        assert!(!follows_time_fit(modified, 2., 1046., 330., 12.), "manual scroll");
     }
 
     #[test]

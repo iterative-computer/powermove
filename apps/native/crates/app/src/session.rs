@@ -190,6 +190,7 @@ thread_local! {
 pub struct Controller {
     pub builtins: crate::builtins::Host,
     pub extensions: crate::extensions::Extensions,
+    pub(crate) bridge_windows: Option<crate::panel_bridge::Shared>,
     pub(crate) project_extension_scope: Option<(u64, pm_compat_runner::host::ProjectScope)>,
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
@@ -369,7 +370,6 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
-    pub(crate) svg_sources: crate::svg_source::Watch,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -703,7 +703,8 @@ impl pm_shell::integration::Integration for Bridge {
                     interface_mods,
                     hidden_panel_headers,
                     cx,
-                )
+                );
+                crate::panel_bridge::refresh_interface_mod(c, cx);
             });
         });
     }
@@ -1013,7 +1014,8 @@ impl pm_shell::integration::Integration for Bridge {
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
             let timeline = shown.contains(&"timeline")
-                && !v.extensions.panel_replacements.contains_key("timeline");
+                && (!v.extensions.panel_replacements.contains_key("timeline")
+                    || v.builtins.timeline_place.is_some());
             // A panel not on screen (another one maximised, a workspace
             // without it) leaves no native playhead or timecode behind. Each
             // layout pass clears the places before this runs, so the change
@@ -1097,6 +1099,17 @@ impl pm_shell::integration::Integration for Bridge {
         self.0
             .update(cx, |v, cx| v.slot_elements(id, tokens, window, cx))
     }
+    fn status_bar_surface(
+        &self,
+        state: serde_json::Value,
+        bounds: pm_shell::layout::Rect,
+        workspace_focus: &gpui::FocusHandle,
+        mounts: pm_shell::integration::ChromeMounts,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| v.status_bar_surface(state, bounds, workspace_focus, mounts, window, cx))
+    }
     fn status_bar_extensions(
         &self,
         cx: &App,
@@ -1109,6 +1122,14 @@ impl pm_shell::integration::Integration for Bridge {
             extensions.v4_status.clone(),
             extensions.v4_status_mods.clone(),
         )
+    }
+    fn panel_header_plans(&self, cx: &App) -> pm_shell::integration::HeaderPlans {
+        self.0.read(cx).builtins.live_panel_header_plans()
+    }
+    fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, cx: &mut App) {
+        if let Some(runtime) = &self.0.read(cx).builtins.runtime {
+            runtime.update_panel_header_regions(facts);
+        }
     }
     fn panel_header_mods(&self, cx: &App) -> Vec<pm_shell::view::PanelHeaderMod> {
         self.0.read(cx).extensions.v4_header_mods.clone()
@@ -1755,6 +1776,7 @@ impl Controller {
         Self {
             builtins,
             extensions,
+            bridge_windows: None,
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
@@ -1850,7 +1872,6 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
-            svg_sources: Default::default(),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -2549,11 +2570,22 @@ impl Controller {
         } else if !p.history.waiting && self.message == UNDO_WAITING {
             self.message.clear();
         }
+        let interface_changed = self.published.as_ref().is_none_or(|before|
+            before.workspace != p.workspace
+                || before.ui_state.timeline.get("columns") != p.ui_state.timeline.get("columns")
+                || before.ui_state.timeline.get("nativeLayerColumn") != p.ui_state.timeline.get("nativeLayerColumn"));
         self.published = Some(p);
+        if interface_changed {
+            // Publication may be delivered while the shell is drawing. Never
+            // lease the shell Editor synchronously from that callback.
+            let controller = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = controller.update(cx, |c, cx| crate::panel_bridge::refresh_interface_mod(c, cx));
+            });
+        }
         if tool_ui_changed {
             self.emit_tool_state_events();
         }
-        self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
         }
@@ -5131,12 +5163,6 @@ impl Controller {
                 &serde_json::json!({ "name": &cmd.name, "args": &cmd.args }),
             );
         }
-        if cmd.name == "vector.updateSvg" {
-            if let Some(layer) = cmd.args.first().and_then(serde_json::Value::as_str) {
-                self.update_linked_svg(layer.to_owned(), cx);
-            }
-            return true;
-        }
         if cmd.name == crate::v4_quote::CITE_COMMAND {
             return self
                 .builtins
@@ -5948,9 +5974,13 @@ impl Controller {
                 {
                     let controller = cx.entity().downgrade();
                     cx.defer(move |cx| {
-                        let _ = shell.update(cx, |e, cx| e.toggle_interface_mod(&id, enabled, cx));
                         if let Some(c) = controller.upgrade() {
-                            c.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
+                            if let Err(error) = crate::panel_bridge::toggle_interface_mod_live(&c, &shell, &id, enabled, cx) {
+                                c.update(cx, |ctrl, cx| {
+                                    ctrl.message = format!("Couldn't switch interface mod: {error}");
+                                    cx.notify();
+                                });
+                            }
                         }
                     });
                 }

@@ -5,6 +5,8 @@ mod agent_context;
 pub mod agent_completion;
 mod agent_host;
 mod presets;
+mod panel_header;
+pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
@@ -59,6 +61,7 @@ mod settings;
 pub mod speech;
 mod timeline_easing;
 mod ui_surfaces;
+mod toolbar_declaration;
 pub use ui_surfaces::{BUILTIN_SLOTS, is_protected_surface, is_valid_slot};
 pub mod virtualization;
 mod wakers;
@@ -371,6 +374,9 @@ struct Broker {
     drop_lookup: Mutex<Option<DropLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Value>,
+    status_bar: Mutex<Value>,
+    panel_header_regions: Mutex<panel_header::HeaderRegions>,
+    status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     platform_replies: Mutex<BTreeMap<u64, Value>>,
@@ -415,6 +421,7 @@ struct Broker {
     slots_cleared: Mutex<Vec<String>>,
     /// Layer 1: window toolbar items (`toolbar.contribute`), by panel.
     toolbar_items: ui_surfaces::Contributions,
+    toolbar_declaration: ui_surfaces::Contributions,
     toolbar_mods: ui_surfaces::Contributions,
     toolbar_add_items: ui_surfaces::Contributions,
     status_bar_items: ui_surfaces::Contributions,
@@ -1842,6 +1849,9 @@ impl Builtins {
             drop_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(json!({})),
+            status_bar: Mutex::new(Value::Null),
+            panel_header_regions: Default::default(),
+            status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
             platform_replies: Default::default(),
@@ -1858,6 +1868,7 @@ impl Builtins {
             overlay_interactive: Default::default(),
             slots_cleared: Default::default(),
             toolbar_items: Default::default(),
+            toolbar_declaration: Default::default(),
             toolbar_mods: Default::default(),
             toolbar_add_items: Default::default(),
             status_bar_items: Default::default(),
@@ -2225,6 +2236,9 @@ impl Builtins {
     /// Extension toolbar items since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_items_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         self.broker.toolbar_items.since(seen, "panel")
+    }
+    pub fn toolbar_declaration_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
+        self.broker.toolbar_declaration.since(seen, "panel")
     }
     /// Extension toolbar patches since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_mods_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
@@ -2635,6 +2649,11 @@ impl Builtins {
             (self.broker.wake)();
         }
     }
+    /// Realms contributing timeline chrome, whether or not their manifest
+    /// declared that optional service.
+    pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
+        self.broker.chrome.owners()
+    }
     pub fn update_facts(&self, facts: Value) {
         *self.broker.facts.shared() = facts.clone();
         for entry in self.broker.all_entries() {
@@ -2765,6 +2784,55 @@ impl Builtins {
             "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()", destination
         ))
     }
+    /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
+    pub fn update_status_bar(&self, state: Value) {
+        {
+            let mut previous = self.broker.status_bar.shared();
+            if *previous == state {
+                return;
+            }
+            *previous = state;
+        }
+        if let Some(realm) = self.realms.shared().get("status-bar").cloned() {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    /// Publish the full set of window chrome regions, retiring removed roots.
+    pub fn update_panel_header_regions(&self, facts: Vec<Value>) {
+        if self.broker.panel_header_regions.shared().update(facts)
+            && let Some(realm) = self.realms.shared().get("panel-header").cloned()
+        {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    pub fn panel_header_plans(&self, generation: u64) -> HeaderPlans {
+        if !self.is_panel_generation("panel-header", generation) {
+            return BTreeMap::new();
+        }
+        let plans = self.broker.panel_header_regions.shared().plans(generation);
+        if self.is_panel_generation("panel-header", generation) { plans } else { BTreeMap::new() }
+    }
+
+    /// Current UI source IDs and status facts for read-only window inspection.
+    pub fn interface_sources(&self) -> BTreeMap<String, String> {
+        self.forks.shared().iter().map(|(panel, (fork, _))| (panel.clone(), fork.clone())).collect()
+    }
+
+    pub fn status_bar_facts(&self) -> Value {
+        self.broker.status_bar.shared().clone()
+    }
+
+    pub fn status_bar_is_forked(&self) -> bool {
+        self.forks.shared().contains_key("status-bar")
+    }
+
+    pub fn status_bar_healthy(&self, generation: u64) -> bool {
+        self.is_panel_generation("status-bar", generation)
+            && *self.broker.status_bar_failed.shared() != Some(generation)
+    }
+
     /// A disk inventory prepared by the app worker for this Export sheet.
     pub fn set_export_extensions(&self, extensions: Value) {
         if let Some(entry) = self.broker.entry("export") {
@@ -3825,6 +3893,28 @@ impl EngineProxy for Broker {
                 Ok(Value::Null)
             }
             "ui.surfaces" => Ok(ui_surfaces::surfaces()),
+            "toolbar.requireDeclaration" => {
+                if panel == "toolbar" && self.toolbar_declaration.since(u64::MAX, "panel")
+                    .is_none_or(|(_, list)| list.is_empty()) {
+                    return Err(Error::Invalid("toolbar fork did not publish a declaration"));
+                }
+                Ok(Value::Null)
+            }
+            "toolbar.declare" => {
+                if panel != "toolbar" {
+                    return Err(Error::Invalid("only the toolbar built-in or its fork can declare the toolbar"));
+                }
+                match toolbar_declaration::validate(input) {
+                    Ok(items) => self.toolbar_declaration.set(panel, vec![json!({"items": items})]),
+                    Err(error) => {
+                        self.toolbar_declaration.clear_owner(panel);
+                        self.report(format!("toolbar: {error}"));
+                        return Err(Error::Invalid(error));
+                    }
+                }
+                (self.wake)();
+                Ok(Value::Null)
+            }
             "toolbar.set" | "toolbar.modify.set" | "toolbar.addMenu.set" | "statusBar.set"
             | "statusBar.modify.set" | "panelHeader.modify.set" => {
                 let list = ui_surfaces::validate(operation, input)?;
@@ -4275,7 +4365,24 @@ impl EngineProxy for Broker {
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
+            "chrome.panelHeaders" if panel == "panel-header" => {
+                Ok(self.panel_header_regions.shared().facts())
+            }
+            "chrome.panelHeader.commit" if panel == "panel-header" => {
+                let result = self.panel_header_regions.shared().commit(generation.number, input);
+                (self.wake)();
+                Ok(result)
+            }
+            "chrome.statusBar" if panel == "status-bar" => {
+                Ok(self.status_bar.shared().clone())
+            }
             "report" => {
+                if panel == "panel-header" {
+                    self.panel_header_regions.shared().failed = Some(generation.number);
+                }
+                if panel == "status-bar" {
+                    *self.status_bar_failed.shared() = Some(generation.number);
+                }
                 self.report(format!("{panel}: {input}"));
                 Ok(Value::Null)
             }
@@ -4373,6 +4480,9 @@ impl KernelHooks for Broker {
             return;
         }
         entry.revoked = true;
+        if panel == "panel-header" {
+            self.panel_header_regions.shared().retire(generation.number);
+        }
         {
             let mut generations = self.panel_generations.shared();
             if generations.get(panel).copied() == Some(generation.number) {
@@ -4417,6 +4527,9 @@ impl Broker {
         if let Some(entry) = entry {
             let mut entry = entry.shared();
             entry.revoked = true;
+            if panel == "panel-header" {
+                self.panel_header_regions.shared().retire(entry.generation);
+            }
             self.clear_ui_owner(panel, &mut entry);
         }
     }
@@ -4463,6 +4576,7 @@ impl Broker {
         }
         for registry in [
             &self.toolbar_items,
+            &self.toolbar_declaration,
             &self.toolbar_mods,
             &self.toolbar_add_items,
             &self.status_bar_items,

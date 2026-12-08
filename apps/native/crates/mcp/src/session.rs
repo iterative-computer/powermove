@@ -61,7 +61,8 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
 /// viewer and timeline view, selection, tabs): private to every agent session
 /// (w197), reachable only through `pm.ui.present` when the person asks.
 pub(crate) fn on_the_persons_view(command: &str) -> bool {
-    // Link Clips edits the project (an undoable change), not their view.
+    // Link Clips and the source edits change the project (undoable), not
+    // their view.
     if matches!(
         command,
         "timeline.toggleLink" | "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip"
@@ -240,6 +241,41 @@ pub struct McpSession {
     pub(crate) control_plane: crate::control_plane::SessionControlPlane,
     /// Captured UI control-plane snapshot before a script runs, for atomic rollback.
     pub(crate) script_ui: Option<crate::control_plane::UiControlSnapshot>,
+    /// Visible-interface verification: every UI mutation bumps the revision;
+    /// a whole-window capture after it marks it verified. The completion
+    /// gates (Aero's stop hook, host final verification) refuse to treat a
+    /// UI change as done while `ui_revision > ui_verified_revision`.
+    pub(crate) ui: UiVerification,
+}
+/// What this connection changed in the visible interface and whether the
+/// agent has looked at the whole window since (see [`McpSession::note_ui_change`]).
+#[derive(Clone, Debug, Default)]
+pub struct UiVerification {
+    pub revision: u64,
+    pub verified_revision: u64,
+    /// Distinct operations since the last verified capture (bounded).
+    pub pending: Vec<String>,
+}
+impl UiVerification {
+    pub fn unverified(&self) -> bool {
+        self.revision > self.verified_revision
+    }
+}
+/// Captures that show the whole window (or a whole-window surface), and so
+/// verify interface changes. A single panel or the toolbar alone does not.
+pub(crate) fn verifies_window(panel: &str) -> bool {
+    matches!(
+        panel.trim().to_ascii_lowercase().as_str(),
+        "window" | "editor" | "home" | "recents" | "trash" | "store"
+    )
+}
+/// Tools whose success changes what the person sees in the window.
+pub(crate) fn changes_visible_ui(name: &str, args: &Value) -> bool {
+    match name {
+        "publish_extensions" | "set_panel_layout" => true,
+        "panel_build" => args["event"] == "ready",
+        _ => false,
+    }
 }
 pub(crate) struct ScriptStaging {
     pub(crate) project: String,
@@ -345,7 +381,38 @@ impl McpSession {
             presented: Vec::new(),
             control_plane: crate::control_plane::SessionControlPlane::default(),
             script_ui: None,
+            ui: UiVerification::default(),
         }
+    }
+    /// Records a visible interface change (`what` is the op or tool name).
+    /// Mirrors it into the run's host completion receipt so host final
+    /// verification captures the window even for Claude Code / Codex runs.
+    pub(crate) fn note_ui_change(&mut self, what: &str) {
+        self.ui.revision += 1;
+        if self.ui.pending.len() < 24 && !self.ui.pending.iter().any(|p| p == what) {
+            self.ui.pending.push(what.to_owned());
+        }
+        let owner = self.active.as_ref().and_then(|a| a.owner.clone());
+        if let Some(owner) = owner
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.completion_ui_change(&owner, what);
+        }
+    }
+    /// Records a successful whole-window capture.
+    pub(crate) fn note_ui_capture(&mut self) {
+        self.ui.verified_revision = self.ui.revision;
+        self.ui.pending.clear();
+        let owner = self.active.as_ref().and_then(|a| a.owner.clone());
+        if let Some(owner) = owner
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.completion_ui_verified(&owner);
+        }
+    }
+    /// The interface verification state (for completion gates).
+    pub fn ui_verification(&self) -> &UiVerification {
+        &self.ui
     }
     /// Whether this session's close rolled its edits back (the run ended
     /// without keeping them): asked once, after `close`.
@@ -571,7 +638,28 @@ impl McpSession {
         if let Some(result) = self.defer_if_touched(name, args)? {
             return Ok(result);
         }
+        // Layout/chrome commands reached via a legacy MCP tool join the same
+        // script checkpoint when invoked inside a script. A standalone tool
+        // gets its own checkpoint. Extension file publication has its own history.
+        let interface_tool = matches!(name, "set_panel_layout" | "open_panel") || (name == "run_command" &&
+            args["command"].as_str().is_some_and(|cmd| {
+                ["workspace.", "layout.", "controls.", "theme.", "chrome.", "workspace:", "panel:toggle:"].iter().any(|p|cmd.starts_with(p))
+                    || matches!(cmd, "shortcuts" | "toggleSidebar" | "toggleInspector")
+            }));
+        let before = if interface_tool {
+            if self.script_deadline.is_some() {
+                if self.script_ui.is_none() { self.script_ui = Some(self.capture_ui_snapshot()); }
+                None
+            } else { Some(self.capture_ui_snapshot()) }
+        } else { None };
         let mut result = self.dispatch_inner(name, args)?;
+        if let Some(before) = before { self.record_interface_change(before)?; }
+        if name == "capture_panel" && verifies_window(args["panelId"].as_str().unwrap_or_default())
+        {
+            self.note_ui_capture();
+        } else if changes_visible_ui(name, args) {
+            self.note_ui_change(name);
+        }
         attach_hold_note(name, &mut result, &mut self.hold_note);
         Ok(result)
     }
@@ -3268,8 +3356,36 @@ fn publish(
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
     let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    // Capture the window before promotion can make a new fork or look live.
+    // Headless services have no window and simply return None.
+    let interface_change = declared.iter().filter(|change| change["action"] != "removed")
+        .filter_map(|change| change["id"].as_str())
+        .filter(|id| crate::extensions::extension_id(id))
+        .any(|id| std::fs::read(stage.staging.join(id).join("manifest.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|manifest| crate::extensions::is_interface_manifest(&manifest)
+                || manifest.get("contributes").is_none()));
+    let interface_services = if interface_change {
+        receipts.lock().ok().and_then(|host| host.services.clone())
+    } else { None };
+    let interface_project = session.project.clone();
+    let mut fresh_interface_baseline = false;
+    if let Some(services) = &interface_services {
+        if let Some(result) = services.control_call(interface_project.as_deref(), "interfaceMod.begin", &json!({})) {
+            fresh_interface_baseline = result?["fresh"] == true;
+        }
+    }
     crate::extensions::record_publication(extensions, &declared, None, agent);
-    let record = crate::extensions::publish(extensions, stage, &declared)?;
+    let record = match crate::extensions::publish(extensions, stage, &declared) {
+        Ok(record) => record,
+        Err(error) => {
+            if let Some(services) = &interface_services {
+                let _ = services.control_call(interface_project.as_deref(), "interfaceMod.refresh",
+                    &json!({"discardIfUnchanged":fresh_interface_baseline}));
+            }
+            return Err(error);
+        }
+    };
     if let Some(record) = &record {
         crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
         // What an agent publishes belongs to the interface mod it builds:
@@ -3341,6 +3457,10 @@ fn publish(
                 out["health"] = json!(health);
             }
         }
+    }
+    if let Some(services) = interface_services {
+        let _ = services.control_call(interface_project.as_deref(), "interfaceMod.refresh",
+            &json!({"discardIfUnchanged":fresh_interface_baseline}));
     }
     Ok(out)
 }

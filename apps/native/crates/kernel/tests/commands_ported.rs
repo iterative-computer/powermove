@@ -1,5 +1,6 @@
 //! Commands ported from `origin/main`, against values worked out by hand from
 //! the pinned sources. Every case goes through `execute`, undo and redo.
+mod common;
 use std::sync::Arc;
 
 use pm_kernel::commands::comps::PrecomposeMode;
@@ -766,4 +767,27 @@ fn precompose_fit_size_refuses_a_3d_ancestor_without_changing_the_document() {
             .contains("Size to selection currently supports 2D layers.")
     );
     assert_eq!(root(&s), before);
+}
+
+#[test]
+fn label_color_is_optional_undoable_and_saved_independently_of_content_color() {
+    use pm_kernel::commands::layers::LayerPatch;
+    let mut s = store(&[layer("clip", "solid", "")]);
+    let change = |color: Option<&str>| LayerCommand::Set {
+        layer_id: "clip".into(),
+        patch: LayerPatch { label_color: Some(color.map(str::to_owned)), ..Default::default() },
+    }.into();
+    apply(&mut s, change(Some("orange")));
+    let clip_value = |s: &DocumentStore| find(&host_layers(s), "clip").clone();
+    let clip = clip_value(&s);
+    assert_eq!(clip.get("labelColor").and_then(Value::as_str), Some("orange"));
+    assert_eq!(clip.get("d").unwrap().get("color").and_then(Value::as_str), Some("#FF0000"));
+    let dir = common::TempDir::new("label-colour");
+    let path = dir.path("label-colour.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    let reopened = DocumentStore::open(pm_kernel::open_project(&path, Default::default()).unwrap());
+    assert_eq!(clip_value(&reopened).get("labelColor").and_then(Value::as_str), Some("orange"));
+    assert!(s.execute(change(Some("not-a-colour")), Origin::Interface).is_err());
+    apply(&mut s, change(None));
+    assert_eq!(clip_value(&s).get("labelColor"), Some(&Value::Null));
 }

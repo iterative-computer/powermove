@@ -213,8 +213,6 @@ export interface Section {
   /** The imported-model part a viewer double-click picked. */
   focused?: boolean;
   parts?: PartsSectionData;
-  /** The source link for an editable SVG group. */
-  vectorSource?: { fileName: string; changed: boolean };
   vectorActions?: VectorAction[];
   vectorAnimators?: VectorAnimator[];
   vectorMenu?: AnimatorAddItem[];

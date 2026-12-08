@@ -387,3 +387,25 @@ test("numeric axis leases are registered before publication and disposed with th
     ),
   ).toBe(true);
 });
+
+test("clip style layer descriptors are reused across window requests and refreshed at a new revision", async () => {
+  const { model, session } = fixture();
+  const layers = [{ id: "a", kind: "text", name: "Title", labelColor: "orange" }];
+  const first = frame({ layers });
+  model.value = first;
+  await session.start();
+  expect(session.frame!.layers).toBe(layers);
+
+  model.value = frame({ document: first.document, revision: first.revision, composition: first.composition });
+  await session.refresh();
+  expect(model.windows.at(-1)!.knownLayers).toEqual({
+    document: first.document, revision: first.revision, composition: first.composition ?? null,
+  });
+  expect(session.frame!.layers).toBe(layers);
+
+  const next = [{ ...layers[0], labelColor: "#123456" }];
+  model.value = frame({ revision: String(BigInt(first.revision) + 1n), layers: next });
+  await session.refresh();
+  expect(session.frame!.layers).toBe(next);
+  await session.dispose();
+});

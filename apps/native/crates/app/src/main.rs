@@ -611,6 +611,9 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);
+    // The app (never a headless host) moves an existing profile's speech
+    // model; an unset Cloud | Local choice waits for the plan (`cloud`).
+    pm_builtins::speech::migrate(false);
     // Set before any worker exists. This also disables shell NSUserDefaults restoration.
     unsafe {
         std::env::set_var("PM_NATIVE_SHELL_STATE", profile.join("shell-layouts.json"));
@@ -781,6 +784,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |v, _| {
                     v.font_broker = Some(font_broker);
                     v.job_overrides = job_overrides.clone();
+                    v.bridge_windows = Some(bridge_windows.clone());
                 });
                 render_frames::serve_background(&engine, job_overrides.clone());
                 panel_bridge::register(&bridge_windows, &entity, window.window_handle());

@@ -1,5 +1,11 @@
 # Export built-in v4 panel — 2026-11-01
 
+## Customizing a fork
+
+Call `fork_builtin_extension` with `{"id":"export"}` to copy this panel into your extension staging directory. Edit panel.tsx and queue.tsx (export settings, labels, layout and queue presentation); keep the model and host operations for actual export.
+Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
+Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"export-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
+
 Status: **worker implementation and Linux contract tests; NOT application cutover
 or visual approval**. Source design: `docs/native/design/panels/export-sheet.md`
 §§1–9 and `panels/README.md` (including all four owner decisions). Behaviour

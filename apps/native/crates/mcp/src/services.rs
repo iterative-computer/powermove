@@ -1025,6 +1025,10 @@ pub trait McpServices: Send + Sync {
     fn restore_ui_snapshot(&self, _project: Option<&str>, _snapshot: &Value) -> Option<Result<()>> {
         None
     }
+    /// Register a completed interface-only history step, separate from document undo.
+    fn record_ui_history(&self, _project: Option<&str>, _before: &Value, _after: &Value) -> Option<Result<()>> {
+        None
+    }
     /// Waits for newly published extension registrations to settle and returns health diagnostics.
     fn extension_ready_health(
         &self,

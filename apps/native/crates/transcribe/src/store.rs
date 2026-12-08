@@ -171,6 +171,21 @@ struct Download {
     received: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 }
+/// The default since w260, for every profile that never picked a model.
+const NANO: &str = "cohere-transcribe-2.0-nano";
+/// Cohere Transcribe 03-2026, retired from the catalogue (w260), and the
+/// model that succeeds it for those who chose it.
+const RETIRED_COHERE: &str = "cohere-transcribe-03-2026";
+const COHERE_SUCCESSOR: &str = "cohere-transcribe-2.0";
+/// An existing profile's move to the model that replaces its own: it becomes
+/// active once it is downloaded and checked, as the person's choice or not.
+/// Saved in `settings.json` (`modelMigration`) until it lands; `"done"` after,
+/// and on a profile that had nothing to move.
+#[derive(Clone, Debug, PartialEq)]
+struct Migration {
+    to: String,
+    chosen: bool,
+}
 #[derive(Default)]
 struct State {
     active: Option<String>,
@@ -198,6 +213,10 @@ struct State {
     scanning: bool,
     /// Where transcription runs (`cloud.json`); unset until the person picks.
     source: Source,
+    /// The move still to make (`None`: made, declined, or nothing to move).
+    migration: Option<Migration>,
+    /// `migrate` has run in this process: it acts once per launch.
+    migrate_asked: bool,
 }
 /// How long a look at the other apps' folders stands before `status` looks again.
 const RESCAN: Duration = Duration::from_secs(20);
@@ -260,6 +279,7 @@ impl Store {
             .unwrap_or_default();
         state.active = settings["activeModelId"].as_str().map(str::to_owned);
         state.chosen = settings["activeModelChosen"] == true;
+        let saved = (state.active.clone(), state.chosen);
         if let Some(language) = settings["language"].as_str().filter(|l| valid_language(l)) {
             state.language = language.into();
         }
@@ -297,8 +317,83 @@ impl Store {
                 .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
                 .map(|m| m.id.clone());
         }
+        state.migration = match &settings["modelMigration"] {
+            Value::Object(m) => m["to"].as_str().map(|to| Migration {
+                to: to.into(),
+                chosen: m["chosen"] == true,
+            }),
+            // Settings from before the migration: an existing profile.
+            Value::Null if settings.is_object() => match saved {
+                (Some(active), true) if active == RETIRED_COHERE => Some(Migration {
+                    to: COHERE_SUCCESSOR.into(),
+                    chosen: true,
+                }),
+                (Some(active), false) if active != NANO => Some(Migration {
+                    to: NANO.into(),
+                    chosen: false,
+                }),
+                _ => None,
+            },
+            // Done, or a fresh profile: its first model is picked as new installs' is.
+            _ => None,
+        }
+        .filter(|m| store.model(&m.to).is_ok());
         drop(state);
         Ok(store)
+    }
+    /// Moves an existing profile to the model that replaces its own, once
+    /// per launch until it lands: one who chose the retired Cohere model to
+    /// its successor (still their choice), one who never chose to Nano, but
+    /// only where this Mac transcribes (`local`). It downloads in the
+    /// background like any model; the model in use stays until it is ready
+    /// and checked, a failed or cancelled-by-quit download resumes on a later
+    /// launch, and a running transcription keeps the model it started on.
+    pub fn migrate(&self, local: bool) {
+        let mut state = self.state.lock().unwrap();
+        if std::mem::replace(&mut state.migrate_asked, true) {
+            return;
+        }
+        // The default moves only where it would be used: Powermove Cloud and
+        // own-key profiles are left alone. A choice moves wherever it runs.
+        let Some(to) = state
+            .migration
+            .as_ref()
+            .filter(|m| local || m.chosen)
+            .map(|m| m.to.clone())
+        else {
+            return;
+        };
+        if state.ready.contains(&to) {
+            self.finish_migration(&mut state);
+            drop(state);
+            (self.changed)();
+            return;
+        }
+        drop(state);
+        if local && let Err(error) = self.download(&to) {
+            eprintln!("[transcription] {to} couldn’t start downloading: {error}");
+        }
+    }
+    /// The migration's model is ready: it becomes active, and the retired
+    /// model's folder, which nothing reads any more, is removed.
+    fn finish_migration(&self, state: &mut State) {
+        let Some(Migration { to, chosen }) = state.migration.take() else {
+            return;
+        };
+        state.active = Some(to);
+        state.chosen = chosen;
+        state.settings_error = self.persist(state, |_| {}).err();
+        for dir in [self.model_dir(RETIRED_COHERE), self.partial_dir(RETIRED_COHERE)] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    /// The person stopped or removed the migration's model: it isn't
+    /// offered again.
+    fn decline(&self, state: &mut State, id: &str) {
+        if state.migration.as_ref().is_some_and(|m| m.to == id) {
+            state.migration = None;
+            state.settings_error = self.persist(state, |_| {}).err();
+        }
     }
     /// Also offers the models other apps keep in `places` (looked at on a
     /// worker, now and whenever `status` finds the last look stale).
@@ -475,6 +570,9 @@ impl Store {
         if let Some(error) = &state.settings_error {
             status["settingsError"] = json!(error);
         }
+        if let Some(migration) = &state.migration {
+            status["migratingTo"] = json!(migration.to);
+        }
         status
     }
     /// The active model and its folder, or `None` when none is ready.
@@ -560,30 +658,29 @@ impl Store {
     }
     pub fn set_transcribe_on_import(&self, on: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        self.persist(state.active.as_deref(), state.chosen, &state.language, on)?;
+        self.persist(&state, |s| s["transcribeOnImport"] = json!(on))?;
         state.on_import = on;
         drop(state);
         (self.changed)();
         Ok(())
     }
-    /// Writes the settings file; the caller publishes them only once it is saved.
-    fn persist(
-        &self,
-        active: Option<&str>,
-        chosen: bool,
-        language: &str,
-        on_import: bool,
-    ) -> Result<(), String> {
+    /// Writes the settings file: `state`'s, with `change` made. The caller
+    /// publishes the change only once it is saved.
+    fn persist(&self, state: &State, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+        let migration = match &state.migration {
+            Some(m) => json!({"to":m.to,"chosen":m.chosen}),
+            None => json!("done"),
+        };
+        let mut saved = json!({"activeModelId":state.active,"activeModelChosen":state.chosen,
+            "language":state.language,"transcribeOnImport":state.on_import,"modelMigration":migration});
+        change(&mut saved);
         std::fs::create_dir_all(&self.root)
             .map_err(|e| format!("Transcription settings couldn’t be saved: {e}"))?;
         let file = self.root.join("settings.json");
         let staged = self
             .root
             .join(format!("settings.json.{}.tmp", std::process::id()));
-        let text = format!(
-            "{}\n",
-            json!({"activeModelId":active,"activeModelChosen":chosen,"language":language,"transcribeOnImport":on_import})
-        );
+        let text = format!("{saved}\n");
         std::fs::write(&staged, text)
             .and_then(|()| std::fs::rename(&staged, &file))
             .map_err(|e| {
@@ -607,14 +704,7 @@ impl Store {
             .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
             .map(|m| m.id.clone());
         state.chosen = false;
-        state.settings_error = self
-            .persist(
-                state.active.as_deref(),
-                false,
-                &state.language,
-                state.on_import,
-            )
-            .err();
+        state.settings_error = self.persist(state, |_| {}).err();
     }
     pub fn set_active(&self, id: &str) -> Result<(), String> {
         if self.model(id)?.is_aligner() {
@@ -624,9 +714,15 @@ impl Store {
         if !state.ready.contains(id) {
             return Err("Download this model before using it.".into());
         }
-        self.persist(Some(id), true, &state.language, state.on_import)?;
+        // A choice ends any migration: it is never overridden.
+        self.persist(&state, |s| {
+            s["activeModelId"] = json!(id);
+            s["activeModelChosen"] = json!(true);
+            s["modelMigration"] = json!("done");
+        })?;
         state.active = Some(id.into());
         state.chosen = true;
+        state.migration = None;
         state.settings_error = None;
         drop(state);
         (self.changed)();
@@ -637,12 +733,7 @@ impl Store {
             return Err("Choose a language.".into());
         }
         let mut state = self.state.lock().unwrap();
-        self.persist(
-            state.active.as_deref(),
-            state.chosen,
-            language,
-            state.on_import,
-        )?;
+        self.persist(&state, |s| s["language"] = json!(language))?;
         state.language = language.into();
         state.settings_error = None;
         drop(state);
@@ -705,6 +796,9 @@ impl Store {
                     Ok(()) => {
                         state.ready.insert(model.id.clone());
                         state.partial.remove(&model.id);
+                        if state.migration.as_ref().is_some_and(|m| m.to == model.id) {
+                            store.finish_migration(&mut state);
+                        }
                         store.reselect(&mut state);
                         // Registered under the same lock, so a queue waiting
                         // on this model sees the aligner arriving too.
@@ -779,9 +873,11 @@ impl Store {
     }
     /// Stop a download; what arrived stays for the next attempt.
     pub fn cancel(&self, id: &str) {
-        if let Some(d) = self.state.lock().unwrap().downloads.get(id) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(d) = state.downloads.get(id) {
             d.cancel.store(true, Ordering::Relaxed);
         }
+        self.decline(&mut state, id);
     }
     /// Cancels its download and waits for the worker to stop, so nothing it
     /// publishes outlives the removal. Status then reports what is left on disk.
@@ -810,6 +906,7 @@ impl Store {
         }
         state.errors.remove(id);
         state.partial.insert(id.into(), self.partial_size(model));
+        self.decline(&mut state, id);
         self.reselect(&mut state);
         drop(state);
         (self.changed)();
@@ -948,7 +1045,11 @@ impl Store {
                 std::fs::write(part, b"").map_err(|e| e.to_string())?;
             }
             if size_of(part).unwrap_or(0) < file.size {
-                // No config, no credentials; a quiet minute is a stall.
+                // No config, no credentials; a quiet minute is a stall. curl
+                // writes to a pipe this process copies into `part`: when the
+                // app quits or dies, curl's next write fails and it exits, so
+                // a relaunch never finds a second writer on the same file.
+                let offset = size_of(part).unwrap_or(0);
                 let mut child: Child = Command::new("/usr/bin/curl")
                     .args([
                         "-q",
@@ -959,26 +1060,27 @@ impl Store {
                         "--proto",
                         "=https,file",
                     ])
-                    .args([
-                        "--speed-limit",
-                        "1",
-                        "--speed-time",
-                        "60",
-                        "--continue-at",
-                        "-",
-                        "--output",
-                    ])
-                    .arg(part)
+                    .args(["--speed-limit", "1", "--speed-time", "60", "--continue-at"])
+                    .arg(offset.to_string())
+                    .args(["--output", "-"])
                     .arg(&file.url)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("The download couldn’t start: {e}"))?;
+                let mut body = child.stdout.take().expect("piped");
+                let mut sink = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(part)
+                    .map_err(|e| e.to_string())?;
+                let copier = std::thread::spawn(move || std::io::copy(&mut body, &mut sink));
                 let status = loop {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = copier.join();
                         return Err(CANCELLED.into());
                     }
                     received.store(before + size_of(part).unwrap_or(0), Ordering::Relaxed);
@@ -988,6 +1090,8 @@ impl Store {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 };
+                let copied = copier.join().map_err(|_| "The download couldn’t be saved.".to_string())?;
+                copied.map_err(|e| format!("The download couldn’t be saved: {e}"))?;
                 if !status.success() {
                     let mut detail = String::new();
                     if let Some(mut err) = child.stderr.take() {
@@ -1087,7 +1191,7 @@ mod tests {
         let root = base.join("models").join("transcription");
         let store = Store::open(&root, Vec::new(), Arc::new(|| {})).unwrap();
         assert!(!base.join("models").exists());
-        store.persist(None, false, "auto", true).unwrap();
+        store.persist(&store.state.lock().unwrap(), |_| {}).unwrap();
         assert!(root.join("settings.json").is_file());
     }
     fn fixture(dir: &Path, bytes: &[u8]) -> Model {
@@ -1161,25 +1265,29 @@ mod tests {
     #[test]
     fn the_pinned_catalog_is_mains() {
         let models = catalog();
-        assert_eq!(models.len(), 8);
-        // Main's catalogue, but for owner decisions: Parakeet Ultra, which
-        // keeps every filler and restart, leads it (2026-12-02), so it is the
-        // default for a new install (the first model ready, as `reselect`
-        // picks it), and it is the only model recommended: not Nemotron
-        // (2026-11-25), nor Cohere Transcribe, which smooths over fillers
-        // (2026-12-03), nor Parakeet Unified EN, the old default.
+        assert_eq!(models.len(), 9);
+        // Main's catalogue, but for owner decisions: Cohere Transcribe 2
+        // Nano, which keeps every filler and restart and was the most
+        // accurate on the editing clips (w260, 2026-12-07), leads it, so it is
+        // the default for a new install (the first model ready, as `reselect`
+        // picks it), and it is the only model recommended: not Parakeet
+        // Ultra (the default before it), Nemotron (2026-11-25) or Parakeet
+        // Unified EN (the default before Ultra).
         let first = &models[0];
-        assert_eq!(first.id, "parakeet-ultra");
+        assert_eq!(first.id, "cohere-transcribe-2.0-nano");
         assert!(first.recommended && first.featured && first.word_timestamps);
-        let unified = &models[1];
-        assert_eq!(unified.id, "parakeet-unified-en-0.6b");
+        assert!(first.detects_language && first.language_codes.len() == 14);
+        assert_eq!(first.timing, "word");
+        assert_eq!(models[1].id, "cohere-transcribe-2.0");
+        assert!(models.iter().all(|m| m.id != "cohere-transcribe-03-2026"));
+        let unified = models.iter().find(|m| m.id == "parakeet-unified-en-0.6b").unwrap();
         assert_eq!(unified.lag, Some([0.32, 0.2, 0.]));
         let recommended: Vec<_> = models
             .iter()
             .filter(|m| m.recommended)
             .map(|m| m.id.as_str())
             .collect();
-        assert_eq!(recommended, ["parakeet-ultra"]);
+        assert_eq!(recommended, ["cohere-transcribe-2.0-nano"]);
         for model in catalog_with_aligner() {
             let file = &model.files[0];
             assert!(file.url.starts_with("https://huggingface.co/"), "{}", file.url);
@@ -1187,7 +1295,7 @@ mod tests {
             assert!(file.url.contains("/resolve/") && !file.url.contains("/resolve/main/"));
             assert_eq!(file.sha256.len(), 64);
         }
-        let ultra = first;
+        let ultra = models.iter().find(|m| m.id == "parakeet-ultra").unwrap();
         assert_eq!(ultra.timing, "word");
         assert!(ultra.detects_language && ultra.language_codes.len() == 25);
         assert!(models.iter().all(|m| !m.is_aligner()));
@@ -1213,8 +1321,8 @@ mod tests {
     }
     fn editing_catalog(dir: &Path) -> Vec<Model> {
         vec![
-            local(dir, "parakeet-ultra", &[1u8; 6000]),
-            local(dir, "parakeet-unified-en-0.6b", &[2u8; 5000]),
+            local(dir, "cohere-transcribe-2.0-nano", &[1u8; 6000]),
+            local(dir, "parakeet-ultra", &[2u8; 5000]),
             local(dir, "wav2vec2-base-960h", &[3u8; 4000]),
         ]
     }
@@ -1228,8 +1336,7 @@ mod tests {
         );
     }
     /// A new install: the first model downloaded is the one in use, picked
-    /// for the person, and the aligner arrives after it unasked. Downloading
-    /// Ultra from Settings then leaves Unified in use: nothing switches.
+    /// for the person, and the aligner arrives after it unasked.
     #[test]
     fn a_fresh_profile_gets_the_aligner_with_its_model() {
         let root = scratch("fresh-default");
@@ -1239,7 +1346,7 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
-        store.download_in_turn(vec!["parakeet-ultra".into()]);
+        store.download_in_turn(vec!["cohere-transcribe-2.0-nano".into()]);
         for _ in 0..500 {
             if store.aligner_file().is_some() {
                 break;
@@ -1249,43 +1356,44 @@ mod tests {
         wait_idle(&store);
         assert!(!store.aligner_arriving());
         let status = store.status();
-        assert_eq!(status["activeModelId"], "parakeet-ultra", "{status}");
+        assert_eq!(status["activeModelId"], "cohere-transcribe-2.0-nano", "{status}");
         assert_eq!(status["activeModelChosen"], false);
         assert!(store.aligner_file().is_some(), "{status}");
         // The aligner's own landing brings nothing more.
         assert!(store.state.lock().unwrap().downloads.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// An existing profile keeps the model it's on, chosen or not, when the
-    /// recommended one is here too; a Use marks the choice, and it is kept.
+    /// Opening an existing profile keeps the model it's on, chosen or not,
+    /// when the recommended one is here too (only `migrate` moves it); a Use
+    /// marks the choice, and it is kept.
     #[test]
     fn an_existing_profile_keeps_its_model_and_its_choice_is_remembered() {
         let root = scratch("existing-default");
         let models = root.join("models");
         let store = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
-        store.download("parakeet-unified-en-0.6b").unwrap();
-        wait(&store, "parakeet-unified-en-0.6b");
-        wait_idle(&store);
         store.download("parakeet-ultra").unwrap();
         wait(&store, "parakeet-ultra");
-        // A profile from before the flag: Unified, picked for the person.
+        wait_idle(&store);
+        store.download("cohere-transcribe-2.0-nano").unwrap();
+        wait(&store, "cohere-transcribe-2.0-nano");
+        // A profile from before Nano led: Ultra, picked for the person.
         std::fs::write(
             models.join("settings.json"),
-            r#"{"activeModelId":"parakeet-unified-en-0.6b","language":"auto"}"#,
+            r#"{"activeModelId":"parakeet-ultra","language":"auto"}"#,
         )
         .unwrap();
         let again = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
         let status = again.status();
-        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
         assert_eq!(status["activeModelChosen"], false);
         // Other settings keep the model and leave the choice unmarked.
         again.set_language("en").unwrap();
         assert_eq!(again.status()["activeModelChosen"], false);
-        again.set_active("parakeet-unified-en-0.6b").unwrap();
+        again.set_active("parakeet-ultra").unwrap();
         assert_eq!(again.status()["activeModelChosen"], true);
         let third = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
         let status = third.status();
-        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
         assert_eq!(status["activeModelChosen"], true);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1710,6 +1818,244 @@ mod tests {
         store.download(&model.id).unwrap();
         wait(&store, &model.id);
         assert_eq!(store.status()["models"][0]["state"], "ready");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The models a migration moves between, each fetched from a local file.
+    fn migration_catalog(dir: &Path) -> Vec<Model> {
+        vec![
+            local(dir, NANO, &[1u8; 6000]),
+            local(dir, COHERE_SUCCESSOR, &[4u8; 7000]),
+            local(dir, "parakeet-ultra", &[2u8; 5000]),
+            local(dir, "wav2vec2-base-960h", &[3u8; 4000]),
+        ]
+    }
+    /// `id` already on disk (and the aligner), without a download.
+    fn on_disk(models: &Path, catalog: &[Model], ids: &[&str]) {
+        for model in catalog.iter().filter(|m| ids.contains(&m.id.as_str()) || m.is_aligner()) {
+            let source = model.files[0].url.trim_start_matches("file://");
+            let dir = models.join(&model.id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(source, dir.join(&model.files[0].name)).unwrap();
+            let manifest = json!({"id":model.id,"files":[{"name":model.files[0].name,"sha256":model.files[0].sha256}]});
+            std::fs::write(dir.join("model.json"), manifest.to_string()).unwrap();
+        }
+    }
+    /// A profile from before the migration: `settings`, Ultra on disk, and
+    /// the retired Cohere model's folder.
+    fn existing(name: &str, settings: Value) -> (PathBuf, PathBuf, Vec<Model>) {
+        let root = scratch(name);
+        let models = root.join("models");
+        let catalog = migration_catalog(&root);
+        on_disk(&models, &catalog, &["parakeet-ultra"]);
+        std::fs::create_dir_all(models.join(RETIRED_COHERE)).unwrap();
+        std::fs::write(models.join(RETIRED_COHERE).join("model.gguf"), [9u8; 100]).unwrap();
+        std::fs::write(models.join("settings.json"), settings.to_string()).unwrap();
+        (root, models, catalog)
+    }
+    fn saved(models: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(models.join("settings.json")).unwrap()).unwrap()
+    }
+    /// Never chose (a profile from before the flag, on Ultra): Ultra stays
+    /// in use until Nano has downloaded and been checked, then Nano is
+    /// active, still picked for the person. It happens once.
+    #[test]
+    fn a_profile_that_never_chose_moves_to_nano_once_it_is_ready() {
+        let (root, models, catalog) =
+            existing("migrate-unchosen", json!({"activeModelId":"parakeet-ultra","language":"en"}));
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        let status = store.status();
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
+        assert_eq!(status["migratingTo"], NANO);
+        assert_eq!(store.model_for(true).unwrap().0.id, "parakeet-ultra");
+        store.migrate(true);
+        wait_idle(&store);
+        let status = store.status();
+        assert_eq!(status["activeModelId"], NANO, "{status}");
+        assert_eq!(status["activeModelChosen"], false);
+        assert_eq!(status["migratingTo"], Value::Null);
+        assert_eq!(status["language"], "en");
+        let settings = saved(&models);
+        assert_eq!(settings["activeModelId"], NANO);
+        assert_eq!(settings["modelMigration"], "done");
+        // Its own models stay; the retired folder goes with the move.
+        assert!(store.status()["models"][2]["state"] == "ready");
+        assert!(!models.join(RETIRED_COHERE).exists());
+        // Relaunched: nothing more to do.
+        let again = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        again.migrate(true);
+        assert!(again.state.lock().unwrap().downloads.is_empty());
+        assert_eq!(again.status()["activeModelId"], NANO);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Chose the retired Cohere model: mapped to its successor, still their
+    /// choice. Meanwhile the first ready model stands in, settings saved in
+    /// between keep the mapping, and the old folder goes once 2.0 is ready.
+    #[test]
+    fn a_choice_of_the_retired_cohere_moves_to_its_successor() {
+        let (root, models, catalog) = existing(
+            "migrate-retired",
+            json!({"activeModelId":RETIRED_COHERE,"activeModelChosen":true,"language":"auto"}),
+        );
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        let status = store.status();
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
+        assert_eq!(status["migratingTo"], COHERE_SUCCESSOR);
+        store.set_language("fr").unwrap();
+        assert_eq!(saved(&models)["modelMigration"], json!({"to":COHERE_SUCCESSOR,"chosen":true}));
+        // Powermove Cloud: the choice is mapped, nothing downloads.
+        store.migrate(false);
+        assert!(store.state.lock().unwrap().downloads.is_empty());
+        assert!(models.join(RETIRED_COHERE).exists());
+        // A later launch on this Mac downloads it.
+        let again = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        assert_eq!(again.status()["migratingTo"], COHERE_SUCCESSOR);
+        again.migrate(true);
+        wait_idle(&again);
+        let status = again.status();
+        assert_eq!(status["activeModelId"], COHERE_SUCCESSOR, "{status}");
+        assert_eq!(status["activeModelChosen"], true);
+        assert_eq!(status["language"], "fr");
+        assert!(!models.join(RETIRED_COHERE).exists());
+        let third = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        assert_eq!(third.status()["activeModelId"], COHERE_SUCCESSOR);
+        assert_eq!(third.status()["activeModelChosen"], true);
+        assert_eq!(third.status()["migratingTo"], Value::Null);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Any other choice stays, Nano downloaded or not; a choice made while a
+    /// migration waits ends it, as does stopping its download.
+    #[test]
+    fn a_choice_is_never_overridden() {
+        let (root, models, catalog) = existing(
+            "migrate-chosen",
+            json!({"activeModelId":"parakeet-ultra","activeModelChosen":true}),
+        );
+        on_disk(&models, &catalog, &[NANO]);
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        assert_eq!(store.status()["migratingTo"], Value::Null);
+        store.migrate(true);
+        assert_eq!(store.status()["activeModelId"], "parakeet-ultra");
+        assert!(models.join(RETIRED_COHERE).exists());
+        std::fs::remove_dir_all(models.join(NANO)).unwrap();
+        // Picked while Nano waits: the pick stands.
+        let unchosen = json!({"activeModelId":"parakeet-ultra"}).to_string();
+        std::fs::write(models.join("settings.json"), &unchosen).unwrap();
+        let picked = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        assert_eq!(picked.status()["migratingTo"], NANO);
+        picked.set_active("parakeet-ultra").unwrap();
+        assert_eq!(picked.status()["migratingTo"], Value::Null);
+        assert_eq!(saved(&models)["modelMigration"], "done");
+        // Its download stopped in Settings: not offered again.
+        std::fs::write(models.join("settings.json"), &unchosen).unwrap();
+        let stopped = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        stopped.cancel(NANO);
+        assert_eq!(saved(&models)["modelMigration"], "done");
+        let later = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        later.migrate(true);
+        assert!(later.state.lock().unwrap().downloads.is_empty());
+        assert_eq!(later.status()["activeModelId"], "parakeet-ultra");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Never chose, on Powermove Cloud or their own key: left alone, even
+    /// with Nano on disk, until a launch where this Mac transcribes.
+    #[test]
+    fn cloud_profiles_that_never_chose_are_left_alone() {
+        let (root, models, catalog) =
+            existing("migrate-cloud", json!({"activeModelId":"parakeet-ultra"}));
+        on_disk(&models, &catalog, &[NANO]);
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        store.migrate(false);
+        assert!(store.state.lock().unwrap().downloads.is_empty());
+        assert_eq!(store.status()["activeModelId"], "parakeet-ultra");
+        assert_eq!(store.status()["migratingTo"], NANO);
+        let local = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        local.migrate(true);
+        assert_eq!(local.status()["activeModelId"], NANO);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Offline (or out of disk, or a bad file): the model in use stays and
+    /// the next launch tries again; one launch tries once.
+    #[test]
+    fn a_failed_migration_keeps_the_model_and_tries_again_next_launch() {
+        let (root, models, mut catalog) =
+            existing("migrate-offline", json!({"activeModelId":"parakeet-ultra"}));
+        let source = catalog[0].files[0].url.trim_start_matches("file://").to_owned();
+        let hidden = format!("{source}.away");
+        std::fs::rename(&source, &hidden).unwrap();
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        store.migrate(true);
+        wait_idle(&store);
+        let status = store.status();
+        assert_eq!(status["models"][0]["state"], "error", "{status}");
+        assert_eq!(status["activeModelId"], "parakeet-ultra");
+        assert_eq!(status["migratingTo"], NANO);
+        store.migrate(true);
+        assert!(store.state.lock().unwrap().downloads.is_empty());
+        // A file that arrives wrong never becomes the model.
+        std::fs::write(&source, [8u8; 6000]).unwrap();
+        let wrong = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        wrong.migrate(true);
+        wait_idle(&wrong);
+        assert_eq!(wrong.status()["activeModelId"], "parakeet-ultra");
+        assert_eq!(wrong.status()["migratingTo"], NANO);
+        std::fs::rename(&hidden, &source).unwrap();
+        catalog[0].files[0].url = format!("file://{source}");
+        let online = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        online.migrate(true);
+        wait_idle(&online);
+        assert_eq!(online.status()["activeModelId"], NANO);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Quit mid-download: the next launch resumes what arrived, and the
+    /// migration, a Settings Download and onboarding's queue share one
+    /// download.
+    #[test]
+    fn a_relaunch_mid_migration_resumes_one_download() {
+        let (root, models, catalog) =
+            existing("migrate-relaunch", json!({"activeModelId":"parakeet-ultra"}));
+        let partial = models.join(".partial").join(NANO);
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join(format!("{}.part", catalog[0].files[0].name)), [1u8; 3000])
+            .unwrap();
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        assert_eq!(store.status()["models"][0]["downloadedBytes"], 3000);
+        store.migrate(true);
+        store.migrate(true);
+        store.download(NANO).unwrap();
+        store.download_in_turn(vec![NANO.into()]);
+        {
+            let state = store.state.lock().unwrap();
+            assert!(state.downloads.len() <= 1, "{:?}", state.downloads.keys());
+        }
+        wait_idle(&store);
+        std::thread::sleep(Duration::from_millis(50));
+        wait_idle(&store);
+        let status = store.status();
+        assert_eq!(status["activeModelId"], NANO, "{status}");
+        assert_eq!(status["models"][0]["error"], Value::Null);
+        assert_eq!(
+            std::fs::read(models.join(NANO).join(&catalog[0].files[0].name)).unwrap(),
+            vec![1u8; 6000]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// A new install has nothing to move: its first model stays the one
+    /// picked for it, on every later launch.
+    #[test]
+    fn a_fresh_profile_has_nothing_to_migrate() {
+        let root = scratch("migrate-fresh");
+        let models = root.join("models");
+        let catalog = migration_catalog(&root);
+        let store = Store::open(&models, catalog.clone(), Arc::new(|| {})).unwrap();
+        store.download("parakeet-ultra").unwrap();
+        wait_idle(&store);
+        assert_eq!(saved(&models)["modelMigration"], "done");
+        let again = Store::open(&models, catalog, Arc::new(|| {})).unwrap();
+        again.migrate(true);
+        assert_eq!(again.status()["migratingTo"], Value::Null);
+        assert_eq!(again.status()["activeModelId"], "parakeet-ultra");
+        assert!(again.state.lock().unwrap().downloads.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

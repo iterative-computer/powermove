@@ -66,12 +66,26 @@ pub(crate) fn update(
     }));
     // A request remembered without showing changes no window.
     if changed {
-        cx.defer(|cx| {
-            for editor in crate::entry::editors(cx) {
-                editor.update(cx, |c, cx| c.resolve_look(cx));
-            }
-        });
+        resolve_windows(cx);
     }
+}
+
+/// Restore the live choice after the caller has queued the same settings in
+/// its interface-restore transaction. There is no second durable write.
+pub(crate) fn restore(selection: Selection, cx: &mut App) {
+    cx.set_global(Looks(selection));
+    resolve_windows(cx);
+}
+
+fn resolve_windows(cx: &mut App) {
+    cx.defer(|cx| {
+        for editor in crate::entry::editors(cx) {
+            editor.update(cx, |c, cx| {
+                c.resolve_look(cx);
+                crate::panel_bridge::refresh_interface_mod(c, cx);
+            });
+        }
+    });
 }
 
 #[cfg(test)]

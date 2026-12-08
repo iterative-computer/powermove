@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
 import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Intent,
+  ClipStyle,
+  TimecodeStyle,
   LayerRow,
   Mode,
   Modifiers,
@@ -561,7 +563,8 @@ function formatBlendLabel(mode: string | undefined): string {
 }
 
 function ColumnHeaderStrip({ columns }: { columns: string[] }) {
-  const cellLabel = (col: string): { text: string; width: number | ReturnType<typeof t> } => {
+  // An icon-wide column whose name doesn't fit is headed by its rows' symbol.
+  const cellLabel = (col: string): { text: string; width: number | ReturnType<typeof t>; symbol?: string } => {
     switch (col) {
       case "visibility": return { text: "V", width: t("metrics.hit") };
       case "audio": return { text: "A", width: t("metrics.hit") };
@@ -570,11 +573,11 @@ function ColumnHeaderStrip({ columns }: { columns: string[] }) {
       case "shy": return { text: "Shy", width: t("metrics.hit") };
       case "motionBlur": return { text: "MB", width: t("metrics.hit") };
       case "threeD": return { text: "3D", width: t("metrics.hit") };
-      case "parent": return { text: "Parent", width: t("metrics.hit") };
+      case "parent": return { text: "Parent", width: t("metrics.hit"), symbol: "link" };
       case "blendMode": return { text: "Mode", width: 54 };
       case "inOut": return { text: "In/Out", width: 74 };
       case "duration": return { text: "Dur", width: 42 };
-      case "label": return { text: "", width: 16 };
+      case "label": return { text: "", width: t("metrics.sync_badge") };
       default: return { text: col.slice(0, 3), width: t("metrics.hit") };
     }
   };
@@ -619,16 +622,34 @@ function ColumnHeaderStrip({ columns }: { columns: string[] }) {
                 flexShrink: 0,
               }}
             >
-              <text
-                style={{
-                  color: t("colors.muted"),
-                  fontSize: t("typography.minimum"),
-                  fontWeight: t("typography.medium_weight"),
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {meta.text}
-              </text>
+              {meta.symbol ? (
+                <div
+                  role="img"
+                  label={meta.text}
+                  title={meta.text}
+                  attr={{ symbol: meta.symbol }}
+                  style={{
+                    ...line,
+                    justifyContent: "center",
+                    width: meta.width,
+                    minWidth: meta.width,
+                    flexShrink: 0,
+                    color: t("colors.muted"),
+                    symbolSize: t("metrics.symbol_inline"),
+                  }}
+                />
+              ) : (
+                <text
+                  style={{
+                    color: t("colors.muted"),
+                    fontSize: t("typography.minimum"),
+                    fontWeight: t("typography.medium_weight"),
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {meta.text}
+                </text>
+              )}
             </div>
           );
         })}
@@ -782,6 +803,8 @@ function Layer({
             attr={{ symbol: row.layerKind ? kindSymbol(row.layerKind) : null }}
             metadata={{
               recipe: "kind-badge",
+              timelineLayer: row.layer,
+              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : null,
               designTodo: row.layerKind ? null : "native-schema-kind",
             }}
             style={{
@@ -861,20 +884,27 @@ function Layer({
                   return (
                     <div
                       key="label"
-                      role="presentation"
+                      id={`timeline:label:${row.id}`}
+                      role="button"
+                      title="Cycle label colour (eight colours, then automatic)"
+                      label={`Label colour: ${row.storedLabelColor ?? "automatic"}`}
+                      aria-disabled={row.locked}
+                      tabIndex={-1}
+                      onClick={row.locked ? undefined : action(send, { type: "switch", id: row.id, name: "labelColor" })}
                       style={{
                         ...line,
                         justifyContent: "center",
-                        width: 16,
-                        minWidth: 16,
+                        width: t("metrics.sync_badge"),
+                        minWidth: t("metrics.sync_badge"),
                         flexShrink: 0,
                       }}
                     >
                       <div
+                        metadata={{ timelineLayer: row.layer, timelineLabelSwatch: true, storedLabelColor: row.storedLabelColor ?? null }}
                         style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: 2,
+                          width: t("space.md"),
+                          height: t("space.md"),
+                          borderRadius: t("metrics.list_gap"),
                           background: t(
                             row.labelColor
                               ? `colors.labels.${row.labelColor}`
@@ -1778,6 +1808,10 @@ const TimelineRow = memo(
 /** Provisional kit-only surface. Missing timeline recipes are explicit, neutral
  * placeholders, never substitute CSS/canvas implementations or new product UI.
  */
+/** Fork this function to describe the native strips. Evaluated on model changes. */
+export function clipStylesForModel(_frame: TimelineFrame): Record<string, ClipStyle> { return {}; }
+export function timecodeStyleForModel(_frame: TimelineFrame): TimecodeStyle { return {}; }
+
 export function TimelinePanel({
   frame: f,
   send,
@@ -1785,6 +1819,8 @@ export function TimelinePanel({
   frame: TimelineFrame;
   send: Send;
 }) {
+  const clipStyles = useMemo(() => clipStylesForModel(f), [f.document, f.composition, f.revision]);
+  const timecodeStyle = useMemo(() => timecodeStyleForModel(f), [f.document, f.composition, f.revision]);
   return (
     <div
       id="timeline"
@@ -1795,6 +1831,8 @@ export function TimelinePanel({
         ...(f.composition !== undefined ? { composition: f.composition } : {}),
         revision: f.revision,
         feedback: f.feedback,
+        clipStyles,
+        timecodeStyle,
       }}
       style={{
         background: t("colors.panel"),

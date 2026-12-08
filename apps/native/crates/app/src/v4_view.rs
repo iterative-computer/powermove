@@ -519,6 +519,8 @@ pub struct SurfaceView {
     build_painted: Cell<u64>,
     pub runtime: Arc<Builtins>,
     pub publication: Publication,
+    chrome_mounts: pm_shell::integration::ChromeMounts,
+    chrome_mount_stamp: Value,
     table: Arc<TokenTable>,
     pub(crate) prepared: Rc<Prepared>,
     window: AnyWindowHandle,
@@ -803,6 +805,8 @@ impl SurfaceView {
             build_painted: Cell::new(u64::MAX),
             runtime,
             publication,
+            chrome_mounts: Default::default(),
+            chrome_mount_stamp: Value::Null,
             table,
             prepared,
             window: (*window).window_handle(),
@@ -1132,28 +1136,21 @@ impl SurfaceView {
             );
         }
         self.received = Some(publication.clone());
-        let table = self
-            .compile_wanted
-            .as_ref()
-            .map(|(_, table)| table)
-            .or_else(|| {
-                self.outline_waiting
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .or_else(|| {
-                self.parked
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .unwrap_or(&self.table)
-            .clone();
+        let table = self.desired_table().clone();
         self.compile(publication, table, cx);
     }
+    fn desired_table(&self) -> &Arc<TokenTable> {
+        self.compile_wanted
+            .as_ref()
+            .map(|(_, table)| table)
+            .or_else(|| self.outline_waiting.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .or_else(|| self.parked.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .unwrap_or(&self.table)
+    }
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
-        let controls = self.table.controls.clone();
+        let controls = self.desired_table().controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
     }
     pub fn set_header_hidden_deferred(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -1258,6 +1255,13 @@ impl SurfaceView {
         controls: pm_design::ControlStyleRegistry,
         cx: &mut Context<Self>,
     ) {
+        // A panel can render every frame while its new look is compiling.
+        // Don't supersede that ticket with identical requests: the old
+        // installed outline otherwise stays visible indefinitely.
+        let wanted = self.desired_table();
+        if wanted.tokens == tokens && wanted.controls == controls {
+            return;
+        }
         self.apply_control_styles_to_live_controls(&controls, &tokens, cx);
         let table = Arc::new(TokenTable::with_controls(tokens, controls));
         // The newest tree handed over, wherever it is: its compile is
@@ -2256,10 +2260,15 @@ impl SurfaceView {
             .get("metadata")
             .and_then(|m| m.get("composerSending"))
             .and_then(Value::as_str);
+        let composer = node
+            .props
+            .get("metadata")
+            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
+        let field_bare = interface_field_bare(
+            view.bare, node.r#type == "textarea" && composer, view.control_style.as_ref());
         if let Some(field) = self.fields.get(&id) {
             let mut tokens = self.table.tokens.clone();
             let mut ink = Self::ink(view);
-            let mut bare_override = None;
             if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
                 tokens.metrics.control_radius = cs.radius;
                 tokens.metrics.inner_radius = cs.radius;
@@ -2270,9 +2279,6 @@ impl SurfaceView {
                     tokens.metrics.gap = px_val;
                 }
                 ink = cs.text_color.or(ink);
-                if cs.fill.is_some() {
-                    bare_override = Some(true);
-                }
             }
             // A value the panel's host set (`metadata.hostValue`) replaces
             // the text even mid-edit; nothing else does.
@@ -2285,9 +2291,9 @@ impl SurfaceView {
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
-                if let Some(bare) = bare_override {
-                    f.set_bare(bare);
-                }
+                // The field is reused after a retheme. Reset the bare
+                // flag too when the enclosing custom fill disappears.
+                f.set_bare(field_bare);
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -2309,10 +2315,6 @@ impl SurfaceView {
             .get("label")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let composer = node
-            .props
-            .get("metadata")
-            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
         // A form's field (Settings, `metadata.form`): AppKit's bordered field
         // shown at all times; a number one may carry a stepper.
         let meta = node.props.get("metadata");
@@ -2333,7 +2335,6 @@ impl SurfaceView {
         };
         let mut tokens = self.table.tokens.clone();
         let mut ink = Self::ink(view);
-        let mut field_bare = kind == TextKind::Composer || view.bare;
         if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
             tokens.metrics.control_radius = cs.radius;
             tokens.metrics.inner_radius = cs.radius;
@@ -2344,9 +2345,6 @@ impl SurfaceView {
                 tokens.metrics.gap = px_val;
             }
             ink = cs.text_color.or(ink);
-            if cs.fill.is_some() {
-                field_bare = true;
-            }
         }
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
@@ -3423,6 +3421,34 @@ impl SurfaceView {
         });
         self.pending_ranges.insert(id, (request, task));
     }
+    /// Convert a point from the surface's event coordinates to window points.
+    pub(crate) fn window_point(&self, x: f32, y: f32) -> Point<Pixels> {
+        let origin = self.origin.get();
+        point(origin.x + px(x), origin.y + px(y))
+    }
+
+    /// Native editor components are mounted at authored chrome placeholders.
+    pub(crate) fn set_chrome_mounts(
+        &mut self,
+        mounts: pm_shell::integration::ChromeMounts,
+        stamp: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.chrome_mount_stamp != stamp;
+        self.chrome_mounts = mounts;
+        self.chrome_mount_stamp = stamp;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Chrome's workspace button participates in the shell's native focus loop.
+    pub(crate) fn bind_chrome_focus(&mut self, semantic: &str, focus: FocusHandle) {
+        if let Some(id) = self.prepared.semantics.get(semantic).copied() {
+            self.focus.insert(id, focus);
+        }
+    }
+
     /// Where an anchor node was last drawn (window points).
     pub fn anchor_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
         self.anchors.borrow().get(&id).copied()
@@ -5363,6 +5389,12 @@ impl SurfaceView {
         };
         if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
+        }
+        if let Some(semantic) = node.semantic.as_deref()
+            && self.prepared.semantics.get(semantic) == Some(&id)
+            && let Some(mount) = self.chrome_mounts.get(semantic)
+        {
+            return Err(mount());
         }
         if let Some(control) = self.controls.get(&id) {
             // A control whose node may shrink gives way (and truncates)
@@ -7625,10 +7657,15 @@ impl SurfaceView {
                     pm_shell::pill::turn_degrees(amount)
                 }
             });
+            let weight = if self.publication.panel == "status-bar" {
+                pm_shell::symbol::Weight::Medium
+            } else {
+                pm_shell::symbol::Weight::Regular
+            };
             let glyph = pm_shell::symbol::symbol_turned(
                 symbol,
                 node.symbol_size,
-                pm_shell::symbol::Weight::Regular,
+                weight,
                 ink,
                 degrees,
                 window,
@@ -8429,6 +8466,25 @@ fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &s
         })
 }
 
+fn interface_field_bare(
+    bare: bool, composer: bool, style: Option<&pm_design::ResolvedControlStyle>,
+) -> bool {
+    bare || composer || style.is_some_and(|cs| cs.has_override && cs.fill.is_some())
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_field_fill_does_not_stick_after_reset() {
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let mut style = pm_design::ResolvedControlStyle::unmodified(&tokens);
+    style.has_override = true;
+    style.fill = Some(0x222222);
+    assert!(interface_field_bare(false, false, Some(&style)));
+    assert!(!interface_field_bare(false, false, None));
+    assert!(interface_field_bare(true, false, None));
+    assert!(interface_field_bare(false, true, None));
+}
+
 fn resolve_native_control_style(
     controls: &pm_design::ControlStyleRegistry,
     tokens: &pm_design::Tokens,
@@ -8753,6 +8809,25 @@ fn host_rows_source(node: &pm_surface::Node) -> Option<Value> {
 mod tests {
     use super::file_drop;
     use serde_json::json;
+
+    #[gpui::test]
+    fn interface_retheme_does_not_restart_identical_pending_compile(cx: &mut gpui::TestAppContext) {
+        use crate::v4_view_tests::{rig, publication, window};
+        let rig = rig("inspector", 1);
+        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        view.update(&mut vcx, |v, cx| {
+            let mut tokens = v.tokens().clone();
+            tokens.metrics.control_radius += 1.;
+            let controls = v.controls().clone();
+            v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            let ticket = v.latest;
+            for _ in 0..16 {
+                v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            }
+            assert_eq!(v.latest, ticket);
+            assert_eq!(v.desired_table().tokens, tokens);
+        });
+    }
 
     #[gpui::test]
     fn queue_busy_range_is_marked_sent_only_after_ack(cx: &mut gpui::TestAppContext) {

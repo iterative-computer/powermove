@@ -3,8 +3,10 @@
 //! Decisions (2026-11-01):
 //! * N3/design ownership: copy is literal; review answers and host tokens are
 //!   authoritative. All rendering is provisional.
-//! * N4: no delete or direct library writer exists in this module. Archive
-//!   deletion remains unavailable until the kernel supplies ArchiveReason.
+//! * N4: no delete or direct library writer exists in this module. Delete
+//!   Forever and Empty Trash archive through the kernel (`ShellCall::Archive`):
+//!   rows leave Home, every slot stays on disk. Trash rows older than two
+//!   weeks are archived the same way when Home loads.
 //! * N7/N8: requests and responses carry IDs; IO/filtering runs on a worker;
 //!   the UI polls completions and never waits on the kernel or on JavaScript.
 //! * N1/N3: unsupported kernel operations refuse explicitly, never succeed.

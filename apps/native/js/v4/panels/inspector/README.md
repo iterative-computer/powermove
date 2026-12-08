@@ -1,5 +1,11 @@
 # Properties built-in v4 panel
 
+## Customizing a fork
+
+Call `fork_builtin_extension` with `{"id":"inspector"}` to copy this panel into your extension staging directory. Edit view.tsx (section labels, rows, layout and controls); effect-controls/ contains the embedded effect controls. Keep the host-owned bindings and section identities.
+Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
+Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"inspector-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
+
 Wave 4 implementation of panel id `inspector`, title `Properties`.
 Design source: `docs/native/design/panels/inspector.md` and its shared README.
 **This is a tested panel and model adapter, not a production activation or full

@@ -262,6 +262,13 @@ impl McpServices for LiveBridgeServices {
         crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
     }
 
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
+    }
+
     fn restore_ui_snapshot(
         &self,
         project: Option<&str>,
@@ -284,6 +291,13 @@ impl McpServices for EngineJobs {
 
     fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
         crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
     }
 
     fn restore_ui_snapshot(

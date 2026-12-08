@@ -146,6 +146,11 @@ declare namespace pm {
     function memory(): Promise<ProjectMemory>;
     /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
     function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
+    /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
+    namespace settings {
+      function get(): Promise<{ projectId: string; name: string | null; composition: ProjectState["composition"] }>;
+      function set(patch: CompositionPatch): Promise<{ projectId: string; name: string | null; composition: ProjectState["composition"] }>;
+    }
   }
 
   // #topic compositions
@@ -666,6 +671,8 @@ declare namespace pm {
   // #topic ui
   /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the workspace for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
   namespace ui {
+    /** Read the active window as a bounded tree, including each node's concrete change routes, active sources and known geometry. Null bounds mean unavailable. limit is per list (1–64). */
+    function tree(opts?: { limit?: number }): Promise<InterfaceTree>;
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
@@ -757,6 +764,29 @@ declare namespace pm {
       function set(renames: { [word: string]: string | null }): Promise<{ [word: string]: string }>;
       function clear(): Promise<{ [word: string]: string }>;
     }
+    /** The Home button (left of the project name). Fields left out keep Powermove's (house icon, "Projects", opens Home). One interface-undo step per set. */
+    namespace home {
+      function get(): Promise<HomeButton>;
+      function set(patch: { [K in keyof HomeButton]?: HomeButton[K] | null }): Promise<HomeButton>;
+      function reset(): Promise<HomeButton>;
+    }
+    /** The project name in the bar: show it, its state line ("Edited") and its ⌄. */
+    namespace projectTitle {
+      function get(): Promise<ProjectTitle>;
+      function set(patch: { [K in keyof ProjectTitle]?: ProjectTitle[K] | null }): Promise<ProjectTitle>;
+      function reset(): Promise<ProjectTitle>;
+    }
+    /** The menu under the project name. items replaces its rows (null restores Powermove's); recent/recentCount shape the Recent block. */
+    namespace projectMenu {
+      function get(): Promise<ProjectMenu>;
+      function set(patch: { [K in keyof ProjectMenu]?: ProjectMenu[K] | null }): Promise<ProjectMenu>;
+      function reset(): Promise<ProjectMenu>;
+    }
+    /** The Settings gear always shows at the top right (with the toolbar hidden it moves into the title bar). Only its Liquid Glass capsule can be turned off: set({ glass: false }). */
+    namespace settingsButton {
+      function get(): Promise<{ glass?: boolean }>;
+      function set(patch: { glass?: boolean | null }): Promise<{ glass?: boolean }>;
+    }
     namespace panelHeaders {
       function get(): Promise<JsonObject>;
       function set(panelId: string, patch: { title?: string | null; icon?: string | null; badge?: string | null; hidden?: boolean }): Promise<JsonObject>;
@@ -769,7 +799,7 @@ declare namespace pm {
     namespace timeline {
       function get(): Promise<JsonObject>;
       /** `beatGrid`: a line on every beat and a stronger one on each bar's first beat through every track, an interface aid for cutting to music (pass `pm.audio.beats(song)`'s `beats` and `downbeats`, shifted to where the song's clip starts; null removes it). It is the page's, not the project's. `trackHeaders: "detailed"`: track headers as a pro editor draws them (a V1/A1 badge, the track's name, its clip count, Solo and Mute on audio tracks), two lines from a 40-point `rowHeight`. `linkedAudio: true`: in Tracks, each video clip's own sound shows as a linked clip on an audio track under it (A1 under V1, the audio tracks after), as Resolve and Premiere show it; selecting or moving either moves the clip, and the lane's Mute silences that sound. `rulerTimecode: true`: the ruler counts in timecode (00:00:05:00), as Resolve, Premiere and Final Cut label theirs. */
-      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[]; showColumnHeaders?: boolean; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null; trackHeaders?: "detailed" | null; linkedAudio?: boolean; rulerTimecode?: boolean }): Promise<JsonObject>;
+      function set(patch: { rowHeight?: number; clipRadius?: number; gutterWidth?: number; rulerHeight?: number; keyframeSize?: number; showTransport?: boolean; showTimecode?: boolean; showZoomSlider?: boolean; showFooter?: boolean; showGraphToggle?: boolean; showModeSwitch?: boolean; showCompTabs?: boolean; showEmptyPrompt?: boolean; showHeaders?: boolean; showTrackHeaders?: boolean; magneticStyle?: boolean; columns?: readonly string[] | null; showColumnHeaders?: boolean; clipColors?: Record<string, Color> | null; clipColorMode?: "type" | "label" | null; timecodeSize?: number; beatGrid?: { beats: readonly Seconds[]; downbeats: readonly Seconds[] } | null; trackHeaders?: "detailed" | null; linkedAudio?: boolean; rulerTimecode?: boolean }): Promise<JsonObject>;
     }
   }
 
@@ -940,6 +970,7 @@ interface CompositionPatch { name?: string; width?: number; height?: number; fps
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
 /** One layer as the timeline shows it. Times are composition seconds. */
 interface Layer {
+  labelColor?: LabelColor | null;
   id: LayerId;
   /** Stack position, 0 is the top. */
   index: number;
@@ -1019,7 +1050,8 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
   fit?: FrameFit }
 /** Layer ▸ Transform: "frame" scales the picture (what shows of it, uniformly, flips kept) so all of it is in the frame, "fill" so it covers the frame, "centre" keeps its size; each centres it. Scale and position change, keyed at the playhead when animated; rotation and anchor stay. "none" does nothing. */
 type FrameFit = "frame" | "fill" | "centre" | "none";
-interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+type LabelColor = "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray" | `#${string}`;
+interface LayerPatch { labelColor?: LabelColor | null; name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
   /** Place the picture in the composition frame: a 720×1280 clip in a 1920×1080 frame is 607.5×1080 with "frame", 1920×3413 with "fill", centred either way. */
   fit?: FrameFit;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
@@ -1304,7 +1336,9 @@ interface Snapped { start: Seconds; end: Seconds; sentences: number; first: stri
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
   /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
-  tracking?: number; leading?: number; boxWidth?: number }
+  tracking?: number;
+  /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
+  leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
@@ -1500,7 +1534,34 @@ interface ToolbarPatch {
   visible?: boolean | null;
   hideExtensionItems?: boolean | null;
   itemOverrides?: Record<string, ToolbarItemOverride | null> | null;
+  /** The Home button (same as pm.chrome.home.set). */
+  home?: { [K in keyof HomeButton]?: HomeButton[K] | null } | null;
+  /** The project name (same as pm.chrome.projectTitle.set). */
+  projectTitle?: { [K in keyof ProjectTitle]?: ProjectTitle[K] | null } | null;
+  /** The project name's menu (same as pm.chrome.projectMenu.set). */
+  projectMenu?: { [K in keyof ProjectMenu]?: ProjectMenu[K] | null } | null;
+  /** The Settings gear: only { glass: false } (it can't be hidden or moved). */
+  settings?: { glass?: boolean | null } | null;
   reset?: boolean;
+}
+interface HomeButton {
+  visible?: boolean;
+  /** An SF Symbol name ("house", "square.grid.2x2", "star"…). */
+  icon?: string;
+  tooltip?: string;
+  /** A command id it runs instead of opening Home (pm.ui.read("commands") lists them). */
+  command?: string;
+}
+interface ProjectTitle { visible?: boolean; showSubtitle?: boolean; showChevron?: boolean }
+type ProjectMenuBuiltin = "home" | "open" | "newProject" | "newWindow" | "recent" | "rename" | "revealInFinder" | "projectSettings" | "export" | "close";
+type ProjectMenuItem = { builtin: ProjectMenuBuiltin; label?: string } | { separator: true } | { label: string; command: string; id?: string };
+interface ProjectMenu {
+  /** Its rows in order; leave out to keep Powermove's (home, open, newProject, newWindow, —, recent, —, rename, revealInFinder, —, close). */
+  items?: ProjectMenuItem[];
+  /** Whether the Recent block shows (default true). */
+  recent?: boolean;
+  /** How many recent projects it lists, 1–10 (default 5). */
+  recentCount?: number;
 }
 interface ToolbarState {
   order: string[] | null;
@@ -1513,6 +1574,10 @@ interface ToolbarState {
   visible: boolean | null;
   hideExtensionItems?: boolean;
   itemOverrides?: Record<string, ToolbarItemOverride>;
+  home: HomeButton | null;
+  projectTitle: ProjectTitle | null;
+  projectMenu: ProjectMenu | null;
+  settings: { glass?: boolean } | null;
 }
 // #layout-types
 interface LayoutSpec {
@@ -1707,6 +1772,38 @@ interface ControlStyleState {
 type AppCommand = { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] };
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
+/** A node of the read-only window map. `change` names the actual supported API routes. */
+type InterfaceNode = JsonObject & { id: string; kind: string; change: JsonObject };
+type InterfacePanel = InterfaceNode & {
+  title: string; source: string; forkable: boolean; bounds: JsonObject | null;
+};
+type InterfaceGroup = InterfaceNode & {
+  activeTab: string | null; collapsed: boolean; bounds: JsonObject | null;
+  headerSource: string; panels: InterfacePanel[];
+};
+type InterfaceDock = InterfaceNode & {
+  bounds: JsonObject | null; groups: InterfaceGroup[];
+};
+type InterfaceToolbarItem = InterfaceNode & {
+  label: string; visible: boolean; source: string; bounds: JsonObject | null;
+};
+/** Active window, in window points. Null geometry/settings mean unavailable or using the shipped default.
+ * Lists are capped; `truncated` tells you when the result is incomplete. */
+type InterfaceTree = InterfaceNode & {
+  size: { width: number; height: number } | null;
+  themeMode: "system" | "light" | "dark";
+  truncated: boolean;
+  listLimit: number;
+  regions: {
+    toolbar: InterfaceNode & { source: string; items: InterfaceToolbarItem[] };
+    statusBar: InterfaceNode & { source: string; visible: boolean; items: JsonObject[] };
+    docks: InterfaceDock[];
+    floatingPanels: (InterfacePanel & { headerSource: string; bodyChange?: JsonObject })[];
+    mountedControls: InterfaceNode[];
+    timelineChrome: InterfaceNode & { columns: string[] | null; clipColorMode: "type" | "label"; clipColors: Record<string, Color> | null; timecodeSize: number | null };
+    protected: InterfaceNode[];
+  };
+};
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
 type SurfaceId = string;
 type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
@@ -1759,7 +1856,7 @@ type Command = HandEditOption & (
   | { type: "set_content"; target: LayerId; patch: { [key: string]: Json } }
   /** A mod's own data on a media asset (ratings, keywords, favourites): `ext: { "<mod id>": {…} }`, each namespace replaced whole, null removes it; undoable, saved with the project, read by nothing else. */
   | { type: "set_media_ext"; asset: MediaId; ext: { [mod: string]: Json } }
-  | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
+  | { type: "set_layer"; target: LayerId; patch: { labelColor?: LabelColor | null; name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null; audioRole?: "dialogue" | "music" | "effects" | null } }
   | { type: "set_composition"; patch: CompositionPatch }
   | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
   | { type: "delete_layers"; targets: readonly LayerId[] }

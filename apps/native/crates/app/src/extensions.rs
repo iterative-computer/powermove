@@ -285,6 +285,7 @@ pub struct Extensions {
     v4_theme_choices: Vec<Choice>,
     v4_tool_choices: Vec<Choice>,
     v4_toolbar_seen: u64,
+    v4_toolbar_declaration_seen: u64,
     v4_toolbar_mods_seen: u64,
     v4_toolbar_add_seen: u64,
     v4_status_seen: u64,
@@ -413,6 +414,7 @@ impl Default for Extensions {
             v4_theme_choices: vec![],
             v4_tool_choices: vec![],
             v4_toolbar_seen: 0,
+            v4_toolbar_declaration_seen: u64::MAX,
             v4_toolbar_mods_seen: 0,
             v4_toolbar_add_seen: 0,
             v4_status_seen: 0,
@@ -488,6 +490,7 @@ impl Extensions {
         self.v4_seen = u64::MAX;
         self.v4_themes_seen = u64::MAX;
         self.v4_toolbar_seen = u64::MAX;
+        self.v4_toolbar_declaration_seen = u64::MAX;
         self.v4_toolbar_mods_seen = u64::MAX;
         self.v4_toolbar_add_seen = u64::MAX;
         self.v4_status_seen = u64::MAX;
@@ -1102,10 +1105,22 @@ impl Controller {
             self.extensions.seen = revision;
             if publication.contributions.is_some() {
                 self.apply_contributions(&publication, cx);
+            } else if publication.settled && !self.extensions.compat_choices.is_empty() {
+                // The final extension went away. None is not a reason to
+                // keep its old menus, shortcuts, panels or compat look.
+                let mut empty = publication.clone();
+                empty.contributions = Some(Arc::new(json!({})));
+                self.apply_contributions(&empty, cx);
             } else {
                 // No extension to run, or none has published yet.
                 self.pin_definitions(&publication);
             }
+            let controller = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Some(controller) = controller.upgrade() {
+                    controller.update(cx, |ctrl, cx| crate::panel_bridge::refresh_interface_mod(ctrl, cx));
+                }
+            });
         }
         // A panel-open request can arrive with the publication registering
         // it. Install the catalog first so the shell never sees Unknown panel.
@@ -1654,7 +1669,10 @@ impl Controller {
                         == Some(panel.as_str())
             });
             if !refork {
-                self.builtins.keep_surface(&panel);
+                // A deactivated fork's tree must not remain visible while
+                // the shipped realm starts. Its generation cannot publish
+                // again and the ordinary panel mounts a fresh view.
+                self.builtins.forget_surface(&panel);
                 let (runtime, built_in) = (runtime.clone(), panel.clone());
                 let ticket = cx
                     .background_executor()
@@ -1685,7 +1703,10 @@ impl Controller {
                 self.extensions
                     .forks
                     .insert(id.clone(), (panel.into(), hash));
-                self.builtins.keep_surface(panel);
+                // A fresh fork is a new surface generation, just like its
+                // removal. Keeping the old compiled stock tree here left it
+                // on screen after re-enabling the fork.
+                self.builtins.forget_surface(panel);
                 let (runtime, fork, graph) =
                     (runtime.clone(), id.clone(), surface["graph"].clone());
                 let ticket = cx
@@ -1744,6 +1765,9 @@ impl Controller {
         }
         let document = self.extensions.doc_id;
         let epoch = self.extensions.native_epoch.clone();
+        let toolbar_hash = (panel == "toolbar")
+            .then(|| self.extensions.forks.get(&source).map(|(_, hash)| hash.clone()))
+            .flatten();
         self.extensions.native_loading += 1;
         let native_load = document.map(crate::mcp_services::begin_native_load);
         self.refresh_native_effects();
@@ -1756,8 +1780,17 @@ impl Controller {
                 if Arc::ptr_eq(&v.extensions.native_epoch, &epoch) {
                     v.extensions.native_loading = v.extensions.native_loading.saturating_sub(1);
                 }
+                let current_toolbar = Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                    && toolbar_hash.as_ref().is_some_and(|hash| {
+                        v.extensions.forks.get(&source).is_some_and(|(id, current)| {
+                            id == "toolbar" && current == hash
+                        })
+                    });
                 match mounted {
                     Ok(generation) => {
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"ok"}));
+                        }
                         if let Some(build) = v.panel_builds.get_mut(&panel) {
                             build.published([0], true);
                         }
@@ -1772,10 +1805,16 @@ impl Controller {
                         // (its posters, filmstrips and skim frames) where
                         // no Project grid ever asks for them.
                         v.show_thumbnails(cx);
+                        // The first commit may precede the restored realm's
+                        // live facts. Publish after it becomes the owner.
+                        v.update_builtins(cx);
                     }
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
                         v.message = format!("{source} could not start: {error}");
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"activation-error", "error":error.to_string()}));
+                        }
                     }
                 }
                 v.drain_builtins(cx);
@@ -1957,7 +1996,9 @@ impl Controller {
         shell.set_contributed_bindings(OWNER, bindings);
         drop(shell);
         self.pin_definitions(publication);
-        self.apply_v1_theme(&value["nativeTheme"], cx);
+        if publication.settled || !value["nativeTheme"].is_null() {
+            self.apply_v1_theme(&value["nativeTheme"], cx);
+        }
         self.update_builtins(cx);
         cx.notify();
     }
@@ -1966,6 +2007,10 @@ impl Controller {
     /// Another publication of the same translation changes nothing.
     fn apply_v1_theme(&mut self, theme: &Value, cx: &mut Context<Self>) {
         if theme.is_null() {
+            if self.extensions.compat_look.1.take().is_some() {
+                self.extensions.compat_look.0.clear();
+                self.resolve_look(cx);
+            }
             return;
         }
         let key = theme.to_string();
@@ -2322,6 +2367,7 @@ impl Controller {
             }
         }
         if cmd.name == "workspaceSetLayout" {
+            crate::panel_bridge::begin_interface_mod(self, cx);
             let layout = cmd.args.first().cloned().unwrap_or(Value::Null);
             let shell = self.shell.clone();
             let owner = cx.entity().downgrade();
@@ -2332,10 +2378,11 @@ impl Controller {
                     }
                     None => Err(anyhow::anyhow!("No editor workspace is open.")),
                 };
-                if let Err(error) = result
-                    && let Some(owner) = owner.upgrade()
-                {
-                    owner.update(cx, |this, cx| this.note(error.to_string(), cx));
+                if let Some(owner) = owner.upgrade() {
+                    owner.update(cx, |this, cx| match result {
+                        Ok(()) => crate::panel_bridge::refresh_interface_mod(this, cx),
+                        Err(error) => this.note(error.to_string(), cx),
+                    });
                 }
             });
             return true;
@@ -2727,9 +2774,30 @@ impl Controller {
         Ok(())
     }
 
+    /// A failed toolbar fork must remain distinguishable from a healthy one
+    /// in extension health, even though the native fallback still works.
+    pub(crate) fn report_toolbar_runtime_error(&self, error: &str) {
+        if let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar") {
+            if let Some(host) = &self.extensions.host {
+                host.report_native_health(source, json!({"state":"runtime-error", "error":error}));
+            }
+        }
+    }
+
     /// Layer 1 & Layer 2: synchronizes v4 extension toolbar items, panel header
     /// actions, macOS menu bar items, and interactive viewer tools.
     pub fn sync_v4_chrome(&mut self, runtime: &pm_builtins::Builtins, cx: &mut Context<Self>) {
+        if let Some((rev, list)) = runtime.toolbar_declaration_since(self.extensions.v4_toolbar_declaration_seen) {
+            self.extensions.v4_toolbar_declaration_seen = rev;
+            let declaration = list.first().and_then(|v| v["items"].as_array()).cloned();
+            if declaration.is_some()
+                && let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar")
+                && let Some(host) = &self.extensions.host
+            {
+                host.report_native_health(source, json!({"state":"ok"}));
+            }
+            self.host.borrow_mut().set_toolbar_declaration(declaration);
+        }
         let mut toolbar_changed = false;
         if let Some((rev, list)) = runtime.toolbar_items_since(self.extensions.v4_toolbar_seen) {
             self.extensions.v4_toolbar_seen = rev;
@@ -3325,13 +3393,12 @@ impl Controller {
                     .map(|p| (p.snapshot.doc_id, p.snapshot.revision)),
             );
         }
-        let controls = self
-            .shell
-            .as_ref()
-            .and_then(|s| s.upgrade())
-            .map(|editor| editor.read(cx).controls.clone())
-            .unwrap_or_else(|| self.extensions.control_styles.borrow().clone());
-        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        // A page can open while the window is drawing (a built-in fork just
+        // switched off, so its stock panel needs a page mid-render). Reading the
+        // shell `Editor` then would be a double lease and abort the app, so use
+        // the copy `sync_extension_control_styles` keeps current on every
+        // control-plane change; it also restyles pages opened before that.
+        let controls = self.extensions.control_styles.borrow().clone();
         let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
         host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());

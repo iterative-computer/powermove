@@ -133,6 +133,162 @@ pub struct ToolbarOverride {
         alias = "mods"
     )]
     pub item_overrides: BTreeMap<String, ToolbarItemOverride>,
+    /// The Home button (the strip's first cell, left of the project name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Box<HomeButtonOverride>>,
+    /// The project name in the bar (name, "Edited" subtitle, menu chevron).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "projectTitle")]
+    pub project_title: Option<Box<ProjectTitleOverride>>,
+    /// The menu under the project name.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "projectMenu")]
+    pub project_menu: Option<Box<ProjectMenuOverride>>,
+    /// The Settings gear: always shown at the top right; only its glass
+    /// (the capsule behind the icon) can be turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Box<SettingsButtonOverride>>,
+}
+
+/// The Home button: `None` fields keep Powermove's (house, "Projects",
+/// command `projects`, shown).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeButtonOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// An SF Symbol (or Powermove glyph) name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// A command id the button runs instead of opening Home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// The project name cell: `None` fields keep the default (all shown).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectTitleOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// The state line under the name ("Edited", "Saving…").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_subtitle: Option<bool>,
+    /// The ⌄ glyph after the name (the menu still opens on a click).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_chevron: Option<bool>,
+}
+
+/// The project name's menu. `items: None` keeps Powermove's entries.
+/// Each item is `{ builtin: <PROJECT_MENU_BUILTINS> }`, `{ separator: true }`
+/// or `{ label, command }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMenuOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Value>>,
+    /// Whether the Recent block shows (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<bool>,
+    /// How many recent projects it lists (1–10, default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_count: Option<u8>,
+}
+
+/// The Settings gear. It can't be hidden or moved; its glass can go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsButtonOverride {
+    /// `false` draws the gear without the Liquid Glass capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<bool>,
+}
+
+/// Entries a project menu item may name with `{ builtin }`.
+pub const PROJECT_MENU_BUILTINS: [&str; 10] = [
+    "home",
+    "open",
+    "newProject",
+    "newWindow",
+    "recent",
+    "rename",
+    "revealInFinder",
+    "projectSettings",
+    "export",
+    "close",
+];
+
+/// Overlays a patch object on an optional sub-setting: `null` resets it,
+/// a `null` field resets that field, other fields replace theirs. Unknown
+/// fields are an error naming the valid ones.
+fn merge_sub<T>(current: &Option<T>, patch: &Value, what: &str, keys: &[&str]) -> Result<Option<T>, String>
+where
+    T: Serialize + serde::de::DeserializeOwned + Default,
+{
+    if patch.is_null() {
+        return Ok(None);
+    }
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| format!("Toolbar {what} must be an object or null"))?;
+    if let Some(bad) = obj.keys().find(|k| !keys.contains(&k.as_str())) {
+        return Err(format!(
+            "Unknown toolbar {what} field {bad:?}. Valid fields: {}",
+            keys.join(", ")
+        ));
+    }
+    let mut base = match current {
+        Some(c) => serde_json::to_value(c).map_err(|e| format!("Toolbar {what}: {e}"))?,
+        None => json!({}),
+    };
+    if let Some(map) = base.as_object_mut() {
+        for (k, v) in obj {
+            if v.is_null() {
+                map.remove(k);
+            } else {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::from_value(base).map(Some).map_err(|e| format!("Toolbar {what}: {e}"))
+}
+
+fn validate_project_menu_item(item: &Value) -> Result<(), String> {
+    let obj = item.as_object().ok_or_else(|| {
+        "Project menu items are objects: { builtin }, { separator: true } or { label, command }".to_owned()
+    })?;
+    if obj.get("separator").and_then(Value::as_bool) == Some(true) {
+        return if obj.len() == 1 {
+            Ok(())
+        } else {
+            Err("A project menu separator takes no other fields".into())
+        };
+    }
+    if let Some(b) = obj.get("builtin") {
+        let name = b.as_str().unwrap_or_default();
+        if !PROJECT_MENU_BUILTINS.contains(&name) {
+            return Err(format!(
+                "Unknown project menu builtin {b}. Valid: {}",
+                PROJECT_MENU_BUILTINS.join(", ")
+            ));
+        }
+        if let Some(bad) = obj.keys().find(|k| !matches!(k.as_str(), "builtin" | "label")) {
+            return Err(format!("A builtin project menu item takes only builtin and label, not {bad:?}"));
+        }
+        return Ok(());
+    }
+    let label = obj.get("label").and_then(Value::as_str).unwrap_or_default().trim();
+    let command = obj.get("command").and_then(Value::as_str).unwrap_or_default().trim();
+    if label.is_empty() || command.is_empty() {
+        return Err("A custom project menu item needs a non-empty label and command".into());
+    }
+    if let Some(reason) = is_protected_command(command) {
+        return Err(format!("Project menu command {command:?} is rejected: {reason}"));
+    }
+    if let Some(bad) = obj.keys().find(|k| !matches!(k.as_str(), "label" | "command" | "id")) {
+        return Err(format!("A custom project menu item takes label, command and id, not {bad:?}"));
+    }
+    Ok(())
 }
 
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
@@ -259,6 +415,34 @@ impl ToolbarOverride {
                 "Invalid toolbar style {style:?}; valid options: {}",
                 VALID_TOOLBAR_STYLES.join(", ")
             ));
+        }
+        if let Some(home) = &self.home {
+            if home.icon.as_deref().is_some_and(|i| i.trim().is_empty()) {
+                return Err("Toolbar home icon must be a non-empty symbol name".into());
+            }
+            if let Some(command) = home.command.as_deref() {
+                if command.trim().is_empty() {
+                    return Err("Toolbar home command must be a non-empty command id".into());
+                }
+                if let Some(reason) = is_protected_command(command) {
+                    return Err(format!("Toolbar home command {command:?} is rejected: {reason}"));
+                }
+            }
+        }
+        if let Some(menu) = &self.project_menu {
+            if let Some(items) = &menu.items {
+                if items.len() > 32 {
+                    return Err("A project menu holds at most 32 items".into());
+                }
+                for item in items {
+                    validate_project_menu_item(item)?;
+                }
+            }
+            if let Some(n) = menu.recent_count
+                && !(1..=10).contains(&n)
+            {
+                return Err("Project menu recentCount must be 1–10".into());
+            }
         }
         if let Some(display_mode) = self.display_mode.as_deref()
             && !VALID_TOOLBAR_DISPLAY_MODES.contains(&display_mode)
@@ -439,6 +623,29 @@ impl ToolbarOverride {
                 return Err("Toolbar itemOverrides must be an object or null".to_owned());
             }
         }
+        if let Some(v) = obj.get("home") {
+            next.home = merge_sub(&next.home, v, "home", &["visible", "icon", "tooltip", "command"])?;
+        }
+        if let Some(v) = obj.get("projectTitle").or_else(|| obj.get("project_title")) {
+            next.project_title = merge_sub(
+                &next.project_title,
+                v,
+                "projectTitle",
+                &["visible", "showSubtitle", "showChevron"],
+            )?;
+        }
+        if let Some(v) = obj.get("projectMenu").or_else(|| obj.get("project_menu")) {
+            next.project_menu =
+                merge_sub(&next.project_menu, v, "projectMenu", &["items", "recent", "recentCount"])?;
+        }
+        if let Some(v) = obj.get("settings") {
+            if v.get("visible").is_some_and(|b| b == &Value::Bool(false))
+                || v.get("hidden").is_some_and(|b| b == &Value::Bool(true))
+            {
+                return Err("The Settings gear always shows at the top right and can't be hidden; only its glass can go: { settings: { glass: false } }".into());
+            }
+            next.settings = merge_sub(&next.settings, v, "settings", &["glass"])?;
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -457,6 +664,10 @@ impl ToolbarOverride {
             "visible": self.visible,
             "hideExtensionItems": self.hide_extension_items,
             "itemOverrides": self.item_overrides,
+            "home": self.home,
+            "projectTitle": self.project_title,
+            "projectMenu": self.project_menu,
+            "settings": self.settings,
         })
     }
 }
@@ -614,6 +825,91 @@ pub struct TimelineChromeOverride {
     /// Final Cut label theirs, not minutes and seconds.
     #[serde(default, alias = "rulerTimecode", skip_serializing_if = "Option::is_none")]
     pub ruler_timecode: Option<bool>,
+    /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
+    /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
+    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
+    /// swatch change together: video+sequence, image+captions,
+    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
+    /// share gray.
+    #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
+    pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]
+    pub clip_color_mode: Option<String>,
+    /// The timeline's current-time readout size in points.
+    #[serde(default, alias = "timecodeSize", skip_serializing_if = "Option::is_none")]
+    pub timecode_size: Option<f64>,
+}
+
+/// Layer kinds a `clipColors` entry may name.
+pub const CLIP_COLOR_KINDS: [&str; 13] = [
+    "text", "shape", "video", "sequence", "image", "captions", "audio", "solid",
+    "adjustment", "effect", "shader", "extension", "precomp",
+];
+
+/// Parses a `#rrggbb` / `rrggbb` colour.
+pub fn parse_hex_colour(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// Validates a timeline `columns` value: `null` resets to Powermove's
+/// default switch set; an array names columns (aliases accepted). An
+/// unknown name is an error that lists the valid ones — never silently
+/// dropped, so an agent can't mistake a typo for a missing feature.
+pub fn timeline_columns(val: &Value) -> Result<Option<Vec<String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "timeline columns must be an array of column names or null".to_owned())?;
+    let mut cols: Vec<String> = Vec::new();
+    let mut unknown = Vec::new();
+    for item in arr {
+        match item.as_str().and_then(normalize_timeline_column) {
+            Some(s) if !cols.iter().any(|c| c == s) => cols.push(s.to_owned()),
+            Some(_) => {}
+            None => unknown.push(item.to_string()),
+        }
+    }
+    if unknown.is_empty() {
+        Ok(Some(cols))
+    } else {
+        Err(format!(
+            "Unknown timeline column {}. Valid columns: {} (aliases: mode→blendMode, 3d→threeD, mblur→motionBlur, eye→visibility). Effect (fx), track matte and other switches not listed can be added by forking the built-in timeline (fork_builtin_extension id \"timeline\").",
+            unknown.join(", "),
+            TIMELINE_COLUMNS.join(", ")
+        ))
+    }
+}
+
+/// Validates a `clipColors` value (`null` resets).
+pub fn clip_colors(
+    val: &Value,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let map = val
+        .as_object()
+        .ok_or_else(|| "clipColors must map layer kinds to \"#rrggbb\" colours".to_owned())?;
+    let mut out = std::collections::BTreeMap::new();
+    for (kind, colour) in map {
+        let kind_l = kind.to_ascii_lowercase();
+        if !CLIP_COLOR_KINDS.contains(&kind_l.as_str()) {
+            return Err(format!(
+                "Unknown clipColors kind {kind}. Valid kinds: {}.",
+                CLIP_COLOR_KINDS.join(", ")
+            ));
+        }
+        let text = colour.as_str().unwrap_or_default();
+        let rgb = parse_hex_colour(text)
+            .ok_or_else(|| format!("clipColors.{kind} must be \"#rrggbb\", got {colour}."))?;
+        out.insert(kind_l, format!("#{rgb:06x}"));
+    }
+    Ok(Some(out))
 }
 
 /// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
@@ -753,19 +1049,11 @@ impl TimelineChromeOverride {
         if let Some(b) = flag("showEmptyPrompt", "show_empty_prompt") {
             self.show_empty_prompt = Some(b);
         }
-        if let Some(val) = p.get("columns") {
-            if val.is_null() {
-                self.columns = None;
-            } else if let Some(arr) = val.as_array() {
-                let mut cols = Vec::new();
-                for item in arr {
-                    if let Some(s) = item.as_str().and_then(normalize_timeline_column)
-                        && !cols.iter().any(|c| c == s)
-                    {
-                        cols.push(s.to_owned());
-                    }
-                }
-                self.columns = Some(cols);
+        if let Some(val) = p.get("columns")
+            && let Ok(cols) = timeline_columns(val)
+        {
+            self.columns = cols;
+            if self.columns.is_some() {
                 self.known_columns = Some(TIMELINE_COLUMNS.iter().map(|c| (*c).to_owned()).collect());
             }
         }
@@ -806,6 +1094,38 @@ impl TimelineChromeOverride {
         if let Some(style) = p.get("trackHeaders").or_else(|| p.get("track_headers")) {
             self.track_headers = style.as_str().filter(|s| *s == "detailed").map(str::to_owned);
         }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors"))
+            && let Ok(colours) = clip_colors(val)
+        {
+            self.clip_colors = colours;
+        }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode")) {
+            if val.is_null() { self.clip_color_mode = None; }
+            else if let Some(mode @ ("type" | "label")) = val.as_str() {
+                self.clip_color_mode = Some(mode.to_owned());
+            }
+        }
+        if let Some(n) = num("timecodeSize", "timecode_size", 9.0, 48.0) {
+            self.timecode_size = Some(n);
+        }
+    }
+
+    /// [`Self::apply_patch`] that refuses a patch with an invalid
+    /// `columns` or `clipColors` instead of quietly skipping that part.
+    pub fn apply_checked(&mut self, p: &Value) -> Result<(), String> {
+        if let Some(val) = p.get("columns") {
+            timeline_columns(val)?;
+        }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors")) {
+            clip_colors(val)?;
+        }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode"))
+            && !val.is_null() && !matches!(val.as_str(), Some("type" | "label"))
+        {
+            return Err("clipColorMode must be type or label".into());
+        }
+        self.apply_patch(p);
+        Ok(())
     }
 
     pub fn to_camel_json(&self) -> Value {
@@ -836,6 +1156,9 @@ impl TimelineChromeOverride {
             "trackHeaders": self.track_headers,
             "linkedAudio": self.linked_audio.unwrap_or(false),
             "rulerTimecode": self.ruler_timecode.unwrap_or(false),
+            "clipColors": self.clip_colors,
+            "clipColorMode": self.clip_color_mode.as_deref().unwrap_or("type"),
+            "timecodeSize": self.timecode_size,
         })
     }
 }
@@ -981,6 +1304,8 @@ pub struct EditorControlPlane {
     #[serde(default)]
     pub workspaces: Vec<Value>,
     pub active_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_trash: Vec<String>,
     #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
@@ -1004,6 +1329,7 @@ impl Default for EditorControlPlane {
             keymap: Keymap::default(),
             workspaces,
             active_workspace_id,
+            default_workspace_id: None,
             workspace_trash: Vec::new(),
             controls: ControlStyleRegistry::default(),
         }
@@ -1325,7 +1651,6 @@ impl EditorControlPlane {
             return Err(format!("Workspace {id} has no usable docks"));
         }
         let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
-        let resolved_id = resolved_id.as_str();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
                 serde_json::from_value(mod_val.clone())
@@ -1352,11 +1677,11 @@ impl EditorControlPlane {
             }
             let reset_result = (|| -> Result<(), String> {
                 if matches!(
-                    resolved_id,
+                    resolved_id.as_str(),
                     "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
                 ) {
                     let (theme_preset, controls, headers, toolbar, timeline) =
-                        preset_chrome_and_styles(resolved_id)?;
+                        preset_chrome_and_styles(&resolved_id)?;
                     theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
                     self.theme = theme_preset;
                     self.controls = controls;
@@ -1381,9 +1706,13 @@ impl EditorControlPlane {
                 return Err(err);
             }
         }
+        if let Some(timeline) = record.pointer("/chrome/timeline") {
+            self.chrome.timeline.apply_patch(timeline);
+        }
+        self.write_workspace_timeline(&mut record);
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
-        self.active_workspace_id = resolved_id.to_owned();
+        self.active_workspace_id = resolved_id;
         self.maximized_panel = None;
         Ok(record)
     }
@@ -1717,7 +2046,8 @@ impl EditorControlPlane {
             self.chrome.timeline = timeline;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
-            if let Some(record) = workspace::named_preset_record(preset_id) {
+            if let Some(mut record) = workspace::named_preset_record(preset_id) {
+                self.write_workspace_timeline(&mut record);
                 self.upsert_record(record);
             }
             self.sync_active_record();
@@ -1971,6 +2301,17 @@ impl EditorControlPlane {
             } else {
                 self.workspaces.push(record);
             }
+        }
+    }
+
+    // Workspace changes commit the full record atomically. Do not rely on a
+    // second timeline-only write arriving after the new layout is activated.
+    fn write_workspace_timeline(&self, record: &mut Value) {
+        if !self.chrome.timeline.is_empty() {
+            if !record["chrome"].is_object() {
+                record["chrome"] = json!({});
+            }
+            record["chrome"]["timeline"] = self.chrome.timeline.to_camel_json();
         }
     }
 
@@ -2392,15 +2733,15 @@ mod tests {
             "the record the project's workspace becomes carries the timeline's chrome"
         );
         plane.activate_workspace(&id).unwrap();
-        assert_eq!(plane.chrome.timeline, timeline);
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json());
         assert_eq!(
             plane.chrome.panel_headers["assets"].title.as_deref(),
             Some("Libraries")
         );
         plane.activate_workspace("design").unwrap();
-        assert_eq!(plane.chrome.timeline, Default::default());
+        assert_eq!(plane.chrome.timeline.to_camel_json(), TimelineChromeOverride::default().to_camel_json());
         plane.activate_workspace(&id).unwrap();
-        assert_eq!(plane.chrome.timeline, timeline, "back on it, the look returns");
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json(), "back on it, the look returns");
         // A stock interface makes a workspace with no look of its own.
         let mut stock = EditorControlPlane::default();
         let plain = stock.create_workspace("Plain", None).unwrap();
@@ -2451,7 +2792,7 @@ mod tests {
         plane.activate_workspace("design").unwrap();
         assert!(!plane.recapture_active_page(), "built-in");
         plane.activate_workspace(&page).unwrap();
-        assert_eq!(plane.chrome.timeline, taller, "the taller tracks came back with the page");
+        assert_eq!(plane.chrome.timeline.to_camel_json(), taller.to_camel_json(), "the taller tracks came back with the page");
     }
 
     /// A mash's pages, made before the look and the page bar that switches
@@ -2470,16 +2811,16 @@ mod tests {
         plane.chrome.timeline = timeline.clone();
         // Before the capture, switching pages drops the look.
         plane.activate_workspace(&motion).unwrap();
-        assert_eq!(plane.chrome.timeline, Default::default());
+        assert_eq!(plane.chrome.timeline.to_camel_json(), TimelineChromeOverride::default().to_camel_json());
         plane.chrome.timeline = timeline.clone();
         for id in [&edit, &motion] {
             let record = plane.update_workspace(id, &json!({ "captureInterface": true })).unwrap();
             assert!(record.get("interfaceMod").is_some());
         }
         plane.activate_workspace(&edit).unwrap();
-        assert_eq!(plane.chrome.timeline, timeline);
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json());
         plane.activate_workspace(&motion).unwrap();
-        assert_eq!(plane.chrome.timeline, timeline, "the look holds across the pages");
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json(), "the look holds across the pages");
         // A built-in workspace keeps Powermove's own interface.
         assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
     }
@@ -3273,6 +3614,8 @@ mod tests {
         assert_eq!(plane.chrome.timeline.magnetic_style, Some(true));
         assert_eq!(plane.chrome.timeline.to_camel_json()["gutterWidth"], json!(0.0));
         assert_eq!(plane.chrome.timeline.to_camel_json()["showHeaders"], json!(false));
+        let record = plane.get_workspace("final-cut-pro").unwrap();
+        assert_eq!(record["chrome"]["timeline"], plane.chrome.timeline.to_camel_json());
         assert_eq!(
             plane.chrome.toolbar.item_overrides["export"].icon.as_deref(),
             Some("square.and.arrow.up")
@@ -3308,5 +3651,105 @@ mod tests {
             tb.item_overrides["export"].tooltip.as_deref(),
             Some("Share")
         );
+    }
+}
+
+#[cfg(test)]
+mod timeline_chrome_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_columns_are_an_error_not_a_silent_drop() {
+        assert_eq!(
+            timeline_columns(&json!(["eye", "3d", "mode", "shy", "mblur", "label"])).unwrap(),
+            Some(
+                ["visibility", "threeD", "blendMode", "shy", "motionBlur", "label"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let err = timeline_columns(&json!(["label", "trkMat"])).unwrap_err();
+        assert!(err.contains("\"trkMat\"") && err.contains("motionBlur"), "{err}");
+        assert_eq!(timeline_columns(&Value::Null).unwrap(), None);
+
+        let mut tl = TimelineChromeOverride::default();
+        assert!(tl.apply_checked(&json!({"columns":["fx"], "rowHeight": 30})).is_err());
+        assert_eq!(tl, TimelineChromeOverride::default(), "a refused patch changes nothing");
+    }
+
+    #[test]
+    fn clip_colours_and_timecode_size_round_trip() {
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_checked(&json!({"clipColors":{"Text":"#A0A0FF","video":"2f6fb0"},"timecodeSize":22}))
+            .unwrap();
+        let out = tl.to_camel_json();
+        assert_eq!(out["clipColors"], json!({"text":"#a0a0ff","video":"#2f6fb0"}));
+        assert_eq!(out["timecodeSize"], json!(22.0));
+        assert_eq!(out["clipColorMode"], json!("type"));
+        tl.apply_checked(&json!({"clipColorMode":"label"})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        assert!(tl.apply_checked(&json!({"clipColorMode":"other"})).is_err());
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        tl.apply_checked(&json!({"clipColorMode":null})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "type");
+        assert!(tl.apply_checked(&json!({"clipColors":{"text":"blue"}})).is_err());
+        assert!(tl.apply_checked(&json!({"clipColors":{"bogus":"#ffffff"}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod title_chrome_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn home_project_title_and_menu_patch_merge_reset_and_validate() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({"home":{"icon":"star","tooltip":"Library"}})).unwrap();
+        tb.apply_patch(&json!({"home":{"command":"timeline.toggleSnapping"}})).unwrap();
+        let home = tb.home.clone().unwrap();
+        assert_eq!(home.icon.as_deref(), Some("star"), "a later patch merges, it doesn't replace");
+        assert_eq!(home.command.as_deref(), Some("timeline.toggleSnapping"));
+        tb.apply_patch(&json!({"home":{"icon":null}})).unwrap();
+        assert_eq!(tb.home.as_ref().unwrap().icon, None, "a null field resets that field");
+        tb.apply_patch(&json!({"home":null})).unwrap();
+        assert_eq!(tb.home, None, "null resets the whole setting");
+
+        let err = tb.apply_patch(&json!({"home":{"colour":"red"}})).unwrap_err();
+        assert!(err.contains("colour") && err.contains("icon"), "{err}");
+        assert!(tb.apply_patch(&json!({"home":{"command":"settings.open"}})).is_err(), "protected commands are refused");
+
+        tb.apply_patch(&json!({"projectTitle":{"showSubtitle":false,"showChevron":false}})).unwrap();
+        assert_eq!(tb.project_title.as_ref().unwrap().show_subtitle, Some(false));
+
+        tb.apply_patch(&json!({"projectMenu":{"items":[
+            {"builtin":"projectSettings"},{"separator":true},{"label":"Snap","command":"timeline.toggleSnapping"},{"builtin":"close"}
+        ],"recentCount":3}})).unwrap();
+        assert_eq!(tb.project_menu.as_ref().unwrap().items.as_ref().unwrap().len(), 4);
+        let err = tb.apply_patch(&json!({"projectMenu":{"items":[{"builtin":"quit"}]}})).unwrap_err();
+        assert!(err.contains("projectSettings"), "unknown builtins list the valid ones: {err}");
+        assert!(tb.apply_patch(&json!({"projectMenu":{"recentCount":20}})).is_err());
+        assert!(tb.apply_patch(&json!({"projectMenu":{"items":[{"label":"x","command":"auth.login"}]}})).is_err());
+        assert_eq!(tb.project_menu.as_ref().unwrap().recent_count, Some(3), "a refused patch changes nothing");
+
+        let out = tb.to_camel_json();
+        assert_eq!(out["projectTitle"]["showChevron"], json!(false));
+        assert_eq!(out["projectMenu"]["recentCount"], json!(3));
+        // Persisted form round-trips.
+        let back: ToolbarOverride = serde_json::from_value(serde_json::to_value(&tb).unwrap()).unwrap();
+        assert_eq!(back, tb);
+    }
+
+    #[test]
+    fn the_settings_gear_can_lose_its_glass_but_never_hide() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({"settings":{"glass":false}})).unwrap();
+        assert_eq!(tb.settings.as_ref().unwrap().glass, Some(false));
+        for bad in [json!({"settings":{"visible":false}}), json!({"settings":{"hidden":true}}), json!({"hidden":["settings"]})] {
+            let err = tb.apply_patch(&bad).unwrap_err();
+            assert!(err.to_lowercase().contains("settings"), "{err}");
+        }
+        assert_eq!(tb.to_camel_json()["settings"]["glass"], json!(false));
     }
 }

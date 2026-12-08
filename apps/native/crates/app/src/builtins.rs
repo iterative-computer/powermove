@@ -365,6 +365,7 @@ pub struct Host {
     application: bool,
     pub runtime: Option<Arc<Builtins>>,
     pending: BTreeMap<String, Publication>,
+    header_plans: pm_builtins::HeaderPlans,
     pub views: BTreeMap<String, Entity<SurfaceView>>,
     /// Layer 3: live v4 extension UI slots embedded inside built-in panels
     /// keyed by `<owner>@slot:<slotId>`.
@@ -493,6 +494,9 @@ pub struct Host {
     pub(crate) controls: pm_design::ControlStyleRegistry,
     /// Cached copy of `Editor::chrome.timeline` synced from the shell.
     pub(crate) timeline_chrome: pm_shell::control_plane::TimelineChromeOverride,
+    pub(crate) clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
+    pub(crate) timecode_style: pm_panel_timeline::render::TimecodeStyle,
+    pub(crate) timeline_style_scope: Option<(u64, Option<String>)>,
     /// Cached copy of `Editor::interface_mods_fact()` synced from the shell for Settings.
     pub(crate) interface_mods: Value,
     /// Cached copy of `Editor::hidden_panel_headers()` synced from the shell so render-time
@@ -897,6 +901,11 @@ impl Controller {
     }
 }
 impl Host {
+    pub(crate) fn live_panel_header_plans(&self) -> pm_builtins::HeaderPlans {
+        self.runtime.as_ref().zip(self.generations.get("panel-header"))
+            .map(|(runtime, generation)| runtime.panel_header_plans(*generation)).unwrap_or_default()
+    }
+
     /// Whether a mounted runtime surface (or its pending publication) exists for `id`.
     pub fn has_mounted_surface(&self, id: &str) -> bool {
         self.views.contains_key(id) || self.pending.contains_key(id)
@@ -1125,7 +1134,6 @@ impl Controller {
             .unwrap_or(1.);
         let interface_mods = self.builtins.interface_mods.clone();
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
-            "svgChanged": self.svg_changed_on_disk(),
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
@@ -2181,6 +2189,9 @@ impl Controller {
             return;
         };
         for (id, error) in runtime.take_panel_memory_failures() {
+            if id == "toolbar" {
+                self.report_toolbar_runtime_error(&error.to_string());
+            }
             self.recover_builtin(&runtime, id, error, cx);
         }
         // The Export sheet's checks finished on their worker: its new state
@@ -2200,7 +2211,9 @@ impl Controller {
             })
             .detach();
         }
-        let mut mounted = false;
+        let plans = self.builtins.live_panel_header_plans();
+        let mut mounted = self.builtins.header_plans != plans;
+        self.builtins.header_plans = plans;
         let mut effect_controls_changed=false;
         for id in runtime.take_cleared_overlays() {
             if let Some(overlays) = &self.builtins.overlays {
@@ -2228,6 +2241,26 @@ impl Controller {
                 continue;
             }
             effect_controls_changed |= matches!(p.panel.as_str(),"layer-effects"|"inspector");
+            if p.panel == "timeline" && runtime.is_panel_generation("timeline", p.generation) {
+                let meta = timeline_style_metadata(&p.surface);
+                let styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
+                let timecode = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
+                let scope = meta["document"].as_str().and_then(|s| s.parse::<u64>().ok())
+                    .map(|doc| (doc, meta["composition"].as_str().map(str::to_owned)));
+                if *self.builtins.clip_styles != styles || self.builtins.timeline_style_scope != scope {
+                    self.builtins.clip_styles = Arc::new(styles);
+                    self.builtins.timeline_style_scope = scope;
+                    if let Some(timeline) = &self.builtins.timeline {
+                        let styles = self.builtins.clip_styles.clone();
+                        let scope = self.builtins.timeline_style_scope.clone();
+                        timeline.update(cx, |t, cx| t.set_clip_styles(styles, scope, cx));
+                    }
+                }
+                if self.builtins.timecode_style != timecode {
+                    self.builtins.timecode_style = timecode;
+                    if let Some(wake) = &self.playback_wake { let _ = wake.try_send(()); }
+                }
+            }
             if p.panel.ends_with(pm_builtins::VIEWER_OVERLAY) {
                 if let Some(overlays) = &self.builtins.overlays {
                     let runtime = runtime.clone();
@@ -2243,6 +2276,19 @@ impl Controller {
                     mounted = true;
                 }
                 continue;
+            }
+            if p.panel == "status-bar" {
+                // A new fork generation must replace the old view atomically;
+                // it may be hidden behind the native fallback while compiling.
+                if self.builtins.views.get(&p.panel)
+                    .is_none_or(|v| v.read(cx).publication.generation != p.generation)
+                {
+                    self.builtins.pending.insert(p.panel.clone(), p);
+                    mounted = true;
+                    continue;
+                }
+                // An empty publication can take the shell back to native chrome.
+                mounted = true;
             }
             if p.panel == "settings"
                 && self.builtins.settings_form.is_some()
@@ -2261,6 +2307,23 @@ impl Controller {
             gizmos.update(cx,|g,cx|g.refresh(cx));
         }
         for error in runtime.take_errors() {
+            if error.starts_with("panel-header:") {
+                mounted = true;
+                let source = self.extensions.forks.iter()
+                    .find(|(_, (panel, _))| panel == "panel-header")
+                    .map_or("panel-header", |(id, _)| id.as_str());
+                self.errors.borrow_mut().push("Extension", &format!("{source}: {error}"));
+            }
+            if error.starts_with("status-bar:") {
+                mounted = true;
+                let source = self.extensions.forks.iter()
+                    .find(|(_, (panel, _))| panel == "status-bar")
+                    .map_or("status-bar", |(id, _)| id.as_str());
+                self.errors.borrow_mut().push("Extension", &format!("{source}: {error}"));
+            }
+            if error.starts_with("toolbar:") {
+                self.report_toolbar_runtime_error(&error);
+            }
             eprintln!("v4: {error}");
         }
         let (progress, additional_runs) = self.sync_agent_launcher(cx);
@@ -2395,6 +2458,179 @@ impl Controller {
         })
     }
 
+    pub(crate) fn status_bar_surface(
+        &mut self,
+        mut state: Value,
+        _bounds: pm_shell::layout::Rect,
+        workspace_focus: &FocusHandle,
+        mut mounts: pm_shell::integration::ChromeMounts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = "status-bar";
+        let runtime = self.builtins.runtime.clone()?;
+        let mount_stamp = json!({
+            "leading": state["leadingMount"],
+            "trailing": state["trailingMount"],
+            "componentState": state["componentState"],
+            "slots": state["slots"],
+        });
+        let forked = runtime.status_bar_is_forked();
+        let protected_alert = forked.then(|| state["offline"].as_str())
+            .flatten().filter(|text| !text.is_empty()).map(str::to_owned);
+        // Recovery remains native even if a fork removes every authored node.
+        // The default fork source suppresses its duplicate alert in this case.
+        state["protectedOffline"] = json!(protected_alert.is_some());
+        let use_native_style = state["nativeStyleOverride"] == true && !forked;
+        runtime.update_status_bar(state);
+        // Native style overrides retain their exact look in the stock bar.
+        // A fork is still drawn; its author sees the resolved native styles.
+        if use_native_style {
+            return None;
+        }
+        let generation = *self.builtins.generations.get(id)?;
+        if !self.builtins.ready.contains(id) || !runtime.status_bar_healthy(generation) {
+            return None;
+        }
+        let tokens = self.host.borrow().tokens.clone();
+        let controls = self.builtins.controls.clone();
+        // The shell has already resolved and attached these slot views while
+        // collecting the native fallback zones. Their authored placeholders
+        // retain the same live entities (and interaction state).
+        for slot in ["statusBar.left", "statusBar.center", "statusBar.right"] {
+            let views: Vec<_> = self.builtins.slots.iter()
+                .filter(|(key, _)| key.split_once(pm_builtins::SLOT_PREFIX)
+                    .is_some_and(|(_, name)| name == slot))
+                .map(|(_, view)| view.clone())
+                .collect();
+            if !views.is_empty() {
+                let gap = tokens.metrics.gap;
+                mounts.insert(slot.into(), Rc::new(move || {
+                    div().flex().items_center().gap(px(gap)).min_w(px(0.))
+                        .overflow_hidden()
+                        .children(views.iter().cloned().map(|view| {
+                            div().min_w(px(0.)).overflow_hidden().child(view)
+                        })).into_any_element()
+                }));
+            }
+        }
+        if let Some(publication) = self.builtins.pending.remove(id)
+            && publication.generation == generation
+        {
+            let natives = self.builtins.natives.clone();
+            let view = cx.new(|cx| SurfaceView::new_with_controls(
+                runtime.clone(), publication, tokens.clone(), controls.clone(), natives,
+                window, cx,
+            ));
+            self.builtins.views.insert(id.into(), view);
+        }
+        let view = self.builtins.views.get(id)?.clone();
+        let publication = &view.read(cx).publication;
+        if publication.generation != generation
+            || !publication.surface.nodes().values().any(|node| {
+                !node.text.is_empty()
+                    || node.props.get("attr").and_then(|attr| attr.get("symbol")).is_some()
+                    || node.props.get("id").and_then(Value::as_str).is_some_and(|id| mounts.contains_key(id))
+                    || matches!(node.r#type.as_str(), "img" | "path" | "canvas" | "frame" | "button")
+            })
+        {
+            return None;
+        }
+        view.update(cx, |v, cx| {
+            v.attach(window, cx);
+            v.bind_chrome_focus("status-workspace", workspace_focus.clone());
+            v.set_chrome_mounts(mounts, mount_stamp, cx);
+            if *v.tokens() != tokens || v.controls() != &controls {
+                v.retheme_with_controls(tokens, controls, cx);
+            }
+        });
+        if let Some(alert) = protected_alert {
+            let tokens = self.host.borrow().tokens.clone();
+            return Some(div().size_full().flex().items_center()
+                .child(div().flex_1().min_w(px(0.)).h_full().overflow_hidden().child(view))
+                .child(div().id("protected-status-recovery")
+                    .accessibility_id("shell.status.recovery")
+                    .role(Role::Button).aria_label(alert.clone()).tab_index(0)
+                    .flex_none().h(px(tokens.metrics.hit)).px(px(tokens.metrics.gap))
+                    .flex().items_center().rounded(px(tokens.metrics.control_radius))
+                    .text_size(px(tokens.typography.minimum)).text_color(rgb(tokens.colors.danger))
+                    .hover_style(|s| s.bg(rgb(tokens.colors.hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_offline_media(cx)))
+                    .child(alert))
+                .into_any_element());
+        }
+        Some(view.into_any_element())
+    }
+
+    fn timeline_panel_tokens(&self) -> pm_design::Tokens {
+        let mut t = self.host.borrow().tokens.panel("timeline");
+        if let Some(p) = &self.published
+        {
+            // The stored workspace with the extensions' `timeline.chrome`
+            // over it: one decode for both.
+            let workspace = self.builtins.runtime.as_ref().map(|rt| rt.timeline_published(p.clone()).workspace.clone()).unwrap_or_else(|| p.workspace.clone());
+            t = timeline_chrome(t, &workspace);
+        }
+        {
+            let tl = &self.builtins.timeline_chrome;
+            if let Some(rh) = tl.row_height {
+                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
+            }
+            // Detailed track headers are two lines: their rows have the room.
+            if tl.track_headers.as_deref() == Some("detailed") {
+                t.metrics.track_row = t.metrics.track_row.max(48.);
+            }
+            if let Some(cr) = tl.clip_radius {
+                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
+            }
+            if tl.show_headers == Some(false) {
+                t.metrics.layer_column = 0.0;
+            } else if let Some(gw) = tl.gutter_width {
+                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
+            }
+            if let Some(ru) = tl.ruler_height {
+                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
+            }
+            if let Some(kf) = tl.keyframe_size {
+                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
+            }
+        }
+        if self.published.as_ref().is_some_and(|p| self.builtins.timeline_style_scope.as_ref()
+                .is_some_and(|(doc, _)| *doc == p.snapshot.doc_id))
+            && let Some(size) = self.builtins.timecode_style.size
+        {
+            t.typography.timecode = size;
+            t.metrics.ruler = t.metrics.ruler.max((size * t.typography.dense_leading).ceil());
+        }
+        t
+    }
+
+    /// Workspace edits are not project/selection/time subscription changes.
+    /// Refresh the mounted JS projection explicitly and retheme the existing
+    /// native slots; neither operation should require replacing the panel.
+    pub(crate) fn refresh_live_timeline_chrome(&mut self, cx: &mut Context<Self>) {
+        let tokens = self.timeline_panel_tokens();
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |t, cx| t.set_tokens(tokens.clone(), cx));
+            if let Some(runtime) = &self.builtins.runtime {
+                runtime.update_timeline_outline(timeline.read(cx).model(), true);
+            }
+        }
+        let controls = Self::apply_timeline_chrome_to_controls(
+            &self.builtins.controls, &self.builtins.timeline_chrome,
+        );
+        if let Some(view) = self.builtins.views.get("timeline") {
+            view.update(cx, |v, cx| {
+                if *v.tokens() != tokens || *v.controls() != controls {
+                    v.retheme_with_controls(tokens, controls, cx);
+                }
+            });
+        }
+        if let Some(wake) = &self.playback_wake {
+            let _ = wake.try_send(());
+        }
+    }
+
     pub fn builtin_panel(
         &mut self,
         id: &str,
@@ -2420,40 +2656,11 @@ impl Controller {
                 .then(|| self.native_timeline_body(bounds, cx))
                 .flatten();
         };
-        // The panel's own look: its scopes (and a v1–3 theme's timeline
-        // surface) over the window's.
-        let mut t = self.host.borrow().tokens.panel(id);
-        if id == "timeline"
-            && let Some(p) = &self.published
-        {
-            // The stored workspace with the extensions' `timeline.chrome`
-            // over it: one decode for both.
-            t = timeline_chrome(t, &runtime.timeline_published(p.clone()).workspace);
-        }
-        if id == "timeline" {
-            let tl = &self.builtins.timeline_chrome;
-            if let Some(rh) = tl.row_height {
-                t.metrics.track_row = rh.clamp(16.0, 120.0) as f32;
-            }
-            // Detailed track headers are two lines: their rows have the room.
-            if tl.track_headers.as_deref() == Some("detailed") {
-                t.metrics.track_row = t.metrics.track_row.max(48.);
-            }
-            if let Some(cr) = tl.clip_radius {
-                t.metrics.clip_radius = cr.clamp(0.0, 24.0) as f32;
-            }
-            if tl.show_headers == Some(false) {
-                t.metrics.layer_column = 0.0;
-            } else if let Some(gw) = tl.gutter_width {
-                t.metrics.layer_column = gw.clamp(0.0, 640.0) as f32;
-            }
-            if let Some(ru) = tl.ruler_height {
-                t.metrics.ruler = ru.clamp(16.0, 64.0) as f32;
-            }
-            if let Some(kf) = tl.keyframe_size {
-                t.metrics.keyframe = kf.clamp(4.0, 24.0) as f32;
-            }
-        }
+        let t = if id == "timeline" {
+            self.timeline_panel_tokens()
+        } else {
+            self.host.borrow().tokens.panel(id)
+        };
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
                 &self.builtins.controls,
@@ -2527,7 +2734,12 @@ impl Controller {
             v.set_header_hidden(header_hidden, window, cx);
         });
         if id == "timeline" {
-            if self.extensions.panel_replacements.contains_key("timeline") {
+            // A source fork normally retains the shipped native timeline
+            // canvas. Only a replacement that removes that contract opts out
+            // of the native playhead, clock, geometry and theme updates.
+            if self.extensions.panel_replacements.contains_key("timeline")
+                && !timeline_keeps_native_canvas(&view.read(cx).publication.surface)
+            {
                 self.builtins.timeline_place = None;
             } else {
                 let restored = self.builtins.natives.outline.set_native_only(false);
@@ -2537,6 +2749,8 @@ impl Controller {
                     timeline.update(cx, |timeline, cx| {
                         timeline.header_band = band;
                         timeline.set_tokens(t.clone(), cx);
+                        timeline.set_clip_styles(self.builtins.clip_styles.clone(),
+                            self.builtins.timeline_style_scope.clone(), cx);
                         timeline.set_control_styles(controls.clone(), cx);
                         if restored {
                             timeline.published(cx);
@@ -3848,6 +4062,28 @@ impl Controller {
                 continue;
             }
             let result = match request.operation.as_str() {
+                "chrome.statusBar.action" if request.panel == "status-bar" => {
+                    match request.input["kind"].as_str() {
+                        Some("workspace") => {
+                            if let Ok(shell) = self.shell_entity() {
+                                let at = request.input["x"].as_f64().zip(request.input["y"].as_f64())
+                                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                    .and_then(|(x, y)| self.builtins.views.get("status-bar")
+                                        .map(|view| view.read(cx).window_point(x as f32, y as f32)))
+                                    .unwrap_or_else(|| window.mouse_position());
+                                shell.read(cx).status_workspace_menu(at);
+                            }
+                        }
+                        Some("offline") => self.show_offline_media(cx),
+                        Some("command") => {
+                            if let Some(command) = request.input["command"].as_str() {
+                                self.host.borrow().send_command(command, vec![]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(Value::Null)
+                }
                 "timeline.effect" | "viewer.action" => {
                     match request.input["kind"].as_str() {
                         Some("seek") => {
@@ -4250,6 +4486,7 @@ impl Controller {
                         break 'pick Err("The editor window is unavailable.".into());
                     };
                     let popover_handle = self.builtins.windows.get("agent").copied();
+                    let tokens = self.host.borrow().tokens.clone();
                     self.builtins.agent_picking = true;
                     let gizmos = self.builtins.gizmos.clone();
                     // The box is attached only to the document it was drawn
@@ -4280,17 +4517,43 @@ impl Controller {
                                 editor.makeKeyWindow();
                             }
                         }
-                        let picked = pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
-                        if let Some(rect) = picked {
-                            let _ = editor_handle.update(cx, |_, window, cx| {
-                                let _ = this.update(cx, |v, cx| {
-                                    let now = v.session.as_ref().map(|s| s.project.clone())
-                                        .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
-                                    if document.is_some() && now == document {
-                                        v.attach_region(rect, project, thread, window, cx)
-                                    }
-                                });
-                            });
+                        use pm_shell::region_pick::Picked;
+                        let answers = pm_shell::region_pick::pick(&editor, &tokens);
+                        // What the area held is frozen when it is chosen, with
+                        // its picture: playback during markup changes neither.
+                        let mut moment = None;
+                        while let Ok(answer) = answers.recv().await {
+                            match answer {
+                                Picked::Chosen { rect, whole } => {
+                                    moment = editor_handle
+                                        .update(cx, |_, window, cx| {
+                                            this.update(cx, |v, cx| {
+                                                v.region_moment(rect, whole, window, cx)
+                                            })
+                                            .ok()
+                                        })
+                                        .ok()
+                                        .flatten();
+                                }
+                                Picked::Attached(selection) => {
+                                    let _ = this.update(cx, |v, cx| {
+                                        let now = v.session.as_ref().map(|s| s.project.clone())
+                                            .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
+                                        if let Some(moment) = moment.take()
+                                            && document.is_some()
+                                            && now == document
+                                        {
+                                            v.attach_region(moment, selection, project, thread, cx)
+                                        }
+                                    });
+                                    break;
+                                }
+                                Picked::Failed(message) => {
+                                    let _ = this.update(cx, |v, cx| v.region_failed(&message, cx));
+                                    break;
+                                }
+                                Picked::Cancelled => break,
+                            }
                         }
                         // The editor update flushes its deferred capture before
                         // the popover is ordered back in.
@@ -4820,6 +5083,7 @@ impl Controller {
                             .cloned()
                             .unwrap_or_default();
                         if name == "workspaceSetLayout" {
+                            crate::panel_bridge::begin_interface_mod(self, cx);
                             let shell = self.shell.clone();
                             let layout = args.first().cloned().unwrap_or(Value::Null);
                             let runtime = runtime.clone();
@@ -5118,7 +5382,15 @@ impl Controller {
                     continue;
                 }
                 op if is_control_plane_ext_op(op) => {
-                    self.handle_control_plane_ext_request(op, &request.input, cx)
+                    let tracks_mod = crate::panel_bridge::is_interface_mutation(op);
+                    if tracks_mod {
+                        crate::panel_bridge::begin_interface_mod(self, cx);
+                    }
+                    let result = self.handle_control_plane_ext_request(op, &request.input, cx);
+                    if tracks_mod {
+                        crate::panel_bridge::refresh_interface_mod(self, cx);
+                    }
+                    result
                 }
                 _ => Err(format!("Native service unavailable: {}", request.operation)),
             };
@@ -6232,20 +6504,6 @@ impl Controller {
         out
     }
 
-    fn timeline_tokens_for(
-        tokens: &pm_design::Tokens,
-        tl: &pm_shell::control_plane::TimelineChromeOverride,
-    ) -> pm_design::Tokens {
-        let workspace = if tl.is_empty() {
-            pm_model::Value::Null
-        } else {
-            let chrome = tl.to_camel_json();
-            pm_model::json::parse(&json!({ "chrome": { "timeline": chrome } }).to_string())
-                .unwrap_or(pm_model::Value::Null)
-        };
-        timeline_chrome(tokens.clone(), &workspace)
-    }
-
     pub(crate) fn sync_surface_control_styles(
         &mut self,
         tokens: &pm_design::Tokens,
@@ -6256,7 +6514,7 @@ impl Controller {
         let tl = self.builtins.timeline_chrome.clone();
         let show_footer = tl.show_footer.unwrap_or(true);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
-        let timeline_tokens = Self::timeline_tokens_for(tokens, &tl);
+        let timeline_tokens = self.timeline_panel_tokens();
         let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
         let band = column_header_band(&tl.to_camel_json());
         if let Some(timeline) = &self.builtins.timeline {
@@ -6274,7 +6532,7 @@ impl Controller {
             let (view_tokens, view_controls) = if id == "timeline" {
                 (timeline_tokens.clone(), &timeline_controls)
             } else {
-                (tokens.clone(), controls)
+                (tokens.panel(id), controls)
             };
             let hidden = self.builtins.hidden_panel_headers.contains(id)
                 || pm_shell::view::panel_header_hidden(&self.extensions.v4_header_mods, id);
@@ -7823,6 +8081,23 @@ fn painter_answer(text: &str) -> Option<Value> {
     }
 }
 
+/// Source forks retain native transport and placement when they retain the
+/// shipped canvas. Standalone replacement panels must not get an extra clock
+/// or playhead drawn over their own contents.
+pub(crate) fn timeline_keeps_native_canvas(surface: &pm_surface::Surface) -> bool {
+    surface.nodes().values().any(|n| {
+        matches!(n.r#type.as_str(), "canvas" | "frame")
+            && n.props.get("id").and_then(Value::as_str) == Some("timeline:surface")
+            && n.props.get("surface").and_then(Value::as_str) == Some("timeline")
+    })
+}
+
+/// Read the timeline root's appearance description from its published surface.
+pub(crate) fn timeline_style_metadata(surface: &pm_surface::Surface) -> &Value {
+    surface.nodes().values().find(|n| n.props.get("id").and_then(Value::as_str) == Some("timeline"))
+        .and_then(|n| n.props.get("metadata")).unwrap_or(&Value::Null)
+}
+
 /// The timeline chrome (`workspace.chrome.timeline`, which v1–3 extensions
 /// set through `workspace.mutate`, with v4 `timeline.chrome` contributions
 /// shown over it by `Builtins::timeline_published`) as the timeline's
@@ -7871,6 +8146,34 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
         if let Some(value) = value {
             *target = value as f32;
         }
+    }
+    // Clip bars take their fill from the label swatch of their layer kind;
+    // `clipColors` recolours a kind's swatch in the timeline's own tokens.
+    if chrome["clipColorMode"] != "label" && let Some(map) = chrome["clipColors"].as_object() {
+        for (kind, colour) in map {
+            let Some(rgb) = colour
+                .as_str()
+                .and_then(pm_shell::control_plane::parse_hex_colour)
+            else {
+                continue;
+            };
+            let l = &mut t.colors.labels;
+            let swatch = match pm_panel_timeline::render::Label::for_kind(kind).name() {
+                "blue" => &mut l.blue,
+                "violet" => &mut l.violet,
+                "orange" => &mut l.orange,
+                "red" => &mut l.red,
+                "yellow" => &mut l.yellow,
+                "green" => &mut l.green,
+                "teal" => &mut l.teal,
+                _ => &mut l.gray,
+            };
+            *swatch = rgb;
+        }
+    }
+    if let Some(size) = field("timecodeSize", 9., 48., false) {
+        t.typography.timecode = size as f32;
+        t.metrics.ruler = t.metrics.ruler.max((t.typography.timecode * t.typography.dense_leading).ceil());
     }
     // A reversed surface order swaps the track and gutter fills (T1).
     let reversed = workspace

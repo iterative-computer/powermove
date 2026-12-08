@@ -165,7 +165,7 @@ impl Label {
     pub fn name(self) -> &'static str {
         pm_design::Labels::NAMES[self as usize]
     }
-    fn color(self, t: &Tokens) -> u32 {
+    pub fn color(self, t: &Tokens) -> u32 {
         let l = t.colors.labels;
         match self {
             Self::Blue => l.blue,
@@ -181,6 +181,115 @@ impl Label {
 }
 /// The least row height that shows a video clip's filmstrip.
 pub const FILMSTRIP_ROW: f64 = 40.;
+/// A bounded, validated panel publication, separate from authored timing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipStyle {
+    pub fill: Option<u32>,
+    pub exact: bool,
+    pub text_color: Option<u32>,
+    pub label: Option<String>,
+    pub badge: Option<String>,
+    pub radius: Option<f64>,
+    pub outline: Option<u32>,
+    pub opacity: Option<f64>,
+}
+pub type ClipStyles = HashMap<String, ClipStyle>;
+
+pub fn hex_color(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+}
+pub fn label_color(s: &str, t: &Tokens) -> Option<u32> {
+    let label = match s {
+        "blue" => Label::Blue, "violet" => Label::Violet, "orange" => Label::Orange,
+        "red" => Label::Red, "yellow" => Label::Yellow, "green" => Label::Green,
+        "teal" => Label::Teal, "gray" => Label::Gray,
+        _ => return hex_color(s),
+    };
+    Some(label.color(t))
+}
+impl ClipStyle {
+    pub fn read(value: &Value) -> Self {
+        let color = |key: &str| value[key].as_str().and_then(hex_color);
+        let number = |key: &str, min: f64, max: f64| value[key].as_f64()
+            .filter(|n| n.is_finite()).map(|n| n.clamp(min, max));
+        Self {
+            fill: color("fill"),
+            exact: value["fillMode"].as_str() == Some("exact"),
+            text_color: color("textColor"),
+            label: value["label"].as_str().map(|s| s.chars().take(512).collect()),
+            badge: value["badge"].as_str().filter(|s| s.len() <= 128 && !s.is_empty()).map(str::to_owned),
+            radius: number("radius", 0., 64.),
+            outline: color("outline"),
+            opacity: number("opacity", 0., 1.),
+        }
+    }
+    pub fn material(&self, fill: u32, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
+        use pm_design::{StripState, color::{mix, contrast}};
+        let mut material = t.strip(fill, state);
+        if self.exact && self.fill.is_some() {
+            let body = match state {
+                StripState::Selected => mix(fill, 0xffffff, 0.12),
+                StripState::Disabled => mix(fill, t.colors.panel, 0.5),
+                _ => fill,
+            };
+            let ink = if contrast(body, 0xffffff) >= contrast(body, 0) { 0xffffff } else { 0 };
+            material.top = body;
+            material.bottom = body;
+            material.under_label = body;
+            material.opacity = 1.;
+            material.light.1 = 0.;
+            material.glow.1 = 0.;
+            material.grid.1 = 0.;
+            material.foreground = ink;
+            material.primary = mix(body, ink, 0.65);
+            material.wave = (material.primary, 1.);
+            material.level = (ink, 1.);
+            if state != StripState::Selected { material.ring.1 = 0.; }
+        }
+        if let Some(color) = self.text_color { material.foreground = color; }
+        if let Some(color) = self.outline {
+            if state != StripState::Selected { material.ring = (color, 1.); }
+        }
+        if let Some(opacity) = self.opacity {
+            let a = opacity as f32;
+            material.opacity *= a;
+            material.ring.1 *= a;
+            material.light.1 *= a;
+            material.glow.1 *= a;
+            material.grid.1 *= a;
+            material.shadow.1 *= a;
+        }
+        material
+    }
+}
+pub fn read_clip_styles(value: &Value) -> ClipStyles {
+    value.as_object().into_iter().flatten().take(20000)
+        .filter(|(id, value)| id.len() <= 256 && value.is_object())
+        .map(|(id, value)| (id.clone(), ClipStyle::read(value)))
+        .filter(|(_, style)| *style != ClipStyle::default())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimecodeStyle {
+    pub color: Option<u32>,
+    pub size: Option<f32>,
+    pub weight: Option<f32>,
+    pub background: Option<u32>,
+}
+impl TimecodeStyle {
+    pub fn read(v: &Value) -> Self {
+        Self {
+            color: v["color"].as_str().and_then(hex_color),
+            size: v["size"].as_f64().filter(|n| n.is_finite()).map(|n| n.clamp(9., 48.) as f32),
+            weight: v["weight"].as_f64().filter(|n| n.is_finite()).map(|n| (n.clamp(100., 900.) / 100.).round() as f32 * 100.),
+            background: v["background"].as_str().and_then(hex_color),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub id: String,
@@ -477,6 +586,9 @@ pub struct Scene {
     rows: std::sync::Arc<Vec<std::sync::Arc<PaintRow>>>,
     // The previewed start and its offset from the stored layer start.
     time_preview: HashMap<String, (f64, f64)>,
+    clip_styles: std::sync::Arc<ClipStyles>,
+    label_colors: std::sync::Arc<HashMap<String, String>>,
+    label_mode: bool,
     tops: std::sync::Arc<Vec<f64>>,
     layer_rows: std::sync::Arc<Vec<Option<usize>>>,
     layer_ends: std::sync::Arc<Vec<usize>>,
@@ -597,6 +709,21 @@ pub trait ModelPresenter {
     }
 }
 impl Scene {
+    pub fn set_clip_appearance(&mut self, styles: std::sync::Arc<ClipStyles>, label_mode: bool) {
+        self.clip_styles = styles;
+        self.label_mode = label_mode;
+    }
+    fn clip_fill(&self, clip: &Clip, t: &Tokens) -> u32 {
+        self.clip_styles.get(&clip.id).and_then(|s| s.fill)
+            .or_else(|| self.label_mode.then(|| self.label_colors.get(&clip.id)).flatten()
+                .and_then(|s| label_color(s, t)))
+            .unwrap_or_else(|| clip.label.color(t))
+    }
+    fn clip_material(&self, clip: &Clip, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
+        let fill = self.clip_fill(clip, t);
+        self.clip_styles.get(&clip.id).map_or_else(|| t.strip(fill, state), |s| s.material(fill, state, t))
+    }
+
     /// Update only moved rows; all other row payloads remain shared. No model
     /// rebuild or JS publication is needed for a transient scalar offset.
     pub fn preview_times(&mut self, model: &crate::TimelineModel, starts: &[(String, f64)]) {
@@ -1052,6 +1179,10 @@ impl Scene {
         };
         let mut scene = Self::from_rows(rows, model.index.duration, model.index.fps, t, previous)?;
         scene.vector_rows = std::sync::Arc::new(vector_rows);
+        scene.label_colors = previous.map(|scene| scene.label_colors.clone()).unwrap_or_else(||
+            std::sync::Arc::new(model.index.layers.iter()
+                .filter_map(|layer| Some((layer.id.clone(), layer.label_color.clone()?))).collect()));
+        scene.label_mode = model.chrome.label_color_mode;
         scene.work_area = (model.index.work[0], model.index.work[1]);
         scene.markers = model
             .index
@@ -1348,6 +1479,9 @@ impl Scene {
         Ok(Self {
             rows: std::sync::Arc::new(rows),
             time_preview: HashMap::new(),
+            clip_styles: Default::default(),
+            label_colors: Default::default(),
+            label_mode: false,
             tops: std::sync::Arc::new(tops),
             layer_rows: std::sync::Arc::new(layer_rows),
             layer_ends: std::sync::Arc::new(layer_ends),
@@ -1833,7 +1967,7 @@ impl Scene {
             let y = ruler + self.tops[i] - v.scroll_y;
             let h = row.height(t);
             let mut pick_clip = |clip: &Clip| {
-                if clip_geometry(clip, y, h, v, t)
+                if clip_geometry(clip, y, h, v, t, self.clip_styles.get(&clip.id).and_then(|s| s.radius))
                     .is_some_and(|geometry| intersects(geometry.body, area))
                 {
                     covered.clips.push(clip.id.clone());
@@ -1959,7 +2093,7 @@ impl Scene {
                 width,
                 (strip.height - 4.).min(18.).max(6.),
             );
-            let material = t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip)));
+            let material = self.clip_material(clip, strip_state(clip, self.clip_selected(clip)), t);
             if !capsule.paired {
                 let gap = t.strip_gap() as f64 / 2.;
                 let x = v.x(capsule.from) + if capsule.edge == "in" { gap } else { -gap };
@@ -1982,7 +2116,7 @@ impl Scene {
                 tint.opacity = 0.35;
                 ops.push(tint);
                 if selected {
-                    let selected = t.strip(clip.label.color(t), pm_design::StripState::Selected);
+                    let selected = self.clip_material(clip, pm_design::StripState::Selected, t);
                     let mut ring = wedge(format!("transition-selection:{}:{}", clip.id, capsule.edge), selected.ring.0);
                     ring.stroke = 2.;
                     // The outline straddles the outer path by one point.
@@ -2019,13 +2153,13 @@ impl Scene {
                     format!("transition-selection:{}:{}", clip.id, capsule.edge),
                     "ring",
                     bounds,
-                    t.strip(clip.label.color(t), pm_design::StripState::Selected)
+                    self.clip_material(clip, pm_design::StripState::Selected, t)
                         .ring
                         .0,
                 );
                 outline.radius = bounds.height / 2.;
-                outline.stroke = t
-                    .strip(clip.label.color(t), pm_design::StripState::Selected)
+                outline.stroke = self
+                    .clip_material(clip, pm_design::StripState::Selected, t)
                     .ring_width as f64;
                 ops.push(outline);
             }
@@ -2055,7 +2189,7 @@ impl Scene {
                 format!("stagger:{}:{}", clip.id, band.animator),
                 "stagger",
                 Rect::new(x(band.start), y0, x(band.end) - x(band.start), y1 - y0),
-                t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip))).foreground,
+                self.clip_material(clip, strip_state(clip, self.clip_selected(clip)), t).foreground,
             );
             op.opacity = 0.8;
             op.clip = Some(strip);
@@ -2152,6 +2286,8 @@ impl Scene {
                     paint_clip(
                         clip,
                         self.clip_selected(clip),
+                        self.clip_fill(clip, t),
+                        self.clip_styles.get(&clip.id),
                         y,
                         h,
                         v,
@@ -2177,7 +2313,7 @@ impl Scene {
                     .get(i + 1)
                     .is_some_and(|next| matches!(next.content, RowContent::Property { .. }));
                 if let (false, Some(clip), Some(strip)) = (open, clip, strip) {
-                    let ink = t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip))).foreground;
+                    let ink = self.clip_material(clip, strip_state(clip, self.clip_selected(clip)), t).foreground;
                     // In the strip's foot, under the name's descenders.
                     let size = (m.keyframe - SUMMARY_KEY_INSET) as f64;
                     let within = Within {
@@ -2220,6 +2356,8 @@ impl Scene {
                     if let Some(strip) = paint_clip(
                         clip,
                         self.clip_selected(clip),
+                        self.clip_fill(clip, t),
+                        self.clip_styles.get(&clip.id),
                         y,
                         h,
                         v,
@@ -2689,12 +2827,13 @@ struct ClipGeometry {
     radius: f64,
 }
 
-fn clip_geometry(c: &Clip, y: f64, h: f64, v: Viewport, t: &Tokens) -> Option<ClipGeometry> {
+fn clip_geometry(c: &Clip, y: f64, h: f64, v: Viewport, t: &Tokens, radius: Option<f64>) -> Option<ClipGeometry> {
     let gap = t.strip_gap() as f64;
     let start = v.x(c.from) + gap / 2.;
     let end = (v.x(c.from + c.duration) - gap / 2.).max(start + MIN_STRIP);
     let visible = span(start, end, y + gap, h - 2. * gap, v)?;
-    let radius = t.strip_radius(visible.height as f32) as f64;
+    let radius = radius.map_or_else(|| t.strip_radius(visible.height as f32) as f64,
+        |radius| radius.min(visible.height / 2.).min((end - start) / 2.));
     // Extend the body past the viewport so clipped ends have no rounded corner.
     let reach = radius + gap + 2. * t.metrics.border as f64;
     let (x0, x1) = (start.max(v.layer_column - reach), end.min(v.width + reach));
@@ -2708,6 +2847,8 @@ fn clip_geometry(c: &Clip, y: f64, h: f64, v: Viewport, t: &Tokens) -> Option<Cl
 fn paint_clip(
     c: &Clip,
     selected: bool,
+    custom_fill: u32,
+    style: Option<&ClipStyle>,
     y: f64,
     h: f64,
     v: Viewport,
@@ -2721,7 +2862,7 @@ fn paint_clip(
 ) -> Option<Rect> {
     let m = t.metrics;
     let colors = &t.colors;
-    let ClipGeometry { visible: r, body, start, end, radius } = clip_geometry(c, y, h, v, t)?;
+    let ClipGeometry { visible: r, body, start, end, radius } = clip_geometry(c, y, h, v, t, style.and_then(|s| s.radius))?;
     let n = seen.inside(r);
     // Media Offline (docs/native/design/media-offline.md): the viewer's
     // ground with the danger hatch, as the engine's card.
@@ -2729,13 +2870,16 @@ fn paint_clip(
     let fill = if offline {
         colors.viewer
     } else {
-        c.label.color(t)
+        custom_fill
     };
     // The strip (pm-design `strip`): a slab of tinted glass in the layer's
     // hue, a rim of light inside its edge, no outline. Its state carries
     // selection, the hovered edge and a hidden layer.
-    let material = t.strip(fill, strip_state(c, selected));
-    let strength = 1.;
+    let state = strip_state(c, selected);
+    let material = if offline { t.strip(fill, state) } else {
+        style.map_or_else(|| t.strip(fill, state), |s| s.material(fill, state, t))
+    };
+    let strength = style.and_then(|s| s.opacity).unwrap_or(1.);
     let grid_from = if grid > 0. {
         let time = v.scroll_time + (r.x - v.layer_column) / v.pps;
         v.x((time / grid).ceil() * grid)
@@ -2834,7 +2978,10 @@ fn paint_clip(
         .missing_effect
         .as_ref()
         .filter(|_| n.width - lead - offline_w > badge_w + 3. * lead);
-    let reserve = if badge.is_some() { badge_w + lead } else { 0. };
+    let custom_badge = style.and_then(|s| s.badge.as_deref())
+        .filter(|_| strength > 0. && !offline && n.width - lead - offline_w > 3. * lead + badge_w);
+    let custom_badge_w = if custom_badge.is_some() { t.metrics.symbol_inline as f64 + lead } else { 0. };
+    let reserve = (if badge.is_some() { badge_w + lead } else { 0. }) + custom_badge_w;
     let ink = if offline {
         colors.text
     } else {
@@ -3024,7 +3171,7 @@ fn paint_clip(
         o.text = Some(if c.media == Media::Loading {
             "Loading…".into()
         } else {
-            c.name.clone()
+            style.and_then(|s| s.label.clone()).unwrap_or_else(|| c.name.clone())
         });
         o.font_size = if c.media == Media::Loading {
             t.typography.minimum
@@ -3034,6 +3181,15 @@ fn paint_clip(
         o.opacity = strength * if c.media == Media::Loading { 0.7 } else { 1. };
         // Names are semibold (pm-design: large-bold text against the slab).
         o.detail = json!({"truncate":"tail","weight":600,"offlineSymbol":if offline {Some("exclamationmark.triangle.fill")}else{None},"lockSymbol":if c.locked {Some("lock")}else{None}});
+        ops.push(o);
+    }
+    if let Some(symbol) = custom_badge {
+        let size = t.metrics.symbol_inline as f64;
+        let x = n.x + n.width - lead - size - if badge.is_some() { badge_w + lead } else { 0. };
+        let mut o = Op::new(format!("clip-badge:{}", c.id), "symbol",
+            Rect::new(x, n.y + (n.height - size) / 2., size, size), ink);
+        o.detail = json!({"symbol":symbol});
+        o.opacity = strength;
         ops.push(o);
     }
     if let Some(effect) = badge {

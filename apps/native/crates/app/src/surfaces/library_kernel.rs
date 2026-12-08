@@ -14,6 +14,9 @@ use std::{
     thread,
 };
 
+/// How long a project stays in the Trash: two weeks.
+pub const TRASH_RETENTION_MS: f64 = 14. * 24. * 60. * 60. * 1000.;
+
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<Completion>,
@@ -114,6 +117,10 @@ impl KernelLibrary {
     pub fn execute(&mut self, command: Command) -> Result<Outcome, Failure> {
         match command {
             Command::Load(query) => {
+                // Projects two weeks in the Trash leave it (archived, never
+                // removed from disk). A failure here never hides Home.
+                let cutoff = pm_kernel::locks::now_ms() as f64 - TRASH_RETENTION_MS;
+                let _ = self.shell(ShellCall::ExpireTrash(cutoff));
                 let snapshot = self.snapshot()?;
                 let rows = query.apply(&snapshot);
                 Ok(Outcome::Loaded { snapshot, rows })
@@ -235,9 +242,6 @@ impl KernelLibrary {
                     ));
                 }
                 changed(self.shell(ShellCall::Trash(id.clone()))?)?;
-                // Its Home poster and last frame go with it; Put Back renders a
-                // new one at the project's next save or close.
-                crate::poster::forget_all(&self.profile, &id);
                 Ok(Outcome::Changed)
             }
             Command::PutBack(id) => {
@@ -247,9 +251,12 @@ impl KernelLibrary {
             }
             Command::Archive(id) => {
                 validate_id(&id)?;
-                Err(Failure::Unsupported(
-                    "Kernel needs ArchiveReason-backed Delete Immediately, preserving all project/history/media bytes and excluding archived IDs from Library; no filesystem deletion fallback.",
-                ))
+                changed(self.shell(ShellCall::Archive(Some(vec![id])))?)?;
+                Ok(Outcome::Changed)
+            }
+            Command::EmptyTrash => {
+                self.shell(ShellCall::Archive(None))?;
+                Ok(Outcome::Changed)
             }
         }
     }
@@ -271,8 +278,6 @@ impl KernelLibrary {
         }
         for entry in trash {
             let row = self.row(&store, entry.raw, true)?;
-            // Trashed by any route (Home, an agent): its poster and last frame go too.
-            crate::poster::forget_all(&self.profile, &row.id);
             rows.push(row);
         }
         Ok(Snapshot { rows, recents })

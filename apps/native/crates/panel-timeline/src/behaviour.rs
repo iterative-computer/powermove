@@ -333,6 +333,18 @@ impl TimelineModel {
             self.index.revision,
         ))
     }
+    pub fn cycle_label_color(&self, layer: &str) -> Result<Plan, ModelError> {
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked { return Ok(Plan::default()); }
+        let names = pm_design::Labels::NAMES;
+        let next = l.label_color.as_deref().and_then(|color| names.iter().position(|s| *s == color))
+            .map_or(Some(names[0]), |i| names.get(i + 1).copied());
+        Ok(Plan::edit(vec![LayerCommand::Set {
+            layer_id: layer.into(),
+            patch: LayerPatch { label_color: Some(next.map(str::to_owned)), ..Default::default() },
+        }.into()], self.index.revision))
+    }
+
     pub fn cycle_blend_mode(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
         const MODES: [&str; 7] = [
             "normal",
@@ -737,37 +749,62 @@ impl TimelineModel {
         }
         Ok((commands, track))
     }
-    /// Delete on a magnetic storyline (`magneticStyle`): deleting clips on
-    /// V1 closes their gap, and the clips connected after them move up with
-    /// it. `None` when nothing selected is on V1.
-    pub fn magnetic_delete(&self, ids: &[String]) -> Option<Plan> {
+    /// Delete on a magnetic storyline (`magneticStyle`): the selection is
+    /// deleted, and only V1 closes up. Each later storyline clip moves up by
+    /// the deleted storyline time before it, with the clips explicitly
+    /// connected to it (parented to it, or its unlinked sound); nothing else
+    /// moves, and nothing unselected is removed or trimmed. `None` when
+    /// nothing selected is on V1.
+    pub fn magnetic_delete(&self, ids: &[String], time: f64) -> Option<Plan> {
         let primary = self.primary_clips();
-        let mut gone: Vec<_> = primary
+        let unlocked = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        let gone: Vec<(f64, f64)> = primary
             .iter()
-            .filter(|(id, ..)| ids.contains(id))
-            .filter(|(id, ..)| self.index.layer(id).is_some_and(|l| !l.effectively_locked))
-            .cloned()
+            .filter(|(id, ..)| ids.contains(id) && unlocked(id))
+            .map(|(_, from, end)| (*from, *end))
             .collect();
         if gone.is_empty() {
             return None;
         }
-        // Latest first, so each extract leaves earlier spans where they are.
-        gone.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let eps = 1. / self.index.fps.max(1.) / 4.;
         let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
-        let mut commands: Vec<Command> = vec![pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into()];
-        for (_, from, end) in gone {
-            // The storyline and every clip that starts within or after the
-            // span; clips across the span's start (a music bed) stay whole.
-            let layers: Vec<String> = self
-                .index
-                .layers
+        let mut commands: Vec<Command> = vec![
+            pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into(),
+            LayerCommand::DeleteAt { layer_ids: ids.to_vec(), time }.into(),
+        ];
+        let mut moved = std::collections::HashSet::new();
+        for (id, from, _) in &primary {
+            if ids.contains(id) {
+                continue;
+            }
+            let shift: f64 = gone
                 .iter()
-                .filter(|l| l.group.is_none() && !l.effectively_locked && l.from >= from - 1e-6)
-                .map(|l| l.id.clone())
-                .collect();
-            commands.push(
-                pm_kernel::commands::timing::TimingCommand::RemoveRange { layer_ids: layers, start: from, end, close: true }.into(),
-            );
+                .filter(|(_, end)| *end <= from + eps)
+                .map(|(start, end)| end - start)
+                .sum();
+            let Some(clip) = self.index.layer(id).filter(|l| !l.effectively_locked) else {
+                continue;
+            };
+            if shift <= eps {
+                continue;
+            }
+            let connected = self.index.layers.iter().filter(|l| {
+                !ids.contains(&l.id)
+                    && !l.effectively_locked
+                    && (l.parent.as_deref() == Some(id.as_str())
+                        || clip.detached_audio.as_deref() == Some(l.id.as_str()))
+            }).map(|l| &**l);
+            for l in std::iter::once(clip).chain(connected) {
+                if moved.insert(l.id.clone()) {
+                    commands.push(
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch { from: Some(l.from - shift), ..Default::default() },
+                        }
+                        .into(),
+                    );
+                }
+            }
         }
         let mut plan = Plan::edit(commands, self.index.revision);
         if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
@@ -802,8 +839,12 @@ impl TimelineModel {
         let mut commands: Vec<Command> = vec![];
         if !relink.is_empty() {
             for (video, audio) in relink {
+                // The clip's own sound comes back as the separate sound
+                // last played: off (muted) stays muted. With that layer gone
+                // there is nothing to go by, and its sound plays again.
+                let muted = audio.is_some_and(|a| !a.visible || a.audio_muted);
                 let mut patch = Map::new();
-                patch.insert("audioMuted", Value::Bool(false));
+                patch.insert("audioMuted", Value::Bool(muted));
                 patch.insert("detachedAudio", Value::Null);
                 if let Some(audio) = audio {
                     let close = |a: f64, b: f64| (a - b).abs() < 1e-3;

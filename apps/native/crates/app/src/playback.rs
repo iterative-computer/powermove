@@ -72,20 +72,29 @@ pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: b
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
-    let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(
-        t.typography.timecode as f64,
-        unsafe { objc2_app_kit::NSFontWeightMedium },
-    );
+    styled_timecode_slot(t, t.typography.timecode, 500.)
+}
+fn timecode_font(size: f32, weight: f32) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
+    use objc2_app_kit::*;
+    let weight = unsafe { match (weight / 100.).round() as u32 {
+        1 => NSFontWeightUltraLight, 2 => NSFontWeightThin, 3 => NSFontWeightLight,
+        4 => NSFontWeightRegular, 5 => NSFontWeightMedium, 6 => NSFontWeightSemibold,
+        7 => NSFontWeightBold, 8 => NSFontWeightHeavy, _ => NSFontWeightBlack,
+    }};
+    NSFont::monospacedDigitSystemFontOfSize_weight(size as f64, weight)
+}
+pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
+    let font = timecode_font(size, weight);
     let sample = objc2_foundation::NSString::from_str("00:00:00:00");
     let key: &objc2_foundation::NSString = unsafe { objc2_app_kit::NSFontAttributeName };
     let attributes = objc2_foundation::NSDictionary::<
         objc2_foundation::NSString,
         objc2::runtime::AnyObject,
     >::from_slices(&[key], &[&*font as &objc2::runtime::AnyObject]);
-    let size: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
+    let measured: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
     Slot {
-        w: size.width.ceil() as f32 + t.metrics.border,
-        h: (t.typography.timecode * t.typography.dense_leading).ceil(),
+        w: measured.width.ceil() as f32 + t.metrics.border,
+        h: (size * t.typography.dense_leading).ceil(),
     }
 }
 
@@ -317,9 +326,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut shown = None::<String>;
     let mut extension_notice = ExtensionNotice::default();
     let mut studio_status = None;
-    let mut measured = None::<(f32, Slot)>;
+    let mut measured = None::<((f32, f32), Slot)>;
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
-    let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
+    let mut last_timecode_style = None::<(u64, u32, u32, u32, Option<u32>)>;
     let mut last_playing_event = None::<bool>;
     // The playhead as extensions last heard it (`time`), and when.
     let mut last_time_event = None::<(f64, std::time::Instant)>;
@@ -490,17 +499,26 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     let metrics=host.tokens.metrics;
                     unsafe {
                         let colors=&host.tokens.colors;
-                        let timecode_style_key = (
-                            scale.to_bits(),
-                            host.tokens.typography.timecode.to_bits(),
-                            colors.text,
-                            colors.panel,
-                        );
+                        let style = if v.published.as_ref().is_some_and(|p|
+                            v.builtins.timeline_style_scope.as_ref().is_some_and(|(doc, _)| *doc == p.snapshot.doc_id)) {
+                            v.builtins.timecode_style
+                        } else { Default::default() };
+                        let size = style.size.unwrap_or_else(|| v.builtins.timeline_chrome.timecode_size
+                            .map(|n| n as f32).unwrap_or(host.tokens.typography.timecode));
+                        let weight = style.weight.unwrap_or(500.);
+                        let foreground = style.color.unwrap_or(colors.text);
+                        let timecode_style_key = (scale.to_bits(), size.to_bits(), weight.to_bits(),
+                            foreground, style.background);
                         if last_timecode_style != Some(timecode_style_key) {
                             last_timecode_style = Some(timecode_style_key);
-                            let fg = cg!(colors.text);
-                            let bg = crate::playhead::colour(colors.panel, 0.);
-                            let font_size = host.tokens.typography.timecode as f64;
+                            let fg = cg!(foreground);
+                            let bg = crate::playhead::colour(style.background.unwrap_or(colors.panel),
+                                if style.background.is_some() { 1. } else { 0. });
+                            let font_size = size as f64;
+                            let font = timecode_font(size, weight);
+                            let font_ref = objc2::rc::Retained::as_ptr(&font) as *const std::ffi::c_void;
+                            let _:()=msg_send![&*layers.timecode,setFont:font_ref];
+                            let _:()=msg_send![&*viewer_time,setFont:font_ref];
                             let _:()=msg_send![&*layers.timecode,setContentsScale:scale];
                             let _:()=msg_send![&*layers.timecode,setFontSize:font_size];
                             // The text ink, as the paused readout (the accent marks the playhead alone).
@@ -513,6 +531,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let _:()=msg_send![&*viewer_time,setContentsScale:scale];
                             let _:()=msg_send![&*viewer_time,setFontSize:font_size];
                             let _:()=msg_send![&*viewer_time,setForegroundColor:&*fg];
+                            let _:()=msg_send![&*viewer_time,setBackgroundColor:&*bg];
                         }
                         // The head draws in the timeline's own tokens (its scopes, a
                         // look's playhead and the timeline chrome), as paused.
@@ -549,8 +568,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
                         // Measured once per timecode size, never per tick.
-                        if measured.as_ref().is_none_or(|(size,_)|*size!=host.tokens.typography.timecode) {
-                            measured=Some((host.tokens.typography.timecode,timecode_slot(&host.tokens)));
+                        if measured.as_ref().is_none_or(|(key,_)|*key!=(size,weight)) {
+                            measured=Some(((size,weight),styled_timecode_slot(&host.tokens, size, weight)));
                         }
                         let slot=&measured.as_ref().unwrap().1;
                         let timecode = if column <= 0.5 {

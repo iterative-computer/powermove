@@ -1317,3 +1317,73 @@ fn a_look_playhead_draws_the_shared_geometry() {
     let f = scene(&stock).prepare(viewport(&stock), &stock).unwrap();
     assert!(f.playhead(3.12345, &stock).unwrap().iter().all(|o| o.color == stock.colors.accent));
 }
+
+#[test]
+fn clip_style_exact_fill_and_label_and_waveform_preserve_default_when_empty() {
+    let t = tokens();
+    let mut scene = scene_with(&t, clip("styled"));
+    let v = viewport(&t);
+    let before = scene.prepare(v, &t).unwrap().wire();
+    scene.set_clip_appearance(Default::default(), false);
+    assert_eq!(scene.prepare(v, &t).unwrap().wire(), before);
+    let styles = read_clip_styles(&json!({"styled":{
+        "fill":"#123456","fillMode":"exact","textColor":"#ffeecc",
+        "label":"Take 1","badge":"star.fill","radius":3.,"outline":"#010203","opacity":0.8
+    }}));
+    scene.set_clip_appearance(styles.into(), false);
+    let frame = scene.prepare(v, &t).unwrap();
+    let op = frame.ops.iter().find(|op| op.id == "clip:styled").unwrap();
+    assert_eq!(op.detail["top"], 0x123456);
+    assert_eq!(op.detail["bottom"], 0x123456);
+    assert_eq!(op.detail["ring"], 0x010203);
+    assert_eq!(op.radius, 3.);
+    assert!((op.opacity - 0.8).abs() < 1e-6);
+    let text = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
+    assert_eq!(text.color, 0xffeecc);
+    assert_eq!(text.text.as_deref(), Some("Take 1"));
+    assert!(frame.ops.iter().any(|op| op.id == "clip-badge:styled" && op.detail["symbol"] == "star.fill"));
+    let s = ClipStyle::read(&json!({"fill":"#123456", "fillMode":"exact"}));
+    let selected = s.material(0x123456, pm_design::StripState::Selected, &t);
+    let disabled = s.material(0x123456, pm_design::StripState::Disabled, &t);
+    assert_ne!(selected.top, 0x123456);
+    assert_ne!(disabled.top, selected.top);
+    assert_ne!(selected.wave, t.strip(t.colors.labels.green, pm_design::StripState::Selected).wave);
+    let mut audio = clip("styled");
+    audio.audio = Some(None);
+    let mut audio_scene = scene_with(&t, audio);
+    audio_scene.set_clip_appearance(read_clip_styles(&json!({"styled":{
+        "fill":"#123456", "fillMode":"exact"
+    }})).into(), false);
+    let frame = audio_scene.prepare(v, &t).unwrap();
+    let wave = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
+    assert_eq!(wave.shape, "waveform");
+    assert_eq!(wave.detail["wave"], s.material(0x123456, pm_design::StripState::Rest, &t).wave.0);
+}
+
+#[test]
+fn layer_label_color_from_saved_document_changes_only_label_mode_and_fork_takes_precedence() {
+    use pm_panel_timeline::{Key, Layer, RowId, TimelineIndex, TimelineModel};
+    struct Presenter;
+    impl ModelPresenter for Presenter {
+        fn accessibility_label(&self, _: &RowId) -> String { "Text".into() }
+        fn layer_label(&self, _: &Layer) -> Label { Label::Blue }
+        fn media(&self, _: &Layer) -> Media { Media::Ready }
+        fn interpolation(&self, _: &Key) -> Interpolation { Interpolation::Linear }
+    }
+    let document = pm_model::json::parse(r##"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","type":"text","name":"Text","from":1,"dur":4,"labelColor":"#ff9a32","p":{},"d":{"text":"Hello"}}],"assets":{},"comps":{}}"##).unwrap();
+    let store = pm_kernel::DocumentStore::new_untitled(document);
+    let mut model = TimelineModel::default();
+    model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    model.rebuild_rows();
+    let t = tokens();
+    let v = viewport(&t);
+    let paint = |model: &TimelineModel| Scene::from_model(model, &Presenter, &t, 0.).unwrap();
+    let fill = |scene: &Scene| scene.prepare(v, &t).unwrap().ops.iter()
+        .find(|op| op.id == "clip:text").unwrap().color;
+    assert_eq!(fill(&paint(&model)), t.colors.labels.blue);
+    model.chrome.label_color_mode = true;
+    let mut scene = paint(&model);
+    assert_eq!(fill(&scene), 0xff9a32);
+    scene.set_clip_appearance(read_clip_styles(&json!({"text":{"fill":"#336699"}})).into(), true);
+    assert_eq!(fill(&scene), 0x336699);
+}

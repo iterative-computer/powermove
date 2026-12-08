@@ -1299,53 +1299,6 @@ function VectorActions({
   );
 }
 
-function VectorSource({
-  source,
-}: {
-  source: NonNullable<Section["vectorSource"]>;
-}) {
-  return (
-    <div style={vectorInset}>
-      <div
-        style={{
-          ...horizontal,
-          ...well,
-          gap: token("metrics.gap"),
-          padding: token("metrics.gap"),
-        }}
-      >
-        <text
-          attr={{ symbol: "doc" }}
-          style={{ color: token("colors.secondary") }}
-        />
-        <div style={{ ...column, overflow: "hidden" }}>
-          <text
-            title={source.fileName}
-            style={{
-              fontSize: token("typography.label"),
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {source.fileName}
-          </text>
-          <text
-            style={
-              source.changed
-                ? { ...caption, color: token("colors.warning") }
-                : caption
-            }
-          >
-            {source.changed
-              ? "Changed on disk"
-              : "Linked · watching for changes"}
-          </text>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function MorphTile({ shape }: { shape: MorphShape }) {
   return (
     <div
@@ -2384,9 +2337,6 @@ export function InspectorPanel({
               ) : undefined
             }
           >
-            {section.vectorSource ? (
-              <VectorSource source={section.vectorSource} />
-            ) : null}
             {section.morph ? (
               <div
                 style={{

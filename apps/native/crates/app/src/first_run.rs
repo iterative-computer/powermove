@@ -1711,7 +1711,7 @@ pub(crate) fn step_frame(
         ),
         Onboard::Transcription => {
             // Every model in the catalogue, the recommended one first
-            // (Parakeet Ultra, the default for editing), then the
+            // (Cohere Transcribe 2 Nano, the default for editing), then the
             // catalogue's order; each line
             // as Settings › Speech words it (size, languages, captions). None
             // is preselected: nothing downloads unless asked. The word-timing
@@ -3268,16 +3268,16 @@ mod step_frame_tests {
                 "{detail}"
             );
         }
-        // Parakeet Ultra (the default) first and the only model tagged;
-        // Parakeet Unified EN (the old default) follows untagged, as do
-        // Nemotron and Cohere Transcribe (it smooths over fillers).
-        assert_eq!(ids[..2], ["parakeet-ultra", "parakeet-unified-en-0.6b"]);
+        // Cohere Transcribe 2 Nano (the default) first and the only model
+        // tagged; Cohere Transcribe 2 and Parakeet Ultra (the default
+        // before) follow untagged.
+        assert_eq!(ids[..3], ["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0", "parakeet-ultra"]);
         let tagged: Vec<_> = models
             .iter()
             .filter(|c| c.badge.is_some())
             .map(|c| c.label.as_str())
             .collect();
-        assert_eq!(tagged, ["Parakeet Ultra"]);
+        assert_eq!(tagged, ["Cohere Transcribe 2 Nano"]);
         assert_eq!(frame.note, None);
     }
     /// Cloud | Local: Free starts on Local with the list in use and Cloud
@@ -3354,8 +3354,7 @@ mod step_frame_tests {
         choices.found = std::sync::Arc::new(std::sync::OnceLock::from(found));
         let none = Default::default();
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let parakeet = &frame.choices[2];
-        assert_eq!(parakeet.id, "parakeet-unified-en-0.6b");
+        let parakeet = frame.choices.iter().find(|c| c.id == "parakeet-unified-en-0.6b").unwrap();
         assert_eq!(parakeet.pill.as_deref(), Some("Use Handy’s Copy"));
         let detail = parakeet.detail.as_deref().unwrap();
         assert!(detail.ends_with(" · Already in Handy"), "{detail}");
@@ -3368,16 +3367,17 @@ mod step_frame_tests {
         assert!(pills.iter().all(|p| *p == Some("Download")), "{pills:?}");
         choices.speech = vec!["parakeet-unified-en-0.6b".into()];
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        assert_eq!(frame.choices[2].status.as_deref(), Some("From Handy"));
+        let parakeet = frame.choices.iter().find(|c| c.id == "parakeet-unified-en-0.6b").unwrap();
+        assert_eq!(parakeet.status.as_deref(), Some("From Handy"));
         assert_eq!(
             frame.note.as_deref(),
             Some(
                 "Ready when Powermove opens. The Word Timing Aligner (378 MB) downloads after it."
             )
         );
-        choices.speech.push("cohere-transcribe-03-2026".into());
+        choices.speech.push("cohere-transcribe-2.0".into());
         let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let cohere = frame.choices.iter().find(|c| c.id == "cohere-transcribe-03-2026").unwrap();
+        let cohere = frame.choices.iter().find(|c| c.id == "cohere-transcribe-2.0").unwrap();
         assert_eq!(cohere.status.as_deref(), Some("Queued"));
         assert_eq!(
             frame.note.as_deref(),

@@ -1981,7 +1981,10 @@ impl Layout {
             let index = spans
                 .iter()
                 .find(|(_, left, right)| x < (left + right) / 2.)
-                .map_or(tabs.len(), |(i, ..)| *i);
+                // Authored strips can change the order or clip tabs. The
+                // trailing space belongs after the last actually painted
+                // tab, not necessarily after the last logical tab.
+                .map_or_else(|| spans.last().map_or(tabs.len(), |(i, ..)| (i + 1).min(tabs.len())), |(i, ..)| *i);
             return tab(index);
         }
         let relative = if y < header_end {
@@ -2556,6 +2559,28 @@ impl Layout {
         let groups = &self.docks[divider.dock].groups;
         let (least_a, least_b) = (group_least(&groups[i], t), group_least(&groups[j], t));
         let upper = match (shipped(&groups[i]), shipped(&groups[j])) {
+            // Both shipped sized, and squeezed below those sizes: share the
+            // room as the shipped workspace does in this window.
+            (Some(sa), Some(sb)) if total + 0.5 < sa + sb => {
+                let shipped_heights = preset.docks.iter().position(|d| d.id == id).and_then(|pd| {
+                    let pg = preset.geometry_impl(bounds, t, natural);
+                    let at = |g: &Group| {
+                        let gi = preset.docks[pd]
+                            .groups
+                            .iter()
+                            .position(|p| p.tabs.iter().any(|tab| g.tabs.contains(tab)))?;
+                        pg.panels
+                            .iter()
+                            .find(|p| (p.dock, p.group) == (pd, gi))
+                            .map(|p| p.rect.h)
+                    };
+                    Some((at(&groups[i])?, at(&groups[j])?))
+                });
+                match shipped_heights {
+                    Some((ha, hb)) if ha + hb > 0. => total * ha / (ha + hb),
+                    _ => total * sa / (sa + sb),
+                }
+            }
             (Some(s), _) => s,
             (None, Some(s)) => total - s,
             (None, None) => total / 2.,
@@ -4215,9 +4240,14 @@ mod control_plane_layout_tests {
         let bottom_idx = layout.docks.iter().position(|d| d.id == "bottom").unwrap();
         let right_idx = layout.docks.iter().position(|d| d.id == "right").unwrap();
         let timeline_place = geom.panels.iter().find(|p| p.dock == bottom_idx).unwrap();
-        let right_place = geom.panels.iter().find(|p| p.dock == right_idx).unwrap();
+        let right_bottom = geom
+            .panels
+            .iter()
+            .filter(|p| p.dock == right_idx)
+            .map(|p| p.rect.y + p.rect.h)
+            .fold(0.0_f32, f32::max);
         assert!(timeline_place.rect.w < 1440.0);
-        assert!(right_place.rect.h > timeline_place.rect.y);
+        assert!(right_bottom > timeline_place.rect.y);
     }
 
     #[test]
@@ -4226,7 +4256,7 @@ mod control_plane_layout_tests {
         layout.tab_with("inspector", "fxbrowser", None).unwrap();
         layout.set_active_tab("fxbrowser").unwrap();
         layout.set_dock_size("right", Some(360.)).unwrap();
-        layout.set_group_sizes("right", &[Some(240.0)]).unwrap();
+        layout.set_group_sizes("right", &[Some(240.0), None]).unwrap();
         layout.set_panel_collapsed("assets", true).unwrap();
         assert!(layout.set_panel_collapsed(VIEWER, true).is_err());
 

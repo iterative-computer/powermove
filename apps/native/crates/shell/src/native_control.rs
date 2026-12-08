@@ -225,6 +225,61 @@ struct FlatSegmentButtonState {
     tokens: RefCell<Tokens>,
 }
 
+/// `rect` narrowed to one line of `font`, centred in it. AppKit draws an
+/// unbezeled field's text at the top of its frame.
+fn centered_text_rect(rect: NSRect, font: Option<Retained<NSFont>>) -> NSRect {
+    let Some(font) = font else {
+        return rect;
+    };
+    let line = (font.ascender() - font.descender() + font.leading()).ceil();
+    if rect.size.height <= line {
+        return rect;
+    }
+    let dy = ((rect.size.height - line) / 2.0).floor();
+    NSRect::new(
+        NSPoint::new(rect.origin.x, rect.origin.y + dy),
+        NSSize::new(rect.size.width, line),
+    )
+}
+
+define_class!(
+    /// A search field's cell that keeps its text vertically centred when a
+    /// flat interface style takes the bezel away. The magnifier stays
+    /// centred in the row; without this the text sat at the top of the
+    /// field, above it. Bezeled (stock) fields draw exactly as AppKit does.
+    #[unsafe(super(NSSearchFieldCell, NSTextFieldCell, NSActionCell, NSCell, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMCenteredSearchFieldCell"]
+    struct PMCenteredSearchFieldCell;
+
+    impl PMCenteredSearchFieldCell {
+        /// Also the editing frame: the caret and typed text follow it.
+        #[unsafe(method(drawingRectForBounds:))]
+        fn drawing_rect_for_bounds(&self, bounds: NSRect) -> NSRect {
+            let rect: NSRect = unsafe { msg_send![super(self), drawingRectForBounds: bounds] };
+            if self.isBezeled() || self.isBordered() {
+                return rect;
+            }
+            centered_text_rect(rect, self.font())
+        }
+    }
+);
+
+define_class!(
+    /// `NSSearchField` with [`PMCenteredSearchFieldCell`] as its cell.
+    #[unsafe(super(NSSearchField, NSTextField, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMCenteredSearchField"]
+    struct PMCenteredSearchField;
+
+    impl PMCenteredSearchField {
+        #[unsafe(method(cellClass))]
+        fn cell_class() -> &'static objc2::runtime::AnyClass {
+            PMCenteredSearchFieldCell::class()
+        }
+    }
+);
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -1322,8 +1377,24 @@ fn readable(v: f64) -> String {
         text
     }
 }
+enum ControlSink {
+    Channel(async_channel::Sender<Value>),
+    Callback(Box<dyn Fn(Value)>),
+}
+
+impl ControlSink {
+    fn emit(&self, value: Value) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.try_send(value);
+            }
+            Self::Callback(cb) => cb(value),
+        }
+    }
+}
+
 struct TargetState {
-    sender: async_channel::Sender<Value>,
+    sink: ControlSink,
     /// The rows the pop-up's menu shows now: what an action's index means.
     options: std::cell::RefCell<Vec<Value>>,
     /// The pop-up's menu is open.
@@ -1363,7 +1434,7 @@ define_class!(
                 Kind::Search=>{let text:Retained<NSString>=unsafe{msg_send![sender,stringValue]};let text=text.to_string();if let Some(field)=sender.downcast_ref::<NSView>(){search_hint(field,text.is_empty());}json!(text)},
             };
             if matches!(self.ivars().kind,Kind::Text){return;}
-            let _=self.ivars().sender.try_send(value);
+            self.ivars().sink.emit(value);
         }
         /// A plain field's text, as it is typed (NSControlTextEditingDelegate).
         #[unsafe(method(controlTextDidChange:))]
@@ -1373,7 +1444,7 @@ define_class!(
             let typed=field.stringValue().to_string();
             let text=if self.ivars().digits{typed.chars().filter(char::is_ascii_digit).take(6).collect()}else{typed.clone()};
             if text!=typed{field.setStringValue(&NSString::from_str(&text));}
-            let _=self.ivars().sender.try_send(json!(text));
+            self.ivars().sink.emit(json!(text));
         }
         #[unsafe(method(menuBegan:))]
         fn menu_began(&self,_:&AnyObject){self.ivars().tracking.set(true);}
@@ -1419,7 +1490,7 @@ define_class!(
                 if (!text||key=="Tab")&&let Some(window)=control.window(){
                     window.makeFirstResponder(self.ivars().content.as_deref().map(AsRef::as_ref));
                 }
-                let _=self.ivars().sender.try_send(json!({"key":key}));
+                self.ivars().sink.emit(json!({"key":key}));
             }
             key.is_some()
         }
@@ -1914,6 +1985,8 @@ pub struct NativeControl {
     width: f32,
     height: f32,
     inline: bool,
+    /// A borderless caption uses secondary ink even after a style reset.
+    quiet: bool,
     /// The least width of a pop-up in a row (`value_column`): it is never
     /// narrower, and wider when its widest row needs it.
     least: f32,
@@ -2056,7 +2129,27 @@ impl FormControl {
         tokens: &pm_design::Tokens,
         sender: async_channel::Sender<Value>,
     ) -> Self {
-        let (control, target) = make_control(spec, tokens, None, true, sender);
+        let (control, target) =
+            make_control_with_sink(spec, tokens, None, true, ControlSink::Channel(sender));
+        Self {
+            control,
+            target,
+            seen: Default::default(),
+        }
+    }
+
+    pub fn new_callback(
+        spec: &ControlSpec<'_>,
+        tokens: &pm_design::Tokens,
+        callback: impl Fn(Value) + 'static,
+    ) -> Self {
+        let (control, target) = make_control_with_sink(
+            spec,
+            tokens,
+            None,
+            true,
+            ControlSink::Callback(Box::new(callback)),
+        );
         Self {
             control,
             target,
@@ -2114,6 +2207,16 @@ fn make_control(
     form: bool,
     sender: async_channel::Sender<Value>,
 ) -> (Control, Retained<Target>) {
+    make_control_with_sink(spec, t, content, form, ControlSink::Channel(sender))
+}
+
+fn make_control_with_sink(
+    spec: &ControlSpec<'_>,
+    t: &pm_design::Tokens,
+    content: Option<Retained<NSView>>,
+    form: bool,
+    sink: ControlSink,
+) -> (Control, Retained<Target>) {
     let ControlSpec {
         kind,
         label,
@@ -2138,7 +2241,7 @@ fn make_control(
     let target: Retained<Target> = unsafe {
         msg_send![
             super(Target::alloc(mtm).set_ivars(TargetState {
-                sender,
+                sink,
                 options: std::cell::RefCell::new(options.clone()),
                 tracking: std::cell::Cell::new(false),
                 pending: std::cell::RefCell::new(None),
@@ -2335,7 +2438,9 @@ fn make_control(
             Control::Button(v)
         }
         Kind::Search => {
-            let v = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), NSRect::ZERO);
+            let v: Retained<PMCenteredSearchField> =
+                unsafe { msg_send![PMCenteredSearchField::alloc(mtm), initWithFrame: NSRect::ZERO] };
+            let v: Retained<NSSearchField> = v.into_super();
             v.setPlaceholderString(Some(&NSString::from_str(label)));
             v.setFont(Some(&NSFont::systemFontOfSize(body_size)));
             v.setSendsSearchStringImmediately(true);
@@ -2443,6 +2548,7 @@ impl NativeControl {
             symbol,
             glass,
             inline,
+            quiet,
             well,
             tint,
             ..
@@ -2508,6 +2614,7 @@ impl NativeControl {
             width,
             height,
             inline,
+            quiet,
             least: if matches!(kind, Kind::Popup | Kind::PopupTrigger) && !inline {
                 t.metrics.value_column
             } else {
@@ -2904,7 +3011,7 @@ impl NativeControl {
                 let next = range.nudge(now, matches!(key, "right" | "up"));
                 if next != now {
                     v.setDoubleValue(range.position(next));
-                    let _ = self._target.ivars().sender.try_send(json!(next));
+                    self._target.ivars().sink.emit(json!(next));
                 }
                 true
             }
@@ -3087,7 +3194,9 @@ impl NativeControl {
                         {
                             v.setBorderShape(shape);
                         }
-                        v.setContentTintColor(None);
+                        v.setContentTintColor(
+                            (self.inline && self.quiet).then(NSColor::secondaryLabelColor).as_deref(),
+                        );
                     }
                     Control::Segmented(v) => {
                         v.set_flat_style(None);
@@ -3204,9 +3313,11 @@ impl NativeControl {
                         v.setBordered(base.bordered);
                     }
                 }
-                if let Some(rgb) = resolved.text_color {
-                    v.setContentTintColor(Some(&srgb(rgb)));
-                }
+                v.setContentTintColor(
+                    resolved.text_color.map(srgb)
+                        .or_else(|| (self.inline && self.quiet).then(NSColor::secondaryLabelColor))
+                        .as_deref(),
+                );
             }
             Control::Segmented(v) => {
                 clear_flat_layer(v);
@@ -3617,7 +3728,7 @@ impl PopupRows {
         let target: Retained<Target> = unsafe {
             msg_send![
                 super(Target::alloc(mtm).set_ivars(TargetState {
-                    sender,
+                    sink: ControlSink::Channel(sender),
                     options: std::cell::RefCell::new(options.to_vec()),
                     tracking: std::cell::Cell::new(false),
                     pending: std::cell::RefCell::new(None),

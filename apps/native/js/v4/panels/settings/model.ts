@@ -72,6 +72,8 @@ export interface Extension {
   type: ExtensionCategory;
   author?: string | null;
   attention?: "error" | "missing" | null;
+  /** Why it couldn't start, as the host reported it. */
+  attentionError?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
   enabled: boolean;
   about: string;
@@ -602,31 +604,44 @@ export class SettingsModel {
     this.extensionCounts = counts;
     // A shortcut is found by its command, its menu, or its key written as
     // glyphs (⌥⇧S) or words (option shift s, opt-shift-s, alt+shift+s).
-    const words = query.replace(/[+-]/g, " ");
-    for (const row of this.publication.shortcuts?.rows ?? []) {
-      const text = [
-        row.label,
-        row.menu,
-        ...row.keys,
-        ...row.chords.map((c) =>
-          c
-            .replace(/\bcmd\b/, "cmd command")
-            .replace(/\bctrl\b/, "ctrl control")
-            .replace(/\balt\b/, "alt opt option")
-            .replace(/\+/g, " "),
-        ),
-      ]
-        .join(" ")
-        .toLocaleLowerCase();
-      const own = text.split(/\s+/);
-      if (
-        !query ||
-        text.includes(query) ||
-        words.split(/\s+/).every((word) => !word || own.includes(word))
-      ) {
-        matches.rows.add(`shortcut.${row.id}`);
+    const shortcutRows = this.publication.shortcuts?.rows ?? [];
+    if (!query) {
+      if (shortcutRows.length) {
         matches.sections.add("shortcuts");
-        matches.count++;
+        for (const row of shortcutRows) {
+          matches.rows.add(`shortcut.${row.id}`);
+          matches.count++;
+        }
+      }
+    } else {
+      const queryWords = query.replace(/[+-]/g, " ").split(/\s+/).filter(Boolean);
+      for (const row of shortcutRows) {
+        const text = [
+          row.label,
+          row.menu,
+          ...row.keys,
+          ...row.chords.map((c) =>
+            c
+              .replace(/\bcmd\b/, "cmd command")
+              .replace(/\bctrl\b/, "ctrl control")
+              .replace(/\balt\b/, "alt opt option")
+              .replace(/\+/g, " "),
+          ),
+        ]
+          .join(" ")
+          .toLocaleLowerCase();
+        if (
+          text.includes(query) ||
+          (queryWords.length > 0 &&
+            (() => {
+              const own = text.split(/\s+/);
+              return queryWords.every((word) => own.includes(word));
+            })())
+        ) {
+          matches.rows.add(`shortcut.${row.id}`);
+          matches.sections.add("shortcuts");
+          matches.count++;
+        }
       }
     }
     for (const model of this.publication.speech)
