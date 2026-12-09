@@ -3,8 +3,125 @@
 //! whether the app is active, and reports the launch once the first window
 //! has drawn. Release/dist builds compile it in (`--features telemetry`);
 //! elsewhere every call is empty.
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+const LOCAL_PANIC_LOG_MAX_BYTES: usize = 64 * 1024;
+const LOCAL_PANIC_MSG_MAX_BYTES: usize = 2048;
+const LOCAL_PANIC_BT_MAX_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_local_panic_entry(
+    now_ms: i64,
+    version: &str,
+    build: &str,
+    pid: u32,
+    thread_name: &str,
+    location: Option<&str>,
+    message: &str,
+    backtrace: &str,
+) -> String {
+    let msg = truncate_utf8(message, LOCAL_PANIC_MSG_MAX_BYTES);
+    let bt = truncate_utf8(backtrace, LOCAL_PANIC_BT_MAX_BYTES);
+    let loc = location.unwrap_or("<unknown>");
+    format!(
+        "=== panic ts_ms={now_ms} version={version} build={build} pid={pid} thread={thread_name:?} ===\n\
+         location: {loc}\n\
+         message: {msg}\n\
+         backtrace:\n{bt}\n\n"
+    )
+}
+
+fn append_bounded_panic_log(path: &Path, entry: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let combined = if existing.len() + entry.len() <= LOCAL_PANIC_LOG_MAX_BYTES {
+        format!("{existing}{entry}")
+    } else if entry.len() >= LOCAL_PANIC_LOG_MAX_BYTES {
+        truncate_utf8(entry, LOCAL_PANIC_LOG_MAX_BYTES).to_owned()
+    } else {
+        let keep = LOCAL_PANIC_LOG_MAX_BYTES - entry.len();
+        let mut start = existing.len().saturating_sub(keep);
+        while start < existing.len() && !existing.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("{}{entry}", &existing[start..])
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        let _ = file.write_all(combined.as_bytes());
+        let _ = file.flush();
+        let _ = file.sync_data();
+    }
+}
+
+/// Persists every panic's location, payload message, and backtrace to a
+/// bounded local-only file (`<profile>/diagnostics/last-panic.log`) before
+/// unwinding can hit a non-unwinding FFI boundary (`extern "C" fn step` ->
+/// `panic_cannot_unwind` -> `abort()`). Never leaves the local machine.
+fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
+    static INSTALLED: OnceLock<PathBuf> = OnceLock::new();
+    static IN_HOOK: AtomicBool = AtomicBool::new(false);
+    let log_path = profile.join("diagnostics").join("last-panic.log");
+    if INSTALLED.set(log_path.clone()).is_err() {
+        return;
+    }
+    let version = app_version.to_owned();
+    let build = build.to_owned();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !IN_HOOK.swap(true, Ordering::Relaxed) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_owned()
+            };
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let entry = format_local_panic_entry(
+                now_ms,
+                &version,
+                &build,
+                std::process::id(),
+                thread_name,
+                location.as_deref(),
+                &message,
+                &bt,
+            );
+            append_bounded_panic_log(&log_path, &entry);
+            IN_HOOK.store(false, Ordering::Relaxed);
+        }
+        previous(info);
+    }));
+}
 
 /// The mode telemetry runs in this session.
 pub fn init(
@@ -33,12 +150,15 @@ pub fn init(
             (screens.len() as u32, scale)
         })
         .unwrap_or((1, 1.));
+    let app_version = plist_string("CFBundleShortVersionString")
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let build = env!("PM_BUILD_COMMIT").to_owned();
+    install_local_panic_log(profile, &app_version, &build);
     let device = device.clone();
     pm_telemetry::init(pm_telemetry::Config {
         profile: profile.to_owned(),
-        app_version: plist_string("CFBundleShortVersionString")
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
-        build: env!("PM_BUILD_COMMIT").to_owned(),
+        app_version,
+        build,
         bundle_id: plist_string("CFBundleIdentifier"),
         headless: false,
         development: development || marked,
@@ -476,5 +596,35 @@ mod tests {
                 extension_effects: 1,
             }
         );
+    }
+
+    #[test]
+    fn local_panic_log_records_details_and_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diagnostics").join("last-panic.log");
+        let entry = super::format_local_panic_entry(
+            1_700_000_000_000,
+            "2.1.3",
+            "abc1234",
+            42,
+            "main",
+            Some("crates/app/src/example.rs:99:5"),
+            "cannot read Editor while it is already being updated",
+            "0: frame_a\n1: frame_b",
+        );
+        super::append_bounded_panic_log(&path, &entry);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("version=2.1.3"));
+        assert!(text.contains("location: crates/app/src/example.rs:99:5"));
+        assert!(text.contains("cannot read Editor while it is already being updated"));
+        assert!(text.contains("0: frame_a"));
+
+        // Repeated entries never grow past LOCAL_PANIC_LOG_MAX_BYTES.
+        for _ in 0..400 {
+            super::append_bounded_panic_log(&path, &entry);
+        }
+        let capped = std::fs::read_to_string(&path).unwrap();
+        assert!(capped.len() <= super::LOCAL_PANIC_LOG_MAX_BYTES);
+        assert!(capped.ends_with(&entry));
     }
 }
