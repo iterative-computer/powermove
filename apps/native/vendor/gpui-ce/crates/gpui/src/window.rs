@@ -1845,7 +1845,7 @@ impl Window {
                 // but calling it would hit the App borrow panic above, and this
                 // branch is unreachable there in practice: only Windows pumps
                 // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
+                if draw_in_progress() || cx.is_borrowed() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     // The idle platform may pause after this callback. Keep
@@ -1977,18 +1977,42 @@ impl Window {
         invalidator.set_platform_waker(platform_window.frame_waker());
         platform_window.on_resize(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_moved(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_appearance_changed(Box::new({
@@ -2009,10 +2033,22 @@ impl Window {
         }));
         platform_window.on_button_layout_changed(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_active_status_change(Box::new({
@@ -9631,6 +9667,54 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn reentrant_frame_request_while_app_borrowed_preserves_callbacks_and_wakes(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform = cx.test_window(window.into());
+        platform.simulate_frame_request(RequestFrameOptions::default());
+
+        let ran = Rc::new(Cell::new(false));
+        cx.update_window(window.into(), {
+            let ran = ran.clone();
+            move |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    ran.set(true);
+                });
+            }
+        })
+        .unwrap();
+
+        // Simulate a synchronous platform callback (e.g. AppKit flushing a
+        // display link) arriving while AppCell is mutably borrowed outside draw.
+        cx.update(|_| {
+            let before = platform.frame_wake_count();
+            platform.simulate_frame_request(RequestFrameOptions {
+                force_render: true,
+                require_presentation: false,
+            });
+            assert!(
+                platform.frame_wake_count() > before,
+                "a frame request deferred while App is borrowed must re-arm the platform waker"
+            );
+            assert!(
+                !ran.get(),
+                "next-frame callback must wait until the outer App borrow ends"
+            );
+        });
+
+        // Once the outer App borrow ends, the preserved callback runs on the next tick.
+        platform.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        assert!(
+            ran.get(),
+            "next-frame callback must not be dropped when a frame request is deferred"
+        );
     }
 
     /// A frame request that arrives while next-frame callbacks are pending
