@@ -167,7 +167,7 @@ pub enum RecoveryDecision {
 pub struct SessionMetadata {
     pub handle: SessionHandle,
     pub destination: SessionDestination,
-    pub metadata: Value,
+    pub metadata: std::sync::Arc<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionDestination {
@@ -389,7 +389,7 @@ pub(crate) struct Session {
     pub handle: SessionHandle,
     pub destination: Destination,
     pub lock: Option<FileLock>,
-    pub meta: Value,
+    pub meta: std::sync::Arc<Value>,
     pub rejected_history: Option<Value>,
     pub pending_save: Option<PendingSave>,
     /// A save whose file was installed but whose folder did not sync after
@@ -1007,7 +1007,7 @@ impl Kernel {
                 };
                 let rows = std::sync::Arc::make_mut(&mut self.state.ui)
                     .get_mut(&session.project)
-                    .and_then(|ui| ui.session.as_object_mut());
+                    .and_then(|ui| std::sync::Arc::make_mut(&mut ui.session).as_object_mut());
                 if other
                     && let Some(meta) = rows
                     && let Some(Value::Array(mut kept)) = meta.remove(KEPT_BESIDE)
@@ -1342,7 +1342,7 @@ impl Kernel {
                                 .ui
                                 .get(open_id)
                                 .map(|u| u.to_session())
-                                .unwrap_or_else(|| session.meta.clone()),
+                                .unwrap_or_else(|| (*session.meta).clone()),
                         ),
                         journal_applied: 0,
                         journal_skipped: 0,
@@ -2651,16 +2651,13 @@ impl Kernel {
                 .unwrap_or(false);
         let durable_id = (journal_id != id).then(|| journal_id.clone());
         let mut info = self.open_known(&id, source, known, durable_id.as_deref())?;
-        // What the first save would work out about a long undo history on
-        // this thread is worked out beside it instead, from now.
-        if let Some(p) = self.project(&id) {
-            let _ = std::thread::Builder::new()
-                .name("pm-save-warmup".into())
-                .spawn(p.store().save_warmup());
-        }
+        // Save warmup runs on demand during save rather than eagerly inflating
+        // hundreds of history entries on every open.
+        let _ = self.project(&id);
         let slot_current = slot_current
             && !info.history_rejected
             && !self.project(&id).unwrap().store().upgraded_on_open();
+        let meta = std::sync::Arc::new(meta);
         let ui = crate::state::UiState::from_session(meta.clone());
         std::sync::Arc::make_mut(&mut self.state.ui).insert(id.clone(), ui);
         if !info.history_rejected {
@@ -2722,7 +2719,7 @@ impl Kernel {
                 .as_ref()
                 .ok_or_else(|| failure("Attach a native library first"))
                 .and_then(|w| {
-                    w.touch_entry(slot, &summary, session.meta.clone())
+                    w.touch_entry(slot, &summary, (*session.meta).clone())
                         .map_err(failure)
                 })
             {
@@ -3030,7 +3027,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         // Only the file's own entry, or a copy's backing file in the profile,
         // names a file. A copy that named the original would reopen as it.
         let backing = self
@@ -3078,7 +3075,7 @@ impl Kernel {
             writer.save_project(slot, value, history, p.workspace().clone(), meta.clone())
         };
         result.map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         // A library snapshot is crash recovery for a file session, not proof
         // that the external file contains newer edits made during a save.
         if recovery || matches!(self.sessions[id].destination, Destination::Library(_)) {
@@ -3341,7 +3338,7 @@ impl Kernel {
                 .chain(found.iter().filter_map(|row| row.get("id").cloned()))
                 .collect();
             if let Some(ui) = std::sync::Arc::make_mut(&mut self.state.ui).get_mut(id)
-                && let Value::Object(m) = &mut ui.session
+                && let Value::Object(m) = std::sync::Arc::make_mut(&mut ui.session)
             {
                 m.insert("copiesOffered", Value::Array(ids));
             }
@@ -3804,7 +3801,7 @@ impl Kernel {
             let why = if stray.trashed { "trashed" } else { "hidden" };
             if let Some(Value::Object(meta)) = std::sync::Arc::make_mut(&mut self.state.ui)
                 .get_mut(&id)
-                .map(|ui| &mut ui.session)
+                .map(|ui| std::sync::Arc::make_mut(&mut ui.session))
             {
                 push_kept(meta, [kept_row(why, Some(&stray.path))]);
                 let _ = self.save_session_meta(&id);
@@ -4047,7 +4044,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         let meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
         let summary = entry_summary(p.store().root());
         let writer = self
@@ -4057,7 +4054,7 @@ impl Kernel {
         writer
             .save_file_entry(id, &summary, meta.clone(), self.compacting)
             .map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         Ok(())
     }
     /// The library entry's view state alone, for a file closed unchanged:
@@ -4113,7 +4110,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         let mut meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
         if let Value::Object(m) = &mut meta {
             if session.unsaved_new {
@@ -4126,7 +4123,7 @@ impl Kernel {
             .set(&format!("projectMeta.{id}"), meta.clone())
             .and_then(|()| writer.flush())
             .map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         Ok(())
     }
 }

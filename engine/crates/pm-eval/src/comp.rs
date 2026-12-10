@@ -448,7 +448,15 @@ pub struct LayerIndex {
 
 impl LayerIndex {
     pub fn build(layers: &[Node]) -> LayerIndex {
-        let mut index = LayerIndex::default();
+        let cap = layers.len();
+        let mut index = LayerIndex {
+            first: HashMap::with_capacity(cap),
+            last: HashMap::with_capacity(cap),
+            duplicated: std::collections::HashSet::new(),
+            unkeyed: Vec::new(),
+            has_nullish: false,
+            strings: HashMap::with_capacity(cap),
+        };
         for (i, layer) in layers.iter().enumerate() {
             let id = if node::is_nullish(Some(layer)) {
                 index.has_nullish = true;

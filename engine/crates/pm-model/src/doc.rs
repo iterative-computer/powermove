@@ -44,7 +44,7 @@
 //! revision; for a 180 MB document (1.2 million keyframes) these used to be
 //! full copies of about 1.8 GB each. A tree that is never cloned (pm-wasm) never copies.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use crate::hash::canonical_digest_parallel;
@@ -84,6 +84,285 @@ impl Clone for Node {
     }
 }
 
+fn empty_array() -> Arc<Vec<Node>> {
+    static EMPTY: OnceLock<Arc<Vec<Node>>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
+fn empty_object() -> Arc<ObjectMap<Node>> {
+    static EMPTY: OnceLock<Arc<ObjectMap<Node>>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(ObjectMap::new())).clone()
+}
+
+const MAX_INTERN_ARRAY: usize = 4;
+const MAX_INTERN_OBJECT: usize = 6;
+const MAX_INTERN_STR_BYTES: usize = 64;
+const MAX_INTERN_ARRAY_ENTRIES: usize = 32_768;
+const MAX_INTERN_OBJECT_ENTRIES: usize = 65_536;
+
+#[derive(PartialEq, Eq, Hash)]
+enum LeafVal {
+    Null,
+    Bool(bool),
+    Number(u64),
+    String(JsString),
+    EmptyArray,
+    EmptyObject,
+    SharedArray(usize),
+    SharedObject(usize),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SmallArrayKey {
+    len: u8,
+    items: [LeafVal; MAX_INTERN_ARRAY],
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SmallObjectKey {
+    len: u8,
+    entries: [(JsString, LeafVal); MAX_INTERN_OBJECT],
+}
+
+/// Per-build structural deduplicator for small leaf arrays and objects (e.g.
+/// hundreds of thousands of identical `{"expr":null,"kf":[],"v":0}` channels).
+/// Dropped as soon as `Document::new` / `Node::parse_bytes` finishes so zero
+/// table memory is retained; shared `Arc`s remain copy-on-write via
+/// `Arc::make_mut`.
+#[derive(Default)]
+struct LeafInterner {
+    arrays: HashMap<SmallArrayKey, Arc<Vec<Node>>>,
+    objects: HashMap<SmallObjectKey, Arc<ObjectMap<Node>>>,
+    kept_arrays: HashSet<usize>,
+    kept_objects: HashSet<usize>,
+}
+
+impl LeafInterner {
+    fn leaf_val(&self, node: &Node) -> Option<LeafVal> {
+        match &node.kind {
+            NodeKind::Null => Some(LeafVal::Null),
+            NodeKind::Bool(b) => Some(LeafVal::Bool(*b)),
+            NodeKind::Number(n) => Some(LeafVal::Number(n.to_bits())),
+            NodeKind::String(s) if s.as_bytes().len() <= MAX_INTERN_STR_BYTES => {
+                Some(LeafVal::String(s.clone()))
+            }
+            NodeKind::Array(a) if a.is_empty() => Some(LeafVal::EmptyArray),
+            NodeKind::Array(a) => {
+                let ptr = Arc::as_ptr(a) as usize;
+                self.kept_arrays
+                    .contains(&ptr)
+                    .then_some(LeafVal::SharedArray(ptr))
+            }
+            NodeKind::Object(o) if o.is_empty() => Some(LeafVal::EmptyObject),
+            NodeKind::Object(o) => {
+                let ptr = Arc::as_ptr(o) as usize;
+                self.kept_objects
+                    .contains(&ptr)
+                    .then_some(LeafVal::SharedObject(ptr))
+            }
+            _ => None,
+        }
+    }
+
+    fn array_key(&self, items: &[Node]) -> Option<SmallArrayKey> {
+        if items.is_empty() || items.len() > MAX_INTERN_ARRAY {
+            return None;
+        }
+        let mut key_items = [
+            LeafVal::Null,
+            LeafVal::Null,
+            LeafVal::Null,
+            LeafVal::Null,
+        ];
+        for (dst, node) in key_items.iter_mut().zip(items.iter()) {
+            *dst = self.leaf_val(node)?;
+        }
+        Some(SmallArrayKey {
+            len: items.len() as u8,
+            items: key_items,
+        })
+    }
+
+    fn intern_array(&mut self, items: Vec<Node>) -> Arc<Vec<Node>> {
+        if items.is_empty() {
+            return empty_array();
+        }
+        if let Some(key) = self.array_key(&items) {
+            if let Some(existing) = self.arrays.get(&key) {
+                return existing.clone();
+            }
+            let arc = Arc::new(items);
+            if self.arrays.len() < MAX_INTERN_ARRAY_ENTRIES {
+                self.kept_arrays.insert(Arc::as_ptr(&arc) as usize);
+                self.arrays.insert(key, arc.clone());
+            }
+            return arc;
+        }
+        Arc::new(items)
+    }
+
+    fn object_key_sorted(&self, entries: &[(JsString, Node)]) -> Option<SmallObjectKey> {
+        if entries.is_empty() || entries.len() > MAX_INTERN_OBJECT {
+            return None;
+        }
+        let mut key_entries = [
+            (JsString::new(), LeafVal::Null),
+            (JsString::new(), LeafVal::Null),
+            (JsString::new(), LeafVal::Null),
+            (JsString::new(), LeafVal::Null),
+            (JsString::new(), LeafVal::Null),
+            (JsString::new(), LeafVal::Null),
+        ];
+        for (dst, (k, v)) in key_entries.iter_mut().zip(entries.iter()) {
+            if k.as_bytes().len() > MAX_INTERN_STR_BYTES {
+                return None;
+            }
+            let lv = self.leaf_val(v)?;
+            *dst = (k.clone(), lv);
+        }
+        Some(SmallObjectKey {
+            len: entries.len() as u8,
+            entries: key_entries,
+        })
+    }
+
+    fn intern_object_members(
+        &mut self,
+        members: &mut Vec<(JsString, Node)>,
+        start: usize,
+    ) -> Arc<ObjectMap<Node>> {
+        let len = members.len() - start;
+        if len == 0 {
+            return empty_object();
+        }
+        if len <= MAX_INTERN_OBJECT {
+            let slice = &mut members[start..];
+            let mut has_dup = false;
+            'dup: for i in 0..slice.len() {
+                for j in (i + 1)..slice.len() {
+                    if slice[i].0 == slice[j].0 {
+                        has_dup = true;
+                        break 'dup;
+                    }
+                }
+            }
+            if !has_dup {
+                slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if let Some(key) = self.object_key_sorted(slice) {
+                    if let Some(existing) = self.objects.get(&key) {
+                        members.truncate(start);
+                        return existing.clone();
+                    }
+                    let arc = Arc::new(ObjectMap::from_members(members, start));
+                    if self.objects.len() < MAX_INTERN_OBJECT_ENTRIES {
+                        self.kept_objects.insert(Arc::as_ptr(&arc) as usize);
+                        self.objects.insert(key, arc.clone());
+                    }
+                    return arc;
+                }
+            }
+        }
+        Arc::new(ObjectMap::from_members(members, start))
+    }
+
+    fn from_value(&mut self, value: Value, rev: u64) -> Node {
+        let kind = match value {
+            Value::Null => NodeKind::Null,
+            Value::Bool(b) => NodeKind::Bool(b),
+            Value::Number(n) => NodeKind::Number(n),
+            Value::String(s) => NodeKind::String(s),
+            Value::Array(items) => {
+                if items.is_empty() {
+                    NodeKind::Array(empty_array())
+                } else if items.len() <= MAX_INTERN_ARRAY {
+                    let built: Vec<Node> = items
+                        .into_iter()
+                        .map(|v| self.from_value(v, rev))
+                        .collect();
+                    NodeKind::Array(self.intern_array(built))
+                } else {
+                    NodeKind::Array(Arc::new(
+                        items
+                            .into_iter()
+                            .map(|v| self.from_value(v, rev))
+                            .collect(),
+                    ))
+                }
+            }
+            Value::Object(map) => {
+                if map.is_empty() {
+                    NodeKind::Object(empty_object())
+                } else if map.len() <= MAX_INTERN_OBJECT {
+                    // `Map` iterates in sorted, deduplicated key order.
+                    let mut buf: [Option<(JsString, Node)>; MAX_INTERN_OBJECT] =
+                        [None, None, None, None, None, None];
+                    let mut count = 0usize;
+                    let mut key_entries = [
+                        (JsString::new(), LeafVal::Null),
+                        (JsString::new(), LeafVal::Null),
+                        (JsString::new(), LeafVal::Null),
+                        (JsString::new(), LeafVal::Null),
+                        (JsString::new(), LeafVal::Null),
+                        (JsString::new(), LeafVal::Null),
+                    ];
+                    let mut internable = true;
+                    for (k, v) in map {
+                        let node = self.from_value(v, rev);
+                        if internable {
+                            if k.as_bytes().len() <= MAX_INTERN_STR_BYTES
+                                && let Some(lv) = self.leaf_val(&node)
+                            {
+                                key_entries[count] = (k.clone(), lv);
+                            } else {
+                                internable = false;
+                            }
+                        }
+                        buf[count] = Some((k, node));
+                        count += 1;
+                    }
+                    if internable {
+                        let key = SmallObjectKey {
+                            len: count as u8,
+                            entries: key_entries,
+                        };
+                        if let Some(existing) = self.objects.get(&key) {
+                            return Node {
+                                rev,
+                                kind: NodeKind::Object(existing.clone()),
+                            };
+                        }
+                        let arc = Arc::new(
+                            buf[..count]
+                                .iter_mut()
+                                .map(|slot| slot.take().unwrap())
+                                .collect::<ObjectMap<Node>>(),
+                        );
+                        if self.objects.len() < MAX_INTERN_OBJECT_ENTRIES {
+                            self.kept_objects.insert(Arc::as_ptr(&arc) as usize);
+                            self.objects.insert(key, arc.clone());
+                        }
+                        NodeKind::Object(arc)
+                    } else {
+                        NodeKind::Object(Arc::new(
+                            buf[..count]
+                                .iter_mut()
+                                .map(|slot| slot.take().unwrap())
+                                .collect::<ObjectMap<Node>>(),
+                        ))
+                    }
+                } else {
+                    NodeKind::Object(Arc::new(
+                        map.into_iter()
+                            .map(|(k, v)| (k, self.from_value(v, rev)))
+                            .collect(),
+                    ))
+                }
+            }
+        };
+        Node { rev, kind }
+    }
+}
+
 impl Node {
     /// Apply detached-scope updates with the document's patch semantics.
     pub fn apply_patches(&mut self, patches: &[Patch], rev: u64) -> Result<(), PatchError> {
@@ -103,17 +382,25 @@ impl Node {
             Value::Bool(b) => NodeKind::Bool(b),
             Value::Number(n) => NodeKind::Number(n),
             Value::String(s) => NodeKind::String(s),
-            Value::Array(items) => NodeKind::Array(Arc::new(
-                items
-                    .into_iter()
-                    .map(|v| Node::from_value(v, rev))
-                    .collect(),
-            )),
-            Value::Object(map) => NodeKind::Object(Arc::new(
-                map.into_iter()
-                    .map(|(k, v)| (k, Node::from_value(v, rev)))
-                    .collect(),
-            )),
+            Value::Array(items) => NodeKind::Array(if items.is_empty() {
+                empty_array()
+            } else {
+                Arc::new(
+                    items
+                        .into_iter()
+                        .map(|v| Node::from_value(v, rev))
+                        .collect(),
+                )
+            }),
+            Value::Object(map) => NodeKind::Object(if map.is_empty() {
+                empty_object()
+            } else {
+                Arc::new(
+                    map.into_iter()
+                        .map(|(k, v)| (k, Node::from_value(v, rev)))
+                        .collect(),
+                )
+            }),
         };
         Node { rev, kind }
     }
@@ -122,7 +409,7 @@ impl Node {
     /// tree as `Node::from_value(parse_bytes(bytes)?, rev)` without building
     /// the intermediate `Value` (for a large document, its memory again).
     pub fn parse_bytes(bytes: &[u8], rev: u64) -> Result<Node, crate::json::ParseError> {
-        crate::json::parse_bytes_parallel(bytes, &mut NodeBuilder { rev })
+        crate::json::parse_bytes_parallel(bytes, &mut NodeBuilder::new(rev))
     }
 
     /// [`Node::parse_bytes`] with units parsed as the text arrived
@@ -135,7 +422,7 @@ impl Node {
     ) -> Result<Node, crate::json::ParseError> {
         crate::json::parse_bytes_parallel_prebuilt(
             bytes,
-            &mut NodeBuilder { rev },
+            &mut NodeBuilder::new(rev),
             prebuilt,
             complete,
         )
@@ -144,7 +431,7 @@ impl Node {
     /// One unit of a document's text (inside `depth` containers) at revision
     /// `rev`, as [`Node::parse_bytes`] builds it.
     pub fn parse_unit(text: &[u8], depth: usize, rev: u64) -> Option<Node> {
-        crate::json::parse_unit_with(text, depth, &mut NodeBuilder { rev })
+        crate::json::parse_unit_with(text, depth, &mut NodeBuilder::new(rev))
     }
 
     /// The revision at which this subtree last changed.
@@ -182,7 +469,7 @@ impl Node {
     /// Object member.
     pub fn get(&self, key: &str) -> Option<&Node> {
         match self.kind() {
-            NodeKind::Object(map) => map.get(key.as_bytes()),
+            NodeKind::Object(map) => map.get_bytes(key.as_bytes()),
             _ => None,
         }
     }
@@ -201,8 +488,10 @@ impl Node {
         let mut node = self;
         for part in path {
             node = match (node.kind(), part) {
-                (NodeKind::Object(map), PathPart::Key(key)) => map.get(key)?,
-                (NodeKind::Object(map), PathPart::Index(_)) => map.get(&part.property_key())?,
+                (NodeKind::Object(map), PathPart::Key(key)) => map.get_bytes(key.as_bytes())?,
+                (NodeKind::Object(map), PathPart::Index(_)) => {
+                    map.get_bytes(part.property_key().as_bytes())?
+                }
                 (NodeKind::Array(items), PathPart::Key(key)) => {
                     items.get(crate::json::array_index(key.as_str()?)? as usize)?
                 }
@@ -306,9 +595,25 @@ fn same_array(old: &[Node], new: &[Value]) -> bool {
 }
 
 /// Builds [`Node`]s while parsing (`Node::parse_bytes`).
-#[derive(Clone)]
 struct NodeBuilder {
     rev: u64,
+    interner: LeafInterner,
+}
+
+impl NodeBuilder {
+    fn new(rev: u64) -> Self {
+        Self {
+            rev,
+            interner: LeafInterner::default(),
+        }
+    }
+}
+
+impl Clone for NodeBuilder {
+    /// Each parallel worker starts with its own empty local interner.
+    fn clone(&self) -> Self {
+        Self::new(self.rev)
+    }
 }
 
 impl crate::json::TreeBuilder for NodeBuilder {
@@ -340,13 +645,13 @@ impl crate::json::TreeBuilder for NodeBuilder {
     fn array(&mut self, items: Vec<Node>) -> Node {
         Node {
             rev: self.rev,
-            kind: NodeKind::Array(Arc::new(items)),
+            kind: NodeKind::Array(self.interner.intern_array(items)),
         }
     }
     fn object(&mut self, members: &mut Vec<(JsString, Node)>, start: usize) -> Node {
         Node {
             rev: self.rev,
-            kind: NodeKind::Object(Arc::new(ObjectMap::from_members(members, start))),
+            kind: NodeKind::Object(self.interner.intern_object_members(members, start)),
         }
     }
 }
@@ -679,7 +984,7 @@ impl Document {
     pub fn new(root: Option<Value>, revision: u64) -> Document {
         Document {
             saving_app_version: None,
-            root: root.map(|v| Node::from_value(v, revision)),
+            root: root.map(|v| LeafInterner::default().from_value(v, revision)),
             revision,
             digest: OnceLock::new(),
             edition: next_edition(),
@@ -822,7 +1127,9 @@ impl Document {
             (Some(node), Some(value)) => {
                 node.reconcile(value, revision);
             }
-            (_, value) => document.root = value.map(|v| Node::from_value(v, revision)),
+            (_, value) => {
+                document.root = value.map(|v| LeafInterner::default().from_value(v, revision))
+            }
         }
         document
     }
@@ -887,7 +1194,7 @@ impl Document {
         let changed = match (self.root.as_mut(), root) {
             (Some(node), Some(value)) => node.reconcile(value, revision),
             (None, Some(value)) => {
-                self.root = Some(Node::from_value(value, revision));
+                self.root = Some(LeafInterner::default().from_value(value, revision));
                 true
             }
             (node, None) => {

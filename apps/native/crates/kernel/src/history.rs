@@ -35,7 +35,7 @@ use crate::commands::Origin;
 /// Most records kept (`MAX_ENTRIES`).
 pub const MAX_ENTRIES: usize = 1_000;
 /// Default byte budget (`DEFAULT_MAX_BYTES`).
-pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// An entry whose undo/redo runs in an extension realm (`history.external`).
 /// The closures live in the realm; the kernel holds only this handle.
@@ -179,6 +179,9 @@ fn needs_exact(value: &Value) -> bool {
 pub struct StoredOps(CompactJson);
 impl PartialEq for StoredOps {
     fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
         self.to_vec() == other.to_vec()
     }
 }

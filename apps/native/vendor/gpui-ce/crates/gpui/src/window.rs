@@ -1845,7 +1845,7 @@ impl Window {
                 // but calling it would hit the App borrow panic above, and this
                 // branch is unreachable there in practice: only Windows pumps
                 // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
+                if draw_in_progress() || cx.is_borrowed() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     // The idle platform may pause after this callback. Keep
@@ -1866,12 +1866,13 @@ impl Window {
                 // Throttle frame rate based on conditions:
                 // - Thermal pressure (Serious/Critical): cap to ~60fps
                 // - Inactive window (not focused): cap to ~30fps to save energy
-                let min_frame_interval = if request_frame_options.require_presentation
-                    || (!request_frame_options.force_render
-                        && next_frame_callbacks.borrow().is_empty())
-                {
+                let min_frame_interval = if request_frame_options.require_presentation {
                     None
-                } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
+                } else if !active.get()
+                    && (request_frame_options.force_render
+                        || !next_frame_callbacks.borrow().is_empty())
+                    && !input_rate_tracker.borrow_mut().is_high_rate()
+                {
                     inactive_frame_interval
                 } else if let Some(ThermalState::Critical | ThermalState::Serious) = thermal_state {
                     Some(Duration::from_micros(16667))
@@ -1921,12 +1922,11 @@ impl Window {
                     }
                 }
 
-                // Keep presenting if input was recently arriving at a high rate (>= 60fps).
-                // Once high-rate input is detected, we sustain presentation for 1 second
-                // to prevent display underclocking during active input.
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                // Present only when explicitly requested or dirty — do not force
+                // ~120 redundant full-window Metal GPU frames for 1 s after every
+                // cursor move/scroll when nothing changed.
+                let needs_present =
+                    request_frame_options.require_presentation || needs_present.get();
 
                 if invalidator.is_dirty() || force_render {
                     measure("frame duration", || {
@@ -1966,10 +1966,7 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty()
-                    || !next_frame_callbacks.borrow().is_empty()
-                    || input_rate_tracker.borrow_mut().is_high_rate()
-                {
+                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
                     invalidator.wake_platform();
                 }
             }
@@ -1977,18 +1974,42 @@ impl Window {
         invalidator.set_platform_waker(platform_window.frame_waker());
         platform_window.on_resize(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_moved(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_appearance_changed(Box::new({
@@ -2009,10 +2030,22 @@ impl Window {
         }));
         platform_window.on_button_layout_changed(Box::new({
             let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
-                    .log_err();
+                if cx.is_borrowed() {
+                    let mut cx = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
+                                .log_err();
+                        })
+                        .detach();
+                } else {
+                    handle
+                        .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
+                        .log_err();
+                }
             }
         }));
         platform_window.on_active_status_change(Box::new({
@@ -2502,7 +2535,12 @@ impl Window {
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
+    #[track_caller]
     pub fn refresh(&mut self) {
+        if crate::view::draw_trace_enabled() {
+            let loc = std::panic::Location::caller();
+            eprintln!("PM_REFRESH {}:{}", loc.file(), loc.line());
+        }
         if self.invalidator.not_drawing() {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
@@ -2842,7 +2880,12 @@ impl Window {
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
+    #[track_caller]
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+        if crate::view::draw_trace_enabled() {
+            let loc = std::panic::Location::caller();
+            eprintln!("PM_NEXT_FRAME {}:{}", loc.file(), loc.line());
+        }
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
@@ -2862,8 +2905,13 @@ impl Window {
     /// which automatically respects [`App::reduce_motion`]. When using this
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
+    #[track_caller]
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
+        if crate::view::draw_trace_enabled() {
+            let loc = std::panic::Location::caller();
+            eprintln!("PM_RAF {}:{} entity={:?}", loc.file(), loc.line(), entity);
+        }
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
@@ -9631,6 +9679,51 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn reentrant_frame_request_while_app_borrowed_preserves_callbacks_and_wakes(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform = cx.test_window(window.into());
+        platform.simulate_frame_request(RequestFrameOptions::default());
+
+        let ran = Rc::new(Cell::new(false));
+        cx.update_window(window.into(), {
+            let ran = ran.clone();
+            move |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    ran.set(true);
+                });
+            }
+        })
+        .unwrap();
+
+        // Simulate a synchronous platform callback (e.g. AppKit flushing a
+        // display link) arriving while AppCell is mutably borrowed outside draw.
+        cx.update(|_| {
+            let before = platform.frame_wake_count();
+            platform.simulate_frame_request(RequestFrameOptions {
+                force_render: true,
+                require_presentation: false,
+            });
+            assert!(
+                platform.frame_wake_count() > before,
+                "a frame request deferred while App is borrowed must re-arm the platform waker"
+            );
+            assert!(
+                !ran.get(),
+                "next-frame callback must wait until the outer App borrow ends"
+            );
+        });
+
+        // Once the outer App borrow ends, the preserved callback runs on the next tick.
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert!(
+            ran.get(),
+            "next-frame callback must not be dropped when a frame request is deferred"
+        );
     }
 
     /// A frame request that arrives while next-frame callbacks are pending

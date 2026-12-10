@@ -77,6 +77,17 @@ pub fn layer_type(layer: &Node) -> String {
     member_string(layer, "type").unwrap_or_default()
 }
 
+/// Zero-allocation borrow of a layer's `type` string when valid UTF-8.
+pub fn layer_type_str(layer: &Node) -> std::borrow::Cow<'_, str> {
+    match node::string(node::member(Some(layer), "type")) {
+        Some(s) => match s.as_str() {
+            Some(str_ref) => std::borrow::Cow::Borrowed(str_ref),
+            None => std::borrow::Cow::Owned(s.to_string_lossy()),
+        },
+        None => std::borrow::Cow::Borrowed(""),
+    }
+}
+
 /// The layer's id as a string (for reports).
 pub fn layer_id(layer: &Node) -> String {
     node::js_value_opt(node::member(Some(layer), "id"))

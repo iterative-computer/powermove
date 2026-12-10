@@ -347,11 +347,10 @@ pub(crate) fn seed(
     (same, resolved, legend)
 }
 
-const MAX_RETAINED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RETAINED_BYTES: u64 = 32 * 1024 * 1024;
 /// Transient retained budget while an export is actively running (released on
-/// `Renderer::end_export_reuse`), large enough for a 4K Float16 prefix + static
-/// group targets.
-const EXPORT_MAX_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
+/// `Renderer::end_export_reuse`).
+const EXPORT_MAX_RETAINED_BYTES: u64 = 64 * 1024 * 1024;
 
 struct GroupTarget {
     plan: Weak<CompPlan>,

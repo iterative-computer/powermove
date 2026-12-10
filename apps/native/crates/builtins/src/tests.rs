@@ -1980,7 +1980,7 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
             .native_command("viewer.chrome.drive", &args)
             .is_err()
     );
-    backend.native.facts["stage"] = json!([800., 600.]);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["stage"] = json!([800., 600.]);
     assert_ne!(
         backend.viewer_snapshot().unwrap()["model"]["ticket"],
         updated["model"]["ticket"]
@@ -1990,7 +1990,7 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
         backend.viewer_snapshot().unwrap()["model"]["quality"],
         "auto"
     );
-    backend.native.facts["effectiveQuality"] = json!(0.5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["effectiveQuality"] = json!(0.5);
     assert_eq!(
         backend.viewer_snapshot().unwrap()["model"]["effectiveQuality"],
         0.5
@@ -2011,9 +2011,9 @@ fn the_viewer_shows_transport_only_when_no_timeline_is_shown() {
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "viewer", false).unwrap();
     assert!(backend.viewer_snapshot().unwrap()["host"]["transport"].is_object());
-    backend.native.facts["timelineShown"] = json!(true);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["timelineShown"] = json!(true);
     assert!(backend.viewer_snapshot().unwrap()["host"]["transport"].is_null());
-    backend.native.facts["timelineShown"] = json!(false);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["timelineShown"] = json!(false);
     let shown = backend.viewer_snapshot().unwrap();
     assert!(shown["host"]["transport"]["timecode"].is_string());
 }
@@ -3118,7 +3118,7 @@ fn the_timeline_panel_hears_of_a_view_change_made_outside_it() {
         let mut ui = state.ui.get("view-film").cloned().unwrap_or_default();
         let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
         timeline.insert(key, value);
-        ui.timeline = pm_model::Value::Object(timeline);
+        ui.timeline = std::sync::Arc::new(pm_model::Value::Object(timeline));
         kernel
             .state_transaction(StateTransaction {
                 expected_revision: Some(state.revision),
@@ -3254,7 +3254,7 @@ fn viewer_publishes_for_tiny_panes_and_tiny_compositions() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "viewer", false).unwrap();
     for stage in [[20., 10.], [1., 1.], [814., 467.]] {
-        backend.native.facts["stage"] = json!(stage);
+        std::sync::Arc::make_mut(&mut backend.native.facts)["stage"] = json!(stage);
         backend.viewer_snapshot().unwrap();
     }
 }
@@ -5010,7 +5010,7 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":1,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false}});
+        "email":"person@example.com","rememberInstalls":false}}).into();
     // No session Aero can use: what a refused (401) session reads as.
     backend.native.agent_link.set_environment(
         pm_agents::launch::Environment {
@@ -5066,7 +5066,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":1,"signedIn":true,"identity":"@maker",
         "email":"person@example.com","rememberInstalls":false},
-        "provider":{"revision":1,"connected":true,"url":"http://a.invalid/v1","model":"m"}});
+        "provider":{"revision":1,"connected":true,"url":"http://a.invalid/v1","model":"m"}}).into();
     backend.native.agent_link.set_environment(
         pm_agents::launch::Environment {
             aero: Some(pm_agents::aero::Launcher(std::sync::Arc::new(|_, _, _| {
@@ -5134,7 +5134,7 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false}});
+        "email":"person@example.com","rememberInstalls":false}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let rows = publication["rows"].as_array().unwrap();
     let remember = rows.iter().find(|r| r["id"] == "account.remember").unwrap();
@@ -5168,7 +5168,7 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
         );
     }
     // A new account state is a new publication.
-    backend.native.facts["cloud"]["revision"] = json!(5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(5);
     assert_ne!(backend.settings_snapshot().unwrap()["revision"], revision);
     // A button pressed on the older publication still lands while the newest
     // offers that row the same action; a write or a changed action does not.
@@ -5215,7 +5215,7 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
         "extra":{"remaining":0,"usable":true,"paused":false},
         "extraPack":{"credits":1000,"priceCents":500,"maxQuantity":20},"waiting":null,"error":null});
     backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false,"billing":billing}});
+        "email":"person@example.com","rememberInstalls":false,"billing":billing}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let row = publication["rows"]
         .as_array()
@@ -5234,8 +5234,8 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
         [("command".to_owned(), json!({ "name": "cloudExtraUsage" }))]
     );
     // No pack offered (a failed payment, or extra usage not sold): refused.
-    backend.native.facts["cloud"]["billing"]["extraPack"] = Value::Null;
-    backend.native.facts["cloud"]["revision"] = json!(5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["billing"]["extraPack"] = Value::Null;
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(5);
     let publication = backend.settings_snapshot().unwrap();
     let press = json!({"revision":publication["revision"],
         "action":{"type":"row","id":"account.extra","action":"account.extra-usage"}});
@@ -5299,7 +5299,7 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             .is_err()
     );
     // View ▸ Skimming turned it back on: a new publication shows it.
-    backend.native.facts["skimming"] = json!(true);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(true);
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
@@ -5323,7 +5323,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     backend.native.facts = json!({
         "cloud":{"revision":1,"signedIn":true,"identity":"@maker","email":"a@example.com"},
         "provider":provider(1, "http://a.invalid/v1"),
-    });
+    }).into();
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
     assert!(
         backend.settings_snapshot().unwrap()["rows"]
@@ -5344,7 +5344,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         landed && !backend.native.platform.is_empty()
     };
     // An unrelated change (the same provider rechecked) keeps a stale press.
-    backend.native.facts["provider"] = provider(2, "http://a.invalid/v1");
+    std::sync::Arc::make_mut(&mut backend.native.facts)["provider"] = provider(2, "http://a.invalid/v1");
     assert!(press(
         &mut backend,
         &seen,
@@ -5353,7 +5353,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     ));
     // Provider B replaced A: Disconnect seen on A must not disconnect B.
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["provider"] = provider(3, "http://b.invalid/v1");
+    std::sync::Arc::make_mut(&mut backend.native.facts)["provider"] = provider(3, "http://b.invalid/v1");
     assert!(!press(
         &mut backend,
         &seen,
@@ -5363,7 +5363,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     // Another Powermove account signed in: Sign Out and Delete seen on the
     // first refuse; the same account, rechecked, still signs out.
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["cloud"] =
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"] =
         json!({"revision":2,"signedIn":true,"identity":"@other","email":"b@example.com"});
     assert!(!press(
         &mut backend,
@@ -5378,7 +5378,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         "account.delete"
     ));
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["cloud"]["revision"] = json!(3);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(3);
     assert!(press(
         &mut backend,
         &seen,
@@ -5393,7 +5393,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         "account.sign-in",
         "account.sign-out"
     ));
-    backend.native.facts["cloud"] = json!({"revision":4,"signedIn":false});
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"] = json!({"revision":4,"signedIn":false});
     assert!(press(
         &mut backend,
         &json!(0),
@@ -5415,7 +5415,7 @@ fn media_proxy_choices_have_controls_and_write_through_the_app() {
     backend.native.facts = json!({"mediaSettings":{"rows":[
         {"id":"media.create","label":"Create Proxies","detail":"","value":"ask",
          "options":[{"v":"ask","label":"When Asked"},{"v":"import","label":"On Import"}]}],
-        "location":"/synthetic","used":null,"folders":[]}});
+        "location":"/synthetic","used":null,"folders":[]}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let row = publication["rows"]
         .as_array()
@@ -5466,7 +5466,7 @@ fn media_and_playback_rows_show_without_a_project_and_follow_their_fact() {
              "section":"general","group":"Playback","control":"switch"}],
             "location":"/synthetic","used":null,"folders":[]}})
     };
-    backend.native.facts = fact(25);
+    backend.native.facts = fact(25).into();
     let publication = backend.settings_snapshot().unwrap();
     assert!(publication.get("project").is_none());
     let rows = publication["rows"].as_array().unwrap();
@@ -5491,8 +5491,8 @@ fn media_and_playback_rows_show_without_a_project_and_follow_their_fact() {
         (&json!("general"), &json!("Playback"), &json!("switch"))
     );
     let before = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts = fact(10);
-    backend.native.facts["mediaSettings"]["used"] =
+    backend.native.facts = fact(10).into();
+    std::sync::Arc::make_mut(&mut backend.native.facts)["mediaSettings"]["used"] =
         json!({"proxies":"1 GB","optimized":"256 MB","renders":"0 bytes"});
     let after = backend.settings_snapshot().unwrap();
     assert_ne!(after["revision"], before);
@@ -5525,11 +5525,11 @@ fn storage_rows_show_without_a_project_and_a_new_measurement_republishes() {
              "label":"Backups","control":"action","action":"storage.delete.backups",
              "actionLabel":"Delete…","value":"9.3 GB"}]}})
     };
-    backend.native.facts = fact("Calculating…");
+    backend.native.facts = fact("Calculating…").into();
     let before = backend.settings_snapshot().unwrap();
     let rows = before["rows"].as_array().unwrap();
     assert!(rows.iter().any(|r| r["id"] == "storage.original.backups"));
-    backend.native.facts = fact("1.2 GB");
+    backend.native.facts = fact("1.2 GB").into();
     let after = backend.settings_snapshot().unwrap();
     assert_ne!(after["revision"], before["revision"]);
     // A removal is a destructive row action: it reaches the app as itself.
@@ -6232,7 +6232,7 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
         "presets":[{"v":"after-effects","label":"After Effects"},{"v":"premiere-pro","label":"Premiere Pro"}],
         "rows":[{"id":"rippleTrimIn","menu":"Layer","label":"Ripple Trim In Point to Playhead",
             "keys":["⌥⇧["],"chords":["alt+shift+["],"changed":false,"fixed":false,"recording":false}],
-        "conflicts":[]}});
+        "conflicts":[]}}).into();
     let publication = backend.settings_snapshot().unwrap();
     assert_eq!(publication["shortcuts"]["rows"][0]["id"], "rippleTrimIn");
     let row = |id: &str| {

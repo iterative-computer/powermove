@@ -50,7 +50,9 @@ use crate::keyframes::TemporalTrack;
 /// What a layer's channel answers without its nodes.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
-    /// `L.p[key]` is falsy: `0`.
+    /// `L.p[key]` is null or undefined (`0` in `ev`, `fallback` in `value3d`).
+    Nullish,
+    /// `L.p[key]` is non-nullish falsy (`false`/`0`/`""`): `0`.
     Zero,
     /// No `expr`, no keyframes: `prop.v` (`undefined` when the channel is
     /// not an object).
@@ -101,6 +103,8 @@ pub(crate) struct ChannelMemo {
     /// What `evP` finds for a property node inside `layer` (e.g. a path's
     /// animated `trimOffset` or `rotation`), by `(layer, prop)` node address.
     prop_tracks: HashMap<(usize, usize), Found, crate::scope::BuildAddressHasher>,
+    /// Indices of `Role3d::Camera` layers per composition `layers` slice address.
+    cameras: HashMap<usize, Box<[usize]>, crate::scope::BuildAddressHasher>,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
 }
@@ -120,11 +124,26 @@ fn path_key(layer: &Node) -> Option<((usize, u64), &Node)> {
     Some(((Arc::as_ptr(fields) as usize, content.rev()), content))
 }
 
-/// FNV-1a over the key's bytes.
+/// Fast inline hash over the key's bytes (single-word fast path for `len <= 8`).
+#[inline]
 fn key_hash(key: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in key {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    let len = key.len();
+    if len <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..len].copy_from_slice(key);
+        return (u64::from_le_bytes(buf) ^ ((len as u64) << 56)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (len as u64);
+    let mut chunks = key.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..rem.len()].copy_from_slice(rem);
+        h = (h ^ u64::from_le_bytes(buf)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     h
 }
@@ -142,6 +161,7 @@ impl ChannelMemo {
             self.locals.clear();
             self.path_vertices.clear();
             self.prop_tracks.clear();
+            self.cameras.clear();
             self.edition = Some(edition);
             // The first plan at an edition only notes it (see above).
             self.open = None;
@@ -159,19 +179,52 @@ impl ChannelMemo {
         self.open.is_some()
     }
 
-    /// Forgets every entry.
+    /// Forgets every entry and releases backing map capacity on idle.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.keys.clear();
+        self.keys.shrink_to_fit();
         self.ancestors.clear();
+        self.ancestors.shrink_to_fit();
         self.locals.clear();
+        self.locals.shrink_to_fit();
         self.paths.clear();
+        self.paths.shrink_to_fit();
         self.path_order.clear();
+        self.path_order.shrink_to_fit();
         self.path_vertices_kept = 0;
         self.path_document = None;
         self.path_vertices.clear();
+        self.path_vertices.shrink_to_fit();
         self.prop_tracks.clear();
+        self.prop_tracks.shrink_to_fit();
+        self.cameras.clear();
+        self.cameras.shrink_to_fit();
         self.edition = None;
+    }
+
+    /// Cached indices of `Role3d::Camera` layers for `cx`, computed once per
+    /// composition per document edition so `active_camera_3d` / `active_camera_dof`
+    /// never scan thousands of layers on every frame.
+    pub(crate) fn camera_indices(&mut self, cx: &crate::Comp<'_>) -> Option<&[usize]> {
+        if self.open != Some((address(cx.root()), cx.revision())) {
+            return None;
+        }
+        let layers = cx.layers();
+        let key = layers.as_ptr() as usize;
+        let entry = self.cameras.entry(key).or_insert_with(|| {
+            layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, layer)| {
+                    (crate::parenting::Role3d::of(layer) == Some(crate::parenting::Role3d::Camera))
+                        .then_some(i)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        Some(entry)
     }
 
     /// The entry of `layer`'s channel `key`, when the memo is open and the
@@ -415,7 +468,7 @@ impl ChannelMemo {
         let keys = &self.keys;
         matches!(
             self.entries.get(&(address(layer), key_hash(key))),
-            Some((at, len, Found::Zero | Found::Static(_)))
+            Some((at, len, Found::Nullish | Found::Zero | Found::Static(_)))
                 if keys.get(*at as usize..(*at + *len) as usize) == Some(key)
         )
     }

@@ -513,7 +513,7 @@ impl DocumentSource {
                 .iter()
                 .map(|(_, m)| m.pixels.len() * std::mem::size_of::<Vec3>())
                 .sum::<usize>()
-                > 96 * 1024 * 1024
+                > 32 * 1024 * 1024
         {
             cache.remove(0);
         }

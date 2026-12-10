@@ -18,8 +18,12 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) struct BindCache {
     textures: HashMap<wgpu::TextureView, (wgpu::BindGroup, u64)>,
-    quads: HashMap<(wgpu::Buffer, u64), (wgpu::BindGroup, u64)>,
+    quads: HashMap<wgpu::Buffer, Vec<(u64, wgpu::BindGroup, u64)>>,
+    fills: HashMap<wgpu::Buffer, Vec<(u64, wgpu::BindGroup, u64)>>,
     resamples: HashMap<(wgpu::TextureView, wgpu::TextureView), (wgpu::BindGroup, u64)>,
+    /// Last source view paired with each recycled mip-tail texture, to avoid
+    /// scanning `resamples` on steady-state draws where the pairing is unchanged.
+    tail_sources: HashMap<wgpu::Texture, wgpu::TextureView>,
     /// Compatibility rasters' textures on this renderer's device, kept while
     /// frames draw them ([`crate::compat::Uploads`]).
     pub compat: crate::compat::Uploads,
@@ -37,10 +41,12 @@ impl Default for BindCache {
         Self {
             textures: HashMap::new(),
             quads: HashMap::new(),
+            fills: HashMap::new(),
             resamples: HashMap::new(),
+            tail_sources: HashMap::new(),
             compat: Default::default(),
             frame: 0,
-            budget: 32 << 20,
+            budget: 16 << 20,
             retained: Some(0),
         }
     }
@@ -58,8 +64,24 @@ impl BindCache {
         let frame = self.frame;
         let before = self.len();
         self.textures.retain(|_, (_, used)| *used == frame);
-        self.quads.retain(|_, (_, used)| *used == frame);
+        self.quads.retain(|_, entries| {
+            entries.retain(|(_, _, used)| *used == frame);
+            !entries.is_empty()
+        });
+        self.fills.retain(|_, entries| {
+            entries.retain(|(_, _, used)| *used == frame);
+            !entries.is_empty()
+        });
+        let resamples_before = self.resamples.len();
         self.resamples.retain(|_, (_, used)| *used == frame);
+        if self.resamples.len() != resamples_before {
+            self.tail_sources.clear();
+            for (src, tail) in self.resamples.keys() {
+                if tail != src {
+                    self.tail_sources.insert(tail.texture().clone(), src.clone());
+                }
+            }
+        }
         if self.len() != before {
             self.retained = None;
         }
@@ -90,19 +112,27 @@ impl BindCache {
         }
         self.resamples
             .retain(|(image, intermediate), _| !views.contains(image) && !views.contains(intermediate));
+        self.tail_sources.clear();
+        for (src, tail) in self.resamples.keys() {
+            if tail != src {
+                self.tail_sources.insert(tail.texture().clone(), src.clone());
+            }
+        }
         self.retained = None;
     }
 
     fn clear_bindings(&mut self) {
         self.textures.clear();
         self.quads.clear();
+        self.fills.clear();
         self.resamples.clear();
+        self.tail_sources.clear();
         self.retained = Some(0);
     }
 
     /// Groups held, in every map.
     fn len(&self) -> usize {
-        self.textures.len() + self.quads.len() + self.resamples.len()
+        self.textures.len() + self.quads.len() + self.fills.len() + self.resamples.len()
     }
 
     pub fn set_budget(&mut self, bytes: u64) {
@@ -141,7 +171,7 @@ impl BindCache {
             .chain(self.resamples.keys().flat_map(|(a, b)| [a, b]))
             .map(wgpu::TextureView::texture)
             .collect();
-        let buffers: HashSet<_> = self.quads.keys().map(|(buffer, _)| buffer).collect();
+        let buffers: HashSet<_> = self.quads.keys().chain(self.fills.keys()).collect();
         textures
             .into_iter()
             .map(|texture| {
@@ -174,33 +204,30 @@ impl BindCache {
         sampler: &wgpu::Sampler,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        pm_perf::cache(
-            pm_perf::Counter::BindCacheHits,
-            pm_perf::Counter::BindCacheMisses,
-            self.textures.contains_key(view),
-        );
         let frame = self.frame;
-        let retained = &mut self.retained;
-        let entry = self.textures.entry(view.clone()).or_insert_with(|| {
-            *retained = None;
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("pm texture"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
-            });
-            (group, frame)
+        if let Some((group, used)) = self.textures.get_mut(view) {
+            pm_perf::bump(pm_perf::Counter::BindCacheHits);
+            *used = frame;
+            return group.clone();
+        }
+        pm_perf::bump(pm_perf::Counter::BindCacheMisses);
+        self.retained = None;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pm texture"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
         });
-        entry.1 = frame;
-        entry.0.clone()
+        self.textures.insert(view.clone(), (group.clone(), frame));
+        group
     }
 
     /// The quads' group (`binding 0`: `size` bytes of `buffer` at a dynamic
@@ -212,33 +239,73 @@ impl BindCache {
         buffer: &wgpu::Buffer,
         size: u64,
     ) -> wgpu::BindGroup {
-        let key = (buffer.clone(), size);
-        pm_perf::cache(
-            pm_perf::Counter::BindCacheHits,
-            pm_perf::Counter::BindCacheMisses,
-            self.quads.contains_key(&key),
-        );
         let frame = self.frame;
-        let retained = &mut self.retained;
-        let entry = self.quads.entry(key).or_insert_with(|| {
-            *retained = None;
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("pm quads"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(size),
-                    }),
-                }],
-            });
-            (group, frame)
+        if let Some(entries) = self.quads.get_mut(buffer)
+            && let Some((_, group, used)) = entries.iter_mut().find(|(s, _, _)| *s == size)
+        {
+            pm_perf::bump(pm_perf::Counter::BindCacheHits);
+            *used = frame;
+            return group.clone();
+        }
+        pm_perf::bump(pm_perf::Counter::BindCacheMisses);
+        self.retained = None;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pm quads"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size),
+                }),
+            }],
         });
-        entry.1 = frame;
-        entry.0.clone()
+        self.quads
+            .entry(buffer.clone())
+            .or_default()
+            .push((size, group.clone(), frame));
+        group
     }
+
+    /// The gradient background fill group (`binding 2`: `size` bytes of
+    /// `buffer` at a dynamic offset) of `layout`.
+    pub fn fill(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+        size: u64,
+    ) -> wgpu::BindGroup {
+        let frame = self.frame;
+        if let Some(entries) = self.fills.get_mut(buffer)
+            && let Some((_, group, used)) = entries.iter_mut().find(|(s, _, _)| *s == size)
+        {
+            pm_perf::bump(pm_perf::Counter::BindCacheHits);
+            *used = frame;
+            return group.clone();
+        }
+        pm_perf::bump(pm_perf::Counter::BindCacheMisses);
+        self.retained = None;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pm fill"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size),
+                }),
+            }],
+        });
+        self.fills
+            .entry(buffer.clone())
+            .or_default()
+            .push((size, group.clone(), frame));
+        group
+    }
+
     pub fn resample(
         &mut self,
         device: &wgpu::Device,
@@ -251,41 +318,51 @@ impl BindCache {
         // hold the former source view; the pyramid pool only reassigns a
         // tail after the previous encoder has been submitted.
         if tail != view {
-            let before = self.resamples.len();
-            self.resamples.retain(|(old_source, old_tail), _| {
-                old_tail.texture() != tail.texture() || old_source == view
-            });
-            if self.resamples.len() != before {
-                self.retained = None;
+            let tail_tex = tail.texture();
+            let changed = match self.tail_sources.get(tail_tex) {
+                Some(prev) => prev != view,
+                None => false,
+            };
+            if changed {
+                let before = self.resamples.len();
+                self.resamples.retain(|(old_source, old_tail), _| {
+                    old_tail.texture() != tail_tex || old_source == view
+                });
+                if self.resamples.len() != before {
+                    self.retained = None;
+                }
+                self.tail_sources.insert(tail_tex.clone(), view.clone());
+            } else if !self.tail_sources.contains_key(tail_tex) {
+                self.tail_sources.insert(tail_tex.clone(), view.clone());
             }
         }
         let key = (view.clone(), tail.clone());
         let frame = self.frame;
-        let retained = &mut self.retained;
-        let entry = self.resamples.entry(key).or_insert_with(|| {
-            *retained = None;
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("pm sampled source"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(tail),
-                    },
-                ],
-            });
-            (group, frame)
+        if let Some((group, used)) = self.resamples.get_mut(&key) {
+            *used = frame;
+            return group.clone();
+        }
+        self.retained = None;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pm sampled source"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(tail),
+                },
+            ],
         });
-        entry.1 = frame;
-        entry.0.clone()
+        self.resamples.insert(key, (group.clone(), frame));
+        group
     }
 }
 

@@ -3,9 +3,46 @@
 //! trace (`PM_NATIVE_MAIN_TRACE`). A beat is one relaxed atomic store; a
 //! sample suspends the main thread for one frame-pointer walk (no allocation
 //! while it is suspended).
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
+
+static ACTIVE_GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+fn active_gate() -> &'static (Mutex<bool>, Condvar) {
+    ACTIVE_GATE.get_or_init(|| (Mutex::new(true), Condvar::new()))
+}
+
+/// Suspends background hang/queue beat polling while the app is inactive so
+/// macOS App Nap can engage with zero wakeups.
+pub fn set_active(active: bool) {
+    let (lock, cvar) = active_gate();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = active;
+    if active {
+        beat();
+        QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
+        cvar.notify_all();
+    }
+}
+
+/// Blocks until the app is active, then waits `interval` (waking early only on
+/// state change). Returns `true` if the thread slept through an inactive pause.
+pub fn wait_while_active(interval: std::time::Duration) -> bool {
+    let (lock, cvar) = active_gate();
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut was_inactive = false;
+    while !*active {
+        was_inactive = true;
+        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(active);
+    if was_inactive {
+        return true;
+    }
+    std::thread::sleep(interval);
+    false
+}
 
 pub const DEPTH: usize = 48;
 
@@ -76,7 +113,7 @@ fn post_queue_beats() {
         QUEUE_POSTED.store(false, Ordering::Relaxed);
     }
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        crate::main_thread::wait_while_active(std::time::Duration::from_millis(500));
         // One post at a time: a hung main thread never gathers a backlog.
         if !QUEUE_POSTED.swap(true, Ordering::Relaxed) {
             // SAFETY: libdispatch's main queue lives for the process; the

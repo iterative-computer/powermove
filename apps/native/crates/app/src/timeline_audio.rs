@@ -52,6 +52,14 @@ pub(super) struct AudioState {
     pub(super) query_builds: std::cell::Cell<usize>,
     ops: Vec<Op>,
     meters: [Meter; 2],
+    /// Position of the audio meter panel in timeline-local coordinates when
+    /// the layer column is wide enough to show it.
+    meter_rect: Option<Rect>,
+    /// True when `playback.rs` drives the live meter through a CALayer overlay
+    /// (S3: zero GPUI repaints during playback).
+    native_meter: bool,
+    /// Bumped when the user clicks the clip latch so the CALayer meter clears too.
+    meter_reset_gen: u64,
     // Font size and measured text width of the clock in the same header.
     clock_width: Option<(f32, f32)>,
     sampled: Option<Instant>,
@@ -330,7 +338,7 @@ impl TimelineSurface {
                             .unwrap_or(fallback)
                     };
                 let gain_channel = layer
-                    .channels
+                    .channels()
                     .iter()
                     .find(|channel| channel.path == gain_path);
                 let animated_gain = gain_channel.is_some_and(|channel| {
@@ -641,43 +649,21 @@ impl TimelineSurface {
             op.opacity = 0.72;
         }
     }
+    /// Position of the audio meter panel in timeline-local points, if visible.
+    pub fn audio_meter_rect(&self) -> Option<Rect> {
+        self.audio.meter_rect
+    }
+    /// Monotonic counter incremented when the user clicks the clip-latch reset.
+    pub fn audio_meter_reset_gen(&self) -> u64 {
+        self.audio.meter_reset_gen
+    }
+    /// Enables the CoreAnimation audio meter overlay driven by `playback.rs`
+    /// so live audio levels never force 30 Hz GPUI full-window repaints.
+    pub fn set_native_audio_meter(&mut self, on: bool) {
+        self.audio.native_meter = on;
+    }
     fn audio_frame(&mut self, frame: &mut AudioFrame, cx: &mut Context<Self>) {
         self.audio.painted = Some(Instant::now());
-        if !self.audio.running {
-            self.audio.running = true;
-            cx.spawn(async move |this, cx| {
-                let mut active = true;
-                loop {
-                    let wait = if active {
-                        Duration::from_millis(33)
-                    } else {
-                        Duration::from_millis(120)
-                    };
-                    cx.background_executor().timer(wait).await;
-                    let next = this
-                        .update(cx, |s, cx| {
-                            let live = s.audio.tap.changed(s.delegate.audio_peaks(cx))
-                                || s.audio.drag.is_some()
-                                || s.audio
-                                    .meters
-                                    .iter()
-                                    .any(|m| m.peak_db > -60. || m.hold_db > -60.);
-                            // Keep live/hold ballistics at 30 Hz, but never
-                            // repaint an idle silent timeline on a heartbeat.
-                            if live {
-                                cx.notify();
-                            }
-                            live
-                        })
-                        .ok();
-                    match next {
-                        Some(live) => active = live,
-                        None => break,
-                    }
-                }
-            })
-            .detach();
-        }
         let now = Instant::now();
         let dt = self
             .audio
@@ -724,8 +710,10 @@ impl TimelineSurface {
         } else {
             frame.viewport.layer_column - 120.
         };
-        if x - 4. >= f64::from(minimum_meter_left) {
+        let meter_visible = x - 4. >= f64::from(minimum_meter_left);
+        if meter_visible {
             let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
+            self.audio.meter_rect = Some(Rect::new(x - 4., top - 3., 92., 14.));
             frame.ops.push(op(
                 "audio-meter-panel".into(),
                 Rect::new(x - 4., top - 3., 92., 14.),
@@ -761,6 +749,57 @@ impl TimelineSurface {
                     if meter.clipped { 0xdf625c } else { 0x454545 },
                 ));
             }
+        } else {
+            self.audio.meter_rect = None;
+        }
+        // Only run the GPUI meter repaint fallback when no native CALayer meter
+        // overlay is attached, the meter actually fits on screen, and there is
+        // live signal or decay to animate; exit when idle so no background timer
+        // keeps waking the CPU.
+        if !self.audio.native_meter
+            && meter_visible
+            && !self.audio.running
+            && (peaks.is_some_and(|p| p[0].abs() > 0. || p[1].abs() > 0.)
+                || self
+                    .audio
+                    .meters
+                    .iter()
+                    .any(|m| m.peak_db > -60. || m.hold_db > -60.))
+        {
+            self.audio.running = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |s, cx| {
+                            if s.audio.native_meter || s.audio.meter_rect.is_none() {
+                                s.audio.running = false;
+                                return false;
+                            }
+                            let incoming = s.delegate.audio_peaks(cx);
+                            let signal = incoming.is_some_and(|(p, _, _)| p[0].abs() > 0. || p[1].abs() > 0.);
+                            let live = (signal && s.audio.tap.changed(incoming))
+                                || s.audio.drag.is_some()
+                                || s.audio
+                                    .meters
+                                    .iter()
+                                    .any(|m| m.peak_db > -60. || m.hold_db > -60.);
+                            if live {
+                                cx.notify();
+                            } else {
+                                s.audio.running = false;
+                            }
+                            live
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         if let Some(d) = &self.audio.drag {
             let db = 20. * d.value.max(0.000001).log10();
@@ -827,6 +866,7 @@ impl TimelineSurface {
             for m in &mut self.audio.meters {
                 m.clear_clip();
             }
+            self.audio.meter_reset_gen = self.audio.meter_reset_gen.wrapping_add(1);
             cx.notify();
             return true;
         }

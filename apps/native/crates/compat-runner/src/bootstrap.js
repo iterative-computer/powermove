@@ -502,6 +502,10 @@ globalThis.__compat = {
     const value = (v) => (v && typeof v === "object" && "v" in v ? v.v : v);
     /** The faces the project's text layers use, as the engine resolves them. */
     this.projectFonts = () => {
+      if (this.realm.mirror?.isLazy) {
+        return requestFaces(call("fonts.project") ?? []);
+      }
+      const project = this.realm.PM.proj;
       const faces = [];
       const scan = (layers) => {
         for (const layer of layers ?? []) {
@@ -511,7 +515,6 @@ globalThis.__compat = {
           faces.push({ family, weight, italic: !!value(layer.d?.italic) });
         }
       };
-      const project = this.realm.PM.proj;
       scan(project?.layers);
       for (const comp of Object.values(project?.comps ?? {})) scan(comp?.layers);
       return requestFaces(faces);
@@ -819,6 +822,8 @@ globalThis.__compat = {
       installLegacy: PowermoveCompat.installLegacyRuntime,
       runtimeModules: PowermoveCompat.runtimeModules,
       capabilities,
+      hydrateComps: () => call("kernel.hydrateComps"),
+      hydrateLayer: (id) => call("kernel.hydrateLayer", { id }),
     });
     if (this.dom)
       this.panels = new PowermoveCompat.CompatPanels(

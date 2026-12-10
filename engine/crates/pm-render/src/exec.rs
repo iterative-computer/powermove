@@ -173,7 +173,11 @@ impl UniformPool {
             .iter()
             .position(|chunk| chunk.used + size <= chunk.buffer.size());
         let index = at.unwrap_or_else(|| {
-            let capacity = size.next_power_of_two().max(UNIFORM_STRIDE);
+            // Allocate at least 64 KiB per chunk (256 passes at 256 B stride)
+            // instead of 256 B per chunk, avoiding dozens of separate
+            // `queue.write_buffer` Metal staging buffers on every frame.
+            const UNIFORM_CHUNK_MIN: u64 = 64 * 1024;
+            let capacity = size.next_power_of_two().max(UNIFORM_CHUNK_MIN);
             self.chunks.push(UniformChunk {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("pm quads"),
@@ -315,7 +319,13 @@ pub(crate) fn comp_twins(plan: &CompPlan) -> Vec<(usize, usize)> {
     walk(plan, &mut comps);
     let mut twins = Vec::new();
     for (j, later) in comps.iter().enumerate() {
-        if let Some(first) = comps[..j].iter().find(|first| ***first == **later) {
+        if let Some(first) = comps[..j].iter().find(|first| {
+            first.width == later.width
+                && first.height == later.height
+                && first.draws.len() == later.draws.len()
+                && first.composition == later.composition
+                && ***first == **later
+        }) {
             twins.push((plan_address(later), plan_address(first)));
         }
     }
@@ -425,23 +435,9 @@ impl Exec<'_> {
     }
 
     /// Resolves the sources of `draws` (of `plan`), recording any passes
-    /// they need. Their targets are given back after the frame.
-    pub(crate) fn resolve_draws(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &CompPlan,
-        draws: &[Draw],
-        region: Option<Region>,
-    ) -> Vec<Resolved> {
-        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region);
-        self.taken.extend(owned);
-        resolved
-    }
-
-    /// [`Self::resolve_draws`], and the group passes it rendered that only
-    /// the pass drawing `resolved` reads: the caller gives them back
-    /// (`release`) once that pass is recorded. Empty without
-    /// [`Exec::recycle`].
+    /// they need, and returns the group passes it rendered that only the pass
+    /// drawing `resolved` reads: the caller gives them back (`release`) once
+    /// that pass is recorded. Empty without [`Exec::recycle`].
     pub(crate) fn resolve_draws_owned(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1269,9 +1265,9 @@ impl Exec<'_> {
                 Some(index)
             })
             .collect();
-        // Uniforms: one slot per draw plus the background quad.
+        // Uniforms: one slot per draw plus the background quad, written
+        // directly into the uniform pool without an intermediate heap copy.
         let slots = resolved.len() + 1;
-        let mut data = vec![0u8; slots * UNIFORM_STRIDE as usize];
         // A region's origin in the full frame's GL rows (`region_viewport`):
         // solids compute coverage from full-frame pixel positions.
         let region_origin = region.map_or([0.0, 0.0], |g| [g.x as f32, (fh - g.y - th) as f32]);
@@ -1287,59 +1283,70 @@ impl Exec<'_> {
             [0.0, 0.0, 1.0, 1.0],
             [0.0; 4],
         );
-        data[..size_of::<QuadUniform>()].copy_from_slice(bytes_of(&background));
-        for (i, r) in resolved.iter().enumerate() {
-            let decode = r.encoded && self.working == WorkingEncoding::LinearLight;
-            let color = r.solid.unwrap_or([
-                r.alpha,
-                if r.from_fbo { 1.0 } else { 0.0 },
-                if decode { 1.0 } else { 0.0 },
-                0.0,
-            ]);
-            let mut u = quad(r.matrix, r.uv, color);
-            u.m = r.uniform_matrix();
-            if let Some(bounds) = r.sample_bounds {
-                u.scene = bounds;
-            }
-            if let Some((exposure, background, weighted)) = r.scene {
-                u.color[2] = if self.working == WorkingEncoding::LinearLight {
-                    2.0
-                } else {
-                    3.0
-                };
-                u.color[3] = f32::from(background.is_some()) + 2.0 * f32::from(weighted);
-                let bg = background.unwrap_or([0.0; 3]);
-                u.scene = [bg[0], bg[1], bg[2], exposure];
-            }
-            let at = (i + 1) * UNIFORM_STRIDE as usize;
-            if let Some(sample) = &level2[i] {
-                let raw = bytes_of(&sample_uniforms[*sample]);
-                data[at..at + raw.len()].copy_from_slice(raw);
-            } else {
-                data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
-            }
-        }
-        let (buffer, base) = self.effects.uniforms.put(self.device, &data);
+        let working = self.working;
+        let (buffer, base) = self.effects.uniforms.put_with(
+            self.device,
+            (slots as u64) * UNIFORM_STRIDE,
+            |data| {
+                data[..size_of::<QuadUniform>()].copy_from_slice(bytes_of(&background));
+                for (i, r) in resolved.iter().enumerate() {
+                    let at = (i + 1) * UNIFORM_STRIDE as usize;
+                    if let Some(sample) = &level2[i] {
+                        let raw = bytes_of(&sample_uniforms[*sample]);
+                        data[at..at + raw.len()].copy_from_slice(raw);
+                    } else {
+                        let decode = r.encoded && working == WorkingEncoding::LinearLight;
+                        let color = r.solid.unwrap_or([
+                            r.alpha,
+                            if r.from_fbo { 1.0 } else { 0.0 },
+                            if decode { 1.0 } else { 0.0 },
+                            0.0,
+                        ]);
+                        let mut u = quad(r.matrix, r.uv, color);
+                        u.m = r.uniform_matrix();
+                        if let Some(bounds) = r.sample_bounds {
+                            u.scene = bounds;
+                        }
+                        if let Some((exposure, background, weighted)) = r.scene {
+                            u.color[2] = if working == WorkingEncoding::LinearLight {
+                                2.0
+                            } else {
+                                3.0
+                            };
+                            u.color[3] =
+                                f32::from(background.is_some()) + 2.0 * f32::from(weighted);
+                            let bg = background.unwrap_or([0.0; 3]);
+                            u.scene = [bg[0], bg[1], bg[2], exposure];
+                        }
+                        data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
+                    }
+                }
+            },
+        );
         let base = base as u32;
         let quad_bind = self
             .pipelines
             .resample
             .bind_uniform(self.device, self.binds, &buffer);
-        let mut transient_binds = crate::binds::BindCache::default();
-        let sample_binds: Vec<Option<wgpu::BindGroup>> = resolved
-            .iter()
-            .zip(&level2)
-            .map(|(r, u)| {
-                u.as_ref().and(r.pyramid.as_ref()).map(|p| {
-                    let cache = if r.transient_source {
-                        &mut transient_binds
-                    } else {
-                        &mut *self.binds
-                    };
-                    self.pipelines.resample.bind(self.device, cache, p)
+        let mut transient_binds: Option<crate::binds::BindCache> = None;
+        let sample_binds: Vec<Option<wgpu::BindGroup>> = if sample_uniforms.is_empty() {
+            Vec::new()
+        } else {
+            resolved
+                .iter()
+                .zip(&level2)
+                .map(|(r, u)| {
+                    u.as_ref().and(r.pyramid.as_ref()).map(|p| {
+                        let cache = if r.transient_source {
+                            transient_binds.get_or_insert_with(Default::default)
+                        } else {
+                            &mut *self.binds
+                        };
+                        self.pipelines.resample.bind(self.device, cache, p)
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let fill_bind = match &plan.background {
             Background::Gradient(g) if clear => {
                 let mut u = FillUniform::default();
@@ -1378,21 +1385,18 @@ impl Exec<'_> {
                     0.0,
                     0.0,
                 ];
-                let b = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("pm fill"),
-                    size: size_of::<FillUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.queue.write_buffer(&b, 0, bytes_of(&u));
-                Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("pm fill"),
-                    layout: &self.pipelines.fill_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: b.as_entire_binding(),
-                    }],
-                }))
+                let (fill_buf, fill_base) = self.effects.uniforms.put_with(
+                    self.device,
+                    size_of::<FillUniform>() as u64,
+                    |dst| dst.copy_from_slice(bytes_of(&u)),
+                );
+                let bind = self.binds.fill(
+                    self.device,
+                    &self.pipelines.fill_layout,
+                    &fill_buf,
+                    size_of::<FillUniform>() as u64,
+                );
+                Some((bind, fill_base as u32))
             }
             _ => None,
         };
@@ -1401,7 +1405,7 @@ impl Exec<'_> {
             .map(|r| {
                 r.view.as_ref().filter(|_| r.level2.is_none()).map(|view| {
                     let cache = if r.transient_source {
-                        &mut transient_binds
+                        transient_binds.get_or_insert_with(Default::default)
                     } else {
                         &mut *self.binds
                     };
@@ -1448,10 +1452,10 @@ impl Exec<'_> {
             multiview_mask: None,
         });
         region_viewport(&mut pass, region, fw, fh, th);
-        if let Some(fill) = fill_bind.as_ref() {
+        if let Some((fill, fill_offset)) = fill_bind.as_ref() {
             pass.set_pipeline(self.pipelines.background(format));
             pass.set_bind_group(0, &quad_bind, &[base]);
-            pass.set_bind_group(1, fill, &[]);
+            pass.set_bind_group(1, fill, &[*fill_offset]);
             pass.draw(0..4, 0..1);
         }
         // Consecutive draws of one kind keep their pipeline, and a repeated
@@ -1462,7 +1466,7 @@ impl Exec<'_> {
             if r.level2.is_some() && r.solid.is_none() {
                 // Level 2: the resampler, or nothing when no part of the
                 // content is in front of the camera and in the frame.
-                if let Some(bind) = &sample_binds[i] {
+                if let Some(Some(bind)) = sample_binds.get(i) {
                     bound.pipeline(&mut pass, self.pipelines.resample.pipeline(format, blend));
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     bound.source(&mut pass, bind);
@@ -1508,62 +1512,54 @@ impl Exec<'_> {
         target: &Target,
     ) {
         let th = target.height();
-        let mut data = vec![0u8; resolved.len().max(1) * UNIFORM_STRIDE as usize];
-        for (i, r) in resolved.iter().enumerate() {
-            let id = i as u32;
-            let alpha = r.solid.map_or(r.alpha, |c| c[3]);
-            let u = QuadUniform {
-                m: r.uniform_matrix(),
-                res: [full.0 as f32, full.1 as f32, 0.0, 0.0],
-                uv: r.uv.map(|v| v as f32),
-                color: [
-                    alpha as f32,
-                    (id & 0x7ff) as f32,
-                    (id >> 11) as f32,
-                    if r.from_fbo { 1.0 } else { 0.0 },
-                ],
-                scene: [0.0; 4],
-            };
-            let at = i * UNIFORM_STRIDE as usize;
-            data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
-        }
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pm id quads"),
-            size: data.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, &data);
-        let quad_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pm id quads"),
-            layout: &self.pipelines.quad_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(DRAW_UNIFORM_SIZE),
-                }),
-            }],
-        });
+        let slots = resolved.len().max(1) as u64;
+        let (buffer, base) = self.effects.uniforms.put_with(
+            self.device,
+            slots * UNIFORM_STRIDE,
+            |data| {
+                for (i, r) in resolved.iter().enumerate() {
+                    let id = i as u32;
+                    let alpha = r.solid.map_or(r.alpha, |c| c[3]);
+                    let u = QuadUniform {
+                        m: r.uniform_matrix(),
+                        res: [full.0 as f32, full.1 as f32, 0.0, 0.0],
+                        uv: r.uv.map(|v| v as f32),
+                        color: [
+                            alpha as f32,
+                            (id & 0x7ff) as f32,
+                            (id >> 11) as f32,
+                            if r.from_fbo { 1.0 } else { 0.0 },
+                        ],
+                        scene: [0.0; 4],
+                    };
+                    let at = i * UNIFORM_STRIDE as usize;
+                    data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
+                }
+            },
+        );
+        let base = base as u32;
+        let quad_bind = self.binds.quads(
+            self.device,
+            &self.pipelines.quad_layout,
+            &buffer,
+            DRAW_UNIFORM_SIZE,
+        );
+        let mut transient_binds: Option<crate::binds::BindCache> = None;
         let binds: Vec<(Option<wgpu::BindGroup>, Option<wgpu::BindGroup>)> = resolved
             .iter()
             .map(|r| {
                 let tex = r.view.as_ref().map(|view| {
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("pm id texture"),
-                        layout: &self.pipelines.texture_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.pipelines.linear),
-                            },
-                        ],
-                    })
+                    let cache = if r.transient_source {
+                        transient_binds.get_or_insert_with(Default::default)
+                    } else {
+                        &mut *self.binds
+                    };
+                    cache.texture(
+                        self.device,
+                        &self.pipelines.texture_layout,
+                        &self.pipelines.linear,
+                        view,
+                    )
                 });
                 let depth = r.depth.as_ref().map(|view| {
                     self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1601,22 +1597,22 @@ impl Exec<'_> {
         });
         region_viewport(&mut pass, region, full.0, full.1, th);
         for (i, r) in resolved.iter().enumerate() {
-            let offset = (i as u64 * UNIFORM_STRIDE) as u32;
+            let offset = base + (i as u64 * UNIFORM_STRIDE) as u32;
             match (&binds[i], r.solid) {
                 (_, Some(_)) => {
-                    pass.set_pipeline(&self.pipelines.id_solid);
+                    pass.set_pipeline(self.pipelines.id_solid());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.draw(0..4, 0..1);
                 }
                 ((Some(tex), Some(depth)), None) => {
-                    pass.set_pipeline(&self.pipelines.id_3d);
+                    pass.set_pipeline(self.pipelines.id_3d());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.set_bind_group(1, tex, &[]);
                     pass.set_bind_group(2, depth, &[]);
                     pass.draw(0..4, 0..1);
                 }
                 ((Some(tex), None), None) => {
-                    pass.set_pipeline(&self.pipelines.id_draw);
+                    pass.set_pipeline(self.pipelines.id_draw());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.set_bind_group(1, tex, &[]);
                     pass.draw(0..4, 0..1);

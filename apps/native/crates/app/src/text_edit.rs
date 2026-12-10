@@ -1710,7 +1710,9 @@ mod tests {
         let rig = crate::v4_view_tests::rig("timeline", 0);
         let mut p = (*rig.kernel.published(crate::v4_view_tests::PROJECT).unwrap()).clone();
         for (mode, time, expected) in [("layers", 2., 8.), ("tracks", 2., 5.), ("tracks", 8., 2.), ("layers", 10. - 1. / 30., 1. / 30.)] {
-            p.ui_state.timeline = pm_model::json::parse(&format!(r#"{{"mode":"{mode}"}}"#)).unwrap();
+            p.ui_state.timeline = std::sync::Arc::new(
+                pm_model::json::parse(&format!(r#"{{"mode":"{mode}"}}"#)).unwrap(),
+            );
             let commands = super::add_text(&p, "title", [0., 0.], None, time);
             assert!((duration(&p, &commands) - expected).abs() < 1e-8);
             let plan = crate::layer_commands::command_plan("newText", &[], &p, time).unwrap();
@@ -1745,7 +1747,8 @@ mod tests {
         };
         transact(vec![LayerCommand::Delete { layer_ids: vec!["v2".into()] }.into()]);
         let mut p = (*kernel.published("P").unwrap()).clone();
-        p.ui_state.timeline = pm_model::json::parse(r#"{"mode":"tracks"}"#).unwrap();
+        p.ui_state.timeline =
+            std::sync::Arc::new(pm_model::json::parse(r#"{"mode":"tracks"}"#).unwrap());
         let commands = super::add_text(&p, "title", [0., 0.], None, 11.);
         let Command::Layer(LayerCommand::Add(add)) = &commands[0] else { panic!("text add") };
         assert_eq!(add.index, Some(0), "directly above the still, the topmost it overlaps");

@@ -148,6 +148,14 @@ pub(crate) fn build(
 }
 
 impl Prewarm {
+    /// Drops the background compiler thread once no jobs remain in flight,
+    /// reclaiming its OS thread + TLS when idle. Re-spawns lazily if needed.
+    pub fn shutdown_idle(&mut self) {
+        if self.in_flight.is_empty() {
+            self.worker = None;
+        }
+    }
+
     fn worker(&mut self) -> Option<&JobQueue<Job>> {
         if self.worker.is_none() {
             let (jobs, rx, pending) = JobQueue::<Job>::new();

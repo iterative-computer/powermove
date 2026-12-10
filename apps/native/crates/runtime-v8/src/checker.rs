@@ -19,18 +19,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TYPESCRIPT: &str = include_str!("../checker/typescript-5.9.3.js");
-const LIB: &str = include_str!("../checker/lib.es2022.d.ts");
+const TYPESCRIPT_ZST: &[u8] = include_bytes!("../checker/typescript-5.9.3.min.js.zst");
+const LIB_ZST: &[u8] = include_bytes!("../checker/lib.es2022.d.ts.zst");
 const HOST: &str = include_str!("../checker/host.js");
+
+fn decompress_utf8(bytes: &[u8], name: &str) -> Result<String, String> {
+    let raw = zstd::stream::decode_all(bytes)
+        .map_err(|e| format!("failed to decompress {name}: {e}"))?;
+    String::from_utf8(raw).map_err(|e| format!("invalid utf-8 in {name}: {e}"))
+}
 const MIB: usize = 1024 * 1024;
 /// TypeScript's own heap while checking: the lib, the declarations and one
 /// script use well under this.
-const HEAP: usize = 384 * MIB;
-const INITIAL_HEAP: usize = 64 * MIB;
+const HEAP: usize = 192 * MIB;
+const INITIAL_HEAP: usize = 24 * MIB;
 /// Extra headroom reserved up front so the near-heap-limit callback can
 /// terminate V8 cleanly without aborting the process.
 const GRACE: usize = 16 * MIB;
-const IDLE: Duration = Duration::from_secs(300);
+const IDLE: Duration = Duration::from_secs(45);
 /// A check that takes longer than this has gone wrong.
 const WAIT: Duration = Duration::from_secs(60);
 const WATCH: Duration = Duration::from_millis(5);
@@ -481,7 +487,8 @@ fn load() -> Result<Loaded, String> {
         v8::scope!(let s, &mut isolate);
         let context = v8::Context::new(s, Default::default());
         let cs = &mut v8::ContextScope::new(s, context);
-        for (name, code) in [("typescript.js", TYPESCRIPT), ("checker.js", HOST)] {
+        let typescript = decompress_utf8(TYPESCRIPT_ZST, "typescript.js")?;
+        for (name, code) in [("typescript.js", typescript.as_str()), ("checker.js", HOST)] {
             let source = v8::String::new(cs, code).ok_or("source too large")?;
             let origin_name = v8::String::new(cs, name).unwrap();
             let origin = v8::ScriptOrigin::new(
@@ -704,10 +711,11 @@ fn handle(loaded: &mut Option<Loaded>, job: Job) {
     }
     .and_then(|mut l| {
         if !l.lib_sent {
+            let lib = decompress_utf8(LIB_ZST, "lib.es2022.d.ts")?;
             let (res, term) = call_bounded(
                 &mut l,
                 Callee::Lib,
-                &[LIB],
+                &[lib.as_str()],
                 Instant::now() + WAIT,
                 None,
                 Arc::new(AtomicBool::new(false)),

@@ -809,9 +809,8 @@ impl PanelLibrary {
                 .get(&card.id)
                 .map(|(id, _)| id.clone())
                 .or_else(|| {
-                    e.extensions
-                        .surfaces
-                        .contains_key(&card.id)
+                    (e.extensions.surfaces.contains_key(&card.id)
+                        || e.extensions.deferred_surfaces.contains_key(&card.id))
                         .then(|| card.id.clone())
                 })
                 .or_else(|| {
@@ -1650,9 +1649,6 @@ impl Controller {
             .panel_replacements
             .insert(builtin_id.to_owned(), replacement_id.to_owned());
         self.remember_replacement(builtin_id, Some(replacement_id), cx);
-        if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
-            editor.update(cx, |_, cx| cx.notify());
-        }
         if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |_, cx| cx.notify());
         }

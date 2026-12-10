@@ -39,7 +39,7 @@ struct Entry {
 /// Today's raster cache bounds (legacy/gl/raster.ts: `MAX` entries and the
 /// `raster` budget's 192 MiB default).
 pub const DEFAULT_MAX_ENTRIES: usize = 4096;
-pub const DEFAULT_MAX_BYTES: u64 = 192 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The float paint pass.
 struct Paint {
@@ -144,7 +144,7 @@ impl ScenePage {
 }
 
 /// Scratch is kept across vector misses but never grows without a bound.
-const MAX_SCENE_SCRATCH_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_SCENE_SCRATCH_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Upload storage of the scenes recorded in one command encoder. Queue
 /// writes land before any command of the submit that follows them, so each
@@ -254,7 +254,7 @@ const SLOT_KEEP_BYTES: u64 = 8 * 1024 * 1024;
 /// GPU scratch one frame's encoder may hold (pages, coverage values, upload
 /// slots, and what growing them replaced); a scene that would take it past
 /// this records and submits on its own, as single misses do.
-const FRAME_HELD_BYTES: u64 = 64 * 1024 * 1024;
+const FRAME_HELD_BYTES: u64 = 32 * 1024 * 1024;
 
 struct OutlineEntry {
     path: Arc<BezPath>,
@@ -280,7 +280,7 @@ struct SceneOutlines {
 }
 
 impl SceneOutlines {
-    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_ENTRIES: usize = 2048;
 
     fn bytes(&self) -> u64 {

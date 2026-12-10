@@ -30,16 +30,39 @@ pub struct FontBytes {
 
 static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn shared_registry()
+-> &'static std::sync::Mutex<HashMap<u64, std::sync::Weak<dyn AsRef<[u8]> + Send + Sync>>> {
+    static REG: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<u64, std::sync::Weak<dyn AsRef<[u8]> + Send + Sync>>>,
+    > = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 impl FontBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self::from_shared(Arc::new(bytes))
     }
 
     pub fn from_shared(shared: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
-        FontBytes {
-            data: shared,
-            id: NEXT_FONT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        let id = NEXT_FONT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut reg) = shared_registry().lock() {
+            if reg.len() >= 128 {
+                reg.retain(|_, weak| weak.strong_count() > 0);
+            }
+            reg.insert(id, Arc::downgrade(&shared));
         }
+        FontBytes { data: shared, id }
+    }
+
+    /// Look up the shared backing buffer for a live [`FontBytes::id`] so native
+    /// font providers (e.g. CoreGraphics `CGDataProvider`) can reference read-only
+    /// memory-mapped system fonts zero-copy instead of duplicating 25+ MB files.
+    pub(crate) fn lookup_shared(id: u64) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        shared_registry()
+            .lock()
+            .ok()?
+            .get(&id)
+            .and_then(std::sync::Weak::upgrade)
     }
 
     pub fn as_slice(&self) -> &[u8] {

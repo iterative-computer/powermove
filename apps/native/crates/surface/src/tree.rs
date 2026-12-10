@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub type Id = u64;
 pub type Props = Map<String, Value>;
@@ -93,11 +94,12 @@ pub struct Node {
     pub props: Props,
     pub text: String,
     pub listeners: Listeners,
-    pub input: Option<InputState>,
+    pub input: Option<Box<InputState>>,
 }
 impl Node {
     fn new(id: Id, kind: String) -> Self {
-        let input = matches!(kind.as_str(), "input" | "textarea").then(InputState::default);
+        let input = matches!(kind.as_str(), "input" | "textarea")
+            .then(|| Box::new(InputState::default()));
         Self {
             id,
             r#type: kind,
@@ -147,7 +149,7 @@ impl Default for Limits {
 #[derive(Clone, Debug)]
 pub struct Surface {
     revision: u64,
-    nodes: BTreeMap<Id, Node>,
+    nodes: BTreeMap<Id, Arc<Node>>,
     // Acknowledged IDs are never recycled: queued events cannot alias a new element (N7).
     high_id: Id,
     /// The revision that last changed each node's props, text, listeners,
@@ -165,7 +167,7 @@ impl Default for Surface {
     fn default() -> Self {
         Self {
             revision: 0,
-            nodes: BTreeMap::from([(0, Node::new(0, "root".into()))]),
+            nodes: BTreeMap::from([(0, Arc::new(Node::new(0, "root".into())))]),
             high_id: 0,
             changed: BTreeMap::new(),
             last_changed: false,
@@ -183,11 +185,11 @@ impl Surface {
     pub fn last_commit_changed(&self) -> bool {
         self.last_changed
     }
-    pub fn nodes(&self) -> &BTreeMap<Id, Node> {
+    pub fn nodes(&self) -> &BTreeMap<Id, Arc<Node>> {
         &self.nodes
     }
     pub fn node(&self, id: Id) -> Option<&Node> {
-        self.nodes.get(&id)
+        self.nodes.get(&id).map(Arc::as_ref)
     }
     pub fn apply_json(&mut self, wire: &str) -> Result<Vec<Diagnostic>, Rejected> {
         if wire.len() > self.limits.bytes {
@@ -323,7 +325,7 @@ impl Surface {
                     return Err("node limit".into());
                 }
                 self.high_id = id;
-                self.nodes.insert(id, Node::new(id, r#type));
+                self.nodes.insert(id, Arc::new(Node::new(id, r#type)));
             }
             Op::InsertBefore { parent, id, before } => {
                 if id == 0 || id == parent {
@@ -353,12 +355,12 @@ impl Surface {
                     ancestor = self.nodes[&a].parent;
                 }
                 self.detach(id);
-                let children = &mut self.nodes.get_mut(&parent).unwrap().children;
+                let children = &mut Arc::make_mut(self.nodes.get_mut(&parent).unwrap()).children;
                 let at = before.map_or(children.len(), |b| {
                     children.iter().position(|c| *c == b).unwrap()
                 });
                 children.insert(at, id);
-                self.nodes.get_mut(&id).unwrap().parent = Some(parent);
+                Arc::make_mut(self.nodes.get_mut(&id).unwrap()).parent = Some(parent);
             }
             Op::Remove { id } => {
                 if id == 0 {
@@ -368,7 +370,8 @@ impl Surface {
                 self.detach(id);
                 let mut pending = vec![id];
                 while let Some(id) = pending.pop() {
-                    pending.extend(self.nodes.remove(&id).unwrap().children);
+                    let removed = self.nodes.remove(&id).unwrap();
+                    pending.extend(removed.children.iter().copied());
                 }
             }
             Op::SetText { id, text } => {
@@ -453,22 +456,22 @@ impl Surface {
     fn require(&self, id: Id) -> Result<&Node, String> {
         self.nodes
             .get(&id)
+            .map(Arc::as_ref)
             .ok_or_else(|| format!("missing element {id}"))
     }
     fn node_mut(&mut self, id: Id) -> Result<&mut Node, String> {
         self.nodes
             .get_mut(&id)
+            .map(Arc::make_mut)
             .ok_or_else(|| format!("missing element {id}"))
     }
     fn detach(&mut self, id: Id) {
         if let Some(parent) = self.nodes[&id].parent {
-            self.nodes
-                .get_mut(&parent)
-                .unwrap()
+            Arc::make_mut(self.nodes.get_mut(&parent).unwrap())
                 .children
                 .retain(|c| *c != id);
         }
-        self.nodes.get_mut(&id).unwrap().parent = None;
+        Arc::make_mut(self.nodes.get_mut(&id).unwrap()).parent = None;
     }
     fn validate(&self) -> Result<(), String> {
         let mut seen = BTreeSet::new();

@@ -84,7 +84,9 @@ impl Fixture {
         if let Some(actor) = &actor {
             let mut ui = pm_kernel::state::UiState::default();
             ui.transport = pm_model::json::parse(r#"{"time":3.25,"playing":false}"#).unwrap();
-            ui.timeline = pm_model::json::parse(r#"{"pps":75,"scrollY":125,"scrollT":2}"#).unwrap();
+            ui.timeline = std::sync::Arc::new(
+                pm_model::json::parse(r#"{"pps":75,"scrollY":125,"scrollT":2}"#).unwrap(),
+            );
             actor
                 .handle()
                 .state_transaction(pm_kernel::state::StateTransaction {

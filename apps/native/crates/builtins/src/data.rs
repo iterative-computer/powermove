@@ -100,7 +100,7 @@ pub(crate) struct Backend {
     pub(crate) native: super::models::Models,
     pub(crate) panel_id: String,
     pub(crate) service_revision: u64,
-    last_effects: BTreeMap<String, Value>,
+    last_effects_hash: Option<u64>,
     pub(crate) last_publication: Option<super::publication::Inputs>,
     pub(crate) properties_reads_time: bool,
     effects_read_time: bool,
@@ -167,7 +167,15 @@ impl Backend {
             application,
             document,
             caller: Caller::realm(realm, 1, Origin::Interface),
-            model: published.map(|p| Inspector::new(p, EffectClipboard::default())),
+            // Only panels that inspect/edit effect & layer properties need an
+            // Inspector + EffectCatalog eagerly; all other panels lazily
+            // instantiate one on first use via `ensure_model()`, avoiding
+            // ~6 MB × N panels of duplicated GLSL effect catalogs.
+            model: if matches!(panel, "inspector" | "layer-effects" | "color") {
+                published.map(|p| Inspector::new(p, EffectClipboard::default()))
+            } else {
+                None
+            },
             // Effect Controls folds a grade's wheels and curve points into
             // summary rows; the Color panel draws them itself.
             panel: EffectsPanel::new(
@@ -181,7 +189,7 @@ impl Backend {
             native,
             panel_id: panel.into(),
             service_revision: 0,
-            last_effects: BTreeMap::new(),
+            last_effects_hash: None,
             last_publication: None,
             properties_reads_time: true,
             effects_read_time: true,
@@ -252,13 +260,23 @@ impl Backend {
                 .map(|p| self.native.timeline_chrome.published(p))
         }
     }
+    /// Lazily create and synchronize `self.model` (`Inspector` + `EffectCatalog`)
+    /// on first demand for panels that do not allocate one at startup.
+    pub(crate) fn ensure_model(&mut self) -> Result<&mut Inspector, String> {
+        if self.model.is_none() {
+            let published = self.published().ok_or("No open project")?;
+            self.model = Some(Inspector::new(published.clone(), EffectClipboard::default()));
+            self.sync_model(published)?;
+        }
+        self.model.as_mut().ok_or_else(|| "No open project".into())
+    }
     pub(crate) fn sync(&mut self) -> Result<(), String> {
         // A sign-in or sign-out of the Powermove account: Aero reads its plan again.
         self.native
             .agent_link
             .follow_account(self.native.facts["cloud"]["revision"].as_u64().unwrap_or(0));
         let published = self.published();
-        if self.model.is_none() {
+        if self.application || self.document.is_none() {
             let accounts = self.native.agent_link.accounts_revision();
             // Where the Agent panel is shown (popover or dock) is part of
             // its publication too: its header and width follow it.
@@ -321,6 +339,12 @@ impl Backend {
                 }
             }
         }
+        if self.model.is_some() {
+            self.sync_model(published)?;
+        }
+        Ok(())
+    }
+    fn sync_model(&mut self, published: Arc<Published>) -> Result<(), String> {
         self.model
             .as_mut()
             .ok_or("No open project")?
@@ -367,11 +391,20 @@ impl Backend {
         {
             latest.insert(registration.id.clone(), wire(&registration.definition));
         }
-        if self.last_effects == latest {
+        let next_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            latest.len().hash(&mut h);
+            for (k, v) in &latest {
+                k.hash(&mut h);
+                v.to_string().hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.last_effects_hash == Some(next_hash) {
             self.last_registries = Some(registries);
             return Ok(());
         }
-        let next_effects = latest.clone();
         // Rendering owns its own provider snapshots. This catalog carries
         // complete program definitions only; display-only descriptors retain
         // the existing Inspector registration path below.
@@ -474,13 +507,14 @@ impl Backend {
             .install_effect_catalog(catalog)
             .map_err(|e| e.to_string())?;
         self.native.properties.effect_params = self.panel.presentation.parameters.clone();
-        self.last_effects = next_effects;
+        self.last_effects_hash = Some(next_hash);
         // Only now: a failed conversion must fail every sync, not just the first.
         self.last_registries = Some(registries);
         Ok(())
     }
     pub(crate) fn projection(&mut self) -> Result<Value, String> {
         self.sync()?;
+        self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
         let projection = self
@@ -539,7 +573,7 @@ impl Backend {
         json!({"items":items,"groups":groups})
     }
     pub(crate) fn transition_commands(
-        &self,
+        &mut self,
         definition: &str,
         target: &str,
         time: f64,
@@ -573,9 +607,7 @@ impl Backend {
         let publication = self.published().ok_or("No open project")?;
         let root = publication.snapshot.root().ok_or("No document")?;
         let clip = self
-            .model
-            .as_ref()
-            .ok_or("No open project")?
+            .ensure_model()?
             .layer(target)
             .map_err(|e| e.to_string())?;
         let start = clip
@@ -612,24 +644,47 @@ impl Backend {
     }
     pub fn target(&mut self) -> Result<Value, String> {
         self.sync()?;
-        let Some(id) = self.model.as_ref().ok_or("No open project")?.primary() else {
+        let published = self.published().ok_or("No open project")?;
+        let Some(id) = published.selection.primary() else {
             return Ok(Value::Null);
         };
-        if !self.model.as_ref().ok_or("No open project")?.editable(id) {
+        let Some(root) = published.snapshot.root() else {
             return Ok(Value::Null);
-        }
+        };
+        let Some(loc) = pm_kernel::model::find_layer(root, id) else {
+            return Ok(Value::Null);
+        };
+        let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
+            return Ok(Value::Null);
+        };
         use pm_model::{Node, NodeKind};
-        let layer = self
-            .model
-            .as_ref()
-            .ok_or("No open project")?
-            .layer_node(id)
-            .map_err(|e| e.to_string())?;
         fn text(node: Option<&Node>) -> Option<&str> {
             pm_eval::node::string(node).and_then(pm_model::JsString::as_str)
         }
         if text(layer.get("type")) == Some("audio") {
             return Ok(Value::Null);
+        }
+        // Check lock status (layer or ancestor group) without instantiating Inspector.
+        if matches!(layer.get("lock").map(Node::kind), Some(NodeKind::Bool(true))) {
+            return Ok(Value::Null);
+        }
+        let mut group_id = text(layer.get("group"));
+        let mut hops = 0;
+        while let Some(gid) = group_id {
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            let Some(gloc) = pm_kernel::model::find_layer(root, gid) else {
+                break;
+            };
+            let Some(group) = pm_kernel::model::layer_at(root, &gloc) else {
+                break;
+            };
+            if matches!(group.get("lock").map(Node::kind), Some(NodeKind::Bool(true))) {
+                return Ok(Value::Null);
+            }
+            group_id = text(group.get("group"));
         }
         let fx = match layer.get("fx").map(Node::kind) {
             Some(NodeKind::Array(effects)) => effects
@@ -881,29 +936,47 @@ impl KernelData for Data {
                         .get("chrome")
                         .and_then(|c| c.get("timeline"))
                         .map(wire);
-                    let composition = b.extension_composition_snapshot(p);
-                    let compositions = b.extension_compositions_list(p);
-                    let layers = b.extension_layers_snapshot(p);
-                    let media = b.extension_media_snapshot(p);
                     let tool = b.native.facts["tool"]["tool"]
                         .as_str()
                         .unwrap_or("toolSelect");
-                    json!({
-                        "project": p.project,
-                        "document": p.snapshot.doc_id.to_string(),
-                        "revision": p.revision(),
-                        "layerNumbers": crate::models::layer_numbers(p),
-                        "timelineView": timeline_view(p),
-                        "timelineChrome": timeline_chrome,
-                        "composition": composition.clone(),
-                        "activeComposition": composition,
-                        "compositions": compositions,
-                        "layers": layers,
-                        "media": media,
-                        "tool": tool,
-                        "time": b.time(),
-                        "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
-                    })
+                    // Built-in panels read their own structured endpoints and never
+                    // consume the full extension layer/media/composition JSON dumps.
+                    // Omitting those multi-megabyte arrays for built-ins saves
+                    // hundreds of MB of transient allocations and V8 heap per panel.
+                    if crate::builtin_panel(&b.panel_id).is_some() {
+                        json!({
+                            "project": p.project,
+                            "document": p.snapshot.doc_id.to_string(),
+                            "revision": p.revision(),
+                            "layerNumbers": crate::models::layer_numbers(p),
+                            "timelineView": timeline_view(p),
+                            "timelineChrome": timeline_chrome,
+                            "tool": tool,
+                            "time": b.time(),
+                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                        })
+                    } else {
+                        let composition = b.extension_composition_snapshot(p);
+                        let compositions = b.extension_compositions_list(p);
+                        let layers = b.extension_layers_snapshot(p);
+                        let media = b.extension_media_snapshot(p);
+                        json!({
+                            "project": p.project,
+                            "document": p.snapshot.doc_id.to_string(),
+                            "revision": p.revision(),
+                            "layerNumbers": crate::models::layer_numbers(p),
+                            "timelineView": timeline_view(p),
+                            "timelineChrome": timeline_chrome,
+                            "composition": composition.clone(),
+                            "activeComposition": composition,
+                            "compositions": compositions,
+                            "layers": layers,
+                            "media": media,
+                            "tool": tool,
+                            "time": b.time(),
+                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                        })
+                    }
                 }
                 Query::Selection => {
                     let p = p.as_ref().ok_or("No open project")?;
@@ -926,6 +999,16 @@ impl KernelData for Data {
         };
         b.service_revision = revision;
         Ok(QuerySnapshot { revision, value })
+    }
+    fn current_revision(&mut self, identity: &Identity) -> Result<u64, String> {
+        let mut b = self.0.shared();
+        if b.retired || identity != &b.identity {
+            return Err("retired/foreign data service".into());
+        }
+        b.sync()?;
+        let revision = b.published().as_ref().map_or(0, |p| p.revision());
+        b.service_revision = revision;
+        Ok(revision)
     }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
@@ -1092,7 +1175,7 @@ impl KernelData for Data {
                             let saved = model(&saved)?;
                             let caller = b.caller;
                             let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                            let m = b.model.as_mut().ok_or("No open project")?;
+                            let m = b.ensure_model()?;
                             let targets = m.selected_layers().to_vec();
                             let next = m
                                 .apply_preset(caller, &saved, &targets, time)
@@ -1110,7 +1193,7 @@ impl KernelData for Data {
                             return Err("Unregistered built-in edit".into());
                         }
                         let target = command.args["target"].as_str().ok_or("effect target")?;
-                        if b.model.as_ref().ok_or("No open project")?.primary() != Some(target) {
+                        if b.ensure_model()?.primary() != Some(target) {
                             return Err("Effect target selection changed".into());
                         }
                         let definition = command.args["definition"]
@@ -1122,7 +1205,7 @@ impl KernelData for Data {
                             all.extend(b.transition_commands(definition, target, time, false)?);
                             continue;
                         }
-                        let model = b.model.as_mut().ok_or("No open project")?;
+                        let model = b.ensure_model()?;
                         let targets = model.selected_layers().to_vec();
                         for layer in targets {
                             if !model.editable(&layer)
@@ -1156,6 +1239,7 @@ impl KernelData for Data {
                 HostOperation::Command { command, args } if command == "panel.effect-controls" => {
                     let caller = b.caller;
                     let time = b.time();
+                    b.ensure_model()?;
                     let Backend {
                         panel, model: m, ..
                     } = &mut *b;

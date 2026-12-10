@@ -307,7 +307,7 @@ impl TimelineModel {
                         continue;
                     }
                     events.extend([l.from, l.from + l.duration]);
-                    for c in &l.channels {
+                    for c in l.channels() {
                         events.extend(c.keys.iter().map(|k| l.from + k.time));
                     }
                 }
@@ -917,7 +917,7 @@ impl TimelineModel {
             .iter()
             .filter(|l| self.selection.contains(&l.id) && !l.effectively_locked)
             .flat_map(|l| {
-                l.channels
+                l.channels()
                     .iter()
                     .filter(|c| {
                         l.channel_available(&c.path) && wanted(&l.id, &c.path, !c.keys.is_empty())
@@ -1447,7 +1447,7 @@ fn key_eases(index: &TimelineIndex, ids: &[String]) -> Vec<(String, EaseSide, Te
         let stored: Vec<_> = channel.keys.iter().map(|k| k.stored.to_value()).collect();
         let points = pm_kernel::commands::keyframes::handle_points(&stored);
         let key = &channel.keys[i];
-        let Some(value) = key.value.as_f64() else {
+        let Some(value) = key.value_f64() else {
             continue;
         };
         for (side, neighbour) in [
@@ -1773,7 +1773,7 @@ impl Drag {
                     let Some((_, channel, key)) = index.key(&target_id) else {
                         continue;
                     };
-                    let Some(value) = key.value.as_f64() else {
+                    let Some(value) = key.value_f64() else {
                         continue;
                     };
                     let Some(idx) = channel.keys.iter().position(|k| k.id == target_id) else {
@@ -1786,8 +1786,8 @@ impl Drag {
                         }?;
                         let dt = (n.time - key.time).abs();
                         let dv = match s {
-                            EaseSide::In => value - n.value.as_f64()?,
-                            _ => n.value.as_f64()? - value,
+                            EaseSide::In => value - n.value_f64()?,
+                            _ => n.value_f64()? - value,
                         };
                         (dt > 1e-6).then_some((dt, dv / dt))
                     };
@@ -2599,7 +2599,7 @@ impl Drag {
                         .copied()
                         .or_else(|| {
                             if channel.keys.is_empty() && channel.expression.is_none() {
-                                channel.value.as_f64()
+                                channel.value_f64()
                             } else {
                                 None
                             }
@@ -2629,7 +2629,7 @@ impl Drag {
                                 .property_values
                                 .get(&(l.clone(), paired.into()))
                                 .copied()
-                                .or_else(|| self.start.channel(l, paired)?.value.as_f64())
+                                .or_else(|| self.start.channel(l, paired)?.value_f64())
                                 .ok_or(ModelError::InvalidNumber)?;
                             peers.push((paired, other));
                         }
@@ -2880,7 +2880,7 @@ fn snap_targets(
             out.extend([Target::at(l.from), Target::at(l.from + l.duration)]);
         }
         if keys {
-            for c in &l.channels {
+            for c in l.channels() {
                 for k in &c.keys {
                     if !moving_keys.contains(&k.id) {
                         let time = l.from + k.time;
@@ -3343,7 +3343,7 @@ pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
             first_frame(l.from, index.fps),
             last_frame(l.from, l.duration, index.fps),
         ]);
-        for c in &l.channels {
+        for c in l.channels() {
             times.extend(c.keys.iter().map(|k| frame(l.from + k.time, index.fps)));
         }
     }

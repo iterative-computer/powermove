@@ -1409,7 +1409,7 @@ struct FontFiles {
     bytes: usize,
 }
 fn font_file_snapshot(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<FontBytes> {
-    const LIMIT: usize = 16 * 1024 * 1024;
+    const LIMIT: usize = 8 * 1024 * 1024;
     static FILES: std::sync::OnceLock<std::sync::Mutex<FontFiles>> = std::sync::OnceLock::new();
     let files = FILES.get_or_init(Default::default);
     let stamp = FontFileStamp::new(path, meta);

@@ -86,16 +86,15 @@ pub(crate) fn limits_for(scope: &str) -> Limits {
 /// about every few megabytes; 128 MiB cut that by two thirds, 256 MiB to
 /// almost none (runtime-v8 test `a_heap_given_room_…`).
 const EXPORT_SLICE: usize = 256 * 1024 * 1024;
-const WINDOW_SLICE: usize = 128 * 1024 * 1024;
+const WINDOW_SLICE: usize = 32 * 1024 * 1024;
 pub(crate) fn limits() -> Limits {
     Limits {
         heap_bytes: 1024 * 1024 * 1024,
         // The shipped bundle and a mirrored project start here; more comes
         // from the cage account as extensions and projects need it. V8 sizes
-        // its collections by this limit: a real project's 40 MiB mirror in a
-        // 32 MiB slice collected in full every few megabytes, ~100 times while
-        // loading and for the life of an export or playback.
-        initial_heap_bytes: 256 * 1024 * 1024,
+        // Start compact and grow dynamically via V8's near-heap-limit callback
+        // when a compat extension loads a large project mirror.
+        initial_heap_bytes: 32 * 1024 * 1024,
         external_bytes: 512 * 1024 * 1024,
         max_source_bytes: 256 * 1024 * 1024,
         max_host_ops: usize::MAX / 2,
@@ -117,7 +116,7 @@ pub(crate) fn pool(scope: &str, host: Arc<NativeHost>) -> Result<RuntimePool> {
             host: host.clone(),
             watchdog_hooks: host.clone(),
             engine: Some(host),
-            cache: CodeCache::new(32 * 1024 * 1024),
+            cache: CodeCache::new(4 * 1024 * 1024),
             admission: Admission::cage(),
         },
     )

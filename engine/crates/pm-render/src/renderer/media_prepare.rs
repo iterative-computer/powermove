@@ -180,17 +180,150 @@ pub(super) fn planned_videos(plan: &CompPlan) -> Vec<crate::media::PlannedVideoD
     out
 }
 
+/// Cached time-interval index of layers relevant to look-ahead
+/// (`image`, `video`, `precomp`, `shader`, or layers with effects/transitions)
+/// so `prepare_media_ahead` runs in O(log N + active) instead of scanning
+/// thousands of layers linearly into the 2 ms deadline.
+#[derive(Default)]
+pub(crate) struct UpcomingCache {
+    doc_key: (usize, u64),
+    comps: std::collections::HashMap<String, CompUpcoming>,
+}
+
+struct CompUpcoming {
+    /// Group layers with program stages (not gated by `from..end`).
+    always: Vec<usize>,
+    /// Candidate non-group layers sorted by `(from, layer_index)`.
+    timed: Vec<(f64, f64, usize)>,
+    /// Prefix maximum of `end` over `timed` for early stop on backward scan.
+    max_end: Vec<f64>,
+}
+
+impl UpcomingCache {
+    pub(crate) fn clear(&mut self) {
+        self.doc_key = (0, 0);
+        self.comps.clear();
+    }
+
+    fn comp_index(&mut self, comp: &Comp<'_>) -> &CompUpcoming {
+        let key = (std::ptr::from_ref(comp.root()) as usize, comp.revision());
+        if self.doc_key != key {
+            self.doc_key = key;
+            self.comps.clear();
+        }
+        let id = comp.id().to_string_lossy();
+        self.comps
+            .entry(id)
+            .or_insert_with(|| CompUpcoming::build(comp))
+    }
+}
+
+impl CompUpcoming {
+    fn build(comp: &Comp<'_>) -> Self {
+        use pm_eval::node::{member, string, to_number};
+        let mut always = Vec::new();
+        let mut timed = Vec::new();
+        for (index, layer) in comp.layers().iter().enumerate() {
+            let layer_node = Some(layer);
+            let Some(kind) = string(member(layer_node, "type")).and_then(|s| s.as_str()) else {
+                continue;
+            };
+            let media = matches!(kind, "image" | "video" | "precomp");
+            if !media && kind != "shader" && !has_program_stages(layer) {
+                continue;
+            }
+            if kind == "group" {
+                always.push(index);
+            } else {
+                let from = to_number(member(layer_node, "from"));
+                let end = from + to_number(member(layer_node, "dur"));
+                if from.is_finite() && end.is_finite() && end > from {
+                    timed.push((from, end, index));
+                }
+            }
+        }
+        timed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut max_end = Vec::with_capacity(timed.len());
+        let mut running = f64::NEG_INFINITY;
+        for &(_, end, _) in &timed {
+            if end > running {
+                running = end;
+            }
+            max_end.push(running);
+        }
+        Self {
+            always,
+            timed,
+            max_end,
+        }
+    }
+
+    fn active_indices(&self, seconds: f64, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend_from_slice(&self.always);
+        let upper = self.timed.partition_point(|&(from, _, _)| from <= seconds);
+        let mut i = upper;
+        while i > 0 {
+            i -= 1;
+            if self.max_end[i] <= seconds {
+                break;
+            }
+            if seconds < self.timed[i].1 {
+                out.push(self.timed[i].2);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
+    }
+}
+
 /// Scan only layers whose spans contain the requested time. A deadline also
 /// bounds work when many active precomps instance the same set of layers.
-fn visit_upcoming<'d>(
+fn visit_upcoming_indexed<'d>(
     comp: &Comp<'d>,
     seconds: f64,
     scale: (f64, f64),
     depth: u32,
     deadline: std::time::Instant,
+    cache: Option<&mut UpcomingCache>,
     visit: &mut impl FnMut(&Comp<'d>, &'d pm_model::Node, &'d str, f64, (f64, f64)),
 ) {
     use pm_eval::node::{member, string, to_number};
+    if let Some(cache) = cache {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        let layers = comp.layers();
+        let mut indices = Vec::new();
+        cache.comp_index(comp).active_indices(seconds, &mut indices);
+        for (step, index) in indices.into_iter().enumerate() {
+            if step % 64 == 0 && std::time::Instant::now() >= deadline {
+                return;
+            }
+            let Some(layer) = layers.get(index) else {
+                continue;
+            };
+            let layer_node = Some(layer);
+            let Some(kind) = string(member(layer_node, "type")).and_then(|s| s.as_str()) else {
+                continue;
+            };
+            if !upcoming_value(member(layer_node, "on"), seconds).truthy() {
+                continue;
+            }
+            visit(comp, layer, kind, seconds, scale);
+            if kind == "precomp"
+                && depth < plan::PRECOMP_MAX_DEPTH
+                && let Some((id, _)) = capability::precomp_target(comp.root(), layer)
+                && let Ok(child) = Comp::in_root(comp.root(), &id, comp.revision())
+                && let Some(at) = upcoming_source_time(layer, seconds)
+            {
+                let at = crate::retime::keep_frame_rate(layer, &child, at);
+                visit_upcoming_indexed(&child, at, (0., 0.), depth + 1, deadline, Some(cache), visit);
+            }
+        }
+        return;
+    }
     for (index, layer) in comp.layers().iter().enumerate() {
         if index % 64 == 0 && std::time::Instant::now() >= deadline {
             return;
@@ -220,9 +353,21 @@ fn visit_upcoming<'d>(
             let at = crate::retime::keep_frame_rate(layer, &child, at);
             // Use the original still for nested draws, where the child's
             // projected density can differ from the outer render scale.
-            visit_upcoming(&child, at, (0., 0.), depth + 1, deadline, visit);
+            visit_upcoming_indexed(&child, at, (0., 0.), depth + 1, deadline, None, visit);
         }
     }
+}
+
+#[cfg(test)]
+fn visit_upcoming<'d>(
+    comp: &Comp<'d>,
+    seconds: f64,
+    scale: (f64, f64),
+    depth: u32,
+    deadline: std::time::Instant,
+    visit: &mut impl FnMut(&Comp<'d>, &'d pm_model::Node, &'d str, f64, (f64, f64)),
+) {
+    visit_upcoming_indexed(comp, seconds, scale, depth, deadline, None, visit);
 }
 
 fn has_program_stages(layer: &pm_model::Node) -> bool {
@@ -525,12 +670,13 @@ impl Renderer {
         let mut shaders = Vec::new();
         let mut saved = crate::effects::prewarm::SavedEffects::default();
         let native_effects = self.effect_host.is_none();
-        visit_upcoming(
+        visit_upcoming_indexed(
             &comp,
             comp.seconds_at(time.get()),
             scale,
             0,
             deadline,
+            Some(&mut self.upcoming),
             &mut |comp, layer, kind, seconds, scale| {
                 use pm_eval::node::{is_str, member, string};
                 if std::time::Instant::now() >= deadline {

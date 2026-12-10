@@ -257,7 +257,7 @@ impl Cache {
             ..request
         })
         .map(|g| g.map(Arc::new));
-        if self.bytes > 64 * 1024 * 1024 || self.entries.len() >= 4096 {
+        if self.bytes > 16 * 1024 * 1024 || self.entries.len() >= 4096 {
             self.clear();
         }
         self.bytes += result

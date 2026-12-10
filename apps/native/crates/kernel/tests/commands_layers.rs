@@ -2143,12 +2143,14 @@ fn g3_speed_ripples_only_its_track_and_undo_restores_everything() {
         run(&mut s, TimingCommand::PinTracks { lanes: vec![("clip".into(), 0), ("top".into(), 0), ("bottom".into(), 1)] });
         let mut state = pm_kernel::state::StateSnapshot::default();
         let mut ui = pm_kernel::state::UiState::default();
-        ui.timeline = parse(if tracks {
-            r#"{"mode":"tracks"}"#
-        } else {
-            r#"{"mode":"layers"}"#
-        })
-        .unwrap();
+        ui.timeline = std::sync::Arc::new(
+            parse(if tracks {
+                r#"{"mode":"tracks"}"#
+            } else {
+                r#"{"mode":"layers"}"#
+            })
+            .unwrap(),
+        );
         std::sync::Arc::make_mut(&mut state.ui).insert("P".into(), ui);
         s.set_runtime_state_for_project("P", state, None);
         let before = s.root().unwrap().to_value();

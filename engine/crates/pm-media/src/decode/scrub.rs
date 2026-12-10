@@ -310,7 +310,7 @@ impl ViewerDecode {
                 n,
                 want,
                 allow_pending
-                    && matches!(want, Want::Playback(_))
+                    && matches!(want, Want::Playback(_) | Want::Scrub)
                     && super::diag::knob("PM_ABL_BLOCK_COLD_DECODE") != Some(1),
             ) {
                 return fetched;
@@ -419,6 +419,7 @@ impl ViewerDecode {
         shared.wake.notify_one();
         let deadline = match want {
             Want::Playback(allowance) => Instant::now().checked_add(allowance),
+            Want::Scrub if allow_pending => Instant::now().checked_add(Duration::from_millis(12)),
             _ => None,
         };
         loop {

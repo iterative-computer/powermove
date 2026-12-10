@@ -148,7 +148,7 @@ pub(crate) struct PyramidCache {
 
 /// Sources whose pyramids are kept.
 const CACHED_PYRAMIDS: usize = 16;
-const CACHED_PYRAMID_BYTES: u64 = 16 * 1024 * 1024;
+const CACHED_PYRAMID_BYTES: u64 = 12 * 1024 * 1024;
 const IDLE_TAIL_FRAMES: u64 = 8;
 
 impl PyramidCache {
@@ -441,17 +441,22 @@ impl Resampler {
                 count: None,
             }],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render resample"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    crate::nearest_half::NEAREST_HALF_WGSL,
-                    include_str!("../shaders/resample.wgsl")
-                )
-                .into(),
-            ),
-        });
+        let module = {
+            let device = device.clone();
+            Arc::new(crate::pipelines::LazyShaderModule::new(move || {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render resample"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            "{}\n{}",
+                            crate::nearest_half::NEAREST_HALF_WGSL,
+                            include_str!("../shaders/resample.wgsl")
+                        )
+                        .into(),
+                    ),
+                })
+            }))
+        };
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -537,7 +542,7 @@ impl Resampler {
             }
         };
         let pipeline = |layout: &wgpu::PipelineLayout,
-                        module: &wgpu::ShaderModule,
+                        module: &Arc<crate::pipelines::LazyShaderModule>,
                         vs: &'static str,
                         fs: &'static str,
                         format: wgpu::TextureFormat,
@@ -546,11 +551,12 @@ impl Resampler {
             let module = module.clone();
             let layout = layout.clone();
             crate::pipelines::LazyRenderPipeline::new(move || {
+                let module = module.get();
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(fs),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
-                        module: &module,
+                        module,
                         entry_point: Some(vs),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -563,7 +569,7 @@ impl Resampler {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &module,
+                        module,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {

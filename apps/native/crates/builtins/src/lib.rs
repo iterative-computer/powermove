@@ -89,6 +89,15 @@ pub(crate) fn ms(d: std::time::Duration) -> f64 {
 use data::Backend;
 use pm_kernel::KernelHandle;
 use pm_runtime_v8::*;
+
+/// Process-wide V8 bytecode cache shared across all windows and built-in panels
+/// so `BUNDLE` compiles once per process instead of once per panel per window.
+fn shared_builtin_code_cache() -> CodeCache {
+    static CACHE: std::sync::OnceLock<CodeCache> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| CodeCache::new(4 * 1024 * 1024))
+        .clone()
+}
 use pm_surface::{
     Surface, events::EventDetail, host_api::*, host_data::HostDataService, interaction::Interaction,
 };
@@ -226,7 +235,7 @@ struct Entry {
     revoked: bool,
     backend: Arc<Mutex<Backend>>,
     router: HostRouter<HostDataService<data::Data>>,
-    surface: Surface,
+    surface: Arc<Surface>,
     transfer: surface_transfer::Transfer,
     interaction: Interaction,
     /// A v4 extension's viewer overlay (`overlays.viewer`).
@@ -373,7 +382,7 @@ struct Broker {
     platform: Mutex<Vec<PlatformRequest>>,
     drop_lookup: Mutex<Option<DropLookup>>,
     errors: Mutex<Vec<String>>,
-    facts: Mutex<Value>,
+    facts: Mutex<Arc<Value>>,
     status_bar: Mutex<Value>,
     panel_header_regions: Mutex<panel_header::HeaderRegions>,
     status_bar_failed: Mutex<Option<u64>>,
@@ -481,7 +490,7 @@ impl EffectDesk {
                 let mut backend = entry.backend.shared();
                 backend.sync()?;
                 let caller = backend.caller;
-                let model = backend.model.as_ref().ok_or("No open project")?;
+                let model = backend.ensure_model()?;
                 let targets = model
                     .selected_layers()
                     .iter()
@@ -1848,7 +1857,7 @@ impl Builtins {
             platform: Default::default(),
             drop_lookup: Default::default(),
             errors: Default::default(),
-            facts: Mutex::new(json!({})),
+            facts: Mutex::new(Arc::new(json!({}))),
             status_bar: Mutex::new(Value::Null),
             panel_header_regions: Default::default(),
             status_bar_failed: Mutex::new(None),
@@ -1892,8 +1901,8 @@ impl Builtins {
             format!("window:{project}"),
             Config {
                 limits: Limits {
-                    // A mounted built-in holds about 10 MiB.
-                    initial_heap_bytes: 16 * 1024 * 1024,
+                    // Start small and grow dynamically via near-limit callback.
+                    initial_heap_bytes: 8 * 1024 * 1024,
                     ..Limits::default()
                 },
                 watchdog: WatchdogPolicy::default(),
@@ -1901,7 +1910,7 @@ impl Builtins {
                 host: broker.clone(),
                 watchdog_hooks: broker.clone(),
                 engine: Some(broker.clone()),
-                cache: CodeCache::new(4 * 1024 * 1024),
+                cache: shared_builtin_code_cache(),
                 // The process's one cage account: each isolate (the nine
                 // built-ins and the user's v4 extensions, §3.4/§3.7) starts
                 // at a 16 MiB slice and grows toward its own ceiling only
@@ -1962,6 +1971,17 @@ impl Builtins {
         {
             return false;
         }
+        if panel == "agent" {
+            let (working, attention, _, background) = self.agent_status();
+            if working || attention || background > 0 {
+                return false;
+            }
+            if let Ok(backend) = self.backend(panel)
+                && let Some(agent) = backend.shared().native.agent.clone()
+            {
+                *self.broker.carried.shared() = Some(agent);
+            }
+        }
         self.retire(panel);
         self.broker.parked.shared().insert(panel.into());
         true
@@ -1991,10 +2011,10 @@ impl Builtins {
         }
         let realm = self
             .pool
-            .builtin_panel_realm(panel, self.broker.wake.clone())?;
-        self.start_in(
+            .shared_builtin_panel_realm(panel, self.broker.wake.clone())?;
+        self.start_in_bundle(
             panel,
-            format!("{BUNDLE}\n__pmBuiltin.mount({})", json!(panel)),
+            format!("__pmBuiltin.mount({})", json!(panel)),
             realm,
         )
     }
@@ -2046,6 +2066,24 @@ impl Builtins {
         // wake the host with a failure as soon as it starts evaluating.
         let mut realms = self.realms.shared();
         let ticket = realm.eval(source)?;
+        realms.insert(panel.into(), realm);
+        Ok(ticket)
+    }
+    /// Evaluates the shared `BUNDLE` separately from the panel mount call so
+    /// every built-in panel and window hits one V8 `CodeCache` entry instead
+    /// of recompiling the entire bundle per panel.
+    fn start_in_bundle(
+        &self,
+        panel: &str,
+        mount_source: String,
+        realm: Realm,
+    ) -> Result<Ticket<Evaluation>> {
+        if matches!(panel, "agent" | "settings") {
+            self.broker.agent.add_realm(realm.clone());
+        }
+        let mut realms = self.realms.shared();
+        let _bundle = realm.eval(BUNDLE)?;
+        let ticket = realm.eval(mount_source)?;
         realms.insert(panel.into(), realm);
         Ok(ticket)
     }
@@ -2160,9 +2198,12 @@ impl Builtins {
             return Err(Error::Invalid("extension panel id is taken"));
         }
         self.broker.extensions.shared().insert(id.into());
-        let realm = self.pool.realm(RealmKind::V4Extension(id.into()))?;
+        let realm = self
+            .pool
+            .shared_builtin_panel_realm(id, self.broker.wake.clone())?;
+        let _bundle = realm.eval(BUNDLE)?;
         let ticket = realm.eval(format!(
-            "{BUNDLE}\n__pmBuiltin.mountExtension({},{},undefined,{})",
+            "__pmBuiltin.mountExtension({},{},undefined,{})",
             json!(id),
             json!(graph.to_string()),
             hot.map_or(Value::Null, |h| json!(h)),
@@ -2549,16 +2590,17 @@ impl Builtins {
     ) -> Option<Result<Ticket<Evaluation>>> {
         let realm = self.realms.shared().get(panel).cloned()?;
         let entry = self.broker.entry(panel)?;
-        {
+        let updated_facts = {
             let mut facts = self.broker.facts.shared();
-            facts["time"] = json!(time);
-            facts["playing"] = json!(playing);
-        }
+            let map = Arc::make_mut(&mut *facts);
+            map["time"] = json!(time);
+            map["playing"] = json!(playing);
+            facts.clone()
+        };
         let backend = entry.shared().backend.clone();
         {
             let mut backend = backend.shared();
-            backend.native.facts["time"] = json!(time);
-            backend.native.facts["playing"] = json!(playing);
+            backend.native.facts = updated_facts;
         }
         if !self.forks.shared().contains_key(panel) && !self.needs_publication(panel) {
             return None;
@@ -2655,6 +2697,7 @@ impl Builtins {
         self.broker.chrome.owners()
     }
     pub fn update_facts(&self, facts: Value) {
+        let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
         for entry in self.broker.all_entries() {
             entry.shared().backend.shared().native.facts = facts.clone();
@@ -3165,7 +3208,7 @@ impl Builtins {
         let mut event = entry
             .interaction
             .drive(
-                &mut entry.surface,
+                Arc::make_mut(&mut entry.surface),
                 generation,
                 entry.generation,
                 revision,
@@ -3688,7 +3731,7 @@ impl EngineProxy for Broker {
                     revoked: false,
                     backend,
                     router,
-                    surface: Surface::default(),
+                    surface: Arc::new(Surface::default()),
                     transfer: Default::default(),
                     overlay: Surface::default(),
                     overlay_interaction: Interaction::default(),
@@ -3766,13 +3809,30 @@ impl EngineProxy for Broker {
                     backend.tick().map_err(Error::Host)?;
                     self.forward_platform(&mut backend, panel, generation.number);
                 }
-                serde_json::to_value(
-                    entry
-                        .router
-                        .poll(input.as_u64().ok_or(Error::Invalid("request id"))?)
-                        .map_err(Error::Host)?,
-                )
-                .map_err(|e| Error::Host(e.to_string()))
+                Ok(match entry
+                    .router
+                    .poll(input.as_u64().ok_or(Error::Invalid("request id"))?)
+                    .map_err(Error::Host)?
+                {
+                    None => Value::Null,
+                    Some(ack) => {
+                        let mut m = serde_json::Map::with_capacity(10);
+                        m.insert("version".into(), ack.version.into());
+                        m.insert("realm".into(), ack.realm.into());
+                        m.insert("generation".into(), ack.generation.into());
+                        m.insert("project".into(), ack.project.into());
+                        m.insert("requestId".into(), ack.request_id.into());
+                        m.insert("revision".into(), ack.revision.into());
+                        m.insert("accepted".into(), ack.accepted.into());
+                        m.insert(
+                            "stateRevision".into(),
+                            ack.state_revision.map_or(Value::Null, Into::into),
+                        );
+                        m.insert("value".into(), ack.value.unwrap_or(Value::Null));
+                        m.insert("error".into(), ack.error.map_or(Value::Null, Into::into));
+                        Value::Object(m)
+                    }
+                })
             }
             "host.publications" => {
                 let before = {
@@ -3790,7 +3850,23 @@ impl EngineProxy for Broker {
                 // sheet asks the viewer to measure again); it goes now, not
                 // at the panel's next command.
                 self.forward_platform(&mut entry.backend.shared(), panel, generation.number);
-                serde_json::to_value(publications).map_err(|e| Error::Host(e.to_string()))
+                Ok(Value::Array(
+                    publications
+                        .into_iter()
+                        .map(|p| {
+                            let mut m = serde_json::Map::with_capacity(8);
+                            m.insert("version".into(), p.version.into());
+                            m.insert("realm".into(), p.realm.into());
+                            m.insert("generation".into(), p.generation.into());
+                            m.insert("project".into(), p.project.into());
+                            m.insert("subscription".into(), p.subscription.into());
+                            m.insert("revision".into(), p.revision.into());
+                            m.insert("sequence".into(), p.sequence.into());
+                            m.insert("value".into(), p.value);
+                            Value::Object(m)
+                        })
+                        .collect(),
+                ))
             }
             "host.retire" => {
                 entry.router.retire().map_err(Error::Host)?;
@@ -4124,7 +4200,7 @@ impl EngineProxy for Broker {
                 let started = std::time::Instant::now();
                 let commit = serde_json::from_value(input.clone())
                     .map_err(|e| Error::Host(e.to_string()))?;
-                match entry.surface.apply(commit) {
+                match Arc::make_mut(&mut entry.surface).apply(commit) {
                     Ok(_) => {
                         let applied = started.elapsed();
                         entry.interaction.reconcile(&entry.surface);
@@ -4140,7 +4216,7 @@ impl EngineProxy for Broker {
                         // nothing. Its revision still counts, and the view's
                         // events stay valid (nothing in them changed).
                         if entry.surface.last_commit_changed() {
-                            let surface = Arc::new(entry.surface.clone());
+                            let surface = Arc::clone(&entry.surface);
                             self.publications.shared().insert(
                                 panel.into(),
                                 Publication {
@@ -4305,7 +4381,7 @@ impl EngineProxy for Broker {
             "presets.choices" => {
                 let mut b = entry.backend.shared();
                 b.sync().map_err(Error::Host)?;
-                let m = b.model.as_mut().ok_or(Error::Invalid("No open project"))?;
+                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
                 let layer = input["layer"]
                     .as_str()
                     .map(str::to_owned)
@@ -4319,7 +4395,7 @@ impl EngineProxy for Broker {
                 let mut b = entry.backend.shared();
                 b.sync().map_err(Error::Host)?;
                 let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                let m = b.model.as_mut().ok_or(Error::Invalid("No open project"))?;
+                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
                 let layer = input["layer"]
                     .as_str()
                     .map(str::to_owned)
@@ -4767,8 +4843,13 @@ pub mod linked_folders;
 impl Builtins {
     pub fn update_folder_sync(&self, mut folders: BTreeMap<String, pm_panel_media::FolderSync>) {
         if let Some(p) = self.broker.kernel.published(&self.broker.project) {
-            if let Some(value) = p.snapshot.document.to_value() {
-                let (all, roots) = linked_folders::linked(&crate::data::wire(&value));
+            if let Some(asset_folders) = p
+                .snapshot
+                .root()
+                .and_then(|root| root.get("assetFolders"))
+            {
+                let stub = json!({ "assetFolders": crate::data::wire(&asset_folders.to_value()) });
+                let (all, roots) = linked_folders::linked(&stub);
                 for f in all.values() {
                     for root in &roots {
                         if f.path.starts_with(&all[root].path) {

@@ -28,7 +28,7 @@ pub struct Scene {
     pub content: u64,
 }
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
-const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const FRAME_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
@@ -43,9 +43,9 @@ fn focus_group_key(group: Option<&str>) -> u64 {
 /// frame finding all of them held by frames on screen or in flight takes one
 /// past it (the pool comes back as they land); twice it held is a leak.
 const POOL_BOUND: usize = 11;
-/// The most a paused composition-size surface may take: half the frame
-/// cache, so it always holds two.
-pub const PAUSED_FULL_BYTES: u64 = FRAME_CACHE_BYTES / 2;
+/// The most a paused composition-size surface may take: keeps a full 4K
+/// RGBA16F paused surface (63.3 MiB) eligible at 100% scale.
+pub const PAUSED_FULL_BYTES: u64 = 64 * 1024 * 1024;
 /// Projects large enough that a speculative plan or one GPU submission
 /// can keep the viewer waiting well past its next refresh.
 const LARGE_SCENE_LAYERS: usize = 256;
@@ -66,7 +66,7 @@ fn playback_cache_parts(reads_video: bool) -> (u64, u64, u64, u64, u64, u64) {
 
 /// The pool can borrow unused pyramid space within the target allowance.
 fn playback_pool_budget(targets: u64) -> u64 {
-    targets.min(96 << 20)
+    targets.min(64 << 20)
 }
 
 /// One viewer frame's request. The renderer's playback path, never an export.
@@ -879,15 +879,28 @@ impl Engine {
             self.renderer.release_idle_media();
         }
         self.renderer.trim(0);
+        if let Some(settler) = &self.settler
+            && !settler.busy()
+        {
+            settler.release();
+        }
         self.budgeted_playback = false;
         // The displayed surfaces are presentation state, not an idle cache.
         // Keep their pixels pinned until a replacement (or project close).
         self.invalidate_cache();
+        self.cache.shrink_to_fit();
         self.disk_next = None;
         self.pool.retain(|surface| Arc::strong_count(surface) > 1);
+        self.pool.shrink_to_fit();
         self.offscreen = None;
+        if let Some(compat) = &self.compat_document {
+            compat.release_idle();
+        }
         self.idle_released = true;
-        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        // Flush deferred wgpu/Metal command-buffer and resource destruction
+        // once the viewer is idle instead of holding them until the next frame.
+        self.gpu.queue.submit([]);
+        self.gpu.wait_idle();
     }
 
     /// Idle upkeep. The worker governed memory at the top of this loop pass
@@ -896,9 +909,13 @@ impl Engine {
     pub fn maintain_memory(&mut self) -> Maintained {
         let mut maintained = Maintained::default();
         // Kept paused decoders go when the app is hidden or in the
-        // background, or under memory pressure; drawing again (playhead
-        // moved, Play) and a project's release end them as well.
-        if self.idle_released && self.renderer.kept_decoders() > 0 && !keep_paused_decoders() {
+        // background, under memory pressure, or after 5 s of total idle
+        // (keeping immediate Play-after-Pause instant while stopping the 1 Hz
+        // wake timer and freeing VideoToolbox pixel-buffer pools once truly idle).
+        if self.idle_released
+            && self.renderer.kept_decoders() > 0
+            && (!keep_paused_decoders() || self.last_frame.elapsed() >= Duration::from_secs(5))
+        {
             self.renderer.release_kept_decoders();
             crate::memory::pressure_relief();
             maintained.released = true;
@@ -974,7 +991,10 @@ impl Engine {
     /// (60 %) and converted (40 %) frames receive it; it is returned at once
     /// on playback or export and two seconds after the drag otherwise.
     fn scrub_extra(&self) -> u64 {
-        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(0);
+        // Default to 32 MiB of temporary decoded/converted frame headroom while
+        // actively scrubbing (returned automatically 2 s after the drag stops
+        // and immediately under memory pressure) so scrubs hit cached GOP frames.
+        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(32);
         if mib == 0
             || crate::memory::pressure() != crate::memory::Pressure::Normal
             || !self.renderer.scrubbed_within(Duration::from_secs(2))
@@ -1088,15 +1108,15 @@ impl Engine {
             if let Some(settler) = &self.settler {
                 settler.budget(settling);
             }
-            // PM_FIX_SHARES: the remainder after output frames favours
-            // decoded frames (35 %) over stills (10 %); the parts still sum
-            // to the grant.
-            let shares = knob("PM_FIX_SHARES") == Some(1);
+            // Favour decoded frames (35 %) over stills (10 %) while paused or
+            // scrubbing so 4K/HD video clips stay cached instead of re-seeking
+            // cold on every scrub move. Set `PM_FIX_SHARES=0` to revert.
+            let shares = knob("PM_FIX_SHARES") != Some(0);
             let (frame_part, image_part, decoder_part, vector_part, pool_part, text_part) =
                 if playback {
                     playback_cache_parts(reads_video)
                 } else if shares {
-                    (35, 10, 25, 5, 10, 10)
+                    (30, 8, 22, 8, 22, 10)
                 } else {
                     (15, 20, 25, 5, 10, 10)
                 };
@@ -1104,7 +1124,7 @@ impl Engine {
             let frames =
                 knob("PM_ABL_FRAME_CACHE_MIB").map_or(cache * frame_part / 100, |m| m << 20);
             let shader_limit = if playback {
-                (cache * 3 / 100).min(32 << 20)
+                (cache * 3 / 100).min(16 << 20)
             } else {
                 0
             };
@@ -1137,12 +1157,17 @@ impl Engine {
                 pm_render::text::gpu::CACHE_BYTES
             };
             self.renderer.set_text_cache_budget(text_budget);
-            let vectors = cache * vector_part / 100;
+            // Keep at least 16 MiB for vector rasters during playback so 4K
+            // animated shapes never thrash CPU re-rasterization every frame.
+            let vectors = (cache * vector_part / 100).max(if playback { 16 << 20 } else { 0 });
             self.renderer.set_vector_cache_budget(vectors, 512);
             if playback {
                 self.renderer.trim_playback_aux(cache / 25);
             } else {
-                self.renderer.trim(vectors);
+                // `trim(bytes)` budgets pool + pyramids + vector together; pass
+                // `targets + vectors` so scrub/drag keeps pooled working targets
+                // and vector rasters instead of evicting both to 0 MB.
+                self.renderer.trim(targets + vectors);
             }
             if request != u64::MAX {
                 // The kept frames go; a settled picture handed over and
@@ -1343,6 +1368,7 @@ impl Engine {
             decoders: 32 << 20,
         });
         renderer.set_draw_reuse(true);
+        renderer.set_collect_quads(false);
         // A/B diagnostics: `PM_VECTOR_BATCHING=0` resolves every vector scene
         // on its own (`Renderer::set_vector_batching`).
         if std::env::var_os("PM_VECTOR_BATCHING").is_some_and(|v| v == "0") {

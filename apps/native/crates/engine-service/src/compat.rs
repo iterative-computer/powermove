@@ -234,7 +234,7 @@ fn need_key(need: &CompatNeed) -> NeedKey {
 }
 
 /// The rasters one revision's frames draw from, newest last.
-const MAX_BYTES: u64 = 256 << 20;
+const MAX_BYTES: u64 = 64 << 20;
 /// Answers kept at most (a pass-through costs no pixels but still a key).
 const MAX_ENTRIES: usize = 16_384;
 /// A need asked this long ago and never answered is asked again; a batch
@@ -675,6 +675,23 @@ impl CompatStore {
     }
     pub fn set_sink(&self, sink: Option<CompatSink>) {
         *self.sink.lock().unwrap() = sink;
+    }
+    /// Drops cached extension rasters when the viewer is idle and no batch is
+    /// in flight; the displayed surface keeps its pixels until the next frame.
+    pub fn release_idle(&self) {
+        let mut answers = self.answers.lock().unwrap();
+        if answers.in_flight.is_some() || answers.editing_since.is_some() {
+            return;
+        }
+        answers.map.clear();
+        answers.map.shrink_to_fit();
+        answers.order.clear();
+        answers.order.shrink_to_fit();
+        answers.by_layer.clear();
+        answers.by_layer.shrink_to_fit();
+        answers.earlier.clear();
+        answers.earlier.shrink_to_fit();
+        answers.bytes = 0;
     }
     pub(crate) fn set_redraw(&self, redraw: Arc<dyn Fn() + Send + Sync>) {
         *self.redraw.lock().unwrap() = Some(redraw);

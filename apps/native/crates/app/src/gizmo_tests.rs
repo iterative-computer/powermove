@@ -4957,7 +4957,7 @@ fn double_clicking_group_in_viewer_focuses_it_and_empty_canvas_exits(cx: &mut Te
     native.insert("focusedGroup", pm_model::Value::from("g"));
     let mut tl = pm_model::Map::new();
     tl.insert("nativeModel", pm_model::Value::Object(native));
-    ui.timeline = pm_model::Value::Object(tl);
+    ui.timeline = std::sync::Arc::new(pm_model::Value::Object(tl));
     s.rig
         .kernel
         .state_transaction(pm_kernel::state::StateTransaction {

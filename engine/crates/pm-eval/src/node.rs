@@ -107,7 +107,7 @@ pub fn to_number(node: Option<&Node>) -> f64 {
 /// are not array indices and not `length`.
 pub fn member<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
     match node?.kind() {
-        NodeKind::Object(map) => map.get(key.as_bytes()),
+        NodeKind::Object(map) => map.get_bytes(key.as_bytes()),
         _ => None,
     }
 }
@@ -190,7 +190,7 @@ pub fn array_index(key: &[u8]) -> Option<usize> {
 /// here; use [`get_checked`] where JavaScript would throw.
 pub fn get<'a>(base: &'a Node, key: &[u8]) -> Got<'a> {
     match base.kind() {
-        NodeKind::Object(map) => map.get(key).map_or(Got::Undefined, Got::Node),
+        NodeKind::Object(map) => map.get_bytes(key).map_or(Got::Undefined, Got::Node),
         NodeKind::Array(items) => {
             if key == b"length" {
                 return Got::Value(JsValue::Number(items.len() as f64));
@@ -231,9 +231,9 @@ pub fn get_checked<'a>(base: Option<&'a Node>, key: &[u8]) -> JsResult<Got<'a>> 
 pub fn is_property(node: Option<&Node>) -> bool {
     match node.map(Node::kind) {
         Some(NodeKind::Object(map)) => {
-            map.contains_key("v".as_bytes())
+            map.contains_bytes(b"v")
                 && matches!(
-                    map.get("kf".as_bytes()).map(Node::kind),
+                    map.get_bytes(b"kf").map(Node::kind),
                     Some(NodeKind::Array(_))
                 )
         }
@@ -247,8 +247,11 @@ pub fn has_kf_array(node: Option<&Node>) -> bool {
 }
 
 fn object_keys_in_js_order(map: &pm_model::json::ObjectMap<Node>) -> Vec<&JsString> {
+    if !map.keys().any(|k| array_index(k.as_bytes()).is_some()) {
+        return map.keys().collect();
+    }
     let mut integers: Vec<(usize, &JsString)> = Vec::new();
-    let mut others: Vec<&JsString> = Vec::new();
+    let mut others: Vec<&JsString> = Vec::with_capacity(map.len());
     for key in map.keys() {
         match array_index(key.as_bytes()) {
             Some(i) => integers.push((i, key)),
@@ -278,10 +281,31 @@ pub fn for_in_keys(node: Option<&Node>) -> Vec<JsString> {
 /// throws; callers write `x || {}`).
 pub fn entries(node: &Node) -> Vec<(JsString, Got<'_>)> {
     match node.kind() {
-        NodeKind::Object(map) => object_keys_in_js_order(map)
-            .into_iter()
-            .map(|k| (k.clone(), Got::Node(&map[k.as_bytes()])))
-            .collect(),
+        NodeKind::Object(map) => {
+            if !map.keys().any(|k| array_index(k.as_bytes()).is_some()) {
+                return map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Got::Node(v)))
+                    .collect();
+            }
+            let mut integers: Vec<(usize, &JsString, &Node)> = Vec::new();
+            let mut others: Vec<(&JsString, &Node)> = Vec::with_capacity(map.len());
+            for (k, v) in map.iter() {
+                match array_index(k.as_bytes()) {
+                    Some(i) => integers.push((i, k, v)),
+                    None => others.push((k, v)),
+                }
+            }
+            integers.sort_by_key(|(i, _, _)| *i);
+            let mut out = Vec::with_capacity(map.len());
+            for (_, k, v) in integers {
+                out.push((k.clone(), Got::Node(v)));
+            }
+            for (k, v) in others {
+                out.push((k.clone(), Got::Node(v)));
+            }
+            out
+        }
         NodeKind::Array(items) => items
             .iter()
             .enumerate()

@@ -667,7 +667,7 @@ impl DocumentSource {
                     cache_bytes: if playback {
                         16 * 1024 * 1024
                     } else {
-                        128 * 1024 * 1024
+                        32 * 1024 * 1024
                     },
                     final_output: matches!(tier, Tier::Final { .. }),
                 };

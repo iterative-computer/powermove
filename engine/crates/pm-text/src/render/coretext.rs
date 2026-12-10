@@ -164,6 +164,19 @@ impl CoreTextReference {
             let desc = self.collection_descriptor(id, run)?;
             unsafe { CTFont::with_font_descriptor(&desc, f64::from(run.size), std::ptr::null()) }
         };
+        // Prime `TFPFont`'s internal `TLockedLRUCache` and table directory on
+        // this single thread before `SharedFont` shares the `CTFont` across
+        // parallel `CTFontDrawGlyphs` workers (avoids macOS libFontParser races
+        // in `TBaseFont::GetMergeTable`, `SupportsConnectedLanguage`, and
+        // `TSFNTFont::GetTableOffset`).
+        for tag in [b"merg", b"maxp", b"OS/2"] {
+            let _ = unsafe {
+                font.table(
+                    u32::from_be_bytes(*tag),
+                    objc2_core_text::CTFontTableOptions(0),
+                )
+            };
+        }
         self.keep_font(key, font.clone(), run.data.len());
         Some(font)
     }
@@ -352,8 +365,20 @@ impl CoreTextReference {
         Some(if let Some(cg) = self.graphics.get(&source) {
             cg.clone()
         } else {
-            let data = CFData::from_bytes(run.data);
-            let provider = CGDataProvider::with_cf_data(Some(&data))?;
+            // Zero-copy CGDataProvider backed directly by FontBytes' shared
+            // (typically read-only mmap'd) buffer so 25+ MB system fonts are
+            // never duplicated into dirty heap RAM per renderer.
+            let provider = match id {
+                Source::Identity(font_id) => crate::font::FontBytes::lookup_shared(font_id)
+                    .filter(|shared| (**shared).as_ref().as_ptr() == run.data.as_ptr()
+                        && (**shared).as_ref().len() == run.data.len())
+                    .and_then(cg_data_provider_shared),
+                Source::Address(_) => None,
+            }
+            .or_else(|| {
+                let data = CFData::from_bytes(run.data);
+                CGDataProvider::with_cf_data(Some(&data))
+            })?;
             let cg = CGFont::with_data_provider(&provider)?;
             if run.data.len() <= FONT_SOURCE_BYTES {
                 self.source_bytes += run.data.len();
@@ -361,6 +386,49 @@ impl CoreTextReference {
             }
             cg
         })
+    }
+}
+
+fn cg_data_provider_shared(
+    shared: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+) -> Option<CFRetained<objc2_core_graphics::CGDataProvider>> {
+    use objc2_core_graphics::CGDataProvider;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    unsafe extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> *mut CGDataProvider;
+    }
+    unsafe extern "C" fn release_shared(info: *mut c_void, _data: *const c_void, _size: usize) {
+        if !info.is_null() {
+            unsafe {
+                drop(Box::from_raw(
+                    info.cast::<Arc<dyn AsRef<[u8]> + Send + Sync>>(),
+                ));
+            }
+        }
+    }
+
+    let slice = (*shared).as_ref();
+    let ptr = slice.as_ptr().cast::<c_void>();
+    let len = slice.len();
+    let boxed = Box::into_raw(Box::new(shared)).cast::<c_void>();
+    let raw = unsafe { CGDataProviderCreateWithData(boxed, ptr, len, Some(release_shared)) };
+    match NonNull::new(raw) {
+        Some(nn) => Some(unsafe { CFRetained::from_raw(nn) }),
+        None => {
+            unsafe {
+                drop(Box::from_raw(
+                    boxed.cast::<Arc<dyn AsRef<[u8]> + Send + Sync>>(),
+                ));
+            }
+            None
+        }
     }
 }
 

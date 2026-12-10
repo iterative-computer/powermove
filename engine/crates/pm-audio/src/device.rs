@@ -317,6 +317,12 @@ impl OutputStream {
             .pause()
             .map_err(|e| AudioError::Device(e.to_string()))
     }
+
+    pub fn play(&self) -> Result<()> {
+        self.stream
+            .play()
+            .map_err(|e| AudioError::Device(e.to_string()))
+    }
 }
 
 /// Bound 44.1/48 kHz callback phase to about 1.5 ms.

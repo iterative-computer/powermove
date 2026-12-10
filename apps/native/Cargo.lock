@@ -6689,6 +6689,7 @@ dependencies = [
  "sha2",
  "url",
  "v8",
+ "zstd",
 ]
 
 [[package]]
