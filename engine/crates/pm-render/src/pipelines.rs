@@ -11,6 +11,7 @@ pub(crate) struct LazyPipeline<P> {
 
 pub(crate) type LazyRenderPipeline = LazyPipeline<wgpu::RenderPipeline>;
 pub(crate) type LazyComputePipeline = LazyPipeline<wgpu::ComputePipeline>;
+pub(crate) type LazyShaderModule = LazyPipeline<wgpu::ShaderModule>;
 
 impl<P> LazyPipeline<P> {
     pub(crate) fn new(create: impl FnOnce() -> P + Send + 'static) -> Self {
@@ -117,9 +118,9 @@ pub struct Pipelines {
     pub source_layout: wgpu::BindGroupLayout,
     pub depth_layout: wgpu::BindGroupLayout,
     pub linear: wgpu::Sampler,
-    pub id_draw: wgpu::RenderPipeline,
-    pub id_solid: wgpu::RenderPipeline,
-    pub id_3d: wgpu::RenderPipeline,
+    id_draw: LazyRenderPipeline,
+    id_solid: LazyRenderPipeline,
+    id_3d: LazyRenderPipeline,
     /// The compositing passes (`crate::composite`).
     pub(crate) ops: crate::composite::gpu::OpPipelines,
     draw: [Arc<LazyRenderPipeline>; 3],
@@ -133,7 +134,7 @@ pub struct Pipelines {
     solid_add: [Arc<LazyRenderPipeline>; 3],
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
-    source: [wgpu::ComputePipeline; 3],
+    source: [LazyComputePipeline; 3],
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
 }
@@ -193,40 +194,39 @@ impl Pipelines {
         let (inverse, _) = inverse_and_round
             .split_once("@fragment\nfn fs_solid")
             .expect("rounded fragment section");
-        let composite = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render composite"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}// `FRAG_BACKGROUND_FILL`{}",
-                    pm_color::wgsl::COLOR,
-                    shared,
-                    other_body,
-                )
-                .into(),
+        let lazy_module = |label: &'static str, code: String| {
+            let device = device.clone();
+            Arc::new(LazyShaderModule::new(move || {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                })
+            }))
+        };
+        let composite = lazy_module(
+            "pm-render composite",
+            format!(
+                "{}\n{}// `FRAG_BACKGROUND_FILL`{}",
+                pm_color::wgsl::COLOR,
+                shared,
+                other_body,
             ),
-        });
-        let solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render analytic solid"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{solid_shared}\n// Solid layers:{solid_body}").into(),
+        );
+        let solid_shader = lazy_module(
+            "pm-render analytic solid",
+            format!("{solid_shared}\n// Solid layers:{solid_body}"),
+        );
+        let rect_vertex_shader = lazy_module(
+            "pm-render rectangle vertex",
+            format!("{solid_shared}\n// Solid layers:{rect_vertex}"),
+        );
+        let rect_fragment_shader = lazy_module(
+            "pm-render rectangle fragment",
+            format!(
+                "{}\nstruct Poly {{{}// The inverse{}// Rect-only fragment.{}",
+                solid_shared, polygon_tail, inverse, rect_fragment,
             ),
-        });
-        let rect_vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render rectangle vertex"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{solid_shared}\n// Solid layers:{rect_vertex}").into(),
-            ),
-        });
-        let rect_fragment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render rectangle fragment"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\nstruct Poly {{{}// The inverse{}// Rect-only fragment.{}",
-                    solid_shared, polygon_tail, inverse, rect_fragment,
-                )
-                .into(),
-            ),
-        });
+        );
         let uniform = |binding, visibility, dynamic, size: u64| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -265,7 +265,7 @@ impl Pipelines {
             entries: &[uniform(
                 2,
                 wgpu::ShaderStages::FRAGMENT,
-                false,
+                true,
                 size_of::<FillUniform>() as u64,
             )],
         });
@@ -357,12 +357,12 @@ impl Pipelines {
                 } else if format == wgpu::TextureFormat::Rgba16Float {
                     half_modules.module(&device, entry)
                 } else {
-                    fragment_shader
+                    fragment_shader.get().clone()
                 };
                 let vertex_shader = if entry == "fs_scene" {
                     fragment_shader.clone()
                 } else {
-                    vertex_shader
+                    vertex_shader.get().clone()
                 };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(entry),
@@ -423,11 +423,12 @@ impl Pipelines {
             let composite = composite.clone();
             let draw_layout = draw_layout.clone();
             LazyRenderPipeline::new(move || {
+                let composite = composite.get();
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("fs_flip"),
                     layout: Some(&draw_layout),
                     vertex: wgpu::VertexState {
-                        module: &composite,
+                        module: composite,
                         entry_point: Some("vs"),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -440,7 +441,7 @@ impl Pipelines {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &composite,
+                        module: composite,
                         entry_point: Some("fs_flip"),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -524,34 +525,38 @@ impl Pipelines {
             ),
         ]
         .map(|(_, name, bits, layout)| {
-            let code = format!(
-                "{}\n{}\n{}\n{}\n{}",
-                pm_color::wgsl::COLOR,
-                pm_color::tonemap::wgsl(),
-                pm_color::cst::tone_wgsl(),
-                pm_color::camera_log::wgsl(),
-                include_str!("shaders/source.wgsl")
-                    .replace("OUT_FORMAT", name)
-                    .replace("OUT_BITS", bits)
-            );
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pm-render source"),
-                source: wgpu::ShaderSource::Wgsl(code.into()),
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("pm-render source"),
-                layout: Some(&layout_with(&[layout])),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
+            let device = device.clone();
+            let pipeline_layout = layout_with(&[layout]);
+            LazyComputePipeline::new(move || {
+                let code = format!(
+                    "{}\n{}\n{}\n{}\n{}",
+                    pm_color::wgsl::COLOR,
+                    pm_color::tonemap::wgsl(),
+                    pm_color::cst::tone_wgsl(),
+                    pm_color::camera_log::wgsl(),
+                    include_str!("shaders/source.wgsl")
+                        .replace("OUT_FORMAT", name)
+                        .replace("OUT_BITS", bits)
+                );
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render source"),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pm-render source"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
             })
         });
-        // The depth and id surface.
-        let id_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render id"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/id.wgsl").into()),
-        });
+        // The depth and id surface (compiled lazily on first depth_id request).
+        let id_module = lazy_module(
+            "pm-render id",
+            include_str!("shaders/id.wgsl").to_owned(),
+        );
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pm depth"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -565,35 +570,41 @@ impl Pipelines {
                 count: None,
             }],
         });
-        let id_pipeline = |layout: &wgpu::PipelineLayout, entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &id_module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &id_module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
+        let id_pipeline = |layout: &wgpu::PipelineLayout, entry: &'static str| {
+            let device = device.clone();
+            let layout = layout.clone();
+            let id_module = id_module.clone();
+            LazyRenderPipeline::new(move || {
+                let id_module = id_module.get();
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: id_module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: id_module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
             })
         };
         let id_draw = id_pipeline(&draw_layout, "fs_id_draw");
@@ -736,8 +747,20 @@ impl Pipelines {
         }
     }
 
+    pub fn id_draw(&self) -> &wgpu::RenderPipeline {
+        self.id_draw.get()
+    }
+
+    pub fn id_solid(&self) -> &wgpu::RenderPipeline {
+        self.id_solid.get()
+    }
+
+    pub fn id_3d(&self) -> &wgpu::RenderPipeline {
+        self.id_3d.get()
+    }
+
     pub fn source(&self, format: wgpu::TextureFormat) -> &wgpu::ComputePipeline {
-        &self.source[format_index(format)]
+        self.source[format_index(format)].get()
     }
 
     /// The source pass bind group layout for its output storage format.

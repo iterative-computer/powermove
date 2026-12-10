@@ -295,7 +295,9 @@ const slots = (value: Data): unknown[] => {
  */
 export class DocumentMirror {
   private root: Data;
-  private base: Data;
+  /** Lazily cloned from `root` before the first local mutation so read-only
+   * sessions never hold a duplicate 60+ MB copy of large projects in V8. */
+  private base: Data | null = null;
   private dirty = new Set<object>();
   private links = new WeakMap<object, Link>();
   private views = new WeakMap<object, any>();
@@ -306,11 +308,84 @@ export class DocumentMirror {
   /** An extension replaced the whole project and holds it: every boundary
    * compares the whole tree, as before views. */
   private rawRoot = false;
+  /** Large projects stage a lightweight skeleton (`__pmLazyComps`, per-layer
+   * `__pmLazyLayer` headers) and hydrate only the specific layer or `comps`
+   * actually touched without triggering write-tracking. */
+  private lazyComps = false;
+  private lazyLayers = false;
+  private hydrateCompsFn: (() => Data) | null = null;
+  private hydrateLayerFn: ((id: string) => Data | null) | null = null;
   /** `owned`: the caller hands `document` over (a parsed publication), so it
    * becomes the live tree rather than being copied a second time. */
-  constructor(document: Data, { owned = false } = {}) {
-    this.base = copy(document);
+  constructor(
+    document: Data,
+    {
+      owned = false,
+      hydrateComps,
+      hydrateLayer,
+    }: {
+      owned?: boolean;
+      hydrateComps?: () => Data;
+      hydrateLayer?: (id: string) => Data | null;
+    } = {},
+  ) {
+    this.hydrateCompsFn = hydrateComps ?? null;
+    this.hydrateLayerFn = hydrateLayer ?? null;
+    if (document && typeof document === "object") {
+      if (document.__pmLazyComps) {
+        delete document.__pmLazyComps;
+        this.lazyComps = !!this.hydrateCompsFn;
+      }
+      if (document.__pmLazyLayers) {
+        delete document.__pmLazyLayers;
+        this.lazyLayers = !!this.hydrateLayerFn;
+      }
+    }
     this.root = owned ? document : copy(document);
+    this.base = null;
+  }
+  get isLazy(): boolean {
+    return this.lazyComps || this.lazyLayers;
+  }
+  private ensureBase(): Data {
+    if (this.base === null) {
+      this.base = copy(this.root);
+    }
+    return this.base;
+  }
+  private ensureCompsHydrated(): void {
+    if (!this.lazyComps || !this.hydrateCompsFn) return;
+    this.lazyComps = false;
+    const comps = this.hydrateCompsFn();
+    if (comps && typeof comps === "object") {
+      if (this.base !== null) {
+        this.base.comps = copy(comps);
+      }
+      this.root.comps = comps;
+    }
+  }
+  private ensureLayerHydrated(target: Data): void {
+    if (!target || !target.__pmLazyLayer || !this.hydrateLayerFn) return;
+    delete target.__pmLazyLayer;
+    const id = typeof target.id === "string" ? target.id : "";
+    if (!id) return;
+    const full = this.hydrateLayerFn(id);
+    if (!full || typeof full !== "object") return;
+    delete full.__pmLazyLayer;
+    if (this.base !== null && Array.isArray(this.base.layers)) {
+      const baseLayer = this.base.layers.find((l: any) => l?.id === id);
+      if (baseLayer && typeof baseLayer === "object") {
+        delete baseLayer.__pmLazyLayer;
+        for (const [k, v] of Object.entries(full)) {
+          baseLayer[k] = copy(v);
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(full)) {
+      if (!Object.hasOwn(target, k)) {
+        target[k] = v;
+      }
+    }
   }
   get document(): Data {
     return this.rawRoot ? this.root : this.view(this.root);
@@ -356,6 +431,16 @@ export class DocumentMirror {
     const mirror = this;
     view = new Proxy(raw, {
       get(target, key) {
+        if (key === "__pmLazyLayer") return undefined;
+        if (mirror.lazyComps && target === mirror.root && key === "comps") {
+          mirror.ensureCompsHydrated();
+        } else if (
+          target.__pmLazyLayer &&
+          typeof key === "string" &&
+          !Object.hasOwn(target, key)
+        ) {
+          mirror.ensureLayerHydrated(target);
+        }
         const value = target[key];
         if (value === null || typeof value !== "object") return value;
         const link = mirror.links.get(value);
@@ -368,13 +453,55 @@ export class DocumentMirror {
         // Electron: they are tracked slot by slot, not through a view.
         return mirror.adopted.has(value) ? value : mirror.view(value);
       },
+      has(target, key) {
+        if (key === "__pmLazyLayer") return false;
+        if (mirror.lazyComps && target === mirror.root && key === "comps") {
+          mirror.ensureCompsHydrated();
+        } else if (
+          target.__pmLazyLayer &&
+          typeof key === "string" &&
+          !Object.hasOwn(target, key)
+        ) {
+          mirror.ensureLayerHydrated(target);
+        }
+        return Reflect.has(target, key);
+      },
+      ownKeys(target) {
+        if (target.__pmLazyLayer) {
+          mirror.ensureLayerHydrated(target);
+        }
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "__pmLazyLayer") return undefined;
+        if (
+          target.__pmLazyLayer &&
+          typeof key === "string" &&
+          !Object.hasOwn(target, key)
+        ) {
+          mirror.ensureLayerHydrated(target);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
       set(target, key, value) {
+        if (mirror.lazyComps && target === mirror.root && key === "comps") {
+          mirror.ensureCompsHydrated();
+        } else if (target.__pmLazyLayer) {
+          mirror.ensureLayerHydrated(target);
+        }
+        mirror.ensureBase();
         const slot = Array.isArray(target) ? Number(key) : (key as string);
         target[key] = mirror.adopt(value, target, slot);
         mirror.dirty.add(target);
         return true;
       },
       defineProperty(target, key, descriptor) {
+        if (mirror.lazyComps && target === mirror.root && key === "comps") {
+          mirror.ensureCompsHydrated();
+        } else if (target.__pmLazyLayer) {
+          mirror.ensureLayerHydrated(target);
+        }
+        mirror.ensureBase();
         const slot = Array.isArray(target) ? Number(key) : (key as string);
         if ("value" in descriptor)
           descriptor = {
@@ -385,6 +512,12 @@ export class DocumentMirror {
         return Reflect.defineProperty(target, key, descriptor);
       },
       deleteProperty(target, key) {
+        if (mirror.lazyComps && target === mirror.root && key === "comps") {
+          mirror.ensureCompsHydrated();
+        } else if (target.__pmLazyLayer) {
+          mirror.ensureLayerHydrated(target);
+        }
+        mirror.ensureBase();
         mirror.dirty.add(target);
         return Reflect.deleteProperty(target, key);
       },
@@ -441,6 +574,7 @@ export class DocumentMirror {
   }
   /** Every changed value is validated by `copy`; unchanged values equal `base`. */
   pending(): Patch[] {
+    if (this.base === null) return [];
     const changes: Patch[] = [];
     for (const path of this.written()) {
       const before = at(this.base, path),
@@ -465,38 +599,68 @@ export class DocumentMirror {
     return this.dirty.size > 0 || this.written().length > 0;
   }
   restore(snapshot: Data): void {
+    this.ensureBase();
     reconcile(this.root, snapshot);
     this.dirty.add(this.root);
   }
   replace(document: Data): void {
+    this.ensureBase();
     const raw = raws.get(document);
     this.root = raw ?? document;
     this.rawRoot ||= !raw;
     this.dirty.add(this.root);
   }
   accept(document: Data): void {
-    this.base = copy(document);
+    if (document && typeof document === "object") {
+      if (document.__pmLazyComps) {
+        delete document.__pmLazyComps;
+        this.lazyComps = !!this.hydrateCompsFn;
+      } else {
+        this.lazyComps = false;
+      }
+      if (document.__pmLazyLayers) {
+        delete document.__pmLazyLayers;
+        this.lazyLayers = !!this.hydrateLayerFn;
+      } else {
+        this.lazyLayers = false;
+      }
+    } else {
+      this.lazyComps = false;
+      this.lazyLayers = false;
+    }
     reconcile(this.root, document);
+    this.base = null;
     this.dirty.clear();
     this.sent();
   }
   /** Drops local writes, and those of `sent`, where they were made. */
   discard(sent: Patch[] = []): void {
-    this.settle(
-      [...this.written(), ...sent.map((op) => op.path)].map((path) => ({
-        path,
-      })),
-    );
+    if (this.base !== null) {
+      this.settle(
+        [...this.written(), ...sent.map((op) => op.path)].map((path) => ({
+          path,
+        })),
+      );
+    }
     this.dirty.clear();
     this.sent();
+    if (this.adopted.size === 0 && !this.rawRoot) {
+      this.base = null;
+    }
   }
   /** Brings the live tree back to `base` wherever `ops` reached it, keeping
    * retained references. Whole-document publications reconcile everything. */
   settle(ops: { path: Path }[]): void {
-    this.reconcileAt(outermost(ops.map((op) => op.path)));
+    if (this.base !== null) {
+      this.reconcileAt(outermost(ops.map((op) => op.path)));
+      if (this.dirty.size === 0 && this.adopted.size === 0 && !this.rawRoot) {
+        this.base = null;
+      }
+    }
     this.sent();
   }
   private reconcileAt(paths: Path[]): void {
+    if (this.base === null) return;
     for (const path of paths) {
       if (!path.length) {
         reconcile(this.root, this.base);
@@ -538,22 +702,64 @@ export class DocumentMirror {
   }
   /** The last authoritative tree. Callers treat it as read-only. */
   get acknowledged(): Data {
-    return this.base;
+    return this.base ?? this.root;
   }
   setAcknowledged(document: Data): void {
+    if (document && typeof document === "object") {
+      if (document.__pmLazyComps) {
+        delete document.__pmLazyComps;
+        this.lazyComps = !!this.hydrateCompsFn;
+      } else {
+        this.lazyComps = false;
+      }
+      if (document.__pmLazyLayers) {
+        delete document.__pmLazyLayers;
+        this.lazyLayers = !!this.hydrateLayerFn;
+      } else {
+        this.lazyLayers = false;
+      }
+    } else {
+      this.lazyComps = false;
+      this.lazyLayers = false;
+    }
     this.base = copy(document);
   }
-  /** Native operations against `base`, without rebuilding the whole tree. */
+  /** Native operations against `base` (or directly against `root` when no
+   * local writes exist), without rebuilding the whole tree. */
   applyOps(ops: Data[]): void {
+    const target = this.base ?? this.root;
+    const direct = this.base === null;
     for (const op of ops) {
       if (!op.path.length) {
-        this.base = copy(op.value);
+        if (direct) {
+          reconcile(this.root, op.value);
+        } else {
+          this.base = copy(op.value);
+        }
         continue;
       }
-      let parent = this.base;
-      for (const part of op.op ? op.path : op.path.slice(0, -1))
+      if (this.lazyComps && op.path[0] === "comps") {
+        continue;
+      }
+      let parent = target;
+      let skipped = false;
+      const walkParts = op.op ? op.path : op.path.slice(0, -1);
+      for (const part of walkParts) {
+        if (!parent || typeof parent !== "object") {
+          skipped = true;
+          break;
+        }
+        if (parent.__pmLazyLayer && !Object.hasOwn(parent, part)) {
+          skipped = true;
+          break;
+        }
         parent = parent[part];
+      }
+      if (skipped || !parent || typeof parent !== "object") continue;
       const key = op.path.at(-1)!;
+      if (!op.op && parent.__pmLazyLayer && !Object.hasOwn(parent, key)) {
+        continue;
+      }
       if (op.op === "order") {
         const items = new Map(parent.map((item: Data) => [item.id, item]));
         parent.splice(
@@ -567,12 +773,19 @@ export class DocumentMirror {
           parent.findIndex((item: Data) => item.id === op.id),
           1,
         );
-      else if (op.exists) parent[key] = copy(op.value);
-      else delete parent[key];
+      else if (op.exists) {
+        if (direct && Object.hasOwn(parent, key)) {
+          const current = parent[key];
+          const next = reconcile(current, op.value);
+          if (next !== current) parent[key] = next;
+        } else {
+          parent[key] = copy(op.value);
+        }
+      } else delete parent[key];
     }
   }
   /** Native writes received before our flush win only where we did not write. */
-  receive(document: Data, previous: Data = this.base): void {
+  receive(document: Data, previous: Data = this.acknowledged): void {
     try {
       const local = diff(previous, this.root);
       const authoritative = copy(document);

@@ -56,6 +56,10 @@ export interface RealmOptions {
   capabilities?: Data;
   /** Shared Svelte/compiler modules are supplied by the embedding runtime. */
   runtimeModules?: Data;
+  /** Hydrates lazy stored `comps` on first access to `PM.proj.comps`. */
+  hydrateComps?: () => Data;
+  /** Hydrates a single lazy layer on first access to a non-header field. */
+  hydrateLayer?: (id: string) => Data | null;
 }
 /** What a base raster was asked for, and whether the override changed it. */
 type BaseState = {
@@ -134,7 +138,11 @@ export class CompatRealm {
     const { document, ...initial } = options.initial;
     this.options = { ...options, initial: initial as Publication };
     this.publication = { ...copy(initial), document: undefined };
-    this.mirror = new DocumentMirror(document, { owned: true });
+    this.mirror = new DocumentMirror(document, {
+      owned: true,
+      hydrateComps: options.hydrateComps,
+      hydrateLayer: options.hydrateLayer,
+    });
     this.workspaceValue = copy(initial.workspace);
     this.selection = copy(initial.selection);
     this.channel = new HostChannel(

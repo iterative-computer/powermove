@@ -859,6 +859,7 @@ pub(crate) fn comp_pass<'d>(
         background(scope.comp)
     };
     let view = b.level_view(scope, width, height, scale);
+    let facts = b.pass_facts(scope.comp, &all);
     // The built-in pixel contract: an effect or transition without an owner
     // binding reads its pixel sizes (`u_texel`, `u_res`, `v_px`,
     // `texelFetch`) on the grid it is drawn on. At another density than the
@@ -887,7 +888,8 @@ pub(crate) fn comp_pass<'d>(
             cached
         } else {
             let mut found = false;
-            for &layer in &all {
+            for &idx in &facts.density_candidates {
+                let layer = all[idx];
                 match host.needs_composition_density(scope, layer, time, b.final_output) {
                     Ok(true) => {
                         found = true;
@@ -991,7 +993,7 @@ pub(crate) fn comp_pass<'d>(
         return plan;
     }
     let parent_id = group_parent.map(|g| node::get(g, b"id").to_js());
-    let facts = b.pass_facts(scope.comp, &all);
+    let has_3d = facts.needs_3d_order_at(time);
     let omit_empty_groups = b.interactive_rasters()
         && b.material.is_none()
         && b.matte_depth == 0
@@ -1008,11 +1010,18 @@ pub(crate) fn comp_pass<'d>(
         // Unexpanded children can be ordering barriers in a 3D pass.
         let early_boundary = |layer: &Node, at| {
             omit_empty_groups
-                && !facts.has_3d
+                && !has_3d
                 && (facts.group_outside(layer, at)
                     || (statically_disabled(layer) && facts.has_group_span(layer)))
         };
         let point_edit = point_edit_target(scope, b);
+        let fast_root = group_parent.is_none()
+            && b.material.is_none()
+            && omit_empty_groups
+            && time.is_finite()
+            && !has_3d
+            && point_edit.is_none()
+            && b.matte_depth == 0;
         let compute = |s: &mut Scope<'_, 'd>, groups: &mut Vec<&'d Node>| {
             s.compositing_layers_with(&all, &facts.owners, parent_id.as_ref(), &mut |s, l| {
                 groups.push(l);
@@ -1027,7 +1036,15 @@ pub(crate) fn comp_pass<'d>(
                 s.group_creates_compositing_boundary(l, time, blur_on, &known)
             })
         };
-        let result = if b.can_reuse_draws()
+        let result = if fast_root {
+            let active = facts.active_root_layers(&all, time);
+            scope.compositing_layers_from(&all, &facts.owners, active, &mut |s, l| {
+                if early_boundary(l, time) {
+                    return Ok(true);
+                }
+                s.group_creates_compositing_boundary(l, time, blur_on, &known)
+            })
+        } else if b.can_reuse_draws()
             && point_edit.is_none()
             && b.matte_depth == 0
             && let Some(reuse) = b.reuse.as_deref_mut().filter(|r| r.geometry_active)
@@ -1062,7 +1079,7 @@ pub(crate) fn comp_pass<'d>(
         b.options3d.view.as_ref(),
         b.precomp_depth == 0,
         b.material.is_none(),
-        facts.has_3d,
+        has_3d,
         b.reuse
             .as_deref_mut()
             .filter(|r| r.geometry_active)
@@ -1088,15 +1105,22 @@ pub(crate) fn comp_pass<'d>(
     let regular_pass = b.material.is_none();
     let outside_span =
         |layer: &Node| regular_pass && pm_eval::evaluator::outside_layer_span(layer, time);
-    let pairs: Vec<_> = pass
-        .iter()
-        .filter(|&&layer| !outside_span(layer))
-        .filter_map(|&layer| {
-            let overlap =
-                pm_eval::cut_transition::overlap(scope.comp.root(), layer, scope.layers(), time)?;
-            overlap.incoming.then_some((layer, overlap.peer))
-        })
-        .collect();
+    let pairs: Vec<_> = if facts.has_paired_transitions {
+        pass.iter()
+            .filter(|&&layer| !outside_span(layer))
+            .filter_map(|&layer| {
+                let overlap = pm_eval::cut_transition::overlap(
+                    scope.comp.root(),
+                    layer,
+                    scope.layers(),
+                    time,
+                )?;
+                overlap.incoming.then_some((layer, overlap.peer))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Very short clips can overlap both neighbouring cuts. Resolve their
     // ordering as a chain, even when the stored stack interleaves the clips.
     for _ in 0..pairs.len() {
@@ -1137,11 +1161,11 @@ pub(crate) fn comp_pass<'d>(
         if outside_span(layer) {
             continue;
         }
-        let id = node::get(layer, b"id").to_js();
-        if facts.matte_sources.contains(&id) {
+        let id = node::get(layer, b"id");
+        if facts.matte_sources.contains_got(&id) {
             continue;
         }
-        let ty = js::layer_type(layer);
+        let ty = js::layer_type_str(layer);
         if omit_empty_groups
             && ty == "group"
             && (facts.group_outside(layer, time) || statically_disabled(layer))
@@ -1161,7 +1185,7 @@ pub(crate) fn comp_pass<'d>(
         // the glyph cache. Ordinary interleaved draws share this wave.
         if !text_run.draws.is_empty()
             && !candidate
-            && (matches!(ty.as_str(), "text" | "captions" | "group" | "precomp")
+            && (matches!(ty.as_ref(), "text" | "captions" | "group" | "precomp")
                 || has("fx")
                 || js::flag(layer, "matteSource"))
         {
@@ -1315,7 +1339,7 @@ fn draw_layer<'d>(
         b.compat_probe_only = true;
         return drawn.map(|_| None);
     }
-    let ty = js::layer_type(layer);
+    let ty = js::layer_type_str(layer);
     if b.precomp_depth == 0
         && !b.forced_on.is_some_and(|p| std::ptr::eq(p, layer))
         && let Some(focus) = b.focus_group.as_deref()
@@ -1324,10 +1348,10 @@ fn draw_layer<'d>(
         if let Some(&(i, duplicate)) = scope.layer_index().strings.get(&focus_id) {
             let focus_layer = &scope.layers()[i];
             let focus_js = JsValue::String(focus_id);
-            let is_focus_group = js::layer_type(focus_layer) == "group"
+            let is_focus_group = js::layer_type_str(focus_layer) == "group"
                 || (duplicate
                     && all.iter().any(|&l| {
-                        js::layer_type(l) == "group"
+                        js::layer_type_str(l) == "group"
                             && pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &focus_js)
                     }));
             if is_focus_group
@@ -1351,7 +1375,7 @@ fn draw_layer<'d>(
             return Ok(None);
         }
     }
-    if ty != "group" && matches!(ty.as_str(), "null" | "audio") {
+    if ty != "group" && matches!(ty.as_ref(), "null" | "audio") {
         return Ok(None);
     }
     let active = if b.forced_on.is_some_and(|p| std::ptr::eq(p, layer)) {
@@ -1374,9 +1398,10 @@ fn draw_layer<'d>(
     if alpha <= 0.001 {
         return Ok(None);
     }
-    let comp_id = scope.comp.id().to_string_lossy();
+    let comp_id = scope.comp.id();
     let refuse = |b: &mut Build<'_>, f: Feature| {
-        b.unsupported.push(Unsupported::layer(&comp_id, layer, f));
+        b.unsupported
+            .push(Unsupported::layer(&comp_id.to_string_lossy(), layer, f));
     };
     let has_fx = scope.has_renderable_effects(layer, time)?;
     let source_owner = has_fx && node::is_str(node::member(Some(layer), "effectSpace"), "source");
@@ -1680,7 +1705,7 @@ fn draw_layer<'d>(
                 matrix: full,
                 content: Content::Texture {
                     source: Source::Accumulate(Arc::new(CompPlan {
-                        composition: comp_id.clone(),
+                        composition: comp_id.to_string_lossy(),
                         group: true,
                         width,
                         height,
@@ -1818,8 +1843,11 @@ fn draw_layer<'d>(
             .expect("checked above")
             .take_unsupported()
         {
-            b.unsupported
-                .push(Unsupported::layer(&comp_id, layer, Feature::Text(what)));
+            b.unsupported.push(Unsupported::layer(
+                &comp_id.to_string_lossy(),
+                layer,
+                Feature::Text(what),
+            ));
         }
         if let Some((fx_animators, buckets)) = bucketed {
             if buckets.is_empty() {
@@ -1944,7 +1972,7 @@ fn draw_layer<'d>(
                 matrix: full,
                 content: Content::Texture {
                     source: Source::Comp(Arc::new(CompPlan {
-                        composition: comp_id.clone(),
+                        composition: comp_id.to_string_lossy(),
                         group: true,
                         width,
                         height,
@@ -2091,7 +2119,7 @@ fn layer_draw_with_padding<'d>(
     let camera_preview = b.camera_preview() && scope.view_camera.is_some();
     if camera_preview
         && !b.record_projection
-        && matches!(ty.as_str(), "shape" | "solid")
+        && matches!(ty.as_ref(), "shape" | "solid")
         && b.compat
             .is_none_or(|raster| !raster.producing(crate::compat::CompatSource::RasterOverride))
         && !node::truthy(node::member(

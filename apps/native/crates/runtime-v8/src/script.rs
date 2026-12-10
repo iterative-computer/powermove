@@ -26,8 +26,8 @@ pub const OVERFLOW_MAX: usize = 8 * MIB;
 /// scripts paging around it). A bigger value is kept whole for paging.
 pub const OUTPUT_BYTES: usize = 64 * 1024;
 
-const MAX_POOL_WORKERS: usize = 4;
-const WORKER_IDLE: Duration = Duration::from_secs(300);
+const MAX_POOL_WORKERS: usize = 2;
+const WORKER_IDLE: Duration = Duration::from_secs(30);
 const LIB_CACHE_CAP: usize = 16;
 const CLEAN_HEAP_WATERMARK: usize = 32 * MIB;
 const CLEAN_EXTERNAL_WATERMARK: usize = 2 * MIB;

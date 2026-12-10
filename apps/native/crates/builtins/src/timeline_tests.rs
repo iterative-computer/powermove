@@ -412,12 +412,16 @@ fn timeline_axis_value_typing_changes_only_that_axis() {
     );
     let p = actor.handle().published("synthetic").unwrap();
     let index = pm_panel_timeline::TimelineIndex::from_snapshot(&p.snapshot);
+    let num = |node: &pm_model::Node| match node.kind() {
+        pm_model::NodeKind::Number(n) => Some(*n),
+        _ => None,
+    };
     assert_eq!(
-        index.channel("a", "position.x").unwrap().value.as_f64(),
+        num(&index.channel("a", "position.x").unwrap().value),
         Some(123.25)
     );
     assert_eq!(
-        index.channel("a", "position.y").unwrap().value.as_f64(),
+        num(&index.channel("a", "position.y").unwrap().value),
         Some(180.)
     );
 }

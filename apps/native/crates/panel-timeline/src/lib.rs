@@ -259,7 +259,7 @@ pub struct TimelineModel {
     pub reveal_target: Option<RevealTarget>,
     /// The published timeline UI last restored. The native tracks and the
     /// outline each hold a model; a disclosure one publishes reaches the other.
-    ui_seen: Option<pm_model::json::Value>,
+    ui_seen: Option<Arc<pm_model::json::Value>>,
     history_applied: usize,
     history_entries: usize,
 }
@@ -344,7 +344,8 @@ impl TimelineModel {
     pub fn follows_publication(&self, published: &Published) -> bool {
         self.follows_snapshot(&published.snapshot)
             && self.ui_seen.as_ref().is_some_and(|seen| {
-                crate::session::same_model_ui(seen, &published.ui_state.timeline)
+                Arc::ptr_eq(seen, &published.ui_state.timeline)
+                    || crate::session::same_model_ui(seen, &published.ui_state.timeline)
             })
             && self.selection == published.selection
             && self.chrome == TimelineChrome::from_workspace(&published.workspace)
@@ -437,7 +438,10 @@ impl TimelineModel {
         if self
             .ui_seen
             .as_ref()
-            .is_none_or(|seen| !crate::session::same_model_ui(seen, &published.ui_state.timeline))
+            .is_none_or(|seen| {
+                !Arc::ptr_eq(seen, &published.ui_state.timeline)
+                    && !crate::session::same_model_ui(seen, &published.ui_state.timeline)
+            })
         {
             self.ui_seen = Some(published.ui_state.timeline.clone());
             self.restore_ui(&published.ui_state);
@@ -489,7 +493,7 @@ impl TimelineModel {
                     || old_layer.group != layer.group
                     || old_layer.from != layer.from
                     || old_layer.duration != layer.duration;
-                for channel in &layer.channels {
+                for channel in layer.channels() {
                     // New effect and mask channels may arrive with saved keys.
                     // Reveal only keys added to a channel already on this layer.
                     let Some(old) = old_layer.channel(&channel.path) else {
@@ -540,7 +544,7 @@ impl TimelineModel {
                         paths: None,
                     });
                 let paths = d.paths.get_or_insert_with(|| {
-                    l.channels
+                    l.channels()
                         .iter()
                         .filter(|c| !c.keys.is_empty())
                         .map(|c| c.path.clone())
@@ -680,10 +684,10 @@ impl TimelineModel {
         old.three_d != new.three_d
             || old.separate_dimensions != new.separate_dimensions
             || old.effects != new.effects
-            || old.channels.len() != new.channels.len()
-            || old.channels.iter().zip(&new.channels).any(|(a, b)| {
+            || old.channels().len() != new.channels().len()
+            || old.channels().iter().zip(new.channels()).any(|(a, b)| {
                 a.path != b.path
-                    || a.path_group != b.path_group
+                    || a.path_group() != b.path_group()
                     || a.keys.is_empty() != b.keys.is_empty()
             })
     }
@@ -746,7 +750,7 @@ impl TimelineModel {
             let position = self.track_channels(&layer.id, "position");
             let joined_position = !layer.separate_dimensions && position.len() >= 2;
             let first_position = position.first().map(|c| c.path.as_str());
-            for channel in &layer.channels {
+            for channel in layer.channels() {
                 if !layer.channel_available(&channel.path) {
                     continue;
                 }
@@ -789,7 +793,7 @@ impl TimelineModel {
                         .get(&(layer.id.clone(), (*path).clone()))
                         .map(String::as_str)
                         .or_else(|| {
-                            self.index.channel(&layer.id, path)?.vertex_label.as_deref()
+                            self.index.channel(&layer.id, path)?.vertex_label()
                         })
                         .unwrap_or(path)
                         .to_lowercase()
@@ -816,10 +820,10 @@ impl TimelineModel {
                         let section = self
                             .index
                             .channel(&layer.id, &path)
-                            .and_then(|channel| channel.path_group.as_ref())
+                            .and_then(|channel| channel.path_group())
                             .map(|group| RowId::Path {
                                 layer_id: layer.id.clone(),
-                                path: group.clone(),
+                                path: group.to_owned(),
                             })
                             .or_else(|| {
                                 layer
@@ -935,7 +939,7 @@ impl TimelineModel {
             if let Some(layer) = self.index.layer(id) {
                 candidates.extend(
                     layer
-                        .channels
+                        .channels()
                         .iter()
                         .filter(|c| !c.keys.is_empty())
                         .map(|c| (id.clone(), c.path.clone())),
@@ -974,7 +978,7 @@ impl TimelineModel {
     /// them belongs to; with no key selected, the curves shown for the last
     /// selection while they still exist; else the target property's axes.
     pub fn graph_series(&self) -> (Vec<(String, String)>, bool) {
-        let numeric = |c: &Channel| c.value.as_f64().is_some() && !c.keys.is_empty();
+        let numeric = |c: &Channel| c.value_f64().is_some() && !c.keys.is_empty();
         let family = |path: &str| {
             ["x", "y", "z"]
                 .iter()
@@ -984,7 +988,7 @@ impl TimelineModel {
         let mut picked: HashSet<(String, String)> = HashSet::new();
         let mut families: HashSet<(String, String)> = HashSet::new();
         for layer in &self.index.layers {
-            for channel in layer.channels.iter().filter(|c| numeric(c)) {
+            for channel in layer.channels().iter().filter(|c| numeric(c)) {
                 if channel
                     .keys
                     .iter()
@@ -1003,7 +1007,7 @@ impl TimelineModel {
                 .iter()
                 .flat_map(|layer| {
                     layer
-                        .channels
+                        .channels()
                         .iter()
                         .filter(|c| numeric(c) && keep(layer, c))
                         .map(|c| (layer.id.clone(), c.path.clone()))
@@ -1279,7 +1283,7 @@ impl TimelineModel {
                     .layers
                     .get(id)
                     .is_some_and(|d| !d.collapsed && d.paths.is_some());
-                layer.channels.iter().any(|channel| {
+                layer.channels().iter().any(|channel| {
                     layer.channel_available(&channel.path)
                         && (!channel.keys.is_empty()
                             || (explicitly_open
@@ -1373,7 +1377,7 @@ impl TimelineModel {
             {
                 continue;
             }
-            for channel in &layer.channels {
+            for channel in layer.channels() {
                 if let Some((l, c)) = row {
                     if layer.id != l
                         || (channel.path != c
@@ -1425,7 +1429,7 @@ impl TimelineModel {
     fn channel_label(&self, layer: &str, path: &str) -> String {
         self.index
             .channel(layer, path)
-            .and_then(|channel| channel.vertex_label.clone())
+            .and_then(|channel| channel.vertex_label().map(str::to_owned))
             .unwrap_or_else(|| property_label(path))
     }
 }

@@ -58,7 +58,7 @@ pub(crate) struct Models {
     project_catalog: Option<(u64, Catalog)>,
     transition_registry:
         Option<std::sync::Arc<BTreeMap<String, Vec<pm_kernel::state::Registration>>>>,
-    pub facts: Value,
+    pub facts: std::sync::Arc<Value>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
     /// The export the viewer last measured a 3D estimate for (size, length,
@@ -94,10 +94,6 @@ pub(crate) struct Models {
     /// The checks' worker reports here: the stamp last asked for, and the
     /// last finished check with its stamp.
     pub export_probe: std::sync::Arc<std::sync::Mutex<Probe>>,
-    /// The open composition as a value, for the sheet's 3D quality, by
-    /// document, revision and composition: converting a real project's
-    /// composition took 0.2 to 0.3 s, twice on every plan.
-    pub export_comp: Option<(String, std::sync::Arc<Value>)>,
     /// The Export sheet is open (PM-376): only then does its subscription
     /// plan the export and check the encoders, which opened audio decoders
     /// and held the panels' thread half a second on every edit and undo.
@@ -196,7 +192,7 @@ impl Models {
             project: ProjectBridge::default(),
             project_catalog: None,
             transition_registry: None,
-            facts: json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false}),
+            facts: std::sync::Arc::new(json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false})),
             fields: BTreeMap::new(),
             platform: vec![],
             export_estimate_key: None,
@@ -219,7 +215,6 @@ impl Models {
             originals: Default::default(),
             export_probe_stamp: String::new(),
             export_probe: Default::default(),
-            export_comp: None,
             export_open: false,
         })
     }
@@ -318,6 +313,7 @@ impl Backend {
             self.native.properties.originals = self.native.originals.clone();
         }
         let started = std::time::Instant::now();
+        self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
         let snapshot = self.native.properties.snapshot(model, time, playing);
@@ -449,8 +445,12 @@ impl Backend {
                     );
                     let state = self
                         .model
-                        .as_mut()
-                        .ok_or("No open project")?
+                        .get_or_insert_with(|| {
+                            pm_panel_inspector::Inspector::new(
+                                p.clone(),
+                                pm_panel_inspector::EffectClipboard::default(),
+                            )
+                        })
                         .binding_state(&binding, time)
                         .map_err(|e| format!("{e:?}"))?;
                     let value = wire(&state.value);
@@ -2117,23 +2117,48 @@ impl Backend {
             .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
-        // names the composition's own preset as the default choice.
-        let comp_key = format!(
-            "{}:{}:{:?}",
-            p.snapshot.doc_id,
-            p.revision(),
-            p.snapshot.open_comp()
-        );
-        if self
-            .native
-            .export_comp
+        // names the composition's own preset as the default choice. Inspect the
+        // revisioned tree directly instead of materializing and caching a full
+        // serde_json::Value copy of a multi-thousand-layer composition (~250 MB).
+        let has_3d = comp
+            .get("layers")
+            .and_then(|n| match n.kind() {
+                pm_model::NodeKind::Array(layers) => Some(layers),
+                _ => None,
+            })
+            .is_some_and(|layers| {
+                layers.iter().any(|l| {
+                    l.get("d")
+                        .and_then(|d| d.get("definition"))
+                        .and_then(|v| match v.kind() {
+                            pm_model::NodeKind::String(s) => s.as_str(),
+                            _ => None,
+                        })
+                        .is_some_and(|def| {
+                            matches!(
+                                def,
+                                "powermove.3d.object"
+                                    | "powermove.3d.light"
+                                    | "powermove.3d.camera"
+                            )
+                        })
+                })
+            });
+        let comp_stub = has_3d.then(|| {
+            let mut stub = serde_json::Map::new();
+            stub.insert(
+                "layers".into(),
+                json!([{ "d": { "definition": "powermove.3d.object" } }]),
+            );
+            if let Some(q) = comp.get("studioQuality") {
+                stub.insert("studioQuality".into(), wire(&q.to_value()));
+            }
+            Value::Object(stub)
+        });
+        if let Some((_, label)) = comp_stub
             .as_ref()
-            .is_none_or(|(key, _)| *key != comp_key)
+            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
         {
-            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(&comp.to_value()))));
-        }
-        let comp_value = self.native.export_comp.as_ref().unwrap().1.clone();
-        if let Some((_, label)) = pm_panel_studio3d::properties::export_quality(&comp_value, None) {
             self.native.export["project"]["studio"] = json!({ "saved": label });
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
@@ -2147,7 +2172,9 @@ impl Backend {
         let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
         if let (Some(settings), Some((policy, label))) = (
             plan.settings.as_ref(),
-            pm_panel_studio3d::properties::export_quality(&comp_value, choice),
+            comp_stub
+                .as_ref()
+                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
         ) {
             let (w, h, frames) = (
                 settings.size.width,
@@ -2426,7 +2453,7 @@ impl Backend {
                 if layer.effectively_locked {
                     continue;
                 }
-                for channel in &layer.channels {
+                for channel in layer.channels() {
                     let sel: Vec<bool> = channel
                         .keys
                         .iter()
@@ -2623,6 +2650,7 @@ impl Backend {
         let value = match command {
             "panel.inspector" => {
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+                self.ensure_model()?;
                 let request = self.native.properties.intent(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2656,6 +2684,7 @@ impl Backend {
                         .parameter_write(handle, &args["value"], time)
                         .map(NativeCommand::Kernel);
                 }
+                self.ensure_model()?;
                 let request = self.native.properties.write(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,

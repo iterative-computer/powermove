@@ -70,20 +70,25 @@ pub(crate) struct OpPipelines {
 
 impl OpPipelines {
     pub fn new(device: &wgpu::Device) -> OpPipelines {
-        let code = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            pm_color::wgsl::COLOR,
-            pm_color::wgsl::BLEND,
-            pm_color::wgsl::CSS_GAMUT,
-            pm_color::tonemap::wgsl(),
-            crate::nearest_half::NEAREST_HALF_WGSL,
-            include_str!("../shaders/scene_output.wgsl"),
-            include_str!("ops.wgsl")
-        );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render composite ops"),
-            source: wgpu::ShaderSource::Wgsl(code.into()),
-        });
+        let module = {
+            let device = device.clone();
+            std::sync::Arc::new(crate::pipelines::LazyShaderModule::new(move || {
+                let code = format!(
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                    pm_color::wgsl::COLOR,
+                    pm_color::wgsl::BLEND,
+                    pm_color::wgsl::CSS_GAMUT,
+                    pm_color::tonemap::wgsl(),
+                    crate::nearest_half::NEAREST_HALF_WGSL,
+                    include_str!("../shaders/scene_output.wgsl"),
+                    include_str!("ops.wgsl")
+                );
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render composite ops"),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                })
+            }))
+        };
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -159,11 +164,12 @@ impl OpPipelines {
                 let module = module.clone();
                 let pipeline_layout = pipeline_layout.clone();
                 let p = crate::pipelines::LazyRenderPipeline::new(move || {
+                    let module = module.get();
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(entry),
                         layout: Some(&pipeline_layout),
                         vertex: wgpu::VertexState {
-                            module: &module,
+                            module,
                             entry_point: Some("vs"),
                             compilation_options: Default::default(),
                             buffers: &[],
@@ -176,7 +182,7 @@ impl OpPipelines {
                         depth_stencil: None,
                         multisample: wgpu::MultisampleState::default(),
                         fragment: Some(wgpu::FragmentState {
-                            module: &module,
+                            module,
                             entry_point: Some(&if format == wgpu::TextureFormat::Rgba16Float {
                                 format!("{entry}_half")
                             } else {

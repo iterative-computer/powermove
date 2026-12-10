@@ -4990,7 +4990,7 @@ impl TimelineSurface {
                         .layers
                         .iter()
                         .filter(|l| {
-                            l.channels.iter().any(|c| {
+                            l.channels().iter().any(|c| {
                                 c.keys
                                     .iter()
                                     .any(|k| self.model.selection.keys().contains(&k.id))
@@ -5006,7 +5006,7 @@ impl TimelineSurface {
                     let mut rank = 0;
                     for layer in &self.model.index.layers {
                         let times: Vec<_> = layer
-                            .channels
+                            .channels()
                             .iter()
                             .flat_map(|c| &c.keys)
                             .filter(|k| self.model.selection.keys().contains(&k.id))
@@ -6346,7 +6346,7 @@ impl TimelineSurface {
         {
             let time = layer.from + key.time + frame(sample.time_delta, fps);
             let tc = crate::captions_panel::timecode(time, fps);
-            return match key.value.as_f64().filter(|_| !speed) {
+            return match key.value_f64().filter(|_| !speed) {
                 Some(v) => format!(
                     "{}  ·  {tc}",
                     graph_render::value_text(v + sample.value_delta, 2)
@@ -7222,7 +7222,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             } else {
                 timeline.remove("nativeLayerColumn");
             }
-            ui.timeline = pm_model::Value::Object(timeline);
+            ui.timeline = Arc::new(pm_model::Value::Object(timeline));
             let pending = client.kernel.state_transaction(StateTransaction {
                 ops: vec![StateOp::Ui {
                     project: client.project.clone(),
@@ -11765,7 +11765,7 @@ type WavePaths = Rc<Vec<(Option<Path<Pixels>>, Option<Path<Pixels>>)>>;
 
 /// What the waveform paths may keep: their vertex buffers and peaks, well
 /// under PM-604's footprint (a wide stereo strip's meshes are 6-12 MiB).
-const WAVE_CACHE_BYTES: usize = 16 << 20;
+const WAVE_CACHE_BYTES: usize = 4 << 20;
 
 struct WaveEntry {
     peak: Box<str>,

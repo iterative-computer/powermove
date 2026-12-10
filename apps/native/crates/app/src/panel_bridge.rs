@@ -2993,7 +2993,12 @@ async fn handle_extension_ready_health(
 ) -> Option<Result<Value>> {
     let target = target_opt(windows, call.project.as_deref(), cx)?;
     let _ = target.with(cx, |c, _, _, cx| {
-        c.update(cx, |c, cx| c.drain_extensions(cx));
+        c.update(cx, |c, cx| {
+            c.drain_extensions(cx);
+            for id in ids {
+                c.ensure_surface_mounted(id, cx);
+            }
+        });
         Ok(())
     });
     let wanted_ids = ids.to_vec();
@@ -5231,7 +5236,10 @@ fn read_timeline_ui(
         .as_ref()
         .and_then(|s| ctrl.kernel.state().ui.get(&s.project).map(|u| u.timeline.clone()))
         .or_else(|| ctrl.published.as_ref().map(|p| p.ui_state.timeline.clone()));
-    let ui_json = ui_timeline.as_ref().map(model_to_json).unwrap_or(Value::Null);
+    let ui_json = ui_timeline
+        .as_deref()
+        .map(model_to_json)
+        .unwrap_or(Value::Null);
 
     let (pps, scroll_time, layer_column) = ctrl
         .builtins
@@ -5391,7 +5399,7 @@ fn write_timeline_ui_to_kernel(
                 let Ok(tl_model) = json_to_model(&tl_val) else {
                     return;
                 };
-                next_ui.timeline = tl_model;
+                next_ui.timeline = Arc::new(tl_model);
                 match kernel
                     .state_transaction(StateTransaction {
                         expected_revision: Some(state.revision),
@@ -6751,7 +6759,7 @@ fn restore_live_snapshot(
                         .or_else(|| fallback_ui.clone())
                         .unwrap_or_default();
                     next_ui.tool = tool_m.clone();
-                    next_ui.timeline = timeline_m.clone();
+                    next_ui.timeline = Arc::new(timeline_m.clone());
                     next_ui.viewer = viewer_m.clone();
                     match kernel
                         .state_transaction(StateTransaction {

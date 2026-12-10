@@ -353,6 +353,7 @@ enum Input {
     Enabled(String, bool),
     Booted(u32),
     Rescan,
+    MemoryPressure,
     Failed(u32),
     /// The watchdog's question about one running task, and the user's answer.
     Unresponsive(u32, u64),
@@ -1047,6 +1048,9 @@ impl ProjectScope {
 impl ExtensionHost {
     pub fn start(config: HostConfig) -> Self {
         Self::start_scoped(config, ProjectScope::default())
+    }
+    pub fn memory_pressure(&self) {
+        let _ = self.inbox.send(Input::MemoryPressure);
     }
     pub fn start_scoped(mut config: HostConfig, scope: ProjectScope) -> Self {
         if let Some(vars) = config.vars.take() {
@@ -1899,6 +1903,11 @@ impl Owner {
                 self.reopen_panels(None);
             }
             Input::Rescan => self.rescan(),
+            Input::MemoryPressure => {
+                if let Some(live) = &self.realm {
+                    let _ = live.realm.memory_pressure();
+                }
+            }
             Input::FontsLoaded(keys) => {
                 self.eval(&format!("__compat.fontsLoaded({keys})"));
             }

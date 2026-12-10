@@ -1221,6 +1221,7 @@ fn convert_format(
     queue: &wgpu::Queue,
     pipelines: &Pipelines,
     encoder: &mut wgpu::CommandEncoder,
+    uniforms: &mut crate::exec::UniformPool,
     normalized: &Normalized,
     color: &SourceColor,
     working: WorkingEncoding,
@@ -1236,6 +1237,7 @@ fn convert_format(
         queue,
         pipelines,
         encoder,
+        uniforms,
         SourcePlanes::Normalized(normalized),
         color,
         working,
@@ -1260,6 +1262,7 @@ fn convert_format_scaled(
     queue: &wgpu::Queue,
     pipelines: &Pipelines,
     encoder: &mut wgpu::CommandEncoder,
+    uniforms: &mut crate::exec::UniformPool,
     planes: SourcePlanes<'_>,
     color: &SourceColor,
     working: WorkingEncoding,
@@ -1327,7 +1330,7 @@ fn convert_format_scaled(
         uniform.c[2] &= !1;
     }
     dispatch_source(
-        device, queue, pipelines, encoder, &out, luma, chroma, cr, &uniform,
+        device, queue, pipelines, encoder, uniforms, &out, luma, chroma, cr, &uniform,
     );
     out
 }
@@ -1338,19 +1341,15 @@ fn dispatch_source(
     queue: &wgpu::Queue,
     pipelines: &Pipelines,
     encoder: &mut wgpu::CommandEncoder,
+    uniforms: &mut crate::exec::UniformPool,
     out: &Target,
     luma: &wgpu::Texture,
     chroma: Option<&wgpu::Texture>,
     cr: Option<&wgpu::Texture>,
     uniform: &SourceUniform,
 ) {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pm source params"),
-        size: size_of::<SourceUniform>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&buffer, 0, bytes_of(uniform));
+    let (buffer, offset) = uniforms.put(device, bytes_of(uniform));
+    uniforms.flush(queue);
     let luma_view = luma.create_view(&Default::default());
     // RGB never samples the chroma binding (source_uniform sets kind=0).
     // Both bindings accept an unfilterable float texture, so reuse its view.
@@ -1372,7 +1371,11 @@ fn dispatch_source(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: buffer.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset,
+                    size: std::num::NonZeroU64::new(size_of::<SourceUniform>() as u64),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -1451,7 +1454,7 @@ fn reusable_video_target(target: &Target, w: u32, h: u32, format: wgpu::TextureF
 
 /// The frame cache of a renderer without a lease share: export jobs,
 /// headless renders, and the viewer before the host grants a lease.
-pub const DEFAULT_FRAME_CACHE: usize = 64 << 20;
+pub const DEFAULT_FRAME_CACHE: usize = 32 << 20;
 
 /// The video frame cache's and the still look-ahead's parts of one decoded
 /// frame allowance. Reserve a still share only after a still was requested;
@@ -1555,6 +1558,8 @@ pub struct MediaCache {
     deinterlacer: Option<Deinterlacer>,
     /// The display geometry pass (clean aperture, rotation), made on first use.
     orient: Option<Orient>,
+    /// Reusable uniform buffer pool for `dispatch_source` conversions.
+    source_uniforms: crate::exec::UniformPool,
     /// Bytes of converted textures held (stills and frames).
     pub bytes: u64,
     /// The render's project keeps BT.2100 light: PQ and HLG sources are not
@@ -1637,11 +1642,13 @@ impl MediaCache {
             interpretations: BTreeMap::new(),
             deinterlacer: None,
             orient: None,
+            source_uniforms: Default::default(),
             bytes: 0,
             hdr_light: false,
         }
     }
 
+    #[allow(dead_code)]
     fn importer(&self) -> Result<&DecodeImporter, MediaFailure> {
         self.importer
             .as_ref()
@@ -1803,7 +1810,9 @@ impl MediaCache {
             still = pm_media::image::imageio::convert_to_linear_srgb(&still, &self.pool, alpha)
                 .map_err(failed)?;
         }
-        let importer = self.importer()?;
+        let importer = self.importer.as_ref().ok_or_else(|| {
+            MediaFailure::Failed("the device cannot import decoded frames".into())
+        })?;
         let imported = importer
             .import(&still.frame)
             .map_err(|e| MediaFailure::Failed(e.to_string()))?;
@@ -1838,6 +1847,7 @@ impl MediaCache {
             queue,
             pipelines,
             encoder,
+            &mut self.source_uniforms,
             &normalized,
             &read.color,
             working,
@@ -2261,9 +2271,20 @@ impl MediaCache {
         };
         let override_color = self.interpretations.get(path).copied();
         let reading_key = {
-            use std::hash::{Hash, Hasher};
+            use std::fmt::Write as _;
+            use std::hash::Hasher;
+            struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+            impl std::fmt::Write for HashWriter<'_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    self.0.write(s.as_bytes());
+                    Ok(())
+                }
+            }
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{interp:?}{composition:?}{sequence}{override_color:?}").hash(&mut h);
+            let _ = write!(
+                HashWriter(&mut h),
+                "{interp:?}{composition:?}{sequence}{override_color:?}"
+            );
             h.finish()
         };
         let preview = if self.preview_video
@@ -2400,7 +2421,7 @@ impl MediaCache {
             self.deinterlacer = Some(Deinterlacer::new(device));
         }
         let preview = key.preview;
-        let compact = preview.is_some()
+        let compact = (!export && !source_exact && precision != Precision::Float32)
             && frame.format.bits <= 8
             && !self.hdr_light
             && working == WorkingEncoding::Standard
@@ -2416,12 +2437,14 @@ impl MediaCache {
         // submitted) is overwritten instead of allocating another.
         let native = (frame.format.width as u32, frame.format.height as u32);
         let (w, h) = preview.map_or(native, |needed| video_preview_size(native, needed));
-        let reuse =
-            if self.playback.is_some() && !export && Geometry::of(&reading, (w, h)).is_identity() {
-                self.take_video_target(&key, w, h, format)
-            } else {
-                None
-            };
+        let reuse = if (self.playback.is_some() || self.scrub)
+            && !export
+            && Geometry::of(&reading, (w, h)).is_identity()
+        {
+            self.take_video_target(&key, w, h, format)
+        } else {
+            None
+        };
         let importer = self.importer.as_ref().ok_or_else(|| {
             MediaFailure::Failed("the device cannot import decoded frames".into())
         })?;
@@ -2491,6 +2514,7 @@ impl MediaCache {
             queue,
             pipelines,
             encoder,
+            &mut self.source_uniforms,
             match codes {
                 Some(codes) => SourcePlanes::ProgressiveYuv(&imported, codes),
                 None => SourcePlanes::Normalized(normalized.as_ref().expect("normalized above")),
@@ -3032,15 +3056,40 @@ impl MediaCache {
         self.recount();
     }
 
+    /// Drops idle converted still-image textures (reloaded on next frame if needed).
+    pub fn clear_idle_images(&mut self) {
+        self.images.clear();
+        self.image_seen.clear();
+        self.free_frames.clear();
+        self.free_frames.shrink_to_fit();
+        self.source_uniforms = Default::default();
+        self.recount();
+    }
+
     /// Plans and their two-second look-ahead touch wanted sources. Close
     /// decoders for clips no recent plan wants; retain only their cheap index.
+    /// Also bounds simultaneously warm clip decoders (beyond the 4 most
+    /// recently seen clips) so scrubbing across a 40-clip timeline does not
+    /// pile up gigabytes of VideoToolbox/FFmpeg decoder surfaces.
     pub(crate) fn retire_cold_sessions(&mut self) {
-        let cold: Vec<_> = self
+        const MAX_WARM_SOURCES: usize = 2;
+        let mut cold: Vec<PathBuf> = self
             .source_seen
             .iter()
-            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(2))
+            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(1))
             .map(|(p, _)| p.clone())
             .collect();
+        if self.source_seen.len().saturating_sub(cold.len()) > MAX_WARM_SOURCES {
+            let mut recent: Vec<(&PathBuf, std::time::Instant)> = self
+                .source_seen
+                .iter()
+                .filter(|(p, _)| !cold.contains(p))
+                .map(|(p, at)| (p, *at))
+                .collect();
+            recent.sort_by_key(|(_, at)| *at);
+            let excess = recent.len().saturating_sub(MAX_WARM_SOURCES);
+            cold.extend(recent.into_iter().take(excess).map(|(p, _)| p.clone()));
+        }
         for path in cold {
             self.source_seen.remove(&path);
             if let Some((_, source)) = self.sources.get(&path) {
@@ -3061,6 +3110,7 @@ impl MediaCache {
     /// and under critical memory pressure this frame's too (nothing is being
     /// drawn now; the submitted commands own what they read).
     pub fn flush(&mut self) {
+        self.source_uniforms.reset();
         if let Some(i) = &self.importer {
             i.flush_cache();
         }
@@ -3092,6 +3142,12 @@ impl MediaCache {
         self.recount();
         if self.frame_bytes() > self.frame_budget {
             self.trim_frames(self.frame_budget);
+        }
+        if self.source_seen.len() > 2 {
+            self.retire_cold_sessions();
+            if let Some(i) = &self.importer {
+                i.flush_cache();
+            }
         }
     }
 }

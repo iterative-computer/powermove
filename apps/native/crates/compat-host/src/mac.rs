@@ -188,7 +188,7 @@ struct Shared {
     overscan: RefCell<Option<Overscan>>,
     canvases: RefCell<crate::canvas::CanvasResources>,
     /// Faces the page may load by key (`font` route).
-    fonts: RefCell<BTreeMap<String, std::sync::Arc<[u8]>>>,
+    fonts: RefCell<BTreeMap<String, crate::SharedBytes>>,
 }
 impl Shared {
     fn slot_paint_changed(&self) {
@@ -3222,15 +3222,31 @@ impl MacDomHost {
         if self.slot.frame() != frame {
             self.slot.setFrame(frame);
         }
-        let web_frame = NSRect::new(NSPoint::ZERO, NSSize::new(viewport.w, viewport.h));
-        if self.web.frame() != web_frame {
-            self.web.setFrame(web_frame);
-        }
         let (regions, radius) = if let Some(aperture) = aperture {
             (vec![aperture], aperture_radius(viewport.h, aperture, self.corner_radius))
         } else {
             (self.shared.panels.borrow().visible(), self.corner_radius)
         };
+        let has_content = self
+            .content
+            .as_deref()
+            .is_some_and(|rects| !rects.is_empty());
+        let idle_empty = self.shared.ready.get()
+            && aperture.is_none()
+            && self.panel_frame.is_none()
+            && regions.is_empty()
+            && !has_content;
+        let web_frame = if idle_empty {
+            NSRect::new(NSPoint::ZERO, NSSize::new(1., 1.))
+        } else {
+            NSRect::new(NSPoint::ZERO, NSSize::new(viewport.w, viewport.h))
+        };
+        if self.web.frame() != web_frame {
+            self.web.setFrame(web_frame);
+        }
+        if self.web.isHidden() != idle_empty {
+            self.web.setHidden(idle_empty);
+        }
         self.slot.clip(regions, radius, &self.body_fades);
         if self.renderers.is_some() {
             // The full-window page receives input only within the stage.

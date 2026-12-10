@@ -482,8 +482,10 @@ impl TextContext {
     /// `FontBytes::id`, which is never reused, so a replaced font can never
     /// hit an old entry; this releases the old entries.
     pub(crate) fn forget_glyphs(&mut self) {
-        self.outlines.clear();
-        self.bitmaps.clear();
+        self.outlines = Outlines::new();
+        self.bitmaps = Bitmaps::new();
+        self.level1_plans.clear();
+        self.level1_plans.shrink_to_fit();
     }
 
     pub fn has_fonts(&self) -> bool {

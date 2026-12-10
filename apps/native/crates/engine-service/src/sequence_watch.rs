@@ -231,8 +231,14 @@ fn run(inner: std::sync::Weak<Inner>) {
             state.listeners.extend(added);
         }
         if !state.asked {
-            let (next, _) = watch.wake.wait_timeout(state, RECONCILE).unwrap();
-            drop(next);
+            if files.is_empty() {
+                // Nothing to watch: park completely instead of polling every 2 s.
+                let next = watch.wake.wait(state).unwrap();
+                drop(next);
+            } else {
+                let (next, _) = watch.wake.wait_timeout(state, RECONCILE).unwrap();
+                drop(next);
+            }
         }
     }
 }

@@ -673,7 +673,7 @@ pub(crate) fn prepare(
             for (k, v) in monitor.value().as_object().expect("monitor object") {
                 stored.insert(k.clone(), v.clone());
             }
-            ui.session
+            std::sync::Arc::make_mut(&mut ui.session)
                 .as_object_mut()
                 .ok_or_else(|| error("Malformed session facts"))?
                 .insert("proSource", Value::Object(stored));
@@ -701,8 +701,7 @@ pub(crate) fn prepare(
                 .as_object_mut()
                 .ok_or_else(|| error("Malformed transport facts"))?
                 .insert("time", Value::Number(end));
-            let marks = ui
-                .session
+            let marks = std::sync::Arc::make_mut(&mut ui.session)
                 .as_object_mut()
                 .ok_or_else(|| error("Malformed session facts"))?
                 .get_mut("proSource")

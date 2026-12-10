@@ -164,9 +164,11 @@ pub(crate) struct FrameGeometry {
     root: Option<Node>,
     facts: HashMap<usize, Arc<crate::pass_facts::PassFacts>>,
     memberships: HashMap<(CompositionKey, usize, bool), Membership>,
-    orders: HashMap<(CompositionKey, bool, Vec<usize>), OrderEntry>,
+    orders: HashMap<(CompositionKey, bool, u64), Vec<OrderEntry>>,
     build: u64,
     static_worlds: HashMap<(CompositionKey, usize), bool>,
+    expr_cache: HashMap<usize, bool>,
+    time_indep_cache: HashMap<usize, bool>,
     pub(crate) quads: HashMap<(ScopeKey, usize, [u64; 6]), LayerGeometry>,
 }
 
@@ -182,12 +184,60 @@ struct Membership {
 }
 
 struct OrderEntry {
+    layer_ptrs: Box<[usize]>,
     order: pm_eval::space3d::PlaneOrder,
     time: u64,
     /// When present, all active planes used to compute world geometry are
     /// static. These activity bits still need to match at the new time.
     activity: Option<Box<[bool]>>,
+    /// Strict open interval `(lo, hi)` over which `activity` is guaranteed
+    /// identical to its value at `time` (O(1) fast check).
+    valid_span: Option<(f64, f64)>,
     used: u64,
+}
+
+fn hash_layer_ptrs(layers: &[&Node]) -> u64 {
+    let mut h = (layers.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    for &l in layers {
+        h = (h ^ (address(l) as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
+}
+
+/// Computes the strict open interval `(lo, hi)` around `time` within which
+/// `outside_layer_span(layer, t)` cannot change for any `layer` in `layers`.
+fn compute_activity_span(layers: &[&Node], time: f64, skip_inactive: bool) -> Option<(f64, f64)> {
+    if !skip_inactive {
+        return Some((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    if !time.is_finite() {
+        return None;
+    }
+    const EPSILON: f64 = 1e-6;
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    for &layer in layers {
+        let (Some(from), Some(duration)) = (
+            node::number(layer.get("from")),
+            node::number(layer.get("dur")),
+        ) else {
+            continue;
+        };
+        if !from.is_finite() || !duration.is_finite() {
+            continue;
+        }
+        let lo_edge = from - EPSILON;
+        let hi_edge = from + duration + 2. * EPSILON;
+        if time < lo_edge {
+            hi = hi.min(lo_edge);
+        } else if time > hi_edge {
+            lo = lo.max(hi_edge);
+        } else {
+            lo = lo.max(lo_edge);
+            hi = hi.min(hi_edge);
+        }
+    }
+    (lo < hi).then_some((lo, hi))
 }
 
 fn composition_key(scope: &Scope<'_, '_>) -> CompositionKey {
@@ -343,14 +393,26 @@ impl FrameGeometry {
                 })
                 .collect::<Option<Vec<_>>>()
         {
+            let static_time = groups.iter().all(|layer| {
+                let addr = address(layer);
+                let has_expr = *self
+                    .expr_cache
+                    .entry(addr)
+                    .or_insert_with(|| has_expression(layer));
+                if has_expr {
+                    return false;
+                }
+                *self
+                    .time_indep_cache
+                    .entry(addr)
+                    .or_insert_with(|| time_independent(layer))
+            });
             self.memberships.insert(
                 key,
                 Membership {
                     indices: members.into(),
                     time: time.to_bits(),
-                    static_time: groups
-                        .iter()
-                        .all(|layer| !has_expression(layer) && time_independent(layer)),
+                    static_time,
                     groups: boundaries,
                     used: self.build,
                 },
@@ -366,27 +428,35 @@ impl FrameGeometry {
         time: f64,
         skip_inactive: bool,
     ) -> JsResult<Vec<&'d Node>> {
-        let key = (
-            composition_key(scope),
-            skip_inactive,
-            layers.iter().map(|l| address(l)).collect(),
-        );
+        let comp_key = composition_key(scope);
+        let key = (comp_key, skip_inactive, hash_layer_ptrs(layers));
         let active =
             |layer: &Node| !skip_inactive || !pm_eval::evaluator::outside_layer_span(layer, time);
-        if let Some(entry) = self.orders.get_mut(&key)
-            && (entry.time == time.to_bits()
+        if let Some(bucket) = self.orders.get_mut(&key)
+            && let Some(entry) = bucket.iter_mut().find(|e| {
+                e.layer_ptrs.len() == layers.len()
+                    && e.layer_ptrs
+                        .iter()
+                        .zip(layers)
+                        .all(|(&p, l)| p == address(l))
+            })
+        {
+            let reusable = entry.time == time.to_bits()
+                || entry
+                    .valid_span
+                    .is_some_and(|(lo, hi)| time > lo && time < hi)
                 || entry.activity.as_ref().is_some_and(|previous| {
                     layers
                         .iter()
                         .zip(previous)
                         .all(|(layer, &before)| active(layer) == before)
-                }))
-        {
-            entry.used = self.build;
-            return entry.order.project(scope, layers, time);
+                });
+            if reusable {
+                entry.used = self.build;
+                return entry.order.project(scope, layers, time);
+            }
         }
         let order = scope.prepare_plane_order(layers, time, skip_inactive)?;
-        let comp_key = composition_key(scope);
         let activity = order
             .world_layers()
             .all(|i| {
@@ -404,16 +474,24 @@ impl FrameGeometry {
                     })
             })
             .then(|| layers.iter().map(|layer| active(layer)).collect());
+        let valid_span = activity
+            .as_ref()
+            .and_then(|_| compute_activity_span(layers, time, skip_inactive));
         let projected = order.project(scope, layers, time)?;
-        self.orders.insert(
-            key,
-            OrderEntry {
-                order,
-                time: time.to_bits(),
-                activity,
-                used: self.build,
-            },
-        );
+        let new_entry = OrderEntry {
+            layer_ptrs: layers.iter().map(|l| address(l)).collect(),
+            order,
+            time: time.to_bits(),
+            activity,
+            valid_span,
+            used: self.build,
+        };
+        let bucket = self.orders.entry(key).or_default();
+        if let Some(existing) = bucket.iter_mut().find(|e| e.layer_ptrs == new_entry.layer_ptrs) {
+            *existing = new_entry;
+        } else {
+            bucket.push(new_entry);
+        }
         Ok(projected)
     }
 }
@@ -522,9 +600,11 @@ impl DrawReuse {
         self.geometry
             .memberships
             .retain(|_, entry| entry.used == self.builds);
-        self.geometry
-            .orders
-            .retain(|_, entry| entry.used == self.builds);
+        let build = self.builds;
+        for bucket in self.geometry.orders.values_mut() {
+            bucket.retain(|entry| entry.used == build);
+        }
+        self.geometry.orders.retain(|_, bucket| !bucket.is_empty());
         if self.active {
             let build = self.builds;
             for entries in self.passes.values_mut() {
@@ -1268,7 +1348,7 @@ mod tests {
             let cold = scope.depth_ordered_draw_layers(&layers, time).unwrap();
             assert!(cached.iter().zip(&cold).all(|(a, b)| std::ptr::eq(*a, *b)));
             assert_eq!(
-                f64::from_bits(geometry.orders.values().next().unwrap().time),
+                f64::from_bits(geometry.orders.values().next().unwrap()[0].time),
                 prepared_at,
             );
         }

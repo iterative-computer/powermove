@@ -9,16 +9,18 @@ use std::sync::Arc;
 
 use pm_model::{Node, NodeKind};
 
-/// Containers this shallow are remembered (a layer's properties sit at about
-/// depth 6); so are large arrays deeper down (keyframe lists).
-const DEPTH: usize = 7;
-const LARGE: usize = 32;
+/// Containers this shallow are remembered (root -> comps -> comp -> layers ->
+/// layer sits at depth 4, so every individual layer is cached without hashing
+/// hundreds of thousands of deep property/keyframe sub-objects). Very large
+/// arrays deeper down are still remembered.
+const DEPTH: usize = 5;
+const LARGE: usize = 256;
 
 /// What a walk found under each remembered container. Each entry keeps a
 /// clone of its container, so the allocation is never freed and reused for
 /// different content while it is remembered.
 pub(crate) struct SubtreeMemo<T> {
-    seen: HashMap<usize, (Node, Vec<T>)>,
+    seen: HashMap<usize, (Node, Box<[T]>)>,
 }
 
 impl<T> Default for SubtreeMemo<T> {
@@ -44,8 +46,8 @@ impl<T: Clone> SubtreeMemo<T> {
 fn go<T: Clone>(
     node: &Node,
     depth: usize,
-    old: &mut HashMap<usize, (Node, Vec<T>)>,
-    new: &mut HashMap<usize, (Node, Vec<T>)>,
+    old: &mut HashMap<usize, (Node, Box<[T]>)>,
+    new: &mut HashMap<usize, (Node, Box<[T]>)>,
     visit: &mut dyn FnMut(&Node, &mut Vec<T>),
     out: &mut Vec<T>,
 ) {
@@ -79,7 +81,7 @@ fn go<T: Clone>(
         _ => {}
     }
     if remember {
-        new.insert(key, (node.clone(), out[start..].to_vec()));
+        new.insert(key, (node.clone(), Box::from(&out[start..])));
     }
 }
 

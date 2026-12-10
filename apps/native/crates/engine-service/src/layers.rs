@@ -48,7 +48,7 @@ pub fn configure_layer(
         let _: () = msg_send![p,setWantsExtendedDynamicRangeContent:edr];
         let drawables = pm_media::decode::diag::knob("PM_FIX_LAYER_DRAWABLES")
             .filter(|n| (2..=3).contains(n))
-            .unwrap_or(3);
+            .unwrap_or(2);
         let _: () = msg_send![p,setMaximumDrawableCount:drawables];
         let _: () = msg_send![p,setAllowsNextDrawableTimeout:true];
         let space = objc2_core_graphics::CGColorSpace::with_name(Some(
@@ -182,7 +182,8 @@ impl DisplayLink {
             };
         }
         let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz as f32, hz as f32, hz as f32));
+        let hz = (hz as f32).clamp(15., 120.);
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz.min(24.), hz, hz));
         unsafe {
             link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
         }
@@ -190,6 +191,14 @@ impl DisplayLink {
         Self {
             link: Some(link),
             _target: target,
+        }
+    }
+    pub fn set_preferred_rate(&self, min_hz: f32, max_hz: f32, preferred_hz: f32) {
+        if let Some(link) = &self.link {
+            let max_hz = max_hz.clamp(24., 120.);
+            let min_hz = min_hz.clamp(15., max_hz);
+            let preferred_hz = preferred_hz.clamp(min_hz, max_hz);
+            link.setPreferredFrameRateRange(CAFrameRateRange::new(min_hz, max_hz, preferred_hz));
         }
     }
     pub fn set_paused(&self, paused: bool) {

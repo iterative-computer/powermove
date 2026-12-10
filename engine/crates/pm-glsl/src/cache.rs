@@ -108,6 +108,15 @@ impl Cache {
         self.deadline = deadline;
     }
 
+    /// Drops retained in-memory translated SPIR-V/reflection entries.
+    /// Already-compiled GPU pipelines stay resident and disk cache entries
+    /// remain available if a shader is ever rebuilt.
+    pub fn clear_memory(&self) {
+        let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.clear();
+        guard.0.shrink_to_fit();
+    }
+
     pub fn key(&self, fragment: &str, line_offset: u32) -> Key {
         Key::new(fragment, line_offset, &self.context)
     }

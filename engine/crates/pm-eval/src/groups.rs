@@ -294,8 +294,26 @@ impl<'d> Scope<'_, 'd> {
             return Ok(false);
         }
         let opacity = clamp(self.num(layer, "opacity", time)? / 100.0, 0.0, 1.0);
-        let blend = self.evaluated(layer, node::member(Some(layer), "blend"), time, "l.blend")?;
-        let mblur = self.evaluated(layer, node::member(Some(layer), "mblur"), time, "l.mblur")?;
+        let blend_node = node::member(Some(layer), "blend");
+        let blend_non_normal = if node::is_property(blend_node) {
+            let blend = self.evaluated(layer, blend_node, time, "l.blend")?;
+            blend.truthy() && blend != JsValue::from("normal")
+        } else {
+            match blend_node.map(Node::kind) {
+                None | Some(pm_model::NodeKind::Null) => false,
+                Some(pm_model::NodeKind::String(s)) => {
+                    let b = s.as_bytes();
+                    !b.is_empty() && b != b"normal"
+                }
+                _ => node::truthy(blend_node),
+            }
+        };
+        let mblur_node = node::member(Some(layer), "mblur");
+        let mblur_on = if node::is_property(mblur_node) {
+            self.evaluated(layer, mblur_node, time, "l.mblur")?.truthy()
+        } else {
+            node::truthy(mblur_node)
+        };
         if opacity < 1.0 - 1e-6 || self.has_renderable_effects(layer, time)? {
             return Ok(true);
         }
@@ -309,10 +327,7 @@ impl<'d> Scope<'_, 'd> {
                 }
             }
         }
-        if flag(layer, "matteSource")
-            || (blend.truthy() && blend != JsValue::from("normal"))
-            || (mblur.truthy() && motion_blur_pass)
-        {
+        if flag(layer, "matteSource") || blend_non_normal || (mblur_on && motion_blur_pass) {
             return Ok(true);
         }
         Ok(self.active_transition(layer, time, transitions)?.is_some())
@@ -343,9 +358,24 @@ impl<'d> Scope<'_, 'd> {
         boundary: &mut dyn FnMut(&mut Self, &'d Node) -> JsResult<bool>,
     ) -> JsResult<Vec<&'d Node>> {
         debug_assert_eq!(owners.owners.len(), layers.len());
+        let initial = owners.members(layers, parent_group);
+        self.compositing_layers_from(layers, owners, initial, boundary)
+    }
+
+    /// [`Self::compositing_layers_with`] starting from a pre-filtered slice of
+    /// top-level layers (e.g. time-indexed active roots), expanding non-boundary
+    /// groups identically.
+    pub fn compositing_layers_from(
+        &mut self,
+        layers: &[&'d Node],
+        owners: &LayerOwners,
+        initial: Vec<&'d Node>,
+        boundary: &mut dyn FnMut(&mut Self, &'d Node) -> JsResult<bool>,
+    ) -> JsResult<Vec<&'d Node>> {
+        debug_assert_eq!(owners.owners.len(), layers.len());
         let members = |parent: Option<&JsValue>| owners.members(layers, parent);
         let mut result = Vec::new();
-        let mut stack: Vec<std::vec::IntoIter<&'d Node>> = vec![members(parent_group).into_iter()];
+        let mut stack: Vec<std::vec::IntoIter<&'d Node>> = vec![initial.into_iter()];
         while let Some(level) = stack.last_mut() {
             let Some(layer) = level.next() else {
                 stack.pop();
@@ -387,6 +417,10 @@ pub struct LayerOwners {
 }
 
 impl LayerOwners {
+    pub fn root_indices(&self) -> &[usize] {
+        &self.roots
+    }
+
     pub fn of(layers: &[&Node]) -> LayerOwners {
         let mut out = Self {
             owners: Vec::with_capacity(layers.len()),

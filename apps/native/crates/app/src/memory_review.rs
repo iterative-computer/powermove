@@ -51,6 +51,17 @@ pub fn install(
                             let _ = viewer.command(TransportCommand::Pause);
                         }
                     }
+                    "scrub" => {
+                        if let Some(viewer) = &v.viewer
+                            && let Some(secs) = command["time"].as_f64()
+                        {
+                            let ticks = pm_protocol::common::Ticks::new(
+                                (secs * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64,
+                            )
+                            .unwrap_or_default();
+                            let _ = viewer.scrub(ticks);
+                        }
+                    }
                     "close" => v.request_close(crate::lifecycle::Intent::Window, cx),
                     "collect" => pm_engine_service::memory::pressure_relief(),
                     "pressure" => {

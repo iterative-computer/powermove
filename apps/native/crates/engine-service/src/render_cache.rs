@@ -65,13 +65,12 @@ const READERS: usize = 3;
 const WARM: i64 = 3;
 /// The most the reader holds: read frames, and for every read asked for or
 /// in flight its decoded frame and its coded bytes (twice the frame at
-/// most). Look-ahead is what fits: six frames ahead at 1080p (as measured
-/// for playback without a dropped frame), three at 4K, one frame at a time
-/// at 8K. Half under memory pressure; at Critical only the frame the
-/// playhead is on.
-pub(crate) const READ_AHEAD_BYTES: u64 = 256 << 20;
+/// most). Look-ahead is what fits: four frames ahead at 1080p, one frame
+/// at a time at 4K and 8K. Half under memory pressure; at Critical only
+/// the frame the playhead is on.
+pub(crate) const READ_AHEAD_BYTES: u64 = 64 << 20;
 /// The most kept read while stopped ([`WARM`] frames of 1080p).
-const WARM_BYTES: u64 = 64 << 20;
+const WARM_BYTES: u64 = 32 << 20;
 /// How long a playing frame waits for its frame on disk to be read. A
 /// frame is on disk because drawing it takes longer than its interval, so
 /// a short wait for the reader always beats drawing it again.
@@ -1407,7 +1406,12 @@ impl DiskFrames {
         if idle {
             watch.active_since = None;
         }
-        let allowed = config.enabled && host.as_ref().is_some_and(|h| !(h.busy)());
+        // Avoid spinning up fans or burning battery on background full-GPU
+        // pre-renders when macOS reports Serious/Critical thermal pressure or
+        // Low Power Mode.
+        let thermal_ok = !is_thermally_constrained();
+        let allowed =
+            config.enabled && thermal_ok && host.as_ref().is_some_and(|h| !(h.busy)());
         let running = self
             .inner
             .running
@@ -1969,7 +1973,35 @@ struct Watch {
     identity: Option<([u8; 32], Instant)>,
 }
 
-/// The background scheduler: looks ten times a second while the cache lives.
+/// Whether macOS reports `NSProcessInfoThermalStateSerious` (>= 2) or Low Power
+/// Mode. Cached for 2 s so the background scheduler adds zero overhead.
+fn is_thermally_constrained() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Mutex;
+        static CACHED: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+        let cell = CACHED.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), false)));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.elapsed() < Duration::from_secs(2) {
+            return guard.1;
+        }
+        let constrained = unsafe {
+            let info = objc2_foundation::NSProcessInfo::processInfo();
+            let state: isize = objc2::msg_send![&info, thermalState];
+            let lpm: bool = objc2::msg_send![&info, isLowPowerModeEnabled];
+            state >= 2 || lpm
+        };
+        *guard = (Instant::now(), constrained);
+        constrained
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// The background scheduler: wakes at 10 Hz only while actively tracking a
+/// running fill or settling activity, and drops to 1 Hz while idle.
 fn schedule(inner: Weak<Inner>) {
     let mut watch = Watch {
         seen: 0,
@@ -1979,7 +2011,24 @@ fn schedule(inner: Weak<Inner>) {
         identity: None,
     };
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        let fast = inner.upgrade().is_some_and(|inner| {
+            let running = inner
+                .running
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| !r.thread.is_finished());
+            if running {
+                return true;
+            }
+            let delay = inner.state.lock().unwrap().background.delay;
+            watch.active_at.elapsed() < delay.saturating_mul(SETTLED_DELAYS + 1)
+        });
+        std::thread::sleep(if fast {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1000)
+        });
         let Some(inner) = inner.upgrade() else { return };
         DiskFrames { inner }.tick(&mut watch);
     }
@@ -5587,8 +5636,8 @@ void main() {
     fn read_ahead_is_bounded_in_bytes() {
         let size = |w, h| Size::new(w, h);
         let reader = Reader::start();
-        assert_eq!(reader.fit(size(1920, 1080)).min(AHEAD), AHEAD);
-        assert_eq!(reader.fit(size(3840, 2160)), 4);
+        assert_eq!(reader.fit(size(1920, 1080)).min(AHEAD), 4);
+        assert_eq!(reader.fit(size(3840, 2160)), 1);
         assert_eq!(reader.fit(size(7680, 4320)), 1);
 
         let dir = tempfile::tempdir().unwrap();

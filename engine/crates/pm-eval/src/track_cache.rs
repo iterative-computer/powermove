@@ -21,12 +21,12 @@ use pm_model::{Node, NodeKind};
 
 use crate::keyframes::PreparedTrack;
 
-/// Tracks shorter than this are prepared on every read (it costs less
-/// than the lookup).
-pub const MIN_KEYS: usize = 8;
+/// Tracks shorter than this (0 or 1 key) have no segments to interpolate, so
+/// preparing them costs less than a cache lookup.
+pub const MIN_KEYS: usize = 2;
 /// Most memory the prepared tracks take (estimated per key); the least
 /// recently used go first.
-pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// The estimated bytes a prepared key takes (time, value, curve).
 const BYTES_PER_KEY: usize = 128;
 
@@ -41,7 +41,7 @@ struct Entry {
 /// See the module documentation.
 #[derive(Default)]
 pub struct TrackCache {
-    entries: HashMap<usize, Entry>,
+    entries: HashMap<usize, Entry, crate::scope::BuildAddressHasher>,
     bytes: usize,
     tick: u64,
     /// Reads answered from a kept track, and tracks prepared.
@@ -71,6 +71,30 @@ impl TrackCache {
         }
         self.tick += 1;
         let tick = self.tick;
+        use std::collections::hash_map::Entry as MapEntry;
+        let bytes = keys.len() * BYTES_PER_KEY;
+        if self.bytes + bytes <= MAX_BYTES {
+            return match self.entries.entry(address) {
+                MapEntry::Occupied(occ) => {
+                    self.hits += 1;
+                    let entry = occ.into_mut();
+                    entry.used = tick;
+                    Some(&entry.track)
+                }
+                MapEntry::Vacant(vac) => {
+                    let track = PreparedTrack::prepare(kf);
+                    self.prepared += 1;
+                    self.bytes += bytes;
+                    let entry = vac.insert(Entry {
+                        _kf: node.clone(),
+                        track,
+                        bytes,
+                        used: tick,
+                    });
+                    Some(&entry.track)
+                }
+            };
+        }
         if self.entries.contains_key(&address) {
             self.hits += 1;
             let entry = self.entries.get_mut(&address).expect("checked");
@@ -79,7 +103,6 @@ impl TrackCache {
         }
         let track = PreparedTrack::prepare(kf);
         self.prepared += 1;
-        let bytes = keys.len() * BYTES_PER_KEY;
         if bytes > MAX_BYTES {
             return None;
         }
@@ -192,8 +215,8 @@ mod tests {
             format!("{first:?}")
         );
         assert_eq!(cache.prepared, 2);
-        // Short tracks are not kept.
-        let short = track(&[1.0, 2.0, 3.0]);
+        // Single-key tracks have no interpolation segments and are not kept.
+        let short = track(&[1.0]);
         assert!(cache.get(Some(&short)).is_none());
     }
     #[test]

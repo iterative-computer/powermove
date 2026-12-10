@@ -212,7 +212,7 @@ fn create_edit_save_close_reopen_and_undo_after_rollback() {
     )
     .unwrap();
     let mut ui = k.state().ui["P"].clone();
-    ui.timeline = parse(r#"{"pps":140,"scrollT":2,"graph":true}"#).unwrap();
+    ui.timeline = std::sync::Arc::new(parse(r#"{"pps":140,"scrollT":2,"graph":true}"#).unwrap());
     ui.transport = parse(r#"{"time":1.25,"playing":false}"#).unwrap();
     k.state_transaction(state(vec![StateOp::Ui {
         project: "P".into(),

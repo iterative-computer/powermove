@@ -96,7 +96,7 @@ pub(super) fn apply(
                         .iter()
                         .map(|(_, p)| p.len() * std::mem::size_of::<Instance>())
                         .sum::<usize>()
-                        > 64 * 1024 * 1024
+                        > 16 * 1024 * 1024
                 {
                     cache.remove(0);
                 }

@@ -782,11 +782,20 @@ impl Canvas {
         let mut data = ImageData::new(sw.unsigned_abs(), sh.unsigned_abs())?;
         self.flush()?;
         self.surface.read_into(x, y, &mut data);
+        if x == 0
+            && y == 0
+            && data.width() == self.width
+            && data.height() == self.height
+            && self.surface.tile_bytes() >= 4 * 1024 * 1024
+        {
+            self.surface.compact_with_base(Arc::new(data.clone()));
+        }
         Ok(data)
     }
     pub fn snapshot(&mut self) -> Result<Source> {
         // ImageData forbids zero size; zero-sized canvases have no drawable source.
         let pixels = Arc::new(self.get_image_data(0, 0, self.width as i32, self.height as i32)?);
+        self.surface.compact_with_base(pixels.clone());
         Ok(Source {
             key: self.key(),
             pixels,

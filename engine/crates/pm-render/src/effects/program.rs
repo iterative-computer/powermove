@@ -382,7 +382,7 @@ impl GpuProgram {
             )
             .map(|fragment| (vertex, fragment))
         });
-        let (vertex, fragment) = match stages {
+        let (mut vertex, fragment) = match stages {
             Ok(s) => s,
             Err(mut failure) => {
                 if let Some(error) = pop_error(scopes) {
@@ -392,6 +392,8 @@ impl GpuProgram {
                 return Err(failure);
             }
         };
+        // Vertex MSL source is never reused once the shader module is created.
+        vertex.msl = None;
         // Every legacy texture is filterable (`rgba16float`, or
         // `rgba32float` on devices with `FLOAT32_FILTERABLE`; pm-render
         // refuses 32-bit precision elsewhere).
@@ -457,14 +459,30 @@ impl GpuProgram {
                     .as_deref()
                     .and_then(|msl| crate::glsl::half_store(msl, &self.fragment.entry_point));
                 if let Some(source) = half {
-                    let stage = crate::glsl::msl_stage(
+                    let mut stage = crate::glsl::msl_stage(
                         device,
                         "pm legacy fragment (nearest half)",
                         source,
                         &self.fragment.entry_point,
                     )
                     .map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;
+                    // Only packed glow (`specialize_glow_blur`) re-reads MSL text later.
+                    if !stage
+                        .msl
+                        .as_deref()
+                        .is_some_and(|s| s.contains(".u_dispersion"))
+                    {
+                        stage.msl = None;
+                    }
                     self.fragment_half = Some(stage);
+                    if !self
+                        .fragment
+                        .msl
+                        .as_deref()
+                        .is_some_and(|s| s.contains(".u_dispersion"))
+                    {
+                        self.fragment.msl = None;
+                    }
                 }
             }
             let scopes = push_scopes(device);

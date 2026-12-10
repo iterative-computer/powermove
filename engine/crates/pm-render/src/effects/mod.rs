@@ -413,6 +413,14 @@ impl Effects {
         self.cache = Arc::new(pm_glsl::Cache::new(self.context.clone(), dir));
     }
 
+    /// Releases retained SPIR-V translation cache entries from memory while
+    /// keeping compiled GPU pipelines and the on-disk cache intact, and shuts
+    /// down idle prewarm worker threads.
+    pub fn clear_translation_cache(&mut self) {
+        self.cache.clear_memory();
+        self.prewarm.shutdown_idle();
+    }
+
     pub fn configured(&self) -> bool {
         self.configured
     }
@@ -795,26 +803,17 @@ impl Effects {
         }
     }
 
-    /// Queues the programs of `first` (the definitions a document uses),
-    /// then every other user definition, to be built off the frame thread
-    /// for `format` (decision PROBE-1). Programs already built or in flight
-    /// are skipped. Returns how many were queued.
+    /// Queues the programs of `first` (the definitions a document uses) to be
+    /// built off the frame thread for `format` (decision PROBE-1). Programs
+    /// already built or in flight are skipped; unused user definitions compile
+    /// on first use instead of spending startup CPU and ~12 MB of memory.
     pub fn prewarm(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         first: &[(DefinitionKind, DefinitionId)],
     ) -> usize {
-        let mut order = first.to_vec();
-        for key in self.entries.keys() {
-            let user = self
-                .get(key.0, key.1.as_str())
-                .is_some_and(|d| d.origin != pm_protocol::definitions::DefinitionOrigin::BuiltIn);
-            if user && !order.contains(key) {
-                order.push(key.clone());
-            }
-        }
-        self.queue_prewarm(device, format, &order, false)
+        self.queue_prewarm(device, format, first, false)
     }
 
     pub(crate) fn prewarm_selected(

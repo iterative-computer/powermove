@@ -7,6 +7,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
 pub const HOST_API_VERSION: u32 = 1;
 const MAX_COMPLETED_ACKS: usize = 4096;
+/// Cap retained completed-ack payload memory per realm so multi-megabyte query
+/// responses (e.g. large project snapshots) are returned by move without being
+/// cloned and pinned in `acks` across up to 4,096 requests.
+const MAX_RETAINED_ACK_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Identity {
@@ -131,6 +135,8 @@ pub struct HostRouter<Q> {
     queue: Q,
     pending: BTreeMap<u64, (u64, Option<u64>, Receiver<HostAck>)>,
     acks: BTreeMap<u64, HostAck>,
+    ack_weights: BTreeMap<u64, usize>,
+    ack_bytes: usize,
     last_request_id: u64,
     retired: bool,
     fenced: bool,
@@ -149,6 +155,8 @@ impl<Q: KernelQueue> HostRouter<Q> {
             queue,
             pending: BTreeMap::new(),
             acks: BTreeMap::new(),
+            ack_weights: BTreeMap::new(),
+            ack_bytes: 0,
             last_request_id: 0,
             retired: false,
             fenced: false,
@@ -220,9 +228,20 @@ impl<Q: KernelQueue> HostRouter<Q> {
             return Err("mismatched/stale host ack; generation reset required".into());
         }
         self.pending.remove(&id);
-        self.acks.insert(id, ack.clone());
-        if self.acks.len() > MAX_COMPLETED_ACKS {
-            self.acks.pop_first();
+        let weight = value_weight(ack.value.as_ref(), MAX_RETAINED_ACK_BYTES);
+        if weight <= MAX_RETAINED_ACK_BYTES {
+            self.acks.insert(id, ack.clone());
+            self.ack_weights.insert(id, weight);
+            self.ack_bytes += weight;
+            while self.acks.len() > MAX_COMPLETED_ACKS || self.ack_bytes > MAX_RETAINED_ACK_BYTES {
+                if let Some((evicted_id, _)) = self.acks.pop_first() {
+                    if let Some(w) = self.ack_weights.remove(&evicted_id) {
+                        self.ack_bytes = self.ack_bytes.saturating_sub(w);
+                    }
+                } else {
+                    break;
+                }
+            }
         }
         Ok(Some(ack))
     }
@@ -233,8 +252,49 @@ impl<Q: KernelQueue> HostRouter<Q> {
         self.queue.retire(&self.identity)?;
         self.retired = true;
         self.pending.clear();
+        self.acks.clear();
+        self.ack_weights.clear();
+        self.ack_bytes = 0;
         Ok(())
     }
+}
+
+/// Fast bounded estimate of a JSON value's heap footprint in bytes; short-circuits
+/// once `limit` is exceeded so large query responses never incur a full traversal.
+fn value_weight(value: Option<&Value>, limit: usize) -> usize {
+    fn walk(value: &Value, acc: &mut usize, limit: usize) {
+        if *acc > limit {
+            return;
+        }
+        *acc = acc.saturating_add(std::mem::size_of::<Value>());
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => *acc = acc.saturating_add(s.len()),
+            Value::Array(items) => {
+                *acc = acc.saturating_add(items.len().saturating_mul(std::mem::size_of::<Value>()));
+                for item in items {
+                    walk(item, acc, limit);
+                    if *acc > limit {
+                        return;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                *acc = acc.saturating_add(map.len().saturating_mul(64));
+                for (k, v) in map {
+                    *acc = acc.saturating_add(k.len());
+                    walk(v, acc, limit);
+                    if *acc > limit {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let Some(v) = value else { return 0 };
+    let mut acc = 0usize;
+    walk(v, &mut acc, limit);
+    acc
 }
 impl<K: crate::host_data::KernelData> HostRouter<crate::host_data::HostDataService<K>> {
     pub fn subscription_count(&self) -> usize {

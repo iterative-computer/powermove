@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use pm_glsl::{Cache, Failure, Key, Prepared};
@@ -29,12 +30,19 @@ pub fn cache() -> Arc<Cache> {
     slot().read().expect("cache lock").1.clone()
 }
 
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn cache_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::Acquire)
+}
+
 /// Keeps translated shader layers in `dir` across processes (`None`: memory
 /// only). Unchanged folders keep the current cache and its memory entries.
 pub fn set_cache_dir(dir: Option<PathBuf>) {
     let mut slot = slot().write().expect("cache lock");
     if slot.0 != dir {
         *slot = (dir.clone(), Arc::new(Cache::new(context(), dir)));
+        CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -66,6 +74,7 @@ fn failed() -> &'static Mutex<HashMap<Key, Failure>> {
 /// retry it in the next one).
 pub fn mark_failed(key: Key, failure: Failure) {
     failed().lock().expect("failed lock").insert(key, failure);
+    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub(crate) fn native_failed(key: &Key) -> bool {

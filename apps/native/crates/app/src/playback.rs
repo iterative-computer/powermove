@@ -115,7 +115,10 @@ macro_rules! cg {
 /// A `width` pt outline just outside the composition frame (the viewer's
 /// Metal layer), shown only when the comp cannot be told from the surround.
 #[derive(Default)]
-pub struct FrameOutline(Option<Retained<AnyObject>>);
+pub struct FrameOutline {
+    layer: Option<Retained<AnyObject>>,
+    last: Option<(usize, bool, u32, u32, [u64; 4])>,
+}
 impl FrameOutline {
     pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
         let metal = host.viewer_layer();
@@ -128,13 +131,30 @@ impl FrameOutline {
     }
 
     fn show_on(&mut self, parent: *mut AnyObject, visible: bool, color: u32, width: f32) {
-        if !visible && self.0.is_none() {
+        if !visible && self.layer.is_none() {
             return;
         }
         unsafe {
+            let bounds: NSRect = msg_send![parent, bounds];
+            let key = (
+                parent as usize,
+                visible,
+                color,
+                width.to_bits(),
+                [
+                    bounds.origin.x.to_bits(),
+                    bounds.origin.y.to_bits(),
+                    bounds.size.width.to_bits(),
+                    bounds.size.height.to_bits(),
+                ],
+            );
+            if self.last == Some(key) {
+                return;
+            }
+            self.last = Some(key);
             let _: () = msg_send![objc2::class!(CATransaction), begin];
             let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
-            let outline = self.0.get_or_insert_with(|| {
+            let outline = self.layer.get_or_insert_with(|| {
                 let l: Retained<AnyObject> =
                     Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap();
                 let _: () = msg_send![parent, addSublayer: &*l];
@@ -142,7 +162,6 @@ impl FrameOutline {
                 let _: () = msg_send![&*l, setAutoresizingMask: 2u32 | 16u32];
                 l
             });
-            let bounds: NSRect = msg_send![parent, bounds];
             let w = width as f64;
             let _: () = msg_send![&**outline, setFrame: NSRect::new(
                 NSPoint::new(-w, -w),
@@ -156,7 +175,7 @@ impl FrameOutline {
 }
 impl Drop for FrameOutline {
     fn drop(&mut self) {
-        if let Some(layer) = &self.0 {
+        if let Some(layer) = &self.layer {
             unsafe {
                 let _: () = msg_send![objc2::class!(CATransaction), begin];
                 let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
@@ -238,6 +257,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let host = entity.read(cx).host.clone();
     let mut playhead = None;
     let mut skimmer = None;
+    let mut audio_meter = None;
     if let Some(parent) = host.borrow().gpui.layer() {
         unsafe {
             let _: () = msg_send![&*parent,addSublayer:&*layers.timecode];
@@ -263,6 +283,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 &parent,
                 layers.playhead.clone(),
             ));
+            audio_meter = Some(crate::playhead::AudioMeter::new(&parent));
         }
     }
     let (tx, rx) = async_channel::bounded(1);
@@ -272,10 +293,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let ticks = Rc::new(RefCell::new(None));
     let pending = ticks.clone();
     let tick_tx = tx.clone();
-    let hz = std::env::var("PM_NATIVE_VERIFY_HZ")
+    let verify_hz: Option<f64> = std::env::var("PM_NATIVE_VERIFY_HZ")
         .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(120.);
+        .and_then(|s| s.parse().ok());
+    let hz = verify_hz.unwrap_or(30.);
     let link = pm_engine_service::layers::DisplayLink::new(
         &host.borrow().gpui,
         hz,
@@ -284,6 +305,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             let _ = tick_tx.try_send(());
         }),
     );
+    let mut last_link_hz: Option<u32> = None;
     let notifications = entity.read(cx).engine.notifications();
     cx.spawn(async move |_| {
         while notifications.recv().await.is_ok() {
@@ -332,6 +354,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut last_playing_event = None::<bool>;
     // The playhead as extensions last heard it (`time`), and when.
     let mut last_time_event = None::<(f64, std::time::Instant)>;
+    let mut last_activity_gen = 0u64;
+    let activity_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut last_activity_time = None::<i64>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
     let mut vsync = None::<f64>;
@@ -345,6 +370,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     // A closed project (Home stays in the window) leaves no playhead.
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];let _:()=msg_send![&*layers.playhead,setHidden:true];let _:()=msg_send![&*viewer_time,setHidden:true];}
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                     return
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
@@ -415,6 +441,21 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     });
                 }
                 // Run through the audio-start wait too: its vsync phase places the start.
+                if status.wants_display && verify_hz.is_none() {
+                    let comp_fps = v.rate.num() as f64 / v.rate.den().max(1) as f64;
+                    let speed = status
+                        .clock
+                        .map(|c| (c.rate.num.abs() as f64 / c.rate.den.max(1) as f64).max(1.0))
+                        .unwrap_or(1.0);
+                    // Match ProMotion + main-thread playback ticks to actual video cadence
+                    // (capped at 60 Hz) instead of locking hardware at 120 Hz for 30 fps video.
+                    let target_hz = (comp_fps * speed).ceil().clamp(24., 60.) as u32;
+                    if last_link_hz != Some(target_hz) {
+                        last_link_hz = Some(target_hz);
+                        let h = target_hz as f32;
+                        link.set_preferred_rate(h.min(24.), h, h);
+                    }
+                }
                 link.set_paused(!status.wants_display);
                 // One readable line; a longer report goes to Window ▸ Error Log.
                 let line=status.error.as_ref().map(|e|{
@@ -444,6 +485,37 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
                     let playing_now = v.playing();
+                    let cur_ticks = clock.media_time.get();
+                    if playing_now || last_activity_time != Some(cur_ticks) {
+                        last_activity_time = Some(cur_ticks);
+                        last_activity_gen = last_activity_gen.wrapping_add(1);
+                        activity_gen.store(last_activity_gen, std::sync::atomic::Ordering::Release);
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                     if last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
                         if let Some(runtime) = &v.builtins.runtime {
@@ -457,6 +529,31 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                     "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
                                 }),
                             );
+                        }
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
                         }
                     }
                     // The playhead for extensions (`events.on("time")`): about
@@ -616,6 +713,26 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 _=>s.hide(),
                             }
                         }
+                        if let Some(m)=&mut audio_meter {
+                            if let Some(t)=&v.builtins.timeline {
+                                t.update(cx, |t, _| t.set_native_audio_meter(true));
+                                let (meter_rect, reset_gen) = {
+                                    let t = t.read(cx);
+                                    (t.audio_meter_rect(), t.audio_meter_reset_gen())
+                                };
+                                let place = geometry.zip(meter_rect).map(|((r, y), rect)| {
+                                    (r.x as f64 + rect.x, (r.y + y) as f64 + rect.y)
+                                });
+                                let peaks = status.levels.as_ref().map(|l| {
+                                    std::array::from_fn(|i| {
+                                        l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
+                                    })
+                                });
+                                m.update(place, height, peaks, playing, reset_gen);
+                            } else {
+                                m.hide();
+                            }
+                        }
                         let _:()=msg_send![objc2::class!(CATransaction),commit];
                     }
                 } else if v.builtins.timeline_place.is_none() {
@@ -624,11 +741,13 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];}
                     if let Some(p)=&mut playhead { p.hide(); }
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                 }
             }).is_err(){break;}
         }
         drop(playhead);
         drop(skimmer);
+        drop(audio_meter);
         unsafe {let _:()=msg_send![&*layers.timecode,removeFromSuperlayer];let _:()=msg_send![&*layers.playhead,removeFromSuperlayer];let _:()=msg_send![&*viewer_time,removeFromSuperlayer];}
     }).detach();
 }

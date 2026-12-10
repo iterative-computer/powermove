@@ -607,10 +607,10 @@ impl NonzeroResolver {
 /// coverage tolerance a text glyph's resolved lines take tens of KB; a
 /// text-heavy 1080p frame needs about 10 MB of them, and a cache smaller
 /// than one frame's set rebuilds part of it every frame.
-pub const COVERAGE_PATH_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub const COVERAGE_PATH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest scratch a [`NonzeroResolver`] keeps between jobs.
-pub const NONZERO_RESOLVER_RETAIN_BYTES: usize = 8 * 1024 * 1024;
+pub const NONZERO_RESOLVER_RETAIN_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Geometry {

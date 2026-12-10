@@ -421,7 +421,7 @@ fn focused_group_projects_breadcrumbs_and_drives_focus_action() {
     native.insert("focusedGroup", Value::from("g2"));
     let mut tl = pm_model::Map::new();
     tl.insert("nativeModel", Value::Object(native));
-    ui.timeline = Value::Object(tl);
+    ui.timeline = std::sync::Arc::new(Value::Object(tl));
     actor
         .handle()
         .state_transaction(pm_kernel::state::StateTransaction {

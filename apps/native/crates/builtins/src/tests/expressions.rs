@@ -215,17 +215,20 @@ fn playback_expression_errors_follow_the_current_frame_and_clear_on_recovery() {
             },
         ),
     );
-    backend.native.facts["playing"] = json!(true);
-    backend.native.facts["time"] = json!(0.);
+    {
+        let f = std::sync::Arc::make_mut(&mut backend.native.facts);
+        f["playing"] = json!(true);
+        f["time"] = json!(0.);
+    }
     assert!(
         row(&backend.inspector_snapshot().unwrap(), "opacity")["expression"]["error"].is_null()
     );
-    backend.native.facts["time"] = json!(2.);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["time"] = json!(2.);
     assert_eq!(
         row(&backend.inspector_snapshot().unwrap(), "opacity")["expression"]["error"],
         "Expression did not return a finite value."
     );
-    backend.native.facts["time"] = json!(0.);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["time"] = json!(0.);
     assert!(
         row(&backend.inspector_snapshot().unwrap(), "opacity")["expression"]["error"].is_null()
     );
