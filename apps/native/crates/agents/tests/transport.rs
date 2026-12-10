@@ -311,3 +311,65 @@ fn codex_exec_receives_eof_before_starting_work() {
         "codex exec waits for EOF before resolving its prompt"
     );
 }
+
+/// A subscriber held up by a slow save (more than the 256-event mailbox behind)
+/// pauses the runtime through its stdout pipe; the turn completes with every
+/// streamed delta in order instead of ending as "not draining events".
+#[test]
+fn a_slow_subscriber_pauses_the_runtime_instead_of_ending_the_turn() {
+    let t = Temp::new();
+    let script = r#"
+import json, sys
+sid = "11111111-1111-4111-8111-111111111111"
+def emit(v):
+    sys.stdout.write(json.dumps(v) + "\n")
+emit({"type": "system", "subtype": "init", "session_id": sid})
+emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m"}}, "session_id": sid})
+for n in range(2000):
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "%d " % n}}, "session_id": sid})
+emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}, "session_id": sid})
+emit({"type": "stream_event", "event": {"type": "message_stop"}, "session_id": sid})
+emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": sid})
+sys.stdout.flush()
+"#;
+    let h = transport::spawn(
+        ProcessSpec {
+            executable: "/usr/bin/python3".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: t.0.clone(),
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        },
+        Machine::Claude(claude::Client::new(
+            "oracle-run".into(),
+            Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+            0,
+        )),
+        vec![],
+    );
+    // The subscriber is busy (a kernel save) while the runtime streams.
+    thread::sleep(Duration::from_millis(300));
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut deltas = 0;
+    let mut result = None;
+    while Instant::now() < end {
+        match h.try_event() {
+            Ok(Event::Trace { value, .. }) if value["kind"] == "answer" => {
+                assert_eq!(value["text"], format!("{deltas} "));
+                deltas += 1;
+            }
+            Ok(Event::Completed { result: r, .. }) => result = Some(r),
+            Ok(Event::Stopped(reason)) => {
+                assert!(!reason.contains("not draining"), "{reason}");
+                break;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert_eq!(deltas, 2000);
+    assert!(
+        matches!(result, Some(RunResult::Success { .. })),
+        "{result:?}"
+    );
+}
