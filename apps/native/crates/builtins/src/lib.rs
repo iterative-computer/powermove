@@ -1537,6 +1537,8 @@ impl Builtins {
             return backend.transition_commands(definition, layer, time, true);
         }
         let caller = backend.caller;
+        // Command-K uses the viewer even when its effect catalog hasn't loaded yet.
+        let model = backend.ensure_model()?;
         let request = if let Some(id) = definition.strip_prefix("preset:") {
             let saved = self
                 .broker
@@ -1546,17 +1548,11 @@ impl Builtins {
                 .into_iter()
                 .find(|p| p["id"] == id)
                 .ok_or("Preset not found")?;
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .apply_preset(caller, &data::model(&saved)?, &[layer.into()], time)
                 .map_err(|e| e.to_string())?
         } else {
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .add_effect_at(caller, layer, definition, time)
                 .map_err(|e| e.to_string())?
         };

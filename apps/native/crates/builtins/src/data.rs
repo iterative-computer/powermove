@@ -252,6 +252,17 @@ impl Backend {
                 .map(|p| self.native.timeline_chrome.published(p))
         }
     }
+    /// A panel can request an effect before it has loaded its inspector.
+    pub(crate) fn ensure_model(&mut self) -> Result<&mut Inspector, String> {
+        if self.model.is_none() {
+            let published = self.published().ok_or("No open project")?;
+            self.model = Some(Inspector::new(published.clone(), EffectClipboard::default()));
+            self.last_registries = None;
+            self.last_effects.clear();
+            self.sync_model(published)?;
+        }
+        self.model.as_mut().ok_or_else(|| "No open project".into())
+    }
     pub(crate) fn sync(&mut self) -> Result<(), String> {
         // A sign-in or sign-out of the Powermove account: Aero reads its plan again.
         self.native
@@ -321,6 +332,9 @@ impl Backend {
                 }
             }
         }
+        self.sync_model(published)
+    }
+    fn sync_model(&mut self, published: Arc<Published>) -> Result<(), String> {
         self.model
             .as_mut()
             .ok_or("No open project")?

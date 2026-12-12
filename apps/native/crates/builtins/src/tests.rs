@@ -1744,6 +1744,21 @@ fn register_synthetic_effect(kernel: &pm_kernel::KernelHandle) {
 }
 
 #[test]
+fn palette_effect_loads_the_viewer_catalog_on_first_use() {
+    let actor = actor();
+    let kernel = actor.handle();
+    register_synthetic_effect(&kernel);
+    let mut panels = Builtins::new(kernel, "synthetic", || {}).unwrap();
+    finish(panels.mount("viewer").unwrap());
+    // Simulate a viewer mounted without an inspector or effect catalog.
+    panels.backend("viewer").unwrap().shared().model = None;
+    let commands = panels
+        .effect_commands("viewer", "a", "synthetic.glow", 0.)
+        .unwrap();
+    assert_eq!(commands.len(), 1);
+}
+
+#[test]
 fn properties_header_add_effect_uses_native_menu_then_real_actor_transaction() {
     let actor = actor();
     let kernel = actor.handle();
