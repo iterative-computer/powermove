@@ -51,6 +51,9 @@ def launch(o):
                     f"Set :CFBundleIdentifier com.powermove.native.dev.{o.lane}", str(app / "Contents/Info.plist")],
                    check=True)
     (macos / "powermove-native").rename(macos / "powermove-native-bin")
+    mcp = app / "Contents/Helpers/pm-mcp"
+    mcp.unlink()
+    mcp.symlink_to("../MacOS/powermove-native-bin")
     wrapper = macos / "powermove-native"
     wrapper.write_text(f"""#!/bin/bash
 export PM_NATIVE_MAIN_TRACE=1 PM_ENGINE_TRACE="{run}/engine.ndjson" PM_FEEL_TRACE="{run}/feel.ndjson"

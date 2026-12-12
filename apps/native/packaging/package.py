@@ -248,6 +248,13 @@ def bundle(executable, destination, channel, version, build,
         if compile_assets:
             run(["install_name_tool", "-rpath", "@executable_path/../lib",
                  "@executable_path/../Frameworks", target])
+    # LaunchServices treats executables in MacOS as the editor. Give MCP a
+    # Helpers entry point without duplicating the signed engine, and keep
+    # its sibling tools discoverable relative to current_exe().
+    (contents / "Helpers").mkdir()
+    (contents / "Helpers/pm-mcp").symlink_to("../MacOS/" + EXECUTABLE)
+    for tool in (*HELPERS, "ffmpeg", "ffprobe"):
+        (contents / "Helpers" / tool).symlink_to("../MacOS/" + tool)
     # The app and the tools link FFmpeg's libraries by @rpath (libavformat.63.dylib
     # and so on): each goes into Frameworks under that name, and the executable
     # loses the build machine's absolute rpath so it loads only what it carries.
