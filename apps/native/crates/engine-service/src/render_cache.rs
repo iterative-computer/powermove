@@ -68,7 +68,7 @@ const WARM: i64 = 3;
 /// most). Look-ahead is what fits: four frames ahead at 1080p, one frame
 /// at a time at 4K and 8K. Half under memory pressure; at Critical only
 /// the frame the playhead is on.
-pub(crate) const READ_AHEAD_BYTES: u64 = 64 << 20;
+pub(crate) const READ_AHEAD_BYTES: u64 = 128 << 20;
 /// The most kept read while stopped ([`WARM`] frames of 1080p).
 const WARM_BYTES: u64 = 32 << 20;
 /// How long a playing frame waits for its frame on disk to be read. A
@@ -2117,7 +2117,8 @@ fn fill_request(
         preview: false,
         cache: Some(fill),
         studio_quality: None,
-        studio_render_scale:None,
+        studio_render_scale: None,
+        still_times: None,
         fonts: source.fonts.as_deref().cloned(),
     })
 }
@@ -5636,8 +5637,8 @@ void main() {
     fn read_ahead_is_bounded_in_bytes() {
         let size = |w, h| Size::new(w, h);
         let reader = Reader::start();
-        assert_eq!(reader.fit(size(1920, 1080)).min(AHEAD), 4);
-        assert_eq!(reader.fit(size(3840, 2160)), 1);
+        assert_eq!(reader.fit(size(1920, 1080)).min(AHEAD), AHEAD);
+        assert_eq!(reader.fit(size(3840, 2160)), 2);
         assert_eq!(reader.fit(size(7680, 4320)), 1);
 
         let dir = tempfile::tempdir().unwrap();

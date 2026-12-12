@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 pub(crate) use jsnum::array_index;
 pub use jsnum::{js_trim, number_to_js_string, string_to_number};
 pub use object_map::ObjectMap;
-pub(crate) use parse::parse_project_file_with_history;
+pub(crate) use parse::{ParsedProjectStr, parse_project_str};
 pub use parse::{
     JsonSlice, ParseError, Prebuilt, RawHistory, TreeBuilder, Unit, UnitScanner, member_order,
     parse, parse_bytes, parse_bytes_parallel, parse_bytes_parallel_prebuilt, parse_bytes_with,

@@ -17,7 +17,7 @@ use super::fallback::{FallbackPixels, FallbackRequest, FallbackStore};
 use super::plan::{ProgramRef, ShaderSource};
 use crate::effects::program::{Call, GpuProgram};
 
-pub(crate) const OUTPUT_CACHE_CAP: u64 = 16 << 20;
+pub(crate) const OUTPUT_CACHE_CAP: u64 = 32 << 20;
 const OUTPUT_CACHE_ENTRIES: usize = 256;
 const OUTPUT_KEY_BYTES: usize = 2048;
 
@@ -317,16 +317,22 @@ impl ShaderPrewarm {
                                     .pop_front()
                             };
                             let Some(job) = job else { continue };
-                            let result =
+                            let result = pm_gpu::autoreleasepool(|| {
                                 match super::translate::verdict(&job.source, job.line_offset).1 {
                                     super::translate::Verdict::Ready(prepared) => Some(
                                         prepared
                                             .as_ref()
                                             .as_ref()
                                             .map_err(|f| f.clone())
-                                            .and_then(|p| p.finish())
                                             .and_then(|p| {
-                                                GpuProgram::new(&job.device, p, "pm shader layer")
+                                                let cache = super::translate::cache();
+                                                GpuProgram::from_prepared_cached(
+                                                    &job.device,
+                                                    p,
+                                                    "pm shader layer",
+                                                    false,
+                                                    Some(&cache),
+                                                )
                                             })
                                             .and_then(|mut program| {
                                                 program.pipeline(&job.device, job.format)?;
@@ -337,7 +343,8 @@ impl ShaderPrewarm {
                                     super::translate::Verdict::NeedsFallback(f) => {
                                         f.stage.retryable().then_some(Err(f))
                                     }
-                                };
+                                }
+                            });
                             if tx
                                 .send(BuiltShader {
                                     key: job.key,
@@ -625,6 +632,108 @@ impl ShaderState {
         queued
     }
 
+    /// Finishes SPIR-V→WGSL and compiles Metal/GPU pipelines for active frame
+    /// shader layers in parallel so Frame 0 does not compile 20+ shader layers
+    /// serially one by one.
+    pub(crate) fn build_missing_parallel(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        active: &[(Key, super::translate::Translated)],
+    ) {
+        if active.len() <= 1 {
+            return;
+        }
+        let done = self.prewarm.take();
+        self.absorb(done);
+        let mut seen = HashSet::new();
+        let missing: Vec<(Key, super::translate::Translated)> = active
+            .iter()
+            .filter(|(key, _)| {
+                seen.insert(*key)
+                    && !self.programs.contains_key(key)
+                    && !self.prewarm.in_flight(key)
+                    && !super::translate::native_failed(key)
+                    && self
+                        .retry
+                        .get(key)
+                        .and_then(crate::effects::retry::Retry::waiting)
+                        .is_none()
+            })
+            .cloned()
+            .collect();
+        if missing.len() <= 1 {
+            return;
+        }
+        // Cap concurrent Metal pipeline builds to 2 threads so Apple's Metal
+        // compiler doesn't spike multi-gigabyte peak RAM during project open.
+        let slots = missing.len().min(2);
+        let chunk = missing.len().div_ceil(slots);
+        let results: Vec<Vec<(Key, Result<GpuProgram, Failure>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .chunks(chunk)
+                .map(|part| {
+                    let device = device.clone();
+                    scope.spawn(move || {
+                        let mut local = Vec::with_capacity(part.len());
+                        for (key, prepared) in part {
+                            let built = pm_gpu::autoreleasepool(|| {
+                                prepared
+                                    .as_ref()
+                                    .as_ref()
+                                    .map_err(|f| f.clone())
+                                    .and_then(|p| {
+                                        let cache = super::translate::cache();
+                                        GpuProgram::from_prepared_cached(
+                                            &device,
+                                            p,
+                                            "pm shader layer",
+                                            false,
+                                            Some(&cache),
+                                        )
+                                    })
+                                    .and_then(|mut program| {
+                                        program.pipeline(&device, format)?;
+                                        Ok(program)
+                                    })
+                            });
+                            local.push((*key, built));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+                .collect()
+        });
+        for batch in results {
+            for (key, result) in batch {
+                if self.programs.contains_key(&key) {
+                    continue;
+                }
+                match result {
+                    Ok(program) => {
+                        self.retry.remove(&key);
+                        self.insert_program(key, program);
+                    }
+                    Err(f) if f.stage.retryable() => {
+                        if self.retry.len() >= PROGRAMS {
+                            self.retry.clear();
+                        }
+                        let next = crate::effects::retry::Retry::after(self.retry.get(&key), f);
+                        self.retry.insert(key, next);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
     /// Runner pixel uploads made so far (one per request drawn, not per
     /// frame drawing it).
     pub fn fallback_uploads(&self) -> u64 {
@@ -710,9 +819,16 @@ impl ShaderState {
             let forced: Option<Failure> = None;
             let built = match forced {
                 Some(f) => Err(f),
-                None => prepared
-                    .finish()
-                    .and_then(|p| GpuProgram::new(device, p, "pm shader layer")),
+                None => {
+                    let cache = super::translate::cache();
+                    GpuProgram::from_prepared_cached(
+                        device,
+                        prepared,
+                        "pm shader layer",
+                        false,
+                        Some(&cache),
+                    )
+                }
             };
             let program = match built {
                 Ok(program) => {

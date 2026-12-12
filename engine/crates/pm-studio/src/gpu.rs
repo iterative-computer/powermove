@@ -7,6 +7,7 @@ mod resampling;
 mod query;
 mod edges;
 mod convergence;
+mod compact;
 pub use query::SurfacePick;
 #[cfg(all(feature="metalfx",target_os="macos"))]
 mod metalfx;
@@ -59,11 +60,27 @@ fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> H
 "#;
 
 fn trace_source() -> String {
-    // Native Live uses a uniform frame jitter, as temporal denoisers require.
-    // Keep it out of the shared source: opts.w also carries camera clip bits.
-    include_str!("shaders/trace.wgsl").replacen("    var jitter = rnd2();", "    var jitter = rnd2();\n    if (P.opts.x == 1u) {jitter=vec2f(f32(pcg(P.dims.z ^ 0x68bc21ebu)),f32(pcg(P.dims.z ^ 0x02e5be93u)))*(1.0/4294967296.0);}",1)
+    // Native Live (opts.x == 1) and Instant Neural Export (opts.x == 2) use a
+    // deterministic Halton(2, 3) sub-pixel frame jitter matching MetalFX.
+    include_str!("shaders/trace.wgsl").replacen(
+        "    var jitter = rnd2();",
+        "    var jitter = rnd2();\n    if (P.opts.x != 0u) {\n      let hk = (P.dims.z % 16u) + 1u;\n      var h2 = 0.0; var f2 = 0.5; var i2 = hk;\n      while (i2 > 0u) { h2 += f2 * f32(i2 & 1u); i2 >>= 1u; f2 *= 0.5; }\n      var h3 = 0.0; var f3 = 1.0 / 3.0; var i3 = hk;\n      while (i3 > 0u) { h3 += f3 * f32(i3 % 3u); i3 /= 3u; f3 *= 1.0 / 3.0; }\n      jitter = vec2f(h2, h3);\n    }",
+        1,
+    )
 }
+/// Hardware RT shader with dead software-BVH traversal stripped to reduce
+/// Metal register pressure and compilation time.
 fn rt_source() -> String {
+    let mut base = trace_source();
+    if let (Some(a), Some(b)) = (base.find("fn hit_tri("), base.find("fn box_t(")) {
+        base.replace_range(a..b, "");
+    }
+    if let (Some(a), Some(b)) = (base.find("fn leaf("), base.find("fn intersect(")) {
+        base.replace_range(a..b, "");
+    }
+    format!("enable wgpu_ray_query;\n{base}\n{RT_WGSL}")
+}
+fn rt_source_with_bvh() -> String {
     let base = trace_source().replacen("fn intersect_from(ro: vec3f", "fn intersect_bvh_from(ro: vec3f", 1);
     format!("enable wgpu_ray_query;\n{base}\n{RT_WGSL}")
 }
@@ -119,15 +136,72 @@ struct Present {
 }
 
 /// Pipelines and acceleration structures for hardware ray tracing.
+/// Secondary pipelines (photons, aovs, resampled) compile lazily on first use
+/// so cold startup compiles only the primary RT trace kernel.
 struct Rt {
-    aovs: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    module: wgpu::ShaderModule,
+    pl: wgpu::PipelineLayout,
     trace: wgpu::ComputePipeline,
-    resampled: wgpu::ComputePipeline,
-    photons: wgpu::ComputePipeline,
+    aovs: Option<wgpu::ComputePipeline>,
+    resampled: Option<wgpu::ComputePipeline>,
+    photons: Option<wgpu::ComputePipeline>,
     group: Option<wgpu::BindGroup>,
     tlas: Option<wgpu::Tlas>,
     blas: Vec<wgpu::Blas>,
+}
+
+/// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
+struct SwPipelines {
+    trace: wgpu::ComputePipeline,
+    photons: wgpu::ComputePipeline,
+    aovs: Option<wgpu::ComputePipeline>,
+}
+
+const CAP_VALID: u32 = 0x8000_0000;
+const CAP_HIDDEN_PRIMARY: u32 = 1 << 1;
+const CAP_HIDDEN_SECONDARY: u32 = 1 << 2;
+const CAP_VOLUMES: u32 = 1 << 3;
+const CAP_IMPORTED_MAPS: u32 = 1 << 4;
+const CAP_PROCEDURAL: u32 = 1 << 5;
+const CAP_THIN_FILM: u32 = 1 << 6;
+const PARAMS_RING_SLOTS: usize = 32;
+const PARAMS_STRIDE: u64 = 256;
+
+fn compute_scene_caps(prepared: &Prepared, light_count: u32, instance_count: u32) -> u32 {
+    let mut caps = CAP_VALID;
+    let inst_base = 4 * light_count as usize;
+    for i in 0..instance_count as usize {
+        if let Some(row) = prepared.sdata.get(inst_base + 9 * i + 5)
+            && row[3] >= 0.5
+        {
+            caps |= CAP_HIDDEN_PRIMARY;
+            break;
+        }
+    }
+    let world_base = inst_base + 9 * instance_count as usize;
+    if prepared.sdata.len() >= world_base + 6
+        && prepared.sdata[world_base][0] == 735031.0
+        && prepared.sdata[world_base][1] == 1.0
+        && (prepared.sdata[world_base + 2][3] > 0.0 || prepared.sdata[world_base + 4][1] > 0.0)
+    {
+        caps |= CAP_VOLUMES;
+    }
+    for m in &prepared.materials {
+        if (m.policy[1] as u32 & 32) != 0 {
+            caps |= CAP_HIDDEN_SECONDARY;
+        }
+        if m.imported[5][3] > 0.5 {
+            caps |= CAP_IMPORTED_MAPS;
+        }
+        if m.policy[3] > 0.0 || m.layers[3] > 0.0 {
+            caps |= CAP_PROCEDURAL;
+        }
+        if m.layers[1] > 0.0 {
+            caps |= CAP_THIN_FILM;
+        }
+    }
+    caps
 }
 
 /// Guide images for the Final denoiser (aov.wgsl), bound as group 1 here;
@@ -163,20 +237,19 @@ pub struct Renderer {
     pub sampling_policy: crate::sampling::SamplingPolicy,
     width: u32,
     height: u32,
-    trace: wgpu::ComputePipeline,
+    sw: Option<SwPipelines>,
     resolve: wgpu::ComputePipeline,
     compose: wgpu::ComputePipeline,
     dof: wgpu::ComputePipeline,
     atrous: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
-    photons: wgpu::ComputePipeline,
-    aovs: wgpu::ComputePipeline,
     aov_layout: wgpu::BindGroupLayout,
     aov: wgpu::Buffer,
     trace_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    params_staging: wgpu::Buffer,
     post_params: Vec<wgpu::Buffer>,
     accum: wgpu::Buffer,
     bgsum: wgpu::Buffer,
@@ -186,6 +259,7 @@ pub struct Renderer {
     film_reset: bool,
     edge_classifier: Option<edges::Classifier>,
     convergence_probe: Option<convergence::Probe>,
+    compaction: Option<compact::Compaction>,
     grid: wgpu::Buffer,
     display: [wgpu::Buffer; 2],
     packed: wgpu::Buffer,
@@ -193,7 +267,14 @@ pub struct Renderer {
     history_index: usize,
     history_valid: bool,
     previous_camera: [[f32;4];4],
+    current_instance_worlds: Vec<[f32; 12]>,
+    previous_instance_worlds: Vec<[f32; 12]>,
+    /// Instant Neural mode (opts.x == 2): full Cycles BSDF + bounces + ReSTIR DI
+    /// + Halton jitter fed into MetalFX Temporal Denoised Scaler.
+    pub instant_neural: bool,
     readback: wgpu::Buffer,
+    f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
+    scene_caps: u32,
     screen: wgpu::Texture,
     sampler: wgpu::Sampler,
     trace_group: Option<wgpu::BindGroup>,
@@ -364,17 +445,14 @@ impl Renderer {
                 cache: None,
             })
         };
-        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace.wgsl"), source: wgpu::ShaderSource::Wgsl(trace_source().into()) });
         let post_src = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post.wgsl"), source: wgpu::ShaderSource::Wgsl(format!("{DISPLAY_TONE_WGSL}\n{}", include_str!("shaders/post.wgsl")).into()) });
-        let trace = pipeline(&trace_src, &trace_layout, "main");
         let resolve = pipeline(&post_src, &post_layout, "resolve");
         let compose = pipeline(&post_src, &post_layout, "compose");
         let dof = pipeline(&post_src, &post_layout, "dof");
         let atrous = pipeline(&post_src, &post_layout, "atrous");
         let pack = pipeline(&post_src, &post_layout, "pack");
         let temporal = pipeline(&post_src, &post_layout, "temporal");
-        let photons = pipeline(&trace_src, &trace_layout, "photons");
-        let resampling=rt_ok.then(||resampling::Resampling::new(&device,width,height));
+        let resampling = rt_ok.then(|| resampling::Resampling::new(&device, width, height));
         let aov_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("studio aov"), entries: &[storage(0, false)] });
         let rt = rt_ok.then(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -388,49 +466,19 @@ impl Renderer {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace rt"), source: wgpu::ShaderSource::Wgsl(rt_source().into()) });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace rt"), bind_group_layouts: &[Some(&trace_layout), Some(&layout)], immediate_size: 0 });
-            let make = |entry: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pl),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            };
-            let ris_src=resampling::source(&rt_source());
-            let ris_module=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("trace reservoirs"),source:wgpu::ShaderSource::Wgsl(ris_src.into())});
-            let ris_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("trace reservoirs"),bind_group_layouts:&[Some(&trace_layout),Some(&layout),Some(&resampling.as_ref().unwrap().layout)],immediate_size:0});
-            let resampled=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("trace reservoirs"),layout:Some(&ris_layout),module:&ris_module,entry_point:Some("main"),compilation_options:Default::default(),cache:None});
-            let guide_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("aovs rt"),
-                source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", rt_source(), AOV_WGSL.replacen("@group(1)", "@group(2)", 1)).into()),
+            let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("main"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
             });
-            let guide_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("aovs rt"), bind_group_layouts: &[Some(&trace_layout), Some(&layout), Some(&aov_layout)], immediate_size: 0,
-            });
-            let aovs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("aovs rt"), layout: Some(&guide_layout), module: &guide_source,
-                entry_point: Some("aovs"), compilation_options: Default::default(), cache: None,
-            });
-            Rt { aovs, trace: make("main"), resampled, photons: make("photons"), layout, group: None, tlas: None, blas: Vec::new() }
+            Rt { layout, module, pl, trace, aovs: None, resampled: None, photons: None, group: None, tlas: None, blas: Vec::new() }
         });
-        let aov_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aov"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("shaders/trace.wgsl"), AOV_WGSL).into()),
-        });
-        let aovs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("aovs"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("aovs"),
-                bind_group_layouts: &[Some(&trace_layout), Some(&aov_layout)],
-                immediate_size: 0,
-            })),
-            module: &aov_src,
-            entry_point: Some("aovs"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        // Software-BVH pipelines compile lazily on hardware-RT devices so cold
+        // startup pays only for the primary RT shader.
+        let sw = (!rt_ok).then(|| Self::compile_sw(&device, &trace_layout));
 
         let metalfx_ok=device.limits().max_storage_textures_per_shader_stage>=8;
         let pixels = (width * height) as u64;
@@ -455,33 +503,37 @@ impl Renderer {
             adapter,
             timings: Default::default(), sampling_policy: Default::default(),
             params: buf("params", std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            params_staging: buf("params staging", PARAMS_RING_SLOTS as u64 * PARAMS_STRIDE, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST),
             post_params: (0..10).map(|_| buf("post params", std::mem::size_of::<PostParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST)).collect(),
             accum: buf("accum", pixels * 16, rw),
             bgsum: buf("bgsum", pixels * 16, rw),
             gbuf: buf("gbuf", pixels * 16, rw),
             // Emission/luminance moments, RGB moments/edge flags, inverse film CDF.
             ebuf: buf("ebuf", pixels * 32 + 4096, rw),
-            pixel_filter: Default::default(), film_reset: true, edge_classifier: None, convergence_probe: None,
+            pixel_filter: Default::default(), film_reset: true, edge_classifier: None, convergence_probe: None, compaction: None,
             grid: buf("photon grid", GRID_CELLS * 32, rw),
             aov: buf("aov", pixels * 32, rw),
             display: [buf("display a", pixels * 16, rw), buf("display b", pixels * 16, rw)],
             packed: buf("packed", pixels * 4, rw),
             history: [buf("history a", 64, rw), buf("history b", 64, rw)],
             history_index: 0, history_valid: false, previous_camera: [[0.;4];4],
+            current_instance_worlds: Vec::new(),
+            previous_instance_worlds: Vec::new(),
+            instant_neural: false,
             readback: buf("readback", pixels * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            f32_readback: std::cell::RefCell::new(None),
+            scene_caps: 0,
             device,
             queue,
             width,
             height,
-            trace,
+            sw,
             resolve,
             compose,
             dof,
             atrous,
             pack,
             temporal,
-            photons,
-            aovs,
             aov_layout,
             trace_layout,
             post_layout,
@@ -588,6 +640,11 @@ impl Renderer {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &data, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra })
         };
         self.history_valid = false;
+        self.previous_instance_worlds.clear();
+        self.current_instance_worlds = prepared.instancing.as_ref().map_or_else(
+            || vec![[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]],
+            |i| i.placements.iter().map(|p| p.transform).collect(),
+        );
         self.instance_count = prepared.instancing.as_ref().map_or(1,|i|i.placements.len() as u32);
         self.scene_buffers = vec![
             init("tris", bytemuck::cast_slice(&prepared.tris)),
@@ -597,6 +654,7 @@ impl Renderer {
             init("positions", bytemuck::cast_slice(&prepared.positions)),
         ];
         self.light_count = prepared.lights.len() as u32;
+        self.scene_caps = compute_scene_caps(prepared, self.light_count, self.instance_count);
         self.trace_group = None;
         if let Some(i)=&prepared.instancing {self.build_instanced_rt(&i.geometries,&i.placements,true);}else{self.build_rt(prepared.positions.len() as u32);}
         // Caustics only where something can focus light: glass or polished metal.
@@ -635,6 +693,12 @@ impl Renderer {
             self.set_camera(scene);
         }
         self.instance_count = placements.len() as u32;
+        if placements.len() != self.previous_instance_worlds.len() {
+            self.previous_instance_worlds.clear();
+        }
+        self.current_instance_worlds = placements.iter().map(|p| p.transform).collect();
+        self.scene_caps = compute_scene_caps(prepared, self.light_count, self.instance_count);
+        self.base.opts[1] = (self.base.opts[1] & 1) | self.scene_caps;
         self.caustics=prepared.materials.iter().any(|m|m.spec[3]*(1.-m.base[3])>0.5 || (m.base[3]>0.5 && m.spec[0]<0.25));
         self.build_instanced_rt(geometries, placements, geometry_changed);
     }
@@ -690,7 +754,7 @@ impl Renderer {
     pub fn set_view(&mut self, camera: [[f32; 4]; 4], ground: [f32;4], shadows: bool, bounds: [f32;4]) {
         self.base.cam_pos = camera[0]; self.base.cam_fwd = camera[1];
         self.base.cam_right = camera[2]; self.base.cam_up = camera[3];
-        self.base.ground = ground; self.base.opts[1] = u32::from(!shadows);
+        self.base.ground = ground; self.base.opts[1] = u32::from(!shadows) | self.scene_caps;
         self.base.bounds = bounds; self.bounds = bounds; self.samples = 0;
     }
 
@@ -715,7 +779,7 @@ impl Renderer {
             env_horizon: scene.environment.1.to4(0.82),
             dims: [self.width, self.height, 0, 1],
             counts: [self.light_count, 6, 1, 0],
-            opts: [0; 4],
+            opts: [0, self.scene_caps, 0, 0],
             ground: (scene.environment.1 * 0.5).to4(0.0),
             caustic: [0.0; 4],
             bounds: self.bounds,
@@ -810,6 +874,125 @@ impl Renderer {
         self.trace_group.as_ref().unwrap()
     }
 
+    fn compile_sw(device: &wgpu::Device, trace_layout: &wgpu::BindGroupLayout) -> SwPipelines {
+        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("trace.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(trace_source().into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace sw"),
+            bind_group_layouts: &[Some(trace_layout)],
+            immediate_size: 0,
+        });
+        let make = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &trace_src,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        SwPipelines { trace: make("main"), photons: make("photons"), aovs: None }
+    }
+
+    fn ensure_sw(&mut self) {
+        if self.sw.is_none() {
+            self.sw = Some(Self::compile_sw(&self.device, &self.trace_layout));
+        }
+    }
+
+    fn ensure_rt_photons(&mut self) {
+        if let Some(rt) = self.rt.as_mut()
+            && rt.photons.is_none()
+        {
+            rt.photons = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("photons"),
+                layout: Some(&rt.pl),
+                module: &rt.module,
+                entry_point: Some("photons"),
+                compilation_options: Default::default(),
+                cache: None,
+            }));
+        }
+    }
+
+    fn ensure_rt_resampled(&mut self) {
+        if let (Some(rt), Some(resampling)) = (self.rt.as_mut(), self.resampling.as_ref())
+            && rt.resampled.is_none()
+        {
+            let ris_src = resampling::source(&rt_source());
+            let ris_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("trace reservoirs"),
+                source: wgpu::ShaderSource::Wgsl(ris_src.into()),
+            });
+            let ris_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("trace reservoirs"),
+                bind_group_layouts: &[Some(&self.trace_layout), Some(&rt.layout), Some(&resampling.layout)],
+                immediate_size: 0,
+            });
+            rt.resampled = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("trace reservoirs"),
+                layout: Some(&ris_layout),
+                module: &ris_module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            }));
+        }
+    }
+
+    fn ensure_aovs(&mut self, use_rt: bool) {
+        if use_rt {
+            if let Some(rt) = self.rt.as_mut()
+                && rt.aovs.is_none()
+            {
+                let guide_source = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("aovs rt"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!("{}\n{}", rt_source(), AOV_WGSL.replacen("@group(1)", "@group(2)", 1)).into(),
+                    ),
+                });
+                let guide_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("aovs rt"),
+                    bind_group_layouts: &[Some(&self.trace_layout), Some(&rt.layout), Some(&self.aov_layout)],
+                    immediate_size: 0,
+                });
+                rt.aovs = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("aovs rt"),
+                    layout: Some(&guide_layout),
+                    module: &guide_source,
+                    entry_point: Some("aovs"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }));
+            }
+        } else {
+            self.ensure_sw();
+            let sw = self.sw.as_mut().unwrap();
+            if sw.aovs.is_none() {
+                let aov_src = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("aov"),
+                    source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("shaders/trace.wgsl"), AOV_WGSL).into()),
+                });
+                let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("aovs"),
+                    bind_group_layouts: &[Some(&self.trace_layout), Some(&self.aov_layout)],
+                    immediate_size: 0,
+                });
+                sw.aovs = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("aovs"),
+                    layout: Some(&layout),
+                    module: &aov_src,
+                    entry_point: Some("aovs"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }));
+            }
+        }
+    }
+
     fn wait(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
@@ -857,59 +1040,80 @@ impl Renderer {
         if !self.live {return Err("Queued tracing requires Live mode".into());}
         Ok(self.trace_impl(1,bounces,true,clamp,0,0,&||false,false,None))
     }
+    /// Full Cycles-BSDF instant neural trace (opts.x == 2): runs ReSTIR DI +
+    /// Halton sub-pixel jitter + full bounces + caustics, queued directly for
+    /// MetalFX Temporal Denoised Scaler without CPU stalls.
+    pub fn trace_instant_neural(&mut self, spp: u32, bounces: u32, clamp: u32, wait: bool) -> f64 {
+        let prev_live = self.live;
+        let prev_instant = self.instant_neural;
+        self.live = false;
+        self.instant_neural = true;
+        let ms = self.trace_impl(spp.max(1), bounces, true, clamp, 0, 0, &|| false, wait, None);
+        self.live = prev_live;
+        self.instant_neural = prev_instant;
+        ms
+    }
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
         let film_reset = std::mem::take(&mut self.film_reset);
         let reset = reset || film_reset;
         self.timings = Default::default();
         let (w, h) = (self.width, self.height);
-        // Several dispatches of at most 4 samples keep each submission short.
         let start = Instant::now();
         let step_timings=std::env::var_os("STUDIO_TRACE_STEPS").is_some();
-        // Seeds follow the sample index, so a scene and view render the same every time.
         if reset {
-            if !self.live { self.frame = self.seed_salt.wrapping_mul(4099); }
+            if !self.live && !self.instant_neural { self.frame = self.seed_salt.wrapping_mul(4099); }
             if !self.precompute_caustics { self.photons_emitted = 0.0; }
         }
         if self.photon_bounces != bounces {self.photons_emitted=0.;self.photon_bounces=bounces;}
         let photons = self.caustics && self.caustics_enabled && !self.live && self.light_count > 0;
+        let use_rt = self.uses_hardware_rt();
+        if !use_rt { self.ensure_sw(); }
+        if photons && use_rt { self.ensure_rt_photons(); }
+        // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
+        // for noise-free shadows and speculars; reserve ReSTIR for Live and many-light rigs.
+        let use_reservoirs = (self.live || (self.instant_neural && self.light_count > 8)) && self.resampled_lighting && use_rt;
+        if use_reservoirs { self.ensure_rt_resampled(); }
+
+        let mode_opt: u32 = if self.live { 1 } else if self.instant_neural { 2 } else { 0 };
+        let batch_chunk: usize = if progress.is_some() || budget_ms > 0 || step_timings || self.live || self.instant_neural || (photons && !self.precompute_caustics) {
+            1
+        } else {
+            8.min(PARAMS_RING_SLOTS)
+        };
+        let params_size = std::mem::size_of::<Params>() as u64;
         let mut left = spp;
         let mut first = true;
+        let mut staged = vec![0u8; PARAMS_RING_SLOTS * PARAMS_STRIDE as usize];
+
         while left > 0 {
             let step_start=step_timings.then(Instant::now);
             if cancelled() || progress.is_some_and(|p|!p(spp-left,spp)){break;}
             if !first && budget_ms > 0 && start.elapsed().as_millis() >= budget_ms as u128 { break; }
-            let n = left.min(if budget_ms>0 {self.budget_batch_samples.clamp(1,4)} else {4});
-            self.frame = self.frame.wrapping_add(1);
-            let mut p = self.base;
-            p.dims = [w, h, self.frame, n];
-            p.ambient[3]=if self.live {0.}else{self.sampling_policy.packed() as f32};
-            p.counts = [self.light_count, bounces, if reset && first { 1 } else { 0 }, clamp];
-            p.opts = [u32::from(self.live), self.base.opts[1], self.instance_count, self.base.opts[3]];
-            let group = self.trace_group().clone();
-            let mut enc = self.device.create_command_encoder(&Default::default());
+
+            // Handle photon map emission before this chunk if needed.
             if photons && (!self.precompute_caustics || self.photons_emitted == 0.) {
                 let photon_start=Instant::now();
-                // Photons first, so this batch's camera paths see them.
+                let mut enc = self.device.create_command_encoder(&Default::default());
                 if reset && first || self.photons_emitted == 0. {
                     enc.clear_buffer(&self.grid, 0, None);
                 }
-                // Bootstrap the map before the first camera sample. Sparse
-                // first maps otherwise survive in every accumulated estimate.
-                // A fixed map cannot shed grain by taking more camera samples.
-                // Bootstrap enough independent photons for the denoised still's
-                // noise floor; storage is unchanged (the same hashed grid).
                 let photon_count = if self.precompute_caustics { PHOTONS_PER_PASS * 64 } else if reset && first { PHOTONS_PER_PASS * 4 } else { PHOTONS_PER_PASS };
+                let mut p = self.base;
+                p.dims = [w, h, if self.precompute_caustics { 1 } else { self.frame.wrapping_add(1) }, 4];
+                p.ambient[3]=if self.live {0.}else{self.sampling_policy.packed() as f32};
+                p.counts = [self.light_count, bounces, if reset && first { 1 } else { 0 }, clamp];
+                p.opts = [mode_opt, (self.base.opts[1] & 1) | self.scene_caps, self.instance_count, self.base.opts[3]];
                 p.caustic = [self.bounds[3] / 160.0, self.photons_emitted, 1.0, photon_count as f32];
-                if self.precompute_caustics {p.dims[2]=1;}
                 self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+                let group = self.trace_group().clone();
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    match (self.uses_hardware_rt(), self.rt.as_ref()) {
-                        (true, Some(rt)) => {
-                            pass.set_pipeline(&rt.photons);
-                            pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                        }
-                        _ => pass.set_pipeline(&self.photons),
+                    if use_rt {
+                        let rt = self.rt.as_ref().unwrap();
+                        pass.set_pipeline(rt.photons.as_ref().unwrap());
+                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                    } else {
+                        pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
                     }
                     pass.set_bind_group(0, &group, &[]);
                     pass.dispatch_workgroups(photon_count.div_ceil(64).min(4096), photon_count.div_ceil(64 * 4096), 1);
@@ -919,50 +1123,103 @@ impl Renderer {
                     self.wait();
                     self.timings.photon_setup_ms+=photon_start.elapsed().as_secs_f64()*1000.;
                 }
-                enc = self.device.create_command_encoder(&Default::default());
                 self.photons_emitted += photon_count as f32;
-                p.caustic[1] = self.photons_emitted;
             }
-            p.dims[2]=self.frame;
-            if photons && self.precompute_caustics { p.caustic = [self.bounds[3] / 160., self.photons_emitted, 2., 0.]; }
-            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-            let use_reservoirs=self.live && self.resampled_lighting && self.uses_hardware_rt();
-            let reservoirs=use_reservoirs.then(||self.reservoir_group());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                match (self.uses_hardware_rt(), self.rt.as_ref()) {
-                    (true, Some(rt)) => {
-                        if let Some(group)=&reservoirs {pass.set_pipeline(&rt.resampled);pass.set_bind_group(2,group,&[]);}else{pass.set_pipeline(&rt.trace);}
-                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                    }
-                    _ => pass.set_pipeline(&self.trace),
+
+            // Build 1..=batch_chunk steps in this submission.
+            // Stop the chunk right after the very first step when adaptive edge
+            // classification is needed, so edges are classified before compacting.
+            let max_steps = if first && mode_opt == 0 && self.adaptive_enabled && reset {
+                1
+            } else {
+                batch_chunk
+            };
+            let mut steps: Vec<(u32, bool, bool)> = Vec::with_capacity(max_steps);
+            let mut chunk_samples = 0u32;
+            for slot in 0..max_steps {
+                if left == 0 { break; }
+                let n = left.min(if budget_ms > 0 { self.budget_batch_samples.clamp(1, 4) } else { 4 });
+                self.frame = self.frame.wrapping_add(1);
+                let mut p = self.base;
+                p.dims = [w, h, self.frame, n];
+                p.ambient[3] = if mode_opt != 0 { 0. } else { self.sampling_policy.packed() as f32 };
+                p.counts = [self.light_count, bounces, if reset && first && slot == 0 { 1 } else { 0 }, clamp];
+                p.opts = [mode_opt, (self.base.opts[1] & 1) | self.scene_caps, self.instance_count, self.base.opts[3]];
+                if photons {
+                    p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, 0.];
                 }
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                let off = slot * PARAMS_STRIDE as usize;
+                staged[off..off + params_size as usize].copy_from_slice(bytemuck::bytes_of(&p));
+                let cur_samples = if reset && first && slot == 0 { 0 } else { self.samples + chunk_samples };
+                let use_compact = mode_opt == 0 && self.adaptive_enabled && !(reset && first && slot == 0) && cur_samples >= min_samples.max(4);
+                let run_compact = use_compact;
+                steps.push((n, use_compact, run_compact));
+                chunk_samples += n;
+                left -= n;
+                // Stop chunk at multiples of 32 for optional early-exit check.
+                let after = cur_samples + n;
+                if self.adaptive_enabled && after >= min_samples && after % 32 == 0 {
+                    break;
+                }
+            }
+            if steps.len() == 1 {
+                self.queue.write_buffer(&self.params, 0, &staged[..params_size as usize]);
+            } else {
+                self.queue.write_buffer(&self.params_staging, 0, &staged[..steps.len() * PARAMS_STRIDE as usize]);
+            }
+
+            let group = self.trace_group().clone();
+            let reservoirs = use_reservoirs.then(|| self.reservoir_group());
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            for (slot, &(_n, use_compact, run_compact)) in steps.iter().enumerate() {
+                if steps.len() > 1 {
+                    enc.copy_buffer_to_buffer(&self.params_staging, slot as u64 * PARAMS_STRIDE, &self.params, 0, params_size);
+                }
+                if use_compact {
+                    self.encode_compact_step(&mut enc, &group, run_compact);
+                } else {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    if use_rt {
+                        let rt = self.rt.as_ref().unwrap();
+                        if let Some(res_group) = &reservoirs {
+                            pass.set_pipeline(rt.resampled.as_ref().unwrap());
+                            pass.set_bind_group(2, res_group, &[]);
+                        } else {
+                            pass.set_pipeline(&rt.trace);
+                        }
+                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                    } else {
+                        pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
+                    }
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
             }
             self.queue.submit([enc.finish()]);
-            if wait || step_timings { self.wait(); }
+            // Only wait when interactive cancellation/progress/timing needs it,
+            // or at the very end when `wait == true` (never stall mid-trace!).
+            let need_mid_wait = step_timings || progress.is_some() || budget_ms > 0;
+            if need_mid_wait { self.wait(); }
             if let Some(start)=step_start {
-                eprintln!("STUDIO_TRACE_STEP {}",serde_json::json!({"first_sample":spp-left,"end_sample":spp-left+n,"target":spp,"ms":start.elapsed().as_secs_f64()*1000.}));
+                eprintln!("STUDIO_TRACE_STEP {}",serde_json::json!({"first_sample":spp-left-chunk_samples,"end_sample":spp-left,"target":spp,"ms":start.elapsed().as_secs_f64()*1000.}));
             }
             if use_reservoirs {let r=self.resampling.as_mut().unwrap();r.index=1-r.index;}
             if reset && first {
                 self.samples = 0;
             }
-            self.samples += n;
-            if !self.live && self.adaptive_enabled && reset && first {
+            self.samples += chunk_samples;
+            if mode_opt == 0 && self.adaptive_enabled && reset && first {
                 self.classify_edges();
             }
-            left -= n;
             first = false;
-            // Pixels keep their actual counts when the shared shader stops
-            // them. A bounded occasional read avoids dispatching the entire
-            // remaining ceiling after every pixel has converged.
-            if self.adaptive_enabled && self.samples >= min_samples && self.samples % 32 == 0 {
+            if mode_opt == 0 && self.adaptive_enabled && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
                 let probe=Instant::now();let maximum=self.max_sample_count();
                 self.timings.convergence_check_ms+=probe.elapsed().as_secs_f64()*1000.;
                 if maximum <= self.samples-4 {break;}
             }
+        }
+        if wait && !(step_timings || progress.is_some() || budget_ms > 0) {
+            self.wait();
         }
         if let Some(progress)=progress { let _=progress(spp-left,spp); }
         let elapsed=start.elapsed().as_secs_f64()*1000.;
@@ -1179,11 +1436,22 @@ impl Renderer {
     }
 
     fn read_f32(&self, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
-        let rb = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("f32 readback"), size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut slot = self.f32_readback.borrow_mut();
+        let need_new = slot.as_ref().is_none_or(|(cap, _)| *cap < bytes);
+        if need_new {
+            let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("f32 readback"),
+                size: bytes.max(64),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *slot = Some((bytes.max(64), rb));
+        }
+        let rb = &slot.as_ref().unwrap().1;
         let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(buffer, 0, &rb, 0, bytes);
+        enc.copy_buffer_to_buffer(buffer, 0, rb, 0, bytes);
         self.queue.submit([enc.finish()]);
-        let slice = rb.slice(..);
+        let slice = rb.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.wait();
         let out = bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped readback")).to_vec();
@@ -1198,6 +1466,7 @@ impl Renderer {
     }
 
     fn encode_guides(&self, enc:&mut wgpu::CommandEncoder, shutter:Option<u32>) {
+        let use_rt = self.uses_hardware_rt();
         let (w,h)=(self.width,self.height);let groups=(w.div_ceil(8),h.div_ceil(8));
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("aov"),
@@ -1207,7 +1476,7 @@ impl Renderer {
         let mut p = self.base;
         p.dims = [w, h, 0, 1];
         p.caustic[3] = -(self.guide_samples.clamp(1, 64) as f32);
-        p.opts = [0, self.base.opts[1], self.instance_count, self.base.opts[3]];
+        p.opts = [0, (self.base.opts[1] & 1) | self.scene_caps, self.instance_count, self.base.opts[3]];
         p.counts = [self.light_count, 6, if shutter.is_some() {2} else {1}, 64];
         p.dims[2]=shutter.unwrap_or(0);
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
@@ -1215,13 +1484,13 @@ impl Renderer {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &trace_group, &[]);
-            if self.uses_hardware_rt() {
+            if use_rt {
                 let rt = self.rt.as_ref().unwrap();
-                pass.set_pipeline(&rt.aovs);
+                pass.set_pipeline(rt.aovs.as_ref().unwrap());
                 pass.set_bind_group(1, rt.group.as_ref(), &[]);
                 pass.set_bind_group(2, &group, &[]);
             } else {
-                pass.set_pipeline(&self.aovs);
+                pass.set_pipeline(self.sw.as_ref().unwrap().aovs.as_ref().unwrap());
                 pass.set_bind_group(1, &group, &[]);
             }
             pass.dispatch_workgroups(groups.0, groups.1, 1);
@@ -1233,6 +1502,7 @@ impl Renderer {
     }
     pub fn end_shutter(&mut self) {self.shutter_guides=false;}
     pub fn accumulate_shutter_guides(&mut self,index:u32) {
+        self.ensure_aovs(self.uses_hardware_rt());
         let mut enc=self.device.create_command_encoder(&Default::default());
         self.encode_guides(&mut enc,Some(index));self.queue.submit([enc.finish()]);self.wait();self.shutter_guides=true;
     }
@@ -1240,6 +1510,9 @@ impl Renderer {
     #[allow(clippy::type_complexity)]
     fn post(&mut self, passes: u32, readback: bool, denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>, present: Option<PresentTarget<'_>>) -> (Vec<u8>, f64) {
         let start = Instant::now();
+        if denoise.is_some() && !self.shutter_guides {
+            self.ensure_aovs(self.uses_hardware_rt());
+        }
         let mut timings=PipelineTimings {sample_mean:self.timings.sample_mean,sample_p95:self.timings.sample_p95,sample_statistics_ms:self.timings.sample_statistics_ms,trace_ms:self.timings.trace_ms,photon_setup_ms:self.timings.photon_setup_ms,trace_deferred:self.timings.trace_deferred,convergence_check_ms:self.timings.convergence_check_ms,..Default::default()};
         let (w, h) = (self.width, self.height);
         if (self.live || self.quality_temporal) && self.history[0].size()<u64::from(w)*u64::from(h)*32 {
@@ -1421,9 +1694,14 @@ impl Renderer {
     pub fn set_straight_output(&mut self, on:bool) {self.straight_output=on;}
 
     fn advance_history(&mut self) {
-        if self.live || self.quality_temporal { self.history_index=1-self.history_index; self.history_valid=true;
-            self.previous_camera=[self.base.cam_pos,self.base.cam_fwd,self.base.cam_right,self.base.cam_up]; }
-        else { self.history_valid=false; }
+        if self.live || self.quality_temporal || self.instant_neural {
+            self.history_index = 1 - self.history_index;
+            self.history_valid = true;
+            self.previous_camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
+            self.previous_instance_worlds.clone_from(&self.current_instance_worlds);
+        } else {
+            self.history_valid = false;
+        }
     }
     pub fn set_output_mask(&mut self, layer: Option<u32>, include_void: bool) {
         self.output_layer=layer;self.output_include_void=include_void;
@@ -1452,7 +1730,7 @@ impl Renderer {
         let output=self.device.create_buffer(&wgpu::BufferDescriptor{label:Some("probe"),size:64,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let layout=self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("probe"),entries:&[storage(0,false)]});
         let rt=self.uses_hardware_rt();
-        let base=if rt {rt_source()}else {include_str!("shaders/trace.wgsl").to_string()};
+        let base=if rt {rt_source_with_bvh()}else {include_str!("shaders/trace.wgsl").to_string()};
         let kernel=format!(r#"
 @group(2) @binding(0) var<storage,read_write> probe_out:array<vec4f>;
 @compute @workgroup_size(1)

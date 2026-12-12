@@ -288,12 +288,170 @@ struct CachedShaderCode {
     defs: Arc<[UniformDef]>,
 }
 
-const MAX_SHADER_CODE_CACHE: usize = 128;
+const MAX_SHADER_CODE_CACHE: usize = 512;
 
 fn shader_code_cache() -> &'static Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)> {
     static CACHE: OnceLock<Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new((0, HashMap::new())))
+}
+
+fn document_has_shader_layers(document: &pm_model::Document) -> bool {
+    let Some(root) = document.root() else {
+        return false;
+    };
+    let key = (std::ptr::from_ref(root) as usize, root.rev());
+    static CACHE: OnceLock<Mutex<Vec<((usize, u64), bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((_, has)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        return *has;
+    }
+    let layers_have_shader = |comp: &Node| {
+        node::array(comp.get("layers")).is_some_and(|layers| {
+            layers
+                .iter()
+                .any(|l| node::is_str(l.get("type"), "shader"))
+        })
+    };
+    let has = layers_have_shader(root)
+        || matches!(
+            root.get("comps").map(Node::kind),
+            Some(pm_model::NodeKind::Object(comps))
+                if comps.iter().any(|(_, c)| layers_have_shader(c))
+        );
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, has));
+    }
+    has
+}
+
+/// Pre-translates all uncached shader-layer programs active at `seconds`
+/// (recursing into active precomps) in parallel across up to
+/// `pm_glsl::compiler::PROCESS_SLOTS - 1` isolated compiler processes, and
+/// returns the active ready `(Key, Translated)` pairs for parallel GPU
+/// program/pipeline compilation.
+pub(crate) fn prewarm_active_shaders(
+    document: &pm_model::Document,
+    composition: &str,
+    seconds: f64,
+) -> Vec<(Key, translate::Translated)> {
+    if !document_has_shader_layers(document) {
+        return Vec::new();
+    }
+    fn collect(
+        document: &pm_model::Document,
+        comp_id: &str,
+        seconds: f64,
+        depth: usize,
+        out: &mut std::collections::HashSet<(String, bool)>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(comp) = pm_eval::Comp::resolve(document, comp_id) else {
+            return;
+        };
+        for layer in comp.layers() {
+            if node::member(Some(layer), "on").and_then(|n| match n.kind() {
+                pm_model::NodeKind::Bool(b) => Some(*b),
+                _ => None,
+            }) == Some(false)
+            {
+                continue;
+            }
+            if pm_eval::evaluator::outside_layer_span(layer, seconds) {
+                continue;
+            }
+            let ty = node::string(node::member(Some(layer), "type")).and_then(JsString::as_str);
+            match ty {
+                Some("shader") => {
+                    let d = node::member(Some(layer), "d");
+                    let code_node = node::member(d, "code");
+                    let truthy = node::truthy(code_node);
+                    let code = node::to_js_string(code_node).to_string_lossy();
+                    out.insert((code, truthy));
+                }
+                Some("precomp") => {
+                    if let Some(child) =
+                        node::string(node::member(node::member(Some(layer), "d"), "compId"))
+                            .and_then(JsString::as_str)
+                    {
+                        let from = node::number(node::member(Some(layer), "from")).unwrap_or(0.0);
+                        collect(document, child, (seconds - from).max(0.0), depth + 1, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut active = std::collections::HashSet::new();
+    collect(document, composition, seconds, 0, &mut active);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let generation = translate::cache_generation();
+    let mut ready = Vec::with_capacity(active.len());
+    let mut missing = Vec::new();
+    {
+        let guard = shader_code_cache().lock().expect("shader code cache");
+        if guard.0 != generation {
+            missing.extend(active);
+        } else {
+            for k in active {
+                if let Some(hit) = guard.1.get(&k) {
+                    if let Verdict::Ready(ref prepared) = hit.verdict {
+                        ready.push((hit.key, prepared.clone()));
+                    }
+                } else {
+                    missing.push(k);
+                }
+            }
+        }
+    }
+    if missing.len() > 1 {
+        let slots = missing
+            .len()
+            .min(pm_glsl::compiler::PROCESS_SLOTS.saturating_sub(1).max(1));
+        let chunk = missing.len().div_ceil(slots);
+        let built: Vec<Vec<(Key, translate::Translated)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (code, parse_defs) in part {
+                            let entry = cached_shader_code(code, *parse_defs);
+                            if let Verdict::Ready(prepared) = entry.verdict {
+                                local.push((entry.key, prepared));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+                .collect()
+        });
+        for chunk in built {
+            ready.extend(chunk);
+        }
+    } else if let Some((code, parse_defs)) = missing.into_iter().next() {
+        let entry = cached_shader_code(&code, parse_defs);
+        if let Verdict::Ready(prepared) = entry.verdict {
+            ready.push((entry.key, prepared));
+        }
+    }
+    ready
 }
 
 fn cached_shader_code(code: &str, parse_defs: bool) -> CachedShaderCode {

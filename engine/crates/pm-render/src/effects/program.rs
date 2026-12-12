@@ -177,6 +177,9 @@ pub struct GpuProgram {
     layout: wgpu::PipelineLayout,
     pub fragment_layout: wgpu::BindGroupLayout,
     pub vertex_layout: wgpu::BindGroupLayout,
+    /// Reusable empty bind group for shaders with no vertex uniform block
+    /// (nearly every effect/transition), avoiding a `create_bind_group` per pass.
+    pub empty_vertex_bind: Option<wgpu::BindGroup>,
     pub fragment_block: Option<Block>,
     pub vertex_block: Option<Block>,
     /// Each block member's index by name (the first of a name, as
@@ -280,6 +283,195 @@ impl GpuProgram {
         program: Program,
         label: &str,
     ) -> Result<GpuProgram, Failure> {
+        Self::new_with_trust(device, program, label, false)
+    }
+
+    /// Builds a GPU program directly from a [`pm_glsl::Prepared`] entry.
+    /// Trusted built-ins run completely in-process; untrusted shaders on Metal
+    /// combine SPIR-V→naga→MSL into a single isolated compiler subprocess
+    /// (avoiding vertex recompilation and `naga::Module` JSON IPC).
+    pub fn from_prepared(
+        device: &wgpu::Device,
+        prepared: &pm_glsl::Prepared,
+        label: &str,
+        trusted: bool,
+    ) -> Result<GpuProgram, Failure> {
+        Self::from_prepared_cached(device, prepared, label, trusted, None)
+    }
+
+    pub fn from_prepared_cached(
+        device: &wgpu::Device,
+        prepared: &pm_glsl::Prepared,
+        label: &str,
+        trusted: bool,
+        cache: Option<&pm_glsl::Cache>,
+    ) -> Result<GpuProgram, Failure> {
+        if trusted {
+            let program = prepared.finish_trusted_in_process()?;
+            return Self::new_with_trust(device, program, label, true);
+        }
+        if !pm_gpu::msl::supported(device) {
+            let program = prepared.finish()?;
+            return Self::new_with_trust(device, program, label, false);
+        }
+        let fragment_block = prepared.fragment.reflection.block.clone();
+        let vertex_block = prepared.vertex.reflection.block.clone();
+        let mut samplers: Vec<(String, u32)> = prepared
+            .fragment
+            .reflection
+            .samplers
+            .iter()
+            .map(|s| (s.name.clone(), s.binding))
+            .collect();
+        samplers.sort_by_key(|s| s.1);
+        for split in &prepared.fragment.splits {
+            let known = samplers
+                .iter()
+                .any(|(name, binding)| *name == split.name && *binding == split.image_binding);
+            if !known
+                || split.set != FRAGMENT_SET
+                || split.sampler_binding != split.image_binding + SAMPLER_BINDING_OFFSET
+            {
+                return Err(Failure::new(
+                    FailureStage::Rewrite,
+                    format!("sampler split {split:?} does not match the bind group layout"),
+                ));
+            }
+        }
+        if prepared.fragment.splits.len() != samplers.len() {
+            return Err(Failure::new(
+                FailureStage::Rewrite,
+                format!(
+                    "{} sampler2D uniforms but {} splits",
+                    samplers.len(),
+                    prepared.fragment.splits.len()
+                ),
+            ));
+        }
+        let mut fragment_entries = Vec::new();
+        if let Some(b) = &fragment_block {
+            fragment_entries.push(crate::glsl::Entry::Buffer {
+                group: FRAGMENT_SET,
+                binding: b.binding,
+            });
+        }
+        for (_, binding) in &samplers {
+            fragment_entries.push(crate::glsl::Entry::Texture {
+                group: FRAGMENT_SET,
+                binding: *binding,
+            });
+            fragment_entries.push(crate::glsl::Entry::Sampler {
+                group: FRAGMENT_SET,
+                binding: binding + SAMPLER_BINDING_OFFSET,
+            });
+        }
+        let vertex_entries: Vec<_> = vertex_block
+            .iter()
+            .map(|b| crate::glsl::Entry::Buffer {
+                group: VERTEX_SET,
+                binding: b.binding,
+            })
+            .collect();
+        let vertex_slots = crate::glsl::compiler_slots(&vertex_entries);
+        let Some((vertex_raw_msl, vertex_entry)) =
+            pm_glsl::compiler::standard_vertex_msl(&prepared.vertex, &vertex_slots)?
+        else {
+            let program = prepared.finish()?;
+            return Self::new_with_trust(device, program, label, false);
+        };
+        let fragment_slots = crate::glsl::compiler_slots(&fragment_entries);
+        let finished = if let Some(cache) = cache {
+            cache.finish_and_msl(prepared, fragment_slots)?
+        } else {
+            pm_glsl::compiler::finish_and_msl(
+                prepared,
+                fragment_slots,
+                pm_glsl::cache::DEFAULT_DEADLINE,
+            )?
+        };
+        let vertex_msl = crate::glsl::angle_calls(&vertex_raw_msl);
+        let fragment_msl = crate::glsl::angle_calls(&finished.fragment_msl);
+        let inactive_fragment = prepared.fragment.reflection.inactive_members.clone();
+        let inactive_vertex = prepared.vertex.reflection.inactive_members.clone();
+        let scopes = push_scopes(device);
+        let stages = crate::glsl::msl_stage(
+            device,
+            "pm legacy vertex",
+            vertex_msl,
+            &vertex_entry,
+        )
+        .map_err(|e| Failure::new(FailureStage::NagaValidate, e))
+        .and_then(|vertex| {
+            crate::glsl::msl_stage(device, label, fragment_msl, &finished.fragment_entry)
+                .map_err(|e| Failure::new(FailureStage::NagaValidate, e))
+                .map(|fragment| (vertex, fragment))
+        });
+        let (mut vertex, fragment) = match stages {
+            Ok(s) => s,
+            Err(mut failure) => {
+                if let Some(error) = pop_error(scopes) {
+                    failure.message.push_str(": ");
+                    failure.message.push_str(&error);
+                }
+                return Err(failure);
+            }
+        };
+        vertex.msl = None;
+        let fragment_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pm legacy fragment"),
+            entries: &layout_entries(
+                fragment_block.as_ref(),
+                &samplers,
+                wgpu::ShaderStages::FRAGMENT,
+                true,
+            ),
+        });
+        let vertex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pm legacy vertex"),
+            entries: &layout_entries(vertex_block.as_ref(), &[], wgpu::ShaderStages::VERTEX, true),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&fragment_layout), Some(&vertex_layout)],
+            immediate_size: 0,
+        });
+        let empty_vertex_bind = vertex_block.is_none().then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pm legacy vertex empty"),
+                layout: &vertex_layout,
+                entries: &[],
+            })
+        });
+        if let Some(error) = pop_error(scopes) {
+            return Err(Failure::new(FailureStage::NagaValidate, error));
+        }
+        Ok(GpuProgram {
+            vertex,
+            fragment,
+            fragment_half: None,
+            layout,
+            fragment_layout,
+            vertex_layout,
+            empty_vertex_bind,
+            fragment_index: member_index(fragment_block.as_ref()),
+            vertex_index: member_index(vertex_block.as_ref()),
+            fragment_block,
+            vertex_block,
+            samplers,
+            output_cache_safe: finished.output_cache_safe,
+            inactive_fragment,
+            inactive_vertex,
+            pipelines: HashMap::new(),
+            glow_blur: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn new_with_trust(
+        device: &wgpu::Device,
+        program: Program,
+        label: &str,
+        trusted: bool,
+    ) -> Result<GpuProgram, Failure> {
         let fragment_block = program.fragment.reflection.block.clone();
         let vertex_block = program.vertex.reflection.block.clone();
         let mut samplers: Vec<(String, u32)> = program
@@ -365,20 +557,22 @@ impl GpuProgram {
         let inactive_fragment = program.fragment.reflection.inactive_members;
         let inactive_vertex = program.vertex.reflection.inactive_members;
         let scopes = push_scopes(device);
-        let stages = crate::glsl::stage_module(
+        let stages = crate::glsl::stage_module_with_trust(
             device,
             "pm legacy vertex",
             program.vertex.module,
             pm_gpu::glsl::naga::ShaderStage::Vertex,
             &vertex_entries,
+            trusted,
         )
         .and_then(|vertex| {
-            crate::glsl::stage_module(
+            crate::glsl::stage_module_with_trust(
                 device,
                 label,
                 program.fragment.module,
                 pm_gpu::glsl::naga::ShaderStage::Fragment,
                 &fragment_entries,
+                trusted,
             )
             .map(|fragment| (vertex, fragment))
         });
@@ -415,6 +609,13 @@ impl GpuProgram {
             bind_group_layouts: &[Some(&fragment_layout), Some(&vertex_layout)],
             immediate_size: 0,
         });
+        let empty_vertex_bind = vertex_block.is_none().then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pm legacy vertex empty"),
+                layout: &vertex_layout,
+                entries: &[],
+            })
+        });
         if let Some(error) = pop_error(scopes) {
             return Err(Failure::new(FailureStage::NagaValidate, error));
         }
@@ -425,6 +626,7 @@ impl GpuProgram {
             layout,
             fragment_layout,
             vertex_layout,
+            empty_vertex_bind,
             fragment_index: member_index(fragment_block.as_ref()),
             vertex_index: member_index(vertex_block.as_ref()),
             fragment_block,

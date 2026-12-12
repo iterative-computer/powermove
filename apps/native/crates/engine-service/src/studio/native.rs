@@ -475,8 +475,12 @@ impl DocumentSource {
             .ok_or("Invalid model resource path")?;
         let resource =
             pm_scene3d::render::Resource::load(name, &bytes).map_err(|e| e.to_string())?;
+        let prewarmed_images = imported::prewarm_images(&resource);
         if let (Some(cache), Some(stamp)) = (&self.shared_resources, stamp) {
             cache.put_resource(stamp, resource.clone());
+            if !prewarmed_images.is_empty() {
+                cache.retain_warmed(Vec::new(), prewarmed_images);
+            }
         }
         self.resources
             .lock()

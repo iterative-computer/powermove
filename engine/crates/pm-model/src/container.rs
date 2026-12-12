@@ -284,14 +284,20 @@ fn read<R: RandomAccess + ?Sized>(
         return read_pmv4(source, size, options, extract_history);
     }
     if prefix.len() >= 5 && prefix[..5] == *PMV3_MAGIC {
-        return read_pmv3(source, size).map(|container| (container, None));
+        return read_pmv3(source, size, extract_history);
     }
-    let text = read_vec(source, 0, size)?;
+    let raw = read_vec(source, 0, size)?;
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let parsed = json::parse_project_str(&text, false, false)?;
+    let (document, _, asset_order) = parsed.finish(text);
     Ok((
         Container {
             format: ContainerFormat::Json,
-            document: json::parse_project_file(&text)?,
-            asset_order: asset_order(&text, &[]),
+            document,
+            asset_order,
             media: Vec::new(),
             archived_media: Vec::new(),
             index: None,
@@ -309,14 +315,11 @@ fn safe_integer(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `document.proj || document`, as projects are read everywhere.
-fn asset_order(text: &[u8], document: &[&str]) -> Option<Vec<JsString>> {
-    let path = |tail: &[&'static str]| document.iter().chain(tail).copied().collect::<Vec<&str>>();
-    json::member_order(text, &path(&["proj", "assets"]))
-        .or_else(|| json::member_order(text, &path(&["assets"])))
-}
-
-fn read_pmv3<R: RandomAccess + ?Sized>(source: &R, size: u64) -> Result<Container, ContainerError> {
+fn read_pmv3<R: RandomAccess + ?Sized>(
+    source: &R,
+    size: u64,
+    extract_history: bool,
+) -> Result<(Container, Option<json::RawHistory>), ContainerError> {
     if size < 9 {
         return Err(TRUNCATED);
     }
@@ -327,20 +330,27 @@ fn read_pmv3<R: RandomAccess + ?Sized>(source: &R, size: u64) -> Result<Containe
     if header_length < 2 || body_start > size {
         return Err(BAD_HEADER);
     }
-    let text = read_vec(source, 9, header_length)?;
-    let header = json::parse_project_file(&text)?;
-    let asset_order = asset_order(&text, &["document"]);
+    let raw = read_vec(source, 9, header_length)?;
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let parsed = json::parse_project_str(&text, extract_history, true)?;
+    let (header, history, asset_order) = parsed.finish(text);
     let legacy_metadata = pmv3_metadata(&header);
     let (document, media) = pmv3_index(header, body_start, size)?;
-    Ok(Container {
-        format: ContainerFormat::Pmv3,
-        document,
-        asset_order,
-        media,
-        archived_media: Vec::new(),
-        index: None,
-        legacy_metadata,
-    })
+    Ok((
+        Container {
+            format: ContainerFormat::Pmv3,
+            document,
+            asset_order,
+            media,
+            archived_media: Vec::new(),
+            index: None,
+            legacy_metadata,
+        },
+        history,
+    ))
 }
 
 fn pmv3_metadata(header: &Value) -> Option<Value> {
@@ -538,14 +548,35 @@ fn read_pmv4<R: RandomAccess + ?Sized>(
     }
 
     let bytes = read_vec(source, document.0, document.1)?;
-    if crate::hash::sha256_hex(&bytes) != document.2 {
+    let (digest, parsed_text) = crate::parallel::join(
+        || crate::hash::sha256_hex(&bytes),
+        || -> Result<(json::ParsedProjectStr, Option<String>), ContainerError> {
+            match core::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let parsed = json::parse_project_str(text, extract_history, false)?;
+                    Ok((parsed, None))
+                }
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(&bytes).into_owned();
+                    let parsed = json::parse_project_str(&lossy, extract_history, false)?;
+                    Ok((parsed, Some(lossy)))
+                }
+            }
+        },
+    );
+    if digest != document.2 {
         return Err(BAD_CONTENT_CHECKSUM);
     }
-    let asset_order = asset_order(&bytes, &[]);
-    let (document, history) = if extract_history {
-        json::parse_project_file_with_history(bytes)?
+    let (parsed, lossy_text) = parsed_text?;
+    let (document, history, asset_order) = if let Some(lossy) = lossy_text {
+        drop(bytes);
+        parsed.finish(lossy)
+    } else if parsed.history_range.is_some() {
+        let text = String::from_utf8(bytes).expect("validated UTF-8 above");
+        parsed.finish(text)
     } else {
-        (json::parse_project_file(&bytes)?, None)
+        drop(bytes);
+        parsed.finish_history_text(None)
     };
     let archived_media = media.split_off(items.len());
     let container = Container {

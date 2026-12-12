@@ -873,6 +873,7 @@ pub(crate) fn comp_pass<'d>(
     // addresses physical texels does. A window onto the composition keeps
     // its density.
     if view.is_none()
+        && !b.interactive_rasters()
         && ((scale.0 - 1.0).abs() > 1e-9 || (scale.1 - 1.0).abs() > 1e-9)
         && let Some(host) = b.effects
     {
@@ -1531,7 +1532,17 @@ fn draw_layer<'d>(
         ))]));
     }
     let mblur = scope.evaluated(layer, node::member(Some(layer), "mblur"), time, "l.mblur")?;
-    let blur = if mblur.truthy() { b.blur } else { None };
+    let blur = if mblur.truthy() {
+        b.blur.map(|blur| {
+            if b.options3d.studio.is_some() {
+                studio_layer_motion_blur(scope.comp.node(), layer, blur)
+            } else {
+                blur
+            }
+        })
+    } else {
+        None
+    };
     let matted = js::flag(layer, "matteSource");
     let dof = {
         let is_3d = scope.is_3d_layer(layer)?;
@@ -2407,6 +2418,38 @@ pub(crate) fn push_sample_3d<'d>(
     )?;
     b.pass3d.push(ctx);
     Ok(true)
+}
+
+/// Cap motion-blur shutter samples for Studio 3D layers to the composition's
+/// `studioQuality.motionBlurSamples` (default 2, matching the production preset)
+/// so 3D exports do not multiply full path-traced frames by 16–20x.
+fn studio_layer_motion_blur(
+    comp: &pm_model::Node,
+    layer: &pm_model::Node,
+    blur: crate::motion::Blur,
+) -> crate::motion::Blur {
+    let is_object =
+        pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object);
+    let ty = js::layer_type(layer);
+    let is_extruded = matches!(ty.as_str(), "text" | "shape")
+        && node::truthy(node::member(Some(layer), "threeD"))
+        && node::truthy(node::member(
+            node::member(node::member(Some(layer), "d"), "extrusion"),
+            "enabled",
+        ));
+    if !is_object && !is_extruded {
+        return blur;
+    }
+    let quality = node::member(Some(comp), "studioQuality");
+    let cap = node::member(quality, "motionBlurSamples")
+        .map(|v| node::to_number(Some(v)))
+        .filter(|n| n.is_finite() && *n >= 1.0)
+        .map(|n| (n.floor() as u32).clamp(1, crate::motion::MAX_SAMPLES))
+        .unwrap_or(2);
+    crate::motion::Blur {
+        samples: blur.samples.min(cap),
+        ..blur
+    }
 }
 
 /// Removes the state [`push_sample_3d`] pushed.

@@ -38,7 +38,7 @@ pub fn background_worker() {
     BACKGROUND.set(true);
 }
 
-pub const PROCESS_SLOTS: usize = 2;
+pub const PROCESS_SLOTS: usize = 4;
 pub const MAX_FRAME: usize = 64 << 20;
 pub const MAX_RESIDENT_BYTES: u64 = 1 << 30;
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -52,6 +52,10 @@ pub enum Request {
         line_offset: u32,
     },
     Finish(Prepared),
+    FinishAndMsl {
+        prepared: Prepared,
+        fragment_slots: Vec<Slot>,
+    },
     Translate {
         fragment: String,
         line_offset: u32,
@@ -73,8 +77,19 @@ pub enum Request {
 pub enum Response {
     Prepared(Box<Prepared>),
     Program(Box<Program>),
+    FinishedMsl(Box<FinishedMsl>),
     Msl(String, String),
     Fuzz(crate::fuzz::Outcome),
+}
+
+/// Result of running SPIR-V→naga→MSL for a fragment stage inside a single
+/// isolated compiler subprocess, avoiding multi-megabyte `naga::Module` JSON
+/// serialization across IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinishedMsl {
+    pub fragment_msl: String,
+    pub fragment_entry: String,
+    pub output_cache_safe: bool,
 }
 
 /// Explicit Metal slots from the caller's actual pipeline layout.
@@ -519,6 +534,22 @@ pub fn finish(prepared: &Prepared, timeout: Duration) -> Result<Program, Failure
         _ => Err(process_error("unexpected finish response")),
     }
 }
+pub fn finish_and_msl(
+    prepared: &Prepared,
+    fragment_slots: Vec<Slot>,
+    timeout: Duration,
+) -> Result<FinishedMsl, Failure> {
+    match default_pool().run(
+        Request::FinishAndMsl {
+            prepared: prepared.clone(),
+            fragment_slots,
+        },
+        timeout,
+    )? {
+        Response::FinishedMsl(m) => Ok(*m),
+        _ => Err(process_error("unexpected finish-and-msl response")),
+    }
+}
 pub fn translate(fragment: &str, line_offset: u32, timeout: Duration) -> Result<Program, Failure> {
     check_source_size(fragment)?;
     match default_pool().run(
@@ -554,6 +585,57 @@ pub fn msl(
     }
 }
 
+/// In-process MSL generation for trusted, compiled-in built-in shaders and the
+/// static compositor vertex shader (`PM.VERT`) only. Untrusted shaders must
+/// always run through [`msl`] or [`finish_and_msl`] in the isolated worker.
+pub fn msl_trusted_in_process(
+    module: &naga::Module,
+    stage: naga::ShaderStage,
+    slots: &[Slot],
+) -> Result<(String, String), Failure> {
+    match msl_local(module, stage, slots)? {
+        Response::Msl(source, entry) => Ok((source, entry)),
+        _ => Err(process_error("unexpected trusted MSL response")),
+    }
+}
+
+/// Returns the cached MSL `(source, entry_point)` for the static compositor
+/// vertex shader (`PM.VERT`) when `prepared_vertex` matches the compiled-in
+/// vertex stage verbatim. Returns `Ok(None)` if `prepared_vertex` is custom.
+pub fn standard_vertex_msl(
+    prepared_vertex: &crate::PreparedStage,
+    slots: &[Slot],
+) -> Result<Option<(String, String)>, Failure> {
+    let expected = crate::pipeline::vertex_stage()?;
+    if prepared_vertex.words != expected.words {
+        return Ok(None);
+    }
+    type SlotKey = Vec<(u32, u32, Option<u8>, Option<u8>, Option<u8>)>;
+    type CacheMap = std::collections::HashMap<SlotKey, (String, String)>;
+    static VERT_MODULE: OnceLock<Result<naga::Module, Failure>> = OnceLock::new();
+    static VERT_MSL: OnceLock<std::sync::Mutex<CacheMap>> = OnceLock::new();
+    let key: SlotKey = slots
+        .iter()
+        .map(|s| (s.group, s.binding, s.buffer, s.texture, s.sampler))
+        .collect();
+    if let Ok(guard) = VERT_MSL.get_or_init(Default::default).lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Ok(Some(hit.clone()));
+    }
+    let module = VERT_MODULE
+        .get_or_init(|| crate::pipeline::naga_module(&expected.words))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let (source, entry) = msl_trusted_in_process(module, naga::ShaderStage::Vertex, slots)?;
+    if let Ok(mut guard) = VERT_MSL.get_or_init(Default::default).lock()
+        && guard.len() < 16
+    {
+        guard.insert(key, (source.clone(), entry.clone()));
+    }
+    Ok(Some((source, entry)))
+}
+
 pub(crate) fn diagnostic_msl(module: &naga::Module) -> Result<String, Failure> {
     match default_pool().run(
         Request::DiagnosticMsl(module.clone()),
@@ -562,6 +644,34 @@ pub(crate) fn diagnostic_msl(module: &naga::Module) -> Result<String, Failure> {
         Response::Msl(source, _) => Ok(source),
         _ => Err(process_error("unexpected diagnostic MSL response")),
     }
+}
+
+fn finish_and_msl_local(
+    prepared: &Prepared,
+    fragment_slots: &[Slot],
+) -> Result<Response, Failure> {
+    let fragment = crate::pipeline::naga_module(&prepared.fragment.words)?;
+    let fragment_block = prepared.fragment.reflection.block.as_ref();
+    let output_cache_safe = prepared.fragment.reflection.samplers.is_empty()
+        && fragment.global_variables.iter().all(|(_, global)| match global.space {
+            naga::AddressSpace::Private => true,
+            naga::AddressSpace::Uniform => fragment_block.is_some_and(|block| {
+                global.binding.as_ref().is_some_and(|binding| {
+                    binding.group == block.set && binding.binding == block.binding
+                })
+            }),
+            _ => false,
+        });
+    let Response::Msl(fragment_msl, fragment_entry) =
+        msl_local(&fragment, naga::ShaderStage::Fragment, fragment_slots)?
+    else {
+        return Err(process_error("unexpected MSL response"));
+    };
+    Ok(Response::FinishedMsl(Box::new(FinishedMsl {
+        fragment_msl,
+        fragment_entry,
+        output_cache_safe,
+    })))
 }
 
 fn msl_local(
@@ -743,6 +853,10 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
                 Request::Finish(prepared) => prepared
                     .finish_local()
                     .map(|p| Response::Program(Box::new(p))),
+                Request::FinishAndMsl {
+                    prepared,
+                    fragment_slots,
+                } => finish_and_msl_local(&prepared, &fragment_slots),
                 Request::Translate {
                     fragment,
                     line_offset,

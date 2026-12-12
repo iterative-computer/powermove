@@ -226,7 +226,7 @@ impl TargetPool {
             .saturating_sub(self.retained_checked_out_bytes)
     }
 
-    pub const FREE_BUDGET: u64 = 32 << 20;
+    pub const FREE_BUDGET: u64 = 48 << 20;
     const MAX_IDLE_FRAMES: u64 = 30;
     // Auto resolution may alternate working sizes across several frames.
     const RECENT_PLAYBACK_FRAMES: u64 = 8;

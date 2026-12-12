@@ -1602,7 +1602,7 @@ impl Renderer {
             // instead of allocating and immediately evicting textures each frame.
             let pyramids = self.pyramids.playback_demand().min(remaining / 3);
             self.pyramids.set_budget(pyramids);
-            let pool = pool.min(remaining - pyramids).min(64 << 20);
+            let pool = pool.min(remaining - pyramids).min(96 << 20);
             if self.pool.playback_budget().unwrap_or(0) != pool {
                 self.pool.set_playback_budget(pool);
             }
@@ -1629,7 +1629,7 @@ impl Renderer {
         self.shaders.output.set_budget(shader);
         // Reserve all 32 MiB for shader generations, including retired ones
         // after a grant change. Pool generations have their own fence ledger.
-        self.pool.set_playback_budget(pool.min(64 << 20));
+        self.pool.set_playback_budget(pool.min(96 << 20));
     }
 
     pub fn shader_output_cache_bytes(&self) -> u64 {
@@ -1871,6 +1871,19 @@ impl Renderer {
         let bytes = bytes.saturating_sub(self.material.stats.retained_bytes);
         self.release_frame_reuse();
         self.source_reuse.trim(bytes);
+    }
+
+    /// Interactive (scrub/seek/drag) trim that bounds each cache independently
+    /// without clearing warm GPU bind groups or letting the target pool starve
+    /// the vector raster cache down to zero.
+    pub fn trim_interactive(&mut self, targets: u64, vectors: u64, aux: u64) {
+        self.material.trim(aux.min(32 * 1024 * 1024));
+        let aux_rem = aux.saturating_sub(self.material.stats.retained_bytes);
+        self.source_reuse.trim(aux_rem);
+        let (target_share, _, _) = target_shares(targets);
+        let retained = self.prefix.bytes() + self.groups.bytes();
+        self.pool.trim(target_share.saturating_sub(retained));
+        self.vector.trim(vectors);
     }
 
     /// Frees idle intermediate targets and cached vector textures so that
@@ -2408,6 +2421,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale
@@ -2500,6 +2514,10 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let active_shaders =
+            crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
+        self.shaders
+            .build_missing_parallel(&self.device, target.format(), &active_shaders);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = self.material.scale.or(request.scale)
             .unwrap_or_else(|| plan::derived_scale(&comp, w, h));
@@ -3205,6 +3223,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale

@@ -77,6 +77,7 @@ type InFlight = HashMap<Key, Arc<OnceLock<Entry>>>;
 
 /// Entries with their last use, and the use counter.
 type Memory = (HashMap<Key, (Entry, u64)>, u64);
+type MslMemory = (HashMap<Key, (crate::compiler::FinishedMsl, u64)>, u64);
 
 /// The translation cache: memory, then disk, then the pipeline.
 pub struct Cache {
@@ -84,6 +85,7 @@ pub struct Cache {
     dir: Option<PathBuf>,
     deadline: Duration,
     memory: Mutex<Memory>,
+    msl_memory: Mutex<MslMemory>,
     in_flight: Mutex<InFlight>,
 }
 
@@ -96,6 +98,7 @@ impl Cache {
             dir,
             deadline: DEFAULT_DEADLINE,
             memory: Mutex::new((HashMap::new(), 0)),
+            msl_memory: Mutex::new((HashMap::new(), 0)),
             in_flight: Mutex::new(HashMap::new()),
         }
     }
@@ -115,6 +118,10 @@ impl Cache {
         let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.clear();
         guard.0.shrink_to_fit();
+        drop(guard);
+        let mut msl = self.msl_memory.lock().unwrap_or_else(|e| e.into_inner());
+        msl.0.clear();
+        msl.0.shrink_to_fit();
     }
 
     pub fn key(&self, fragment: &str, line_offset: u32) -> Key {
@@ -131,6 +138,23 @@ impl Cache {
                 return Ok(prepared);
             }
             let result = prepare_isolated(fragment, line_offset, self.deadline);
+            if let Ok(prepared) = &result {
+                self.disk_put(key, prepared);
+            }
+            result
+        })
+    }
+
+    /// Like [`Cache::prepare`], but translates compiled-in built-in shaders
+    /// in-process on a cache miss instead of spawning a compiler subprocess.
+    /// Untrusted extension/Store GLSL must always call [`Cache::prepare`].
+    pub fn prepare_trusted(&self, fragment: &str, line_offset: u32) -> Entry {
+        let key = self.key(fragment, line_offset);
+        self.prepare_key(key, || {
+            if let Some(prepared) = self.disk_get(key) {
+                return Ok(prepared);
+            }
+            let result = crate::pipeline::prepare_trusted_in_process(fragment, line_offset);
             if let Ok(prepared) = &result {
                 self.disk_put(key, prepared);
             }
@@ -225,6 +249,124 @@ impl Cache {
             .map(|e| e.prepared)
     }
 
+    /// Finishes `prepared` to Metal MSL inside the isolated compiler worker,
+    /// caching the validated MSL output in memory and (when configured) on disk
+    /// so repeated launches skip spawning `pm-glsl-compiler`.
+    pub fn finish_and_msl(
+        &self,
+        prepared: &Prepared,
+        fragment_slots: Vec<crate::compiler::Slot>,
+    ) -> Result<crate::compiler::FinishedMsl, Failure> {
+        let key = self.msl_key(prepared, &fragment_slots);
+        {
+            let mut guard = self.msl_memory.lock().unwrap_or_else(|e| e.into_inner());
+            let (map, tick) = &mut *guard;
+            *tick += 1;
+            let now = *tick;
+            if let Some((entry, used)) = map.get_mut(&key) {
+                *used = now;
+                return Ok(entry.clone());
+            }
+        }
+        if let Some(hit) = self.disk_get_msl(key) {
+            self.msl_memory_put(key, hit.clone());
+            return Ok(hit);
+        }
+        let finished = crate::compiler::finish_and_msl(prepared, fragment_slots, self.deadline)?;
+        self.disk_put_msl(key, &finished);
+        self.msl_memory_put(key, finished.clone());
+        Ok(finished)
+    }
+
+    fn msl_key(&self, prepared: &Prepared, slots: &[crate::compiler::Slot]) -> Key {
+        let mut h = Sha256::new();
+        h.update(b"pm-glsl-msl-v1\0");
+        h.update(PIPELINE_REVISION.to_le_bytes());
+        h.update(b"glslang 0.8.1; naga 30\0");
+        h.update(self.context.as_bytes());
+        h.update([0]);
+        for w in &prepared.fragment.words {
+            h.update(w.to_le_bytes());
+        }
+        h.update((slots.len() as u32).to_le_bytes());
+        for s in slots {
+            h.update(s.group.to_le_bytes());
+            h.update(s.binding.to_le_bytes());
+            h.update([
+                s.buffer.map_or(0xff, |v| v),
+                s.texture.map_or(0xff, |v| v),
+                s.sampler.map_or(0xff, |v| v),
+            ]);
+        }
+        if let Some(b) = &prepared.fragment.reflection.block {
+            h.update([1]);
+            h.update(b.set.to_le_bytes());
+            h.update(b.binding.to_le_bytes());
+        } else {
+            h.update([0]);
+        }
+        h.update((prepared.fragment.reflection.samplers.len() as u32).to_le_bytes());
+        Key(h.finalize().into())
+    }
+
+    fn msl_memory_put(&self, key: Key, entry: crate::compiler::FinishedMsl) {
+        let mut guard = self.msl_memory.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, tick) = &mut *guard;
+        *tick += 1;
+        map.insert(key, (entry, *tick));
+        if map.len() > MEMORY_ENTRIES
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+
+    fn msl_path(&self, key: Key) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.msl.json", key.hex())))
+    }
+
+    fn disk_get_msl(&self, key: Key) -> Option<crate::compiler::FinishedMsl> {
+        use std::io::Read;
+        let path = self.msl_path(key)?;
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file()
+            || file.metadata().ok()?.len() > crate::compiler::MAX_FRAME as u64
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(crate::compiler::MAX_FRAME as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > crate::compiler::MAX_FRAME {
+            return None;
+        }
+        serde_json::from_slice::<DiskMslEntry>(&bytes)
+            .ok()
+            .filter(|e| e.key == key.hex() && e.revision == PIPELINE_REVISION)
+            .map(|e| e.msl)
+    }
+
+    fn disk_put_msl(&self, key: Key, msl: &crate::compiler::FinishedMsl) {
+        let Some(path) = self.msl_path(key) else {
+            return;
+        };
+        let entry = DiskMslEntry {
+            key: key.hex(),
+            revision: PIPELINE_REVISION,
+            msl: msl.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&entry) else {
+            return;
+        };
+        let _ = write_atomic(&path, &bytes);
+    }
+
     fn disk_put(&self, key: Key, prepared: &Prepared) {
         let Some(path) = self.path(key) else { return };
         let entry = DiskEntry {
@@ -245,6 +387,13 @@ struct DiskEntry {
     key: String,
     revision: u32,
     prepared: Prepared,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskMslEntry {
+    key: String,
+    revision: u32,
+    msl: crate::compiler::FinishedMsl,
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

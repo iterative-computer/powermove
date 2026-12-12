@@ -74,6 +74,11 @@ pub struct ExportRequest {
     /// Explicit 3D-only render fraction. Omitted is full size; never automatic.
     #[serde(default)]
     pub studio_render_scale:Option<f32>,
+    /// Optional explicit list of tick timestamps to render as a PNG sequence
+    /// in a single warm child process (used by multi-frame agent `render_frames`
+    /// on 3D compositions to avoid cold shader/BLAS rebuilds per frame).
+    #[serde(default)]
+    pub still_times: Option<Vec<i64>>,
     /// The fonts the asking process resolves from. The job draws with
     /// exactly these (a font activated for the app alone included) or
     /// fails: an export is the viewer's picture, and a frame rendered into
@@ -653,6 +658,7 @@ impl ExportRequest {
             faces_of: font_broker().map(|broker| broker.generation()),
             studio_quality: None,
             studio_render_scale: None,
+            still_times: None,
         })
     }
 }
@@ -1266,6 +1272,7 @@ pub fn run_child() -> Result<()> {
         let mut gate = ChildGate::new(permits);
         gate.queue_qos = queue_qos;
         let fill = request.cache;
+        let still_times = request.still_times;
         let JobSpec::Export {
             composition,
             settings,
@@ -1447,6 +1454,74 @@ pub fn run_child() -> Result<()> {
                 ),
             )
             .map(|path| (path, vec![]));
+        }
+        if let Some(still_times) = still_times {
+            let job = pm_export::render::ExportJob {
+                document: Arc::new(doc),
+                composition: composition.as_str().to_owned(),
+                settings,
+                media: Arc::new(media),
+                destination: request.destination,
+                overwrite: if request.replace {
+                    pm_export::settings::Overwrite::Replace
+                } else {
+                    pm_export::settings::Overwrite::Fail
+                },
+                mode: Some(0o600),
+                seed: 1,
+            };
+            let plan = pm_export::render::plan_export_for(&job, &renderer)?;
+            let mut spec = plan.spec.clone();
+            spec.frames = still_times.len() as u64;
+            let sink = FencedSink {
+                inner: pm_export::OutputSink::new(&spec).map_err(|e| anyhow::anyhow!("{e}"))?,
+                fonts: job_fonts.clone(),
+            };
+            let mut pipeline = pm_export::Pipeline::new(spec, sink)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let pass = pm_export::render::pass_key(2, job.settings.size);
+            let total = still_times.len().max(1);
+            for (idx, ticks) in still_times.into_iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    anyhow::bail!("cancelled");
+                }
+                let time = pm_protocol::common::Ticks::new(ticks)?;
+                let read = pm_export::render::render_frame_reusing(
+                    &mut renderer,
+                    &plan.document,
+                    &job.composition,
+                    time,
+                    &plan.request,
+                    &job.media,
+                    &gate,
+                    pass,
+                    &cancel,
+                )
+                .map_err(missing_frame)?;
+                let working = pm_export::WorkingFrame {
+                    width: read.width,
+                    height: read.height,
+                    rgba: &read.rgba,
+                };
+                pipeline
+                    .push_frame(&working)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let _ = emit(status(
+                    &request.job,
+                    JobState::Running,
+                    (idx + 1) as f64 / total as f64,
+                    None,
+                    None,
+                ));
+            }
+            let delivered = pipeline
+                .finish_with_cancel(&cancel)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let notes = left_out
+                .into_iter()
+                .chain(delivered.report.notes)
+                .collect();
+            return Ok((delivered.path, notes));
         }
         let job = pm_export::render::ExportJob {
             document: Arc::new(doc),

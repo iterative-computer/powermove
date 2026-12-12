@@ -706,7 +706,7 @@ pub(crate) fn validate_layer(layer: &Value) -> Result<(), CommandError> {
 /// Load-time upgrade, preserving the entire original layer in the document.
 /// Unrecognized data stays present with a diagnostic; it is never replaced by
 /// blank geometry or a capability claim.
-fn upgrade_project(document: &pm_model::Document) -> pm_model::Document {
+pub(crate) fn upgrade_project(document: &pm_model::Document) -> pm_model::Document {
     fn projection(comp: &pm_model::Node) -> Option<pm_model::Map> {
         let layers = pm_eval::node::array(comp.get("layers"))?;
         if !layers.iter().any(old_3d_layer) {
@@ -1475,7 +1475,7 @@ pub fn resolve_scene_with_camera(
         queries: Option<crate::queries::QueryContext>,
         comp: &'a str,
         camera: Option<&'a str>,
-        layer_indices: std::collections::HashMap<&'d str, usize>,
+        layer_indices: &'a std::collections::HashMap<String, usize>,
     }
     impl<'d> Evaluator<'_, '_, 'd> {
         fn read<T>(
@@ -1526,14 +1526,48 @@ pub fn resolve_scene_with_camera(
         ) -> pm_scene3d::Result<serde_json::Value> {
             // QueryContext has no channel overrides. Mirror evP's constant case
             // without a WASM/JSON round trip for every default material/control.
-            // Animated, expressed and malformed channels retain the evaluator.
-            if c.get("expr")
-                .is_none_or(|e| e.is_null() || e.as_str() == Some(""))
+            // Animated channels without expressions evaluate directly via
+            // `scope.ev.ev_p`; expressed or complex channels retain QueryContext.
+            let no_expr = c
+                .get("expr")
+                .is_none_or(|e| e.is_null() || e.as_str() == Some(""));
+            if no_expr
                 && c.get("kf")
                     .is_none_or(|k| k.as_array().is_some_and(Vec::is_empty))
                 && let Some(value) = c.get("v")
             {
                 return Ok(value.clone());
+            }
+            if no_expr
+                && let Some(result) = self.read(l, |scope, node| {
+                    let prop_node = pm_model::Node::from_value(pm_scene3d::to_model(c), 0);
+                    let val = scope.ev.ev_p(
+                        scope.comp,
+                        Some(node),
+                        Some(&prop_node),
+                        t,
+                        &pm_model::JsString::from(path),
+                    )?;
+                    let json = match val {
+                        pm_eval::JsValue::Undefined | pm_eval::JsValue::Null => {
+                            Some(serde_json::Value::Null)
+                        }
+                        pm_eval::JsValue::Bool(b) => Some(serde_json::Value::Bool(b)),
+                        pm_eval::JsValue::Number(n) => Some(
+                            serde_json::Number::from_f64(n)
+                                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                        ),
+                        pm_eval::JsValue::String(s) => {
+                            Some(serde_json::Value::String(s.to_string_lossy()))
+                        }
+                        _ => None,
+                    };
+                    Ok(json)
+                })
+            {
+                if let Some(json) = result? {
+                    return Ok(json);
+                }
             }
             self.query("evP", l, t, serde_json::json!({"key":path,"prop":c}))
         }
@@ -1612,61 +1646,119 @@ pub fn resolve_scene_with_camera(
     }
     let root = snapshot.root().ok_or_else(|| invalid("No project"))?;
     let comp = comp.map(str::to_owned).or_else(|| snapshot.open_comp());
-    let c =
+    let c_node =
         crate::model::comp_node(root, comp.as_deref()).ok_or_else(|| invalid("No composition"))?;
-    // The resolver consumes Studio roles, 3D nulls, and extrusion settings.
-    // Their evaluator still sees the full stack through the original indices,
-    // including flat parents and groups that are absent from this projection.
-    let source_layers = composition_layers(c)?;
-    let mut pending_ids = std::collections::HashSet::new();
-    let mut layers = Vec::new();
-    for layer in source_layers {
-        let content = layer.get("d");
-        let studio = content.and_then(pm_scene3d::role_from_content).is_some();
-        let extrusion = content.and_then(|d| d.get("extrusion"));
-        let null = pm_eval::node::is_str(layer.get("type"), "null")
-            && layer.get("threeD").and_then(crate::model::bool_of) == Some(true);
-        if !studio && extrusion.is_none() && !null {
-            continue;
-        }
-        if let Some(id) = layer.get("id").and_then(crate::model::str_of) {
-            pending_ids.insert(id);
-        }
-        let mut fields = pm_scene3d::node_fields(layer, &["id", "type", "threeD", "name"]);
-        let mut data = pm_model::Map::new();
-        if studio {
-            for (key, value) in pm_scene3d::node_fields(layer, &["from", "dur", "p", "parent"]) {
-                fields.insert(key, value);
+    type ProjectedScene = (std::sync::Arc<serde_json::Value>, std::sync::Arc<std::collections::HashMap<String, usize>>);
+    static PROJECTED_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<((usize, u64), ProjectedScene)>>,
+    > = std::sync::OnceLock::new();
+    let cache_key = (std::ptr::from_ref(c_node) as usize, c_node.rev());
+    let (c, layer_indices) = {
+        let mut cache = PROJECTED_CACHE
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == cache_key) {
+            let entry = cache.remove(pos);
+            let res = entry.1.clone();
+            cache.push(entry);
+            res
+        } else {
+            drop(cache);
+            let source_layers = composition_layers(c_node)?;
+            let mut pending_ids = std::collections::HashSet::new();
+            let mut layers = Vec::new();
+            for layer in source_layers {
+                let content = layer.get("d");
+                let studio = content.and_then(pm_scene3d::role_from_content).is_some();
+                let extrusion = content.and_then(|d| d.get("extrusion"));
+                let null = pm_eval::node::is_str(layer.get("type"), "null")
+                    && layer.get("threeD").and_then(crate::model::bool_of) == Some(true);
+                if !studio && extrusion.is_none() && !null {
+                    continue;
+                }
+                if let Some(id) = layer.get("id").and_then(crate::model::str_of) {
+                    pending_ids.insert(id);
+                }
+                let mut fields = pm_scene3d::node_fields(layer, &["id", "type", "threeD", "name"]);
+                let mut data = pm_model::Map::new();
+                if studio {
+                    for (key, value) in
+                        pm_scene3d::node_fields(layer, &["from", "dur", "p", "parent"])
+                    {
+                        fields.insert(key, value);
+                    }
+                    data = pm_scene3d::node_fields(
+                        content.expect("Studio definition"),
+                        &["definition", "data"],
+                    );
+                    if let Some(masks) = pm_eval::node::array(layer.get("masks")) {
+                        fields.insert(
+                            "masks",
+                            Value::Array(
+                                masks
+                                    .iter()
+                                    .map(|mask| {
+                                        Value::Object(pm_scene3d::node_fields(mask, &["id", "on"]))
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+                if let Some(extrusion) = extrusion {
+                    data.insert("extrusion", extrusion.to_value());
+                }
+                if !data.is_empty() {
+                    fields.insert("d", Value::Object(data));
+                }
+                layers.push(Value::Object(fields));
             }
-            data = pm_scene3d::node_fields(
-                content.expect("Studio definition"),
-                &["definition", "data"],
-            );
-            // Resolve only mask visibility. The world evaluator still sees
-            // the original masks and their geometry.
-            if let Some(masks) = pm_eval::node::array(layer.get("masks")) {
-                fields.insert(
-                    "masks",
-                    Value::Array(
-                        masks
-                            .iter()
-                            .map(|mask| Value::Object(pm_scene3d::node_fields(mask, &["id", "on"])))
-                            .collect(),
-                    ),
-                );
+            let mut evaluated = pm_scene3d::node_fields(c_node, &["studioQuality"]);
+            evaluated.insert("layers", Value::Array(layers));
+            let mut projected_val =
+                pm_scene3d::from_model(&Value::Object(evaluated)).map_err(invalid)?;
+            if let Some(proj_layers) = projected_val
+                .get_mut("layers")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for layer in proj_layers {
+                    if let Some(role) = pm_scene3d::schema::role(layer)
+                        && let Some(raw_data) = layer.get("d").and_then(|d| d.get("data")).cloned()
+                        && let Ok(normalized) = pm_scene3d::schema::layer_data(role, raw_data)
+                        && let Some(d_obj) = layer
+                            .get_mut("d")
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        d_obj.insert("data".into(), normalized);
+                        d_obj.insert("_pm_normalized".into(), serde_json::Value::Bool(true));
+                    }
+                }
             }
+            let projected = std::sync::Arc::new(projected_val);
+            let mut indices = std::collections::HashMap::with_capacity(pending_ids.len());
+            for (index, layer) in source_layers.iter().enumerate() {
+                if pending_ids.is_empty() {
+                    break;
+                }
+                if let Some(id) = layer.get("id").and_then(crate::model::str_of)
+                    && pending_ids.remove(id)
+                {
+                    indices.insert(id.to_owned(), index);
+                }
+            }
+            let indices = std::sync::Arc::new(indices);
+            let mut cache = PROJECTED_CACHE
+                .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 4 {
+                cache.remove(0);
+            }
+            cache.push((cache_key, (projected.clone(), indices.clone())));
+            (projected, indices)
         }
-        if let Some(extrusion) = extrusion {
-            data.insert("extrusion", extrusion.to_value());
-        }
-        if !data.is_empty() {
-            fields.insert("d", Value::Object(data));
-        }
-        layers.push(Value::Object(fields));
-    }
-    let mut evaluated = pm_scene3d::node_fields(c, &["studioQuality"]);
-    evaluated.insert("layers", Value::Array(layers));
-    let c = pm_scene3d::from_model(&Value::Object(evaluated)).map_err(invalid)?;
+    };
     let comp = comp.unwrap_or_else(|| {
         format!(
             "@root:{}",
@@ -1681,19 +1773,6 @@ pub fn resolve_scene_with_camera(
         })
     {
         return Err(invalid("View camera layer is missing"));
-    }
-    let mut layer_indices = std::collections::HashMap::with_capacity(pending_ids.len());
-    for (index, layer) in source_layers.iter().enumerate() {
-        if pending_ids.is_empty() {
-            break;
-        }
-        // Keep the first occurrence, even if an imported stack has duplicate
-        // IDs and the first layer for this ID had no Studio controls.
-        if let Some(id) = layer.get("id").and_then(crate::model::str_of)
-            && pending_ids.remove(id)
-        {
-            layer_indices.insert(id, index);
-        }
     }
     // Share one evaluator for activity, transforms and opacity. Animated
     // detached properties can still use the raw query path when needed.
@@ -1714,7 +1793,7 @@ pub fn resolve_scene_with_camera(
             queries: None,
             comp: &comp,
             camera,
-            layer_indices,
+            layer_indices: &layer_indices,
         },
     )
     .map_err(invalid)

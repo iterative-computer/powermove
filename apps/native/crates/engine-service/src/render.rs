@@ -28,7 +28,7 @@ pub struct Scene {
     pub content: u64,
 }
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
-const FRAME_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
@@ -66,7 +66,7 @@ fn playback_cache_parts(reads_video: bool) -> (u64, u64, u64, u64, u64, u64) {
 
 /// The pool can borrow unused pyramid space within the target allowance.
 fn playback_pool_budget(targets: u64) -> u64 {
-    targets.min(64 << 20)
+    targets.min(96 << 20)
 }
 
 /// One viewer frame's request. The renderer's playback path, never an export.
@@ -991,17 +991,19 @@ impl Engine {
     /// (60 %) and converted (40 %) frames receive it; it is returned at once
     /// on playback or export and two seconds after the drag otherwise.
     fn scrub_extra(&self) -> u64 {
-        // Default to 32 MiB of temporary decoded/converted frame headroom while
-        // actively scrubbing (returned automatically 2 s after the drag stops
-        // and immediately under memory pressure) so scrubs hit cached GOP frames.
-        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(32);
+        // Default to 64 MiB of temporary decoded/decoder/converted headroom
+        // while actively scrubbing (returned automatically 2 s after the drag
+        // stops and immediately under memory pressure) so 4K video scrubs hit
+        // cached GOP frames instead of re-seeking cold every tick.
+        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(64);
         if mib == 0
+            || self.visible_playback
             || crate::memory::pressure() != crate::memory::Pressure::Normal
             || !self.renderer.scrubbed_within(Duration::from_secs(2))
         {
             return 0;
         }
-        (mib << 20) * crate::memory::budget() / (160 << 20)
+        (mib << 20) * crate::memory::budget() / (224 << 20)
     }
 
     /// Called after transport updates, including turns with no new frame.
@@ -1040,7 +1042,9 @@ impl Engine {
         // playback has lived without it for two seconds so surface counts
         // oscillating 3<->4 never thrash cache trims mid-playback. Reserve
         // one surface of headroom after a burst or a render-grid change.
-        if playback && self.budgeted_playback && share == self.budgeted_grant && request == u64::MAX
+        if ((playback && self.budgeted_playback) || (extra > 0 && self.budgeted_extra > 0))
+            && share == self.budgeted_grant
+            && request == u64::MAX
         {
             if surfaces >= self.budgeted_surfaces {
                 self.surface_budget_peak_at = Instant::now();
@@ -1124,22 +1128,31 @@ impl Engine {
             let frames =
                 knob("PM_ABL_FRAME_CACHE_MIB").map_or(cache * frame_part / 100, |m| m << 20);
             let shader_limit = if playback {
-                (cache * 3 / 100).min(16 << 20)
+                (cache * 3 / 100).min(32 << 20)
             } else {
                 0
             };
-            let targets = cache * pool_part / 100;
+            let targets = {
+                let raw = cache * pool_part / 100;
+                if share > 0 && request != 0 && pressure != crate::memory::Pressure::Critical {
+                    raw.max(16 << 20)
+                } else {
+                    raw
+                }
+            };
             self.renderer.set_image_cache_budget(images);
             self.renderer
                 .apply_media_lease(pm_media::decode::service::MediaLease {
-                    frame_cache: (frames + extra * 6 / 10) as usize,
-                    decoders: knob("PM_ABL_DECODERS_MIB")
-                        .map_or((cache * decoder_part / 100) as usize, |m| (m << 20) as usize),
+                    frame_cache: (frames + extra * 55 / 100) as usize,
+                    decoders: knob("PM_ABL_DECODERS_MIB").map_or(
+                        (cache * decoder_part / 100 + extra * 25 / 100) as usize,
+                        |m| (m << 20) as usize,
+                    ),
                 });
             self.renderer.set_converted_frame_budget(
                 knob("PM_ABL_CONVERTED_MIB")
                     .map_or(cache * if playback { 2 } else { 10 } / 100, |m| m << 20)
-                    + extra * 4 / 10,
+                    + extra * 20 / 100,
             );
             if playback {
                 self.renderer.set_playback_target_budget(
@@ -1157,23 +1170,45 @@ impl Engine {
                 pm_render::text::gpu::CACHE_BYTES
             };
             self.renderer.set_text_cache_budget(text_budget);
-            // Keep at least 16 MiB for vector rasters during playback so 4K
-            // animated shapes never thrash CPU re-rasterization every frame.
-            let vectors = (cache * vector_part / 100).max(if playback { 16 << 20 } else { 0 });
+            // Keep at least 16 MiB (playback) / 12 MiB (interactive scrub) for
+            // vector rasters when not under critical pressure so 4K shapes
+            // never thrash CPU re-rasterization on every frame.
+            let vector_floor = if share == 0
+                || request == 0
+                || pressure == crate::memory::Pressure::Critical
+            {
+                0
+            } else if playback {
+                16 << 20
+            } else {
+                12 << 20
+            };
+            let vectors = (cache * vector_part / 100).max(vector_floor);
             self.renderer.set_vector_cache_budget(vectors, 512);
             if playback {
                 self.renderer.trim_playback_aux(cache / 25);
+            } else if request == u64::MAX && pressure != crate::memory::Pressure::Critical {
+                self.renderer.trim_interactive(targets, vectors, cache / 25);
             } else {
-                // `trim(bytes)` budgets pool + pyramids + vector together; pass
-                // `targets + vectors` so scrub/drag keeps pooled working targets
-                // and vector rasters instead of evicting both to 0 MB.
+                // Explicit rebalance / pressure trim: bound pool + vector to
+                // `targets + vectors`.
                 self.renderer.trim(targets + vectors);
             }
             if request != u64::MAX {
-                // The kept frames go; a settled picture handed over and
-                // about to be shown is not drawn a second time for a trim.
-                self.cache.clear();
-                self.pool.retain(|s| Arc::strong_count(s) > 1);
+                if request == 0 || pressure == crate::memory::Pressure::Critical {
+                    // Explicit zero-trim or critical pressure: release every
+                    // kept output frame (visible `showing` surfaces stay pinned).
+                    self.cache.clear();
+                    self.pool.retain(|s| Arc::strong_count(s) > 1);
+                } else {
+                    // Routine lease rebalance: trim oldest cached frames only
+                    // down to half the new grant so warm scrub frames survive.
+                    let target_surfaces = request / 2;
+                    while self.surface_bytes() > target_surfaces && self.cache.pop_front().is_some()
+                    {
+                        self.pool.retain(|s| Arc::strong_count(s) > 1);
+                    }
+                }
             }
             if request != u64::MAX || crate::memory::pressure() == crate::memory::Pressure::Critical
             {
@@ -1909,6 +1944,11 @@ impl Engine {
             .map_err(anyhow::Error::msg)
     }
     fn sync_studio(&mut self, scene: &Scene, time: Ticks) -> Result<()> {
+        let trace_open = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("PM_OPEN_TRACE").is_some())
+        };
+        let t_sync = Instant::now();
         self.renderer.set_plane_camera(crate::studio::plane_camera(
             &self.studio_view,
             &scene.doc,
@@ -1967,6 +2007,7 @@ impl Engine {
             // A bad contribution draws nothing and is reported; frames carry on.
             // A compiler slot that was busy is retried, never reported as broken.
             let busy = |e: &str| e.contains("compiler-busy");
+            let t_fx = Instant::now();
             let failures = self
                 .renderer
                 .set_document_effects(&scene.doc, &self.resources.definitions)
@@ -1977,6 +2018,9 @@ impl Engine {
                         anyhow::Error::msg(e)
                     }
                 })?;
+            if trace_open {
+                eprintln!("OPEN_TRACE set_document_effects={:.1}ms", t_fx.elapsed().as_secs_f64() * 1e3);
+            }
             if failures.iter().any(|failure| busy(&failure.message)) {
                 return Err(anyhow::Error::new(CompilerBusy));
             }
@@ -2012,6 +2056,7 @@ impl Engine {
             #[cfg(feature = "kernel")]
             {
                 if studio {
+                    let t_st = Instant::now();
                     self.studio_source = crate::studio::ViewerSource::new(
                         &self.renderer,
                         scene.doc.clone(),
@@ -2033,12 +2078,16 @@ impl Engine {
                     if let Some(source) = &self.studio_source {
                         source.attach(&mut self.renderer);
                     }
+                    if trace_open {
+                        eprintln!("OPEN_TRACE studio_source_new={:.1}ms", t_st.elapsed().as_secs_f64() * 1e3);
+                    }
                 } else if self.studio_source.take().is_some() {
                     self.renderer.set_studio_source(None, Default::default());
                 }
                 self.studio_source_view = self.studio_view.clone();
             }
             if need_prewarm && !self.drag_frame {
+                let t_pw = Instant::now();
                 // Background program compilation (effects + custom GLSL shader
                 // layers) runs off the frame thread, so large scenes benefit
                 // from priming them ahead of playback without blocking the
@@ -2047,7 +2096,11 @@ impl Engine {
                 if self.frame_interrupt.is_none() || !large_scene(scene) {
                     self.renderer.prewarm(&scene.doc);
                 }
+                let t_pw2 = Instant::now();
                 self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
+                if trace_open {
+                    eprintln!("OPEN_TRACE prewarm={:.1}ms prewarm_programs={:.1}ms sync_total={:.1}ms", (t_pw2 - t_pw).as_secs_f64() * 1e3, t_pw2.elapsed().as_secs_f64() * 1e3, t_sync.elapsed().as_secs_f64() * 1e3);
+                }
                 self.prewarm_key = Some(prewarm_key);
             }
             self.studio_content = Some(key);

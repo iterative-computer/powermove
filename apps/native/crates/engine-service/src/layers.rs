@@ -48,7 +48,7 @@ pub fn configure_layer(
         let _: () = msg_send![p,setWantsExtendedDynamicRangeContent:edr];
         let drawables = pm_media::decode::diag::knob("PM_FIX_LAYER_DRAWABLES")
             .filter(|n| (2..=3).contains(n))
-            .unwrap_or(2);
+            .unwrap_or(3);
         let _: () = msg_send![p,setMaximumDrawableCount:drawables];
         let _: () = msg_send![p,setAllowsNextDrawableTimeout:true];
         let space = objc2_core_graphics::CGColorSpace::with_name(Some(
@@ -183,7 +183,7 @@ impl DisplayLink {
         }
         let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
         let hz = (hz as f32).clamp(15., 120.);
-        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz.min(24.), hz, hz));
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz, hz, hz));
         unsafe {
             link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
         }

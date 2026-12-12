@@ -122,12 +122,15 @@ impl CompactJson {
 
     fn store(bytes: &[u8], old_3d: bool, media: bool) -> Self {
         let len = bytes.len();
-        let packed = zstd::bulk::compress(bytes, 1).expect("history compression");
-        let compressed = packed.len() < len;
-        let data = if compressed {
-            packed.into()
+        let (data, compressed) = if len < 256 {
+            (bytes.into(), false)
         } else {
-            bytes.into()
+            let packed = zstd::bulk::compress(bytes, -4).expect("history compression");
+            if packed.len() < len {
+                (packed.into(), true)
+            } else {
+                (bytes.into(), false)
+            }
         };
         Self {
             data,
@@ -172,6 +175,186 @@ fn needs_exact(value: &Value) -> bool {
         Value::Object(map) => map.iter().any(|(_, v)| needs_exact(v)),
         _ => false,
     }
+}
+
+struct PendingHistoryInner {
+    /// `(raw_history_and_open_comp, wake_immediately, cancelled)`
+    gate: (
+        std::sync::Mutex<(Option<(pm_model::json::RawHistory, Option<String>)>, bool, bool)>,
+        std::sync::Condvar,
+    ),
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<(CompactJson, Option<History>)>>>,
+    done: std::sync::OnceLock<(CompactJson, History, bool)>,
+    may_have_old_3d: bool,
+}
+
+impl std::fmt::Debug for PendingHistoryInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHistoryInner")
+            .field("ready", &self.done.get().is_some())
+            .field("may_have_old_3d", &self.may_have_old_3d)
+            .finish()
+    }
+}
+
+impl Drop for PendingHistoryInner {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.gate;
+        if let Ok(mut state) = lock.lock() {
+            state.2 = true;
+            state.0 = None;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Background-hydrated saved history for fast interactive project opens.
+/// Waits briefly after open so document canonicalization and frame-0 rendering
+/// run with zero CPU/memory contention; wakes immediately on first read/mutation.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingHistory(Arc<PendingHistoryInner>);
+
+impl PendingHistory {
+    pub(crate) fn spawn(raw: pm_model::json::RawHistory, open_comp: Option<String>) -> Self {
+        let may_have_old_3d =
+            contains_legacy_3d_parallel(raw.json().as_str().as_bytes());
+        let inner = Arc::new(PendingHistoryInner {
+            gate: (
+                std::sync::Mutex::new((Some((raw, open_comp)), false, false)),
+                std::sync::Condvar::new(),
+            ),
+            handle: std::sync::Mutex::new(None),
+            done: std::sync::OnceLock::new(),
+            may_have_old_3d,
+        });
+        let weak = Arc::downgrade(&inner);
+        let handle = std::thread::Builder::new()
+            .name("pm-history-hydrate".into())
+            .spawn(move || {
+                let Some(inner) = weak.upgrade() else {
+                    return (CompactJson::text("null".into()), None);
+                };
+                let (lock, cvar) = &inner.gate;
+                let payload = {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !state.1 && !state.2 {
+                        let (s, _) = cvar
+                            .wait_timeout(state, std::time::Duration::from_millis(1200))
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = s;
+                    }
+                    if state.2 {
+                        return (CompactJson::text("null".into()), None);
+                    }
+                    state.0.take()
+                };
+                match payload {
+                    Some((raw, open_comp)) => {
+                        History::from_saved_json(raw.json(), open_comp.as_deref())
+                    }
+                    None => (CompactJson::text("null".into()), None),
+                }
+            })
+            .expect("spawn pm-history-hydrate");
+        *inner.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        Self(inner)
+    }
+
+    pub(crate) fn may_have_old_3d(&self) -> bool {
+        self.0.may_have_old_3d
+    }
+
+    fn resolve(&self) -> &(CompactJson, History, bool) {
+        self.0.done.get_or_init(|| {
+            {
+                let (lock, cvar) = &self.0.gate;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.1 = true;
+                cvar.notify_all();
+            }
+            let h = self
+                .0
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let (retained, imported) = h
+                .expect("pending history handle")
+                .join()
+                .expect("history hydrate thread");
+            let valid = imported.is_some();
+            (retained, imported.unwrap_or_default(), valid)
+        })
+    }
+
+    pub(crate) fn history(&self) -> &History {
+        &self.resolve().1
+    }
+
+    pub(crate) fn valid_history(&self) -> Option<&History> {
+        let (_, hist, valid) = self.resolve();
+        valid.then_some(hist)
+    }
+
+    pub(crate) fn retained(&self) -> &CompactJson {
+        &self.resolve().0
+    }
+
+    pub(crate) fn into_parts(self) -> (CompactJson, Option<History>) {
+        let (retained, hist, valid) = self.resolve();
+        (retained.clone(), valid.then(|| hist.clone()))
+    }
+}
+
+fn contains_legacy_3d_parallel(haystack: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"\"powermove.3d.";
+    const LEGACY_TAILS: &[&[u8]] = &[
+        b"scene\"",
+        b"object\"",
+        b"light\"",
+        b"camera\"",
+        b"obj-model\"",
+    ];
+    const MAX_LEN: usize = PREFIX.len() + 10;
+    if haystack.len() < PREFIX.len() + 6 {
+        return false;
+    }
+    let scan_slice = |buf: &[u8]| -> bool {
+        let mut i = 0;
+        let limit = buf.len().saturating_sub(PREFIX.len() + 6);
+        while i <= limit {
+            let Some(off) = buf[i..=limit].iter().position(|&b| b == b'"') else {
+                return false;
+            };
+            i += off;
+            if buf[i..].starts_with(PREFIX) {
+                let tail = &buf[i + PREFIX.len()..];
+                if LEGACY_TAILS.iter().any(|t| tail.starts_with(t)) {
+                    return true;
+                }
+                i += PREFIX.len();
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    const MIN_PARALLEL: usize = 4 * 1024 * 1024;
+    if haystack.len() < MIN_PARALLEL {
+        return scan_slice(haystack);
+    }
+    let workers = pm_model::parallel::workers();
+    let chunk = haystack.len().div_ceil(workers);
+    let overlap = MAX_LEN - 1;
+    let hits = pm_model::parallel::map(workers, |w| {
+        let start = w * chunk;
+        if start >= haystack.len() {
+            return false;
+        }
+        let end = (start + chunk + overlap).min(haystack.len());
+        scan_slice(&haystack[start..end])
+    });
+    hits.into_iter().any(|h| h)
 }
 
 /// Operations whose decoded lifetime is scoped to an undo, redo or scan.
@@ -1386,11 +1569,9 @@ impl History {
             == Some(Value::Number(1.0));
         let mut parts = Vec::new();
         if let Some(records) = &records {
-            let stored = records
-                .iter()
-                .copied()
-                .map(CompactJson::retained_slice)
-                .collect();
+            let stored = pm_model::parallel::map(records.len(), |i| {
+                CompactJson::retained_slice(records[i])
+            });
             parts.push(("records".into(), CompactJson::array(stored)));
         }
         let imported = nested.and_then(|nested| {
@@ -1519,20 +1700,18 @@ fn load_saved_entries(
     if let Some(entries) = entries {
         let (compact, imported) = pm_model::parallel::join(
             || {
-                entries
-                    .iter()
-                    .copied()
-                    .map(CompactJson::retained_slice)
-                    .collect()
+                pm_model::parallel::map(entries.len(), |i| {
+                    CompactJson::retained_slice(entries[i])
+                })
             },
             || {
                 let import = import?;
-                let parsed = entries.iter().map(|slice| {
-                    let entry = slice.parse();
+                let parsed = pm_model::parallel::map(entries.len(), |i| {
+                    let entry = entries[i].parse();
                     match source {
                         SavedEntries::Plain => import.entry(&entry, open_comp),
                         SavedEntries::Dictionary(records) => {
-                            unpack_entry(entry, |i| records.get(i).map(|r| r.parse()))
+                            unpack_entry(entry, |idx| records.get(idx).map(|r| r.parse()))
                                 .ok_or_else(|| "invalid history dictionary".into())
                                 .and_then(|entry| import.entry(&entry, open_comp))
                         }

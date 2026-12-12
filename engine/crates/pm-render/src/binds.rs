@@ -46,7 +46,7 @@ impl Default for BindCache {
             tail_sources: HashMap::new(),
             compat: Default::default(),
             frame: 0,
-            budget: 16 << 20,
+            budget: 32 << 20,
             retained: Some(0),
         }
     }

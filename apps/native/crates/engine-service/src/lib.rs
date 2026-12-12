@@ -3892,6 +3892,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if std::mem::take(&mut v.skim_moved) {
                 // A skim draws on the drag path; leaving returns exact.
                 r.scrub = v.skim.is_some();
+                if r.scrub {
+                    v.edit_rested = false;
+                }
+                r.not_before = 0.;
+                r.refusals = 0;
                 r.refine_at = None;
                 (r.full_owed, r.settle_at, r.full_for) = (None, None, None);
                 if let Some(job) = settling.as_ref().filter(|job| job.id == id) {

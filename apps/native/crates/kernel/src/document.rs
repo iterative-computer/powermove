@@ -295,6 +295,7 @@ pub struct DocumentStore {
     current: Arc<Document>,
     file: ProjectFile,
     history: History,
+    pending_history: Option<crate::history::PendingHistory>,
     /// Whether the history now differs from the file's `history` member.
     history_owned: bool,
     /// The compositions open in the editor, oldest first ("" the project's
@@ -340,6 +341,9 @@ pub struct DocumentStore {
     /// enabled (the kernel journal).
     tap: Option<Vec<Tap>>,
     upgraded_on_open: bool,
+    /// Pre-upgrade document snapshot kept only while deferred history has not
+    /// yet been hydrated & upgraded (dropped as soon as `ensure_history` runs).
+    pre_upgrade_doc: Option<Arc<Document>>,
 }
 
 impl std::fmt::Debug for DocumentStore {
@@ -367,8 +371,38 @@ impl DocumentStore {
             file,
             document,
             history,
+            pending_history,
             ..
         } = opened;
+        if let Some(pending) = pending_history {
+            let doc_has_old_3d =
+                crate::commands::scene3d::needs_upgrade(&document, &History::new());
+            let (mut active_doc, pre_upgrade_doc) = if doc_has_old_3d {
+                let upgraded = crate::commands::scene3d::upgrade_project(&document);
+                (upgraded, Some(Arc::new(document)))
+            } else {
+                (document, None)
+            };
+            let version = file
+                .envelope
+                .extra
+                .get("effectDefinitionSavingVersion")
+                .or(file.envelope.version.as_ref());
+            active_doc.set_saving_app_version(version.and_then(|v| match v {
+                Value::String(v) => v.as_str().map(str::to_owned),
+                _ => None,
+            }));
+            let mut store = DocumentStore::assemble(
+                file,
+                Arc::new(active_doc),
+                History::new(),
+                false,
+                doc_has_old_3d,
+            );
+            store.pending_history = Some(pending);
+            store.pre_upgrade_doc = pre_upgrade_doc;
+            return store;
+        }
         // A replayable history can still contain unknown metadata. Keep its
         // original representation until an actual history mutation (N4).
         DocumentStore::from_parts(file, document, history.unwrap_or_default(), false)
@@ -451,6 +485,7 @@ impl DocumentStore {
             current,
             file,
             history,
+            pending_history: None,
             history_owned,
             archive_judged: Default::default(),
             selection: Selection::default(),
@@ -475,6 +510,7 @@ impl DocumentStore {
             save_ticket: Weak::new(),
             tap: None,
             upgraded_on_open,
+            pre_upgrade_doc: None,
         }
     }
 
@@ -482,6 +518,10 @@ impl DocumentStore {
     /// no longer matches the file or slot it came from.
     pub fn upgraded_on_open(&self) -> bool {
         self.upgraded_on_open
+            || self
+                .pending_history
+                .as_ref()
+                .is_some_and(|p| p.may_have_old_3d())
     }
 
     // ── reading ────────────────────────────────────────────────────────────
@@ -585,16 +625,71 @@ impl DocumentStore {
         )
     }
 
+    fn ensure_history(&mut self) {
+        if let Some(pending) = self.pending_history.take() {
+            let may_have_old_3d = pending.may_have_old_3d();
+            let pre_upgrade = self.pre_upgrade_doc.take();
+            let (retained, history) = pending.into_parts();
+            self.file.envelope.history = Some(retained);
+            let mut history = history.unwrap_or_default();
+            if let Some(orig) = pre_upgrade {
+                let (mut upgraded_doc, upgraded_history) =
+                    crate::commands::scene3d::upgrade_document_history((*orig).clone(), history);
+                upgraded_doc
+                    .set_saving_app_version(self.current.saving_app_version().map(str::to_owned));
+                if self.current.revision() == orig.revision() {
+                    self.current = Arc::new(upgraded_doc);
+                }
+                history = upgraded_history;
+                self.upgraded_on_open = true;
+                self.file_followed = true;
+            } else if may_have_old_3d
+                && crate::commands::scene3d::needs_upgrade(&self.current, &history)
+            {
+                let (mut upgraded_doc, upgraded_history) =
+                    crate::commands::scene3d::upgrade_document_history(
+                        (*self.current).clone(),
+                        history,
+                    );
+                upgraded_doc
+                    .set_saving_app_version(self.current.saving_app_version().map(str::to_owned));
+                self.current = Arc::new(upgraded_doc);
+                history = upgraded_history;
+                self.upgraded_on_open = true;
+                self.file_followed = true;
+            }
+            self.history = history;
+            let token = self.history.state_token();
+            self.saved_steps = self.history.saved_steps();
+            if self.state_token == self.saved_token {
+                self.state_token = token;
+            }
+            self.saved_token = token;
+        }
+    }
+
+    fn file_history(&self) -> Option<&crate::history::CompactJson> {
+        if let Some(pending) = &self.pending_history {
+            Some(pending.retained())
+        } else {
+            self.file.envelope.history.as_ref()
+        }
+    }
+
     pub fn history(&self) -> &History {
-        &self.history
+        if let Some(pending) = &self.pending_history {
+            pending.history()
+        } else {
+            &self.history
+        }
     }
 
     pub fn can_undo(&self) -> bool {
-        self.gesture.is_none() && self.history.can_undo()
+        self.gesture.is_none() && self.history().can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.gesture.is_none() && self.history.can_redo()
+        self.gesture.is_none() && self.history().can_redo()
     }
 
     pub fn file(&self) -> &ProjectFile {
@@ -641,6 +736,9 @@ impl DocumentStore {
     /// written: no unsaved change, the undo history (redo steps too) as
     /// saved, and nothing upgraded on open.
     pub fn as_saved(&self) -> bool {
+        if self.pending_history.is_some() {
+            return !self.needs_save() && !self.upgraded_on_open();
+        }
         !self.needs_save()
             && self.history.saved_steps() == self.saved_steps
             && !self.upgraded_on_open()
@@ -1010,6 +1108,7 @@ impl DocumentStore {
             .flatten();
         let revision = staged.document.revision();
         let forward: Arc<[Op]> = staged.forward.clone().into();
+        self.ensure_history();
         let record = self.history.push(
             label,
             origin,
@@ -1037,6 +1136,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
+        self.ensure_history();
         let record = self
             .history
             .peek_undo()
@@ -1053,6 +1153,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
+        self.ensure_history();
         let record = self
             .history
             .peek_redo()
@@ -1066,7 +1167,7 @@ impl DocumentStore {
 
     /// A position to squash back to ([`DocumentStore::squash_since`]).
     pub fn history_mark(&self) -> HistoryMark {
-        self.history.mark()
+        self.history().mark()
     }
 
     /// Combines every step since `mark` into one (`PM.hist.squash`: a
@@ -1076,6 +1177,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return None;
         }
+        self.ensure_history();
         let before_len = self.history.len();
         let id = self.history.squash_since(mark, label)?;
         self.history_owned = true;
@@ -1105,6 +1207,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return None;
         }
+        self.ensure_history();
         let previous = self.state_token;
         let ids = self.history.squash_segments(mark, owned, label)?;
         self.history_owned = true;
@@ -1246,6 +1349,7 @@ impl DocumentStore {
             self.set_state_token(gesture.base_token);
             return Ok(None);
         }
+        self.ensure_history();
         let record = self.history.push(
             gesture.label,
             gesture.origin,
@@ -1796,7 +1900,7 @@ impl DocumentStore {
         // was moved or upgraded on open, nor a file this build would write
         // in another form (read as PMV3 or bare JSON: the save is where it
         // becomes PMV4).
-        let history_steps = self.history.saved_steps();
+        let history_steps = self.history().saved_steps();
         let unchanged = (matches!(target, SaveTarget::InPlace)
             && !options.portable
             && !self.needs_save()
@@ -1930,10 +2034,10 @@ impl DocumentStore {
             .filter(|m| self.file.media.is_linked(&m.id))
             .map(|m| m.id.clone())
             .collect();
-        let file_history = self.file.envelope.history.as_ref();
+        let file_history = self.file_history();
         let history = match (file_history, self.history_owned) {
             (Some(raw), false) => HistoryToWrite::Raw(raw.clone()),
-            _ => HistoryToWrite::Session(self.history.snapshot()),
+            _ => HistoryToWrite::Session(self.history().snapshot()),
         };
         let mut extra = self.file.envelope.extra.clone();
         if pm_fx_defs::catalog::saving_generation(self.current.saving_app_version())
@@ -2091,11 +2195,28 @@ impl DocumentStore {
     /// would compute, kept where the save looks for it; a save that comes
     /// first, or a job never run, changes nothing but who computes it.
     pub fn save_warmup(&self) -> impl FnOnce() + Send + 'static {
-        let records = self.history.records().to_vec();
+        let pending = self.pending_history.clone();
+        let records = if pending.is_some() {
+            Vec::new()
+        } else {
+            self.history.records().to_vec()
+        };
         let judged = self.archive_judged.clone();
-        let stored = self.file.envelope.history.clone();
+        let stored = if pending.is_some() {
+            None
+        } else {
+            self.file.envelope.history.clone()
+        };
         let open = self.root().and_then(model::open_comp_id);
         move || {
+            let (records, stored) = if let Some(pending) = pending {
+                (
+                    pending.history().records().to_vec(),
+                    Some(pending.retained().clone()),
+                )
+            } else {
+                (records, stored)
+            };
             // Steps are independent: warm them on every core.
             pm_model::parallel::map(records.len(), |i| records[i].warm());
             if let Some(stored) = stored {
@@ -2141,7 +2262,7 @@ impl DocumentStore {
     /// Asset ids the project or its undo history can still reach.
     pub fn reachable_assets(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
-        for record in self.history.records() {
+        for record in self.history().records() {
             ids.extend(record.referenced_assets().iter().cloned());
         }
         if let Some(NodeKind::Object(assets)) =
@@ -2256,6 +2377,7 @@ impl DocumentStore {
 
     /// Bytes the library's media store holds for assets the file lacks.
     pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) {
+        self.ensure_history();
         if let Some(root) = self.root().cloned() {
             crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
@@ -2349,6 +2471,7 @@ impl DocumentStore {
 
     /// Reverts a cursor move (an undo barrier).
     pub(crate) fn kernel_unstep(&mut self, undone: bool) {
+        self.ensure_history();
         if undone {
             self.history.mark_redone();
             self.history_owned = true;
@@ -2364,6 +2487,7 @@ impl DocumentStore {
 
     /// `PM.hist.clear()`.
     pub(crate) fn kernel_clear(&mut self) {
+        self.ensure_history();
         self.history.clear();
         self.history_owned = true;
         self.tap(|_| Tap::Clear);
@@ -2373,6 +2497,9 @@ impl DocumentStore {
 
     /// External entries with a cleanup that retired.
     pub(crate) fn take_retired(&mut self) -> Vec<crate::history::ExternalRef> {
+        if self.pending_history.is_some() {
+            return Vec::new();
+        }
         self.history.take_retired()
     }
 
@@ -2492,6 +2619,7 @@ impl DocumentStore {
         before: &Document,
         scopes: Vec<Vec<PathPart>>,
     ) -> u64 {
+        self.ensure_history();
         let structural = forward
             .iter()
             .chain(inverse.iter())
@@ -2510,12 +2638,14 @@ impl DocumentStore {
     }
 
     pub(crate) fn kernel_document_selection(&mut self, before: Selection) {
+        self.ensure_history();
         let revision = self.revision();
         self.history
             .document_selection(before, self.selection.clone(), revision);
     }
 
     pub(crate) fn kernel_selection(&mut self, before: Selection, after: Selection) -> Option<u64> {
+        self.ensure_history();
         let id = self.history.push_selection(before, after);
         if id.is_some() {
             self.emit(StoreEvent::HistoryChanged);
@@ -2524,6 +2654,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn trim_history_one(&mut self) -> bool {
+        self.ensure_history();
         let trimmed = self.history.trim_one_shared();
         if trimmed {
             self.emit(StoreEvent::HistoryChanged);
@@ -2539,6 +2670,7 @@ impl DocumentStore {
         external: crate::history::ExternalRef,
         bytes: usize,
     ) -> u64 {
+        self.ensure_history();
         let id = self
             .history
             .push_external(label, origin, external, bytes, self.revision());
@@ -2552,6 +2684,7 @@ impl DocumentStore {
     /// entry moves the cursor first (as `idx--` did before `entry.undo()`),
     /// then its realm runs the closure.
     pub(crate) fn kernel_undo(&mut self) -> Result<Step, TransactionError> {
+        self.ensure_history();
         let record = self
             .history
             .peek_undo()
@@ -2599,6 +2732,7 @@ impl DocumentStore {
 
     /// Redo, as [`kernel_undo`](Self::kernel_undo).
     pub(crate) fn kernel_redo(&mut self) -> Result<Step, TransactionError> {
+        self.ensure_history();
         let record = self
             .history
             .peek_redo()

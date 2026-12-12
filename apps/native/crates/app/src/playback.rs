@@ -293,10 +293,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let ticks = Rc::new(RefCell::new(None));
     let pending = ticks.clone();
     let tick_tx = tx.clone();
-    let verify_hz: Option<f64> = std::env::var("PM_NATIVE_VERIFY_HZ")
+    let hz = std::env::var("PM_NATIVE_VERIFY_HZ")
         .ok()
-        .and_then(|s| s.parse().ok());
-    let hz = verify_hz.unwrap_or(30.);
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120.);
     let link = pm_engine_service::layers::DisplayLink::new(
         &host.borrow().gpui,
         hz,
@@ -305,7 +305,6 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             let _ = tick_tx.try_send(());
         }),
     );
-    let mut last_link_hz: Option<u32> = None;
     let notifications = entity.read(cx).engine.notifications();
     cx.spawn(async move |_| {
         while notifications.recv().await.is_ok() {
@@ -441,21 +440,6 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     });
                 }
                 // Run through the audio-start wait too: its vsync phase places the start.
-                if status.wants_display && verify_hz.is_none() {
-                    let comp_fps = v.rate.num() as f64 / v.rate.den().max(1) as f64;
-                    let speed = status
-                        .clock
-                        .map(|c| (c.rate.num.abs() as f64 / c.rate.den.max(1) as f64).max(1.0))
-                        .unwrap_or(1.0);
-                    // Match ProMotion + main-thread playback ticks to actual video cadence
-                    // (capped at 60 Hz) instead of locking hardware at 120 Hz for 30 fps video.
-                    let target_hz = (comp_fps * speed).ceil().clamp(24., 60.) as u32;
-                    if last_link_hz != Some(target_hz) {
-                        last_link_hz = Some(target_hz);
-                        let h = target_hz as f32;
-                        link.set_preferred_rate(h.min(24.), h, h);
-                    }
-                }
                 link.set_paused(!status.wants_display);
                 // One readable line; a longer report goes to Window ▸ Error Log.
                 let line=status.error.as_ref().map(|e|{
@@ -942,14 +926,14 @@ mod placeholder_tests {
 
         // Hidden outline before creation must not touch the viewer layer's sublayers.
         outline.show_on(parent_ptr, false, 0x333333, 1.);
-        assert!(outline.0.is_none());
+        assert!(outline.layer.is_none());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "hidden FrameOutline triggered animations");
 
         // Showing and dropping the outline must not attach a CoreAnimation
         // `transition` fade to the viewer Metal layer.
         outline.show_on(parent_ptr, true, 0x333333, 1.);
-        assert!(outline.0.is_some());
+        assert!(outline.layer.is_some());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "FrameOutline::show triggered implicit transition");
 

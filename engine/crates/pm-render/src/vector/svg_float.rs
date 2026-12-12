@@ -666,17 +666,19 @@ impl TileSubmissions {
         queue: &wgpu::Queue,
         encoder: wgpu::CommandEncoder,
     ) -> Result<(), String> {
-        self.0.push_back(queue.submit([encoder.finish()]));
-        if self.0.len() > Self::IN_FLIGHT {
-            let oldest = self.0.pop_front().expect("a submission is in flight");
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(oldest),
-                    timeout: None,
-                })
-                .map_err(|error| format!("SVG tiled GPU submission failed: {error:?}"))?;
-        }
-        Ok(())
+        pm_gpu::autoreleasepool(|| {
+            self.0.push_back(queue.submit([encoder.finish()]));
+            if self.0.len() > Self::IN_FLIGHT {
+                let oldest = self.0.pop_front().expect("a submission is in flight");
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(oldest),
+                        timeout: None,
+                    })
+                    .map_err(|error| format!("SVG tiled GPU submission failed: {error:?}"))?;
+            }
+            Ok(())
+        })
     }
 }
 

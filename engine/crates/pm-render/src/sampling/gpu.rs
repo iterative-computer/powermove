@@ -148,7 +148,7 @@ pub(crate) struct PyramidCache {
 
 /// Sources whose pyramids are kept.
 const CACHED_PYRAMIDS: usize = 16;
-const CACHED_PYRAMID_BYTES: u64 = 12 * 1024 * 1024;
+const CACHED_PYRAMID_BYTES: u64 = 16 * 1024 * 1024;
 const IDLE_TAIL_FRAMES: u64 = 8;
 
 impl PyramidCache {

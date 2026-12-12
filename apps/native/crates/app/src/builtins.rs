@@ -3773,33 +3773,67 @@ impl Controller {
             let told = runtime.clone();
             let page_for = page.clone();
             let id_for = id.clone();
-            let show = async move {
-                facts_io.resolve(&mut facts);
-                told.update_facts(facts);
-                if let Some((snapshot, inventory)) = export_inventory {
-                    let bundle = inventory.collect(&snapshot, true);
-                    told.set_export_extensions(json!(bundle.entries));
-                }
-                // Window-hosted panels (`settings`, `export`) park while closed;
-                // mount them on demand (hitting the shared V8 CodeCache) before
-                // delivering `show` / `show_section`.
-                if let Some(Ok(ticket)) = told.unpark(&id_for) {
-                    let _ = ticket.await;
-                }
-                let shown = match &page_for {
-                    Some(page) => told.show_section(&id_for, page),
-                    None => told.show(&id_for),
-                };
-                if let Ok(ticket) = shown {
-                    let _ = ticket.await;
+            let run_show = {
+                let this = this.clone();
+                let runtime = runtime.clone();
+                async move |cx: &mut AsyncApp| {
+                    let unparked = {
+                        let told = told.clone();
+                        let id_for = id_for.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                facts_io.resolve(&mut facts);
+                                told.update_facts(facts);
+                                if let Some((snapshot, inventory)) = export_inventory {
+                                    let bundle = inventory.collect(&snapshot, true);
+                                    told.set_export_extensions(json!(bundle.entries));
+                                }
+                                // Window-hosted panels (`settings`, `export`) park while closed;
+                                // mount them on demand (hitting the shared V8 CodeCache) before
+                                // delivering `show` / `show_section`.
+                                match told.unpark(&id_for) {
+                                    Some(Ok(ticket)) => {
+                                        ticket.await.ok().map(|eval| eval.generation.number)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .await
+                    };
+                    if let Some(generation) = unparked {
+                        let _ = this.update(cx, |v, cx| {
+                            if v.builtins.owns_runtime(&runtime) {
+                                v.builtins.generations.insert(id_for.clone(), generation);
+                                v.builtins.ready.insert(id_for.clone());
+                                v.drain_builtins(cx);
+                            }
+                        });
+                    }
+                    let id_show = id_for.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let shown = match &page_for {
+                                Some(page) => told.show_section(&id_show, page),
+                                None => told.show(&id_show),
+                            };
+                            if let Ok(ticket) = shown {
+                                let _ = ticket.await;
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.builtins.owns_runtime(&runtime) {
+                            v.drain_builtins(cx);
+                        }
+                    });
                 }
             };
             // Settings' window comes up at once; its page fills in when the
             // panel has shown (a first show can take a while).
             if id == "settings" {
-                cx.background_executor().spawn(show).detach();
+                cx.spawn(async move |cx| run_show(cx).await).detach();
             } else {
-                cx.background_executor().spawn(show).await;
+                run_show(cx).await;
             }
             let current = this
                 .update(cx, |v, _| {

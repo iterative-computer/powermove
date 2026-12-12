@@ -1454,7 +1454,7 @@ fn reusable_video_target(target: &Target, w: u32, h: u32, format: wgpu::TextureF
 
 /// The frame cache of a renderer without a lease share: export jobs,
 /// headless renders, and the viewer before the host grants a lease.
-pub const DEFAULT_FRAME_CACHE: usize = 32 << 20;
+pub const DEFAULT_FRAME_CACHE: usize = 64 << 20;
 
 /// The video frame cache's and the still look-ahead's parts of one decoded
 /// frame allowance. Reserve a still share only after a still was requested;
@@ -3072,11 +3072,11 @@ impl MediaCache {
     /// recently seen clips) so scrubbing across a 40-clip timeline does not
     /// pile up gigabytes of VideoToolbox/FFmpeg decoder surfaces.
     pub(crate) fn retire_cold_sessions(&mut self) {
-        const MAX_WARM_SOURCES: usize = 2;
+        const MAX_WARM_SOURCES: usize = 4;
         let mut cold: Vec<PathBuf> = self
             .source_seen
             .iter()
-            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(1))
+            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3))
             .map(|(p, _)| p.clone())
             .collect();
         if self.source_seen.len().saturating_sub(cold.len()) > MAX_WARM_SOURCES {

@@ -22,13 +22,18 @@ fn main() {
                     None,
                     false,
                 );
+                let nodes: std::collections::BTreeMap<_, _> = surface
+                    .nodes()
+                    .iter()
+                    .map(|(&id, node)| (id, node.as_ref()))
+                    .collect();
                 println!(
                     "{}",
                     json!({"accepted": true, "revision": panel.revision,
                     "diagnostics": panel.diagnostics, "wireDiagnostics": wire_diagnostics,
                     "components": panel.components.keys().collect::<Vec<_>>(),
                     "accessibilityNodes": panel.accessibility.nodes.len(),
-                    "focusOrder": pm_surface::kit::focus_order(&surface), "nodes": surface.nodes()})
+                    "focusOrder": pm_surface::kit::focus_order(&surface), "nodes": nodes})
                 );
             }
             Err(error) => println!(

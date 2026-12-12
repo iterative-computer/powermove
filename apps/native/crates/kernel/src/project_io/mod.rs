@@ -370,6 +370,28 @@ pub struct OpenedProject {
     pub open_comp: Option<String>,
     /// The saved undo history, when replayable.
     pub history: Option<History>,
+    /// Background-hydrated saved history when opened with [`open_project_deferred`].
+    pub(crate) pending_history: Option<crate::history::PendingHistory>,
+}
+
+impl OpenedProject {
+    /// Joins any background history hydration so `self.history` and
+    /// `self.file.envelope.history` are materialized in place.
+    pub fn ensure_history(&mut self) {
+        if let Some(pending) = self.pending_history.take() {
+            let (retained, history) = pending.into_parts();
+            self.file.envelope.history = Some(retained);
+            self.history = history;
+        }
+    }
+
+    pub(crate) fn history_ref(&self) -> Option<&History> {
+        if let Some(pending) = &self.pending_history {
+            pending.valid_history()
+        } else {
+            self.history.as_ref()
+        }
+    }
 }
 
 /// How to open.
@@ -484,8 +506,32 @@ fn verify_media(file: &File, path: &Path, media: &[&MediaRecord]) -> Result<(), 
     .collect()
 }
 
+fn open_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PM_OPEN_TRACE").is_some())
+}
+
 /// Opens a project file. **Blocking**: run it off the UI thread.
 pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, false)
+}
+
+/// Opens a project file for interactive viewing/playback, hydrating large
+/// saved undo histories asynchronously on a background thread while returning
+/// the ready document immediately.
+pub fn open_project_deferred(
+    path: &Path,
+    options: OpenOptions,
+) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, true)
+}
+
+fn open_project_inner(
+    path: &Path,
+    options: OpenOptions,
+    defer_history: bool,
+) -> Result<OpenedProject, ProjectIoError> {
+    let t0 = std::time::Instant::now();
     // Before the first read of the file: the version's stat proves its bytes
     // later only if this sample is past the tick of its stamps.
     let taken = durable::wall_ns();
@@ -517,34 +563,57 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
     // (a 285 MB project: both are hundreds of milliseconds); media
     // checksums need the index, so they are verified after it.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let (container, hash) = std::thread::scope(|scope| {
+    let (container_and_history, hash, media_check) = std::thread::scope(|scope| {
         let whole = scope.spawn(|| hash_project_file(&file, path, before.size, &stop));
+        let t_read = std::time::Instant::now();
         let container = read_container_with_history(
             &file,
             ReadOptions {
                 verify_media: false,
             },
         );
-        // A container that failed is the open's error: the hash stops at
-        // its next chunk instead of reading the rest of the file.
+        if open_trace() {
+            eprintln!("OPEN_TRACE read_container={:.1}ms", t_read.elapsed().as_secs_f64() * 1e3);
+        }
         if container.is_err() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let hash = whole
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            return (container, hash, Ok(()));
         }
+        let Ok((container, raw_history)) = container else {
+            unreachable!()
+        };
+        let t_med = std::time::Instant::now();
+        let media_check = if options.verify_media {
+            let records: Vec<&MediaRecord> = container
+                .media
+                .iter()
+                .chain(&container.archived_media)
+                .collect();
+            verify_media(&file, path, &records)
+        } else {
+            Ok(())
+        };
+        if open_trace() {
+            eprintln!("OPEN_TRACE verify_media={:.1}ms", t_med.elapsed().as_secs_f64() * 1e3);
+        }
+        if media_check.is_err() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t_join = std::time::Instant::now();
         let hash = whole
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (container, hash)
+        if open_trace() {
+            eprintln!("OPEN_TRACE hash_join_wait={:.1}ms total_io={:.1}ms", t_join.elapsed().as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        (Ok((container, raw_history)), hash, media_check)
     });
-    let (container, raw_history) = container?;
+    let (container, raw_history) = container_and_history?;
     let hash = hash?;
-    if options.verify_media {
-        let records: Vec<&MediaRecord> = container
-            .media
-            .iter()
-            .chain(&container.archived_media)
-            .collect();
-        verify_media(&file, path, &records)?;
-    }
+    media_check?;
     let after = durable::stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
     if before.size != after.size
         || before.mtime_ns != after.mtime_ns
@@ -561,7 +630,13 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
         held: file.try_clone().ok().map(durable::HeldFile::new),
         stat_taken: taken,
     });
-    from_container_with_history(container, Some(path.to_owned()), Some(version), raw_history)
+    from_container_with_history(
+        container,
+        Some(path.to_owned()),
+        Some(version),
+        raw_history,
+        defer_history,
+    )
 }
 
 /// Legacy files predate native colour management. Keep their preview intent
@@ -636,7 +711,7 @@ pub(crate) fn from_container(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
 ) -> Result<OpenedProject, ProjectIoError> {
-    from_container_with_history(container, path, version, None)
+    from_container_with_history(container, path, version, None, false)
 }
 
 /// Splits, validates and canonicalizes a decoded container.
@@ -645,9 +720,11 @@ fn from_container_with_history(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
     mut raw_history: Option<pm_model::json::RawHistory>,
+    defer_history: bool,
 ) -> Result<OpenedProject, ProjectIoError> {
     let format = container.format;
     // `document.proj || document`.
+    let t_pre = std::time::Instant::now();
     let (mut fields, mut project, wrapped) = match container.document {
         Value::Object(mut map) if map.get("proj").is_some_and(Value::is_truthy) => {
             let proj = map.remove("proj").unwrap_or(Value::Null);
@@ -755,25 +832,88 @@ fn from_container_with_history(
     let parsed_history = fields.remove("history");
     let workspace = fields.remove("ws");
     normalize_compositions(&mut project);
-    let canonical = canonical_with_vectors(project);
-    let open_comp = open_comp_id(&canonical).map(str::to_owned);
-    let (retained_history, history) = if let Some(raw) = raw_history {
-        let (retained, history) = History::from_saved_json(raw.json(), open_comp.as_deref());
-        (Some(retained), history)
+    let open_comp = open_comp_id(&project).map(str::to_owned);
+    let t_fc = std::time::Instant::now();
+    if open_trace() {
+        eprintln!(
+            "OPEN_TRACE pre_canon={:.1}ms",
+            t_pre.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    const DEFER_HISTORY_MIN_BYTES: usize = 256 * 1024;
+    let deferred = if defer_history
+        && raw_history
+            .as_ref()
+            .is_some_and(|raw| raw.json().as_str().len() >= DEFER_HISTORY_MIN_BYTES)
+    {
+        let raw = raw_history.take().unwrap();
+        Some(crate::history::PendingHistory::spawn(raw, open_comp.clone()))
+    } else {
+        None
+    };
+    let ((document, open_comp_final), (retained_history, history)) = if deferred.is_some() {
+        let td = std::time::Instant::now();
+        let canonical = canonical_with_vectors(project);
+        let oc = open_comp_id(&canonical).map(str::to_owned);
+        let doc = pm_model::Document::new(Some(canonical), 1);
+        if open_trace() {
+            eprintln!(
+                "OPEN_TRACE doc_canon_and_new={:.1}ms (history deferred)",
+                td.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        ((doc, oc), (None, None))
     } else {
         pm_model::parallel::join(
             || {
-                parsed_history
-                    .as_ref()
-                    .map(crate::history::CompactJson::history)
+                let td = std::time::Instant::now();
+                let canonical = canonical_with_vectors(project);
+                let oc = open_comp_id(&canonical).map(str::to_owned);
+                let doc = pm_model::Document::new(Some(canonical), 1);
+                if open_trace() {
+                    eprintln!(
+                        "OPEN_TRACE doc_canon_and_new={:.1}ms",
+                        td.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                (doc, oc)
             },
             || {
-                parsed_history
-                    .as_ref()
-                    .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                let th = std::time::Instant::now();
+                let res = if let Some(raw) = raw_history {
+                    let (retained, history) =
+                        History::from_saved_json(raw.json(), open_comp.as_deref());
+                    (Some(retained), history)
+                } else {
+                    pm_model::parallel::join(
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .map(crate::history::CompactJson::history)
+                        },
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                        },
+                    )
+                };
+                if open_trace() {
+                    eprintln!(
+                        "OPEN_TRACE history_import={:.1}ms",
+                        th.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                res
             },
         )
     };
+    if open_trace() {
+        eprintln!(
+            "OPEN_TRACE from_container_parallel={:.1}ms",
+            t_fc.elapsed().as_secs_f64() * 1e3
+        );
+    }
     drop(parsed_history);
     let opened = OpenedProject {
         file: ProjectFile {
@@ -791,22 +931,40 @@ fn from_container_with_history(
             },
             media,
         },
-        document: pm_model::Document::new(Some(canonical), 1),
-        open_comp,
+        document,
+        open_comp: open_comp_final,
         history,
+        pending_history: deferred,
     };
+    let t_pr = std::time::Instant::now();
     crate::memory::pressure_relief();
+    if open_trace() {
+        eprintln!(
+            "OPEN_TRACE pressure_relief={:.1}ms",
+            t_pr.elapsed().as_secs_f64() * 1e3
+        );
+    }
     Ok(opened)
 }
 
 /// Share the vector upgrade between file and library opens.
 pub(crate) fn canonical_with_vectors(project: Value) -> Value {
-    let mut canonical = crate::model::to_canonical(project);
-    if pm_eval::vector::migrate_project(
+    let t0 = std::time::Instant::now();
+    let mut canonical = crate::model::to_canonical_without_key_ids(project);
+    let t1 = std::time::Instant::now();
+    let _ = pm_eval::vector::migrate_project(
         &mut canonical,
         Some(Arc::new(pm_wasm::expr::PmExpressions)),
-    ) {
-        crate::model::name_keys_without_ids(&mut canonical);
+    );
+    let t2 = std::time::Instant::now();
+    crate::model::name_keys_without_ids(&mut canonical);
+    if open_trace() {
+        eprintln!(
+            "OPEN_TRACE canon_sub to_canon={:.1}ms migrate={:.1}ms name_keys={:.1}ms",
+            (t1 - t0).as_secs_f64() * 1e3,
+            (t2 - t1).as_secs_f64() * 1e3,
+            t2.elapsed().as_secs_f64() * 1e3,
+        );
     }
     canonical
 }

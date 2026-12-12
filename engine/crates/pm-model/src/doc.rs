@@ -266,6 +266,16 @@ impl LeafInterner {
     }
 
     fn from_value(&mut self, value: Value, rev: u64) -> Node {
+        self.from_value_inner(value, rev, 0, true)
+    }
+
+    fn from_value_inner(
+        &mut self,
+        value: Value,
+        rev: u64,
+        depth: usize,
+        allow_parallel: bool,
+    ) -> Node {
         let kind = match value {
             Value::Null => NodeKind::Null,
             Value::Bool(b) => NodeKind::Bool(b),
@@ -277,14 +287,59 @@ impl LeafInterner {
                 } else if items.len() <= MAX_INTERN_ARRAY {
                     let built: Vec<Node> = items
                         .into_iter()
-                        .map(|v| self.from_value(v, rev))
+                        .map(|v| self.from_value_inner(v, rev, depth + 1, allow_parallel))
                         .collect();
                     NodeKind::Array(self.intern_array(built))
+                } else if allow_parallel && depth <= 4 && items.len() >= 32 {
+                    let workers = crate::parallel::workers();
+                    if workers >= 2 {
+                        let threads = workers.min(items.len() / 8).max(1);
+                        let chunk_size = items.len().div_ceil(threads);
+                        let mut chunks: Vec<Vec<Value>> = Vec::with_capacity(threads);
+                        let mut iter = items.into_iter();
+                        while iter.len() > 0 {
+                            chunks.push(iter.by_ref().take(chunk_size).collect());
+                        }
+                        let built: Vec<Vec<Node>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(chunks.len());
+                            for chunk in chunks {
+                                handles.push(s.spawn(move || {
+                                    let mut local = LeafInterner::default();
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for v in chunk {
+                                        out.push(local.from_value_inner(v, rev, depth + 1, false));
+                                    }
+                                    out
+                                }));
+                            }
+                            let mut parts = Vec::with_capacity(handles.len());
+                            for h in handles {
+                                parts.push(
+                                    h.join()
+                                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                                );
+                            }
+                            parts
+                        });
+                        let total: usize = built.iter().map(Vec::len).sum();
+                        let mut merged = Vec::with_capacity(total);
+                        for part in built {
+                            merged.extend(part);
+                        }
+                        NodeKind::Array(Arc::new(merged))
+                    } else {
+                        NodeKind::Array(Arc::new(
+                            items
+                                .into_iter()
+                                .map(|v| self.from_value_inner(v, rev, depth + 1, allow_parallel))
+                                .collect(),
+                        ))
+                    }
                 } else {
                     NodeKind::Array(Arc::new(
                         items
                             .into_iter()
-                            .map(|v| self.from_value(v, rev))
+                            .map(|v| self.from_value_inner(v, rev, depth + 1, allow_parallel))
                             .collect(),
                     ))
                 }
@@ -307,7 +362,7 @@ impl LeafInterner {
                     ];
                     let mut internable = true;
                     for (k, v) in map {
-                        let node = self.from_value(v, rev);
+                        let node = self.from_value_inner(v, rev, depth + 1, allow_parallel);
                         if internable {
                             if k.as_bytes().len() <= MAX_INTERN_STR_BYTES
                                 && let Some(lv) = self.leaf_val(&node)
@@ -353,7 +408,9 @@ impl LeafInterner {
                 } else {
                     NodeKind::Object(Arc::new(
                         map.into_iter()
-                            .map(|(k, v)| (k, self.from_value(v, rev)))
+                            .map(|(k, v)| {
+                                (k, self.from_value_inner(v, rev, depth + 1, allow_parallel))
+                            })
                             .collect(),
                     ))
                 }
@@ -377,6 +434,54 @@ impl Node {
 
     /// A tree holding `value`, every node at revision `rev`.
     pub fn from_value(value: Value, rev: u64) -> Node {
+        Node::from_value_inner(value, rev, 0, true)
+    }
+
+    /// Builds a tree by borrowing `value` (avoiding a full intermediate
+    /// `Value::clone()` when the caller still needs `value` mutably afterward).
+    pub fn from_value_ref(value: &Value, rev: u64) -> Node {
+        Node::from_value_ref_inner(value, rev, 0, true)
+    }
+
+    fn from_value_ref_inner(value: &Value, rev: u64, depth: usize, allow_parallel: bool) -> Node {
+        let kind = match value {
+            Value::Null => NodeKind::Null,
+            Value::Bool(b) => NodeKind::Bool(*b),
+            Value::Number(n) => NodeKind::Number(*n),
+            Value::String(s) => NodeKind::String(s.clone()),
+            Value::Array(items) => NodeKind::Array(if items.is_empty() {
+                empty_array()
+            } else if allow_parallel && depth <= 4 && items.len() >= 32 {
+                Arc::new(crate::parallel::map(items.len(), |i| {
+                    Node::from_value_ref_inner(&items[i], rev, depth + 1, false)
+                }))
+            } else {
+                Arc::new(
+                    items
+                        .iter()
+                        .map(|v| Node::from_value_ref_inner(v, rev, depth + 1, allow_parallel))
+                        .collect(),
+                )
+            }),
+            Value::Object(map) => NodeKind::Object(if map.is_empty() {
+                empty_object()
+            } else {
+                Arc::new(
+                    map.iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                Node::from_value_ref_inner(v, rev, depth + 1, allow_parallel),
+                            )
+                        })
+                        .collect(),
+                )
+            }),
+        };
+        Node { rev, kind }
+    }
+
+    fn from_value_inner(value: Value, rev: u64, depth: usize, allow_parallel: bool) -> Node {
         let kind = match value {
             Value::Null => NodeKind::Null,
             Value::Bool(b) => NodeKind::Bool(b),
@@ -384,11 +489,15 @@ impl Node {
             Value::String(s) => NodeKind::String(s),
             Value::Array(items) => NodeKind::Array(if items.is_empty() {
                 empty_array()
+            } else if allow_parallel && depth <= 4 && items.len() >= 32 {
+                Arc::new(crate::parallel::map_vec(items, |v| {
+                    Node::from_value_inner(v, rev, depth + 1, false)
+                }))
             } else {
                 Arc::new(
                     items
                         .into_iter()
-                        .map(|v| Node::from_value(v, rev))
+                        .map(|v| Node::from_value_inner(v, rev, depth + 1, allow_parallel))
                         .collect(),
                 )
             }),
@@ -397,7 +506,7 @@ impl Node {
             } else {
                 Arc::new(
                     map.into_iter()
-                        .map(|(k, v)| (k, Node::from_value(v, rev)))
+                        .map(|(k, v)| (k, Node::from_value_inner(v, rev, depth + 1, allow_parallel)))
                         .collect(),
                 )
             }),

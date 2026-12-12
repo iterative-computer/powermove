@@ -1389,7 +1389,7 @@ impl ProjectLibrary {
                         }
                         other => {
                             let from_file = file.as_deref().and_then(|path| {
-                                let opened = pm_kernel::project_io::open_project(
+                                let opened = pm_kernel::project_io::open_project_deferred(
                                     path,
                                     pm_kernel::project_io::OpenOptions { verify_media: false },
                                 )

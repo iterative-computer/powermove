@@ -177,8 +177,8 @@ pub struct DecodeImporter {
 
 /// Normalized textures kept for reuse (count and byte ceiling so UHD
 /// normalization textures cannot hoard hundreds of megabytes).
-const FREE_TEXTURES: usize = 2;
-const FREE_TEXTURE_BYTES: u64 = 64 << 20;
+const FREE_TEXTURES: usize = 4;
+const FREE_TEXTURE_BYTES: u64 = 128 << 20;
 
 /// An `MTLBuffer` over one pool slot, cached on the slot.
 struct SlotBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);

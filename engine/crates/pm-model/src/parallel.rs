@@ -85,6 +85,102 @@ pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     }
 }
 
+/// Consumes `items` and returns `[f(item) for item in items]` in order,
+/// chunked across up to [`workers`] threads with zero cloning.
+pub fn map_vec<T: Send, U: Send>(mut items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
+    let n = items.len();
+    let threads = workers().min(n);
+    if threads < 2 {
+        return items.into_iter().map(f).collect();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let chunk_size = n.div_ceil(threads);
+        let mut chunks: Vec<Vec<T>> = Vec::with_capacity(threads);
+        while items.len() > chunk_size {
+            let split_at = items.len() - chunk_size;
+            chunks.push(items.split_off(split_at));
+        }
+        chunks.push(items);
+        chunks.reverse();
+        let map_chunk = |chunk: Vec<T>| {
+            // Allocate on the worker thread explicitly instead of relying on
+            // `from_iter_in_place`, avoiding cross-thread realloc in mimalloc.
+            let mut res = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                res.push(f(item));
+            }
+            res
+        };
+        let results: Vec<Vec<U>> = std::thread::scope(|scope| {
+            let mut it = chunks.into_iter();
+            let first = it.next().unwrap();
+            let handles: Vec<_> = it
+                .map(|chunk| scope.spawn(|| map_chunk(chunk)))
+                .collect();
+            let mut out = Vec::with_capacity(threads);
+            out.push(map_chunk(first));
+            for h in handles {
+                out.push(
+                    h.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            out
+        });
+        let mut flat = Vec::with_capacity(n);
+        for chunk in results {
+            flat.extend(chunk);
+        }
+        flat
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        unreachable!("one worker")
+    }
+}
+
+/// Applies `f` to every element of `slice` in parallel chunks across up to
+/// [`workers`] threads.
+pub fn for_each_mut<T: Send>(slice: &mut [T], f: impl Fn(&mut T) + Sync) {
+    let n = slice.len();
+    let threads = workers().min(n);
+    if threads < 2 {
+        for item in slice {
+            f(item);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let chunk_size = n.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut chunks = slice.chunks_mut(chunk_size);
+            let first = chunks.next().unwrap();
+            let handles: Vec<_> = chunks
+                .map(|chunk| {
+                    scope.spawn(|| {
+                        for item in chunk {
+                            f(item);
+                        }
+                    })
+                })
+                .collect();
+            for item in first {
+                f(item);
+            }
+            for h in handles {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        unreachable!("one worker")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

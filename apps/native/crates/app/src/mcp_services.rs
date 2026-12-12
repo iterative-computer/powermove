@@ -1055,7 +1055,8 @@ impl EngineJobs {
             .ok_or_else(|| Error::conflict("The composition changed during engine work"))
     }
 
-    fn start(
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_still_times(
         &self,
         published: &Arc<Published>,
         settings: ExportSettings,
@@ -1066,6 +1067,7 @@ impl EngineJobs {
         offline_as_nothing: bool,
         studio_quality: Option<serde_json::Value>,
         studio_render_scale: Option<f32>,
+        still_times: Option<Vec<i64>>,
         resources: Resources,
     ) -> AnyResult<ExportHandle> {
         let media = crate::media::for_session(
@@ -1090,6 +1092,7 @@ impl EngineJobs {
         request.replace = replace;
         request.studio_quality = studio_quality;
         request.studio_render_scale = studio_render_scale;
+        request.still_times = still_times;
         // The definitions its caller pinned (`Self::resources`): the
         // window's, or with no window the same host run without a page.
         request.resources = (*resources).clone();
@@ -1110,6 +1113,35 @@ impl EngineJobs {
             overrides.pin(&mut session, published, look && current);
         }
         ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        published: &Arc<Published>,
+        settings: ExportSettings,
+        destination: PathBuf,
+        replace: bool,
+        look: bool,
+        preview: bool,
+        offline_as_nothing: bool,
+        studio_quality: Option<serde_json::Value>,
+        studio_render_scale: Option<f32>,
+        resources: Resources,
+    ) -> AnyResult<ExportHandle> {
+        self.start_with_still_times(
+            published,
+            settings,
+            destination,
+            replace,
+            look,
+            preview,
+            offline_as_nothing,
+            studio_quality,
+            studio_render_scale,
+            None,
+            resources,
+        )
     }
 }
 /// An agent's export as the Export sheet's options
@@ -1804,6 +1836,18 @@ fn frames_side_by_side(
     resources: &Resources,
     budget: Option<Duration>,
 ) -> AnyResult<Vec<Vec<u8>>> {
+    // For multi-frame 3D renders, reuse a single warm child process so MetalFX,
+    // Studio shaders, BLAS acceleration structures, and photon maps are built
+    // once across all requested frames instead of once per timestamp.
+    if times.len() > 1
+        && budget.is_none()
+        && pm_engine_service::draws_studio(
+            &published.snapshot.document,
+            &published.snapshot.render_comp(),
+        )
+    {
+        return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone());
+    }
     let started = Instant::now();
     let mut out = Vec::with_capacity(times.len());
     for round in times.chunks(FRAMES_AT_ONCE) {
@@ -1920,6 +1964,81 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
         .unwrap()
         .as_ref()
         .is_some_and(|all| all.contains(project))
+}
+fn frames_studio_batch(
+    jobs: &EngineJobs,
+    published: &Arc<Published>,
+    fps: f64,
+    times: &[f64],
+    size: Size,
+    capture: Capture,
+    resources: Resources,
+) -> AnyResult<Vec<Vec<u8>>> {
+    let rate = pm_time::rate_from_document(None, fps)?.rate;
+    let still_ticks: Vec<i64> = times
+        .iter()
+        .map(|&t| pm_time::ticks_from_seconds(t))
+        .collect::<std::result::Result<_, _>>()?;
+    let start = still_ticks.first().copied().unwrap_or(0);
+    let span = rate.den() as f64 / rate.num() as f64;
+    let end = pm_time::ticks_from_seconds(times.first().copied().unwrap_or(0.0) + span)?;
+    let output = tempfile::tempdir_in(jobs.cache.as_path())?;
+    let destination = output.path().join("frames");
+    let settings = ExportSettings {
+        format: ExportFormat::PngSequence { sixteen_bit: false },
+        alpha: MCP_LOOK.alpha,
+        quality: QualityTier::High,
+        size,
+        frame_rate: FrameRate::new(u32::try_from(rate.num())?, u32::try_from(rate.den())?),
+        range: TickRange {
+            start: Ticks::new(start)?,
+            end: Ticks::new(end)?,
+        },
+        audio: false,
+        audio_index_playhead: None,
+        motion_blur: MCP_LOOK.motion_blur,
+        color: OutputColor::SrgbImage,
+        precision: Precision::Float16,
+        dither: false,
+        draft_from_proxies: true,
+        delivery: Default::default(),
+    };
+    let handle = jobs.start_with_still_times(
+        published,
+        settings,
+        destination,
+        false,
+        true,
+        capture.draws_offline_cards(),
+        capture == Capture::Poster,
+        None,
+        None,
+        Some(still_ticks),
+        resources,
+    )?;
+    while matches!(
+        handle.status().state,
+        JobState::Queued | JobState::Running | JobState::WaitingForMedia
+    ) {
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let (directory, _) = finished(handle)?;
+    let mut files = std::fs::read_dir(&directory)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == "png"))
+        .collect::<Vec<_>>();
+    files.sort();
+    if files.len() != times.len() {
+        anyhow::bail!(
+            "Studio still batch produced {} frames, expected {}",
+            files.len(),
+            times.len()
+        );
+    }
+    files
+        .into_iter()
+        .map(|path| Ok(std::fs::read(path)?))
+        .collect()
 }
 fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
     let mut frames = std::fs::read_dir(directory)?

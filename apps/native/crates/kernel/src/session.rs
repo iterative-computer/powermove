@@ -537,42 +537,43 @@ impl OpenJob {
         if (pre.decision != OpenDecision::Writable || pre.settled.unsynced.is_none())
             && path.is_file()
         {
-            pre.opened = Some(project_io::open_project(&path, OpenOptions::default()));
-            if let Some(Ok(opened)) = &pre.opened {
-                let hash = opened.document.canonical_hash().unwrap_or_default();
-                if let Some(dir) = self.journal_dir {
-                    let inputs = freshness(journal_inputs(&dir));
-                    if !inputs.is_empty() {
-                        let ws = opened
-                            .file
-                            .envelope
-                            .workspace
-                            .clone()
-                            .unwrap_or(Value::Null);
-                        let result = crate::journal::recover_from(
-                            &dir,
-                            Some(&hash),
-                            Some(crate::journal::Base {
-                                document: &opened.document,
-                                history: opened.history.as_ref(),
-                                workspace: Some(&ws),
-                            }),
-                        );
-                        if let Recovery::Recovered(found)
-                        | Recovery::Copy {
-                            recovered: found, ..
-                        } = &result
-                        {
-                            // The actor uses this to verify a recovery decision.
-                            found.document.canonical_hash();
-                        }
-                        pre.recovery = Some(FileRecovery {
-                            dir,
-                            inputs,
-                            workspace: ws,
-                            result,
-                        });
+            pre.opened = Some(project_io::open_project_deferred(&path, OpenOptions::default()));
+            if let Some(Ok(opened)) = &mut pre.opened
+                && let Some(dir) = self.journal_dir
+            {
+                let inputs = freshness(journal_inputs(&dir));
+                if !inputs.is_empty() {
+                    let hash = opened.document.canonical_hash().unwrap_or_default();
+                    opened.ensure_history();
+                    let ws = opened
+                        .file
+                        .envelope
+                        .workspace
+                        .clone()
+                        .unwrap_or(Value::Null);
+                    let result = crate::journal::recover_from(
+                        &dir,
+                        Some(&hash),
+                        Some(crate::journal::Base {
+                            document: &opened.document,
+                            history: opened.history.as_ref(),
+                            workspace: Some(&ws),
+                        }),
+                    );
+                    if let Recovery::Recovered(found)
+                    | Recovery::Copy {
+                        recovered: found, ..
+                    } = &result
+                    {
+                        // The actor uses this to verify a recovery decision.
+                        found.document.canonical_hash();
                     }
+                    pre.recovery = Some(FileRecovery {
+                        dir,
+                        inputs,
+                        workspace: ws,
+                        result,
+                    });
                 }
             }
         }
@@ -2576,6 +2577,7 @@ impl Kernel {
                                 document: recovered.document,
                                 open_comp: None,
                                 history: Some(recovered.history),
+                                pending_history: None,
                             },
                             supersedes: vec![recovered.session],
                             ancestors,
@@ -2584,6 +2586,7 @@ impl Kernel {
                     OpenSource::File(mut opened) => {
                         opened.document = recovered.document;
                         opened.history = Some(recovered.history);
+                        opened.pending_history = None;
                         opened.file.envelope.workspace = Some(recovered.workspace);
                         OpenSource::RecoveredFile {
                             opened,

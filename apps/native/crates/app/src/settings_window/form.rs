@@ -1841,9 +1841,17 @@ define_class!(
             if let (Some(l), Some(ls)) = (leading.as_ref(), lead_size) {
                 let lh = ls.height.min(h);
                 let y = ((h - lh) / 2.).round();
+                // Give leading text labels the full available width before the
+                // trailing controls so AppKit never truncates due to subpixel
+                // rounding of `sizeToFit` / `fittingSize`.
+                let lw = if l.downcast_ref::<NSTextField>().is_some() {
+                    (avail - between - trail_budget).max(actual_lead_w)
+                } else {
+                    actual_lead_w
+                };
                 l.setFrame(NSRect::new(
                     NSPoint::new(inset, y),
-                    NSSize::new(actual_lead_w, lh),
+                    NSSize::new(lw, lh),
                 ));
             }
 
