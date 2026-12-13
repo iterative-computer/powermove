@@ -82,11 +82,11 @@ struct Entry {
     /// built-ins so unused transitions and historical revisions never run
     /// glslang on open.
     lazy_source: Option<(String, u32)>,
-    /// Statically proven uniform-only early-return identity guards extracted
+    /// Statically proven uniform-only early-return identity guard extracted
     /// from the top of `main()` (e.g. `if (res >= 0.999) { o = crisp; return; }`).
-    /// When any clause holds for a step's evaluated parameters, the shader is
+    /// When the entire guard holds for a step's evaluated parameters, the shader is
     /// guaranteed bit-identical to `u_tex` and the entire effect pass is skipped.
-    identity: Vec<IdentityClause>,
+    identity: Option<IdentityGuard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,10 +101,16 @@ enum CmpOp {
 #[derive(Debug, Clone)]
 struct IdentityClause {
     param: String,
-    scale: f64,
+    scale: UniformScale,
     clamp01: bool,
     op: CmpOp,
-    rhs: f64,
+    rhs: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UniformScale {
+    Multiply(f32),
+    Divide(f32),
 }
 
 impl IdentityClause {
@@ -112,7 +118,14 @@ impl IdentityClause {
         if !value.is_finite() {
             return false;
         }
-        let mut v = value * self.scale;
+        // Match uniform1f and GLSL float rounding at comparison boundaries.
+        let mut v = match self.scale {
+            UniformScale::Multiply(n) => value as f32 * n,
+            UniformScale::Divide(n) => value as f32 / n,
+        };
+        if !v.is_finite() {
+            return false;
+        }
         if self.clamp01 {
             v = v.clamp(0.0, 1.0);
         }
@@ -148,6 +161,9 @@ fn resolve_uniform_param(
     name: &str,
     params: &[pm_protocol::definitions::ParamSpec],
 ) -> Option<String> {
+    if name == "u_pass" || !is_ident(name) {
+        return None;
+    }
     let suffix = name.strip_prefix("u_")?;
     if let Some(spec) = params.iter().find(|p| p.key() == suffix) {
         return Some(spec.key().to_owned());
@@ -184,13 +200,13 @@ fn unwrap_parens(expr: &str) -> &str {
 fn parse_uniform_scale(
     expr: &str,
     params: &[pm_protocol::definitions::ParamSpec],
-) -> Option<(String, f64, bool)> {
+) -> Option<Uniform> {
     let e = unwrap_parens(expr);
     if let Some(inner) = e.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
         if parts.len() == 3
-            && parts[1].parse::<f64>().ok() == Some(0.0)
-            && parts[2].parse::<f64>().ok() == Some(1.0)
+            && parts[1].parse::<f32>().ok() == Some(0.0)
+            && parts[2].parse::<f32>().ok() == Some(1.0)
             && let Some((param, scale, _)) = parse_uniform_scale(parts[0], params)
         {
             return Some((param, scale, true));
@@ -199,29 +215,29 @@ fn parse_uniform_scale(
     }
     if let Some((lhs, rhs)) = e.split_once('/') {
         let param = resolve_uniform_param(lhs.trim(), params)?;
-        let denom: f64 = rhs.trim().parse().ok()?;
+        let denom: f32 = rhs.trim().parse().ok()?;
         if denom.is_finite() && denom != 0.0 {
-            return Some((param, 1.0 / denom, false));
+            return Some((param, UniformScale::Divide(denom), false));
         }
         return None;
     }
     if let Some((lhs, rhs)) = e.split_once('*') {
         if let Some(param) = resolve_uniform_param(lhs.trim(), params)
-            && let Ok(mult) = rhs.trim().parse::<f64>()
+            && let Ok(mult) = rhs.trim().parse::<f32>()
             && mult.is_finite()
         {
-            return Some((param, mult, false));
+            return Some((param, UniformScale::Multiply(mult), false));
         }
         if let Some(param) = resolve_uniform_param(rhs.trim(), params)
-            && let Ok(mult) = lhs.trim().parse::<f64>()
+            && let Ok(mult) = lhs.trim().parse::<f32>()
             && mult.is_finite()
         {
-            return Some((param, mult, false));
+            return Some((param, UniformScale::Multiply(mult), false));
         }
         return None;
     }
     let param = resolve_uniform_param(e, params)?;
-    Some((param, 1.0, false))
+    Some((param, UniformScale::Multiply(1.0), false))
 }
 
 fn is_direct_tex_sample(expr: &str) -> bool {
@@ -231,224 +247,155 @@ fn is_direct_tex_sample(expr: &str) -> bool {
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !s.as_bytes()[0].is_ascii_digit()
 }
 
-fn contains_ident(haystack: &str, needle: &str) -> bool {
-    haystack
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|w| w == needle)
+#[derive(Debug, Clone)]
+enum IdentityGuard {
+    Unproven,
+    Comparison(IdentityClause),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+}
+
+impl IdentityGuard {
+    fn holds(&self, params: &[plan::Param]) -> bool {
+        match self {
+            Self::Unproven => false,
+            Self::All(terms) => terms.iter().all(|t| t.holds(params)),
+            Self::Any(terms) => terms.iter().any(|t| t.holds(params)),
+            Self::Comparison(c) => params.iter().any(|p| {
+                p.key == c.param && matches!(p.value, plan::Binding::Float(v) if c.holds(v))
+            }),
+        }
+    }
+}
+
+type Uniform = (String, UniformScale, bool);
+
+fn parse_guard(
+    expr: &str,
+    params: &[pm_protocol::definitions::ParamSpec],
+    aliases: &std::collections::HashMap<&str, Option<Uniform>>,
+    remaining: usize,
+) -> Option<IdentityGuard> {
+    let remaining = remaining.checked_sub(1)?;
+    let expr = unwrap_parens(expr);
+    // Split only at the current nesting level, lowest precedence first.
+    for op in ["||", "&&"] {
+        let mut depth = 0usize;
+        let mut start = 0;
+        let mut terms = Vec::new();
+        for (i, c) in expr.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                _ if i >= start && depth == 0 && expr[i..].starts_with(op) => {
+                    terms.push(parse_guard(&expr[start..i], params, aliases, remaining)?);
+                    start = i + op.len();
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        if start != 0 {
+            terms.push(parse_guard(&expr[start..], params, aliases, remaining)?);
+            return Some(if op == "||" {
+                IdentityGuard::Any(terms)
+            } else {
+                IdentityGuard::All(terms)
+            });
+        }
+    }
+
+    let (lhs, op, rhs) = [
+        (">=", CmpOp::Ge),
+        ("<=", CmpOp::Le),
+        ("==", CmpOp::Eq),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+    ]
+    .into_iter()
+    .find_map(|(sym, op)| expr.split_once(sym).map(|(l, r)| (l.trim(), op, r.trim())))?;
+    let rhs = rhs.parse::<f32>().ok().filter(|n| n.is_finite())?;
+    let (param, scale, clamp01) = match aliases.get(lhs) {
+        // Literal-only terms are safe to ignore as proofs in a disjunction.
+        Some(None) => return Some(IdentityGuard::Unproven),
+        Some(Some(binding)) => binding.clone(),
+        None => parse_uniform_scale(lhs, params)?,
+    };
+    Some(IdentityGuard::Comparison(IdentityClause {
+        param,
+        scale,
+        clamp01,
+        op,
+        rhs,
+    }))
 }
 
 fn parse_identity_clauses(
     source: &str,
     params: &[pm_protocol::definitions::ParamSpec],
-) -> Vec<IdentityClause> {
+) -> Option<IdentityGuard> {
     let code = strip_glsl_comments(source);
-    let Some(main_pos) = code.find("void main") else {
-        return Vec::new();
-    };
-    let rest = &code[main_pos..];
-    let Some(open) = rest.find('{') else {
-        return Vec::new();
-    };
-    let body = &rest[open + 1..];
-    let mut clauses = Vec::new();
-    let mut tex_vars = std::collections::HashSet::<String>::new();
-    let mut float_vars = std::collections::HashMap::<String, (String, f64, bool)>::new();
-
-    // Scan top-level statements inside `main()`.
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b'}' {
-            break;
-        }
-        // Check for top-level `if (...) { ... }`.
-        if body[i..].starts_with("if")
-            && body.as_bytes().get(i + 2).is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+    if code.lines().any(|line| {
+        line.trim_start().starts_with('#') && !line.trim_start().starts_with("#version ")
+    }) {
+        return None;
+    }
+    let (_, main) = code.split_once("void main")?;
+    let (signature, body) = main.split_once('{')?;
+    if signature.trim() != "()" {
+        return None;
+    }
+    let (prefix, block) = body.split_once('{')?;
+    let mut statements = prefix.split(';');
+    let guard = statements.next_back()?.trim().strip_prefix("if")?.trim();
+    let condition = guard.strip_prefix('(')?.strip_suffix(')')?;
+    let mut samples = std::collections::HashSet::new();
+    let mut aliases = std::collections::HashMap::new();
+    // Only immutable declarations before the first guard. Reject assignments,
+    // swizzles, calls with out parameters and any other unknown side effects.
+    for stmt in statements {
+        let (decl, rhs) = stmt.split_once('=')?;
+        let mut words = decl.split_whitespace();
+        let ty = words.next()?;
+        let name = words.next()?;
+        if !is_ident(name)
+            || words.next().is_some()
+            || name.starts_with("u_")
+            || matches!(name, "v_st" | "o")
         {
-            let after_if = body[i + 2..].trim_start();
-            let Some(cond_start_rel) = after_if.find('(') else {
-                break;
-            };
-            if cond_start_rel != 0 {
-                break;
-            }
-            let cond_offset = body.len() - after_if.len() + 1;
-            let mut depth = 1i32;
-            let mut j = cond_offset;
-            while j < bytes.len() && depth > 0 {
-                match bytes[j] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth != 0 {
-                break;
-            }
-            let cond = &body[cond_offset..j - 1];
-            if contains_ident(cond, "u_pass") {
-                break;
-            }
-            let after_cond = &body[j..];
-            let trimmed = after_cond.trim_start();
-            let body_offset = body.len() - trimmed.len();
-            if trimmed.starts_with('{') {
-                let mut bdepth = 1i32;
-                let mut k = body_offset + 1;
-                while k < bytes.len() && bdepth > 0 {
-                    match bytes[k] {
-                        b'{' => bdepth += 1,
-                        b'}' => bdepth -= 1,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if bdepth != 0 {
-                    break;
-                }
-                let block = &body[body_offset + 1..k - 1];
-                let stmts: Vec<&str> = block
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let is_identity_return = stmts.len() == 2
-                    && stmts[1] == "return"
-                    && stmts[0].strip_prefix('o').is_some_and(|r| {
-                        r.trim_start().strip_prefix('=').is_some_and(|rhs| {
-                            let rhs = rhs.trim();
-                            is_direct_tex_sample(rhs) || tex_vars.contains(rhs)
-                        })
-                    });
-                if is_identity_return {
-                    for branch in cond.split("||") {
-                        let branch = branch.trim();
-                        if branch.contains("&&") {
-                            continue;
-                        }
-                        let ops = [
-                            (">=", CmpOp::Ge),
-                            ("<=", CmpOp::Le),
-                            ("==", CmpOp::Eq),
-                            (">", CmpOp::Gt),
-                            ("<", CmpOp::Lt),
-                        ];
-                        for (sym, op) in ops {
-                            if let Some((lhs, rhs)) = branch.split_once(sym) {
-                                let lhs = lhs.trim().trim_start_matches('(').trim_end_matches(')').trim();
-                                let rhs = rhs.trim().trim_start_matches('(').trim_end_matches(')').trim();
-                                let Ok(num) = rhs.parse::<f64>() else {
-                                    break;
-                                };
-                                if !num.is_finite() {
-                                    break;
-                                }
-                                if let Some((param, scale, clamp01)) = float_vars.get(lhs) {
-                                    clauses.push(IdentityClause {
-                                        param: param.clone(),
-                                        scale: *scale,
-                                        clamp01: *clamp01,
-                                        op,
-                                        rhs: num,
-                                    });
-                                } else if let Some((param, scale, clamp01)) =
-                                    parse_uniform_scale(lhs, params)
-                                {
-                                    clauses.push(IdentityClause {
-                                        param,
-                                        scale,
-                                        clamp01,
-                                        op,
-                                        rhs: num,
-                                    });
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    i = k;
-                    continue;
-                }
-                // Non-identity `if` block: stop scanning safely.
-                break;
-            }
-            break;
+            return None;
         }
-        // Stop at loops or control flow.
-        if (body[i..].starts_with("for") || body[i..].starts_with("while"))
-            && body.as_bytes().get(i + 3).is_some_and(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b'l')
-        {
-            break;
-        }
-        // Scan one semicolon-terminated statement.
-        let start = i;
-        let mut pdepth = 0i32;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => pdepth += 1,
-                b')' => pdepth -= 1,
-                b';' if pdepth == 0 => break,
-                b'{' | b'}' => {
-                    i = bytes.len();
-                    break;
-                }
-                _ => {}
+        match ty {
+            "vec4" if is_direct_tex_sample(rhs) => {
+                samples.insert(name);
             }
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b';' {
-            break;
-        }
-        let stmt = body[start..i].trim();
-        i += 1;
-        if contains_ident(stmt, "u_pass") || contains_ident(stmt, "discard") {
-            break;
-        }
-        // Stop if `o` is assigned before any guard.
-        if stmt
-            .strip_prefix('o')
-            .is_some_and(|r| r.trim_start().starts_with('='))
-        {
-            break;
-        }
-        if let Some(decl) = stmt.strip_prefix("vec4").filter(|r| r.starts_with(char::is_whitespace))
-            && let Some((lhs, rhs)) = decl.split_once('=')
-        {
-            let name = lhs.trim();
-            if is_ident(name) && is_direct_tex_sample(rhs) {
-                tex_vars.insert(name.to_owned());
-            } else if is_ident(name) {
-                tex_vars.remove(name);
-            }
-        } else if let Some(decl) = stmt.strip_prefix("float").filter(|r| r.starts_with(char::is_whitespace))
-            && let Some((lhs, rhs)) = decl.split_once('=')
-        {
-            let name = lhs.trim();
-            if is_ident(name) {
-                if let Some(parsed) = parse_uniform_scale(rhs, params) {
-                    float_vars.insert(name.to_owned(), parsed);
+            "float" => {
+                let binding = if rhs.trim().parse::<f32>().is_ok_and(f32::is_finite) {
+                    None
                 } else {
-                    float_vars.remove(name);
-                }
+                    Some(parse_uniform_scale(rhs, params)?)
+                };
+                aliases.insert(name, binding);
             }
-        } else if let Some((lhs, _)) = stmt.split_once('=') {
-            let name = lhs.trim();
-            if is_ident(name) {
-                tex_vars.remove(name);
-                float_vars.remove(name);
-            }
+            _ => return None,
         }
     }
-    clauses
+    let (block, _) = block.split_once('}')?;
+    let (assignment, ret) = block.split_once(';')?;
+    let (output, rhs) = assignment.split_once('=')?;
+    if ret.trim() != "return;"
+        || output.trim() != "o"
+        || !(is_direct_tex_sample(rhs) || samples.contains(rhs.trim()))
+    {
+        return None;
+    }
+    parse_guard(condition, params, &aliases, 32)
 }
 
 fn is_trusted_builtin_glsl(source: &str, line_offset: u32) -> bool {
@@ -568,6 +515,48 @@ mod physical_tests {
     }
 
     #[test]
+    fn identity_requires_a_uniform_guard_and_an_untouched_sample() {
+        use super::plan::{Binding, Param};
+        let parse = |body: &str| {
+            super::parse_identity_clauses(
+                &format!("void main() {{ {body} o = vec4(0.); }}"),
+                &[pm_protocol::definitions::ParamSpec::Number {
+                    key: "resolve".into(),
+                    default: 0.,
+                    min: None,
+                    max: None,
+                }],
+            )
+        };
+        for body in [
+            "if ((u_resolve < 1. || u_resolve >= 99.) && v_st.x < 0.5) { o = texture(u_tex,v_st); return; }",
+            "if (u_resolve < 1. || texture(u_tex,v_st).r > 0.) { o = texture(u_tex,v_st); return; }",
+            "vec4 c = texture(u_tex,v_st); c.rgb *= 0.5; if (u_resolve < 1.) { o = c; return; }",
+            "vec4 c = texture(u_tex,v_st); mutate(c); if (u_resolve < 1.) { o = c; return; }",
+            "float r = u_resolve; r++; if (r < 1.) { o = texture(u_tex,v_st); return; }",
+        ] {
+            assert!(parse(body).is_none(), "{body}");
+        }
+        let threshold = parse("if (u_resolve < 1.) { o = texture(u_tex,v_st); return; }").unwrap();
+        assert!(!threshold.holds(&[Param {
+            key: "resolve".into(),
+            color: false,
+            value: Binding::Float(1. - f64::EPSILON),
+        }]));
+        let guard = parse("vec4 c = texture(u_tex,v_st); if ((u_resolve < 1. || u_resolve >= 99.) && u_resolve > 0.) { o = c; return; }").unwrap();
+        for (value, expected) in [(0., false), (0.5, true), (50., false), (100., true)] {
+            assert_eq!(
+                guard.holds(&[Param {
+                    key: "resolve".into(),
+                    color: false,
+                    value: Binding::Float(value),
+                }]),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn identity_clauses_detected_for_dot_matrix_blur_and_progressive_blur() {
         use pm_protocol::definitions::ParamSpec;
         let num = |key: &str| ParamSpec::Number {
@@ -585,10 +574,12 @@ mod physical_tests {
              }",
             &[num("pitch"), num("resolve")],
         );
-        assert_eq!(dm.len(), 1);
-        assert_eq!(dm[0].param, "resolve");
-        assert!(dm[0].holds(100.0));
-        assert!(!dm[0].holds(50.0));
+        let super::IdentityGuard::Comparison(dm) = dm.unwrap() else {
+            panic!("expected one uniform comparison");
+        };
+        assert_eq!(dm.param, "resolve");
+        assert!(dm.holds(100.0));
+        assert!(!dm.holds(50.0));
 
         let blur = super::parse_identity_clauses(
             "void main() {\n\
@@ -599,10 +590,12 @@ mod physical_tests {
              }",
             &[num("amount")],
         );
-        assert_eq!(blur.len(), 1);
-        assert_eq!(blur[0].param, "amount");
-        assert!(blur[0].holds(0.0));
-        assert!(!blur[0].holds(4.0));
+        let super::IdentityGuard::Comparison(blur) = blur.unwrap() else {
+            panic!("expected one uniform comparison");
+        };
+        assert_eq!(blur.param, "amount");
+        assert!(blur.holds(0.0));
+        assert!(!blur.holds(4.0));
 
         let pb = super::parse_identity_clauses(
             "void main() {\n\
@@ -613,10 +606,19 @@ mod physical_tests {
              }",
             &[num("radius"), num("mix")],
         );
-        assert_eq!(pb.len(), 1);
-        assert_eq!(pb[0].param, "mix");
-        assert!(pb[0].holds(0.0));
-        assert!(!pb[0].holds(50.0));
+        let super::IdentityGuard::Any(terms) = pb.unwrap() else {
+            panic!("expected disjunction");
+        };
+        let [
+            super::IdentityGuard::Unproven,
+            super::IdentityGuard::Comparison(pb),
+        ] = terms.as_slice()
+        else {
+            panic!("expected one provable mix comparison");
+        };
+        assert_eq!(pb.param, "mix");
+        assert!(pb.holds(0.0));
+        assert!(!pb.holds(50.0));
     }
 }
 
@@ -1046,7 +1048,7 @@ impl Effects {
                         identity: if snapshot.kind == DefinitionKind::Effect {
                             parse_identity_clauses(&glsl.source, &snapshot.params)
                         } else {
-                            Vec::new()
+                            None
                         },
                     },
                 );
@@ -1116,7 +1118,7 @@ impl Effects {
                     identity: if snapshot.kind == DefinitionKind::Effect {
                         parse_identity_clauses(&glsl.source, &snapshot.params)
                     } else {
-                        Vec::new()
+                        None
                     },
                 },
             );
@@ -1168,7 +1170,7 @@ impl Effects {
                 identity: if snapshot.kind == DefinitionKind::Effect {
                     parse_identity_clauses(&glsl.source, &snapshot.params)
                 } else {
-                    Vec::new()
+                    None
                 },
             },
         );
@@ -1203,21 +1205,17 @@ impl Effects {
         {
             return false;
         }
-        let Some(entry) = self
-            .entries
-            .get(&(DefinitionKind::Effect, DefinitionId::from(step.definition.as_str())))
-        else {
+        let Some(entry) = self.entries.get(&(
+            DefinitionKind::Effect,
+            DefinitionId::from(step.definition.as_str()),
+        )) else {
             return false;
         };
-        if !matches!(entry.status, Status::Ready) || entry.identity.is_empty() {
-            return false;
-        }
-        entry.identity.iter().any(|clause| {
-            step.params.iter().any(|p| {
-                p.key == clause.param
-                    && matches!(p.value, plan::Binding::Float(v) if clause.holds(v))
-            })
-        })
+        matches!(entry.status, Status::Ready)
+            && entry
+                .identity
+                .as_ref()
+                .is_some_and(|guard| guard.holds(&step.params))
     }
 
     /// Every definition-scoped failure (refused and fallback programs).
