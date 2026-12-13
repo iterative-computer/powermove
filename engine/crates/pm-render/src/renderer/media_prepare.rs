@@ -186,7 +186,7 @@ pub(super) fn planned_videos(plan: &CompPlan) -> Vec<crate::media::PlannedVideoD
 /// thousands of layers linearly into the 2 ms deadline.
 #[derive(Default)]
 pub(crate) struct UpcomingCache {
-    doc_key: (usize, u64),
+    edition: u64,
     comps: std::collections::HashMap<String, CompUpcoming>,
 }
 
@@ -201,16 +201,19 @@ struct CompUpcoming {
 
 impl UpcomingCache {
     pub(crate) fn clear(&mut self) {
-        self.doc_key = (0, 0);
+        self.edition = 0;
         self.comps.clear();
     }
 
-    fn comp_index(&mut self, comp: &Comp<'_>) -> &CompUpcoming {
-        let key = (std::ptr::from_ref(comp.root()) as usize, comp.revision());
-        if self.doc_key != key {
-            self.doc_key = key;
+    fn for_document(&mut self, document: &Document) -> &mut Self {
+        if self.edition != document.edition() {
+            self.edition = document.edition();
             self.comps.clear();
         }
+        self
+    }
+
+    fn comp_index(&mut self, comp: &Comp<'_>) -> &CompUpcoming {
         let id = comp.id().to_string_lossy();
         self.comps
             .entry(id)
@@ -676,7 +679,7 @@ impl Renderer {
             scale,
             0,
             deadline,
-            Some(&mut self.upcoming),
+            Some(self.upcoming.for_document(document)),
             &mut |comp, layer, kind, seconds, scale| {
                 use pm_eval::node::{is_str, member, string};
                 if std::time::Instant::now() >= deadline {
@@ -768,6 +771,19 @@ impl Renderer {
 mod upcoming_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lookahead_tracks_replacement_at_the_same_address() {
+        let mut cache = UpcomingCache::default();
+        let mut doc;
+        for count in [0, 1] {
+            let layer = json!({"type":"image","from":0,"dur":1});
+            let root = json!({"id":"root", "layers":vec![layer; count]});
+            doc = Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1);
+            let comp = Comp::resolve(&doc, "root").unwrap();
+            assert_eq!(cache.for_document(&doc).comp_index(&comp).timed.len(), count);
+        }
+    }
 
     #[test]
     fn shader_lookahead_follows_the_active_precomps_source_time() {

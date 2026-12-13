@@ -296,12 +296,21 @@ fn shader_code_cache() -> &'static Mutex<(u64, HashMap<(String, bool), CachedSha
     CACHE.get_or_init(|| Mutex::new((0, HashMap::new())))
 }
 
+#[test]
+fn shader_presence_tracks_replacement_at_the_same_address() {
+    let mut doc = pm_model::Document::new(Some(pm_model::json::parse(r#"{"layers":[]}"#).unwrap()), 1);
+    assert!(!document_has_shader_layers(&doc));
+    let root = pm_model::json::parse(r#"{"layers":[{"type":"shader"}]}"#).unwrap();
+    doc = pm_model::Document::new(Some(root), 1);
+    assert!(document_has_shader_layers(&doc));
+}
+
 fn document_has_shader_layers(document: &pm_model::Document) -> bool {
     let Some(root) = document.root() else {
         return false;
     };
-    let key = (std::ptr::from_ref(root) as usize, root.rev());
-    static CACHE: OnceLock<Mutex<Vec<((usize, u64), bool)>>> = OnceLock::new();
+    let key = document.edition();
+    static CACHE: OnceLock<Mutex<Vec<(u64, bool)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock()
         && let Some((_, has)) = guard.iter().find(|(k, _)| *k == key)
