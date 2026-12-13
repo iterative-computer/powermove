@@ -11765,7 +11765,7 @@ type WavePaths = Rc<Vec<(Option<Path<Pixels>>, Option<Path<Pixels>>)>>;
 
 /// What the waveform paths may keep: their vertex buffers and peaks, well
 /// under PM-604's footprint (a wide stereo strip's meshes are 6-12 MiB).
-const WAVE_CACHE_BYTES: usize = 4 << 20;
+const WAVE_CACHE_BYTES: usize = 16 << 20;
 
 struct WaveEntry {
     peak: Box<str>,
