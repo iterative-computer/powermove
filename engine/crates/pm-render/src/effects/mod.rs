@@ -157,24 +157,22 @@ fn strip_glsl_comments(source: &str) -> String {
     code
 }
 
-fn resolve_uniform_param(
-    name: &str,
-    params: &[pm_protocol::definitions::ParamSpec],
-) -> Option<String> {
+fn param_uniform(key: &str, index: usize, color: bool, active: impl FnOnce(&str) -> bool) -> String {
+    let named = format!("u_{key}");
+    if active(&named) {
+        named
+    } else {
+        format!("{}{index}", if color { "u_c" } else { "u_p" })
+    }
+}
+
+type UniformParams<'a> = std::collections::HashMap<String, Option<&'a str>>;
+
+fn resolve_uniform_param(name: &str, params: &UniformParams<'_>) -> Option<String> {
     if name == "u_pass" || !is_ident(name) {
         return None;
     }
-    let suffix = name.strip_prefix("u_")?;
-    if let Some(spec) = params.iter().find(|p| p.key() == suffix) {
-        return Some(spec.key().to_owned());
-    }
-    if let Some(digits) = suffix.strip_prefix('p')
-        && let Ok(index) = digits.parse::<usize>()
-        && let Some(spec) = params.get(index)
-    {
-        return Some(spec.key().to_owned());
-    }
-    None
+    Some(params.get(name)?.as_ref()?.to_string())
 }
 
 /// Strip only a pair enclosing the entire expression, preserving call arguments.
@@ -199,7 +197,7 @@ fn unwrap_parens(expr: &str) -> &str {
 
 fn parse_uniform_scale(
     expr: &str,
-    params: &[pm_protocol::definitions::ParamSpec],
+    params: &UniformParams<'_>,
 ) -> Option<Uniform> {
     let e = unwrap_parens(expr);
     if let Some(inner) = e.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
@@ -276,7 +274,7 @@ type Uniform = (String, UniformScale, bool);
 
 fn parse_guard(
     expr: &str,
-    params: &[pm_protocol::definitions::ParamSpec],
+    params: &UniformParams<'_>,
     aliases: &std::collections::HashMap<&str, Option<Uniform>>,
     remaining: usize,
 ) -> Option<IdentityGuard> {
@@ -347,6 +345,22 @@ fn parse_identity_clauses(
         return None;
     }
     let (_, main) = code.split_once("void main")?;
+    // A named uniform used by the guard is active. If it occurs anywhere
+    // else, conservatively decline to prove a guard through its fallback.
+    let identifiers: std::collections::HashSet<_> = code
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let mut bindings = UniformParams::new();
+    for (index, spec) in params.iter().enumerate() {
+        use pm_protocol::definitions::ParamSpec;
+        if matches!(spec, ParamSpec::GradientStops { .. }) {
+            continue;
+        }
+        let color = matches!(spec, ParamSpec::Color { .. });
+        let name = param_uniform(spec.key(), index, color, |n| identifiers.contains(n));
+        bindings.entry(name).and_modify(|p| *p = None).or_insert(Some(spec.key()));
+    }
+    let params = &bindings;
     let (signature, body) = main.split_once('{')?;
     if signature.trim() != "()" {
         return None;
@@ -522,6 +536,14 @@ mod physical_tests {
             max: 100.,
             step: None,
         }
+    }
+
+    #[test]
+    fn identity_rejects_unbound_positional_alias() {
+        let source = "uniform float u_amount, u_p0;
+            void main() { if (u_p0 > .25) { o = texture(u_tex,v_st); return; }
+            o = vec4(u_amount); }";
+        assert!(super::parse_identity_clauses(source, &[num("amount")]).is_none());
     }
 
     #[test]

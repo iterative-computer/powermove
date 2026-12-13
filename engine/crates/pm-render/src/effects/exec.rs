@@ -163,14 +163,10 @@ pub(crate) fn stop_calls(key:&str, stops:&super::plan::StopBindings)->Vec<(Strin
 fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
         if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
-        let named = format!("u_{}", p.key);
-        let name = if active(program.fragment_block.as_ref(), &named)
-            || active(program.vertex_block.as_ref(), &named)
-        {
-            named
-        } else {
-            format!("{}{index}", if p.color { "u_c" } else { "u_p" })
-        };
+        let name = super::param_uniform(&p.key, index, p.color, |named| {
+            active(program.fragment_block.as_ref(), named)
+                || active(program.vertex_block.as_ref(), named)
+        });
         let call = match p.value {
             Binding::Stops(_) => unreachable!("stop collections bind named uniforms above"),
             Binding::Float(v) => f(&[v]),
