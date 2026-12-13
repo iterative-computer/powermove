@@ -162,6 +162,9 @@ jobs:
     timeout-minutes: 90
     # Only manual, non-dry runs reach this environment.
     environment: release
+    outputs:
+      # Prepared archives already went through symbol upload during preparation.
+      source_kind: ${{ steps.source.outputs.kind }}
     permissions:
       actions: read
       contents: write
@@ -310,3 +313,36 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/sparkle.key"
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+  symbols:
+    needs: release
+    if: ${{ always() && needs.release.result == 'success' && needs.release.outputs.source_kind != 'prepared' }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The validated signed app may come from an earlier dry run.
+      - uses: actions/download-artifact@v4
+        with:
+          name: symbols-${{ inputs.version }}
+          path: ${{ runner.temp }}/symbols
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id || github.run_id }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install PostHog CLI
+        run: npm install --prefix "$RUNNER_TEMP/posthog" --no-audit --no-fund @posthog/cli@0.20.2
+      - name: Upload crash symbols to PostHog
+        env:
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_CLI_API_KEY }}
+        run: |
+          export PATH="$RUNNER_TEMP/posthog/node_modules/.bin:$PATH"
+          python3 apps/native/packaging/package.py upload-symbols \
+            --directory "$RUNNER_TEMP/symbols" --version "$PM_RELEASE_VERSION"

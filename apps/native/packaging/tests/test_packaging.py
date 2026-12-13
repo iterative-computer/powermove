@@ -640,6 +640,23 @@ releaseDate: '2026-11-27T09:30:00.000Z'
                 b"packed dwarf",
             )
 
+    def test_upload_uses_saved_symbols_and_environment_credentials(self):
+        calls = []
+        folder = self.root / "symbols"
+        (folder / "powermove-native.dSYM").mkdir(parents=True)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "POSTHOG_CLI_API_KEY"):
+                package.upload_symbols(folder, "2.1.2", "2.1.2", run=calls.append)
+            os.environ["POSTHOG_CLI_API_KEY"] = "synthetic"
+            package.upload_symbols(folder, "2.1.2", "2.1.2", run=calls.append)
+            self.assertEqual(os.environ["POSTHOG_CLI_PROJECT_ID"], package.POSTHOG_PROJECT)
+            self.assertEqual(os.environ["POSTHOG_CLI_HOST"], package.POSTHOG_APP_HOST)
+        self.assertEqual(calls, [[
+            "posthog-cli", "dsym", "upload", "--directory", folder,
+            "--main-dsym", "powermove-native.dSYM", "--release-name", "powermove",
+            "--release-version", "2.1.2", "--build", "2.1.2", "--skip-on-conflict",
+        ]])
+
     def test_symbols_refuses_a_dsym_without_rust_line_tables(self):
         binary = self.root / "powermove-native"
         binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")

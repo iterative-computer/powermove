@@ -51,6 +51,10 @@ fn is_in_app_symbol(name: &str) -> bool {
         "backtrace::",
         "__rust",
         "pm_telemetry::",
+        // C++ statically linked into our executable (V8).
+        "_ZN",
+        "__ZN",
+        "v8::",
     ]
     .iter()
     .any(|p| name.starts_with(p))
@@ -79,9 +83,11 @@ pub fn hang_trace(
             Some(image) => {
                 saw_ours = true;
                 let function = f.function.as_deref().and_then(symbol);
-                let in_app = function.as_deref().is_none_or(is_in_app_symbol);
-                let label = function
-                    .unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
+                // Keep an offset in the stack, but prefer a named app caller
+                // for grouping when the innermost frame has no usable name.
+                let in_app = function.as_deref().is_some_and(is_in_app_symbol);
+                let label =
+                    function.unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
                 if any_app_location.is_none() {
                     any_app_location = Some(label.clone());
                 }
@@ -194,7 +200,10 @@ pub fn valid_uuid(uuid: &str) -> bool {
 /// most 200 characters of the characters Rust and C symbols use.
 fn symbol(name: &str) -> Option<String> {
     let name = normalize(name);
+    // A binary stripped of its names answers every address with its header's
+    // symbol: that names nothing, so the offset is sent instead.
     let ok = !name.is_empty()
+        && !name.ends_with("_mh_execute_header")
         && name.len() <= 200
         && name
             .chars()
@@ -204,11 +213,17 @@ fn symbol(name: &str) -> Option<String> {
 
 /// Our executable in this process.
 pub fn main_image() -> Option<Image> {
-    use findshlibs::{IterationControl, SharedLibrary, SharedLibraryId, TargetSharedLibrary};
-    let exe = std::env::current_exe().ok()?;
+    use findshlibs::{
+        Avma, IterationControl, Segment, SharedLibrary, SharedLibraryId, TargetSharedLibrary,
+    };
+    // Telemetry is linked into the executable. Locate its code directly:
+    // dyld and current_exe can spell a symlinked launch path differently.
+    let here = Avma(main_image as *const () as usize);
     let mut found = None;
     TargetSharedLibrary::each(|lib| {
-        if std::path::Path::new(lib.name()) == exe.as_path()
+        if lib
+            .segments()
+            .any(|s| s.is_code() && s.contains_avma(lib, here))
             && let Some(SharedLibraryId::Uuid(bytes)) = lib.id()
         {
             found = Some(Image {
@@ -504,12 +519,49 @@ mod tests {
     }
 
     #[test]
+    fn a_header_symbol_is_not_a_function_name() {
+        let img = main();
+        let frames = [Frame {
+            addr: 0x1_0000_1a40,
+            function: Some("__mh_execute_header".into()),
+        }];
+        let (location, _, _) = hang_trace(&frames, Some(&img));
+        assert_eq!(location.as_deref(), Some("powermove+0x1a40"));
+        let props = properties(
+            Kind {
+                exception_type: "Panic",
+                value: "panic".into(),
+                mechanism: "panic",
+            },
+            &frames,
+            Some(&img),
+        );
+        let frame = &props["$exception_list"][0]["stacktrace"]["frames"][0];
+        assert!(frame.get("function").is_none());
+        assert_eq!(frame["client_resolved"], false);
+        let mixed = [
+            frames[0].clone(),
+            Frame {
+                addr: img.base + 0x2000,
+                function: Some("v8::Isolate::Enter".into()),
+            },
+            Frame {
+                addr: img.base + 0x3000,
+                function: Some("powermove_native::session::open".into()),
+            },
+        ];
+        let (location, stack, _) = hang_trace(&mixed, Some(&img));
+        assert_eq!(location.as_deref(), Some("powermove_native::session::open"));
+        assert_eq!(stack.unwrap()[0], "powermove+0x1a40");
+    }
+
+    #[test]
     fn our_image_is_found_and_resolves_its_own_frames() {
         let image = main_image().unwrap();
         assert!(valid_uuid(&image.uuid));
         let here = our_image_is_found_and_resolves_its_own_frames as *const () as u64;
         let frames = resolve(&[here + 4, 0x10], Some(&image));
-        assert!(frames[0].function.is_some());
+        assert!(frames[0].function.as_deref().and_then(symbol).is_some());
         assert!(frames[1].function.is_none());
     }
 }

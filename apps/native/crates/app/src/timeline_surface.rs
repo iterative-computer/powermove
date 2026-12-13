@@ -1301,15 +1301,20 @@ impl TimelineSurface {
             && self.model.selection.layers().len() == 1
             && self.model.selection.layers().first() == Some(&layer)
         {
-            self.delegate.run(
-                "removeTransition",
-                vec![
-                    serde_json::json!("crossfade"),
-                    serde_json::json!(layer),
-                    serde_json::json!(edge),
-                ],
-                cx,
-            );
+            // Delete comes from inside the editor's command handler. The
+            // delegate reads that same editor to dispatch removeTransition.
+            let delegate = self.delegate.clone();
+            cx.defer(move |cx| {
+                delegate.run(
+                    "removeTransition",
+                    vec![
+                        serde_json::json!("crossfade"),
+                        serde_json::json!(layer),
+                        serde_json::json!(edge),
+                    ],
+                    cx,
+                );
+            });
             return;
         }
         // The time scale is this surface's own view, not the model's: the
@@ -1426,7 +1431,7 @@ impl TimelineSurface {
     }
     /// Escape leaves any non-Selection edit tool, even when no pointer gesture is active.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        let cancelled = self.cancel_pointer_gesture(cx);
+        let cancelled = self.cancel_gesture(true, cx);
         self.suppress_left_up |= cancelled;
         if self.tool.get() == EditTool::Selection {
             return cancelled;
@@ -1447,6 +1452,13 @@ impl TimelineSurface {
     }
 
     fn cancel_pointer_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_gesture(false, cx)
+    }
+
+    // Escape runs inside the editor update. Finish the local gesture now, but
+    // let that update return before calling back into the editor. For pointer
+    // input, finish synchronously before a replacement gesture can start.
+    fn cancel_gesture(&mut self, from_editor: bool, cx: &mut Context<Self>) -> bool {
         self.pointer_timeout = None;
         self.row_scroll = None;
         self.track_pill = None;
@@ -1487,7 +1499,12 @@ impl TimelineSurface {
                     self.frame = None;
                 }
                 if self.viewer_previewing {
-                    self.delegate.timing_preview(None, cx);
+                    if from_editor {
+                        let delegate = self.delegate.clone();
+                        cx.defer(move |cx| delegate.timing_preview(None, cx));
+                    } else {
+                        self.delegate.timing_preview(None, cx);
+                    }
                     self.viewer_previewing = false;
                     if let Some((scene, index)) = drag_scene
                         && Arc::ptr_eq(&index, &self.model.index)
@@ -1525,10 +1542,19 @@ impl TimelineSurface {
                 self.queue.push_back(Job::SwitchFinish(false));
             }
             Gesture::Scrub { before, sought, .. } => {
-                if before != sought && self.current_composition(&self.model) {
-                    self.delegate.seek(before, cx);
+                let restore = before != sought && self.current_composition(&self.model);
+                let delegate = self.delegate.clone();
+                let finish = move |cx: &mut App| {
+                    if restore {
+                        delegate.seek(before, cx);
+                    }
+                    delegate.scrubbing(false, cx);
+                };
+                if from_editor {
+                    cx.defer(finish);
+                } else {
+                    finish(cx);
                 }
-                self.delegate.scrubbing(false, cx);
             }
             _ => {}
         }

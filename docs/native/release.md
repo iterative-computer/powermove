@@ -58,7 +58,9 @@ lane and profile launches never use the public feed (`crates/app/src/updates.rs`
    `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` (the App Store Connect key
    V1 uses) and `SPARKLE_ED_PRIVATE_KEY`.
 3. **Repository secrets** (V1's, reused as they are): `APPLE_CERTIFICATE_P12` (base64 of the
-   Developer ID Application .p12) and `APPLE_CERTIFICATE_PASSWORD`.
+   Developer ID Application .p12) and `APPLE_CERTIFICATE_PASSWORD`. For crash symbols, set
+   `POSTHOG_CLI_API_KEY`, a PostHog personal API key that may write error tracking
+   symbols (see [Crash symbols](#crash-symbols)).
 4. Actions enabled for the repository.
 
 ## Cutting a release
@@ -104,6 +106,36 @@ A changed commit needs a new build. A signed app is retained for 14 days.
   Rust compilation keeps the distribution profile and packed crash symbols.
   Look at the cache steps and sccache statistics to distinguish a warm build
   from a full compile. Signing credentials stay out of these caches.
+
+## Crash symbols
+
+The build job saves `powermove-native.dSYM` as the `symbols-<version>` artifact for
+90 days. After preparation or direct publication, **Upload crash symbols to PostHog**
+sends it to the Powermove project using `POSTHOG_CLI_API_KEY`. Reusing a signed
+dry run takes symbols from that run. Publishing an already prepared archive skips
+the duplicate upload. A missing key or failed upload leaves the release intact.
+
+To retry, set `POSTHOG_CLI_API_KEY` in the environment and use the artifact from
+the exact build. For example, set `RUN_ID` and `VERSION` to the build run ID and
+version number, then run the following from the repository root.
+
+```sh
+gh run download "$RUN_ID" -n "symbols-$VERSION" -D symbols
+dwarfdump --uuid symbols/powermove-native.dSYM
+npm exec --package=@posthog/cli@0.20.2 -- python3 apps/native/packaging/package.py upload-symbols \
+  --directory symbols --version "$VERSION"
+```
+
+The UUID must match the event's `debug_id`. A rebuild of the same version may
+have a different UUID. PostHog uses these symbols for native `$exception` frames.
+For `hang` events the app resolves function names locally. To look up a fallback
+offset such as `powermove+0x1a40`, use the matching arm64 dSYM.
+
+```sh
+offset=0x1a40
+atos -arch arm64 -o symbols/powermove-native.dSYM/Contents/Resources/DWARF/powermove-native \
+  -l 0x100000000 "$(printf '0x%x' $((0x100000000 + offset)))"
+```
 
 ## Cautions
 

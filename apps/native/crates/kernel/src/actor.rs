@@ -164,6 +164,7 @@ impl<T> Pending<T> {
 
     /// Blocks until the answer arrives (`None`: the kernel stopped). Worker
     /// threads and tests only.
+    #[track_caller]
     pub fn wait(self) -> Option<T> {
         assert_not_main_thread();
         let mut slot = self.inner.slot.lock().expect("oneshot");
@@ -201,7 +202,9 @@ unsafe extern "C" {
 }
 
 /// Kernel waits are asynchronous in every host (§3.2): a blocking wait on
-/// the main thread is a bug, caught here.
+/// the main thread is a bug, caught here. `track_caller` all the way up, so
+/// a report names the code that blocked and not this assertion.
+#[track_caller]
 fn assert_not_main_thread() {
     #[cfg(target_os = "macos")]
     {
@@ -979,6 +982,7 @@ impl KernelHandle {
     }
 
     /// Worker threads and tests only (panics on the main thread).
+    #[track_caller]
     pub fn call_blocking(&self, project: &str, request: Request) -> Result<Ack, KernelFailure> {
         self.call(project, request)
             .wait()

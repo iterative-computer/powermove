@@ -3198,6 +3198,26 @@ fn ruler_press_and_drag_scrubs_frame_exact_without_editing(cx: &mut TestAppConte
     // release (PM-310: only Properties follows each frame meanwhile).
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
 }
+
+#[gpui::test]
+fn escape_restores_the_playhead_after_the_editor_command(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 1);
+    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+    let at = s.origin() + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
+    s.vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let sought = *s.recorder.time.borrow();
+    assert!(sought > 0.);
+    s.surface.update(&mut s.vcx, |surface, cx| {
+        assert!(surface.cancel(cx));
+        assert_eq!(*s.recorder.time.borrow(), sought);
+        assert_eq!(*s.recorder.scrubs.borrow(), [true]);
+    });
+    assert_eq!(*s.recorder.time.borrow(), 0.);
+    assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+    assert_eq!(s.recorder.seeks_in_scrub.borrow().last(), Some(&true));
+}
+
 /// The magnet governs the playhead too: a ruler scrub that crosses a clip's
 /// last frame stops on it within the snap radius, and Shift lets it go.
 #[gpui::test]
@@ -4552,7 +4572,11 @@ fn bar_drag_previews_without_kernel_writes_and_commits_once(cx: &mut TestAppCont
     let clip = frame.ops.iter().find(|op| op.id == "clip:l0").unwrap();
     assert!(clip.detail["from"].as_f64().unwrap() > 0.);
     // This is the surface's Escape handler; it also clears the viewer input.
-    s.surface.update(&mut s.vcx, |s, cx| assert!(s.cancel(cx)));
+    s.surface.update(&mut s.vcx, |surface, cx| {
+        assert!(surface.cancel(cx));
+        // The editor is still handling Escape and cannot clear its preview yet.
+        assert!(s.recorder.timing_previews.borrow().last().unwrap().is_some());
+    });
     s.idle(cx);
     assert_eq!(s.start_of("l0"), 0.);
     assert!(
@@ -5944,7 +5968,9 @@ fn g2_transition_delete_removes_the_capsule_instead_of_the_clip(cx: &mut TestApp
         .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     s.surface.update(&mut s.vcx, |surface, cx| {
-        surface.command("delete", 2., None, false, cx)
+        surface.command("delete", 2., None, false, cx);
+        // The owning editor is still handling Delete.
+        assert!(s.recorder.commands.borrow().is_empty());
     });
     s.idle(cx);
     assert_eq!(*s.recorder.commands.borrow(), ["removeTransition"]);

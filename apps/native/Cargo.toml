@@ -17,15 +17,16 @@ debug = 0
 incremental = false
 
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
-# packed alongside, symbols stripped from the shipped Mach-O so crashes still
-# symbolicate via `atos -l`.
+# packed alongside. Debug info is stripped from the shipped Mach-O and function
+# names stay, so the hang watchdog and the panic hook name their frames as they
+# capture them (PostHog cannot symbolicate a `hang` event's text afterwards).
 [profile.dist]
 inherits = "release"
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 split-debuginfo = "packed"
-strip = "symbols"
+strip = "debuginfo"
 
 # Release code with review links (`cfg(debug_assertions)`): the soak
 # (scripts/stability/soak.py) drives a release-optimised app through them.
