@@ -210,20 +210,25 @@ impl Controller {
     }
     /// Each display tick: a run stops at the work area's end when Loop is
     /// off, and one that ended by itself gives up its loop.
-    pub fn watch_run(&mut self, clock: &pm_protocol::clock::ClockSample) {
+    /// Returns the desired playback state after any stop at the work area.
+    pub fn watch_run(
+        &mut self,
+        clock: &pm_protocol::clock::ClockSample,
+        sample: &pm_engine_service::PlaybackTick,
+    ) -> bool {
         self.watch_cut_preview();
-        if !self.running() {
+        if !sample.running {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();
                 // A run that ended by itself (no Loop) is no longer playing.
                 pm_telemetry::note_playing(false);
             }
-            return;
+            return sample.playing;
         }
         // Pause can already have frozen the public clock while the worker
         // finishes its frame. The loop is cleared by the accepted command.
         if clock.state == pm_protocol::clock::TransportState::Stopped {
-            return;
+            return sample.playing;
         }
         let seconds = clock.media_time.get() as f64 / TICKS_PER_SECOND as f64;
         if let Some(stop) = self.playback.stop
@@ -232,7 +237,9 @@ impl Controller {
         {
             self.transport(TransportCommand::Pause);
             self.seek(stop);
+            return self.playing();
         }
+        sample.playing
     }
 }
 

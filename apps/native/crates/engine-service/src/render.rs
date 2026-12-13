@@ -3242,26 +3242,50 @@ impl Submission {
         self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.submit_synced(due, wake, None::<fn()>);
+        self.submit_synced(due, wake, false);
     }
-    /// `sync` runs inside the Core Animation transaction that presents the
-    /// drawable (`presentsWithTransaction`), once the GPU work is scheduled:
-    /// layer changes it makes show in the same display frame as the picture.
+    /// Commits the frame. With `synced`, its drawable is not presented by
+    /// the commit: the caller then calls [`Self::present_synced`]. The two
+    /// are separate so that the viewer can commit under its state lock and
+    /// wait for the GPU outside it.
     pub fn submit_synced(
         &self,
         due: Option<f64>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-        sync: Option<impl FnOnce()>,
+        synced: bool,
     ) {
-        objc2::rc::autoreleasepool(|_| self.submit_inner(due, wake, sync));
+        objc2::rc::autoreleasepool(|_| self.submit_inner(due, wake, synced));
+    }
+    /// Presents a frame committed with `synced`: `sync` runs inside the Core
+    /// Animation transaction that presents the drawable
+    /// (`presentsWithTransaction`), once the GPU work is scheduled: layer
+    /// changes it makes show in the same display frame as the picture.
+    /// Waits for the GPU: never call it holding a lock the main thread takes.
+    pub fn present_synced(&self, sync: impl FnOnce()) {
+        let Some(drawable) = &self.drawable else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // Core Animation holds the whole transaction until the picture's
+            // GPU work is done, then shows it all in one display frame.
+            self.command.wait_until_scheduled();
+            objc2_quartz_core::CATransaction::begin();
+            objc2_quartz_core::CATransaction::setDisableActions(true);
+            sync();
+            drawable.present();
+            objc2_quartz_core::CATransaction::commit();
+            // This thread has no run loop: the implicit transaction a layer
+            // change opened here would hold the one above until it ends.
+            objc2_quartz_core::CATransaction::flush();
+        });
     }
     fn submit_inner(
         &self,
         due: Option<f64>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-        sync: Option<impl FnOnce()>,
+        synced: bool,
     ) {
-        let synced = sync.is_some() && self.drawable.is_some();
+        let synced = synced && self.drawable.is_some();
         if let Some(drawable) = &self.drawable {
             presents_with_transaction(drawable, synced);
             self.trace.lock().unwrap().present_requested = now();
@@ -3280,7 +3304,7 @@ impl Submission {
                 .copy(),
             );
             if synced {
-                // Presented below, in the transaction.
+                // Presented by `present_synced`, in the transaction.
             } else if let Some(due) = due {
                 unsafe {
                     use objc2::{msg_send, runtime::AnyObject};
@@ -3327,19 +3351,6 @@ impl Submission {
         );
         self.trace.lock().unwrap().commit = now();
         self.command.commit();
-        if let (Some(sync), Some(drawable)) = (sync.filter(|_| synced), &self.drawable) {
-            // Core Animation holds the whole transaction until the picture's
-            // GPU work is done, then shows it all in one display frame.
-            self.command.wait_until_scheduled();
-            objc2_quartz_core::CATransaction::begin();
-            objc2_quartz_core::CATransaction::setDisableActions(true);
-            sync();
-            drawable.present();
-            objc2_quartz_core::CATransaction::commit();
-            // This thread has no run loop: the implicit transaction a layer
-            // change opened here would hold the one above until it ends.
-            objc2_quartz_core::CATransaction::flush();
-        }
     }
     pub fn complete(&self) -> Result<()> {
         self.command.wait_until_completed();

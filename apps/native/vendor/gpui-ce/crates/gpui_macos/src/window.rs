@@ -2645,6 +2645,13 @@ impl PlatformWindow for MacWindow {
             drop(this);
             return trace("wait", false, 0.);
         }
+        // Retry on the next refresh before acquiring a drawable or
+        // allocating scene buffers when the GPU is still using the pool.
+        if !forced && this.renderer.drawable_pool_busy() {
+            this.present_pending = true;
+            drop(this);
+            return trace("stall", false, 0.);
+        }
         // A host that cannot say beforehand that it will move (it gave no
         // `composition::set_pending`) and moves under a CAMetalDisplayLink
         // (`PM_GPUI_METAL_DISPLAY_LINK=1`) is found out after its views moved:

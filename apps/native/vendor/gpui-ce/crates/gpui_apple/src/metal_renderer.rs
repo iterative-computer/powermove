@@ -200,25 +200,26 @@ pub(crate) struct InstanceBuffer {
 }
 
 impl InstanceBufferPool {
-    pub(crate) fn reset(&mut self, buffer_size: usize) {
-        self.buffer_size = buffer_size;
-        self.buffers.clear();
-    }
-
-    pub(crate) fn acquire(
-        &mut self,
+    fn acquire(
+        pool: &Mutex<Self>,
         device: &metal::Device,
         unified_memory: bool,
         minimum_size: usize,
     ) -> InstanceBuffer {
-        if minimum_size > self.buffer_size {
-            self.reset(
-                minimum_size
-                    .checked_next_power_of_two()
-                    .unwrap_or(minimum_size),
-            );
-        }
-        let buffer = self.buffers.pop().unwrap_or_else(|| {
+        // GPU completions return buffers under this same lock. Never hold
+        // it across a Metal allocation or the release of old buffers.
+        let (size, buffer, retired) = {
+            let mut pool = pool.lock();
+            let retired = if minimum_size > pool.buffer_size {
+                pool.buffer_size = minimum_size.checked_next_power_of_two().unwrap_or(minimum_size);
+                mem::take(&mut pool.buffers)
+            } else {
+                Vec::new()
+            };
+            (pool.buffer_size, pool.buffers.pop(), retired)
+        };
+        drop(retired);
+        let buffer = buffer.unwrap_or_else(|| {
             let options = if unified_memory {
                 MTLResourceOptions::StorageModeShared
                     // Buffers are write only which can benefit from the combined cache
@@ -228,18 +229,20 @@ impl InstanceBufferPool {
                 MTLResourceOptions::StorageModeManaged
             };
 
-            device.new_buffer(self.buffer_size as u64, options)
+            device.new_buffer(size as u64, options)
         });
         InstanceBuffer {
             metal_buffer: buffer,
-            size: self.buffer_size,
+            size,
         }
     }
 
-    pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
-            self.buffers.push(buffer.metal_buffer)
+    fn release(pool: &Mutex<Self>, buffer: InstanceBuffer) {
+        let mut pool = pool.lock();
+        if buffer.size == pool.buffer_size {
+            pool.buffers.push(buffer.metal_buffer);
         }
+        // The guard drops before any obsolete buffer is freed.
     }
 }
 
@@ -431,6 +434,12 @@ pub struct PreparedFrame {
     drawable: metal::MetalDrawable,
     command_buffer: metal::CommandBuffer,
     from_link: bool,
+}
+
+// One drawable can still be on screen. Leave the scene pending when
+// unfinished frames already account for the rest of the layer's pool.
+fn drawable_pool_busy(in_flight: usize, capacity: u64) -> bool {
+    in_flight > 0 && in_flight as u64 >= capacity.saturating_sub(1)
 }
 
 /// How a prepared frame reaches the layer.
@@ -1166,6 +1175,18 @@ impl MetalRenderer {
         self.async_in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
+    /// Avoid waiting in nextDrawable on the main thread. A supplied
+    /// drawable needs no pool slot, even with earlier frames in flight.
+    pub fn drawable_pool_busy(&self) -> bool {
+        let pending = self.async_in_flight.load(std::sync::atomic::Ordering::Acquire);
+        pending > 0
+            && !self.display_link_bound
+            && self.display_link_drawable.is_none()
+            && self.layer.as_ref().is_some_and(|layer| {
+                drawable_pool_busy(pending, layer.maximum_drawable_count())
+            })
+    }
+
     /// Renders the scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing
     /// where we want to capture what would be rendered without displaying it.
@@ -1232,7 +1253,7 @@ impl MetalRenderer {
             }
             command_buffer.commit();
             command_buffer.wait_until_completed();
-            self.instance_buffer_pool.lock().release(instance_buffer);
+            InstanceBufferPool::release(&self.instance_buffer_pool, instance_buffer);
 
             let width = size.width.0 as u32;
             let height = size.height.0 as u32;
@@ -1408,7 +1429,8 @@ impl MetalRenderer {
     }
 
     fn acquire_instance_buffer(&self, scene: &Scene) -> InstanceBuffer {
-        self.instance_buffer_pool.lock().acquire(
+        InstanceBufferPool::acquire(
+            &self.instance_buffer_pool,
             &self.device,
             self.is_unified_memory,
             required_instance_buffer_size(scene),
@@ -1424,7 +1446,7 @@ impl MetalRenderer {
         let instance_buffer = Cell::new(Some(instance_buffer));
         let block = ConcreteBlock::new(move |_| {
             if let Some(instance_buffer) = instance_buffer.take() {
-                instance_buffer_pool.lock().release(instance_buffer);
+                InstanceBufferPool::release(&instance_buffer_pool, instance_buffer);
             }
         });
         command_buffer.add_completed_handler(&block.copy());
@@ -2822,6 +2844,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use gpui::{
         AtlasKey, BackdropFilter, BorderStyle, ContentMask, Edges, ImageId, Path, PlatformAtlas,
         PlatformHeadlessRenderer, RenderImageParams, RenderSvgParams, ScaledFilter,
@@ -2829,6 +2852,14 @@ mod tests {
         pattern_slash, px, solid_background, white,
     };
     use std::borrow::Cow;
+
+    #[test]
+    fn drawable_budget_reserves_the_onscreen_picture() {
+        assert!(!drawable_pool_busy(0, 2));
+        assert!(drawable_pool_busy(1, 2));
+        assert!(!drawable_pool_busy(1, 3));
+        assert!(drawable_pool_busy(2, 3));
+    }
 
     #[test]
     fn intermediate_textures_follow_scene_requirements() {
