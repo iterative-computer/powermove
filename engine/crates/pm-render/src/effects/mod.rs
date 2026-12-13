@@ -361,6 +361,10 @@ fn parse_identity_clauses(
     source: &str,
     params: &[pm_protocol::definitions::ParamSpec],
 ) -> Option<IdentityGuard> {
+    // GLSL line splicing and CR line endings can change where comments end.
+    if source.contains(['\\', '\r']) {
+        return None;
+    }
     let code = strip_glsl_comments(source);
     if code.lines().any(|line| {
         line.trim_start().starts_with('#') && !line.trim_start().starts_with("#version ")
@@ -604,6 +608,48 @@ mod physical_tests {
         );
         let prepared = pm_glsl::pipeline::prepare_trusted_in_process(&shader, 0).unwrap();
         super::parse_identity_clauses(&prepared, source, params)
+    }
+
+    #[test]
+    fn identity_requires_builtin_origin_even_for_bundled_source() {
+        use pm_protocol::definitions::DefinitionOrigin;
+
+        let mut effects = super::Effects::new("test");
+        let mut set = super::builtin_definitions();
+        set.definitions.retain(|d| d.id.as_str() == "blur");
+        let def = &set.definitions[0];
+        let key = (def.kind, def.id.clone());
+        effects.set_snapshot(&set).unwrap();
+        assert!(effects.identity_guard(&key).is_some());
+        for origin in [
+            DefinitionOrigin::Local,
+            DefinitionOrigin::Fork,
+            DefinitionOrigin::Store,
+        ] {
+            set.definitions[0].origin = origin;
+            effects.set_snapshot(&set).unwrap();
+            assert!(effects.identity_guard(&key).is_none());
+        }
+    }
+
+    #[test]
+    fn identity_rejects_ambiguous_comment_endings() {
+        for source in [
+            r"uniform float u_amount; void main() {
+                // keep the picture when amount is low \
+                if (u_amount < .5) { o = texture(u_tex, v_st); return; }
+                o = vec4(u_amount, 0., 0., 1.); }",
+            "uniform float u_amount;
+             void main() {
+                 if (u_amount < 1.) {
+                     o = texture(u_tex,v_st); // dim\r o *= 0.375;
+                     return;
+                 }
+                 o = vec4(1.);
+             }",
+        ] {
+            assert!(parse_guard(source, &[num("amount")]).is_none());
+        }
     }
 
     #[test]
@@ -1364,13 +1410,17 @@ impl Effects {
 
     fn identity_guard(&self, key: &(DefinitionKind, DefinitionId)) -> Option<&IdentityGuard> {
         let entry = self.entries.get(key)?;
-        if !matches!(entry.status, Status::Ready) {
+        let def = self.set.get(key.0, &key.1)?;
+        // Extensions can reuse bundled source, and snapshots can supply new source.
+        if def.origin != pm_protocol::definitions::DefinitionOrigin::BuiltIn
+            || !entry.trusted_builtin
+            || !matches!(entry.status, Status::Ready)
+        {
             return None;
         }
         entry
             .identity
             .get_or_init(|| {
-                let def = self.set.get(key.0, &key.1)?;
                 let glsl = def.glsl.as_ref()?;
                 let prepared = entry.prepared(&self.cache, &self.context).ok()?;
                 parse_identity_clauses(prepared, &glsl.source, &def.params)
