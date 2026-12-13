@@ -4114,3 +4114,81 @@ impl Render for EmptyView {
         div()
     }
 }
+
+#[gpui::test]
+fn reply_folder_follows_the_bottom_but_keeps_a_reader_in_history(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let _ = publication(&rig);
+    let page = |open: bool| {
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({
+                "id":"agent-conversation", "metadata":{"scrollAnchor":"end","scrollToken":"same"},
+                "style":{"display":"flex","flexDirection":"column","overflow":"scroll"}
+            }),
+            &[],
+        );
+        ops.extend(node_ops(
+            2,
+            1,
+            "div",
+            json!({
+                "id":"earlier","style":{"height":900,"flexShrink":0}
+            }),
+            &[],
+        ));
+        ops.extend(node_ops(
+            3,
+            1,
+            "div",
+            json!({
+                "id":"reply","style":{"height":56,"flexShrink":0}
+            }),
+            &[],
+        ));
+        ops.extend(node_ops(4, 1, "div", json!({
+            "id":"folder","metadata":{"pmKit":{"agentFolder":open,"rows":3}},
+            "style":{"display":"flex","flexDirection":"column","flexShrink":0,"overflow":"hidden"}
+        }), &[]));
+        let mut page = synthetic(&rig, ops);
+        page.panel = "agent".into();
+        page
+    };
+    let (view, mut vcx) = window(cx, &rig, page(false), Default::default());
+    vcx.run_until_parked();
+    let before = bounds(&mut vcx, "reply").top();
+    let max_scroll = |vcx: &VisualTestContext| {
+        view.read_with(vcx, |v, _| f32::from(v.test_scroll_state(1).unwrap().2.y))
+    };
+    let collapsed = max_scroll(&vcx);
+    let height = 3. * tokens().metrics.agent_attachment;
+    let change = |vcx: &mut VisualTestContext, open| {
+        view.update(vcx, |v, cx| v.publish(page(open), cx));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let target = if open { height } else { 0. };
+        loop {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let delta = max_scroll(vcx) - collapsed;
+            if !view.read_with(vcx, |v, _| v.compiling()) && (delta - target).abs() < 0.5 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "folder grew by {delta}, expected {target}");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    };
+    change(&mut vcx, true);
+    let rise = f32::from(before - bounds(&mut vcx, "reply").top());
+    assert!((rise - height).abs() < 1., "rise: {rise}");
+    view.update(&mut vcx, |v, cx| v.review_scroll_to(240., cx));
+    vcx.run_until_parked();
+    for open in [false, true] {
+        change(&mut vcx, open);
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.test_scroll_offset(1).unwrap().y),
+            px(-240.)
+        );
+    }
+}

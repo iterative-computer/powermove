@@ -881,6 +881,32 @@ pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
         }
     })
 }
+/// A folder result is Finder-only. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub fn reply_document(
+    path: &std::path::Path,
+    folder: bool,
+    parent: Option<&std::path::Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &std::path::Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
+}
 /// Opens a checked media file ([`media_document`]) as a document in the
 /// default viewer for its content type, never through a URL Launch Services
 /// could run as an app.
@@ -1477,7 +1503,7 @@ mod paste_tests {
 
 #[cfg(test)]
 mod media_tests {
-    use super::media_document;
+    use super::{media_document, reply_document};
     use std::os::unix::fs::{PermissionsExt, symlink};
     #[test]
     fn a_reply_path_opens_only_a_real_media_file_never_what_a_link_points_at_otherwise() {
@@ -1507,6 +1533,12 @@ mod media_tests {
             symlink(&target, root.join(name)).unwrap();
         }
         assert_eq!(media_document(&png), Ok(png.clone()));
+        assert_eq!(reply_document(&root, true, None), Ok(root.clone()));
+        assert_eq!(reply_document(&png, false, Some(&root)), Ok(png.clone()));
+        assert!(reply_document(&png, false, Some(&app)).is_err());
+        assert!(reply_document(&root.join("preview.png"), false, Some(&root)).is_err());
+        symlink(&root, root.join("alias")).unwrap();
+        assert!(reply_document(&root.join("alias"), true, None).is_err());
         // A link (or a chain of them) opens the file it resolves to.
         assert_eq!(media_document(&root.join("preview.png")), Ok(png.clone()));
         assert_eq!(media_document(&root.join("chain.png")), Ok(png.clone()));

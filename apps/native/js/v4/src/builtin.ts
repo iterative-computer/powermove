@@ -249,8 +249,18 @@ export interface ToolbarDeclarationAction {
   enabledWhen?: string;
   selectedWhen?: string;
 }
-export interface ToolbarDeclarationItem extends Omit<ToolbarDeclarationAction, "label"> {
-  kind: `builtin:${ToolbarBuiltinId}` | "button" | "toggle" | "segmented" | "menu" | "label" | "space" | "flexibleSpace" | "group";
+export interface ToolbarDeclarationItem
+  extends Omit<ToolbarDeclarationAction, "label"> {
+  kind:
+    | `builtin:${ToolbarBuiltinId}`
+    | "button"
+    | "toggle"
+    | "segmented"
+    | "menu"
+    | "label"
+    | "space"
+    | "flexibleSpace"
+    | "group";
   label?: string;
   placement?: "leading" | "center" | "trailing";
   /** Overrides the placement's centering behavior, not the array order. */
@@ -506,19 +516,27 @@ export function normalizeToolState(raw: unknown): ToolState {
       ? (raw as Record<string, unknown>)
       : {};
   const defaults =
-    src.defaults && typeof src.defaults === "object" && !Array.isArray(src.defaults)
+    src.defaults &&
+    typeof src.defaults === "object" &&
+    !Array.isArray(src.defaults)
       ? (src.defaults as Record<string, unknown>)
       : {};
   const textRaw =
-    defaults.text && typeof defaults.text === "object" && !Array.isArray(defaults.text)
+    defaults.text &&
+    typeof defaults.text === "object" &&
+    !Array.isArray(defaults.text)
       ? (defaults.text as Record<string, unknown>)
       : {};
   const shapeRaw =
-    defaults.shape && typeof defaults.shape === "object" && !Array.isArray(defaults.shape)
+    defaults.shape &&
+    typeof defaults.shape === "object" &&
+    !Array.isArray(defaults.shape)
       ? (defaults.shape as Record<string, unknown>)
       : {};
   const penRaw =
-    defaults.pen && typeof defaults.pen === "object" && !Array.isArray(defaults.pen)
+    defaults.pen &&
+    typeof defaults.pen === "object" &&
+    !Array.isArray(defaults.pen)
       ? (defaults.pen as Record<string, unknown>)
       : {};
   const toolShape =
@@ -536,7 +554,10 @@ export function normalizeToolState(raw: unknown): ToolState {
       : "left";
 
   return {
-    tool: typeof src.tool === "string" && src.tool ? src.tool : DEFAULT_TOOL_STATE.tool,
+    tool:
+      typeof src.tool === "string" && src.tool
+        ? src.tool
+        : DEFAULT_TOOL_STATE.tool,
     toolShape,
     defaults: {
       text: {
@@ -562,11 +583,13 @@ export function normalizeToolState(raw: unknown): ToolState {
             : DEFAULT_TOOL_STATE.defaults.text.italic,
         align,
         tracking:
-          typeof textRaw.tracking === "number" && Number.isFinite(textRaw.tracking)
+          typeof textRaw.tracking === "number" &&
+          Number.isFinite(textRaw.tracking)
             ? textRaw.tracking
             : DEFAULT_TOOL_STATE.defaults.text.tracking,
         leading:
-          typeof textRaw.leading === "number" && Number.isFinite(textRaw.leading)
+          typeof textRaw.leading === "number" &&
+          Number.isFinite(textRaw.leading)
             ? textRaw.leading
             : DEFAULT_TOOL_STATE.defaults.text.leading,
       },
@@ -618,10 +641,9 @@ export function normalizeToolState(raw: unknown): ToolState {
   };
 }
 
-export function createToolClient(host: HostClient): Pick<
-  Tools,
-  "getState" | "setDefaults"
-> {
+export function createToolClient(
+  host: HostClient,
+): Pick<Tools, "getState" | "setDefaults"> {
   return {
     async getState() {
       const ack = await host.query("project", ["tool"]);
@@ -877,7 +899,10 @@ export interface ListDirResult {
 
 export interface Fs {
   homeDir(): Promise<string>;
-  listDir(path?: string, opts?: { includeHidden?: boolean }): Promise<ListDirResult>;
+  listDir(
+    path?: string,
+    opts?: { includeHidden?: boolean },
+  ): Promise<ListDirResult>;
   stat(path: string): Promise<FileStat | null>;
   exists(path: string): Promise<boolean>;
   readText(path: string, opts?: { maxBytes?: number }): Promise<string>;
@@ -950,7 +975,11 @@ export interface Shell {
   revealInFinder(path: string): Promise<void>;
   openPath(path: string): Promise<boolean>;
   openUrl(url: string): Promise<boolean>;
-  exec(program: string, args?: string[], opts?: ExecOptions): Promise<ExecResult>;
+  exec(
+    program: string,
+    args?: string[],
+    opts?: ExecOptions,
+  ): Promise<ExecResult>;
 }
 
 // ---- Existing v4 Interfaces --------------------------------------------------
@@ -1064,7 +1093,10 @@ export interface Themes {
 export interface Messages {
   send(channel: string, data?: Json): Promise<unknown>;
   /** `from` is the sending panel's id. Returns a disposer. */
-  on(channel: string, handler: (data: Json, from: string) => unknown): () => void;
+  on(
+    channel: string,
+    handler: (data: Json, from: string) => unknown,
+  ): () => void;
 }
 
 /** The editor's viewer. */
@@ -1079,7 +1111,10 @@ export interface Viewer {
   skimming(): Promise<{ skimming: boolean; audioSkimming: boolean }>;
   /** Turns them on or off, as the menu does: one saved choice, the menu's
    * checkmarks follow. A skim while skimming is off shows nothing. */
-  setSkimming(state: { skimming?: boolean; audioSkimming?: boolean }): Promise<unknown>;
+  setSkimming(state: {
+    skimming?: boolean;
+    audioSkimming?: boolean;
+  }): Promise<unknown>;
 }
 
 export interface Commands {

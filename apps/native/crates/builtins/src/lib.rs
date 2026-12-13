@@ -4,6 +4,7 @@
 mod agent_context;
 pub mod agent_completion;
 mod agent_host;
+mod agent_media;
 mod presets;
 mod panel_header;
 pub use panel_header::HeaderPlans;
@@ -1545,6 +1546,8 @@ impl Builtins {
             return backend.transition_commands(definition, layer, time, true);
         }
         let caller = backend.caller;
+        // Command-K uses the viewer even when its effect catalog hasn't loaded yet.
+        let model = backend.ensure_model()?;
         let request = if let Some(id) = definition.strip_prefix("preset:") {
             let saved = self
                 .broker
@@ -1554,17 +1557,11 @@ impl Builtins {
                 .into_iter()
                 .find(|p| p["id"] == id)
                 .ok_or("Preset not found")?;
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .apply_preset(caller, &data::model(&saved)?, &[layer.into()], time)
                 .map_err(|e| e.to_string())?
         } else {
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .add_effect_at(caller, layer, definition, time)
                 .map_err(|e| e.to_string())?
         };
@@ -2169,6 +2166,9 @@ impl Builtins {
     /// Settings › Providers' accounts (the app's key sheet saves through them).
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
+    }
+    pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
+        self.broker.agent.files.shared().preview = Some(preview);
     }
     pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
         self.broker.agent.set_capture(capture);

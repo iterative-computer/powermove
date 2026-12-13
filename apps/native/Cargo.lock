@@ -6716,6 +6716,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "fs2",
+ "percent-encoding",
  "pm-captions",
  "pm-model",
  "pm-native-migrate",

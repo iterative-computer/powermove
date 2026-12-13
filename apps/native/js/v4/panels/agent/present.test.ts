@@ -263,6 +263,21 @@ test("adjacent Markdown links retain distinct destinations", () => {
   ]);
 });
 
+test("bare URLs keep paired delimiters and leave surrounding punctuation outside", () => {
+  for (const url of [
+    'https://example.com/file.json?value={"long":"a/b/c"}',
+    "https://example.com/search?items=[1,[2,3]]",
+    "https://[::1]",
+    "https://example.com/wiki/Title_(film)",
+  ]) {
+    expect(inline(`See [${url}].`)).toEqual([
+      { t: "See [" },
+      { t: url, a: true, href: url },
+      { t: "]." },
+    ]);
+  }
+});
+
 test("inline and markdown resolve bare URLs, mailto, local paths, formatted labels, and reference links", () => {
   expect(inline("Visit https://example.com/guide.")).toEqual([
     { t: "Visit " },
@@ -652,6 +667,15 @@ describe("markdown images", () => {
         path: "https://example.test/a.png",
         remote: true,
       },
+    ]);
+  });
+
+  test("decodes local preview paths once and preserves web addresses", () => {
+    expect(markdown(
+      "![Still](/My%20Exports/Frame%20%2520.png)\n\n![Web](https://example.test/Frame%201.png)",
+    )).toEqual([
+      { kind: "image", alt: "Still", path: "/My Exports/Frame %20.png", remote: false },
+      { kind: "image", alt: "Web", path: "https://example.test/Frame%201.png", remote: true },
     ]);
   });
 

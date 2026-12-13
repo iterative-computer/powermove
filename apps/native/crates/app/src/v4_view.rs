@@ -5687,7 +5687,13 @@ impl SurfaceView {
             };
             // A scroll region with a max height (a sheet body) keeps its
             // content height up to that cap; panel scrollers fill their dock.
-            element = if node.style.max_size.height.is_some() {
+            element = if self.publication.panel == "agent"
+                && self.publication.surface.node(id).is_some_and(|n| {
+                    n.props.get("metadata").is_some_and(|m| m["agentFileList"] == true)
+                })
+            {
+                element.flex_none().h(px(4. * self.table.tokens.metrics.agent_attachment))
+            } else if node.style.max_size.height.is_some() {
                 element.flex_grow(1.).flex_shrink(1.)
             } else if self.grows {
                 // In a body that scrolls the panel's height comes from its
@@ -5913,6 +5919,30 @@ impl SurfaceView {
                 window.request_animation_frame();
             }
             element = element.opacity(amount);
+        }
+        // Animate real layout height so the existing conversation anchor follows
+        // expansion at the bottom and preserves the position of a reader above it.
+        if self.publication.panel == "agent"
+            && let Some(kit) = self.publication.surface.node(id)
+                .and_then(|n| n.props.get("metadata")).and_then(|m| m.get("pmKit"))
+            && let Some(open) = kit["agentFolder"].as_bool()
+        {
+            use pm_design::motion::{Animated, Spring};
+            let mut values = self.motion.values.borrow_mut();
+            let value = values.entry(id | FOLDER_KEY).or_insert_with(|| Animated::unit(0.));
+            let target = if open { 1. } else { 0. };
+            if self.table.tokens.accessibility.reduce_motion {
+                value.snap([target]);
+            } else if value.target[0] != target {
+                value.to(target, Spring::settling(0.18));
+            }
+            if value.moving() {
+                window.request_animation_frame();
+            }
+            let amount = value.get().clamp(0., 1.);
+            let rows = kit["rows"].as_u64().unwrap_or_default().min(4);
+            let height = self.table.tokens.metrics.agent_attachment * rows as f32;
+            element = element.flex_none().overflow_hidden().h(px(height * amount)).opacity(amount);
         }
         // A floating surface springs in when it appears and out while its
         // panel keeps it for the exit (`pmKit.closing`): opacity, and a
@@ -7978,6 +8008,7 @@ const TURN_KEY: Id = 1 << 62;
 const LIT_KEY: Id = 1 << 61;
 /// Marks a revealed node's spring-in value in the motion values.
 const REVEAL_KEY: Id = 1 << 60;
+const FOLDER_KEY: Id = 1 << 59;
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
 fn ink_of(color: Hsla) -> u32 {

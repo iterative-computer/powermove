@@ -8,7 +8,7 @@ out=$2
 here=$(cd "$(dirname "$0")/../bundle" && pwd)
 app="$out/Powermove.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
 # Not the released product: it runs only on a profile it is given and never
 # on the product's own (main.rs `profile_refusal`). A bare start (macOS
@@ -17,6 +17,8 @@ cp "$here/Info.plist" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" "$app/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment:PM_NATIVE_REQUIRE_PROFILE string 1" "$app/Contents/Info.plist"
 cp "$binary" "$app/Contents/MacOS/powermove-native"
+# Match package.py's windowless MCP entry point and sibling tool layout.
+ln -s ../MacOS/powermove-native "$app/Contents/Helpers/pm-mcp"
 # Agent notifications play this as their own sound (S114).
 cp "$here/little-victory-deep.wav" "$app/Contents/Resources/"
 # The About window's notices, and the licence text of the icons it names.
@@ -28,6 +30,7 @@ cp "$here/../crates/shell/icons/pierre/LICENSE" "$app/Contents/Resources/Pierre 
 for helper in pm-glsl-compiler pm-store-helper; do
   if [ -x "$(dirname "$binary")/$helper" ]; then
     cp "$(dirname "$binary")/$helper" "$app/Contents/MacOS/"
+    ln -s "../MacOS/$helper" "$app/Contents/Helpers/$helper"
   else
     echo "warning: $helper is missing next to $binary; effects or Store extensions won't work." >&2
     case $helper in

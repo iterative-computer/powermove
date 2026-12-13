@@ -74,6 +74,49 @@ fn agent_cached_file(root: &Path, key: &str) -> Option<PathBuf> {
 /// Square, aspect-fill attachment pictures. Project tiles keep their own 16:9 recipe.
 const ATTACHMENT_THUMB_EDGE: usize = 112; // 56pt at 2x.
 
+/// Reply posters use the same cache as composer attachments, off the UI thread.
+pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
+    use serde_json::{Value, json};
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Value::Null;
+    }
+    let Ok(path) = crate::platform::media_document(path) else {
+        return Value::Null;
+    };
+    let ffmpeg = video.then(crate::pro_media::ffmpeg).flatten();
+    let mut facts = Value::Null;
+    if let Some((_, probe)) = &ffmpeg
+        && let Some((width, height)) = reply_dimensions(&path, probe)
+    {
+        facts = json!({"width":width,"height":height});
+    }
+    if let Some((key, file)) =
+        make_attachment(&path, video, ffmpeg.as_ref().map(|(p, _)| p.as_path()))
+    {
+        register(&key, file);
+        facts["thumbnail"] = key.into();
+    }
+    facts
+}
+
+// Read just the stream header. Opening a reply shouldn't index entire movies.
+fn reply_dimensions(path: &Path, probe: &Path) -> Option<(u64, u64)> {
+    let out = std::process::Command::new(probe)
+        .args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=width,height:stream_side_data=rotation", "-of", "json"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let stream = &info["streams"][0];
+    let w = stream["width"].as_u64()?;
+    let h = stream["height"].as_u64()?;
+    let rotation = stream["side_data_list"].as_array()
+        .and_then(|data| data.iter().find_map(|d| d["rotation"].as_i64()))
+        .unwrap_or_default();
+    Some(if rotation % 180 != 0 { (h, w) } else { (w, h) })
+}
+
 pub fn make_attachment(
     path: &Path,
     video: bool,
@@ -102,7 +145,7 @@ pub fn make_attachment(
     }
     let rgba = if video {
         let out = std::process::Command::new(ffmpeg?)
-            .args(["-v", "error", "-i"])
+            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
             .arg(path)
             .args([
                 "-frames:v",
@@ -786,6 +829,23 @@ mod tests {
         for n in 0..STRIP_FRAMES {
             assert!(resolve(&format!("{key}/f{n}")).is_some_and(|f| f.is_file()));
         }
+    }
+
+    #[test]
+    fn reply_video_has_a_poster_and_display_dimensions() {
+        let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("01 - First take.mp4");
+        assert!(std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=180x320:r=10", "-t", "0.2"])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success());
+        let file = reply_preview(&clip, true);
+        assert_eq!(file["width"], 180);
+        assert_eq!(file["height"], 320);
+        assert!(resolve(file["thumbnail"].as_str().unwrap()).unwrap().is_file());
     }
 
     #[test]

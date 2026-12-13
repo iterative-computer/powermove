@@ -28,6 +28,9 @@ impl Client {
         if let Some(project) = project {
             command.arg(project);
         }
+        Self::spawn(command)
+    }
+    fn spawn(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,6 +88,39 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundled_mcp_does_not_register_as_the_editor() {
+    let root = tempfile::tempdir().unwrap();
+    let contents = root.path().join("Launch Test.app/Contents");
+    let editor = contents.join("MacOS/Powermove");
+    let helper = contents.join("Helpers/pm-mcp");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::create_dir_all(contents.join("Helpers")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_powermove-native"), &editor).unwrap();
+    std::os::unix::fs::symlink("../MacOS/Powermove", &helper).unwrap();
+    let id = "com.powermove.native.dev.mcp-launch-test";
+    let plist = include_str!("../../../bundle/Info.plist")
+        .replace("com.powermove.native.dev", id)
+        .replace("powermove-native", "Powermove");
+    std::fs::write(contents.join("Info.plist"), plist).unwrap();
+
+    // Exercise the exact command already saved by external clients. AppKit
+    // has finished launching by the time the stdio server responds.
+    let mut command = Command::new(editor);
+    command.args(["--powermove-mcp", "--profile"]).arg(root.path().join("profile"));
+    let mut client = Client::spawn(command);
+    client.rpc("initialize", json!({}));
+    let info = Command::new("/usr/bin/lsappinfo")
+        .args(["info", &client.child.id().to_string()])
+        .output()
+        .unwrap();
+    let info = String::from_utf8(info.stdout).unwrap();
+    assert!(info.contains("/Contents/Helpers/pm-mcp"), "{info}");
+    assert!(!info.contains(id), "{info}");
+    client.finish();
 }
 
 #[test]

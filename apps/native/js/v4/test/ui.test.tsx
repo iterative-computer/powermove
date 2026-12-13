@@ -59,7 +59,6 @@ test("all tagged public controls and new compositional controls export native se
     "font",
     "point",
     "ramp",
-    "segmented",
     "select",
     "angle",
     "text",
@@ -69,6 +68,17 @@ test("all tagged public controls and new compositional controls export native se
     "toolbar-item",
   ])
     expect(kinds).toContain(kind);
+  // Segmented uses the compositional kit's group and individual radio buttons.
+  const component = (name: string) =>
+    [...root.host.nodes.values()].find(
+      (n) => n.props["data-pm-component"] === name,
+    )?.props;
+  expect(component("segmented-control")?.role).toBe("radiogroup");
+  expect(component("segment")).toMatchObject({
+    role: "radio",
+    label: "A",
+    "aria-checked": true,
+  });
 });
 test("menu navigation skips disabled entries and activates typed callback", async () => {
   const { root } = recorder();
@@ -141,10 +151,15 @@ test("a literal __proto__ key stays data through json and cloneJson", () => {
   const input = JSON.parse('{"meta":{"__proto__":{"polluted":true},"a":1}}');
   const copy = json(input) as Record<string, Record<string, unknown>>;
   expect(Object.keys(copy.meta)).toEqual(["__proto__", "a"]);
-  const cloned = cloneJson(copy as never) as Record<string, Record<string, unknown>>;
+  const cloned = cloneJson(copy as never) as Record<
+    string,
+    Record<string, unknown>
+  >;
   expect(Object.keys(cloned.meta)).toEqual(["__proto__", "a"]);
   expect(Object.getPrototypeOf(cloned.meta)).toBe(Object.prototype);
-  expect(Object.getOwnPropertyDescriptor(cloned.meta, "__proto__")?.value).toEqual({
+  expect(
+    Object.getOwnPropertyDescriptor(cloned.meta, "__proto__")?.value,
+  ).toEqual({
     polluted: true,
   });
   expect(({} as Record<string, unknown>).polluted).toBeUndefined();
@@ -157,7 +172,9 @@ test("inspected metadata keeps sparse arrays and literal __proto__ keys", async 
   const node = root.inspect().acceptedNodes.find((n) => "metadata" in n.props)!;
   const meta = node.props.metadata as Record<string, unknown>;
   expect(Object.keys(meta)).toEqual(["__proto__", "rows"]);
-  expect(Object.getOwnPropertyDescriptor(meta, "__proto__")?.value).toEqual({ x: 1 });
+  expect(Object.getOwnPropertyDescriptor(meta, "__proto__")?.value).toEqual({
+    x: 1,
+  });
   expect(1 in (meta.rows as unknown[])).toBe(false);
 });
 test("a field takes the label of either kind of row", async () => {

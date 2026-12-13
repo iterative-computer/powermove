@@ -101,6 +101,16 @@ class PackagingTests(unittest.TestCase):
         self.assertFalse((self.app / "Contents/Resources/Assets.car").exists())
         self.assertNotIn("SUFeedURL", info)
 
+    def test_mcp_runs_outside_macos_with_its_sibling_tools(self):
+        self.bundle()
+        contents = self.app / "Contents"
+        entry = contents / "Helpers/pm-mcp"
+        self.assertEqual(os.readlink(entry), "../MacOS/Powermove")
+        self.assertTrue(entry.samefile(contents / "MacOS/Powermove"))
+        for name in (*package.HELPERS, "ffmpeg", "ffprobe"):
+            self.assertTrue((entry.parent / name).samefile(contents / "MacOS" / name))
+        self.assertNotIn(entry, package.nested_code(self.app))
+
     def test_helpers_and_agent_runtimes_land_where_discovery_reads_them(self):
         vendor = self.root / "vendor"
         (vendor / "bin").mkdir(parents=True)
@@ -264,7 +274,6 @@ class PackagingTests(unittest.TestCase):
         resources = self.app / "Contents/Resources"
         (resources / "Assets.car").write_bytes(b"synthetic catalog")
         helper = self.app / "Contents/Helpers/helper"
-        helper.parent.mkdir()
         helper.write_bytes(self.binary.read_bytes())
         with patch.object(package, "macos"), patch.object(package, "run") as run:
             package.sign(self.app, "synthetic identity selector")

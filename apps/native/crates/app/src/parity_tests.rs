@@ -1752,6 +1752,7 @@ fn palette_effect_applies_to_selection_as_one_undo_step() {
     let desk = Desk::new(project(vec![
         json!({"id":"a","name":"A","type":"solid","dur":10}),
         json!({"id":"b","name":"B","type":"solid","dur":10}),
+        json!({"id":"c","name":"Unselected","type":"solid","dur":10}),
     ]));
     assert!(
         crate::layer_commands::palette_effects(&desk.kernel().state())
@@ -1786,17 +1787,14 @@ fn palette_effect_applies_to_selection_as_one_undo_step() {
     .unwrap();
     assert_eq!(plan.label, "Add Gaussian Blur");
     desk.call(transaction(&plan, Some(p.revision())).unwrap());
+    let edited = desk.published();
     for id in ["a", "b"] {
-        assert_eq!(
-            layer_of(&desk.published(), id)
-                .get("fx")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let layer = layer_of(&edited, id);
+        let effects = layer.get("fx").unwrap().as_array().unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].get("type").unwrap().as_str(), Some("blur"));
     }
+    assert_eq!(layer_of(&edited, "c"), layer_of(&p, "c"));
     desk.undo();
     for id in ["a", "b"] {
         assert!(

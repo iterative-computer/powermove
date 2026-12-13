@@ -862,23 +862,10 @@ impl Backend {
         let mut snapshot = window
             .snapshot(panel, range, crate::agent_host::now_ms())
             .map_err(|e| format!("{e:?}"))?;
-        // The images, videos and sounds each reply names, for its cards.
-        let home = reply_home();
-        for item in snapshot["rows"]["items"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            let value = &mut item["value"];
-            let media: Vec<Value> = reply_media(value, &home)
-                .iter()
-                .map(
-                    |m| json!({"kind":m.kind_name(),"path":m.path,"name":m.name,"remote":m.remote}),
-                )
-                .collect();
-            if !media.is_empty() {
-                value["media"] = json!(media);
-            }
+        // A preview completing during this read must get a newer publication.
+        let sequence = link.sequence();
+        if let Some(rows) = snapshot["rows"]["items"].as_array_mut() {
+            crate::agent_media::decorate(link, active, rows, &reply_home());
         }
         // A step's media or layer, by its name in this project (v1 settles
         // "Sampling interview.mov…"): the row says what it worked on.
@@ -999,7 +986,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -2867,14 +2854,12 @@ impl Backend {
                             .values()
                             .flat_map(prose_rows)
                             .chain(session.trace.rows.values())
-                            .flat_map(|row| reply_media(row, &home))
-                            .find(|m| m.path == path)
+                            .find_map(|row| crate::agent_media::action(
+                                row, &home, path, action["reveal"] == true, &link.files,
+                            ))
                             .ok_or("This file can't be opened from here.")?;
                         drop(state);
-                        self.native.platform.push((
-                            "agent.media".into(),
-                            json!({"path":media.path,"remote":media.remote,"reveal":action["reveal"] == true}),
-                        ));
+                        self.native.platform.push(("agent.media".into(), media));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openResultPanel" {
@@ -3514,18 +3499,6 @@ pub(crate) fn layer_numbers(p: &Published) -> bool {
 /// The home folder `~/` paths in replies resolve against.
 fn reply_home() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_default()
-}
-/// The media an agent's prose names: an assistant message, or a text step of
-/// a run's trace (one row each in the panel); none for anything else.
-fn reply_media(
-    row: &Value,
-    home: &std::path::Path,
-) -> Vec<pm_services::surfaces::agent_reply::ReplyMedia> {
-    let prose = (row["role"] == "assistant" && row["error"] != true) || row["kind"] == "text";
-    if !prose {
-        return Vec::new();
-    }
-    pm_services::surfaces::agent_reply::reply_media(row["text"].as_str().unwrap_or_default(), home)
 }
 /// Every row of a stored message that can carry agent prose.
 fn prose_rows(message: &Value) -> Vec<&Value> {

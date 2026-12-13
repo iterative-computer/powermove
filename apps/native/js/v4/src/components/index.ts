@@ -384,8 +384,15 @@ export function DisclosureGroup(
     leading?: ComponentChildren;
   },
 ) {
-  const { children, open, onChange, accessory, leading, alwaysShowChevron, ...rest } =
-    props;
+  const {
+    children,
+    open,
+    onChange,
+    accessory,
+    leading,
+    alwaysShowChevron,
+    ...rest
+  } = props;
   const id = useId();
   // A section heading is a label, a step under its panel's title, on a row
   // of its own.

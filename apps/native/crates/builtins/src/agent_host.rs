@@ -35,6 +35,7 @@ const AGENT_ROW_STEP: usize = 128;
 
 /// Everything the panel shares with its window, without locking a Backend.
 pub(crate) struct AgentLink {
+    pub(crate) files: Mutex<crate::agent_media::Files>,
     environment: Mutex<Option<Environment>>,
     capture: Mutex<Option<Arc<crate::agent_context::FrameCapture>>>,
     focus: Mutex<Value>,
@@ -61,6 +62,7 @@ pub type NoticeSink = dyn Fn(pm_panel_agentpanel::runtime::Notice) + Send + Sync
 impl Default for AgentLink {
     fn default() -> Self {
         Self {
+            files: Mutex::default(),
             environment: Mutex::default(),
             capture: Mutex::default(),
             focus: Mutex::default(),

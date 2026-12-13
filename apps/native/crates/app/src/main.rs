@@ -401,8 +401,37 @@ mod profile_guard_tests {
     }
 }
 
+/// AppKit registers even a windowless host as the editor when launched from
+/// Contents/MacOS. Finder can then send it the editor's reopen event (-600).
+/// Enter through the bundle's Helpers link before starting AppKit. exec keeps
+/// existing client commands, the PID, stdio and signal delivery intact.
+#[cfg(target_os = "macos")]
+fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe()?;
+    let Some(dir) = exe.parent().filter(|dir| dir.ends_with("Contents/MacOS")) else {
+        return Ok(()); // Already in Helpers, or running a bare development binary.
+    };
+    let helper = dir.with_file_name("Helpers").join("pm-mcp");
+    let target = std::fs::read_link(&helper).context("Missing Powermove MCP helper link")?;
+    let name = exe.file_name().context("Missing executable name")?;
+    anyhow::ensure!(
+        target == std::path::Path::new("../MacOS").join(name)
+            && std::env::args_os().next().as_deref() != Some(helper.as_os_str()),
+        "Invalid Powermove MCP helper link"
+    );
+    Err(std::process::Command::new(helper).args(args).exec()).context("Start Powermove MCP helper")
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
+    let eval_host = args.iter().any(|a| a == "--listen");
+    #[cfg(target_os = "macos")]
+    if mcp_mode || eval_host {
+        enter_mcp_helper(&args)?;
+    }
     // First, before anything is opened: a development build never starts
     // without a profile of its own (`profile_refusal`).
     let info_plist = std::env::current_exe()
@@ -471,11 +500,12 @@ fn main() -> Result<()> {
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
-        || args.iter().any(|a| a == "--powermove-mcp" || a == "--listen")
+        || mcp_mode
+        || eval_host
         || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
     if !headless {
         platform::route_sigterm();
-    } else if args.iter().any(|a| a == "--powermove-mcp" || a == "--listen") {
+    } else if mcp_mode || eval_host {
         headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
@@ -493,8 +523,6 @@ fn main() -> Result<()> {
             .context("Usage: powermove-native --gate-p1-smoke <manifest.json>")?;
         return smoke::run(PathBuf::from(manifest));
     }
-    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
-    let eval_host = args.iter().any(|a| a == "--listen");
     let mut eval_exports = None;
     let mut launch = None;
     let mut agent_run = None;

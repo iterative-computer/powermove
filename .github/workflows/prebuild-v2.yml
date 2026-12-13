@@ -1,0 +1,38 @@
+name: Prebuild Powermove V2
+# Main pushes prepare unsigned binaries only. Release Powermove V2 is always manual.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: powermove-prebuild-main
+  cancel-in-progress: true
+jobs:
+  compile:
+    if: github.repository == 'iterative-computer/powermove'
+    runs-on: macos-26
+    timeout-minutes: 340
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      PM_FFMPEG_DIR: ${{ github.workspace }}/target/ffmpeg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release packaging and artifact selection
+        run: python3 -m unittest discover -s apps/native/packaging/tests -p 'test_*.py'
+      - uses: ./.github/actions/compile-native
+      - name: Keep the exact executables, symbols and media libraries together
+        run: |
+          set -euo pipefail
+          cd "$CARGO_TARGET_DIR"
+          tar -cHf "$RUNNER_TEMP/native.tar" dist/powermove-native dist/powermove-native.dSYM \
+            dist/pm-store-helper dist/pm-glsl-compiler ffmpeg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ github.sha }}
+          path: ${{ runner.temp }}/native.tar
+          if-no-files-found: error
+          retention-days: 3

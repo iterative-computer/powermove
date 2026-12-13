@@ -19,6 +19,7 @@ sha2 = "0.10"
 sha1 = "0.10"
 flate2 = "1"
 regex = "1"
+percent-encoding = "2"
 url = "2.5"
 semver = "1"
 pm-captions = { path = "../../../../engine/crates/pm-captions" }

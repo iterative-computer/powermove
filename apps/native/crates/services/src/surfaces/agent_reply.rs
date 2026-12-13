@@ -2,6 +2,7 @@
 //! inert remote media and byte-range plans for agent replies. No HTML execution.
 //! Conversation grouping lives in pm-panel-agentpanel (work_groups).
 use super::{DocumentStamp, Flight, Ticket};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -34,6 +35,9 @@ pub fn media_type(path: &Path) -> Option<(MediaKind, &'static str)> {
     })
 }
 pub fn local_media(raw: &str, home: &Path) -> Option<PathBuf> {
+    local_path(raw, home).filter(|path| media_type(path).is_some())
+}
+fn local_path(raw: &str, home: &Path) -> Option<PathBuf> {
     let value = raw.trim();
     if value.contains('\0') {
         return None;
@@ -47,17 +51,25 @@ pub fn local_media(raw: &str, home: &Path) -> Option<PathBuf> {
             return None;
         }
         url.to_file_path().ok()?
-    } else if let Some(relative) = value.strip_prefix("~/") {
-        if !home.is_absolute() {
+    } else {
+        // Agent links can escape local paths even without a file:// scheme.
+        // Decode once, before validation. to_file_path already did this for URLs.
+        if !value.starts_with('/') && !value.starts_with("~/") {
             return None;
         }
-        home.join(relative)
-    } else {
-        PathBuf::from(value)
+        let decoded = percent_decode_str(value).decode_utf8().ok()?;
+        if let Some(relative) = decoded.strip_prefix("~/") {
+            if !home.is_absolute() || Path::new(relative).is_absolute() {
+                return None;
+            }
+            home.join(relative)
+        } else {
+            PathBuf::from(decoded.as_ref())
+        }
     };
     if !path.is_absolute()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
         || path.components().any(|c| matches!(c, Component::ParentDir))
-        || media_type(&path).is_none()
     {
         return None;
     }
@@ -83,19 +95,15 @@ impl ReplyMedia {
         }
     }
 }
-fn file_name(value: &str) -> String {
-    let path = value.split(['?', '#']).next().unwrap_or(value);
-    path.rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or(value)
-        .to_owned()
-}
 /// main's `mediaRun`: a local media path anywhere it's written; a web
 /// address only when written as an image (`![alt](https://…)`, `<img>`).
 fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMedia> {
     let name = |path: &str| {
         if alt.is_empty() {
-            file_name(path)
+            path.rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(path)
+                .to_owned()
         } else {
             alt.to_owned()
         }
@@ -119,7 +127,7 @@ fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMe
         let bare = target.split(['?', '#']).next().unwrap_or(target);
         return Some(ReplyMedia {
             kind: media_type(Path::new(bare)).map_or(MediaKind::Image, |(kind, _)| kind),
-            name: name(target),
+            name: name(bare),
             path: target.to_owned(),
             remote: true,
         });
@@ -130,6 +138,12 @@ fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMe
 /// `![alt](path)`, `[text](path)`, `<img src>`, a path in backticks, or a
 /// bare absolute or `~/` path. Fenced code is code, never media.
 pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
+    reply_targets(text, home).0
+}
+
+/// Only explicit local links, quoted paths and slash-terminated folder paths
+/// are candidates. The file worker verifies directories before showing them.
+pub fn reply_targets(text: &str, home: &Path) -> (Vec<ReplyMedia>, Vec<PathBuf>) {
     use regex::Regex;
     use std::sync::LazyLock;
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
@@ -142,7 +156,20 @@ pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
     static BARE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)^(?:~/|/)[^\s<>()\[\]`'"]*\.(?:png|jpe?g|gif|webp|avif|svg|bmp|mp4|m4v|mov|webm|mp3|m4a|wav|aac|ogg|flac)"#).unwrap()
     });
-    fn scan(text: &str, home: &Path, out: &mut Vec<ReplyMedia>) {
+    static DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^((?:~/|/)[^\s<>()\[\]\x60'"]+/)(?:[,.!?;:]?(?:\s|$)|[)\]"'])"#).unwrap()
+    });
+    fn scan(text: &str, home: &Path, out: &mut Vec<ReplyMedia>, folders: &mut Vec<PathBuf>) {
+        let folder = |target: &str, folders: &mut Vec<PathBuf>| {
+            if let Some(path) = local_path(target, home)
+                && path.file_name().is_some()
+                && media_type(&path).is_none()
+                && !folders.contains(&path)
+            {
+                // Strip trailing slashes so symlink_metadata checks the entry itself.
+                folders.push(path.components().collect());
+            }
+        };
         let push = |media: Option<ReplyMedia>, out: &mut Vec<ReplyMedia>| {
             if let Some(media) = media
                 && !out.iter().any(|m| m.path == media.path)
@@ -163,6 +190,7 @@ pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
                 let fence = &rest[..ticks];
                 if let Some(end) = rest[ticks..].find(fence) {
                     let inner = &rest[ticks..ticks + end];
+                    folder(inner.trim(), folders);
                     push(media_at(inner.trim(), "", false, home), out);
                     i += ticks + end + ticks;
                 } else {
@@ -184,7 +212,8 @@ pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
                 let label = &m[2];
                 // A linked image ([![alt](src)](url)) shows the picture too.
                 if !image {
-                    scan(label, home, out);
+                    scan(label, home, out, folders);
+                    folder(target, folders);
                 }
                 push(
                     media_at(target, if image { label } else { "" }, image, home),
@@ -193,7 +222,14 @@ pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
                 i += m[0].len();
                 continue;
             }
-            if matches!(prev, ' ' | '\t' | '\n' | '(' | '[' | '{' | '\'' | '"')
+            let boundary = matches!(prev, ' ' | '\t' | '\n' | '(' | '[' | '{' | '\'' | '"');
+            if boundary && let Some(m) = DIRECTORY.captures(rest) {
+                let target = &m[1];
+                folder(target, folders);
+                i += target.len();
+                continue;
+            }
+            if boundary
                 && let Some(m) = BARE.find(rest)
                 && !rest[m.end()..]
                     .chars()
@@ -219,8 +255,9 @@ pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
             prose.push('\n');
         }
     }
-    scan(&prose, home, &mut out);
-    out
+    let mut folders = Vec::new();
+    scan(&prose, home, &mut out, &mut folders);
+    (out, folders)
 }
 pub fn safe_link(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| {
@@ -363,6 +400,40 @@ mod tests {
         );
     }
     #[test]
+    fn reply_media_decodes_local_exports_once_before_naming_and_deduplicating() {
+        let home = Path::new("/Users/p");
+        let text = "[First](~/My%20Exports/01%20-%20A%2BB.mp4) \
+            [Same](file:///Users/p/My%20Exports/01%20-%20A%2BB.mp4) \
+            /tmp/02%20-%20Caf%C3%A9%20%232.mp4 \
+            `/tmp/03%20-%20literal%2520.mp4` \
+            ![](https://example.com/clip%201.mp4?token=a%2Bb)";
+        let found = reply_media(text, home);
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0].path, "/Users/p/My Exports/01 - A+B.mp4");
+        assert_eq!(found[0].name, "01 - A+B.mp4");
+        assert_eq!(found[1].name, "02 - Café #2.mp4");
+        assert_eq!(found[2].path, "/tmp/03 - literal%20.mp4");
+        assert_eq!(
+            found[3].path,
+            "https://example.com/clip%201.mp4?token=a%2Bb"
+        );
+        assert!(found[3].remote);
+    }
+    #[test]
+    fn decoded_local_media_still_requires_a_valid_local_media_path() {
+        let home = Path::new("/Users/p");
+        for raw in [
+            "~/%2E%2E/clip.mp4",
+            "~/%2Ftmp/clip.mp4",
+            "/tmp/clip%00.mp4",
+            "file:///tmp/clip%00.mp4",
+            "%2Ftmp/clip.mp4",
+            "/tmp/clip.mp4%2Etxt",
+        ] {
+            assert_eq!(local_media(raw, home), None, "{raw}");
+        }
+    }
+    #[test]
     fn reply_media_never_panics_on_any_unicode_reply() {
         // Pieces the parser reacts to, mixed with multi-byte characters.
         const PIECES: [&str; 22] = [
@@ -411,6 +482,18 @@ mod tests {
             }
             let _ = reply_media(&text, home);
         }
+    }
+    #[test]
+    fn folders_are_explicit_and_never_inferred_from_a_file_name() {
+        let home = Path::new("/Users/test");
+        let (files, folders) = reply_targets(
+            "In ~/Clips/, [Final](~/Final%20cuts/) and `~/Final cuts`\n\
+             ~/Other/.hidden.mp4 ~/Other/!one.mp4 ~/Other/two.mp4\n\
+             ```\n~/Ignored/\n```\n[Unsafe](~/../Private/) [Web](https://example.com/)",
+            home,
+        );
+        assert_eq!(folders, [home.join("Clips"), home.join("Final cuts")]);
+        assert_eq!(files.len(), 3);
     }
     #[test]
     fn local_media_requires_supported_absolute_paths_and_explicit_home() {

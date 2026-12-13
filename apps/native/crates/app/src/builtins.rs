@@ -722,6 +722,7 @@ impl Controller {
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
+        runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
         runtime.set_agent_capture(Arc::new(move |project, document, revision, time| {
             let matches = || {
                 observation_kernel
@@ -4844,10 +4845,15 @@ impl Controller {
                         }
                     } else {
                         cx.spawn(async move |this, cx| {
+                            let folder = reveal && input["folder"] == true;
                             let resolved = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    crate::platform::media_document(std::path::Path::new(&path))
+                                    crate::platform::reply_document(
+                                        std::path::Path::new(&path),
+                                        folder,
+                                        input["parent"].as_str().map(std::path::Path::new),
+                                    )
                                 })
                                 .await;
                             let outcome = match resolved {

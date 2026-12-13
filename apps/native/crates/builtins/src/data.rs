@@ -266,6 +266,8 @@ impl Backend {
         if self.model.is_none() {
             let published = self.published().ok_or("No open project")?;
             self.model = Some(Inspector::new(published.clone(), EffectClipboard::default()));
+            self.last_registries = None;
+            self.last_effects_hash = None;
             self.sync_model(published)?;
         }
         self.model.as_mut().ok_or_else(|| "No open project".into())

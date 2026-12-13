@@ -1379,27 +1379,18 @@ function normalizeLinkDest(raw: string): string | null {
 }
 
 function trimBareUrl(raw: string): { url: string; trailing: string } {
-  let end = raw.length;
-  while (end > 0) {
-    const ch = raw[end - 1]!;
-    if (/[.,;:!?'"\]}]/.test(ch)) {
-      end--;
-      continue;
-    }
-    if (ch === ")") {
-      const slice = raw.slice(0, end);
-      let opens = 0;
-      let closes = 0;
-      for (const c of slice) {
-        if (c === "(") opens++;
-        else if (c === ")") closes++;
-      }
-      if (closes > opens) {
-        end--;
-        continue;
-      }
-    }
-    break;
+  // Keep paired delimiters in paths, IPv6 hosts and JSON query values.
+  // Only unmatched closers and prose punctuation can trail the link.
+  const closers: string[] = [];
+  let end = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "(") closers.push(")");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "{") closers.push("}");
+    else if (ch === closers.at(-1)) closers.pop();
+    else if (/[.,;:!?'"\])}]/.test(ch)) continue;
+    end = i + 1;
   }
   return { url: raw.slice(0, end), trailing: raw.slice(end) };
 }
@@ -1499,8 +1490,9 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
   if (/^https?:\/\//i.test(dest)) {
     return { path: dest, remote: true };
   }
-  if (/^file:\/\//i.test(dest)) {
-    let local = dest.slice("file://".length);
+  // Inline previews and their buttons must match the native reply media path.
+  if (/^file:\/\//i.test(dest) || dest.startsWith("/") || dest.startsWith("~/")) {
+    let local = dest.replace(/^file:\/\//i, "");
     try {
       local = decodeURIComponent(local);
     } catch {
@@ -1508,11 +1500,7 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
     }
     return local ? { path: local, remote: false } : null;
   }
-  if (
-    dest.startsWith("/") ||
-    dest.startsWith("~/") ||
-    IMAGE_PATH_EXT.test(dest)
-  ) {
+  if (IMAGE_PATH_EXT.test(dest)) {
     return { path: dest, remote: false };
   }
   return null;

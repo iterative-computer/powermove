@@ -814,27 +814,14 @@ function ProseBlock({
               gap: t("metrics.text_padding"),
             }}
           >
-            <text style={{ ...strong, ...shrink, flexGrow: 1 }}>{caption}</text>
-            {send && (
-              <div style={{ ...row, gap: t("metrics.gap"), flexShrink: 0 }}>
-                <UI.PushButton
-                  style={cardControl}
-                  label={b.remote ? "Open in Browser" : "Open"}
-                  onClick={() =>
-                    send({ type: "openMedia", path: b.path, reveal: false })
-                  }
-                />
-                {!b.remote && (
-                  <UI.PushButton
-                    style={cardControl}
-                    label="Show in Finder"
-                    onClick={() =>
-                      send({ type: "openMedia", path: b.path, reveal: true })
-                    }
-                  />
-                )}
-              </div>
-            )}
+            {send ? (
+              <button role="button" label={b.remote ? "Open in Browser" : `Open ${caption}`}
+                tabIndex={0} style={{ ...target, ...row, ...shrink, flexGrow: 1 }}
+                onClick={() => send({ type: "openMedia", path: b.path, reveal: false })}>
+                <text style={fileLabel}>{caption}</text>
+              </button>
+            ) : <text style={fileLabel}>{caption}</text>}
+            {send && !b.remote && <Finder name={caption} path={b.path} send={send} />}
           </div>
         </div>
       );
@@ -2012,6 +1999,336 @@ const AssistantMessage = memo(AssistantMessageView, (a, b) => {
     inert(a.m) && inert(b.m) && JSON.stringify(a.m) === JSON.stringify(b.m)
   );
 });
+const fileRow: Style = {
+  ...target,
+  ...row,
+  flexShrink: 0,
+  height: t("metrics.agent_attachment"),
+};
+const fileLabel: Style = {
+  ...strong,
+  ...shrink,
+  whiteSpace: "nowrap",
+  textOverflow: "ellipsis",
+};
+const fileGroup: Style = {
+  ...column,
+  flexShrink: 0,
+  overflow: "hidden",
+  background: t("colors.panel_secondary"),
+  borderRadius: t("metrics.panel_radius"),
+};
+const hoverFile = {
+  hoverGroup: true,
+  hoverStyle: { background: t("colors.hover") },
+};
+
+function Finder({
+  id,
+  path,
+  name,
+  send,
+}: {
+  id?: string;
+  path: string;
+  name: string;
+  send: Send;
+}) {
+  return (
+    <button
+      id={id}
+      role="button"
+      title="Show in Finder"
+      label={`Show ${name} in Finder`}
+      tabIndex={0}
+      metadata={{ ...hoverFile, symbol: "finder" }}
+      style={{
+        ...target,
+        ...row,
+        justifyContent: "center",
+        flexShrink: 0,
+        width: t("metrics.agent_attachment_sent"),
+        height: t("metrics.agent_attachment_sent"),
+        color: t("colors.secondary"),
+        symbolSize: t("metrics.symbol_panel"),
+        borderRadius: t("metrics.inner_radius"),
+      }}
+      onClick={() => send({ type: "openMedia", path, reveal: true })}
+    />
+  );
+}
+
+function FileRow({
+  item,
+  id,
+  send,
+  nested = false,
+}: {
+  key?: string;
+  item: Obj;
+  id: string;
+  send: Send;
+  nested?: boolean;
+}) {
+  const path = str(item.path);
+  const name = str(item.name);
+  const kind = str(item.kind);
+  const remote = item.remote === true;
+  const poster = str(item.thumbnail);
+  const ext = path.match(/\.([a-z0-9]+)$/i)?.[1]?.toUpperCase();
+  const dimensions =
+    item.width && item.height ? ` · ${item.width} × ${item.height}` : "";
+  const detail =
+    !remote && kind === "video" && ext
+      ? ext + dimensions
+      : (MEDIA_KIND[kind] ?? "File") + (remote ? " on the web" : "");
+  const symbol = remote
+    ? "globe"
+    : kind === "audio"
+      ? "waveform"
+      : kind === "image"
+        ? "photo"
+        : "film";
+  return (
+    <div style={{ ...fileRow, paddingRight: t("metrics.gap") }}>
+      <button
+        id={id}
+        role="button"
+        title={remote ? "Open in Browser" : name}
+        label={remote ? `Open ${name} in Browser` : `Open ${name}`}
+        tabIndex={0}
+        onClick={() => send({ type: "openMedia", path, reveal: false })}
+        metadata={hoverFile}
+        style={{
+          ...fileRow,
+          ...shrink,
+          flexGrow: 1,
+          gap: t("metrics.inset"),
+          paddingLeft: t(nested ? "metrics.nav_row" : "metrics.inset"),
+        }}
+      >
+        <div
+          metadata={poster ? undefined : { symbol }}
+          style={{
+            ...row,
+            flexShrink: 0,
+            justifyContent: "center",
+            position: "relative",
+            width: t("metrics.row"),
+            height: t("metrics.agent_attachment_sent"),
+            borderRadius: t("metrics.media_small_radius"),
+            overflow: "hidden",
+            background: t("colors.fill"),
+            color: t("colors.secondary"),
+            symbolSize: t("metrics.symbol_panel"),
+          }}
+        >
+          {poster && (
+            <img
+              resource={poster}
+              alt={name}
+              style={{
+                position: "absolute",
+                inset: "fill",
+                borderRadius: t("metrics.media_small_radius"),
+              }}
+            />
+          )}
+          {poster && kind === "video" && (
+            <div
+              metadata={{ symbol: "play.fill" }}
+              style={{
+                color: t("colors.white"),
+                symbolSize: t("metrics.symbol_inline"),
+              }}
+            />
+          )}
+        </div>
+        <div style={{ ...column, ...shrink, flexGrow: 1 }}>
+          <text style={fileLabel}>{name}</text>
+          <text
+            style={{
+              ...faint,
+              ...shrink,
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {detail}
+          </text>
+        </div>
+      </button>
+      {!remote && (
+        <Finder id={`${id}-reveal`} path={path} name={name} send={send} />
+      )}
+    </div>
+  );
+}
+
+function FileList({
+  files,
+  id,
+  send,
+  nested = false,
+}: {
+  files: Obj[];
+  id: string;
+  send: Send;
+  nested?: boolean;
+}) {
+  return (
+    <div
+      metadata={{ agentFileList: true }}
+      style={{
+        ...column,
+        flexShrink: 0,
+        overflow: files.length > 4 ? "scroll" : "hidden",
+      }}
+    >
+      {files.map((item, index) => (
+        <FileRow
+          key={str(item.path)}
+          id={`${id}-${index}`}
+          item={item}
+          send={send}
+          nested={nested}
+        />
+      ))}
+    </div>
+  );
+}
+
+function FolderRow({
+  item,
+  id,
+  send,
+}: {
+  key?: string;
+  item: Obj;
+  id: string;
+  send: Send;
+}) {
+  const files = Array.isArray(item.children) ? item.children.map(obj) : [];
+  const [open, setOpen] = useState(false);
+  // Keep the rows for the exit animation, then remove their focus targets.
+  const [closing, setClosing] = useState(false);
+  useLayoutEffect(() => {
+    if (!closing) return;
+    const timer = setTimeout(() => setClosing(false), 220);
+    return () => clearTimeout(timer);
+  }, [closing]);
+  const name = str(item.name);
+  const count = files.length;
+  const noun =
+    count && files.every((f) => f.kind === "video") ? "video" : "media file";
+  const summary = count
+    ? `${count}${item.more ? "+" : ""} ${noun}${count === 1 ? "" : "s"}`
+    : "Show in Finder";
+  return (
+    <div style={fileGroup}>
+      <div style={{ ...fileRow, paddingRight: t("metrics.gap") }}>
+        <button
+          id={id}
+          role="button"
+          label={`${name}, ${summary}`}
+          title={name}
+          aria-expanded={count ? open : undefined}
+          tabIndex={0}
+          metadata={hoverFile}
+          onClick={() => {
+            if (!count)
+              return send({
+                type: "openMedia",
+                path: str(item.path),
+                reveal: true,
+              });
+            setClosing(open);
+            setOpen(!open);
+          }}
+          style={{
+            ...fileRow,
+            ...shrink,
+            flexGrow: 1,
+            paddingLeft: t("metrics.inset"),
+            gap: t("metrics.gap"),
+          }}
+        >
+          {count > 0 && <Chevron open={open} />}
+          <div
+            metadata={{ symbol: "folder.fill" }}
+            style={{
+              color: t("colors.accent"),
+              symbolSize: t("metrics.media_folder_glyph"),
+              flexShrink: 0,
+            }}
+          />
+          <div style={{ ...column, ...shrink, flexGrow: 1 }}>
+            <text style={fileLabel}>{name}</text>
+            <text style={faint}>{summary}</text>
+          </div>
+        </button>
+        <Finder
+          id={`${id}-reveal`}
+          name={name}
+          path={str(item.path)}
+          send={send}
+        />
+      </div>
+      <div
+        metadata={{ pmKit: { agentFolder: open, rows: Math.min(count, 4) } }}
+        style={{ ...column, flexShrink: 0, overflow: "hidden" }}
+      >
+        {(open || closing) && (
+          <FileList files={files} id={id} send={send} nested />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReplyFiles({
+  media,
+  rowId,
+  send,
+}: {
+  media: Json[];
+  rowId: string;
+  send: Send;
+}) {
+  const items = media.map(obj);
+  const files = items.filter((it) => {
+    const p = str(it.path);
+    return (
+      it.kind !== "folder" &&
+      !(
+        it.kind === "image" &&
+        (p.startsWith("/tmp/") ||
+          p.startsWith("/private/tmp/") ||
+          p.includes("/captures/capture_"))
+      )
+    );
+  });
+  return (
+    <>
+      {files.length > 0 && (
+        <div style={fileGroup}>
+          <FileList files={files} id={`${rowId}-media`} send={send} />
+        </div>
+      )}
+      {items
+        .filter((it) => it.kind === "folder")
+        .map((item, index) => (
+          <FolderRow
+            key={str(item.path)}
+            id={`${rowId}-folder-${index}`}
+            item={item}
+            send={send}
+          />
+        ))}
+    </>
+  );
+}
+
 /** What a reply names besides its words: interactive visual replies (each
  * opens in its own viewer) and the images, videos and sounds it mentions
  * (each opens in its own app; a web address only when asked). */
@@ -2060,62 +2377,7 @@ function ReplyCards({
           </div>
         );
       })}
-      {media
-        .filter((item) => {
-          const it = obj(item);
-          const p = str(it.path);
-          const isTempCapture =
-            str(it.kind) === "image" &&
-            (p.startsWith("/tmp/") ||
-              p.startsWith("/private/tmp/") ||
-              p.includes("/captures/capture_"));
-          return !isTempCapture;
-        })
-        .map((item, index) => {
-        const it = obj(item);
-        const path = str(it.path);
-        const remote = it.remote === true;
-        return (
-          <div
-            key={path || index}
-            role="group"
-            label={str(it.name)}
-            style={{
-              ...card,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: t("metrics.gap"),
-            }}
-          >
-            <div style={{ ...column, ...shrink, flexGrow: 1 }}>
-              <text style={{ ...strong, ...shrink }}>{str(it.name)}</text>
-              <text style={faint}>
-                {(MEDIA_KIND[str(it.kind)] ?? "File") +
-                  (remote ? " on the web" : "")}
-              </text>
-            </div>
-            <div style={{ ...row, gap: t("metrics.text_padding"), flexShrink: 0 }}>
-              <UI.PushButton
-                id={`${m.rowId}-media-${index}`}
-                style={cardControl}
-                label={remote ? "Open in Browser" : "Open"}
-                onClick={() => send({ type: "openMedia", path, reveal: false })}
-              />
-              {!remote && (
-                <UI.PushButton
-                  id={`${m.rowId}-media-${index}-reveal`}
-                  style={cardControl}
-                  label="Show in Finder"
-                  onClick={() =>
-                    send({ type: "openMedia", path, reveal: true })
-                  }
-                />
-              )}
-            </div>
-          </div>
-        );
-      })}
+      <ReplyFiles media={media} rowId={rowId} send={send} />
     </>
   );
 }

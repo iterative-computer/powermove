@@ -1,5 +1,8 @@
 /** V1–3 effect, transition, and custom layer definitions use the same wrapper and prelude in v4. */
-import { validateEffect, validateTransition } from "../../compat/src/frozen/host/glsl";
+import {
+  validateEffect,
+  validateTransition,
+} from "../../compat/src/frozen/host/glsl";
 import { validateExtensionLayerDefinition } from "../../compat/src/frozen/host/extension-layers";
 import { definitionSnapshots } from "../../compat/src/definitions";
 import type { EffectDefinition } from "./effect-definition";

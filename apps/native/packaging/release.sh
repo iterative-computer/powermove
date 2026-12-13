@@ -59,9 +59,9 @@ build)
   export KACHE_CACHE_EXECUTABLES=0
   # require-core: the build fails rather than ship a stub Aero core.
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
-  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
-  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
-  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-glsl --bin pm-glsl-compiler
+  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
+  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
+  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-glsl --bin pm-glsl-compiler
   ;;
 app)
   version

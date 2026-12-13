@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
 import {
@@ -3077,6 +3078,91 @@ test("Review Cuts: checks first, safe edits grouped by kind; open, Keep All and 
     { type: "cutRestore", id: "c2" },
     { type: "cutKeep", ids: ["c1", "c3"] },
   ]);
+  assertWire(commits);
+  root.dispose();
+});
+
+test("reply files stay flat until a folder is returned, with separate Finder actions", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const files = Array.from({ length: 6 }, (_, i) => ({
+    kind: "video",
+    path: `/Movies/Clips/${i}.mp4`,
+    name: `${i}.mp4`,
+    remote: false,
+    width: 1080,
+    height: 1920,
+    thumbnail: "agent-thumb/0123456789abcdef0123456789abcdef",
+  }));
+  const render = (media: Json[]) =>
+    root.render(
+      <AgentView
+        publication={withRows([
+          turn()[0]!,
+          {
+            id: "history:r",
+            commandId: "r",
+            chosen: {},
+            open: false,
+            value: { role: "assistant", text: "Your clips are ready.", media },
+          },
+        ])}
+        send={(a) => actions.push(a)}
+      />,
+    );
+  await render(files);
+  expect(byId(root, "history:r-folder-0")).toBeUndefined();
+  expect(root.inspect().nodes.some((n) => n.text === "MP4 · 1080 × 1920")).toBe(
+    true,
+  );
+  const finder = byId(root, "history:r-media-1-reveal");
+  expect(finder.props.metadata).toMatchObject({ symbol: "finder" });
+  await root.drive(finder.id, "click");
+  await render([
+    { kind: "folder", path: "/Movies/Clips", name: "Clips", children: files },
+  ]);
+  const folder = "history:r-folder-0";
+  const token = () =>
+    (byId(root, "agent-conversation").props.metadata as Record<string, Json>)
+      .scrollToken;
+  const before = token();
+  expect(byId(root, folder + "-0")).toBeUndefined();
+  await root.drive(byId(root, folder).id, "click");
+  expect(byId(root, folder).props["aria-expanded"]).toBe(true);
+  expect(token()).toBe(before);
+  expect(
+    root
+      .inspect()
+      .nodes.some(
+        (n) =>
+          (n.props.metadata as { pmKit?: { rows?: number } } | undefined)?.pmKit
+            ?.rows === 4,
+      ),
+  ).toBe(true);
+  await root.drive(byId(root, folder + "-2").id, "click");
+  await root.drive(byId(root, folder + "-2-reveal").id, "click");
+  await root.drive(byId(root, folder + "-reveal").id, "click");
+  expect(actions).toEqual([
+    { type: "openMedia", path: files[1]!.path, reveal: true },
+    { type: "openMedia", path: files[2]!.path, reveal: false },
+    { type: "openMedia", path: files[2]!.path, reveal: true },
+    { type: "openMedia", path: "/Movies/Clips", reveal: true },
+  ]);
+  await root.drive(byId(root, folder).id, "click");
+  expect(byId(root, folder).props["aria-expanded"]).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  expect(byId(root, folder + "-0")).toBeUndefined();
+  expect(token()).toBe(before);
+  await render([
+    { kind: "folder", path: "/Movies/Empty", name: "Empty", children: [] },
+  ]);
+  expect(byId(root, folder).props["aria-expanded"]).toBeUndefined();
+  await root.drive(byId(root, folder).id, "click");
+  expect(actions.at(-1)).toEqual({
+    type: "openMedia",
+    path: "/Movies/Empty",
+    reveal: true,
+  });
   assertWire(commits);
   root.dispose();
 });
