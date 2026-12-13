@@ -193,14 +193,6 @@ impl DisplayLink {
             _target: target,
         }
     }
-    pub fn set_preferred_rate(&self, min_hz: f32, max_hz: f32, preferred_hz: f32) {
-        if let Some(link) = &self.link {
-            let max_hz = max_hz.clamp(24., 120.);
-            let min_hz = min_hz.clamp(15., max_hz);
-            let preferred_hz = preferred_hz.clamp(min_hz, max_hz);
-            link.setPreferredFrameRateRange(CAFrameRateRange::new(min_hz, max_hz, preferred_hz));
-        }
-    }
     pub fn set_paused(&self, paused: bool) {
         if let Some(link) = &self.link {
             link.setPaused(paused);

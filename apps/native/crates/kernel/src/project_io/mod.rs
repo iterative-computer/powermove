@@ -506,11 +506,6 @@ fn verify_media(file: &File, path: &Path, media: &[&MediaRecord]) -> Result<(), 
     .collect()
 }
 
-fn open_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PM_OPEN_TRACE").is_some())
-}
-
 /// Opens a project file. **Blocking**: run it off the UI thread.
 pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, ProjectIoError> {
     open_project_inner(path, options, false)
@@ -531,7 +526,6 @@ fn open_project_inner(
     options: OpenOptions,
     defer_history: bool,
 ) -> Result<OpenedProject, ProjectIoError> {
-    let t0 = std::time::Instant::now();
     // Before the first read of the file: the version's stat proves its bytes
     // later only if this sample is past the tick of its stamps.
     let taken = durable::wall_ns();
@@ -565,16 +559,12 @@ fn open_project_inner(
     let stop = std::sync::atomic::AtomicBool::new(false);
     let (container_and_history, hash, media_check) = std::thread::scope(|scope| {
         let whole = scope.spawn(|| hash_project_file(&file, path, before.size, &stop));
-        let t_read = std::time::Instant::now();
         let container = read_container_with_history(
             &file,
             ReadOptions {
                 verify_media: false,
             },
         );
-        if open_trace() {
-            eprintln!("OPEN_TRACE read_container={:.1}ms", t_read.elapsed().as_secs_f64() * 1e3);
-        }
         if container.is_err() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let hash = whole
@@ -585,7 +575,6 @@ fn open_project_inner(
         let Ok((container, raw_history)) = container else {
             unreachable!()
         };
-        let t_med = std::time::Instant::now();
         let media_check = if options.verify_media {
             let records: Vec<&MediaRecord> = container
                 .media
@@ -596,19 +585,12 @@ fn open_project_inner(
         } else {
             Ok(())
         };
-        if open_trace() {
-            eprintln!("OPEN_TRACE verify_media={:.1}ms", t_med.elapsed().as_secs_f64() * 1e3);
-        }
         if media_check.is_err() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let t_join = std::time::Instant::now();
         let hash = whole
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if open_trace() {
-            eprintln!("OPEN_TRACE hash_join_wait={:.1}ms total_io={:.1}ms", t_join.elapsed().as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
-        }
         (Ok((container, raw_history)), hash, media_check)
     });
     let (container, raw_history) = container_and_history?;
@@ -724,7 +706,6 @@ fn from_container_with_history(
 ) -> Result<OpenedProject, ProjectIoError> {
     let format = container.format;
     // `document.proj || document`.
-    let t_pre = std::time::Instant::now();
     let (mut fields, mut project, wrapped) = match container.document {
         Value::Object(mut map) if map.get("proj").is_some_and(Value::is_truthy) => {
             let proj = map.remove("proj").unwrap_or(Value::Null);
@@ -833,13 +814,6 @@ fn from_container_with_history(
     let workspace = fields.remove("ws");
     normalize_compositions(&mut project);
     let open_comp = open_comp_id(&project).map(str::to_owned);
-    let t_fc = std::time::Instant::now();
-    if open_trace() {
-        eprintln!(
-            "OPEN_TRACE pre_canon={:.1}ms",
-            t_pre.elapsed().as_secs_f64() * 1e3
-        );
-    }
     const DEFER_HISTORY_MIN_BYTES: usize = 256 * 1024;
     let deferred = if defer_history
         && raw_history
@@ -852,34 +826,19 @@ fn from_container_with_history(
         None
     };
     let ((document, open_comp_final), (retained_history, history)) = if deferred.is_some() {
-        let td = std::time::Instant::now();
         let canonical = canonical_with_vectors(project);
         let oc = open_comp_id(&canonical).map(str::to_owned);
         let doc = pm_model::Document::new(Some(canonical), 1);
-        if open_trace() {
-            eprintln!(
-                "OPEN_TRACE doc_canon_and_new={:.1}ms (history deferred)",
-                td.elapsed().as_secs_f64() * 1e3
-            );
-        }
         ((doc, oc), (None, None))
     } else {
         pm_model::parallel::join(
             || {
-                let td = std::time::Instant::now();
                 let canonical = canonical_with_vectors(project);
                 let oc = open_comp_id(&canonical).map(str::to_owned);
                 let doc = pm_model::Document::new(Some(canonical), 1);
-                if open_trace() {
-                    eprintln!(
-                        "OPEN_TRACE doc_canon_and_new={:.1}ms",
-                        td.elapsed().as_secs_f64() * 1e3
-                    );
-                }
                 (doc, oc)
             },
             || {
-                let th = std::time::Instant::now();
                 let res = if let Some(raw) = raw_history {
                     let (retained, history) =
                         History::from_saved_json(raw.json(), open_comp.as_deref());
@@ -898,22 +857,10 @@ fn from_container_with_history(
                         },
                     )
                 };
-                if open_trace() {
-                    eprintln!(
-                        "OPEN_TRACE history_import={:.1}ms",
-                        th.elapsed().as_secs_f64() * 1e3
-                    );
-                }
                 res
             },
         )
     };
-    if open_trace() {
-        eprintln!(
-            "OPEN_TRACE from_container_parallel={:.1}ms",
-            t_fc.elapsed().as_secs_f64() * 1e3
-        );
-    }
     drop(parsed_history);
     let opened = OpenedProject {
         file: ProjectFile {
@@ -936,36 +883,18 @@ fn from_container_with_history(
         history,
         pending_history: deferred,
     };
-    let t_pr = std::time::Instant::now();
     crate::memory::pressure_relief();
-    if open_trace() {
-        eprintln!(
-            "OPEN_TRACE pressure_relief={:.1}ms",
-            t_pr.elapsed().as_secs_f64() * 1e3
-        );
-    }
     Ok(opened)
 }
 
 /// Share the vector upgrade between file and library opens.
 pub(crate) fn canonical_with_vectors(project: Value) -> Value {
-    let t0 = std::time::Instant::now();
     let mut canonical = crate::model::to_canonical_without_key_ids(project);
-    let t1 = std::time::Instant::now();
     let _ = pm_eval::vector::migrate_project(
         &mut canonical,
         Some(Arc::new(pm_wasm::expr::PmExpressions)),
     );
-    let t2 = std::time::Instant::now();
     crate::model::name_keys_without_ids(&mut canonical);
-    if open_trace() {
-        eprintln!(
-            "OPEN_TRACE canon_sub to_canon={:.1}ms migrate={:.1}ms name_keys={:.1}ms",
-            (t1 - t0).as_secs_f64() * 1e3,
-            (t2 - t1).as_secs_f64() * 1e3,
-            t2.elapsed().as_secs_f64() * 1e3,
-        );
-    }
     canonical
 }
 

@@ -2535,12 +2535,7 @@ impl Window {
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
-    #[track_caller]
     pub fn refresh(&mut self) {
-        if crate::view::draw_trace_enabled() {
-            let loc = std::panic::Location::caller();
-            eprintln!("PM_REFRESH {}:{}", loc.file(), loc.line());
-        }
         if self.invalidator.not_drawing() {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
