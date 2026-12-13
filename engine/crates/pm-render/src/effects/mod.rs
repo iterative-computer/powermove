@@ -67,7 +67,7 @@ struct Entry {
     /// The source hash the status belongs to.
     key: pm_glsl::Key,
     status: Status,
-    prepared: Option<Arc<Prepared>>,
+    prepared: std::sync::OnceLock<Arc<Prepared>>,
     /// Built on first use (the Metal compiler runs there).
     program: Option<GpuProgram>,
     /// The last build failed because of the compiler: built again after
@@ -86,7 +86,23 @@ struct Entry {
     /// from the top of `main()` (e.g. `if (res >= 0.999) { o = crisp; return; }`).
     /// When the entire guard holds for a step's evaluated parameters, the shader is
     /// guaranteed bit-identical to `u_tex` and the entire effect pass is skipped.
-    identity: Option<IdentityGuard>,
+    identity: std::sync::OnceLock<Option<IdentityGuard>>,
+}
+
+impl Entry {
+    // First use may be identity analysis, prewarm, or a draw. All three
+    // must see the same translated program and active uniform blocks.
+    fn prepared(&self, cache: &pm_glsl::Cache, context: &str) -> Result<&Arc<Prepared>, Failure> {
+        if let Some(prepared) = self.prepared.get() {
+            return Ok(prepared);
+        }
+        let (src, offset) = self.lazy_source.as_ref().ok_or_else(|| {
+            Failure::new(pm_glsl::FailureStage::Rewrite, "no prepared program")
+        })?;
+        let translated = prepare_trusted_shared(cache, context, src, *offset);
+        let prepared = translated.as_ref().as_ref().map_err(Clone::clone)?;
+        Ok(self.prepared.get_or_init(|| Arc::new(prepared.clone())))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,9 +173,15 @@ fn strip_glsl_comments(source: &str) -> String {
     code
 }
 
-fn param_uniform(key: &str, index: usize, color: bool, active: impl FnOnce(&str) -> bool) -> String {
+fn param_uniform(
+    key: &str,
+    index: usize,
+    color: bool,
+    fragment: Option<&pm_glsl::reflect::Block>,
+    vertex: Option<&pm_glsl::reflect::Block>,
+) -> String {
     let named = format!("u_{key}");
-    if active(&named) {
+    if program::active(fragment, &named) || program::active(vertex, &named) {
         named
     } else {
         format!("{}{index}", if color { "u_c" } else { "u_p" })
@@ -335,6 +357,7 @@ fn parse_guard(
 }
 
 fn parse_identity_clauses(
+    prepared: &Prepared,
     source: &str,
     params: &[pm_protocol::definitions::ParamSpec],
 ) -> Option<IdentityGuard> {
@@ -356,11 +379,25 @@ fn parse_identity_clauses(
             }
         }
     }
-    // A named uniform used by the guard is active. If it occurs anywhere
-    // else, conservatively decline to prove a guard through its fallback.
-    let identifiers: std::collections::HashSet<_> = code
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .collect();
+    // Reject possible local declarations, including function parameters and
+    // comma-separated declarators. Only global uniforms may declare u_* names.
+    for statement in code.split([';', '}']) {
+        if statement.split_whitespace().next() == Some("uniform") {
+            continue;
+        }
+        for (at, _) in statement.match_indices("u_") {
+            let before = &statement[..at];
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let previous = before.trim_end().chars().next_back();
+            if previous.is_none_or(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ',' | ']')) {
+                return None;
+            }
+        }
+    }
+    let fragment = prepared.fragment.reflection.block.as_ref();
+    let vertex = prepared.vertex.reflection.block.as_ref();
     let mut bindings = UniformParams::new();
     for (index, spec) in params.iter().enumerate() {
         use pm_protocol::definitions::ParamSpec;
@@ -369,8 +406,10 @@ fn parse_identity_clauses(
             return None;
         }
         let color = matches!(spec, ParamSpec::Color { .. });
-        let name = param_uniform(spec.key(), index, color, |n| identifiers.contains(n));
-        let numeric = matches!(spec, ParamSpec::Number { .. }) && floats.contains(name.as_str());
+        let name = param_uniform(spec.key(), index, color, fragment, vertex);
+        let numeric = matches!(spec, ParamSpec::Number { .. })
+            && floats.contains(name.as_str())
+            && program::active(fragment, &name);
         bindings
             .entry(name)
             .and_modify(|p| *p = None)
@@ -554,6 +593,19 @@ mod physical_tests {
         }
     }
 
+    fn parse_guard(
+        source: &str,
+        params: &[pm_protocol::definitions::ParamSpec],
+    ) -> Option<super::IdentityGuard> {
+        let shader = format!(
+            "#version 300 es\nprecision highp float;
+             in vec2 v_st; uniform sampler2D u_tex; uniform int u_pass; out vec4 o;
+             void mutate(inout vec4 c) {{ c *= .5; }} {source}"
+        );
+        let prepared = pm_glsl::pipeline::prepare_trusted_in_process(&shader, 0).unwrap();
+        super::parse_identity_clauses(&prepared, source, params)
+    }
+
     #[test]
     fn identity_rebinds_positional_guards_on_reinstall() {
         let mut effects = super::Effects::new("test");
@@ -564,7 +616,7 @@ mod physical_tests {
         let key = (def.kind, def.id.clone());
         for expected in ["amount", "second"] {
             effects.set_snapshot(&set).unwrap();
-            let Some(super::IdentityGuard::Comparison(c)) = &effects.entries[&key].identity else {
+            let Some(super::IdentityGuard::Comparison(c)) = effects.identity_guard(&key) else {
                 panic!("expected blur guard");
             };
             assert_eq!(c.param, expected);
@@ -573,11 +625,38 @@ mod physical_tests {
     }
 
     #[test]
+    fn identity_rejects_toggle_falling_back_over_numeric_guard() {
+        let source = "uniform float u_p1;
+            void main() {
+                if (u_p1 < .5) { o = texture(u_tex,v_st); return; }
+                float u_enabled = 1.;
+                o = vec4(u_enabled);
+            }";
+        let toggle = pm_protocol::definitions::ParamSpec::Toggle {
+            key: "enabled".into(),
+            default: true,
+        };
+        let inactive = "uniform float u_p1, u_enabled; void main() {
+            if (u_p1 < .5) { o = texture(u_tex,v_st); return; } o = vec4(1.); }";
+        let params = [num("p1"), toggle];
+        assert!(parse_guard(source, &params).is_none());
+        assert!(parse_guard(inactive, &params).is_none());
+    }
+
+    #[test]
+    fn identity_rejects_shadowed_uniform_after_guard() {
+        let source = "uniform float u_amount; void main() {
+            if (u_amount < .5) { o = texture(u_tex,v_st); return; }
+            float u_amount = 1.; o = vec4(u_amount); }";
+        assert!(parse_guard(source, &[num("amount")]).is_none());
+    }
+
+    #[test]
     fn identity_rejects_unbound_positional_alias() {
         let source = "uniform float u_amount, u_p0;
             void main() { if (u_p0 > .25) { o = texture(u_tex,v_st); return; }
             o = vec4(u_amount); }";
-        assert!(super::parse_identity_clauses(source, &[num("amount")]).is_none());
+        assert!(parse_guard(source, &[num("amount")]).is_none());
     }
 
     #[test]
@@ -592,8 +671,8 @@ mod physical_tests {
                 GradientStop { position: 1., color: [1.; 4] },
             ],
         };
-        assert!(super::parse_identity_clauses(source, &[num("rampCount")]).is_some());
-        assert!(super::parse_identity_clauses(source, &[num("rampCount"), ramp]).is_none());
+        assert!(parse_guard(source, &[num("rampCount")]).is_some());
+        assert!(parse_guard(source, &[num("rampCount"), ramp]).is_none());
     }
 
     #[test]
@@ -601,21 +680,23 @@ mod physical_tests {
         let source = "uniform float u_amount; void main() {
             if (u_amount > .25) { o = texture(u_tex,v_st); return; } o = vec4(0.); }";
         for ty in ["int", "bool", "vec4"] {
-            let shader = source.replace("float", ty);
-            assert!(super::parse_identity_clauses(&shader, &[num("amount")]).is_none());
+            let shader = source
+                .replace("float", ty)
+                .replace("u_amount > .25", "float(u_amount) > .25");
+            assert!(parse_guard(&shader, &[num("amount")]).is_none());
         }
         let toggle = pm_protocol::definitions::ParamSpec::Toggle {
             key: "amount".into(),
             default: false,
         };
-        assert!(super::parse_identity_clauses(source, &[toggle]).is_none());
+        assert!(parse_guard(source, &[toggle]).is_none());
     }
 
     #[test]
     fn identity_requires_a_uniform_guard_and_an_untouched_sample() {
         use super::plan::{Binding, Param};
         let parse = |body: &str| {
-            super::parse_identity_clauses(
+            parse_guard(
                 &format!("uniform float u_resolve; void main() {{ {body} o = vec4(0.); }}"),
                 &[num("resolve")],
             )
@@ -650,7 +731,7 @@ mod physical_tests {
 
     #[test]
     fn identity_clauses_detected_for_dot_matrix_blur_and_progressive_blur() {
-        let dm = super::parse_identity_clauses(
+        let dm = parse_guard(
             "uniform float u_resolve; void main() {\n\
                vec4 crisp = texture(u_tex, v_st);\n\
                float res = clamp(u_resolve / 100.0, 0.0, 1.0);\n\
@@ -659,14 +740,20 @@ mod physical_tests {
              }",
             &[num("pitch"), num("resolve")],
         );
-        let super::IdentityGuard::Comparison(dm) = dm.unwrap() else {
+        let dm = dm.unwrap();
+        assert!(dm.holds(&[super::plan::Param {
+            key: "resolve".into(),
+            color: false,
+            value: super::plan::Binding::Float(100.),
+        }]));
+        let super::IdentityGuard::Comparison(dm) = dm else {
             panic!("expected one uniform comparison");
         };
         assert_eq!(dm.param, "resolve");
         assert!(dm.holds(100.0));
         assert!(!dm.holds(50.0));
 
-        let blur = super::parse_identity_clauses(
+        let blur = parse_guard(
             "uniform float u_p0; void main() {\n\
                float r = u_p0;\n\
                if (r < .25) { o = texture(u_tex, v_st); return; }\n\
@@ -682,7 +769,7 @@ mod physical_tests {
         assert!(blur.holds(0.0));
         assert!(!blur.holds(4.0));
 
-        let pb = super::parse_identity_clauses(
+        let pb = parse_guard(
             "uniform float u_mix; void main() {\n\
                vec4 original = texture(u_tex, v_st);\n\
                float radius = 5.0;\n\
@@ -1170,7 +1257,7 @@ impl Effects {
             // The program is source-keyed, but positional bindings depend on
             // the current parameter order and types.
             if snapshot.kind == DefinitionKind::Effect {
-                entry.identity = parse_identity_clauses(&glsl.source, &snapshot.params);
+                entry.identity.take();
             }
             return definition_error(&snapshot.id, &entry.status);
         }
@@ -1181,17 +1268,13 @@ impl Effects {
                 Entry {
                     key: source_key,
                     status: Status::Ready,
-                    prepared: None,
+                    prepared: Default::default(),
                     program: None,
                     retry: None,
                     physical: physical_idiom(&glsl.source),
                     trusted_builtin: true,
                     lazy_source: Some((glsl.source.clone(), glsl.body_line_offset)),
-                    identity: if snapshot.kind == DefinitionKind::Effect {
-                        parse_identity_clauses(&glsl.source, &snapshot.params)
-                    } else {
-                        None
-                    },
+                    identity: Default::default(),
                 },
             );
             return None;
@@ -1232,17 +1315,13 @@ impl Effects {
             Entry {
                 key: source_key,
                 status,
-                prepared,
+                prepared: prepared.map(Into::into).unwrap_or_default(),
                 program: None,
                 retry: None,
                 physical: physical_idiom(&glsl.source),
                 trusted_builtin: false,
                 lazy_source: None,
-                identity: if snapshot.kind == DefinitionKind::Effect {
-                    parse_identity_clauses(&glsl.source, &snapshot.params)
-                } else {
-                    None
-                },
+                identity: Default::default(),
             },
         );
         error
@@ -1276,17 +1355,27 @@ impl Effects {
         {
             return false;
         }
-        let Some(entry) = self.entries.get(&(
+        self.identity_guard(&(
             DefinitionKind::Effect,
             DefinitionId::from(step.definition.as_str()),
-        )) else {
-            return false;
-        };
-        matches!(entry.status, Status::Ready)
-            && entry
-                .identity
-                .as_ref()
-                .is_some_and(|guard| guard.holds(&step.params))
+        ))
+        .is_some_and(|guard| guard.holds(&step.params))
+    }
+
+    fn identity_guard(&self, key: &(DefinitionKind, DefinitionId)) -> Option<&IdentityGuard> {
+        let entry = self.entries.get(key)?;
+        if !matches!(entry.status, Status::Ready) {
+            return None;
+        }
+        entry
+            .identity
+            .get_or_init(|| {
+                let def = self.set.get(key.0, &key.1)?;
+                let glsl = def.glsl.as_ref()?;
+                let prepared = entry.prepared(&self.cache, &self.context).ok()?;
+                parse_identity_clauses(prepared, &glsl.source, &def.params)
+            })
+            .as_ref()
     }
 
     /// Every definition-scoped failure (refused and fallback programs).
@@ -1314,7 +1403,7 @@ impl Effects {
         }
         for entry in self.entries.values_mut() {
             entry.program = None;
-            if (entry.prepared.is_some() || entry.lazy_source.is_some())
+            if (entry.prepared.get().is_some() || entry.lazy_source.is_some())
                 && matches!(entry.status, Status::NeedsFallback(_))
             {
                 entry.status = Status::Ready;
@@ -1539,19 +1628,10 @@ impl Effects {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            if entry.prepared.is_none()
-                && entry.program.is_none()
-                && matches!(entry.status, Status::Ready)
-                && let Some((src, line_offset)) = entry.lazy_source.as_ref()
-            {
-                let res = prepare_trusted_shared(&self.cache, &self.context, src, *line_offset);
-                if let Ok(p) = res.as_ref() {
-                    entry.prepared = Some(Arc::new(p.clone()));
-                }
+            if entry.program.is_some() || !matches!(entry.status, Status::Ready) {
+                continue;
             }
-            let (Status::Ready, None, Some(prepared)) =
-                (&entry.status, &entry.program, &entry.prepared)
-            else {
+            let Ok(prepared) = entry.prepared(&self.cache, &self.context) else {
                 continue;
             };
             if entry
@@ -1673,19 +1753,7 @@ impl Effects {
             let built = match forced {
                 Some(f) => Err(f),
                 None => {
-                    if entry.prepared.is_none()
-                        && let Some((src, line_offset)) = entry.lazy_source.as_ref()
-                    {
-                        let res =
-                            prepare_trusted_shared(&self.cache, &self.context, src, *line_offset);
-                        match res.as_ref() {
-                            Ok(p) => entry.prepared = Some(Arc::new(p.clone())),
-                            Err(f) => return Err(f.clone()),
-                        }
-                    }
-                    let prepared = entry.prepared.as_ref().ok_or_else(|| {
-                        Failure::new(pm_glsl::FailureStage::Rewrite, "no prepared program")
-                    })?;
+                    let prepared = entry.prepared(&self.cache, &self.context)?;
                     GpuProgram::from_prepared_cached(
                         device,
                         prepared,

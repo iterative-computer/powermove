@@ -17,7 +17,7 @@ use pm_protocol::color::{Precision, WorkingEncoding};
 use pm_protocol::definitions::DefinitionKind;
 
 use super::plan::{Binding, EffectStep, Param, TransitionStep};
-use super::program::{Call, GpuProgram, active};
+use super::program::{Call, GpuProgram};
 use super::watchdog::{FrameTimer, Span, Subject};
 use super::{Effects, SimpleOp};
 use crate::capability::{Feature, Unsupported};
@@ -163,10 +163,13 @@ pub(crate) fn stop_calls(key:&str, stops:&super::plan::StopBindings)->Vec<(Strin
 fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
         if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
-        let name = super::param_uniform(&p.key, index, p.color, |named| {
-            active(program.fragment_block.as_ref(), named)
-                || active(program.vertex_block.as_ref(), named)
-        });
+        let name = super::param_uniform(
+            &p.key,
+            index,
+            p.color,
+            program.fragment_block.as_ref(),
+            program.vertex_block.as_ref(),
+        );
         let call = match p.value {
             Binding::Stops(_) => unreachable!("stop collections bind named uniforms above"),
             Binding::Float(v) => f(&[v]),
