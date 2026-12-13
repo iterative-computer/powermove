@@ -345,6 +345,7 @@ fn preview_video_conversion_does_not_replace_the_exact_source() {
         (target, pixels)
     };
     let (exact, pixels) = convert(&mut media, false);
+    assert_eq!(exact.format(), wgpu::TextureFormat::Rgba16Float);
     let (preview, _) = convert(&mut media, true);
     assert_eq!(
         (preview.width(), preview.height()),

@@ -2421,7 +2421,9 @@ impl MediaCache {
             self.deinterlacer = Some(Deinterlacer::new(device));
         }
         let preview = key.preview;
-        let compact = (!export && !source_exact && precision != Precision::Float32)
+        // Only preview conversions have a distinct cache key. A regular
+        // viewer frame must keep the same precision as its export.
+        let compact = preview.is_some() && precision != Precision::Float32
             && frame.format.bits <= 8
             && !self.hdr_light
             && working == WorkingEncoding::Standard
