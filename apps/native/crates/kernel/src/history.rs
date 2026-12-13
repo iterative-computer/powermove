@@ -35,7 +35,7 @@ use crate::commands::Origin;
 /// Most records kept (`MAX_ENTRIES`).
 pub const MAX_ENTRIES: usize = 1_000;
 /// Default byte budget (`DEFAULT_MAX_BYTES`).
-pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// An entry whose undo/redo runs in an extension realm (`history.external`).
 /// The closures live in the realm; the kernel holds only this handle.
@@ -2243,6 +2243,12 @@ pub fn pack(saved: Value) -> Value {
 mod tests {
     use super::*;
     use pm_model::json::parse;
+
+    #[test]
+    fn import_keeps_v1_history_with_100_mib_of_undo_and_redo() {
+        let bytes = [1024 * 1024; 100];
+        assert_eq!(import_kept(&bytes, 80), bytes.len());
+    }
 
     /// Stored operations say whether they may hold a media record, so an
     /// open's scan for media decodes only those (PM-384, open time).
