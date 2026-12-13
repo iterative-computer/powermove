@@ -302,11 +302,6 @@ impl PendingHistory {
 }
 
 fn contains_legacy_3d_parallel(haystack: &[u8]) -> bool {
-    // Before hydration, escaped identifiers must conservatively flag the file.
-    // The decoded history determines whether migration actually runs.
-    if haystack.windows(2).any(|pair| pair == br"\u") {
-        return true;
-    }
     const PREFIX: &[u8] = b"\"powermove.3d.";
     const LEGACY_TAILS: &[&[u8]] = &[
         b"scene\"",
@@ -321,12 +316,17 @@ fn contains_legacy_3d_parallel(haystack: &[u8]) -> bool {
     }
     let scan_slice = |buf: &[u8]| -> bool {
         let mut i = 0;
-        let limit = buf.len().saturating_sub(PREFIX.len() + 6);
+        // Escapes can hide any part of a definition. This is only a hint
+        // until migration checks the decoded records during hydration.
+        let limit = buf.len().saturating_sub(2);
         while i <= limit {
-            let Some(off) = buf[i..=limit].iter().position(|&b| b == b'"') else {
+            let Some(off) = buf[i..=limit].iter().position(|&b| matches!(b, b'"' | b'\\')) else {
                 return false;
             };
             i += off;
+            if buf[i..].starts_with(br"\u") {
+                return true;
+            }
             if buf[i..].starts_with(PREFIX) {
                 let tail = &buf[i + PREFIX.len()..];
                 if LEGACY_TAILS.iter().any(|t| tail.starts_with(t)) {

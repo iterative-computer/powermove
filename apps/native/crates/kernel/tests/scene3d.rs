@@ -462,7 +462,7 @@ fn animated_legacy_upgrade_uses_original_expression_context() {
 #[test]
 fn deferred_undo_migrates_escaped_legacy_definition() {
     let dir = common::TempDir::new("scene3d-deferred");
-    let file = dir.path("escaped.json");
+    let file = dir.path("escaped.pmv");
     let path = json!(["comps", "C", "layers"]);
     let old = json!({"id":"old","name":"Old","type":"extension","from":0,"dur":5,"p":{},
         "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"primitive":"box"}}}}});
@@ -472,11 +472,17 @@ fn deferred_undo_migrates_escaped_legacy_definition() {
             "entries":[{"label":"Remove","forward":[{"path":path,"exists":true,"value":[]}],
                 "backward":[{"path":path,"exists":true,"value":[old]}]}]}
     });
-    let raw = envelope.to_string().replace("3d.object", r"3d.\u006fbject");
-    std::fs::write(&file, raw).unwrap();
-    let mut store = DocumentStore::open(
-        pm_kernel::project_io::open_project_deferred(&file, Default::default()).unwrap(),
-    );
+    // Plain JSON opens eagerly. A wrapped PMV3 header retains raw history.
+    let header = json!({"document":envelope,"media":[]})
+        .to_string()
+        .replace("3d.object", r"3d.\u006fbject");
+    let mut bytes = b"PMV3\n".to_vec();
+    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(header.as_bytes());
+    std::fs::write(&file, bytes).unwrap();
+    let opened = pm_kernel::project_io::open_project_deferred(&file, Default::default()).unwrap();
+    assert!(opened.history.is_none());
+    let mut store = DocumentStore::open(opened);
     assert!(store.upgraded_on_open());
     store.undo().unwrap();
     let mut eager = DocumentStore::open(
