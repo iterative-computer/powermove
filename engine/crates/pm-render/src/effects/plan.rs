@@ -1186,23 +1186,37 @@ mod tests {
         let mut animated = text.clone();
         animated["id"] = json!("animated");
         animated["d"]["animators"] = json!([{"id":"a","p":{"fx.fx1.amount":{"v":24}}}]);
-        let root = pm_model::json::parse(&json!({
-            "id":"p","compId":"c","w":320,"h":180,"fps":30,"dur":2,
-            "layers":[text, animated],"comps":{}
-        }).to_string()).unwrap();
+        let root = pm_model::json::parse(
+            &json!({
+                "id":"p","compId":"c","w":320,"h":180,"fps":30,"dur":2,
+                "layers":[text, animated],"comps":{}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let doc = pm_model::Document::new(Some(root), 1);
         let comp = pm_eval::Comp::resolve(&doc, "c").unwrap();
         let mut ev = pm_eval::Evaluator::new();
         let mut scope = Scope::new(&mut ev, &comp, &comp);
         let mut effects = Effects::new("text-blur");
-        effects.set_snapshot(&super::super::builtin_definitions()).unwrap();
+        effects
+            .set_snapshot(&super::super::builtin_definitions())
+            .unwrap();
         for layer in scope.layers() {
             for final_output in [false, true] {
                 let frame = EffectFrame {
-                    owner: None, width: 320, height: 180, scale: (1., 1.),
-                    time: 0., final_output, bounds3d: None,
+                    owner: None,
+                    width: 320,
+                    height: 180,
+                    scale: (1., 1.),
+                    time: 0.,
+                    final_output,
+                    bounds3d: None,
                 };
-                let prepared = effects.prepare_prefix(&mut scope, layer, frame, None).unwrap().unwrap();
+                let prepared = effects
+                    .prepare_prefix(&mut scope, layer, frame, None)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     prepared.is_some_and(|fx| fx.passes.has_effect_instance("fx1")),
                     crate::js::layer_id(layer) == "animated"
@@ -1486,7 +1500,7 @@ mod stop_transport_tests {
 
     #[test]
     fn text_animator_overrides_modulate_number_color_toggle_and_padding() {
-        let mut step = EffectStep {
+        let step = EffectStep {
             fps: 30.0,
             raster_space: false,
             raster_texel: false,
