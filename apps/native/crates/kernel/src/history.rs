@@ -217,6 +217,19 @@ pub(crate) struct PendingHistory(Arc<PendingHistoryInner>);
 
 impl PendingHistory {
     pub(crate) fn spawn(raw: pm_model::json::RawHistory, open_comp: Option<String>) -> Self {
+        Self::spawn_inner(
+            raw,
+            open_comp,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn spawn_inner(
+        raw: pm_model::json::RawHistory,
+        open_comp: Option<String>,
+        #[cfg(test)] waiting: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Self {
         let may_have_old_3d =
             contains_legacy_3d_parallel(raw.json().as_str().as_bytes());
         let text = raw.json().as_str();
@@ -240,6 +253,10 @@ impl PendingHistory {
                 // Keep only the gate alive so dropping the last owner wakes us.
                 let (lock, cvar) = gate.as_ref();
                 let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                if let Some(waiting) = waiting {
+                    waiting.send(()).unwrap();
+                }
                 drop(cvar.wait_timeout_while(
                     ready,
                     std::time::Duration::from_millis(1200),
@@ -2233,7 +2250,12 @@ mod tests {
         bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
         bytes.extend_from_slice(header);
         let (_, raw) = read_container_with_history(&bytes, ReadOptions { verify_media: false }).unwrap();
-        let pending = PendingHistory::spawn(raw.unwrap(), None);
+        let (waiting, parked) = std::sync::mpsc::channel();
+        let pending = PendingHistory::spawn_inner(raw.unwrap(), None, Some(waiting));
+        parked.recv().unwrap();
+        // The worker signals under the gate lock. Acquiring it here proves
+        // the worker has released it in the condition variable wait.
+        drop(pending.0.gate.0.lock().unwrap());
         let worker = pending.0.handle.lock().unwrap().take().unwrap();
         drop(pending);
         let (retained, history) = worker.join().unwrap();
