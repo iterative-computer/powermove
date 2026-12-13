@@ -161,11 +161,31 @@ fn resolve_uniform_param(
     None
 }
 
+/// Strip only a pair enclosing the entire expression, preserving call arguments.
+fn unwrap_parens(expr: &str) -> &str {
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut depth = 0;
+        for byte in inner.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' if depth == 0 => return expr,
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return inner.trim();
+        }
+    }
+    expr
+}
+
 fn parse_uniform_scale(
     expr: &str,
     params: &[pm_protocol::definitions::ParamSpec],
 ) -> Option<(String, f64, bool)> {
-    let e = expr.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    let e = unwrap_parens(expr);
     if let Some(inner) = e.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
         if parts.len() == 3
