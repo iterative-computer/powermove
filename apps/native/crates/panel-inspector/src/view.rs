@@ -93,6 +93,8 @@ pub struct Inspector {
     pub(crate) published: Arc<Published>,
     pub(crate) mirror: QueryMirror,
     pub(crate) selected: Vec<String>,
+    /// Selected text layers with an editable font weight axis.
+    pub(crate) weight_axes: HashMap<String, crate::content::FontAxis>,
     layer_locations: RefCell<HashMap<String, model::LayerLoc>>,
     layer_locks: RefCell<HashMap<String, bool>>,
     pub(crate) definitions: HashMap<String, crate::EffectDefinition>,
@@ -115,6 +117,7 @@ impl Inspector {
             published,
             mirror,
             selected: Vec::new(),
+            weight_axes: HashMap::new(),
             layer_locations: Default::default(),
             layer_locks: Default::default(),
             definitions: HashMap::new(),
@@ -151,6 +154,9 @@ impl Inspector {
         if structure_changed {
             self.layer_locations.get_mut().clear();
             self.layer_locks.get_mut().clear();
+        }
+        if replaced || selection_changed {
+            self.weight_axes.clear();
         }
         if replaced {
             self.disclosure.clear();
@@ -241,7 +247,7 @@ impl Inspector {
             .iter()
             .filter_map(Binding::property_id)
             .collect::<Vec<_>>();
-        let primary = binding.property_id();
+        let primary = self.bound_property(binding);
         let prop = primary
             .as_ref()
             .map(|id| self.property(id))
@@ -491,6 +497,12 @@ impl Inspector {
         } else {
             None
         };
+        if value.is_none()
+            && id.path == "c.fontAxis.wght"
+            && let Some(axis) = self.weight_axis(&id.layer).cloned()
+        {
+            return self.initial_weight(&id.layer, &axis, time);
+        }
         value
             .map(Node::to_value)
             .ok_or_else(|| InspectorError::MissingProperty(id.clone()))

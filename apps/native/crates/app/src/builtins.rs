@@ -1185,11 +1185,11 @@ impl Controller {
     /// (`follow_playback`): the playhead and timecode are CALayers fed from
     /// the display link.
     pub fn tick_builtins(&mut self, cx: &mut Context<Self>) {
-        let (playing, time) = (self.playing(), self.time());
-        // Extensions follow playback themselves; throttle time ticks to 4 Hz
-        // during active playback so compat/v4 panels do not force 30–60 Hz
-        // full-window GPUI repaints, while keeping exact 1 ms updates when
-        // paused/scrubbing and immediate notifications on play/pause changes.
+        self.tick_builtins_at(self.playing(), self.time(), cx);
+    }
+
+    pub(crate) fn tick_builtins_at(&mut self, playing: bool, time: f64, cx: &mut Context<Self>) {
+        // Extensions follow playback themselves; the host coalesces the updates.
         if let Some(host) = &self.extensions.host {
             let quantized = if playing {
                 (time * 4.0).floor() as i64

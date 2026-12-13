@@ -361,8 +361,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut vsync = None::<f64>;
     let mut placeholder = None::<Placeholder>;
     cx.spawn(async move|cx| {
+        let mut retry = false;
         loop {
-            if rx.recv().await.is_err() { break; }
+            if retry {
+                // Yield to input even when the render worker is busy. A
+                // paused viewer may have no more display ticks to wake us.
+                cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                retry = false;
+                let _ = rx.try_recv();
+            } else if rx.recv().await.is_err() {
+                break;
+            }
             if weak.update(cx, |v,cx| {
                 let Some(viewer)=&v.viewer else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
@@ -401,11 +410,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }) });
                     }
                 }
-                let tick = ticks.borrow_mut().take();
-                if let Some((target, _)) = tick {
+                // Only consume the phase after acquiring the snapshot. A
+                // newer display tick replaces it while a retry is pending.
+                let Some(sample) = viewer.try_playback_tick(*ticks.borrow()) else {
+                    retry = true;
+                    return;
+                };
+                if let Some((target, _)) = ticks.borrow_mut().take() {
                     vsync = Some(target);
                 }
-                let (status, viewer_stamp) = viewer.tick_and_status(tick);
+                let viewer_stamp = sample.stamp;
+                let status = &sample.status;
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
                 if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
@@ -448,8 +463,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
                         format!("Viewer: {first} Details are in Window ▸ Error Log.")
                     }
-                }).or_else(|| extension_notice.line(&status))
-                    .or_else(|| failures_line(&status, v.published.as_deref()))
+                }).or_else(|| extension_notice.line(status))
+                    .or_else(|| failures_line(status, v.published.as_deref()))
                     .or_else(|| status.notice());
                 if line!=shown {
                     // Layers newly left out (or back): Properties marks them.
@@ -461,14 +476,21 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     }
                     shown=line;
                 }
-                v.tick_builtins(cx);
+                let time = status.clock.map_or(0., |clock| {
+                    clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+                });
+                v.tick_builtins_at(sample.playing, time, cx);
                 let scale=v.host.borrow().window.backingScaleFactor();
-                if let Some(clock)=status.clock { v.watch_run(&clock); v.sync_popout(&clock); v.sync_studio_pane_clock(&clock); }
+                let mut playing_now = sample.playing;
+                if let Some(clock) = status.clock {
+                    playing_now = v.watch_run(&clock, &sample);
+                    v.sync_popout(&clock);
+                    v.sync_studio_pane_clock(&clock);
+                }
                 v.sync_studio_panes(cx);
                 if let Some(clock)=status.clock {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
-                    let playing_now = v.playing();
                     let cur_ticks = clock.media_time.get();
                     if playing_now || last_activity_time != Some(cur_ticks) {
                         last_activity_time = Some(cur_ticks);
@@ -742,22 +764,15 @@ fn failures_line(
     status: &pm_engine_service::ViewerStatus,
     published: Option<&pm_kernel::Published>,
 ) -> Option<String> {
-    let mut ids: Vec<&str> = vec![];
-    for f in &status.layer_failures {
-        if !ids.contains(&f.layer.as_str()) {
-            ids.push(&f.layer);
-        }
-    }
-    let first = *ids.first()?;
+    let first = &status.layer_failures.first()?.layer;
+    let ids: std::collections::BTreeSet<_> =
+        status.layer_failures.iter().map(|f| &f.layer).collect();
     let name = published
         .and_then(|p| {
             let root = p.snapshot.root()?;
             let at = pm_kernel::model::find_layer(root, first)?;
-            let layer = pm_kernel::model::layer_at(root, &at)?.to_value();
-            layer
-                .get("name")
-                .and_then(pm_model::Value::as_str)
-                .map(str::to_owned)
+            let layer = pm_kernel::model::layer_at(root, &at)?;
+            layer.get("name").and_then(crate::node_string)
         })
         .filter(|n| !n.is_empty());
     Some(match (ids.len(), name) {
@@ -867,13 +882,12 @@ fn layer_failure_source(
         let root = p.snapshot.root()?;
         let comp = pm_kernel::model::comp_node(root, Some(&failure.composition)).unwrap_or(root);
         let at = pm_kernel::model::find_layer(comp, &failure.layer)?;
-        Some(pm_kernel::model::layer_at(comp, &at)?.to_value())
+        pm_kernel::model::layer_at(comp, &at)
     });
     match layer
-        .as_ref()
         .and_then(|layer| layer.get("d"))
         .and_then(|data| data.get("definition"))
-        .and_then(pm_model::Value::as_str)
+        .and_then(crate::node_string)
     {
         Some(definition) => definition_failure_source(&failure.layer, definition, contributions),
         None => format!("Layer {}", failure.layer),

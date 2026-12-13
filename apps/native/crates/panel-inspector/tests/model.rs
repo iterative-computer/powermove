@@ -979,6 +979,60 @@ fn font_inspection_preserves_unknown_saved_axes_without_writing() {
     );
 }
 #[test]
+fn first_weight_preset_or_key_uses_the_variable_axis_only_on_edit() {
+    let mut f = Fixture::new();
+    f.select(&["b"]);
+    f.set(content("b", "weight"), 500.);
+    f.model
+        .bind_text_weights(|_| {
+            Some(pm_panel_inspector::content::FontAxis {
+                tag: "wght".into(),
+                default: 400.,
+                min: Some(100.),
+                max: Some(900.),
+            })
+        })
+        .unwrap();
+    let weight = content("b", "weight");
+    let state = f.model.binding_state(&weight, 2.).unwrap();
+    assert_eq!(state.value, 500.0.into());
+    assert_eq!(
+        state.editable_targets,
+        [PropertyId::new("b", "c.fontAxis.wght")]
+    );
+    let no_axis = |f: &Fixture| {
+        f.model
+            .layer("b")
+            .unwrap()
+            .get("d")
+            .unwrap()
+            .get("fontAxis.wght")
+            .is_none()
+    };
+    assert!(no_axis(&f));
+    f.set(weight.clone(), 300.);
+    assert_eq!(f.value("b", "c.fontAxis.wght"), 300.0.into());
+    f.undo();
+    assert!(no_axis(&f));
+
+    let request = f
+        .model
+        .property_action(
+            Caller::native(),
+            &state.editable_targets,
+            PropertyAction::Diamond,
+            2.,
+        )
+        .unwrap();
+    f.run(request);
+    let keyed = f.model.binding_state(&weight, 2.).unwrap();
+    assert!(keyed.key_at_playhead);
+    assert_eq!(keyed.value, 500.0.into());
+    f.undo();
+    assert!(no_axis(&f));
+}
+
+#[test]
 fn axis_materialization_and_keyframe_are_one_undo() {
     use pm_panel_inspector::content::*;
     let mut f = Fixture::new();

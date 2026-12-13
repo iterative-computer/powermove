@@ -144,17 +144,19 @@ impl SurfaceView {
                 .iter()
                 .find(|(_, handle)| handle.is_focused(window))
                 .map(|(id, _)| *id);
-            let extents = self.cull.extents.borrow().clone();
+            // The measurements only change during prepaint, after this pass.
+            let extents = self.cull.extents.clone();
+            let extents = extents.borrow();
             let agent_panel = self.publication.panel == "agent";
             let inspector_panel = self.publication.panel == "inspector" && !self.cull_large();
             let scrollers: Vec<(Id, ScrollHandle)> = self
-                .prepared
-                .nodes
-                .values()
+                .scrolls
+                .iter()
+                .filter_map(|(id, handle)| Some((self.prepared.node(*id)?, handle)))
                 // A virtual list's visible window and its spacers already
                 // decide which rows exist. Starting its rows at zero here
                 // would ignore the leading spacer after a publication.
-                .filter(|n| {
+                .filter(|(n, _)| {
                     // The Agent model already bounds the transcript window, and
                     // Properties' normal inspector pages stay well under LARGE:
                     // lay them out in full so dynamic sections/effects never
@@ -166,7 +168,7 @@ impl SurfaceView {
                         && !(agent_panel && n.semantic.as_deref() == Some("agent-conversation"))
                         && !(inspector_panel && n.semantic.as_deref() == Some("inspector:content"))
                 })
-                .filter_map(|n| self.scrolls.get(&n.id).map(|h| (n.id, h.clone())))
+                .map(|(n, handle)| (n.id, handle.clone()))
                 .collect();
             let window_height = f32::from(window.viewport_size().height);
             for (scroller, handle) in scrollers {

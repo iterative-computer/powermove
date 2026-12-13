@@ -169,7 +169,7 @@ impl V4Adapter {
         let bindings = self.entry(model, handle)?.bindings.clone();
         let mut ids = bindings
             .iter()
-            .filter_map(Binding::property_id)
+            .filter_map(|binding| model.bound_property(binding))
             .collect::<Vec<_>>();
         if ids.is_empty() {
             return Err(InspectorError::InvalidInput);
@@ -264,8 +264,19 @@ impl V4Adapter {
                 unreachable!()
             }
         };
-        model
-            .property_action(caller, &ids, property_action, time)
-            .map(|request| V4Plan::Request(Box::new(request)))
+        // Each selected layer can have a different backing weight channel.
+        let request = if matches!(bindings.as_slice(), [Binding::Content { field, .. }] if field == "weight")
+        {
+            model.property_action_targets(
+                caller,
+                &ids,
+                self.targets(model, handle)?,
+                property_action,
+                time,
+            )
+        } else {
+            model.property_action(caller, &ids, property_action, time)
+        }?;
+        Ok(V4Plan::Request(Box::new(request)))
     }
 }

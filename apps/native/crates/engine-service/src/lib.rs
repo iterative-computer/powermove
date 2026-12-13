@@ -509,6 +509,16 @@ mod picture_tests {
         assert_eq!(px[..3], [188, 188, 188], "a box of white and black is linear half");
     }
 }
+/// One consistent display refresh. A pause can still be draining after
+/// the user has stopped playback, so the two transport flags are distinct.
+#[derive(Default)]
+pub struct PlaybackTick {
+    pub status: ViewerStatus,
+    pub stamp: Option<Stamp>,
+    pub playing: bool,
+    pub running: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewerStatus {
     pub refine_progress: Option<studio::RefineProgress>,
@@ -818,6 +828,17 @@ fn only_moved(
                         == v.moves.wrapping_sub(moves))))
 }
 impl View {
+    fn current_status(&self) -> ViewerStatus {
+        let mut status = self.status.clone();
+        if self.refine_progress_stamp != Some(self.stamp) {
+            status.refine_progress = None;
+        }
+        if self.export_estimate_stamp != Some(self.stamp) {
+            status.export_estimate = ExportEstimateState::Idle;
+        }
+        status
+    }
+
     /// A drag ends: the resting picture of where it ended is drawn next.
     fn set_editing(&mut self, on: bool) {
         if self.editing != on {
@@ -1865,14 +1886,44 @@ impl Viewer {
             Ok(())
         })
     }
-    /// Applies an optional display tick and reads the viewer's status and
-    /// stamp in a single lock acquisition (the main-thread playback loop calls
-    /// this on every vsync).
+    /// The display link keeps only the latest phase. On contention the UI
+    /// can yield and retry it without waiting behind the render worker.
+    pub fn try_playback_tick(&self, tick: Option<(f64, f64)>) -> Option<PlaybackTick> {
+        let mut state = match self.shared.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+        };
+        let Some(v) = state.views.get_mut(&self.id) else {
+            return Some(PlaybackTick::default());
+        };
+        self.apply_tick(v, tick);
+        // Captures can contain millions of pixels. Leave them with the
+        // viewer for status() callers instead of copying them every vsync.
+        let pixels = v.status.frame.as_mut().and_then(|frame| frame.pixels.take());
+        let status = v.current_status();
+        if let Some(frame) = &mut v.status.frame {
+            frame.pixels = pixels;
+        }
+        let playing = v.desired_rate.num != 0;
+        Some(PlaybackTick {
+            status,
+            stamp: Some(v.stamp),
+            playing,
+            running: playing || v.pause_requested_at.is_some(),
+        })
+    }
+
     pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
         let mut state = self.shared.state.lock().unwrap();
         let Some(v) = state.views.get_mut(&self.id) else {
             return (ViewerStatus::default(), None);
         };
+        self.apply_tick(v, tick);
+        (v.current_status(), Some(v.stamp))
+    }
+
+    fn apply_tick(&self, v: &mut View, tick: Option<(f64, f64)>) {
         if let Some((target, interval)) = tick
             && target.is_finite()
             && interval.is_finite()
@@ -1881,15 +1932,8 @@ impl Viewer {
             v.phase = Some((target, interval));
             self.shared.wake.try_send(()).ok();
         }
-        let mut status = v.status.clone();
-        if v.refine_progress_stamp != Some(v.stamp) {
-            status.refine_progress = None;
-        }
-        if v.export_estimate_stamp != Some(v.stamp) {
-            status.export_estimate = ExportEstimateState::Idle;
-        }
-        (status, Some(v.stamp))
     }
+
     pub fn status(&self) -> ViewerStatus {
         self.shared
             .state
@@ -1897,14 +1941,7 @@ impl Viewer {
             .unwrap()
             .views
             .get(&self.id)
-            .map(|v| {
-                let mut status = v.status.clone();
-                if v.refine_progress_stamp != Some(v.stamp) { status.refine_progress = None; }
-                if v.export_estimate_stamp != Some(v.stamp) {
-                    status.export_estimate = ExportEstimateState::Idle;
-                }
-                status
-            })
+            .map(View::current_status)
             .unwrap_or_default()
     }
     pub fn identity(&self) -> u64 {
@@ -4662,6 +4699,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // short lock. Render and drawable acquisition never hold it.
             let mut request_overrides = None;
             let mut refine_overrides = false;
+            // A picture presented with other layers: run after the lock.
+            let mut present_after = None;
             let mut state = shared.state.lock().unwrap();
             if let Some(v) = state.views.get_mut(&id) {
                 // Input and the Metal handoff share this lock. No obsolete
@@ -4833,8 +4872,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                     completed.wake.try_send(()).ok();
                                 }
                             })),
-                            sync.as_ref().map(|sync| move || sync(stamp)),
+                            sync.is_some(),
                         );
+                        present_after = sync;
                         if let Some(r) = runtime.get_mut(&id) {
                             r.last = Some((stamp, spec.time));
                         }
@@ -4987,6 +5027,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }
             state.notify();
             drop(state);
+            // Waiting for the GPU to schedule it: the main thread takes the
+            // state lock every refresh and must not wait that out.
+            if let Some(sync) = present_after
+                && let Some(flight) = flights.back()
+            {
+                flight.submission.present_synced(|| sync(stamp));
+            }
             pass.mark("submit");
             if !interrupted()
                 && let Some(needs) = request_overrides
@@ -6330,6 +6377,31 @@ mod worker_tests {
         assert_eq!(v.status().no_drawable, 0);
     }
 
+    #[test]
+    fn playback_tick_defers_on_contention_and_leaves_captured_pixels_in_place() {
+        let service = EngineService::start(pm_gpu::Gpu::new("playback-tick").unwrap()).unwrap();
+        let viewer = shapes_viewer(&service, None);
+        let tick = Some((trace::now(), 1. / 120.));
+        {
+            let _busy = service.shared.state.lock().unwrap();
+            assert!(viewer.try_playback_tick(tick).is_none());
+        }
+        viewer.capture_next().unwrap();
+        let frame = drawn(&viewer).frame.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let sample = loop {
+            if let Some(sample) = viewer.try_playback_tick(tick) {
+                break sample;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert_eq!(sample.stamp, Some(frame.stamp));
+        assert!(sample.status.frame.unwrap().pixels.is_none());
+        assert!(frame.pixels.is_some());
+        assert_eq!(viewer.status().frame.unwrap().pixels, frame.pixels);
+    }
+
     /// A present sync runs with the stamp of each picture the viewer
     /// presents while paused or dragged, before that picture is reported,
     /// and the layer presents it in a Core Animation transaction (so layers
@@ -6353,8 +6425,21 @@ mod worker_tests {
         let v = service.viewer(config).unwrap();
         let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
         let record = seen.clone();
-        v.present_sync(Some(Arc::new(move |stamp| record.lock().unwrap().push(stamp))))
-            .unwrap();
+        let shared = Arc::downgrade(&service.shared);
+        v.present_sync(Some(Arc::new(move |stamp| {
+            // The UI must still be able to read playback state while a
+            // synced present waits on Metal and updates the other layers.
+            let shared = shared.upgrade().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while shared.state.try_lock().is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            record.lock().unwrap().push(stamp);
+        })))
+        .unwrap();
         for revision in [base.revision + 1, base.revision + 2] {
             v.snapshot(Snapshot {
                 revision,
