@@ -269,6 +269,45 @@ impl LeafInterner {
         self.from_value_inner(value, rev, 0, true)
     }
 
+    // Deep, valid JSON can exhaust a worker stack if each level retains the
+    // small-object key buffers. Keep the usual shallow path allocation-free
+    // and finish unusually deep subtrees with an explicit postorder stack.
+    fn build_deep(&mut self, root: Value, rev: u64) -> Node {
+        enum Work {
+            Visit(Value),
+            Array(usize),
+            Object(usize, Vec<JsString>),
+        }
+        let mut work = vec![Work::Visit(root)];
+        let mut nodes = Vec::new();
+        while let Some(task) = work.pop() {
+            let kind = match task {
+                Work::Visit(Value::Array(items)) => {
+                    work.push(Work::Array(nodes.len()));
+                    work.extend(items.into_iter().rev().map(Work::Visit));
+                    continue;
+                }
+                Work::Visit(Value::Object(map)) => {
+                    let (keys, values): (Vec<_>, Vec<_>) = map.into_iter().unzip();
+                    work.push(Work::Object(nodes.len(), keys));
+                    work.extend(values.into_iter().rev().map(Work::Visit));
+                    continue;
+                }
+                Work::Visit(scalar) => {
+                    nodes.push(Node::from_value(scalar, rev));
+                    continue;
+                }
+                Work::Array(start) => NodeKind::Array(self.intern_array(nodes.split_off(start))),
+                Work::Object(start, keys) => {
+                    let mut members = keys.into_iter().zip(nodes.drain(start..)).collect();
+                    NodeKind::Object(self.intern_object_members(&mut members, 0))
+                }
+            };
+            nodes.push(Node { rev, kind });
+        }
+        nodes.pop().expect("root node")
+    }
+
     fn from_value_inner(
         &mut self,
         value: Value,
@@ -276,6 +315,9 @@ impl LeafInterner {
         depth: usize,
         allow_parallel: bool,
     ) -> Node {
+        if depth >= 32 {
+            return self.build_deep(value, rev);
+        }
         let kind = match value {
             Value::Null => NodeKind::Null,
             Value::Bool(b) => NodeKind::Bool(b),
