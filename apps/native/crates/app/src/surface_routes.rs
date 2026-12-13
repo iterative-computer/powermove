@@ -472,7 +472,12 @@ impl Controller {
         let kernel = self.kernel.clone();
         let owner = cx.entity();
         let library = cx.new(|cx| {
-            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+            cx.observe(&owner, |_, owner, cx| {
+                if owner.read(cx).home_shown() {
+                    cx.notify();
+                }
+            })
+            .detach();
             let mut library = ProjectLibrary::new(port, rx, tokens, sink, editor, kernel, cx);
             library.slot_owner = Some(owner.downgrade());
             library

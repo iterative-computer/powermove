@@ -894,3 +894,137 @@ fn fast_matches_full_sun_exposure() {
         "sunlit display codes: Fast={fast}, Full={full}"
     );
 }
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct AnimatedProduction {
+        mesh: Arc<mesh::Mesh>,
+    }
+    impl SceneSource for AnimatedProduction {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8,
+                max_samples: 128,
+                noise_threshold: 0.12,
+                max_bounces: 8,
+                caustics: true,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut scene = preset("hero", "starlight", 0.).unwrap();
+            scene.objects.clear();
+            scene.materials = vec![
+                Material::metal(v3(0.88, 0.72, 0.42), 0.12),
+                Material {
+                    transmission: 0.95,
+                    ior: 1.5,
+                    ..Material::dielectric(v3(0.95, 0.98, 1.0), 0.02)
+                },
+            ];
+            let secs = request.ticks as f32 / 29_400_000.0;
+            let angle = secs * 1.2;
+            let eye = v3(angle.sin() * 5.0, 1.2, angle.cos() * 5.0);
+            scene.camera = Camera::lens(eye, Vec3::ZERO, 35., 0.);
+            scene.environment = (Vec3::splat(0.35), Vec3::splat(0.15));
+            scene.shadow_catcher = true;
+            scene.lights = vec![Softbox::aimed(
+                Vec3::ZERO,
+                -35.,
+                42.,
+                8.,
+                4.,
+                4.,
+                Vec3::splat(6.),
+            )];
+            let mut left = Transform::default();
+            left.0[12] = -0.9;
+            let mut right = Transform::default();
+            right.0[12] = 0.9;
+            Ok(SceneInput {
+                scene,
+                instances: vec![
+                    MeshInstance {
+                        layer: "metal".into(),
+                        mesh: self.mesh.clone(),
+                        material: 0,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: left,
+                    },
+                    MeshInstance {
+                        layer: "glass".into(),
+                        mesh: self.mesh.clone(),
+                        material: 1,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: right,
+                    },
+                ],
+                materials: None,
+                maps: None,
+                view: Default::default(),
+            })
+        }
+    }
+    let source = AnimatedProduction {
+        mesh: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 24, 48)),
+    };
+    let mut service = StudioService::default();
+    let req0 = SceneRequest {
+        composition: "export".into(),
+        revision: 1,
+        ticks: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let tier = Tier::Final {
+        samples: 128,
+        salt: 1,
+        denoise: Denoise::Oidn,
+    };
+    // Deterministic repeat on identical frame 0 still.
+    let a = service.render(&source, req0.clone(), tier).unwrap();
+    let pixels_a = pixels(&service, &a);
+    let b = service.render(&source, req0.clone(), tier).unwrap();
+    let pixels_b = pixels(&service, &b);
+    assert_eq!(pixels_a, pixels_b, "identical still frame must be deterministic");
+    assert_eq!(a.layers.len(), 2);
+    for layer in &pixels_a {
+        assert!(layer.chunks_exact(4).filter(|p| p[3] > 0).count() > 10_000);
+    }
+
+    // Sequential 30fps animated export frames reuse MetalFX temporal history & BLAS.
+    let step_ticks = 980_000i64; // 1/30s in 29.4MHz ticks
+    let seq_start = std::time::Instant::now();
+    for frame_idx in 1..=12i64 {
+        let mut req = req0.clone();
+        req.ticks = frame_idx * step_ticks;
+        let frame_tier = Tier::Final {
+            samples: 128,
+            salt: 1 + frame_idx as u32,
+            denoise: Denoise::Oidn,
+        };
+        let rendered = service.render(&source, req, frame_tier).unwrap();
+        assert_eq!(rendered.layers.len(), 2);
+    }
+    let _ = service
+        .device()
+        .unwrap()
+        .poll(wgpu::PollType::wait_indefinitely());
+    let avg_ms = seq_start.elapsed().as_secs_f64() * 1000.0 / 12.0;
+    eprintln!("INSTANT_1080P_SERVICE_EXPORT avg_ms={avg_ms:.2} fps={:.1}", 1000.0 / avg_ms);
+    assert_eq!(service.geometry_uploads(), 1, "animated orbit must never re-upload geometry");
+    assert_eq!(service.blas_builds(), 1, "animated orbit must reuse BLAS");
+    assert!(
+        avg_ms < 250.0,
+        "1080p instant MetalFX export should run at interactive speed, got {avg_ms:.1} ms/frame"
+    );
+}

@@ -54,10 +54,12 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     },
     {
       perform: async (action, revision) =>
-        command<Publication>("panel.settings", {
-          action,
-          revision,
-        }),
+        settingsPublication(
+          await command<Publication>("panel.settings", {
+            action,
+            revision,
+          }),
+        ),
     },
     {
       scope: "kernel-profile",

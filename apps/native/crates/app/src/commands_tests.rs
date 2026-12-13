@@ -909,7 +909,7 @@ fn copied_keys_paste_at_the_playhead_and_undo_removes_them(cx: &mut TestAppConte
     let count = |s: &Stage| {
         s.surface.read_with(&s.vcx, |t, _| {
             t.model().index.layer("l0").map_or(0, |l| {
-                l.channels.iter().map(|c| c.keys.len()).sum::<usize>()
+                l.channels().iter().map(|c| c.keys.len()).sum::<usize>()
             })
         })
     };
@@ -918,7 +918,7 @@ fn copied_keys_paste_at_the_playhead_and_undo_removes_them(cx: &mut TestAppConte
         let layer = t.model();
         let layer = layer.index.layer("l0").unwrap();
         layer
-            .channels
+            .channels()
             .iter()
             .flat_map(|c| c.keys.iter().map(|k| k.id.clone()))
             .collect()

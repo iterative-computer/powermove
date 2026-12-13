@@ -402,6 +402,154 @@ impl Drop for Skimmer {
         }
     }
 }
+
+/// CoreAnimation overlay for the timeline header's stereo master level meter,
+/// updated inside `playback.rs`'s `CATransaction` so playback never forces
+/// 30 Hz full-window GPUI repaints just to animate two 72×3 pt bars.
+pub struct AudioMeter {
+    root: Retained<AnyObject>,
+    /// Per-channel sublayers: [green, yellow, red, hold, clip_latch].
+    channels: [[Retained<AnyObject>; 5]; 2],
+    meters: [pm_services::surface_backing::mixer::Meter; 2],
+    sampled: Option<Instant>,
+    reset_gen: u64,
+    visible: bool,
+}
+impl AudioMeter {
+    pub fn new(parent: &AnyObject) -> Self {
+        let make = |rgb: u32| -> Retained<AnyObject> {
+            let layer: Retained<AnyObject> =
+                unsafe { Retained::from_raw(objc2::msg_send![objc2::class!(CALayer), new]) }
+                    .unwrap();
+            let c = colour(rgb, 1.);
+            unsafe {
+                let _: () = objc2::msg_send![&*layer, setBackgroundColor: &*c];
+            }
+            layer
+        };
+        let root: Retained<AnyObject> =
+            unsafe { Retained::from_raw(objc2::msg_send![objc2::class!(CALayer), new]) }.unwrap();
+        unsafe {
+            let _: () = objc2::msg_send![&*root, setHidden: true];
+            let _: () = objc2::msg_send![parent, addSublayer: &*root];
+        }
+        let channels = std::array::from_fn(|_| {
+            let green = make(0x51b477);
+            let yellow = make(0xe2bb52);
+            let red = make(0xdf625c);
+            let hold = make(0xffffff);
+            let latch = make(0x454545);
+            unsafe {
+                for sub in [&green, &yellow, &red, &hold, &latch] {
+                    let _: () = objc2::msg_send![&*root, addSublayer: &**sub];
+                }
+            }
+            [green, yellow, red, hold, latch]
+        });
+        Self {
+            root,
+            channels,
+            meters: Default::default(),
+            sampled: None,
+            reset_gen: 0,
+            visible: false,
+        }
+    }
+    /// Updates the stereo meter inside an active `CATransaction`.
+    /// `place` is the `(x, y)` of the meter panel's top-left corner in window
+    /// points (y down), matching `audio-meter-panel` (`92×14 pt`).
+    pub fn update(
+        &mut self,
+        place: Option<(f64, f64)>,
+        height: f64,
+        peaks: Option<[f64; 2]>,
+        playing: bool,
+        reset_gen: u64,
+    ) {
+        if self.reset_gen != reset_gen {
+            self.reset_gen = reset_gen;
+            for m in &mut self.meters {
+                m.clear_clip();
+            }
+        }
+        let Some((panel_x, panel_y)) = place else {
+            self.hide();
+            return;
+        };
+        let now = Instant::now();
+        let dt = self
+            .sampled
+            .replace(now)
+            .map_or(0., |at| now.duration_since(at).as_secs_f64().min(0.25));
+        let active_peaks = peaks.filter(|p| playing || p[0].abs() > 0. || p[1].abs() > 0.);
+        for (i, meter) in self.meters.iter_mut().enumerate() {
+            if let Some(p) = active_peaks {
+                let _ = meter.step(p[i], 0., dt);
+            } else {
+                meter.peak_db = -120.;
+                let _ = meter.step(0., 0., dt);
+            }
+        }
+        let lit = playing
+            || self
+                .meters
+                .iter()
+                .any(|m| m.peak_db > -60. || m.hold_db > -60. || m.clipped);
+        if !lit {
+            self.hide();
+            return;
+        }
+        // `audio-meter-panel` sits at `(x - 4, top - 3, 92, 14)` in y-down space;
+        // inside our y-up `root` (`92×14`), channel 0 is at `y_up = 14 - (3 + 3) = 8`,
+        // channel 1 is at `y_up = 14 - (8 + 3) = 3`.
+        let root_y = height - (panel_y + 14.);
+        let clip_on = colour(0xdf625c, 1.);
+        let clip_off = colour(0x454545, 1.);
+        unsafe {
+            let _: () = objc2::msg_send![&*self.root, setFrame: NSRect::new(
+                NSPoint::new(panel_x, root_y), NSSize::new(92., 14.))];
+            for (i, (meter, layers)) in self.meters.iter().zip(&self.channels).enumerate() {
+                let y = if i == 0 { 8. } else { 3. };
+                for (seg_idx, (lo, hi)) in [(-60., -12.), (-12., -3.), (-3., 0.)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let end = meter.peak_db.clamp(lo, hi);
+                    let w = (end - lo) * 1.2;
+                    let _: () = objc2::msg_send![&*layers[seg_idx], setFrame: NSRect::new(
+                        NSPoint::new(4. + (lo + 60.) * 1.2, y), NSSize::new(w, 3.))];
+                    let _: () = objc2::msg_send![&*layers[seg_idx], setHidden: w <= 0.];
+                }
+                let hold_x = 4. + (meter.hold_db.clamp(-60., 0.) + 60.) * 1.2;
+                let _: () = objc2::msg_send![&*layers[3], setFrame: NSRect::new(
+                    NSPoint::new(hold_x, y), NSSize::new(1., 3.))];
+                let _: () = objc2::msg_send![&*layers[3], setHidden: meter.hold_db <= -60.];
+                let _: () = objc2::msg_send![&*layers[4], setFrame: NSRect::new(
+                    NSPoint::new(80., y), NSSize::new(5., 3.))];
+                let _: () = objc2::msg_send![&*layers[4], setBackgroundColor: if meter.clipped { &*clip_on } else { &*clip_off }];
+            }
+            if !self.visible {
+                self.visible = true;
+                let _: () = objc2::msg_send![&*self.root, setHidden: false];
+            }
+        }
+    }
+    pub fn hide(&mut self) {
+        if self.visible {
+            self.visible = false;
+            unsafe {
+                let _: () = objc2::msg_send![&*self.root, setHidden: true];
+            }
+        }
+    }
+}
+impl Drop for AudioMeter {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = objc2::msg_send![&*self.root, removeFromSuperlayer];
+        }
+    }
+}
 /// v1's playhead pin, `d` pt square in a y-up layer: a flat top, straight
 /// sides down to its shoulders, then a point at the bottom centre.
 /// The playing head's frames from the paused geometry: the line in the

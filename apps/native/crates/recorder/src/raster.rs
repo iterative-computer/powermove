@@ -7,13 +7,33 @@ use pm_vector::render::scene::{CoverageItem, ItemStyle};
 use std::sync::Arc;
 
 const TILE: u32 = 16;
-type Tile = Box<[[f32; 4]; 256]>;
+/// Premultiplied RGBA8 tile (1 KiB instead of 4 KiB float32 — 4× less RAM).
+type Tile = Box<[[u8; 4]; 256]>;
 pub struct CpuRasterizer {
     width: u32,
     height: u32,
     columns: u32,
     tiles: Vec<Option<Tile>>,
     base: Option<Arc<ImageData>>,
+}
+#[inline]
+fn to_u8_premul(p: [f32; 4]) -> [u8; 4] {
+    [
+        quantize(p[0]),
+        quantize(p[1]),
+        quantize(p[2]),
+        quantize(p[3]),
+    ]
+}
+#[inline]
+fn from_u8_premul(p: [u8; 4]) -> [f32; 4] {
+    const INV: f32 = 1.0 / 255.0;
+    [
+        f32::from(p[0]) * INV,
+        f32::from(p[1]) * INV,
+        f32::from(p[2]) * INV,
+        f32::from(p[3]) * INV,
+    ]
 }
 impl CpuRasterizer {
     pub fn new(width: u32, height: u32) -> Result<Self> {
@@ -33,6 +53,18 @@ impl CpuRasterizer {
         self.read_into(0, 0, &mut data);
         Ok(data)
     }
+    /// Number of bytes currently occupied by materialized tiles.
+    pub fn tile_bytes(&self) -> usize {
+        self.tiles.iter().filter(|t| t.is_some()).count() * std::mem::size_of::<[[u8; 4]; 256]>()
+    }
+    /// Collapse materialized 16-byte/px float32 tiles into a shared 4-byte/px
+    /// RGBA8 base image, reclaiming up to 4× backing memory once read back.
+    pub fn compact_with_base(&mut self, base: Arc<ImageData>) {
+        if base.width() == self.width && base.height() == self.height {
+            self.base = Some(base);
+            self.tiles.fill(None);
+        }
+    }
     pub fn replay(&mut self, commands: &[Command]) -> Result<()> {
         for command in commands {
             self.execute(command)?;
@@ -42,7 +74,7 @@ impl CpuRasterizer {
     fn get(&self, x: u32, y: u32) -> [f32; 4] {
         let index = ((y / TILE) * self.columns + x / TILE) as usize;
         if let Some(tile) = &self.tiles[index] {
-            tile[((y % TILE) * TILE + x % TILE) as usize]
+            from_u8_premul(tile[((y % TILE) * TILE + x % TILE) as usize])
         } else {
             self.base
                 .as_ref()
@@ -52,20 +84,20 @@ impl CpuRasterizer {
     fn set(&mut self, x: u32, y: u32, value: [f32; 4]) {
         let index = ((y / TILE) * self.columns + x / TILE) as usize;
         if self.tiles[index].is_none() {
-            let mut tile = Box::new([[0.; 4]; 256]);
+            let mut tile = Box::new([[0u8; 4]; 256]);
             if let Some(base) = &self.base {
                 let (ox, oy) = (x / TILE * TILE, y / TILE * TILE);
                 for ty in 0..TILE {
                     for tx in 0..TILE {
                         tile[(ty * TILE + tx) as usize] =
-                            base.pixel((ox + tx) as i64, (oy + ty) as i64);
+                            to_u8_premul(base.pixel((ox + tx) as i64, (oy + ty) as i64));
                     }
                 }
             }
             self.tiles[index] = Some(tile);
         }
         self.tiles[index].as_mut().expect("tile initialized")
-            [((y % TILE) * TILE + x % TILE) as usize] = value;
+            [((y % TILE) * TILE + x % TILE) as usize] = to_u8_premul(value);
     }
     pub fn execute(&mut self, command: &Command) -> Result<()> {
         match command {
@@ -224,7 +256,7 @@ impl CpuRasterizer {
                 let oy = i as u32 / self.columns * TILE;
                 for ty in 0..TILE.min(height - oy) {
                     for tx in 0..TILE.min(width - ox) {
-                        let pixel = tile[(ty * TILE + tx) as usize];
+                        let pixel = from_u8_premul(tile[(ty * TILE + tx) as usize]);
                         let offset = (((oy + ty) * width + ox + tx) * 4) as usize;
                         encode(pixel, &mut output[offset..offset + 4]);
                     }

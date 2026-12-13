@@ -283,6 +283,14 @@ impl Drop for ShaderPrewarm {
 }
 
 impl ShaderPrewarm {
+    /// Drops background shader prewarm threads once idle to reclaim OS thread
+    /// stack and TLS memory.
+    pub fn shutdown_idle(&mut self) {
+        if self.in_flight.is_empty() {
+            self.worker = None;
+        }
+    }
+
     fn worker(&mut self) -> Option<&crate::effects::prewarm::JobQueue<PrewarmJob>> {
         if self.worker.is_none() {
             let (jobs, rx, pending) = crate::effects::prewarm::JobQueue::<PrewarmJob>::new();
@@ -309,16 +317,22 @@ impl ShaderPrewarm {
                                     .pop_front()
                             };
                             let Some(job) = job else { continue };
-                            let result =
+                            let result = pm_gpu::autoreleasepool(|| {
                                 match super::translate::verdict(&job.source, job.line_offset).1 {
                                     super::translate::Verdict::Ready(prepared) => Some(
                                         prepared
                                             .as_ref()
                                             .as_ref()
                                             .map_err(|f| f.clone())
-                                            .and_then(|p| p.finish())
                                             .and_then(|p| {
-                                                GpuProgram::new(&job.device, p, "pm shader layer")
+                                                let cache = super::translate::cache();
+                                                GpuProgram::from_prepared_cached(
+                                                    &job.device,
+                                                    p,
+                                                    "pm shader layer",
+                                                    false,
+                                                    Some(&cache),
+                                                )
                                             })
                                             .and_then(|mut program| {
                                                 program.pipeline(&job.device, job.format)?;
@@ -329,7 +343,8 @@ impl ShaderPrewarm {
                                     super::translate::Verdict::NeedsFallback(f) => {
                                         f.stage.retryable().then_some(Err(f))
                                     }
-                                };
+                                }
+                            });
                             if tx
                                 .send(BuiltShader {
                                     key: job.key,
@@ -509,6 +524,10 @@ const PROGRAMS: usize = 256;
 const UPLOADS: usize = 8;
 
 impl ShaderState {
+    pub(crate) fn shutdown_idle_prewarm(&mut self) {
+        self.prewarm.shutdown_idle();
+    }
+
     pub(crate) fn can_reuse_pixels(
         &self,
         key: &Key,
@@ -613,6 +632,108 @@ impl ShaderState {
         queued
     }
 
+    /// Finishes SPIR-V→WGSL and compiles Metal/GPU pipelines for active frame
+    /// shader layers in parallel so Frame 0 does not compile 20+ shader layers
+    /// serially one by one.
+    pub(crate) fn build_missing_parallel(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        active: &[(Key, super::translate::Translated)],
+    ) {
+        if active.len() <= 1 {
+            return;
+        }
+        let done = self.prewarm.take();
+        self.absorb(done);
+        let mut seen = HashSet::new();
+        let missing: Vec<(Key, super::translate::Translated)> = active
+            .iter()
+            .filter(|(key, _)| {
+                seen.insert(*key)
+                    && !self.programs.contains_key(key)
+                    && !self.prewarm.in_flight(key)
+                    && !super::translate::native_failed(key)
+                    && self
+                        .retry
+                        .get(key)
+                        .and_then(crate::effects::retry::Retry::waiting)
+                        .is_none()
+            })
+            .cloned()
+            .collect();
+        if missing.len() <= 1 {
+            return;
+        }
+        // Cap concurrent Metal pipeline builds to 2 threads so Apple's Metal
+        // compiler doesn't spike multi-gigabyte peak RAM during project open.
+        let slots = missing.len().min(2);
+        let chunk = missing.len().div_ceil(slots);
+        let results: Vec<Vec<(Key, Result<GpuProgram, Failure>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .chunks(chunk)
+                .map(|part| {
+                    let device = device.clone();
+                    scope.spawn(move || {
+                        let mut local = Vec::with_capacity(part.len());
+                        for (key, prepared) in part {
+                            let built = pm_gpu::autoreleasepool(|| {
+                                prepared
+                                    .as_ref()
+                                    .as_ref()
+                                    .map_err(|f| f.clone())
+                                    .and_then(|p| {
+                                        let cache = super::translate::cache();
+                                        GpuProgram::from_prepared_cached(
+                                            &device,
+                                            p,
+                                            "pm shader layer",
+                                            false,
+                                            Some(&cache),
+                                        )
+                                    })
+                                    .and_then(|mut program| {
+                                        program.pipeline(&device, format)?;
+                                        Ok(program)
+                                    })
+                            });
+                            local.push((*key, built));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+                .collect()
+        });
+        for batch in results {
+            for (key, result) in batch {
+                if self.programs.contains_key(&key) {
+                    continue;
+                }
+                match result {
+                    Ok(program) => {
+                        self.retry.remove(&key);
+                        self.insert_program(key, program);
+                    }
+                    Err(f) if f.stage.retryable() => {
+                        if self.retry.len() >= PROGRAMS {
+                            self.retry.clear();
+                        }
+                        let next = crate::effects::retry::Retry::after(self.retry.get(&key), f);
+                        self.retry.insert(key, next);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
     /// Runner pixel uploads made so far (one per request drawn, not per
     /// frame drawing it).
     pub fn fallback_uploads(&self) -> u64 {
@@ -698,9 +819,16 @@ impl ShaderState {
             let forced: Option<Failure> = None;
             let built = match forced {
                 Some(f) => Err(f),
-                None => prepared
-                    .finish()
-                    .and_then(|p| GpuProgram::new(device, p, "pm shader layer")),
+                None => {
+                    let cache = super::translate::cache();
+                    GpuProgram::from_prepared_cached(
+                        device,
+                        prepared,
+                        "pm shader layer",
+                        false,
+                        Some(&cache),
+                    )
+                }
             };
             let program = match built {
                 Ok(program) => {
@@ -770,38 +898,31 @@ pub(crate) enum Missed {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_program(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     program: &mut GpuProgram,
     calls: &[(String, Call)],
-    blocks: [Option<&[u8]>; 2],
+    blocks: [Option<(wgpu::Buffer, u64, std::num::NonZeroU64)>; 2],
     units: &[Option<&wgpu::TextureView>],
     empty: &wgpu::TextureView,
     linear: &wgpu::Sampler,
     out: &Target,
 ) {
     let format = out.format();
-    let buffer = |bytes: &[u8]| {
-        let b = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pm shader layer uniforms"),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&b, 0, bytes);
-        b
-    };
-    let [fragment_buffer, vertex_buffer] = blocks.map(|bytes| bytes.map(buffer));
+    let [fragment_buffer, vertex_buffer] = blocks;
     let views: Vec<&wgpu::TextureView> = program
         .sampler_units(calls)
         .into_iter()
         .map(|unit| units.get(unit as usize).copied().flatten().unwrap_or(empty))
         .collect();
     let mut entries = Vec::new();
-    if let (Some(block), Some(b)) = (&program.fragment_block, &fragment_buffer) {
+    if let (Some(block), Some((b, offset, size))) = (&program.fragment_block, &fragment_buffer) {
         entries.push(wgpu::BindGroupEntry {
             binding: block.binding,
-            resource: b.as_entire_binding(),
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: b,
+                offset: *offset,
+                size: Some(*size),
+            }),
         });
     }
     for ((_, binding), view) in program.samplers.iter().zip(&views) {
@@ -820,10 +941,14 @@ pub(crate) fn draw_program(
         entries: &entries,
     });
     let mut vertex_entries = Vec::new();
-    if let (Some(block), Some(b)) = (&program.vertex_block, &vertex_buffer) {
+    if let (Some(block), Some((b, offset, size))) = (&program.vertex_block, &vertex_buffer) {
         vertex_entries.push(wgpu::BindGroupEntry {
             binding: block.binding,
-            resource: b.as_entire_binding(),
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: b,
+                offset: *offset,
+                size: Some(*size),
+            }),
         });
     }
     let vertex = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1172,21 +1297,40 @@ impl crate::exec::Exec<'_> {
             ProgramRef::Fallback(_) => unreachable!("handled above"),
         };
         let empty = needs_dummy.then(|| self.effects.dummy(device, queue, format));
-        let program = match &source.program {
-            ProgramRef::Code { key, .. } => &mut programs.get_mut(key).expect("built above").0,
-            ProgramRef::Definition { id, .. } => self
-                .effects
-                .program(device, DefinitionKind::Layer, id, format)
-                .expect("built above"),
-            ProgramRef::Fallback(_) => unreachable!("handled above"),
+        let (fragment, vertex, output_cache_safe, samplers_empty, active_frag, active_vert) = {
+            let program = match &source.program {
+                ProgramRef::Code { key, .. } => &mut programs.get_mut(key).expect("built above").0,
+                ProgramRef::Definition { id, .. } => self
+                    .effects
+                    .program(device, DefinitionKind::Layer, id, format)
+                    .expect("built above"),
+                ProgramRef::Fallback(_) => unreachable!("handled above"),
+            };
+            let [fragment, vertex] = [&program.fragment_block, &program.vertex_block].map(|block| {
+                block
+                    .as_ref()
+                    .map(|block| GpuProgram::block_bytes(block, &source.calls))
+            });
+            let (af, av) = if cache && program.output_cache_safe && matches!(&source.program, ProgramRef::Code { .. }) {
+                (
+                    active_bytes(
+                        program.fragment_block.as_ref(),
+                        fragment.as_deref(),
+                        &program.inactive_fragment,
+                    ),
+                    active_bytes(
+                        program.vertex_block.as_ref(),
+                        vertex.as_deref(),
+                        &program.inactive_vertex,
+                    ),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (fragment, vertex, program.output_cache_safe, program.samplers.is_empty(), af, av)
         };
-        let [fragment, vertex] = [&program.fragment_block, &program.vertex_block].map(|block| {
-            block
-                .as_ref()
-                .map(|block| GpuProgram::block_bytes(block, &source.calls))
-        });
         let cached = if cache
-            && program.output_cache_safe
+            && output_cache_safe
             && let ProgramRef::Code { key, .. } = &source.program
         {
             let key = OutputKey {
@@ -1194,16 +1338,8 @@ impl crate::exec::Exec<'_> {
                 format,
                 width: source.width,
                 height: source.height,
-                fragment: active_bytes(
-                    program.fragment_block.as_ref(),
-                    fragment.as_deref(),
-                    &program.inactive_fragment,
-                ),
-                vertex: active_bytes(
-                    program.vertex_block.as_ref(),
-                    vertex.as_deref(),
-                    &program.inactive_vertex,
-                ),
+                fragment: active_frag,
+                vertex: active_vert,
             };
             if let Some(target) = output.lookup(&key) {
                 // No work to time, but retain the other real draws in the hang guard.
@@ -1219,10 +1355,25 @@ impl crate::exec::Exec<'_> {
                 .take_working(device, source.width, source.height, self.precision)
         });
         // A sampler-free program never uses this argument.
-        let empty = if program.samplers.is_empty() {
+        let empty = if samplers_empty {
             out.view.clone()
         } else {
             empty.expect("sampler input").view
+        };
+        let blocks = [fragment.as_deref(), vertex.as_deref()].map(|bytes| {
+            bytes.and_then(|b| {
+                let len = std::num::NonZeroU64::new(b.len() as u64)?;
+                let (buf, offset) = self.effects.uniforms.put(device, b);
+                Some((buf, offset, len))
+            })
+        });
+        let program = match &source.program {
+            ProgramRef::Code { key, .. } => &mut programs.get_mut(key).expect("built above").0,
+            ProgramRef::Definition { id, .. } => self
+                .effects
+                .program(device, DefinitionKind::Layer, id, format)
+                .expect("built above"),
+            ProgramRef::Fallback(_) => unreachable!("handled above"),
         };
         let queries = self.timer.as_mut().and_then(|t| t.begin(span));
         if let (Some(timer), Some((b, _))) = (self.timer.as_ref(), queries) {
@@ -1230,11 +1381,10 @@ impl crate::exec::Exec<'_> {
         }
         draw_program(
             device,
-            queue,
             encoder,
             program,
             &source.calls,
-            [fragment.as_deref(), vertex.as_deref()],
+            blocks,
             &[],
             &empty,
             linear,

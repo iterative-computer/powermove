@@ -511,16 +511,7 @@ impl<'d> Scope<'_, 'd> {
         time: f64,
         fallback: f64,
     ) -> JsResult<f64> {
-        let p = node::get(layer, b"p");
-        let prop = match p {
-            node::Got::Node(p) => node::get(p, key.as_bytes()),
-            _ => node::Got::Undefined,
-        };
-        if prop.is_nullish() {
-            return Ok(fallback);
-        }
-        let v = self.num(layer, key, time)?;
-        Ok(if v.is_finite() { v } else { fallback })
+        self.ev.ev_value3d(self.comp, layer, key, time, fallback)
     }
 
     /// `local3D(PM, L, T)`.
@@ -711,15 +702,42 @@ impl<'d> Scope<'_, 'd> {
             return Ok(dof);
         }
         let mut cam_layer = None;
-        for layer in self.layers() {
-            if Role3d::of(layer) == Some(Role3d::Camera) {
-                let projection = camera_data(layer).and_then(|node| node.get("projection"));
-                if (node::is_str(projection, "perspective")
-                    || node::is_str(projection, "orthographic"))
-                    && self.active(layer, time)?
-                {
-                    cam_layer = Some(layer);
-                    break;
+        if let Some(indices) = self.ev.camera_indices(self.comp) {
+            if !indices.is_empty() {
+                let mut stack = [0usize; 8];
+                let overflow: Vec<usize>;
+                let slice: &[usize] = if indices.len() <= stack.len() {
+                    let n = indices.len();
+                    stack[..n].copy_from_slice(indices);
+                    &stack[..n]
+                } else {
+                    overflow = indices.to_vec();
+                    &overflow
+                };
+                let layers = self.layers();
+                for &i in slice {
+                    let layer = &layers[i];
+                    let projection = camera_data(layer).and_then(|node| node.get("projection"));
+                    if (node::is_str(projection, "perspective")
+                        || node::is_str(projection, "orthographic"))
+                        && self.active(layer, time)?
+                    {
+                        cam_layer = Some(layer);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for layer in self.layers() {
+                if Role3d::of(layer) == Some(Role3d::Camera) {
+                    let projection = camera_data(layer).and_then(|node| node.get("projection"));
+                    if (node::is_str(projection, "perspective")
+                        || node::is_str(projection, "orthographic"))
+                        && self.active(layer, time)?
+                    {
+                        cam_layer = Some(layer);
+                        break;
+                    }
                 }
             }
         }
@@ -770,17 +788,44 @@ impl<'d> Scope<'_, 'd> {
             return Ok(camera);
         }
         let mut camera = None;
-        for layer in self.layers() {
-            // Studio's saved camera schema always names its projection.
-            // Legacy camera-shaped extensions keep the original plane matrix.
-            if Role3d::of(layer) == Some(Role3d::Camera) {
-                let projection = camera_data(layer).and_then(|node| node.get("projection"));
-                if (node::is_str(projection, "perspective")
-                    || node::is_str(projection, "orthographic"))
-                    && self.active(layer, time)?
-                {
-                    camera = Some(self.camera_3d(layer, time)?);
-                    break;
+        if let Some(indices) = self.ev.camera_indices(self.comp) {
+            if !indices.is_empty() {
+                let mut stack = [0usize; 8];
+                let overflow: Vec<usize>;
+                let slice: &[usize] = if indices.len() <= stack.len() {
+                    let n = indices.len();
+                    stack[..n].copy_from_slice(indices);
+                    &stack[..n]
+                } else {
+                    overflow = indices.to_vec();
+                    &overflow
+                };
+                let layers = self.layers();
+                for &i in slice {
+                    let layer = &layers[i];
+                    let projection = camera_data(layer).and_then(|node| node.get("projection"));
+                    if (node::is_str(projection, "perspective")
+                        || node::is_str(projection, "orthographic"))
+                        && self.active(layer, time)?
+                    {
+                        camera = Some(self.camera_3d(layer, time)?);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for layer in self.layers() {
+                // Studio's saved camera schema always names its projection.
+                // Legacy camera-shaped extensions keep the original plane matrix.
+                if Role3d::of(layer) == Some(Role3d::Camera) {
+                    let projection = camera_data(layer).and_then(|node| node.get("projection"));
+                    if (node::is_str(projection, "perspective")
+                        || node::is_str(projection, "orthographic"))
+                        && self.active(layer, time)?
+                    {
+                        camera = Some(self.camera_3d(layer, time)?);
+                        break;
+                    }
                 }
             }
         }

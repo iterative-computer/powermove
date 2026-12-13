@@ -640,7 +640,7 @@ fn vector_row(layer: &crate::Layer, channel: &crate::Channel) -> Option<VectorRo
     if channel.vector_path() {
         use pm_model::schema::{Codec, PathGeometry};
         let mut keys: Vec<_> = channel.keys.iter()
-            .map(|key| (key, PathGeometry::decode(key.value.clone()).ok()))
+            .map(|key| (key, PathGeometry::decode(key.value.to_value()).ok()))
             .collect();
         keys.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
         let pairs = keys.windows(2).filter_map(|pair| {
@@ -964,7 +964,7 @@ impl Scene {
                     RowId::Layer(id) => {
                         let layer = layer.expect("a layer row has an indexed layer");
                         let summary = layer.summary(|layer| {
-                            keys(layer, layer.channels.iter().collect())
+                            keys(layer, layer.channels().iter().collect())
                                 .into_iter()
                                 .map(|key| Key { selected: false, ..key })
                                 .collect()
@@ -1037,7 +1037,7 @@ impl Scene {
                     RowId::Property { layer_id, channel } => model
                         .index
                         .channel(layer_id, channel)
-                        .and_then(|channel| channel.vertex_label.clone())
+                        .and_then(|channel| channel.vertex_label().map(str::to_owned))
                         .unwrap_or_else(|| p.accessibility_label(&row.id)),
                     _ => p.accessibility_label(&row.id),
                 };

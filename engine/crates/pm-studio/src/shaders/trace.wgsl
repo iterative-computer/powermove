@@ -136,6 +136,7 @@ var<private> seed: u32;
 // Surviving BSDF families after the explicit per-kind offline limits.
 var<private> sampling_lobes:vec2f=vec2f(1.);
 var<private> specular_observation:f32=0.;
+var<private> hard_pixel_spp:u32=1u;
 // The shading tangent of the surface being lit (anisotropic highlights follow it).
 struct ShadingState { tangent:vec3f, coat_normal:vec3f, sampled_tangent:vec3f, sampled_coat_normal:vec3f, volume:vec4f, sampled_sheen:vec4f, sheen:vec4f }
 var<private> shading:ShadingState;
@@ -149,6 +150,21 @@ fn pcg(v: u32) -> u32 {
 }
 fn rnd() -> f32 { seed = pcg(seed); return f32(seed >> 8u) * (1.0 / 16777216.0); }
 fn rnd2() -> vec2f { return vec2f(rnd(), rnd()); }
+fn halton_seq(index_in: u32, base: u32) -> f32 {
+  var index = index_in;
+  var f = 1.0;
+  var r = 0.0;
+  while (index > 0u) {
+    f /= f32(base);
+    r += f * f32(index % base);
+    index /= base;
+  }
+  return r;
+}
+fn metalfx_jitter(frame: u32) -> vec2f {
+  let k = (frame % 16u) + 1u;
+  return vec2f(halton_seq(k, 2u), halton_seq(k, 3u));
+}
 
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
@@ -295,12 +311,16 @@ fn coverage_minimum(point: vec3f, distance: f32) -> f32 {
 
 fn tri_material(tri: i32) -> Material { return materials[u32(tris[u32(tri)].uv2m.z)].base; }
 
+fn shadows_on() -> bool { return (P.opts.y & 1u) == 0u; }
+fn cap_on(bit: u32) -> bool { return (P.opts.y & 0x80000000u) == 0u || (P.opts.y & bit) != 0u; }
+
 // How much light gets from `ro` to a point `dist` along `rd`: opaque surfaces
 // block it; glass and partly transparent surfaces tint and dim it.
 // Separate layer effects/opacity/masks are composited by the host. Other
 // such layers remain visible to shadow and reflection rays, while a layer's
 // own primary image includes the geometry that will show behind those masks.
 fn primary_intersect_from(ro:vec3f,rd:vec3f,tmin:f32,tmax:f32) -> Hit {
+  if (!cap_on(2u)) { return intersect_from(ro, rd, tmin, tmax, false); }
   var origin=ro;var offset=0.0;var left=tmax;
   var minimum = tmin;
   for(var i=0;i<1024;i++){
@@ -321,6 +341,7 @@ fn primary_intersect(ro:vec3f,rd:vec3f,tmax:f32) -> Hit {
 // Material Options visibility applies to secondary camera paths only. Shadow
 // rays keep their independent casts-shadows policy.
 fn secondary_intersect_from(ro:vec3f,rd:vec3f,tmin:f32,tmax:f32) -> Hit {
+  if (!cap_on(4u)) { return intersect_from(ro, rd, tmin, tmax, false); }
   var origin=ro;var offset=0.0;var left=tmax;
   var minimum = tmin;
   for(var i=0;i<1024;i++){
@@ -351,8 +372,8 @@ fn opaque_coverage(h:Hit)->bool {
 fn opaque_shadow(h:Hit)->bool {
   if(!opaque_coverage(h)){return false;}
   let m=tri_material(h.tri);
-  if(m.policy.w>0.){return false;}
-  return m.spec.w*(1.-m.base.w)<=0. || (P.caustic.z>0.5 && P.opts.x==0u);
+  if(cap_on(32u) && m.policy.w>0.){return false;}
+  return m.spec.w*(1.-m.base.w)<=0. || (P.caustic.z>0.5 && P.opts.x!=1u);
 }
 
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
@@ -373,7 +394,7 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     // With caustics on, light through glass arrives as photons (bent and
     // focused); here glass then blocks it like any solid. Live has no
     // photons and lets it through tinted instead.
-    let tr = select(m.spec.w * (1.0 - m.base.w), 0.0, P.caustic.z > 0.5 && P.opts.x == 0u);
+    let tr = select(m.spec.w * (1.0 - m.base.w), 0.0, P.caustic.z > 0.5 && P.opts.x != 1u);
     let through = tr * 0.92 + (1.0 - m.extra.z);
     if (through <= 0.001) { return vec3f(0.0); }
     t *= mix(vec3f(1.0), m.base.xyz, tr) * min(through, 1.0);
@@ -433,7 +454,7 @@ fn sample_medium(p:vec3f)->Medium {
   return combined;
 }
 fn medium_majorant()->f32 {
-  if(!world_on()){return 0.;}
+  if(!cap_on(8u) || !world_on()){return 0.;}
   var m=world_row(2u).w;let c=world_row(4u);
   for(var i=0u;i<u32(c.y);i++){m+=world_row(u32(c.x)+3u*i+1u).w;}
   return m;
@@ -487,7 +508,7 @@ fn live_optical_depth(ro:vec3f,rd:vec3f,end:f32)->f32 {
   return optical;
 }
 fn medium_transmittance(ro:vec3f,rd:vec3f,dist:f32)->f32 {
-  if(!world_on()){return 1.;}
+  if(!cap_on(8u) || !world_on()){return 1.;}
   return exp(-live_optical_depth(ro,rd,dist));
 }
 fn transmittance(ro:vec3f,rd:vec3f,dist:f32)->vec3f {
@@ -501,14 +522,24 @@ fn sample_hg(axis:vec3f,g:f32)->vec3f {
 }
 fn medium_direct(p:vec3f,rd:vec3f,g:f32)->vec3f {
   var e=vec3f(0.);
+  let has_env = map_count() > 0u;
   let samples=light_sample_count();
   for(var i=0u;i<samples;i++){
     var li=i;if(samples==1u){li=choose_light(p);}
     let l=sample_light(light_at(li),p);
-    if(l.pdf>0.){e+=l.radiance*transmittance(p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*light_selection_pdf(li,p));}
+    if(l.pdf>0.){
+      let pp=phase_hg(dot(rd,l.dir),g);
+      let pl=l.pdf*light_selection_pdf(li,p);
+      let mis=select(1.,pl*pl/max(pl*pl+pp*pp,1e-20),has_env);
+      e+=l.radiance*transmittance(p,l.dir,l.dist)*pp*mis/pl;
+    }
   }
-  if(map_count()>0u){let d=sample_environment_direction();let pdf=environment_pdf(d);
-    if(pdf>0.){e+=environment(d)*transmittance(p,d,BIG)*phase_hg(dot(rd,d),g)/pdf;}}
+  if(has_env){let d=sample_environment_direction();let pdf=environment_pdf(d);
+    if(pdf>0.){
+      let pp=phase_hg(dot(rd,d),g);
+      let mis=pdf*pdf/max(pdf*pdf+pp*pp,1e-20);
+      e+=environment(d)*transmittance(p,d,BIG)*pp*mis/pdf;
+    }}
   else {
     // The native studio also lights scenes with its legacy hemisphere. Volume
     // paths suppress the phase-sampled escape term after NEE, so omitting this
@@ -518,15 +549,15 @@ fn medium_direct(p:vec3f,rd:vec3f,g:f32)->vec3f {
   }
   return e;
 }
-fn medium_direct_live(p:vec3f,rd:vec3f,g:f32)->vec3f {
-  // Legacy hemisphere ambient approximates the local diffuse radiation
-  // field, including unresolved multiple scattering. Attenuating that field
-  // a second time turns a conservative white volume black in Live. Actual
-  // HDRI/sky illumination and practical lights retain their external paths.
+fn medium_direct_live(p:vec3f,rd:vec3f,g:f32,albedo:vec3f)->vec3f {
+  // Similarity-scaled absorption: a conservative white scatterer (albedo=1)
+  // preserves multiple-scattered light, while absorbing fog (albedo<1) blocks
+  // distant external illumination proportionally to optical absorption depth.
   let up=vec3f(0.,1.,0.);
-  var e=(environment(rd)+environment(up))*0.5;
-  if(map_count()>0u){e=(environment(rd)*medium_transmittance(p,rd,BIG)
-    +environment(up)*medium_transmittance(p,up,BIG))*0.5;}
+  let absorb=select(1.-max(albedo.x,max(albedo.y,albedo.z)),1.,map_count()>0u);
+  let tr_rd=exp(-live_optical_depth(p,rd,BIG)*absorb);
+  let tr_up=exp(-live_optical_depth(p,up,BIG)*absorb);
+  var e=(environment(rd)*tr_rd+environment(up)*tr_up)*0.5;
   if(P.counts.x>0u){let li=choose_light(p);let l=sample_light(light_at(li),p);
     if(l.pdf>0.){e+=l.radiance*transmittance(p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*light_selection_pdf(li,p));}}
   return e;
@@ -627,11 +658,11 @@ fn light_tree_left_probability(index:u32,p:vec3f)->f32 {
   // Uniform mixture avoids starvation due to a loose bound or rounding.
   return clamp(a/(a+b),0.001,0.999);
 }
-// Small Final rigs stratify over emitters rather than randomly choosing one.
+// Small Final and Instant Neural rigs stratify over emitters rather than randomly choosing one.
 // Every emitter gets one NEE sample, so its MIS density has no selection PMF.
 // Live and large light hierarchies retain the single-light estimator.
 fn light_sample_count()->u32 {
-  if(P.opts.x==0u && P.counts.x<=8u){return P.counts.x;}
+  if((P.opts.x==0u || P.opts.x==2u) && P.counts.x<=8u){return P.counts.x;}
   return min(P.counts.x,1u);
 }
 fn light_selection_pdf(i:u32,p:vec3f)->f32 {
@@ -945,12 +976,14 @@ fn diffuse_layer_weight(m:Material,nv:f32,nl:f32)->f32 {
   return (1.-dielectric_layer_albedo(m,nv))*(1.-dielectric_layer_albedo(m,nl))/(1.-reflected);
 }
 fn ggx_multiscatter(m:Material,nv:f32,nl:f32)->vec3f {
-  if(m.base.w<=0. || m.extra.w!=0. || m.layers.y>0.){return vec3f(0.);}
-  let q=clamp(m.spec.x,0.,1.)*15.;let index=u32(floor(q));
+  if(m.base.w<=0. || m.layers.y>0.){return vec3f(0.);}
+  var rough=m.spec.x;
+  if(m.extra.w!=0.){let ax=aniso_alpha(rough*rough,m.extra.w);rough=sqrt(sqrt(ax.x*ax.y));}
+  let q=clamp(rough,0.,1.)*15.;let index=u32(floor(q));
   let average=mix(GGX_ENERGY_AVG[index],GGX_ENERGY_AVG[min(index+1u,15u)],fract(q));
   let favg=m.base.xyz+(vec3f(1.)-m.base.xyz)/21.;
   let color=favg*favg*average/max(vec3f(1.)-favg*(1.-average),vec3f(1e-6));
-  let shape=(1.-ggx_energy(m.spec.x,nv))*(1.-ggx_energy(m.spec.x,nl))/max(1.-average,1e-6);
+  let shape=(1.-ggx_energy(rough,nv))*(1.-ggx_energy(rough,nl))/max(1.-average,1e-6);
   return color*(m.base.w*shape*nl/PI);
 }
 
@@ -1019,7 +1052,7 @@ fn eval_reflect(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
   // Glass reflects through its transmission lobe (Fresnel-weighted with the
   // refraction); here only the opaque part's specular remains.
   spec = spec * (1.0 - tr) + ggx_multiscatter(m, nv, nl);
-  let diff = m.base.xyz * (1.0 - metallic) * (1.0 - tr) * diffuse_layer_weight(m, nv, nl) * nl / PI;
+  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - tr) * diffuse_layer_weight(m, nv, nl) * nl / PI, vec3f(0.0), m.emit.w > 0.0);
   let ca = m.spec.z * m.spec.z;
   let fc = m.spec.y * fresnel_dielectric(vh, 1.5);
   let cnv=max(dot(shading.coat_normal,v),1e-4);let cnl=max(dot(shading.coat_normal,l),0.);let cnh=max(dot(shading.coat_normal,h),0.);
@@ -1074,7 +1107,7 @@ fn film_airy(r1:f32,re:vec3f,im:vec3f,phase:f32)->vec3f {
 }
 fn thin_film(m:Material,cosv:f32)->vec3f {
   let F=fresnel_base(m,cosv);let nm=m.layers.y;
-  if(nm<=0.){return F;}
+  if(!cap_on(64u) || nm<=0.){return F;}
   let f0=clamp(fresnel_base(m,1.),vec3f(1e-5),vec3f(0.9999));
   let root=sqrt(f0);
   var eta=(vec3f(1.)+root)/(vec3f(1.)-root);
@@ -1150,20 +1183,29 @@ fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
     let hl = transpose(fr) * h;
     sp = aniso_g1(vl, ax) * aniso_d(hl, ax) / (4.0 * max(vl.z, 1e-4));
   }
-  return sampling_lobes.y*(w.coat * spec_pdf(max(dot(shading.coat_normal,v),1e-4),max(dot(shading.coat_normal,h),0.),ca) + w.spec * sp) + sampling_lobes.x*w.diff * nl / PI;
+  let diff_pdf = select(sampling_lobes.x * w.diff * nl / PI, 0.0, m.emit.w > 0.0);
+  return sampling_lobes.y*(w.coat * spec_pdf(max(dot(shading.coat_normal,v),1e-4),max(dot(shading.coat_normal,h),0.),ca) + w.spec * sp) + diff_pdf;
 }
 
-// ── Subsurface random walk ──
-// Inside the object, light travels an exponential distance (mean = the
-// material's radius) between conservative isotropic scatters until it reaches
-// the surface again. The boundary lobe applies base tint once on exit; this
-// is not an absorptive, albedo-calibrated BSSRDF. Returns the exit point (w = 1)
-// and leaves its outward normal in `exit_n`; w = 0 when it never leaves.
+// ── Subsurface random walk (Cycles/Chiang et al. 2016 calibrated BSSRDF) ──
+// Maps surface diffuse albedo to volume single-scattering albedo via van de
+// Hulst similarity inversion, then traces an absorptive isotropic walk inside
+// the mesh. White albedo (1.0) remains lossless for furnace energy checks.
 var<private> exit_n: vec3f;
+var<private> walk_tp: vec3f;
+fn sss_single_scatter_albedo(a: vec3f) -> vec3f {
+  let c = clamp(a, vec3f(0.0), vec3f(1.0));
+  let alpha = vec3f(1.0) - exp(c * (-5.09406 + c * (2.61188 - c * 4.31805)));
+  return select(alpha, vec3f(1.0), c >= vec3f(0.9999));
+}
 fn random_walk(start: vec3f, dir0: vec3f, m: Material) -> vec4f {
   var p = start;
   var d = dir0;
-  for (var k = 0; k < 48; k++) {
+  let alpha = sss_single_scatter_albedo(m.base.xyz);
+  let max_alpha = max(alpha.x, max(alpha.y, alpha.z));
+  var throughput = vec3f(1.0);
+  let steps = select(64, 96, max_alpha > 0.99);
+  for (var k = 0; k < steps; k++) {
     let dist = -log(max(1.0 - rnd(), 1e-6)) * m.emit.w;
     let h = intersect(p, d, dist, false);
     if (h.tri >= 0) {
@@ -1172,9 +1214,16 @@ fn random_walk(start: vec3f, dir0: vec3f, m: Material) -> vec4f {
       var ng = normal_to_world(h.inst, cross(pos[3u * i + 1u].xyz - p0, pos[3u * i + 2u].xyz - p0));
       if (dot(ng, d) < 0.0) { ng = -ng; }
       exit_n = ng;
+      walk_tp = throughput;
       return vec4f(p + d * h.t, 1.0);
     }
     p = p + d * dist;
+    throughput *= alpha;
+    if (k >= 4) {
+      let q = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.98);
+      if (max_alpha < 0.999 && rnd() > q) { return vec4f(0.0); }
+      if (max_alpha < 0.999) { throughput /= q; }
+    }
     // Uniform direction on the sphere.
     let u = rnd2();
     let z = 1.0 - 2.0 * u.x;
@@ -1253,7 +1302,7 @@ fn sample_one_light(li:u32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, 
   if (all(f <= vec3f(0.0))) { return vec3f(0.0); }
   // With shadows off (the environment's switch), every light reaches every surface.
   var t = vec3f(1.0);
-  if (P.opts.y == 0u && l.u.w >= 0.0 && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) { t = transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,s.dir)<0.), s.dir, s.dist); }
+  if (shadows_on() && l.u.w >= 0.0 && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) { t = transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,s.dir)<0.), s.dir, s.dist); }
   if (all(t <= vec3f(0.0))) { return vec3f(0.0); }
   let pl = s.pdf * light_selection_pdf(li,p);
   let mis = pl * pl / (pl * pl + pb * pb);
@@ -1266,7 +1315,7 @@ fn sample_environment(p:vec3f,n:vec3f,v:vec3f,m:Material,w:Lobes)->vec3f {
   let f=eval_reflect(m,n,v,d);let pb=pdf_reflect(m,w,n,v,d);
   if(pe<=0. || all(f<=vec3f(0.))){return vec3f(0.);}
   var tr=vec3f(1.);
-  if(P.opts.y==0u && (u32(m.policy.y)&2u)!=0u){tr=transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,d)<0.),d,BIG);}
+  if(shadows_on() && (u32(m.policy.y)&2u)!=0u){tr=transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,d)<0.),d,BIG);}
   return f*tr*environment(d)*(pe/(pe*pe+pb*pb));
 }
 
@@ -1277,6 +1326,7 @@ fn catcher_ratio(p: vec3f) -> f32 {
   let n = vec3f(0.0, 1.0, 0.0);
   let live = P.opts.x == 1u;
   // Live: one light, picked at random, stands in for all of them.
+  // Final and Instant Neural evaluate all lights for noise-free studio floor shadows.
   var first = 0u;
   var last = P.counts.x;
   if (live && P.counts.x > 0u) { first = min(u32(rnd() * f32(P.counts.x)), P.counts.x - 1u); last = first + 1u; }
@@ -1286,21 +1336,25 @@ fn catcher_ratio(p: vec3f) -> f32 {
     if (s.pdf <= 0.0) { continue; }
     let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.333)) / s.pdf;
     free += e;
-    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.333)), P.opts.y == 0u && light.u.w >= 0.0); }
+    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.333)), shadows_on() && light.u.w >= 0.0); }
   }
   if (live) { free *= f32(P.counts.x); lit *= f32(P.counts.x); }
   // Cosine-weighted dome samples: soft contact occlusion.
-  let dome = select(2, 1, live);
+  // Instant Neural uses a stratified 2x2 dome grid so disoccluded floor shadows
+  // have low single-frame variance without re-tracing primary rays.
+  let dome = select(select(2, 1, live), 4, P.opts.x == 2u);
   for (var k = 0; k < dome; k++) {
-    let dir = cosine_dir(n, rnd2());
+    var u = rnd2();
+    if (P.opts.x == 2u) { u = (vec2f(f32(k & 1), f32((k >> 1) & 1)) + u) * 0.5; }
+    let dir = cosine_dir(n, u);
     var e = 2.4 / f32(dome);
     if(map_count()>0u){e=PI*dot(environment(dir),vec3f(0.2126,0.7152,0.0722))/f32(dome);}
     free += e;
-    lit += e * select(1.0, ambient_visibility(p, dir, 4000.0), P.opts.y == 0u);
+    lit += e * select(1.0, ambient_visibility(p, dir, 4000.0), shadows_on());
   }
   if (free <= 0.0) { return 1.0; }
   // Focused light on the studio floor brightens it past the backdrop.
-  if (P.caustic.z > 0.5 && P.opts.x == 0u) { lit += dot(caustic_at(p, vec3f(0.,1.,0.)), vec3f(0.333)); }
+  if (P.caustic.z > 0.5 && P.opts.x != 1u) { lit += dot(caustic_at(p, vec3f(0.,1.,0.)), vec3f(0.333)); }
   return lit / free;
 }
 
@@ -1363,25 +1417,37 @@ struct Surface { p: vec3f, n: vec3f, ng: vec3f, uv: vec2f, m: Material, object: 
 // The hit's position, normals and material with its texture maps applied.
 fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   let i = u32(h.tri);
-  let t = tris[i];
   let w = 1.0 - h.b.x - h.b.y;
   let p = ro + rd * h.t;
   let p0 = pos[3u * i].xyz;
   // Geometry is stored in its model's space; normals go to world space.
   let ng = normal_to_world(h.inst, cross(pos[3u * i + 1u].xyz - p0, pos[3u * i + 2u].xyz - p0));
-  var n = normal_to_world(h.inst, t.n0.xyz * w + t.n1.xyz * h.b.x + t.n2.xyz * h.b.y);
+  let tn0 = tris[i].n0;
+  let tn1 = tris[i].n1;
+  let tn2 = tris[i].n2;
+  let uv01 = tris[i].uv01;
+  let uv2m = tris[i].uv2m;
+  var n = normal_to_world(h.inst, tn0.xyz * w + tn1.xyz * h.b.x + tn2.xyz * h.b.y);
   if (dot(n,n) < 0.5) { n=ng; }
   if (dot(n, ng) < 0.0) { n = -n; } // normals and winding may disagree
-  let uv = t.uv01.xy * w + t.uv01.zw * h.b.x + t.uv2m.xy * h.b.y;
-  var m=materials[u32(t.uv2m.z)].base;
+  let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+  let mi = u32(uv2m.z);
+  var m=materials[mi].base;
   // Legacy Three/OBJ maps upload top-down rows into native textures. Sampling
   // V with the opposite origin preserves the original tangent basis. Physical
   // glTF slots below have their own UV transform and must not inherit this.
   let map_uv=select(uv,vec2f(uv.x,1.-uv.y),(u32(m.policy.y)&128u)!=0u);
-  var imported=imported_defaults(materials[u32(t.uv2m.z)].imported,m);
-  let uv_secondary=t.uv01_secondary.xy*w+t.uv01_secondary.zw*h.b.x+t.uv2_secondary.xy*h.b.y;
-  if(imported.physical3.w>0.5){
-    let mi=u32(t.uv2m.z);
+  var imported: Imported;
+  var uv_secondary = uv;
+  if (cap_on(16u)) {
+    imported = imported_defaults(materials[mi].imported, m);
+    let uv01_s = tris[i].uv01_secondary;
+    let uv2_s = tris[i].uv2_secondary;
+    uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
+  } else {
+    imported = Imported(vec4f(1.,1.,1.,m.spec.x), vec4f(1.), vec4f(1.,1.,1.,0.), vec4f(0.,0.,1.38,100.), vec4f(400.,1.,1.,1.), vec4f(1.,0.,0.,0.));
+  }
+  if(cap_on(16u) && imported.physical3.w>0.5){
     let c=imported_texel(mi,0u,uv,uv_secondary);
     m.base=vec4f(m.base.xyz*decode_srgb(c.rgb),m.base.w);m.extra.z*=c.a;
     m.emit=vec4f(m.emit.xyz*decode_srgb(imported_texel(mi,1u,uv,uv_secondary).rgb),m.emit.w);
@@ -1414,7 +1480,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   if (m.maps2.z >= 0.0) { m.policy.x *= map_texel(m.maps2.z, map_uv).r; }
   }
   if ((u32(m.policy.y) & 16u) != 0u) {
-    let c = unpack4x8unorm(bitcast<u32>(t.n0.w)) * w + unpack4x8unorm(bitcast<u32>(t.n1.w)) * h.b.x + unpack4x8unorm(bitcast<u32>(t.n2.w)) * h.b.y;
+    let c = unpack4x8unorm(bitcast<u32>(tn0.w)) * w + unpack4x8unorm(bitcast<u32>(tn1.w)) * h.b.x + unpack4x8unorm(bitcast<u32>(tn2.w)) * h.b.y;
     m.base = vec4f(m.base.xyz * c.rgb, m.base.w); m.extra.z *= c.a;
     if ((u32(m.policy.y) & 8u) != 0u) { m.emit = vec4f(m.emit.xyz*c.rgb,m.emit.w); }
   }
@@ -1426,17 +1492,19 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   }
   if (m.extra.z < m.policy.z) { m.extra.z = 0.0; }
   var coat_normal=n;
-  var tangent=vector_to_world(h.inst,t.tangent.xyz);
-  if(imported.physical3.w>0.5){
-    let mi=u32(t.uv2m.z);let normal=materials[mi].physical_maps[4u];
-    if(normal.info.x>=0.){n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,t,vec2f(m.maps2.w,imported.physical3.x));}
+  let tri_tangent = tris[i].tangent;
+  var tangent=vector_to_world(h.inst,tri_tangent.xyz);
+  if(cap_on(16u) && imported.physical3.w>0.5){
+    let t_full = tris[i];
+    let normal=materials[mi].physical_maps[4u];
+    if(normal.info.x>=0.){n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,t_full,vec2f(m.maps2.w,imported.physical3.x));}
     if(materials[mi].physical_maps[8u].info.x>=0. && m.spec.y>0.){
-      coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,t,imported.physical2.yz);
+      coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,t_full,imported.physical2.yz);
     }
     let anisotropy=materials[mi].physical_maps[17u];
-    if(anisotropy.info.y>0.5){tangent=vector_to_world(h.inst,t.tangent_secondary.xyz);}
+    if(anisotropy.info.y>0.5){tangent=vector_to_world(h.inst,t_full.tangent_secondary.xyz);}
     if(dot(tangent,tangent)>1e-10){
-      let raw=select(t.tangent,t.tangent_secondary,anisotropy.info.y>0.5);
+      let raw=select(t_full.tangent,t_full.tangent_secondary,anisotropy.info.y>0.5);
       tangent=safe_normalize(tangent-n*dot(n,tangent));var handed=raw.w;
       if(anisotropy.info.x>=0.){
         let determinant=anisotropy.u.x*anisotropy.v.y-anisotropy.u.y*anisotropy.v.x;
@@ -1446,10 +1514,10 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     }
   }else if(m.maps.w>=0. && dot(tangent,tangent)>0.){
     let texnormal=map_texel(m.maps.w,map_uv).xyz*2.-1.;let tn=vec3f(texnormal.xy*m.maps2.w,texnormal.z);
-    let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*t.tangent.w;
+    let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*tri_tangent.w;
     let mapped=safe_normalize(tg*tn.x+bt*tn.y+n*tn.z);if(dot(mapped,ng)>0.){n=mapped;}
   }
-  if(m.policy.w>0.){
+  if(cap_on(32u) && m.policy.w>0.){
     let local=to_object(h.inst,p,1.);let kind=u32(m.policy.w);
     let footprint=length(p-P.cam_pos.xyz)*2.*P.cam_up.w/max(f32(P.dims.y),1.);
     if(kind==1u){m.spec.x=clamp(uv.x,.02,1.);m.base.w=clamp(uv.y,0.,1.);}
@@ -1458,7 +1526,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
       m.base=vec4f(m.base.xyz*mix(0.72,1.22,broad)*mix(0.86,1.12,grain),m.base.w);
       m.spec.x=clamp(m.spec.x+(grain-.5)*.15,.02,1.);
       let fade=1.-smoothstep(.015,.12,footprint);
-      if(fade>0. && P.opts.x==0u){
+      if(fade>0. && P.opts.x!=1u){
         let q=local*38.;let h0=nature_noise(q);
         let grad=vec3f(nature_noise(q+vec3f(.08,0.,0.))-h0,nature_noise(q+vec3f(0.,.08,0.))-h0,nature_noise(q+vec3f(0.,0.,.08))-h0);
         let o=inst_base(h.inst)+3u;let bump=vec3f(dot(sdata[o].xyz,grad),dot(sdata[o+1u].xyz,grad),dot(sdata[o+2u].xyz,grad));let candidate=safe_normalize(n-(bump-n*dot(n,bump))*1.8*fade);
@@ -1477,7 +1545,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     // Procedural tint must remain a bounded surface reflectance (including snow).
     m.base=vec4f(clamp(m.base.xyz,vec3f(0.),vec3f(1.)),m.base.w);
   }
-  if (m.layers.w > 0.0) { n = droplets(n, uv, m.layers.w);coat_normal=droplets(coat_normal,uv,m.layers.w); }
+  if (cap_on(32u) && m.layers.w > 0.0) { n = droplets(n, uv, m.layers.w);coat_normal=droplets(coat_normal,uv,m.layers.w); }
   if(imported.physical3.w<0.5){coat_normal=n;}
   // Interpolated or mapped normals may face behind this ray on an otherwise
   // visible polygon (notably coarse terrain ridges). Such a shading frame
@@ -1551,7 +1619,26 @@ fn mirror_radiance(p: vec3f, d: vec3f) -> vec3f {
   let nv = max(dot(n, -d), 1e-4);
   let saved_sheen=shading.sheen;shading.sheen=shading.sampled_sheen;
   shading.tangent=shading.sampled_tangent;shading.coat_normal=select(shading.sampled_coat_normal,-shading.sampled_coat_normal,dot(d,sf.ng)>0.);
-  let result=sf.m.emit.xyz + sample_lights(sf.p + ng * ray_epsilon(), n, -d, sf.m, lobe_probs(sf.m, nv,max(dot(shading.coat_normal,-d),1e-4)), false);
+  var result=sf.m.emit.xyz + sample_lights(sf.p + ng * ray_epsilon(), n, -d, sf.m, lobe_probs(sf.m, nv,max(dot(shading.coat_normal,-d),1e-4)), false);
+  // Mirror/polished metal seen in a split glass or coat reflection: follow one
+  // extra reflection bounce so chrome reflects the dome and softboxes accurately.
+  if (sf.m.base.w > 0.5 && sf.m.spec.x < 0.25) {
+    let r2 = reflect(d, n);
+    let o2 = sf.p + ng * ray_epsilon();
+    let h2 = secondary_intersect(o2, r2, BIG);
+    let tf2 = floor_t(o2, r2);
+    let lh2 = closest_light(o2, r2, min(h2.t, tf2));
+    var r2_rad = vec3f(0.0);
+    if (lh2.t < h2.t && lh2.t < tf2) {
+      r2_rad = light_emit(light_at(lh2.light), o2 + r2 * lh2.t, r2);
+    } else if (h2.tri < 0 && tf2 >= BIG) {
+      r2_rad = environment(r2) + sun_seen(r2);
+    } else if (tf2 < h2.t) {
+      let q2 = o2 + r2 * tf2;
+      r2_rad = sample_lights(q2 + vec3f(0.0, ray_epsilon(), 0.0), vec3f(0.0, 1.0, 0.0), -r2, floor_material(), Lobes(0.0, 0.0, 1.0, 0.0), true);
+    }
+    result += fresnel_base(sf.m, nv) * r2_rad;
+  }
   shading.sheen=saved_sheen;return result;
 }
 
@@ -1588,7 +1675,7 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
     rd = fwd;
   }
   // Live uses a pinhole: depth of field appears as the view refines.
-  if (P.cam_pos.w > 0.0 && P.opts.x == 0u) {
+  if (P.cam_pos.w > 0.0 && P.opts.x != 1u) {
     let focus = ro + d * (P.cam_fwd.w / dot(d, fwd));
     let u = rnd2();
     var aperture=vec2f(0.);
@@ -1615,16 +1702,18 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
 }
 
 // Suppress rare indirect outliers without clipping directly visible light
-// sources or first-bounce highlights. Zero disables the clamp for references.
-fn limit_indirect(value:vec3f,bounce:u32)->vec3f {
-  if(P.opts.x!=0u || bounce==0u || P.counts.w==0u){return value;}
+// sources or direct primary-bounce reflections (matching Cycles sample_clamp_indirect).
+fn limit_indirect(value:vec3f,indirect:bool)->vec3f {
+  if(P.opts.x==1u || !indirect || P.counts.w==0u){return value;}
+  let cap = select(f32(P.counts.w), min(f32(P.counts.w), 16.0), P.opts.x == 2u);
   let l=dot(value,vec3f(.2126,.7152,.0722));
-  return value*min(1.,f32(P.counts.w)/max(l,1e-6));
+  return value*min(1.,cap/max(l,1e-6));
 }
 
 fn path(px: vec2f)->Sample {
   sampling_lobes=vec2f(1.);
   specular_observation=0.;
+  hard_pixel_spp=1u;
   var s=Sample(vec3f(0.),vec3f(0.),vec3f(0.),-1.,0.,vec3f(0.),0u);
   let ray = camera_ray(px);
   var ro = ray[0];
@@ -1634,11 +1723,12 @@ fn path(px: vec2f)->Sample {
   var ambient_response = 1.0;
   var last_pdf = 0.0;   // BSDF pdf of the last bounce (0: camera or delta)
   var primary = true;   // still on the camera ray (passes through cut-outs keep it)
+  var indirect = false; // true after leaving the first non-delta surface (for indirect firefly clamping)
   var band = -1;        // dispersion: the RGB channel this path carries (-1: all)
   // Caustics: 1 after a matte bounce, 2 once glass or a mirror follows it.
   // Photons already deliver that light, so the path must not count it twice.
   var chain = 0;
-  let photons_on = P.caustic.z > 0.5 && P.opts.x == 0u;
+  let photons_on = P.caustic.z > 0.5 && P.opts.x != 1u;
   let max_b = P.counts.y;
   let policy=u32(P.ambient.w);
   let limits=vec3u((policy>>4u)&63u,(policy>>10u)&63u,(policy>>16u)&63u);
@@ -1661,7 +1751,7 @@ fn path(px: vec2f)->Sample {
     let segment=min(min(h.t,tf),light_distance);
     if(any(volume_absorption>vec3f(0.))){tp*=exp(-volume_absorption*min(max(segment,0.),1e6));}
     if(medium_majorant()>0.){
-      if(P.opts.x!=0u){
+      if(P.opts.x==1u){
         let occupied=tracking_segment(ro,rd,segment);let end=occupied.y;
         let begin=occupied.x;let dt=max(0.,end-begin)/2.;
         if(primary && dt>0.){
@@ -1669,17 +1759,18 @@ fn path(px: vec2f)->Sample {
             let start=begin+f32(step)*dt;
             let point=ro+rd*(start+rnd()*dt);let med=medium_at(point);
             let tr=exp(-live_optical_depth(ro+rd*start,rd,dt));
-            s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g),b);tp*=tr;
+            s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g,med.albedo),indirect);tp*=tr;
           }
         }else{tp*=exp(-live_optical_depth(ro,rd,end));}
       }else{
         let event=medium_event(ro,rd,segment);
         if(event>=0.){
           let point=ro+rd*event;let med=sample_medium(point);tp*=med.albedo;
-          s.radiance+=limit_indirect(tp*medium_direct(point,rd,med.g),b);
-          // Phase-sampled direct emitters are not added again: NEE above handles
-          // those, while following segments still carry indirect surface light.
-          ro=point;rd=sample_hg(rd,med.g);primary=false;last_pdf=0.;chain=3;
+          s.radiance+=limit_indirect(tp*medium_direct(point,rd,med.g),indirect);
+          let next_rd=sample_hg(rd,med.g);
+          let has_env=map_count()>0u;
+          last_pdf=select(0.,phase_hg(dot(rd,next_rd),med.g),has_env);
+          ro=point;rd=next_rd;primary=false;indirect=true;chain=select(3,0,has_env);
           if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){return s;}tp/=q;}
           continue;
         }
@@ -1689,7 +1780,7 @@ fn path(px: vec2f)->Sample {
       if(chain==2 || chain==3){return s;}
       let light=light_at(seen_light);var mis=1.;
       if(last_pdf>0.){let pl=light_pdf(light,ro,rd,light_distance)*light_selection_pdf(seen_light,ro);mis=last_pdf*last_pdf/(last_pdf*last_pdf+pl*pl);}
-      s.radiance+=limit_indirect(tp*light_emit(light,ro+rd*light_distance,rd)*mis,b);return s;
+      s.radiance+=limit_indirect(tp*light_emit(light,ro+rd*light_distance,rd)*mis,indirect);return s;
     }
     // A clipped miss carries the camera's finite far distance. The analytic
     // floor may exist beyond it; that is still a miss, never surface(-1).
@@ -1700,9 +1791,9 @@ fn path(px: vec2f)->Sample {
       } else {
         let pe=environment_pdf(rd);
         var mis=1.;if(last_pdf>0. && pe>0.){mis=last_pdf*last_pdf/(last_pdf*last_pdf+pe*pe);}
-        if(chain!=3){s.radiance += limit_indirect(tp * environment(rd) * ambient_response * mis,b);}
+        if(chain!=3){s.radiance += limit_indirect(tp * environment(rd) * ambient_response * mis,indirect);}
         // The infinite-light branches avoid scanning every practical on misses.
-        if(chain!=2 && chain!=3){s.radiance+=limit_indirect(tp*sun_radiance(ro,rd,last_pdf),b);}
+        if(chain!=2 && chain!=3){s.radiance+=limit_indirect(tp*sun_radiance(ro,rd,last_pdf),indirect);}
       }
       return s;
     }
@@ -1715,13 +1806,14 @@ fn path(px: vec2f)->Sample {
         s.void_hit = transmission;
         return s;
       }
+      indirect = true;
       if(limits.x>0u && used.x>=limits.x){return s;}
       used.x++;
       // A matte floor in reflections: one diffuse bounce, lit by the lights.
       let n = vec3f(0.0, 1.0, 0.0);
       let dummy = floor_material();
-      s.radiance += limit_indirect(tp * sample_lights(p + n * ray_epsilon(), n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0), true),b);
-      if (photons_on) { s.radiance += limit_indirect(tp * P.env_horizon.w / PI * caustic_at(p, vec3f(0.,1.,0.)),max(b,1u)); }
+      s.radiance += limit_indirect(tp * sample_lights(p + n * ray_epsilon(), n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0), true),indirect);
+      if (photons_on) { s.radiance += limit_indirect(tp * P.env_horizon.w / PI * caustic_at(p, vec3f(0.,1.,0.)),true); }
       tp *= P.env_horizon.w;
       ro = p + n * ray_epsilon();
       rd = cosine_dir(n, rnd2());
@@ -1754,6 +1846,14 @@ fn path(px: vec2f)->Sample {
       if(photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
       if(m.base.w>.5 && m.spec.x<.1){specular_observation=32.;}
       if(m.spec.w*(1.-m.base.w)>.5 && m.spec.x<.2 && !thin_leaf(m)){specular_observation=128.;}
+      if (P.opts.x == 2u) {
+        let tr_primary = m.spec.w * (1.0 - m.base.w);
+        if (tr_primary > 0.5 && m.layers.z > 0.0) {
+          hard_pixel_spp = 6u;
+        } else if (tr_primary > 0.5 || m.base.w > 0.5 || m.emit.w > 0.0 || m.layers.y > 0.0 || m.spec.y > 0.3) {
+          hard_pixel_spp = 2u;
+        }
+      }
       s.depth=select(distance(sf.p,P.cam_pos.xyz),dot(sf.p-P.cam_pos.xyz,P.cam_fwd.xyz),(P.opts.w&1u)!=0u);
     }
     let v = -rd;
@@ -1763,20 +1863,22 @@ fn path(px: vec2f)->Sample {
     if (any(m.emit.xyz > vec3f(0.0)) && (front || (u32(m.policy.y) & 4u) != 0u)) {
       let sheen_exit=clamp(m.layers.x*max(shading.sheen.x,max(shading.sheen.y,shading.sheen.z))*sheen_energy(m.maps.w,nv)/sheen_normalization(m.maps.w),0.,1.);
       let emitted = m.emit.xyz * (1.0 - m.spec.y * fresnel_dielectric(max(dot(shading.coat_normal,v),1e-4), 1.5)) * (1.-sheen_exit);
-      if (primary) { s.emit += tp * emitted; } else { s.radiance += limit_indirect(tp * emitted,b); }
+      if (primary) { s.emit += tp * emitted; } else { s.radiance += limit_indirect(tp * emitted, indirect); }
     }
     if ((u32(m.policy.y) & 8u) != 0u) { return s; }
+    let was_primary = primary;
     let p = sf.p + ng * ray_epsilon();
     // Live splits near-mirror coats to keep highlights stable at one sample.
     // Final/Refine follow the full coat BSDF: the shortcut only follows one
     // reflection bounce and omits the incoming coat attenuation of the base.
-    if (m.spec.y > 0.0 && m.spec.z < 0.05 && front && primary && P.opts.x != 0u) {
+    if (m.spec.y > 0.0 && m.spec.z < 0.05 && front && primary && P.opts.x == 1u) {
       let fc = m.spec.y * fresnel_dielectric(max(dot(shading.coat_normal,v),1e-4), 1.5);
       s.radiance += tp * fc * mirror_radiance(p, reflect(-v, shading.coat_normal));
       tp *= 1.0 - fc;
       m.spec.y = 0.0;
     }
     primary = false;
+    if (!was_primary && !(m.spec.w * (1.0 - m.base.w) > 0.5 && m.spec.x < 0.05)) { indirect = true; }
     shading.tangent=tangent;shading.coat_normal=select(-coat_normal,coat_normal,front);
     let w = lobe_probs(m, nv,max(dot(shading.coat_normal,v),1e-4));
     s.radiance += sampling_lobes.x*tp*m.base.xyz*(1.-m.base.w)*(1.-m.spec.w)*P.ambient.xyz*m.policy.x;
@@ -1784,12 +1886,12 @@ fn path(px: vec2f)->Sample {
     // Emitter samples almost always miss its narrow lobe. Disable complementary
     // MIS on the next segment too; dropping NEE without that would lose energy.
     // Live, rough and layered surfaces retain emitter/environment NEE and MIS.
-    let direct_bsdf_only=P.opts.x==0u && m.base.w>=1. && m.spec.x<.075 && m.spec.y<=0. && m.layers.x<=0.;
+    let direct_bsdf_only=P.opts.x!=1u && m.base.w>=1. && m.spec.x<.075 && m.spec.y<=0. && m.layers.x<=0.;
     // Direct light.
-    if (!direct_bsdf_only && w.trans < 0.999) { s.radiance += limit_indirect(tp * (sample_lights(p, n, v, m, w, false)+sample_environment(p,n,v,m,w)),b); }
+    if (!direct_bsdf_only && w.trans < 0.999) { s.radiance += limit_indirect(tp * (sample_lights(p, n, v, m, w, false)+sample_environment(p,n,v,m,w)), indirect); }
     // Caustics: light focused onto this surface by glass or mirrors.
-    if (photons_on && w.diff > 0.0 && sampling_lobes.x>0.) {
-      s.radiance += limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n),max(b,1u));
+    if (photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
+      s.radiance += limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
     }
     // Russian roulette after the third bounce.
     if (b >= 3u) {
@@ -1830,24 +1932,36 @@ fn path(px: vec2f)->Sample {
       }
       let eta = select(1.0 / ior, ior, front);
       let F = fresnel_dielectric(abs(dot(v, hm)), eta);
-      if (rnd() < F) {
+      let refr_d = select(refract(-v, hm, 1.0 / eta),-v,(u32(m.policy.y)&64u)!=0u);
+      // In Instant Neural mode, deterministically split the primary dielectric
+      // entry into reflection + refraction to eliminate binary grazing Fresnel noise.
+      if (was_primary && front && P.opts.x == 2u && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
+        if (sampling_lobes.y > 0.0) {
+          s.radiance += tp * F * mirror_radiance(sf.p + ng * ray_epsilon(), reflect(-v, hm));
+        }
+        if (limits.z > 0u && used.z >= limits.z) { return s; }
+        used.z++;
+        rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= (1.0 - F) * m.base.xyz;
+        if (volume.w > 0.0) {
+          volume_absorption = -log(clamp(volume.rgb, vec3f(1e-6), vec3f(1.0))) / volume.w;
+        }
+      } else if (rnd() < F) {
         if(sampling_lobes.y<=0.){return s;}
         used.y++;
         rd = reflect(-v, hm);
         ro = sf.p + ng * ray_epsilon();
       } else {
-        let r = select(refract(-v, hm, 1.0 / eta),-v,(u32(m.policy.y)&64u)!=0u);
-        if (dot(r, r) < 0.5) { if(sampling_lobes.y<=0.){return s;} used.y++; rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon(); }
+        if (dot(refr_d, refr_d) < 0.5) { if(sampling_lobes.y<=0.){return s;} used.y++; rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon(); }
         else {
           if(limits.z>0u && used.z>=limits.z){return s;}
           used.z++;
-          rd = r; ro = sf.p - ng * ray_epsilon(); tp *= m.base.xyz;
+          rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= m.base.xyz;
           if(volume.w>0.){
             volume_absorption=select(vec3f(0.),-log(clamp(volume.rgb,vec3f(1e-6),vec3f(1.)))/volume.w,front);
           }else if(!front){volume_absorption=vec3f(0.);}
         }
       }
-      if (chain > 0) { chain = 2; }
+      if (chain == 1) { chain = 2; } else if (chain == 3) { chain = 0; }
       last_pdf = 0.0;
       continue;
     }
@@ -1870,19 +1984,29 @@ fn path(px: vec2f)->Sample {
         l = reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.x * m.spec.x, rnd2()));
       }
       // Polished metal continues a caustic chain; anything else ends it.
-      if (chain > 0 && m.base.w > 0.5 && m.spec.x < 0.25) { chain = 2; } else { chain = 0; }
+      if ((chain == 1 || chain == 2) && m.base.w > 0.5 && m.spec.x < 0.25) { chain = 2; } else { chain = 0; }
     } else if (m.emit.w > 0.0) {
       if(sampling_lobes.x<=0.){return s;}
       used.x++;
-      // Subsurface: a random walk inside the object; the path leaves where it exits.
+      // Subsurface: calibrated random walk inside the object with exit NEE.
+      let cnv = max(dot(shading.coat_normal, v), 1e-4);
+      let under_coat = 1.0 - m.spec.y * fresnel_dielectric(cnv, 1.5);
+      let entry_trans = (1.0 - m.base.w) * (1.0 - m.spec.w) * (1.0 - dielectric_layer_albedo(m, nv));
+      let sheen_exit = 1.0 - clamp(m.layers.x * max(shading.sheen.x, max(shading.sheen.y, shading.sheen.z)) * sheen_energy(m.maps.w, nv) / sheen_normalization(m.maps.w), 0.0, 1.0);
       let walk = random_walk(sf.p - ng * ray_epsilon(), cosine_dir(-n, rnd2()), m);
       if (walk.w <= 0.0) { return s; }
-      chain = 0;
-      tp *= m.base.xyz;
-      ro = walk.xyz;
+      tp *= walk_tp * under_coat * entry_trans * sheen_exit / max(w.diff, 1e-6);
+      let exit_p = walk.xyz + exit_n * ray_epsilon();
+      var exit_m = floor_material();
+      exit_m.base = vec4f(1.0, 1.0, 1.0, 0.0);
+      exit_m.extra = vec4f(1.5, 0.0, 1.0, 0.0);
+      exit_m.policy = m.policy;
+      let exit_w = Lobes(0.0, 0.0, 1.0, 0.0);
+      s.radiance += limit_indirect(tp * (sample_lights(exit_p, exit_n, exit_n, exit_m, exit_w, false) + sample_environment(exit_p, exit_n, exit_n, exit_m, exit_w)), indirect);
+      ro = exit_p;
       rd = cosine_dir(exit_n, rnd2());
-      ro = ro + exit_n * ray_epsilon();
       last_pdf = max(dot(exit_n, rd), 1e-4) / PI;
+      chain = select(0, 1, photons_on);
       continue;
     } else {
       if(sampling_lobes.x<=0.){return s;}
@@ -1903,13 +2027,12 @@ fn path(px: vec2f)->Sample {
   return s;
 }
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
+fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   let w = P.dims.x;
   let h = P.dims.y;
   if (gid.x >= w || gid.y >= h) { return; }
   let idx = gid.y * w + gid.x;
-  if(P.opts.x==0u && P.counts.z==0u && world_on()){
+  if(!skip_convergence_check && P.opts.x==0u && P.counts.z==0u && world_on()){
     let settings=world_row(5u);let a=accum[idx];
     // A filling photon grid is a correlated estimator: a quiet early pixel
     // can still change as neighbouring bins fill. Stopping those pixels at
@@ -1957,15 +2080,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var first_object=select(0u,u32(gbuf[idx].z+0.5),P.counts.z==0u);
   var nd = vec4f(0.0, 0.0, 0.0, -1.0);
   var object = 0u;
-  for (var i = 0u; i < P.dims.w; i++) {
+  var total_samples = P.dims.w;
+  var i = 0u;
+  while (i < total_samples) {
     var jitter = rnd2();
     // Four-sample batches cover all pixel quadrants. Thin artwork and live
     // texture edges must not disappear because every ray landed on one side.
-    if (P.dims.w == 4u) { jitter = (vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) + jitter) * 0.5; }
+    if (P.dims.w == 4u && P.opts.x != 2u) { jitter = (vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) + jitter) * 0.5; }
+    // Instant Neural mode locks its primary sub-pixel sample to the exact
+    // Halton(2,3) jitter passed to MetalFX and metalfx-guides so depth,
+    // motion, normal, coverage, and color match bit-for-bit on silhouettes.
+    if (P.opts.x == 2u) { jitter = metalfx_jitter(P.dims.z); }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
     // an independent random cyclic rotation, preserving each path's uniform
     // marginal while removing channel-count noise in dispersive highlights.
-    let path_index=(P.dims.z-1u)*P.dims.w+i;
+    let path_index = select((P.dims.z - 1u) * P.dims.w + i, (P.dims.z - 1u) * 6u + i, P.opts.x == 2u);
     let rotation=pcg(idx ^ pcg(path_index/3u+0xa511e9b3u))%3u;
     spectral_band=i32((path_index%3u+rotation)%3u);
     spectral_seed=pcg(idx ^ pcg(path_index/3u+0x63d83595u));
@@ -1974,6 +2103,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       jitter=film_jitter(film_sample(idx,sample_index));
     }
     var smp=path(vec2f(f32(gid.x),f32(gid.y))+jitter);
+    if (i == 0u && P.opts.x == 2u) {
+      total_samples = max(total_samples, hard_pixel_spp);
+    }
     specular_pixel=max(specular_pixel,specular_observation);
     // A non-finite sample would spread through the denoiser; drop it.
     if (any(smp.radiance != smp.radiance) || any(abs(smp.radiance) > vec3f(1e20))) { smp.radiance = vec3f(0.0); }
@@ -1982,8 +2114,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if(any(smp.normal!=smp.normal) || any(abs(smp.normal)>vec3f(1e20))){smp.normal=vec3f(0.);}
     // Clamp fireflies from tiny bright paths (Live clamps harder).
     let lum = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722));
-    let clamped=select(lum,min(lum,f32(P.counts.w)),P.opts.x!=0u);
-    rad += smp.radiance * select(1.,min(1.,f32(P.counts.w)/max(lum,1e-6)),P.opts.x!=0u);
+    let clamped=select(lum,min(lum,f32(P.counts.w)),P.opts.x==1u);
+    rad += smp.radiance * select(1.,min(1.,f32(P.counts.w)/max(lum,1e-6)),P.opts.x==1u);
     let x = clamped + dot(smp.emit+smp.bg, vec3f(0.2126, 0.7152, 0.0722));
     l2 += x * x;
     if(P.opts.x==0u && film_data()){
@@ -1996,6 +2128,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     nbg += smp.void_hit;
     if (i == 0u && object == 0u) { nd = vec4f(smp.normal,smp.depth); }
     if (smp.object != 0u && (object == 0u || smp.depth < nd.w)) { nd = vec4f(smp.normal,smp.depth); object = smp.object; }
+    i++;
   }
   if(P.opts.x==0u && film_data()){
     let previous=select(ebuf[w*h+idx],vec4f(0.),P.counts.z!=0u);
@@ -2007,7 +2140,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let flags=(floor<<1u)|(old_flags&1u)|select(0u,1u,mixed);
     ebuf[w*h+idx]=vec4f(previous.xyz+rgb2,f32(flags));
   }
-  let n = f32(P.dims.w);
+  let n = f32(total_samples);
   if (P.counts.z == 1u) {
     accum[idx] = vec4f(rad, n);
     bgsum[idx] = vec4f(bg, nbg);
@@ -2019,6 +2152,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     ebuf[idx] += vec4f(em, l2);
     if (object != 0u && (gbuf[idx].z == 0.0 || nd.w < gbuf[idx].w)) { gbuf[idx] = vec4f(oct_encode(nd.xyz), f32(object), nd.w); }
   }
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  trace_pixel(gid.xy, false);
 }
 
 // ── Normals packed in two floats (octahedral) ──

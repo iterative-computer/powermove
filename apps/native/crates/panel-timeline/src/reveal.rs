@@ -145,7 +145,7 @@ impl TimelineModel {
             let targets: Vec<Vec<String>> = layers
                 .iter()
                 .map(|l| {
-                    l.channels
+                    l.channels()
                         .iter()
                         .filter(|c| {
                             if !l.channel_available(&c.path) {
@@ -211,10 +211,10 @@ impl TimelineModel {
                     let current: Vec<_> = if d.collapsed {
                         Vec::new()
                     } else if d.paths.as_ref().is_some_and(|p| p.iter().any(|p| p == "*")) {
-                        l.channels.iter().map(|c| c.path.clone()).collect()
+                        l.channels().iter().map(|c| c.path.clone()).collect()
                     } else {
                         d.paths.clone().unwrap_or_else(|| {
-                            l.channels
+                            l.channels()
                                 .iter()
                                 .filter(|c| !c.keys.is_empty())
                                 .map(|c| c.path.clone())
@@ -295,7 +295,7 @@ impl TimelineModel {
             })
             .cloned()
             .unwrap_or_else(|| {
-                l.channels
+                l.channels()
                     .iter()
                     .filter(|c| !c.keys.is_empty())
                     .map(|c| c.path.clone())

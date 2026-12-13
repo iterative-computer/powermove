@@ -756,6 +756,7 @@ pub struct Playback {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     stream: Option<OutputStream>,
+    stream_paused: AtomicBool,
     builder: Mutex<Evaluator>,
     cache: Arc<SourceCache>,
     format: MixFormat,
@@ -1026,6 +1027,7 @@ impl Playback {
                 shared,
                 thread: Some(thread),
                 stream: None,
+                stream_paused: AtomicBool::new(false),
                 builder: Mutex::new(Evaluator::new()),
                 cache,
                 format,
@@ -1066,6 +1068,10 @@ impl Playback {
     /// Release unused decoded audio without interrupting the current render.
     pub fn memory_pressure(&self) {
         self.cache.playback_memory_pressure();
+    }
+    /// Release all inactive decoded audio blocks once playback is idle/paused.
+    pub fn release_idle_cache(&self) {
+        self.cache.memory_pressure();
     }
     pub fn set_cache_budget(&self, bytes: usize) {
         self.cache.set_budget(bytes);
@@ -1133,6 +1139,12 @@ impl Playback {
     /// Queues one command in order and returns its eventual individual answer.
     #[doc(hidden)]
     pub fn enqueue_command(&self, command: TransportCommand) -> Result<CommandReceipt> {
+        if !matches!(
+            command,
+            TransportCommand::Pause | TransportCommand::SetLoop { .. }
+        ) {
+            self.resume_device();
+        }
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(5);
         self.tx
@@ -1161,7 +1173,12 @@ impl Playback {
         start: Start,
     ) -> Result<()> {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        let commands = commands.into_iter().collect();
+        let commands: Vec<TransportCommand> = commands.into_iter().collect();
+        if commands.iter().any(|c| {
+            !matches!(c, TransportCommand::Pause | TransportCommand::SetLoop { .. })
+        }) {
+            self.resume_device();
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         self.tx
             .send(Control::Commands(commands, reply, host_now_us(), start))
@@ -1361,6 +1378,26 @@ impl Playback {
     /// The output stream, when playback owns a device.
     pub fn stream(&self) -> Option<&OutputStream> {
         self.stream.as_ref()
+    }
+
+    /// Pauses the CoreAudio output stream while playback is idle so the HAL
+    /// stops firing 750 Hz real-time callbacks into silence.
+    pub fn pause_device(&self) {
+        if let Some(stream) = &self.stream
+            && !self.stream_paused.swap(true, Ordering::AcqRel)
+        {
+            let _ = stream.pause();
+        }
+    }
+
+    /// Resumes a previously idle-paused CoreAudio output stream before audio
+    /// starts playing or scrubbing.
+    pub fn resume_device(&self) {
+        if let Some(stream) = &self.stream
+            && self.stream_paused.swap(false, Ordering::AcqRel)
+        {
+            let _ = stream.play();
+        }
     }
 
     /// The mix bus (project rate and speakers).
@@ -1838,10 +1875,17 @@ impl RenderThread {
             #[cfg(test)]
             self.shared.render_turns.fetch_add(1, Ordering::Release);
             // Controls.
-            let wait = if self.transport.is_running() || self.settled.is_none() {
+            let wait = if self.transport.is_running()
+                || self.settled.is_none()
+                || self.stop_pending
+                || self.pending_prepare
+                || paused_urgent_until.is_some()
+            {
                 Duration::from_millis(2)
             } else {
-                Duration::from_millis(20)
+                // Paused and settled: wake calmly for periodic device checks
+                // instead of polling at 50 Hz; controls still wake immediately.
+                Duration::from_millis(250)
             };
             let next = match self.deferred.take() {
                 Some(c) => Ok(c),

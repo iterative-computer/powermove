@@ -25,9 +25,10 @@ use pm_text::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 
-/// Split faces retained between requests. Room for one split Apple Color
-/// Emoji face (about 190 MB) beside ordinary faces.
-pub(super) const FACE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+/// Split faces retained between requests. Faces larger than this (such as
+/// a ~190 MB split Apple Color Emoji) are used for the request and dropped
+/// rather than pinned indefinitely in RAM.
+pub(super) const FACE_LIMIT_BYTES: usize = 48 * 1024 * 1024;
 pub(super) const FACE_LIMIT_ENTRIES: usize = 32;
 /// Collections, one per registration signature (faces and their families).
 pub(super) const SET_LIMIT_ENTRIES: usize = 32;

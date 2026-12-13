@@ -530,6 +530,12 @@ pub struct Renderer {
     material: material_capture::State,
     /// Bind groups kept across frames (`crate::binds`).
     binds: crate::binds::BindCache,
+    /// Per-composition time interval index for O(log N) playback look-ahead
+    /// (`media_prepare::UpcomingCache`).
+    upcoming: media_prepare::UpcomingCache,
+    /// Whether `render_into` populates `Rendered::quads` (`LayerQuad::of_plan`).
+    /// Skipped automatically by `Renderer::render` and export renders.
+    collect_quads: bool,
 }
 
 /// See [`Renderer::read_rgba_reusing`] and [`Renderer::recycle`].
@@ -590,7 +596,16 @@ impl Renderer {
             source_reuse: source::SourceReuse::default(),
             material: Default::default(),
             binds: crate::binds::BindCache::default(),
+            upcoming: Default::default(),
+            collect_quads: true,
         }
+    }
+
+    /// Whether [`Renderer::render_into`] computes top-level [`Rendered::quads`].
+    /// Callers that do not read `Rendered::quads` can disable this to avoid
+    /// per-frame quad projection and layer-id string cloning.
+    pub fn set_collect_quads(&mut self, collect: bool) {
+        self.collect_quads = collect;
     }
 
     /// The compatibility rasters frames draw from (`crate::compat`): with a
@@ -1582,12 +1597,10 @@ impl Renderer {
     fn update_playback_target_budget(&mut self) {
         if let Some((total, pool)) = self.playback_targets {
             let remaining = total - total / 32;
-            // Leave at least a third for working targets. A single large
-            // source can need a deeper tail than several working targets.
-            let pyramids = self
-                .pyramids
-                .playback_demand()
-                .min(remaining - remaining / 3);
+            // Keep at least two-thirds of the target allowance for working
+            // targets so multi-pass playback frames reuse pooled textures
+            // instead of allocating and immediately evicting textures each frame.
+            let pyramids = self.pyramids.playback_demand().min(remaining / 3);
             self.pyramids.set_budget(pyramids);
             let pool = pool.min(remaining - pyramids).min(96 << 20);
             if self.pool.playback_budget().unwrap_or(0) != pool {
@@ -1860,6 +1873,19 @@ impl Renderer {
         self.source_reuse.trim(bytes);
     }
 
+    /// Interactive (scrub/seek/drag) trim that bounds each cache independently
+    /// without clearing warm GPU bind groups or letting the target pool starve
+    /// the vector raster cache down to zero.
+    pub fn trim_interactive(&mut self, targets: u64, vectors: u64, aux: u64) {
+        self.material.trim(aux.min(32 * 1024 * 1024));
+        let aux_rem = aux.saturating_sub(self.material.stats.retained_bytes);
+        self.source_reuse.trim(aux_rem);
+        let (target_share, _, _) = target_shares(targets);
+        let retained = self.prefix.bytes() + self.groups.bytes();
+        self.pool.trim(target_share.saturating_sub(retained));
+        self.vector.trim(vectors);
+    }
+
     /// Frees idle intermediate targets and cached vector textures so that
     /// together they hold at most `bytes` (lease pressure): the pool trims
     /// first, and the vector cache gets what the pool leaves. The text
@@ -1871,8 +1897,16 @@ impl Renderer {
         if bytes == 0 {
             self.text.forget_glyphs();
             self.set_playback_retention(0, 0);
+            self.evaluator.reset();
+            self.reuse.clear();
+            self.effects.clear_translation_cache();
+            self.effects.uniforms = Default::default();
+            self.shaders.shutdown_idle_prewarm();
+            self.media.clear_idle_images();
+            self.pipelines.ops.path_masks.clear_scratch();
+            self.upcoming.clear();
         }
-        self.material.trim(bytes.min(128 * 1024 * 1024));
+        self.material.trim(bytes.min(32 * 1024 * 1024));
         let bytes = bytes.saturating_sub(self.material.stats.retained_bytes);
         // Kept bind groups hold their views (and textures) alive.
         self.binds.clear();
@@ -1900,7 +1934,12 @@ impl Renderer {
         }
         self.vector
             .trim(bytes.saturating_sub(pool_bytes + self.pyramids.bytes()));
-        self.text_gpu.trim(bytes);
+        if bytes == 0 {
+            self.text_gpu.clear();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        } else {
+            self.text_gpu.trim(bytes);
+        }
     }
 
     /// Frees idle intermediate targets, kept mip pyramids, and CPU glyph/font
@@ -2123,6 +2162,8 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC,
             )
         });
+        let prev_collect = self.collect_quads;
+        self.collect_quads = false;
         let r = self.render_into(
             document,
             composition,
@@ -2131,7 +2172,9 @@ impl Renderer {
             assets,
             &target,
             depth_id.as_ref(),
-        )?;
+        );
+        self.collect_quads = prev_collect;
+        let r = r?;
         Ok(Frame {
             scene3d_meta: r.scene3d_meta,
             color: target,
@@ -2378,6 +2421,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale
@@ -2470,6 +2514,10 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let active_shaders =
+            crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
+        self.shaders
+            .build_missing_parallel(&self.device, target.format(), &active_shaders);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = self.material.scale.or(request.scale)
             .unwrap_or_else(|| plan::derived_scale(&comp, w, h));
@@ -2522,7 +2570,11 @@ impl Renderer {
         if !request.background {
             plan.background = Background::Transparent;
         }
-        let quads = LayerQuad::of_plan(&plan);
+        let quads = if self.collect_quads && !request.export {
+            LayerQuad::of_plan(&plan)
+        } else {
+            Vec::new()
+        };
         // Preserve an unchanged GPU accumulator prefix underneath animated
         // layers (viewer gestures and export-scoped frames; depth/id, sliced,
         // and banded export regions draw every layer directly).
@@ -2597,10 +2649,11 @@ impl Renderer {
         if let Some(slices) = &mut self.effects.slices {
             slices.begin_frame();
         }
+        static SHADER_OUTPUT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let shader_output_cache = *SHADER_OUTPUT_CACHE
+            .get_or_init(|| std::env::var_os("PM_SHADER_OUTPUT_CACHE").is_none_or(|v| v != "0"));
         self.shaders.output.begin_frame(
-            !request.export
-                && self.effects.slices.is_none()
-                && std::env::var_os("PM_SHADER_OUTPUT_CACHE").is_none_or(|v| v != "0"),
+            !request.export && self.effects.slices.is_none() && shader_output_cache,
         );
         let prefix_key = prefix.then(|| crate::frame_prefix::PrefixKey {
             composition: composition.to_owned(),
@@ -3170,6 +3223,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale

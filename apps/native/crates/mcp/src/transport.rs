@@ -47,6 +47,99 @@ enum Listener {
     Unix(UnixListener),
 }
 
+#[cfg(unix)]
+impl Listener {
+    fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix(l) => l.as_raw_fd(),
+        }
+    }
+}
+
+/// Self-pipe used to wake `libc::poll` on shutdown or handoff with zero idle
+/// polling wakeups (replaces the old 100 Hz `park_timeout(10ms)` loop).
+#[cfg(unix)]
+struct WakePipe {
+    read_fd: std::os::unix::io::RawFd,
+    write_fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for POSIX `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            // SAFETY: valid freshly opened pipe fds.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        // SAFETY: writing 1 byte to a nonblocking pipe fd is async-signal-safe and lock-free.
+        unsafe {
+            let _ = libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 32];
+        // SAFETY: nonblocking read from our owned pipe read end.
+        while unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+
+    fn wait_ready(&self, listener_fd: std::os::unix::io::RawFd) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to 2 valid `pollfd` structs; blocks until a
+        // client connects or `wake()` writes to the self-pipe.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if fds[1].revents & libc::POLLIN != 0 {
+            self.drain();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        // SAFETY: we exclusively own both descriptors for the lifetime of `WakePipe`.
+        unsafe {
+            let _ = libc::close(self.read_fd);
+            let _ = libc::close(self.write_fd);
+        }
+    }
+}
+
 enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
@@ -550,6 +643,8 @@ struct ServerHandoff {
     handler: Arc<dyn HandoffHandler>,
     gate: Mutex<bool>,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     handoff_client: Arc<AtomicU64>,
     accept_thread: Arc<OnceLock<thread::Thread>>,
     accept_done: Arc<(Mutex<bool>, Condvar)>,
@@ -572,6 +667,8 @@ impl ServerHandoff {
         self.handler.check()?;
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(thread) = self.accept_thread.get() {
             thread.unpark();
         }
@@ -758,6 +855,8 @@ fn connection_with_handoff<T: ToolConnection>(
 /// and removes only this instance's descriptor. It never logs the credential.
 pub struct LoopbackServer {
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     clients: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
     socket: Option<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
@@ -863,6 +962,10 @@ impl LoopbackServer {
         std::fs::remove_file(temp)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        #[cfg(unix)]
+        let wake_pipe = Arc::new(WakePipe::new()?);
+        #[cfg(unix)]
+        let worker_wake_pipe = wake_pipe.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
         let sockets = clients.clone();
         let handoff_client = Arc::new(AtomicU64::new(0));
@@ -874,6 +977,8 @@ impl LoopbackServer {
                 handler,
                 gate: Mutex::new(false),
                 stop: stop.clone(),
+                #[cfg(unix)]
+                wake_pipe: wake_pipe.clone(),
                 handoff_client: handoff_client.clone(),
                 accept_thread: accept_thread.clone(),
                 accept_done: accept_done.clone(),
@@ -927,7 +1032,10 @@ impl LoopbackServer {
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(10))
+                        #[cfg(unix)]
+                        worker_wake_pipe.wait_ready(listener.raw_fd());
+                        #[cfg(not(unix))]
+                        thread::park_timeout(Duration::from_millis(50));
                     }
                     Err(e) => {
                         eprintln!("MCP listener: {e}");
@@ -953,6 +1061,8 @@ impl LoopbackServer {
         });
         Ok(Self {
             stop,
+            #[cfg(unix)]
+            wake_pipe,
             clients,
             socket,
             worker: Some(worker),
@@ -965,6 +1075,8 @@ impl LoopbackServer {
     }
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();

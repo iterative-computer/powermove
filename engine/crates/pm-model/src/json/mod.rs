@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 pub(crate) use jsnum::array_index;
 pub use jsnum::{js_trim, number_to_js_string, string_to_number};
 pub use object_map::ObjectMap;
-pub(crate) use parse::parse_project_file_with_history;
+pub(crate) use parse::{ParsedProjectStr, parse_project_str};
 pub use parse::{
     JsonSlice, ParseError, Prebuilt, RawHistory, TreeBuilder, Unit, UnitScanner, member_order,
     parse, parse_bytes, parse_bytes_parallel, parse_bytes_parallel_prebuilt, parse_bytes_with,
@@ -65,23 +65,23 @@ impl Map {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key.as_bytes())
+        self.0.get_bytes(key.as_bytes())
     }
 
     pub fn get_key(&self, key: &JsString) -> Option<&Value> {
-        self.0.get(key)
+        self.0.get_bytes(key.as_bytes())
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        self.0.get_mut(key.as_bytes())
+        self.0.get_mut_bytes(key.as_bytes())
     }
 
     pub fn get_key_mut(&mut self, key: &JsString) -> Option<&mut Value> {
-        self.0.get_mut(key)
+        self.0.get_mut_bytes(key.as_bytes())
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.0.contains_key(key.as_bytes())
+        self.0.contains_bytes(key.as_bytes())
     }
 
     pub fn insert(&mut self, key: impl Into<JsString>, value: Value) -> Option<Value> {

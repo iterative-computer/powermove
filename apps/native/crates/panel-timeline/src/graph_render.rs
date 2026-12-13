@@ -621,8 +621,8 @@ pub fn sample(
                 for (seg_idx, pair) in channel.keys.windows(2).enumerate() {
                     let (from, to) = (at(&pair[0]), at(&pair[1]));
                     if exact_bezier {
-                        let v0 = pair[0].value.as_f64().or_else(|| plot(from, 1, 1e-3))?;
-                        let v1 = pair[1].value.as_f64().or_else(|| plot(to, -1, 1e-3))?;
+                        let v0 = pair[0].value_f64().or_else(|| plot(from, 1, 1e-3))?;
+                        let v1 = pair[1].value_f64().or_else(|| plot(to, -1, 1e-3))?;
                         let p0 = Point { seconds: from, value: v0 };
                         let p3 = Point { seconds: to, value: v1 };
                         range = (range.0.min(v0).min(v1), range.1.max(v0).max(v1));

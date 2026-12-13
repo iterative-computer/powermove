@@ -397,7 +397,7 @@ pub struct Host {
     frame_outline: crate::playback::FrameOutline,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
     /// The window's open panels, and closed built-ins whose isolates are going.
-    open: BTreeSet<String>,
+    pub(crate) open: BTreeSet<String>,
     parking: BTreeSet<String>,
     unparking: BTreeSet<String>,
     memory_recovery: BTreeMap<String, MemoryRecovery>,
@@ -416,6 +416,10 @@ pub struct Host {
     scrubbed: bool,
     /// The last time a scrub asked for: written to the kernel when it ends.
     pub(crate) scrub_time: Option<f64>,
+    /// Rate-limits background gizmo pose evaluations during active ruler scrubs.
+    scrub_gizmo_at: Option<std::time::Instant>,
+    /// Deduplicates `host.publish_time(time, playing)` across identical playback ticks.
+    last_published_time: Option<(i64, bool)>,
     headers: BTreeMap<String, Entity<crate::v4_view::HeaderView>>,
     /// Each panel body's scroll (owner request 2026-11-14: side panels
     /// scroll when their content is taller than their slot), kept across
@@ -891,6 +895,25 @@ impl Controller {
                     .borrow()
                     .send_command("firstRunInterfaceMash", vec![mash]);
             }
+            // Compact one-time startup/open garbage across V8 isolates and
+            // return fragmented open-phase malloc magazines once settled.
+            if let Some(runtime) = &self.builtins.runtime {
+                runtime.memory_pressure();
+            }
+            if let Some(host) = &self.extensions.host {
+                host.memory_pressure();
+            }
+            let runtime = self.builtins.runtime.clone();
+            let _ = std::thread::Builder::new()
+                .name("pm-open-relief".into())
+                .spawn(move || {
+                    pm_engine_service::memory::pressure_relief();
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if let Some(runtime) = runtime {
+                        runtime.memory_pressure();
+                    }
+                    pm_engine_service::memory::pressure_relief();
+                });
         }
     }
     /// A surface extension's first commit landed; its panel can render and its
@@ -1168,7 +1191,15 @@ impl Controller {
     pub(crate) fn tick_builtins_at(&mut self, playing: bool, time: f64, cx: &mut Context<Self>) {
         // Extensions follow playback themselves; the host coalesces the updates.
         if let Some(host) = &self.extensions.host {
-            host.publish_time(time, playing);
+            let quantized = if playing {
+                (time * 4.0).floor() as i64
+            } else {
+                (time * 1000.0).round() as i64
+            };
+            if self.builtins.last_published_time != Some((quantized, playing)) {
+                self.builtins.last_published_time = Some((quantized, playing));
+                host.publish_time(time, playing);
+            }
         }
         self.sync_viewer_stage();
         let due = self.builtins.clock.due(time, playing);
@@ -1179,13 +1210,22 @@ impl Controller {
         if self.builtins.scrubbing && !playing {
             if due {
                 self.builtins.scrubbed = true;
-                if let Some(gizmos) = &self.builtins.gizmos {
-                    gizmos.update(cx, |g, cx| g.refresh(cx));
+                let now = std::time::Instant::now();
+                if self
+                    .builtins
+                    .scrub_gizmo_at
+                    .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_millis(80))
+                {
+                    self.builtins.scrub_gizmo_at = Some(now);
+                    if let Some(gizmos) = &self.builtins.gizmos {
+                        gizmos.update(cx, |g, cx| g.refresh(cx));
+                    }
                 }
             }
             self.follow_playback(time, playing, cx);
             return;
         }
+        self.builtins.scrub_gizmo_at = None;
         let rested = std::mem::take(&mut self.builtins.scrubbed);
         if !due && !rested {
             if playing {
@@ -1941,15 +1981,30 @@ impl Controller {
             return;
         };
         self.builtins.open = open.iter().map(|id| (*id).to_owned()).collect();
-        for id in BUILTIN_PANELS
-            .iter()
-            .filter(|p| p.parks)
-            .map(|p| p.id.as_str())
-        {
+        for panel in BUILTIN_PANELS.iter().filter(|p| p.parks) {
+            let id = panel.id.as_str();
             if self.builtins.recovery_in_progress_or_failed(id) {
                 continue;
             }
-            let shown = open.contains(&id);
+            let shown = if id == "agent" {
+                self.builtins.agent_shown
+                    || open.contains(&id)
+                    || self.builtins.opening_windows.contains(id)
+                    || self
+                        .builtins
+                        .windows
+                        .get(id)
+                        .is_some_and(|w| w.update(cx, |_, _, _| ()).is_ok())
+            } else if panel.window {
+                self.builtins.opening_windows.contains(id)
+                    || self
+                        .builtins
+                        .windows
+                        .get(id)
+                        .is_some_and(|w| w.update(cx, |_, _, _| ()).is_ok())
+            } else {
+                open.contains(&id)
+            };
             if shown && runtime.is_parked(id) {
                 self.unpark(id, cx);
             } else if !shown
@@ -3438,6 +3493,9 @@ impl Controller {
         let prepared = cx.background_executor().spawn(async move {
             facts_io.resolve(&mut facts);
             runtime.update_facts(facts);
+            if let Some(Ok(ticket)) = runtime.unpark("agent") {
+                let _ = ticket.await;
+            }
             if let Ok(ticket) = runtime.show("agent") {
                 let _ = ticket.await;
             }
@@ -3716,27 +3774,67 @@ impl Controller {
             let told = runtime.clone();
             let page_for = page.clone();
             let id_for = id.clone();
-            let show = async move {
-                facts_io.resolve(&mut facts);
-                told.update_facts(facts);
-                if let Some((snapshot, inventory)) = export_inventory {
-                    let bundle = inventory.collect(&snapshot, true);
-                    told.set_export_extensions(json!(bundle.entries));
-                }
-                let shown = match &page_for {
-                    Some(page) => told.show_section(&id_for, page),
-                    None => told.show(&id_for),
-                };
-                if let Ok(ticket) = shown {
-                    let _ = ticket.await;
+            let run_show = {
+                let this = this.clone();
+                let runtime = runtime.clone();
+                async move |cx: &mut AsyncApp| {
+                    let unparked = {
+                        let told = told.clone();
+                        let id_for = id_for.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                facts_io.resolve(&mut facts);
+                                told.update_facts(facts);
+                                if let Some((snapshot, inventory)) = export_inventory {
+                                    let bundle = inventory.collect(&snapshot, true);
+                                    told.set_export_extensions(json!(bundle.entries));
+                                }
+                                // Window-hosted panels (`settings`, `export`) park while closed;
+                                // mount them on demand (hitting the shared V8 CodeCache) before
+                                // delivering `show` / `show_section`.
+                                match told.unpark(&id_for) {
+                                    Some(Ok(ticket)) => {
+                                        ticket.await.ok().map(|eval| eval.generation.number)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .await
+                    };
+                    if let Some(generation) = unparked {
+                        let _ = this.update(cx, |v, cx| {
+                            if v.builtins.owns_runtime(&runtime) {
+                                v.builtins.generations.insert(id_for.clone(), generation);
+                                v.builtins.ready.insert(id_for.clone());
+                                v.drain_builtins(cx);
+                            }
+                        });
+                    }
+                    let id_show = id_for.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let shown = match &page_for {
+                                Some(page) => told.show_section(&id_show, page),
+                                None => told.show(&id_show),
+                            };
+                            if let Ok(ticket) = shown {
+                                let _ = ticket.await;
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.builtins.owns_runtime(&runtime) {
+                            v.drain_builtins(cx);
+                        }
+                    });
                 }
             };
             // Settings' window comes up at once; its page fills in when the
             // panel has shown (a first show can take a while).
             if id == "settings" {
-                cx.background_executor().spawn(show).detach();
+                cx.spawn(async move |cx| run_show(cx).await).detach();
             } else {
-                cx.background_executor().spawn(show).await;
+                run_show(cx).await;
             }
             let current = this
                 .update(cx, |v, _| {
@@ -4020,7 +4118,7 @@ impl Controller {
                         .unwrap_or(pm_model::Value::Null),
                 );
                 timeline.insert("nativeModel", pm_model::Value::Object(native));
-                ui.timeline = pm_model::Value::Object(timeline);
+                ui.timeline = Arc::new(pm_model::Value::Object(timeline));
                 match kernel
                     .state_transaction(StateTransaction {
                         expected_revision: Some(state.revision),

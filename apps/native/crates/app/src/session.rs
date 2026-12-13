@@ -177,7 +177,7 @@ pub(crate) async fn recovery_answer<A>(
 #[derive(Clone)]
 struct CompositionView {
     time: f64,
-    timeline: pm_model::Value,
+    timeline: Arc<pm_model::Value>,
     viewer: pm_model::Value,
 }
 
@@ -942,9 +942,19 @@ impl pm_shell::integration::Integration for Bridge {
     }
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
-            // Each layout pass places the timeline again, if it draws it.
-            v.builtins.timeline_place = None;
-            v.builtins.viewer_place = None;
+            // Only clear panel rects when the panel leaves the open set;
+            // `shown_panels` clears them when hidden in a tab group. Clearing
+            // `viewer_place` unconditionally every render pass forced
+            // `place_changed = true` -> `gizmos.redraw(cx)` -> 120 fps idle loop.
+            if !open.contains(&"timeline") {
+                v.builtins.timeline_place = None;
+            }
+            if !open.contains(&"viewer") {
+                v.builtins.viewer_place = None;
+            }
+            let layout_changed = v.builtins.runtime.is_some()
+                && (v.builtins.open.len() != open.len()
+                    || !open.iter().all(|id| v.builtins.open.contains(*id)));
             crate::telemetry::panels_shown(&mut v.telemetry_panels, open, |id| {
                 v.extensions.stores.get(id).map(|(store, _)| store.clone())
             });
@@ -959,7 +969,7 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             let effective: Vec<String> = effective.into_iter().map(str::to_owned).collect();
-            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             v.sync_parking(open, cx);
             let was_docked = v.builtins.agent_docked;
             v.builtins.agent_docked = open.contains(&"agent");
@@ -987,7 +997,7 @@ impl pm_shell::integration::Integration for Bridge {
             {
                 v.host.borrow().send_command("agent", vec![]);
             }
-            if let Some(runtime) = &v.builtins.runtime {
+            if layout_changed && let Some(runtime) = &v.builtins.runtime {
                 let open_list: Vec<String> = open.iter().map(|s| (*s).to_owned()).collect();
                 runtime.emit_event("layout", &serde_json::json!({ "open": open_list }));
             }
@@ -1010,7 +1020,7 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             crate::gesture_publish::follow_shown(&mut v.builtins.shown, &effective);
-            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
             let timeline = shown.contains(&"timeline")
@@ -1950,16 +1960,25 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let mut sequence = None;
             loop {
-                let current = this.update(cx, |v, _| {
-                    let current = v.builtins.export_tasks.lock().unwrap().sequence();
+                let state = this.update(cx, |v, _| {
+                    let tasks = v.builtins.export_tasks.lock().unwrap();
+                    let current = tasks.sequence();
+                    let active = v.builtins.export_job.is_some()
+                        || tasks.iter().next().is_some();
+                    drop(tasks);
                     if sequence != Some(current) {
                         v.sync_export_toolbar();
                     }
-                    current
+                    (current, active)
                 });
-                let Ok(current) = current else { break };
+                let Ok((current, active)) = state else { break };
                 sequence = Some(current);
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                let interval = if active {
+                    std::time::Duration::from_millis(150)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                cx.background_executor().timer(interval).await;
             }
         }).detach();
         self.load_recent(cx);
@@ -2510,7 +2529,7 @@ impl Controller {
         self.host.borrow().set_document_metadata(
             &title,
             &copy_subtitle(
-                p.session.as_ref().map(|s| &s.metadata),
+                p.session.as_ref().map(|s| s.metadata.as_ref()),
                 if self.unprotected && !saving {
                     "Not protected: save now"
                 } else {

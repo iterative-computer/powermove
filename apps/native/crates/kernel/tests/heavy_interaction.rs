@@ -56,12 +56,11 @@ fn project() -> OpenedProject {
     saved.insert("paths", Value::from("composition"));
     saved.insert("index", Value::Number(99.));
     saved.insert("entries", Value::Array(entries));
-    OpenedProject {
-        file: ProjectFile::untitled(),
+    OpenedProject::with_history(
+        ProjectFile::untitled(),
         document,
-        open_comp: None,
-        history: Some(History::import(&Value::Object(saved), None).unwrap()),
-    }
+        History::import(&Value::Object(saved), None).unwrap(),
+    )
 }
 
 fn set(value: f64) -> WriteBody {

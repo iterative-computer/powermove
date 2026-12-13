@@ -268,7 +268,7 @@ fn marks_are_partial_state_fenced_and_do_not_lose_foreign_session_fields() {
     let h = a.handle();
     let p = h.published("P").unwrap();
     let mut ui = p.ui_state.clone();
-    ui.session = value(json!({"foreign":{"keep":true}}));
+    ui.session = value(json!({"foreign":{"keep":true}})).into();
     h.state_transaction(StateTransaction {
         ops: vec![StateOp::Ui {
             project: "P".into(),
@@ -674,7 +674,7 @@ fn source_mark_updates_preserve_unknown_fields_and_refuse_malformed_existing_pay
     let a = actor(vec![]);
     let h = a.handle();
     let mut ui = h.published("P").unwrap().ui_state.clone();
-    ui.session = value(json!({"proSource":"retain-malformed-payload"}));
+    ui.session = value(json!({"proSource":"retain-malformed-payload"})).into();
     h.state_transaction(StateTransaction {
         ops: vec![StateOp::Ui {
             project: "P".into(),
@@ -700,7 +700,7 @@ fn source_mark_updates_preserve_unknown_fields_and_refuse_malformed_existing_pay
         Some("retain-malformed-payload")
     );
     let mut ui = h.published("P").unwrap().ui_state.clone();
-    ui.session = value(json!({"proSource":{"opaque":{"retain":true}}}));
+    ui.session = value(json!({"proSource":{"opaque":{"retain":true}}})).into();
     h.state_transaction(StateTransaction {
         ops: vec![StateOp::Ui {
             project: "P".into(),

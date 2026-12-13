@@ -85,6 +85,7 @@ struct Job {
     key: Key,
     source: pm_glsl::Key,
     prepared: Arc<Prepared>,
+    trusted: bool,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
 }
@@ -137,17 +138,24 @@ impl std::fmt::Debug for Prewarm {
 pub(crate) fn build(
     device: &wgpu::Device,
     prepared: &Prepared,
+    trusted: bool,
     label: &str,
     format: wgpu::TextureFormat,
 ) -> Result<GpuProgram, Failure> {
-    let mut program = prepared
-        .finish()
-        .and_then(|p| GpuProgram::new(device, p, label))?;
+    let mut program = GpuProgram::from_prepared(device, prepared, label, trusted)?;
     program.pipeline(device, format)?;
     Ok(program)
 }
 
 impl Prewarm {
+    /// Drops the background compiler thread once no jobs remain in flight,
+    /// reclaiming its OS thread + TLS when idle. Re-spawns lazily if needed.
+    pub fn shutdown_idle(&mut self) {
+        if self.in_flight.is_empty() {
+            self.worker = None;
+        }
+    }
+
     fn worker(&mut self) -> Option<&JobQueue<Job>> {
         if self.worker.is_none() {
             let (jobs, rx, pending) = JobQueue::<Job>::new();
@@ -164,8 +172,15 @@ impl Prewarm {
                             .pop_front();
                         let Some(job) = job else { continue };
                         let started = Instant::now();
-                        let result =
-                            build(&job.device, &job.prepared, job.key.1.as_str(), job.format);
+                        let result = pm_gpu::autoreleasepool(|| {
+                            build(
+                                &job.device,
+                                &job.prepared,
+                                job.trusted,
+                                job.key.1.as_str(),
+                                job.format,
+                            )
+                        });
                         let built = Built {
                             key: job.key,
                             source: job.source,
@@ -189,6 +204,7 @@ impl Prewarm {
         key: Key,
         source: pm_glsl::Key,
         prepared: Arc<Prepared>,
+        trusted: bool,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> bool {
@@ -202,6 +218,7 @@ impl Prewarm {
             key: key.clone(),
             source,
             prepared,
+            trusted,
             device: device.clone(),
             format,
         });

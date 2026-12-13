@@ -3,6 +3,69 @@ use super::*;
 use pm_scene3d::render::gltf::{MapRef, Material as Imported, MaterialType, Wrap};
 use pm_studio3d_engine::scene::GpuTextureMap;
 
+type Images = HashMap<(String, usize), std::sync::Weak<Vec<u8>>>;
+
+fn imported_image_cache() -> &'static Mutex<Images> {
+    static CACHE: std::sync::OnceLock<Mutex<Images>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+/// Decodes and resizes all unique embedded images referenced by a glTF model's
+/// textures in parallel so Frame 0 does not decode multi-megabyte textures
+/// serially one by one.
+pub(super) fn prewarm_images(resource: &pm_scene3d::render::Resource) -> Vec<Arc<Vec<u8>>> {
+    if resource.key.is_empty() {
+        return Vec::new();
+    }
+    let pm_scene3d::import::Model::Gltf(model) = &resource.model else {
+        return Vec::new();
+    };
+    let mut image_indices: Vec<usize> = model.textures.iter().map(|t| t.image).collect();
+    image_indices.sort_unstable();
+    image_indices.dedup();
+    if image_indices.len() <= 1 {
+        return Vec::new();
+    }
+    let missing: Vec<usize> = {
+        let Ok(cache) = imported_image_cache().lock() else {
+            return Vec::new();
+        };
+        image_indices
+            .into_iter()
+            .filter(|&img_idx| {
+                img_idx < model.images.len()
+                    && cache
+                        .get(&(resource.key.clone(), img_idx))
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_none()
+            })
+            .collect()
+    };
+    if missing.len() <= 1 {
+        return Vec::new();
+    }
+    let decoded: Vec<(usize, Option<Arc<Vec<u8>>>)> = pm_model::parallel::map(missing.len(), |i| {
+        let img_idx = missing[i];
+        let pixels = pm_scene3d::render::texture_rgba(&model.images[img_idx].bytes).ok();
+        (img_idx, pixels)
+    });
+    let mut kept = Vec::with_capacity(decoded.len());
+    if let Ok(mut cache) = imported_image_cache().lock() {
+        if cache.len() >= 1024 {
+            cache.retain(|_, pixels| pixels.strong_count() > 0);
+        }
+        for (img_idx, pixels) in decoded {
+            if let Some(pixels) = pixels {
+                if cache.len() < 1024 {
+                    cache.insert((resource.key.clone(), img_idx), Arc::downgrade(&pixels));
+                }
+                kept.push(pixels);
+            }
+        }
+    }
+    kept
+}
+
 /// Bounded decoded-pixel reuse survives immutable document-source replacement.
 pub(super) fn image(
     resource: &pm_scene3d::render::Resource,
@@ -23,18 +86,20 @@ pub(super) fn image(
     if resource.key.is_empty() {
         return pm_scene3d::render::texture_rgba(&image.bytes).map_err(|e| e.to_string());
     }
-    type Images = HashMap<(String, usize), std::sync::Weak<Vec<u8>>>;
-    static CACHE: std::sync::OnceLock<Mutex<Images>> = std::sync::OnceLock::new();
     let key = (resource.key.clone(), texture.image);
-    let mut cache = CACHE
-        .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|_| "Studio imported image cache poisoned")?;
-    if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
-        return Ok(pixels);
+    {
+        let cache = imported_image_cache()
+            .lock()
+            .map_err(|_| "Studio imported image cache poisoned")?;
+        if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(pixels);
+        }
     }
 
     let pixels = pm_scene3d::render::texture_rgba(&image.bytes).map_err(|e| e.to_string())?;
+    let mut cache = imported_image_cache()
+        .lock()
+        .map_err(|_| "Studio imported image cache poisoned")?;
     if cache.len() >= 1024 {
         cache.retain(|_, pixels| pixels.strong_count() > 0);
     }

@@ -73,6 +73,308 @@ fn realized(published: &Published) -> pm_model::Value {
             .unwrap_or(pm_model::Value::Null),
     )
 }
+/// Streams `canonical::realize_project` JSON directly from the shared tree
+/// without materializing a full `pm_model::Value` clone.
+fn write_realized_node(root: &pm_model::Node, sink: &mut String) {
+    use pm_model::json::write::{push_quoted, write_canonical};
+    use pm_model::{JsString, Node, NodeKind};
+
+    let NodeKind::Object(project) = root.kind() else {
+        write_canonical(root, sink);
+        return;
+    };
+    let realized = project
+        .get(b"compId".as_slice())
+        .and_then(|n| match n.kind() {
+            NodeKind::String(s) if !s.as_bytes().is_empty() => Some(s),
+            _ => None,
+        })
+        .and_then(|id| {
+            let NodeKind::Object(comps) = project.get(b"comps".as_slice())?.kind() else {
+                return None;
+            };
+            let NodeKind::Object(comp) = comps.get(id.as_bytes())?.kind() else {
+                return None;
+            };
+            Some((id, comps, comp))
+        });
+    let Some((open_id, comps, comp)) = realized else {
+        write_canonical(root, sink);
+        return;
+    };
+    enum Member<'a> {
+        Node(&'a Node),
+        Comps(&'a pm_model::json::ObjectMap<Node>, &'a JsString),
+    }
+    let mut out: Vec<(JsString, Member<'_>)> = Vec::with_capacity(project.len() + 12);
+    for (k, v) in project.iter() {
+        if k.as_bytes() == b"comps" {
+            out.push((k.clone(), Member::Comps(comps, open_id)));
+        } else {
+            out.push((k.clone(), Member::Node(v)));
+        }
+    }
+    for (k, v) in comp.iter() {
+        let target = match k.as_str() {
+            Some("name") => "compName",
+            Some(f) if canonical::COMPOSITION_FIELDS.contains(&f) => f,
+            _ => continue,
+        };
+        let target = JsString::from(target);
+        out.retain(|(existing, _)| *existing != target);
+        out.push((target, Member::Node(v)));
+    }
+    out.sort_by(|a, b| a.0.cmp_utf16(&b.0));
+    sink.push_str("{");
+    for (i, (k, member)) in out.iter().enumerate() {
+        if i > 0 {
+            sink.push_str(",");
+        }
+        push_quoted(k, sink);
+        sink.push_str(":");
+        match member {
+            Member::Node(node) => write_canonical(*node, sink),
+            Member::Comps(comps, open) => {
+                let mut entries: Vec<(&JsString, &Node)> =
+                    comps.iter().filter(|(cid, _)| *cid != *open).collect();
+                entries.sort_by(|a, b| a.0.cmp_utf16(b.0));
+                sink.push_str("{");
+                for (j, (cid, c)) in entries.iter().enumerate() {
+                    if j > 0 {
+                        sink.push_str(",");
+                    }
+                    push_quoted(cid, sink);
+                    sink.push_str(":");
+                    write_canonical(*c, sink);
+                }
+                sink.push_str("}");
+            }
+        }
+    }
+    sink.push_str("}");
+}
+
+/// Counts total layers across the project (open composition + stored `comps`).
+fn total_layer_count(root: &pm_model::Node) -> usize {
+    use pm_model::NodeKind;
+    let NodeKind::Object(project) = root.kind() else {
+        return 0;
+    };
+    let mut count = project
+        .get(b"layers".as_slice())
+        .and_then(|n| match n.kind() {
+            NodeKind::Array(a) => Some(a.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if let Some(NodeKind::Object(comps)) = project.get(b"comps".as_slice()).map(|n| n.kind()) {
+        for (_, comp) in comps.iter() {
+            if let NodeKind::Object(c) = comp.kind()
+                && let Some(NodeKind::Array(a)) = c.get(b"layers".as_slice()).map(|n| n.kind())
+            {
+                count += a.len();
+            }
+        }
+    }
+    count
+}
+
+/// Header keys kept on each layer in the lightweight skeleton so startup scans
+/// (like `anchor-point`'s layer-id collection) read `id`, `name`, `type`,
+/// timing and flags without hydrating any layer's `p`/`d`/`fx`/`masks` tree.
+const SKELETON_LAYER_KEYS: &[&[u8]] = &[
+    b"id",
+    b"name",
+    b"type",
+    b"from",
+    b"dur",
+    b"group",
+    b"parent",
+    b"visible",
+    b"locked",
+    b"solo",
+    b"shy",
+    b"threeD",
+    b"blend",
+    b"collapsed",
+    b"labelColor",
+    b"track",
+];
+
+fn write_skeleton_layer(layer: &pm_model::Node, sink: &mut String) {
+    use pm_model::NodeKind;
+    use pm_model::json::write::{push_quoted, write_canonical};
+    let NodeKind::Object(map) = layer.kind() else {
+        write_canonical(layer, sink);
+        return;
+    };
+    sink.push_str("{\"__pmLazyLayer\":true");
+    for (k, v) in map.iter() {
+        if SKELETON_LAYER_KEYS.contains(&k.as_bytes()) {
+            sink.push(',');
+            push_quoted(k, sink);
+            sink.push(':');
+            write_canonical(v, sink);
+        }
+    }
+    sink.push('}');
+}
+
+/// Streams a lightweight realized project skeleton (`__pmLazyComps: true`,
+/// `__pmLazyLayers: true`, `comps: {}`, and header-only `layers` with
+/// `__pmLazyLayer: true`) so compat V8 realms do not materialize a ~120 MB JS
+/// mirror of large projects unless an extension actually reads heavy fields.
+fn write_realized_node_lightweight(root: &pm_model::Node, sink: &mut String) {
+    use pm_model::json::write::{push_quoted, write_canonical};
+    use pm_model::{JsString, Node, NodeKind};
+
+    let NodeKind::Object(project) = root.kind() else {
+        write_canonical(root, sink);
+        return;
+    };
+    let realized = project
+        .get(b"compId".as_slice())
+        .and_then(|n| match n.kind() {
+            NodeKind::String(s) if !s.as_bytes().is_empty() => Some(s),
+            _ => None,
+        })
+        .and_then(|id| {
+            let NodeKind::Object(comps) = project.get(b"comps".as_slice())?.kind() else {
+                return None;
+            };
+            let NodeKind::Object(comp) = comps.get(id.as_bytes())?.kind() else {
+                return None;
+            };
+            Some(comp)
+        });
+    let active_layers: Option<&Node> = realized
+        .and_then(|comp| comp.get(b"layers".as_slice()))
+        .or_else(|| project.get(b"layers".as_slice()));
+    let mut out: Vec<(JsString, &Node)> = Vec::with_capacity(project.len() + 12);
+    for (k, v) in project.iter() {
+        if matches!(k.as_bytes(), b"layers" | b"comps") {
+            continue;
+        }
+        out.push((k.clone(), v));
+    }
+    if let Some(comp) = realized {
+        for (k, v) in comp.iter() {
+            let target = match k.as_str() {
+                Some("name") => "compName",
+                Some("layers") => continue,
+                Some(f) if canonical::COMPOSITION_FIELDS.contains(&f) => f,
+                _ => continue,
+            };
+            let target = JsString::from(target);
+            out.retain(|(existing, _)| *existing != target);
+            out.push((target, v));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp_utf16(&b.0));
+    sink.push_str("{\"__pmLazyComps\":true,\"__pmLazyLayers\":true,\"comps\":{},\"layers\":[");
+    if let Some(layers) = active_layers
+        && let NodeKind::Array(items) = layers.kind()
+    {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                sink.push(',');
+            }
+            write_skeleton_layer(item, sink);
+        }
+    }
+    sink.push(']');
+    for (k, node) in out.iter() {
+        sink.push(',');
+        push_quoted(k, sink);
+        sink.push(':');
+        write_canonical(*node, sink);
+    }
+    sink.push('}');
+}
+
+/// Extracts text-layer font faces directly from the Rust model tree so
+/// `bootstrap.js::projectFonts()` does not hydrate `PM.proj.layers` at startup.
+fn collect_font_faces(root: &pm_model::Node) -> Vec<Value> {
+    use pm_model::NodeKind;
+    let mut faces = Vec::new();
+    let mut scan_layers = |layers: &pm_model::Node| {
+        let NodeKind::Array(items) = layers.kind() else {
+            return;
+        };
+        for item in items.iter() {
+            let NodeKind::Object(layer) = item.kind() else {
+                continue;
+            };
+            let is_text = layer
+                .get(b"type".as_slice())
+                .and_then(|n| match n.kind() {
+                    NodeKind::String(s) => s.as_str(),
+                    _ => None,
+                })
+                == Some("text");
+            if !is_text {
+                continue;
+            }
+            let Some(NodeKind::Object(d)) = layer.get(b"d".as_slice()).map(|n| n.kind()) else {
+                continue;
+            };
+            fn unwrap_v(n: &pm_model::Node) -> &pm_model::Node {
+                if let pm_model::NodeKind::Object(obj) = n.kind()
+                    && let Some(v) = obj.get(b"v".as_slice())
+                {
+                    return v;
+                }
+                n
+            }
+            let family = d
+                .get(b"font".as_slice())
+                .map(unwrap_v)
+                .and_then(|n| match n.kind() {
+                    NodeKind::String(s) => s.as_str(),
+                    _ => None,
+                })
+                .map(str::trim)
+                .unwrap_or("");
+            if family.is_empty() {
+                continue;
+            }
+            let weight = d
+                .get(b"weight".as_slice())
+                .map(unwrap_v)
+                .and_then(|n| match n.kind() {
+                    NodeKind::Number(v) if v.is_finite() && *v > 0.0 => Some(*v as u32),
+                    NodeKind::String(s) => s.as_str().and_then(|t| t.parse::<u32>().ok()),
+                    _ => None,
+                })
+                .unwrap_or(500);
+            let italic = d
+                .get(b"italic".as_slice())
+                .map(unwrap_v)
+                .map(|n| match n.kind() {
+                    NodeKind::Bool(b) => *b,
+                    NodeKind::Number(v) => *v != 0.0,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            faces.push(json!({"family": family, "weight": weight, "italic": italic}));
+        }
+    };
+    if let NodeKind::Object(project) = root.kind() {
+        if let Some(layers) = project.get(b"layers".as_slice()) {
+            scan_layers(layers);
+        }
+        if let Some(NodeKind::Object(comps)) = project.get(b"comps".as_slice()).map(|n| n.kind()) {
+            for (_, comp) in comps.iter() {
+                if let NodeKind::Object(c) = comp.kind()
+                    && let Some(layers) = c.get(b"layers".as_slice())
+                {
+                    scan_layers(layers);
+                }
+            }
+        }
+    }
+    faces
+}
 fn selection_wire(selection: &pm_kernel::Selection) -> Value {
     json!({"layers":selection.layers(),"keys":selection.keys(),"chan":selection.channel()})
 }
@@ -128,6 +430,7 @@ struct Sent {
     open: Option<String>,
     selection: Value,
     workspace: pm_model::Value,
+    lazy: bool,
 }
 
 /// `ext.*` settings as a realm's storage object: durable, and already the
@@ -286,6 +589,7 @@ impl KernelAdapter {
             open: p.snapshot.open_comp(),
             selection,
             workspace: p.workspace.clone(),
+            lazy: false,
         });
         Ok(publication)
     }
@@ -323,17 +627,32 @@ impl KernelAdapter {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let p = self.published()?;
-        let document = pm_model::json::to_canonical_string(&realized(&p));
         let selection = selection_wire(&p.selection);
         let rest = json!({"revision":p.revision(),"selection":selection,
             "workspace":workspace(&p.workspace),"facts":Self::facts(&p)})
         .to_string();
-        let mut text = String::with_capacity(document.len() + rest.len() + 16);
+        // Stream realized JSON straight from the shared revisioned tree instead
+        // of materializing a full pm_model::Value copy (~200 MB on large projects)
+        // plus a second intermediate document String (~36 MB). For large interactive
+        // projects (> 64 layers), send a lightweight skeleton and hydrate `layers`
+        // / `comps` on demand if an extension actually touches them.
+        let lazy = self.frozen.is_none()
+            && p.snapshot
+                .root()
+                .is_some_and(|root| total_layer_count(root) > 64);
+        let mut text = String::with_capacity(rest.len() + 64);
         text.push_str("{\"document\":");
-        text.push_str(&document);
+        if let Some(root) = p.snapshot.root() {
+            if lazy {
+                write_realized_node_lightweight(root, &mut text);
+            } else {
+                write_realized_node(root, &mut text);
+            }
+        } else {
+            text.push_str("null");
+        }
         text.push(',');
         text.push_str(&rest[1..]);
-        drop(document);
         self.sent = Some(Sent {
             published: p.clone(),
             document_id: p.snapshot.doc_id,
@@ -341,9 +660,85 @@ impl KernelAdapter {
             open: p.snapshot.open_comp(),
             selection,
             workspace: p.workspace.clone(),
+            lazy,
         });
         self.staged = Some(text);
         Ok(())
+    }
+    /// Streams the stored non-open `comps` map JSON on demand when a compat
+    /// extension accesses `PM.proj.comps` on a lazy realm.
+    pub fn hydrate_comps_text(&self) -> Result<String> {
+        use pm_model::NodeKind;
+        use pm_model::json::write::{push_quoted, write_canonical};
+        let p = self.published()?;
+        let Some(root) = p.snapshot.root() else {
+            return Ok("{}".into());
+        };
+        let NodeKind::Object(project) = root.kind() else {
+            return Ok("{}".into());
+        };
+        let open_id = project
+            .get(b"compId".as_slice())
+            .and_then(|n| match n.kind() {
+                NodeKind::String(s) if !s.as_bytes().is_empty() => Some(s),
+                _ => None,
+            });
+        let Some(NodeKind::Object(comps)) = project.get(b"comps".as_slice()).map(|n| n.kind())
+        else {
+            return Ok("{}".into());
+        };
+        let mut entries: Vec<(&pm_model::JsString, &pm_model::Node)> = comps
+            .iter()
+            .filter(|(cid, _)| open_id.is_none_or(|o| *cid != o))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp_utf16(b.0));
+        let mut text = String::with_capacity(256);
+        text.push('{');
+        for (j, (cid, c)) in entries.iter().enumerate() {
+            if j > 0 {
+                text.push(',');
+            }
+            push_quoted(cid, &mut text);
+            text.push(':');
+            write_canonical(*c, &mut text);
+        }
+        text.push('}');
+        Ok(text)
+    }
+    /// Streams a single layer's full JSON on demand when a compat extension
+    /// reads a non-header field (`p`, `d`, `fx`, `masks`, etc.) of that layer.
+    pub fn hydrate_layer_text(&self, id: &str) -> Result<String> {
+        use pm_model::NodeKind;
+        use pm_model::json::write::write_canonical;
+        let p = self.published()?;
+        let Some(root) = p.snapshot.root() else {
+            return Ok("null".into());
+        };
+        let open = p.snapshot.open_comp();
+        let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
+        let Some(NodeKind::Array(layers)) = comp.get("layers").map(|n| n.kind()) else {
+            return Ok("null".into());
+        };
+        for layer in layers.iter() {
+            if let NodeKind::Object(map) = layer.kind()
+                && let Some(NodeKind::String(lid)) = map.get(b"id".as_slice()).map(|n| n.kind())
+                && lid.as_str() == Some(id)
+            {
+                let mut text = String::with_capacity(1024);
+                write_canonical(layer, &mut text);
+                return Ok(text);
+            }
+        }
+        Ok("null".into())
+    }
+    /// Returns text-layer font faces directly from the Rust model without
+    /// hydrating the compat V8 document mirror.
+    pub fn project_font_faces(&self) -> Result<Value> {
+        let p = self.published()?;
+        let Some(root) = p.snapshot.root() else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        Ok(Value::Array(collect_font_faces(root)))
     }
     /// The document and revision the realm was last sent.
     pub fn sent_revision(&self) -> Option<(u64, u64)> {
@@ -362,10 +757,29 @@ impl KernelAdapter {
         let mut events = vec![];
         let selection = selection_wire(&p.selection);
         let moved = sent.revision != p.revision() || sent.document_id != p.snapshot.doc_id;
+        let mut still_lazy = sent.lazy;
         if moved {
             match self.document_delta(&p, &sent) {
                 Some(delta) => out["ops"] = json!(delta),
-                None => out["document"] = wire(&realized(&p)),
+                None => {
+                    let use_lazy = self.frozen.is_none()
+                        && p.snapshot
+                            .root()
+                            .is_some_and(|root| total_layer_count(root) > 64);
+                    if use_lazy {
+                        let mut text = String::with_capacity(4096);
+                        if let Some(root) = p.snapshot.root() {
+                            write_realized_node_lightweight(root, &mut text);
+                        } else {
+                            text.push_str("null");
+                        }
+                        out["document"] = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        still_lazy = true;
+                    } else {
+                        still_lazy = false;
+                        out["document"] = wire(&realized(&p));
+                    }
+                }
             }
             events.push(json!({"name":"project:changed","value":{"kind":"values"}}));
         }
@@ -387,6 +801,7 @@ impl KernelAdapter {
             open: p.snapshot.open_comp(),
             selection,
             workspace: p.workspace.clone(),
+            lazy: still_lazy,
         });
         Ok(out)
     }

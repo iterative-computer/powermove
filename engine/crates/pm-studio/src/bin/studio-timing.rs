@@ -20,6 +20,97 @@ fn main()->Result<(),String>{
         renderer.set_screen(&scene::screen_wallpaper(512,744,0.),512,744);
         renderer.trace(1,8,true,64);renderer.post_only(0);
         for preset in presets.split(',') {
+            if matches!(preset, "instant" | "instant-720" | "instant-video" | "instant-export") {
+                #[cfg(all(feature = "metalfx", target_os = "macos"))]
+                {
+                    let animated = preset == "instant-export";
+                    let (rw, rh, spp, bounces, warmup, frames) = match preset {
+                        "instant" => (width, height, 2u32, 6u32, 4u32, 1u32),
+                        "instant-720" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 2u32, 6u32, 4u32, 1u32),
+                        "instant-video" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 2u32, 6u32, 3u32, 30u32),
+                        "instant-export" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 1u32, 8u32, 4u32, 60u32),
+                        _ => unreachable!(),
+                    };
+                    renderer.resize(rw, rh)?;
+                    renderer.caustics_enabled = value("--caustics", "on") != "off";
+                    renderer.set_precomputed_caustics(true);
+                    // Warm up MetalFX pipeline once so steady-state timing is accurate.
+                    let _ = renderer.render_instant_metalfx(width, height, 1, bounces, 1, true)?;
+                    let seq_start = Instant::now();
+                    let mut last_pixels = Vec::new();
+                    let mut frame_times = Vec::new();
+                    let out_dir = args.windows(2).find(|a| a[0] == "--out").map(|a| std::path::PathBuf::from(&a[1]));
+                    for f in 0..frames {
+                        let t0 = Instant::now();
+                        let reset = f == 0;
+                        if animated {
+                            // Smooth turntable orbit (360° over 180 frames at 30fps = 2°/frame)
+                            let mut anim_scene = scene.clone();
+                            let angle = (f as f32) * (std::f32::consts::TAU / 180.0);
+                            let d = anim_scene.camera.position - anim_scene.camera.target;
+                            let c = angle.cos();
+                            let s = angle.sin();
+                            anim_scene.camera.position = anim_scene.camera.target
+                                + pm_studio::math::v3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+                            renderer.set_camera(&anim_scene);
+                            let save_this = out_dir.is_some() && matches!(f, 0 | 15 | 30 | 59);
+                            if save_this {
+                                let (pixels, _) = renderer.render_instant_metalfx(width, height, spp, bounces, warmup, reset)?;
+                                frame_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                let path = out_dir.as_ref().unwrap();
+                                std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+                                let mut png = Vec::new();
+                                let mut encoder = png::Encoder::new(&mut png, width, height);
+                                encoder.set_color(png::ColorType::Rgba);
+                                encoder.set_depth(png::BitDepth::Eight);
+                                encoder.set_compression(png::Compression::Fast);
+                                encoder.write_header().map_err(|e| e.to_string())?.write_image_data(&pixels).map_err(|e| e.to_string())?;
+                                std::fs::write(path.join(format!("{name}-{preset}-f{f:02}.png")), &png).map_err(|e| e.to_string())?;
+                                last_pixels = pixels;
+                            } else {
+                                let _ = renderer.render_instant_metalfx_texture(width, height, spp, bounces, warmup, reset, false, false)?;
+                                frame_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        } else {
+                            let (pixels, _) = renderer.render_instant_metalfx(width, height, spp, bounces, warmup, reset)?;
+                            frame_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            last_pixels = pixels;
+                        }
+                    }
+                    if animated {
+                        // Ensure all queued GPU frames have actually completed before computing throughput!
+                        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+                    }
+                    let total_ms = seq_start.elapsed().as_secs_f64() * 1000.0;
+                    let steady_ms = if animated {
+                        (total_ms - frame_times[0]).max(0.001) / (frames - 1).max(1) as f64
+                    } else if frames > 1 {
+                        frame_times[1..].iter().sum::<f64>() / (frames - 1) as f64
+                    } else {
+                        frame_times[0]
+                    };
+                    println!("{}", serde_json::json!({
+                        "scene": name, "preset": preset, "width": width, "height": height,
+                        "internal_width": rw, "internal_height": rh, "spp": spp, "bounces": bounces,
+                        "frames": frames, "frame0_ms": frame_times[0], "steady_ms": steady_ms,
+                        "fps": 1000.0 / steady_ms.max(0.001), "total_ms": total_ms,
+                        "init_ms": init_ms, "pipeline": renderer.timings, "denoiser": "metalfx"
+                    }));
+                    if !animated && let Some(path) = &out_dir {
+                        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+                        let mut png = Vec::new();
+                        let mut encoder = png::Encoder::new(&mut png, width, height);
+                        encoder.set_color(png::ColorType::Rgba);
+                        encoder.set_depth(png::BitDepth::Eight);
+                        encoder.set_compression(png::Compression::Fast);
+                        encoder.write_header().map_err(|e| e.to_string())?.write_image_data(&last_pixels).map_err(|e| e.to_string())?;
+                        std::fs::write(path.join(format!("{name}-{preset}.png")), &png).map_err(|e| e.to_string())?;
+                    }
+                    if animated { renderer.set_camera(&scene); }
+                    renderer.resize(width, height)?;
+                }
+                continue;
+            }
             let (samples,min_samples,noise,bounces,quality)=match preset {
                 "draft"=>(16,4,0.12,4,Quality::Balanced),
                 "preview"=>(64,16,0.06,6,Quality::Balanced),

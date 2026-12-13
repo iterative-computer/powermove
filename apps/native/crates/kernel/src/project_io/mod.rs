@@ -370,6 +370,31 @@ pub struct OpenedProject {
     pub open_comp: Option<String>,
     /// The saved undo history, when replayable.
     pub history: Option<History>,
+    /// Background-hydrated saved history when opened with [`open_project_deferred`].
+    pub(crate) pending_history: Option<crate::history::PendingHistory>,
+}
+
+impl OpenedProject {
+    /// Joins any background history hydration so `self.history` and
+    /// `self.file.envelope.history` are materialized in place.
+    pub fn ensure_history(&mut self) {
+        if let Some(pending) = self.pending_history.take() {
+            let (retained, history) = pending.into_parts();
+            self.file.envelope.history = Some(retained);
+            self.history = history;
+        }
+    }
+
+    /// Assemble an already hydrated project, such as a recovered session.
+    pub fn with_history(file: ProjectFile, document: pm_model::Document, history: History) -> Self {
+        Self {
+            file,
+            document,
+            open_comp: None,
+            history: Some(history),
+            pending_history: None,
+        }
+    }
 }
 
 /// How to open.
@@ -486,6 +511,24 @@ fn verify_media(file: &File, path: &Path, media: &[&MediaRecord]) -> Result<(), 
 
 /// Opens a project file. **Blocking**: run it off the UI thread.
 pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, false)
+}
+
+/// Opens a project file for interactive viewing/playback, hydrating large
+/// saved undo histories asynchronously on a background thread while returning
+/// the ready document immediately.
+pub fn open_project_deferred(
+    path: &Path,
+    options: OpenOptions,
+) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, true)
+}
+
+fn open_project_inner(
+    path: &Path,
+    options: OpenOptions,
+    defer_history: bool,
+) -> Result<OpenedProject, ProjectIoError> {
     // Before the first read of the file: the version's stat proves its bytes
     // later only if this sample is past the tick of its stamps.
     let taken = durable::wall_ns();
@@ -517,7 +560,7 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
     // (a 285 MB project: both are hundreds of milliseconds); media
     // checksums need the index, so they are verified after it.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let (container, hash) = std::thread::scope(|scope| {
+    let (container_and_history, hash, media_check) = std::thread::scope(|scope| {
         let whole = scope.spawn(|| hash_project_file(&file, path, before.size, &stop));
         let container = read_container_with_history(
             &file,
@@ -525,26 +568,37 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
                 verify_media: false,
             },
         );
-        // A container that failed is the open's error: the hash stops at
-        // its next chunk instead of reading the rest of the file.
         if container.is_err() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let hash = whole
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            return (container, hash, Ok(()));
+        }
+        let Ok((container, raw_history)) = container else {
+            unreachable!()
+        };
+        let media_check = if options.verify_media {
+            let records: Vec<&MediaRecord> = container
+                .media
+                .iter()
+                .chain(&container.archived_media)
+                .collect();
+            verify_media(&file, path, &records)
+        } else {
+            Ok(())
+        };
+        if media_check.is_err() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let hash = whole
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (container, hash)
+        (Ok((container, raw_history)), hash, media_check)
     });
-    let (container, raw_history) = container?;
+    let (container, raw_history) = container_and_history?;
     let hash = hash?;
-    if options.verify_media {
-        let records: Vec<&MediaRecord> = container
-            .media
-            .iter()
-            .chain(&container.archived_media)
-            .collect();
-        verify_media(&file, path, &records)?;
-    }
+    media_check?;
     let after = durable::stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
     if before.size != after.size
         || before.mtime_ns != after.mtime_ns
@@ -561,7 +615,13 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
         held: file.try_clone().ok().map(durable::HeldFile::new),
         stat_taken: taken,
     });
-    from_container_with_history(container, Some(path.to_owned()), Some(version), raw_history)
+    from_container_with_history(
+        container,
+        Some(path.to_owned()),
+        Some(version),
+        raw_history,
+        defer_history,
+    )
 }
 
 /// Legacy files predate native colour management. Keep their preview intent
@@ -636,7 +696,7 @@ pub(crate) fn from_container(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
 ) -> Result<OpenedProject, ProjectIoError> {
-    from_container_with_history(container, path, version, None)
+    from_container_with_history(container, path, version, None, false)
 }
 
 /// Splits, validates and canonicalizes a decoded container.
@@ -645,6 +705,7 @@ fn from_container_with_history(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
     mut raw_history: Option<pm_model::json::RawHistory>,
+    defer_history: bool,
 ) -> Result<OpenedProject, ProjectIoError> {
     let format = container.format;
     // `document.proj || document`.
@@ -755,22 +816,50 @@ fn from_container_with_history(
     let parsed_history = fields.remove("history");
     let workspace = fields.remove("ws");
     normalize_compositions(&mut project);
-    let canonical = canonical_with_vectors(project);
-    let open_comp = open_comp_id(&canonical).map(str::to_owned);
-    let (retained_history, history) = if let Some(raw) = raw_history {
-        let (retained, history) = History::from_saved_json(raw.json(), open_comp.as_deref());
-        (Some(retained), history)
+    let open_comp = open_comp_id(&project).map(str::to_owned);
+    const DEFER_HISTORY_MIN_BYTES: usize = 256 * 1024;
+    let deferred = if defer_history
+        && raw_history
+            .as_ref()
+            .is_some_and(|raw| raw.json().as_str().len() >= DEFER_HISTORY_MIN_BYTES)
+    {
+        let raw = raw_history.take().unwrap();
+        Some(crate::history::PendingHistory::spawn(raw, open_comp.clone()))
+    } else {
+        None
+    };
+    let ((document, open_comp_final), (retained_history, history)) = if deferred.is_some() {
+        let canonical = canonical_with_vectors(project);
+        let oc = open_comp_id(&canonical).map(str::to_owned);
+        let doc = pm_model::Document::new(Some(canonical), 1);
+        ((doc, oc), (None, None))
     } else {
         pm_model::parallel::join(
             || {
-                parsed_history
-                    .as_ref()
-                    .map(crate::history::CompactJson::history)
+                let canonical = canonical_with_vectors(project);
+                let oc = open_comp_id(&canonical).map(str::to_owned);
+                let doc = pm_model::Document::new(Some(canonical), 1);
+                (doc, oc)
             },
             || {
-                parsed_history
-                    .as_ref()
-                    .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                if let Some(raw) = raw_history {
+                    let (retained, history) =
+                        History::from_saved_json(raw.json(), open_comp.as_deref());
+                    (Some(retained), history)
+                } else {
+                    pm_model::parallel::join(
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .map(crate::history::CompactJson::history)
+                        },
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                        },
+                    )
+                }
             },
         )
     };
@@ -791,9 +880,10 @@ fn from_container_with_history(
             },
             media,
         },
-        document: pm_model::Document::new(Some(canonical), 1),
-        open_comp,
+        document,
+        open_comp: open_comp_final,
         history,
+        pending_history: deferred,
     };
     crate::memory::pressure_relief();
     Ok(opened)
@@ -801,13 +891,12 @@ fn from_container_with_history(
 
 /// Share the vector upgrade between file and library opens.
 pub(crate) fn canonical_with_vectors(project: Value) -> Value {
-    let mut canonical = crate::model::to_canonical(project);
-    if pm_eval::vector::migrate_project(
+    let mut canonical = crate::model::to_canonical_without_key_ids(project);
+    let _ = pm_eval::vector::migrate_project(
         &mut canonical,
         Some(Arc::new(pm_wasm::expr::PmExpressions)),
-    ) {
-        crate::model::name_keys_without_ids(&mut canonical);
-    }
+    );
+    crate::model::name_keys_without_ids(&mut canonical);
     canonical
 }
 

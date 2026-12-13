@@ -214,7 +214,7 @@ impl TimelineModel {
             native.insert("trackDisclosure", Value::Object(comps));
         }
         timeline.insert("nativeModel", Value::Object(native));
-        ui.timeline = Value::Object(timeline);
+        ui.timeline = std::sync::Arc::new(Value::Object(timeline));
         ui
     }
 }
@@ -268,7 +268,7 @@ mod tests {
             let mut timeline = published.ui_state.timeline.as_object().unwrap().clone();
             timeline.insert("nativePps", Value::from(expected as f64));
             timeline.insert("nativeScrollY", Value::from(400.));
-            published.ui_state.timeline = Value::Object(timeline);
+            published.ui_state.timeline = std::sync::Arc::new(Value::Object(timeline));
             model.sync(&published);
             assert!(model.follows_publication(&published));
             assert!(std::ptr::eq(model.rows(), before_ack.rows()));

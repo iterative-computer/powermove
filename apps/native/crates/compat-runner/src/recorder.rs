@@ -40,7 +40,7 @@ struct State {
     videos: BTreeMap<String, crate::video::Video>,
 }
 /// Decoded image memory one realm may hold at once.
-const IMAGE_BUDGET: u64 = 1 << 30;
+const IMAGE_BUDGET: u64 = 512 << 20;
 /// SVG rasters are cached in quarter-scale steps: version `q` is `q / 4` scale.
 const SVG_STEPS: f64 = 4.;
 /// Everything a host owner hears from its realm, without waiting on it.
@@ -1600,6 +1600,13 @@ impl EngineProxy for NativeHost {
         {
             return Ok(staged);
         }
+        if operation == "kernel.hydrateComps" {
+            return self.kernel.lock().unwrap().hydrate_comps_text();
+        }
+        if operation == "kernel.hydrateLayer" {
+            let id = input["id"].as_str().unwrap_or_default();
+            return self.kernel.lock().unwrap().hydrate_layer_text(id);
+        }
         self.call(generation, operation, input, budget)
             .map(|value| value.to_string())
     }
@@ -1671,6 +1678,7 @@ impl EngineProxy for NativeHost {
                 return self.kernel.lock().unwrap().call(input, time);
             }
             "kernel.publication" => return self.kernel.lock().unwrap().publication(),
+            "fonts.project" => return self.kernel.lock().unwrap().project_font_faces(),
             "definitions.builtin" => return Ok(self.kernel.lock().unwrap().builtin_definitions()),
             "kernel.query"
                 if matches!(

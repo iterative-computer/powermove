@@ -107,12 +107,24 @@ fn fill(q: &mut QueryContext) -> bool {
 /// typewriter caret placed from such a measurement lands where it always
 /// landed). Off main only: it waits on the registry.
 pub fn page_faces(wanted: &[(String, u16, bool)]) -> Vec<pm_compat_host::PageFace> {
+    use pm_compat_host::SharedBytes;
     use pm_text::font::{FontDesc, FontResolver};
+    use std::collections::HashMap;
+    use std::sync::Weak;
+
+    // Collection faces (.ttc) that must be extracted into a single-face sfnt
+    // share one `Arc<[u8]>` per `(FontBytes::id, face_index)`. Single-face
+    // fonts (`index == 0`) borrow `face.data.shared()` zero-copy from the
+    // read-only system font mmap (0 bytes of dirty heap RAM).
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u32), Weak<[u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
     let Some(fonts) = FONTS.get() else {
         return vec![];
     };
     let mut resolver = BrokerResolver::new(fonts.broker.clone(), fonts.health.clone());
-    wanted
+    let mut batch: HashMap<(u64, u32), SharedBytes> = HashMap::new();
+    let faces = wanted
         .iter()
         .filter_map(|(family, weight, italic)| {
             let desc = FontDesc {
@@ -122,14 +134,40 @@ pub fn page_faces(wanted: &[(String, u16, bool)]) -> Vec<pm_compat_host::PageFac
             };
             let id = resolver.family(family, &desc)?;
             let face = resolver.face(id);
-
-            let bytes = pm_text::subset::whole_face(face.data.as_slice(), face.index).ok()?;
+            let cache_key = (face.data.id(), face.index);
+            let bytes = if let Some(shared) = batch.get(&cache_key) {
+                shared.clone()
+            } else if face.index == 0 && !face.data.as_slice().starts_with(b"ttcf") {
+                // Single-face sfnt: zero-copy share of the read-only mmap!
+                let shared = SharedBytes::from_shared(face.data.shared());
+                batch.insert(cache_key, shared.clone());
+                shared
+            } else if let Some(shared) = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .and_then(Weak::upgrade)
+            {
+                let sb = SharedBytes::from(shared);
+                batch.insert(cache_key, sb.clone());
+                sb
+            } else {
+                let raw = pm_text::subset::whole_face(face.data.as_slice(), face.index).ok()?;
+                let shared: Arc<[u8]> = raw.into();
+                let sb = SharedBytes::from(shared.clone());
+                batch.insert(cache_key, sb.clone());
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|_, weak| weak.strong_count() > 0);
+                guard.insert(cache_key, Arc::downgrade(&shared));
+                sb
+            };
             Some(pm_compat_host::PageFace {
                 family: family.clone(),
                 weight: *weight,
                 italic: *italic,
-                bytes: bytes.into(),
+                bytes,
             })
         })
-        .collect()
+        .collect();
+    faces
 }

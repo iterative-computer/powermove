@@ -1,23 +1,69 @@
-struct Pack { dims:vec4u, mask:vec4u, backdrop:vec4f }
-@group(0) @binding(0) var<uniform> Q:Pack;
-@group(0) @binding(1) var color:texture_2d<f32>;
-@group(0) @binding(2) var masks:texture_2d<f32>;
-@group(0) @binding(3) var<storage,read_write> packed:array<u32>;
-@group(0) @binding(4) var frame_image:texture_storage_2d<rgba8unorm,write>;
-fn neutral(c0:vec3f)->vec3f {
- var c=c0;let x=min(c.x,min(c.y,c.z));c-=select(.04,x-6.25*x*x,x<.08);let peak=max(c.x,max(c.y,c.z));
- if(peak<.76){return c;}let np=1.-.24*.24/(peak+.24-.76);c*=np/peak;return mix(c,vec3f(np),1.-1./(.15*(peak-np)+1.));
+struct Pack { dims: vec4u, mask: vec4u, backdrop: vec4f }
+@group(0) @binding(0) var<uniform> Q: Pack;
+@group(0) @binding(1) var color: texture_2d<f32>;
+@group(0) @binding(2) var masks: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read_write> packed: array<u32>;
+@group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
+
+fn neutral(c0: vec3f) -> vec3f {
+  var c = c0;
+  let x = min(c.x, min(c.y, c.z));
+  c -= select(0.04, x - 6.25 * x * x, x < 0.08);
+  let peak = max(c.x, max(c.y, c.z));
+  if (peak < 0.76) { return c; }
+  let np = 1.0 - 0.24 * 0.24 / (peak + 0.24 - 0.76);
+  c *= np / peak;
+  return mix(c, vec3f(np), 1.0 - 1.0 / (0.15 * (peak - np) + 1.0));
 }
-fn encode(c:vec3f)->vec3f {return select(1.055*pow(max(c,vec3f(0.)),vec3f(1./2.4))-.055,c*12.92,c<=vec3f(.0031308));}
-@compute @workgroup_size(8,8)
-fn main(@builtin(global_invocation_id) g:vec3u) {
- if(g.x>=Q.dims.x||g.y>=Q.dims.y){return;}
- let pixel=vec2i(g.xy);let input=vec2i(min(g.xy*Q.dims.zw/Q.dims.xy,Q.dims.zw-1u));let m=textureLoad(masks,input,0);let linear=textureLoad(color,pixel,0).xyz;
- var c=vec4f(encode(clamp(neutral(linear),vec3f(0.),vec3f(1.))),1.);
- if(m.x<.5){c=vec4f(encode(clamp(linear,vec3f(0.),vec3f(1.))),Q.backdrop.w);}
- if(Q.mask.x>0u&&u32(m.z+.5)!=Q.mask.x){if(m.z>.5||Q.mask.y==0u){c=vec4f(0.);}}
- if(Q.backdrop.w<.5&&m.x<.5){c=vec4f(0.);}
- let output_pixel=vec2i(i32(g.x),select(i32(g.y),i32(Q.dims.y-1u-g.y),Q.mask.z>0u));
- textureStore(frame_image,output_pixel,clamp(c,vec4f(0.),vec4f(1.)));
- let q=vec4u(clamp(c,vec4f(0.),vec4f(1.))*255.+.5);packed[g.y*Q.dims.x+g.x]=q.x|(q.y<<8u)|(q.z<<16u)|(q.w<<24u);
+
+fn encode(c: vec3f) -> vec3f {
+  return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}
+
+fn sample_mask_coverage(g: vec2u) -> vec4f {
+  let uv = (vec2f(g) + 0.5) * vec2f(Q.dims.zw) / vec2f(Q.dims.xy) - 0.5;
+  let lo = vec2i(floor(uv));
+  let f = fract(uv);
+  let mx = vec2i(Q.dims.zw) - vec2i(1);
+  let p00 = clamp(lo, vec2i(0), mx);
+  let p10 = clamp(lo + vec2i(1, 0), vec2i(0), mx);
+  let p01 = clamp(lo + vec2i(0, 1), vec2i(0), mx);
+  let p11 = clamp(lo + vec2i(1, 1), vec2i(0), mx);
+  let m00 = textureLoad(masks, p00, 0);
+  let m10 = textureLoad(masks, p10, 0);
+  let m01 = textureLoad(masks, p01, 0);
+  let m11 = textureLoad(masks, p11, 0);
+  let cov = mix(mix(m00.x, m10.x, f.x), mix(m01.x, m11.x, f.x), f.y);
+  let nearest = textureLoad(masks, clamp(vec2i(g * Q.dims.zw / Q.dims.xy), vec2i(0), mx), 0);
+  return vec4f(cov, 1.0 - cov, nearest.z, nearest.w);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let pixel = vec2i(g.xy);
+  let m = sample_mask_coverage(g.xy);
+  let linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
+  let cov = clamp(m.x, 0.0, 1.0);
+  var c = vec4f(0.0);
+  if (Q.backdrop.w < 0.5) {
+    if (cov > 0.001) {
+      let straight = linear / max(cov, 0.001);
+      let scene_srgb = encode(clamp(neutral(straight), vec3f(0.0), vec3f(1.0)));
+      c = vec4f(scene_srgb * cov, cov);
+    }
+  } else if (Q.mask.w != 0u) {
+    c = vec4f(encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0))), 1.0);
+  } else {
+    let scene_srgb = encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0)));
+    let bg_srgb = encode(clamp(linear, vec3f(0.0), vec3f(1.0)));
+    c = vec4f(mix(bg_srgb, scene_srgb, cov), 1.0);
+  }
+  if (Q.mask.x > 0u && u32(m.z + 0.5) != Q.mask.x) {
+    if (m.z > 0.5 || Q.mask.y == 0u) { c = vec4f(0.0); }
+  }
+  let output_pixel = vec2i(i32(g.x), select(i32(g.y), i32(Q.dims.y - 1u - g.y), Q.mask.z > 0u));
+  textureStore(frame_image, output_pixel, clamp(c, vec4f(0.0), vec4f(1.0)));
+  let q = vec4u(clamp(c, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5);
+  packed[g.y * Q.dims.x + g.x] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
 }

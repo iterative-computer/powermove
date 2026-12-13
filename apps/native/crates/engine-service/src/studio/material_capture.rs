@@ -667,7 +667,7 @@ impl DocumentSource {
                     cache_bytes: if playback {
                         16 * 1024 * 1024
                     } else {
-                        128 * 1024 * 1024
+                        32 * 1024 * 1024
                     },
                     final_output: matches!(tier, Tier::Final { .. }),
                 };
@@ -745,15 +745,18 @@ impl DocumentSource {
 // the playback map to that grid after the smaller render/readback.
 fn expand_playback_map(pixels: &[u8], size: usize) -> Vec<u8> {
     let stride = size * 8;
-    let mut expanded = vec![0; stride * size * 2];
+    let mut expanded = vec![0u8; stride * size * 2];
+    let src_row_bytes = size * 4;
+    let dst_pair_bytes = stride * 2;
     for (source, rows) in pixels
-        .chunks_exact(size * 4)
-        .zip(expanded.chunks_exact_mut(stride * 2))
+        .chunks_exact(src_row_bytes)
+        .zip(expanded.chunks_exact_mut(dst_pair_bytes))
     {
         let (first, second) = rows.split_at_mut(stride);
         for (pixel, pair) in source.chunks_exact(4).zip(first.chunks_exact_mut(8)) {
-            pair[..4].copy_from_slice(pixel);
-            pair[4..].copy_from_slice(pixel);
+            let p = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let doubled = (u64::from(p) << 32) | u64::from(p);
+            pair.copy_from_slice(&doubled.to_ne_bytes());
         }
         second.copy_from_slice(first);
     }

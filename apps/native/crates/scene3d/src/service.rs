@@ -146,7 +146,15 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         {
             continue;
         }
-        let data = schema::layer_data(role, l["d"]["data"].clone())?;
+        let data = if l["d"]
+            .get("_pm_normalized")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            l["d"]["data"].clone()
+        } else {
+            schema::layer_data(role, l["d"]["data"].clone())?
+        };
         let mut trans = json!({});
         for (alias, path) in schema::TRANSFORMS {
             let fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));

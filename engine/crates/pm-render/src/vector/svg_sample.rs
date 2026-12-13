@@ -364,7 +364,9 @@ impl SvgSample {
                 pass.draw(0..4, 0..1);
             }
         }
-        queue.submit([encoder.finish()]);
+        pm_gpu::autoreleasepool(|| {
+            queue.submit([encoder.finish()]);
+        });
         Some((output, u64::from(w) * u64::from(h) * bpp))
     }
 }

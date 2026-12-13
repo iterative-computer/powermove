@@ -106,7 +106,7 @@ pub struct OpenInfo {
     /// Canonical SHA-256 of the document as opened (the journal base).
     pub base_hash: String,
     pub journal: Option<PathBuf>,
-    /// History entries imported.
+    /// Imported entries, or the stored count while file history is pending.
     pub history_entries: usize,
     /// Persisted history that could not be imported (never silently: the
     /// project opens with empty undo and this notice).
@@ -443,18 +443,29 @@ impl Kernel {
             (Some(durability), Some(dir)) => {
                 project.store_mut().enable_tap();
                 let store = project.store();
-                let initial = CheckpointState {
-                    revision: store.revision(),
-                    document: store.current().clone(),
-                    history: store.history().snapshot(),
+                let revision = store.revision();
+                let document = store.current().clone();
+                // Capture the immutable base before any edits. Saved sessions
+                // only need decoded history when checkpoint zero is written.
+                let initial = move |history| CheckpointState {
+                    revision,
+                    document,
+                    history,
                     workspace,
                 };
-                Some(
-                    Journal::create(
-                        durability, &dir, id, &base_hash, initial, supersedes, saved, ancestors,
+                let journal = if let Some(pending) = store.pending_history().cloned() {
+                    Journal::create_with(
+                        durability, &dir, id, &base_hash, revision,
+                        move || initial(pending.history().snapshot()),
+                        supersedes, saved, ancestors,
                     )
-                    .map_err(|e| KernelFailure::Journal(e.to_string()))?,
-                )
+                } else {
+                    Journal::create(
+                        durability, &dir, id, &base_hash, initial(store.history().snapshot()),
+                        supersedes, saved, ancestors,
+                    )
+                };
+                Some(journal.map_err(|e| KernelFailure::Journal(e.to_string()))?)
             }
             _ => None,
         };
@@ -469,7 +480,10 @@ impl Kernel {
             revision: project.store().revision(),
             base_hash: base_hash.clone(),
             journal: journal.as_ref().map(|j| j.dir().to_path_buf()),
-            history_entries: project.store().history().len(),
+            history_entries: project.store().pending_history().map_or_else(
+                || project.store().history().len(),
+                |pending| pending.entry_count(),
+            ),
             history_rejected: history_error.is_some(),
             history_error,
             extension_bundle,
@@ -656,6 +670,14 @@ impl Kernel {
         self.history_order
             .retain(|p| p != active && self.slots.contains_key(p));
         self.history_order.push(active.to_owned());
+        // A lone imported history already enforces these limits itself.
+        if self.slots.len() == 1
+            && self.history_max_entries >= crate::history::MAX_ENTRIES
+            && self.history_max_bytes >= crate::history::DEFAULT_MAX_BYTES
+            && self.slots[active].project.store().pending_history().is_some()
+        {
+            return;
+        }
         let (mut entries, mut bytes) = self.slots.values().fold((0, 0), |(n, b), s| {
             let stats = s.project.store().history().stats();
             (n + stats.entries, b + stats.bytes)

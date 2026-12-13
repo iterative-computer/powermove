@@ -213,6 +213,7 @@ fn drag_latency_app_property_scrub(cx: &mut TestAppContext) {
                 .channel("l0", "opacity")
                 .unwrap()
                 .value
+                .to_value()
                 .as_f64()
                 .unwrap()
         })

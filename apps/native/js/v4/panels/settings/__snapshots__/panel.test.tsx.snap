@@ -1178,3 +1178,187 @@ exports[`transcription error wire/AX state 1`] = `
                     text "Retry"
 Focus: ["Retry"]"
 `;
+
+exports[`hover-system-controls: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
+"root
+  div group settings label="Settings"
+    scroll group settings.detail label="General"
+      div group settings.section.general label="General"
+        div group label="Appearance"
+          div group label="Appearance"
+            div form-group group label="Appearance"
+              div group settings.row.appearance label="Appearance"
+                div
+                  text
+                    text "Appearance"
+                div
+        div group label="Playback"
+          div
+            text heading
+              text "Playback"
+          div group label="Playback"
+            div form-group group label="Playback"
+              div group settings.row.preview-memory label="Preview Memory Limit"
+                div
+                  text
+                    text "Preview Memory Limit"
+                  text
+                    text "Frames kept in memory so replays are instant."
+                div
+        div group label="Windows"
+          div
+            text heading
+              text "Windows"
+          div group label="Windows"
+            div form-group group label="Windows"
+              div group settings.row.open-projects-in label="Open Projects In"
+                div
+                  text
+                    text "Open Projects In"
+                div
+              div group settings.row.restore-windows label="Reopen Last Project on Launch"
+                div
+                  text
+                    text "Reopen Last Project on Launch"
+                div
+                  button switch switch label="Reopen Last Project on Launch" value=true disabled
+Focus: []"
+`;
+
+exports[`focus-system-rings: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
+"root
+  div group settings label="Settings"
+    scroll group settings.detail label="General"
+      div group settings.section.general label="General"
+        div group label="Appearance"
+          div group label="Appearance"
+            div form-group group label="Appearance"
+              div group settings.row.appearance label="Appearance"
+                div
+                  text
+                    text "Appearance"
+                div
+        div group label="Playback"
+          div
+            text heading
+              text "Playback"
+          div group label="Playback"
+            div form-group group label="Playback"
+              div group settings.row.preview-memory label="Preview Memory Limit"
+                div
+                  text
+                    text "Preview Memory Limit"
+                  text
+                    text "Frames kept in memory so replays are instant."
+                div
+        div group label="Windows"
+          div
+            text heading
+              text "Windows"
+          div group label="Windows"
+            div form-group group label="Windows"
+              div group settings.row.open-projects-in label="Open Projects In"
+                div
+                  text
+                    text "Open Projects In"
+                div
+              div group settings.row.restore-windows label="Reopen Last Project on Launch"
+                div
+                  text
+                    text "Reopen Last Project on Launch"
+                div
+                  button switch switch label="Reopen Last Project on Launch" value=true disabled
+Focus: []"
+`;
+
+exports[`drag-drop-not-applicable: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
+"root
+  div group settings label="Settings"
+    scroll group settings.detail label="General"
+      div group settings.section.general label="General"
+        div group label="Appearance"
+          div group label="Appearance"
+            div form-group group label="Appearance"
+              div group settings.row.appearance label="Appearance"
+                div
+                  text
+                    text "Appearance"
+                div
+        div group label="Playback"
+          div
+            text heading
+              text "Playback"
+          div group label="Playback"
+            div form-group group label="Playback"
+              div group settings.row.preview-memory label="Preview Memory Limit"
+                div
+                  text
+                    text "Preview Memory Limit"
+                  text
+                    text "Frames kept in memory so replays are instant."
+                div
+        div group label="Windows"
+          div
+            text heading
+              text "Windows"
+          div group label="Windows"
+            div form-group group label="Windows"
+              div group settings.row.open-projects-in label="Open Projects In"
+                div
+                  text
+                    text "Open Projects In"
+                div
+              div group settings.row.restore-windows label="Reopen Last Project on Launch"
+                div
+                  text
+                    text "Reopen Last Project on Launch"
+                div
+                  button switch switch label="Reopen Last Project on Launch" value=true disabled
+Focus: []"
+`;
+
+exports[`multi-select-not-applicable: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
+"root
+  div group settings label="Settings"
+    scroll group settings.detail label="General"
+      div group settings.section.general label="General"
+        div group label="Appearance"
+          div group label="Appearance"
+            div form-group group label="Appearance"
+              div group settings.row.appearance label="Appearance"
+                div
+                  text
+                    text "Appearance"
+                div
+        div group label="Playback"
+          div
+            text heading
+              text "Playback"
+          div group label="Playback"
+            div form-group group label="Playback"
+              div group settings.row.preview-memory label="Preview Memory Limit"
+                div
+                  text
+                    text "Preview Memory Limit"
+                  text
+                    text "Frames kept in memory so replays are instant."
+                div
+        div group label="Windows"
+          div
+            text heading
+              text "Windows"
+          div group label="Windows"
+            div form-group group label="Windows"
+              div group settings.row.open-projects-in label="Open Projects In"
+                div
+                  text
+                    text "Open Projects In"
+                div
+              div group settings.row.restore-windows label="Reopen Last Project on Launch"
+                div
+                  text
+                    text "Reopen Last Project on Launch"
+                div
+                  button switch switch label="Reopen Last Project on Launch" value=true disabled
+Focus: []"
+`;

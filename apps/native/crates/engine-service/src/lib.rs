@@ -371,17 +371,22 @@ pub struct Picture {
     pub time: Ticks,
     width: usize,
     height: usize,
-    row: usize,
-    bytes: Arc<[u8]>,
+    rgba: Arc<[u8]>,
 }
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Picture({}×{} at {:?})", self.width, self.height, self.time)
     }
 }
+/// Maximum width stored in a retained settled [`Picture`]. Every consumer
+/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
+/// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
+const PICTURE_MAX_STORED_WIDTH: usize = 1280;
+
 impl Picture {
-    /// A copy of `surface` (half-float RGBA; none otherwise). Its GPU work
-    /// must have completed.
+    /// A compact 8-bit sRGB copy of `surface` (half-float RGBA; none
+    /// otherwise). Its GPU work must have completed.
     fn copy(
         surface: &pm_gpu::bridge_out::surface::ExportedSurface,
         stamp: Stamp,
@@ -393,25 +398,59 @@ impl Picture {
         let (width, height) = (surface.size.width as usize, surface.size.height as usize);
         let row = surface.iosurface.bytes_per_row() as usize;
         let bytes = surface.iosurface.read();
-        (width > 0 && height > 0 && row >= width * 8 && bytes.len() >= row * height).then(|| Self {
-            stamp,
-            time,
+        if width == 0 || height == 0 || row < width * 8 || bytes.len() < row * height {
+            return None;
+        }
+        let (ow, oh, rgba) = srgb8(
             width,
             height,
-            row,
-            bytes: bytes.into(),
+            |x, y| {
+                let at = y * row + x * 8;
+                let c = |i: usize| {
+                    half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32()
+                };
+                [c(0), c(1), c(2)]
+            },
+            PICTURE_MAX_STORED_WIDTH,
+        );
+        Some(Self {
+            stamp,
+            time,
+            width: ow as usize,
+            height: oh as usize,
+            rgba: rgba.into(),
         })
     }
     /// The picture as 8-bit sRGB RGBA, opaque over black, box-scaled down
     /// to at most `max_width` pixels wide, with its width and height.
     /// Blocking: call it off the main thread.
     pub fn srgb8(&self, max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
-        let (w, h, row, bytes) = (self.width, self.height, self.row, &self.bytes);
-        Some(srgb8(w, h, |x, y| {
-            let at = y * row + x * 8;
-            let c = |i: usize| half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32();
-            [c(0), c(1), c(2)]
-        }, max_width as usize))
+        let max_w = (max_width as usize).max(1);
+        if self.width <= max_w {
+            return Some((self.width as u32, self.height as u32, self.rgba.to_vec()));
+        }
+        let step = self.width.div_ceil(max_w).max(1);
+        let (ow, oh) = ((self.width / step).max(1), (self.height / step).max(1));
+        let mut out = Vec::with_capacity(ow * oh * 4);
+        let area = (step * step) as u32;
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut sum = [0u32; 3];
+                for y in oy * step..((oy + 1) * step).min(self.height) {
+                    for x in ox * step..((ox + 1) * step).min(self.width) {
+                        let at = (y * self.width + x) * 4;
+                        sum[0] += u32::from(self.rgba[at]);
+                        sum[1] += u32::from(self.rgba[at + 1]);
+                        sum[2] += u32::from(self.rgba[at + 2]);
+                    }
+                }
+                out.push(((sum[0] + area / 2) / area) as u8);
+                out.push(((sum[1] + area / 2) / area) as u8);
+                out.push(((sum[2] + area / 2) / area) as u8);
+                out.push(255);
+            }
+        }
+        Some((ow as u32, oh as u32, out))
     }
 }
 /// Extended linear Display P3 pixels (`at(x, y)`, premultiplied, so over
@@ -706,6 +745,12 @@ struct View {
     /// Stamp sequence bumps that only moved the shown time (scrub seeks and
     /// their pauses, skimmer moves): PM_FIX_PRESENT_STALE.
     moves: u64,
+    /// When the last interactive scrub frame was presented, and how many
+    /// consecutive scrub frames were rejected as superseded since then.
+    /// Prevents continuous drags from starving visual feedback while still
+    /// rejecting the initial stale frame of a quick scrub burst.
+    last_scrub_present: Option<std::time::Instant>,
+    scrub_rejections: u32,
 }
 /// While dragging, a finished frame of the same content (generation,
 /// document, revision) is presented even though newer playhead moves have
@@ -801,6 +846,7 @@ impl View {
             self.edit_rested = false;
             if on {
                 self.recent_edit = false;
+                self.last_edit_at = Some(trace::now());
             }
             self.stamp.sequence += 1;
             self.dirty = true;
@@ -2290,6 +2336,8 @@ impl EngineService {
                 paths,
                 paused_paths,
                 moves: 0,
+                last_scrub_present: None,
+                scrub_rejections: 0,
             },
         );
         // After the new view is in: the document they share stays open.
@@ -3826,6 +3874,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     r.scrub = mode == pm_protocol::clock::SeekMode::Scrub;
                     scrub_cmd = r.scrub;
                     r.refine_at = None;
+                    if r.scrub {
+                        v.edit_rested = false;
+                    }
+                    // Clear any stale refusal/MediaPending backoff from the
+                    // previous position so scrubbing responds immediately.
+                    r.not_before = 0.;
+                    r.refusals = 0;
                 }
                 let now = (now * 1e6) as i64;
                 if cmd == TransportCommand::Pause {
@@ -3874,6 +3929,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if std::mem::take(&mut v.skim_moved) {
                 // A skim draws on the drag path; leaving returns exact.
                 r.scrub = v.skim.is_some();
+                if r.scrub {
+                    v.edit_rested = false;
+                }
+                r.not_before = 0.;
+                r.refusals = 0;
                 r.refine_at = None;
                 (r.full_owed, r.settle_at, r.full_for) = (None, None, None);
                 if let Some(job) = settling.as_ref().filter(|job| job.id == id) {
@@ -4423,6 +4483,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let armed = superseded.load(std::sync::atomic::Ordering::Acquire);
             let superseded = superseded.clone();
             let interrupted = || superseded.load(std::sync::atomic::Ordering::Acquire) != armed;
+            let drag_commit = spec.moment == Moment::Scrub
+                && !spec.exact
+                && !capture
+                && state.views.get(&id).is_some_and(|v| {
+                    v.scrub_rejections >= 1
+                        || v.last_scrub_present
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                });
             let started = trace::now();
             drop(state);
             let trace = Arc::new(Mutex::new(trace::Trace {
@@ -4558,7 +4626,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
             // Whose frame a 3D refinement's progress belongs to.
             *progress_work.lock().unwrap() = Some((id, stamp));
-            let result = if interrupted() {
+            let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
                 provider
@@ -4572,19 +4640,28 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             render::Readback::None
                         };
                         let interrupt = (superseded.clone(), armed);
-                        if spec.moment == Moment::Playing {
+                        let interactive_unsliced =
+                            matches!(spec.moment, Moment::Playing | Moment::Scrub) && !spec.exact;
+                        if drag_commit {
+                            engine.set_playback_interrupt(None);
+                        } else if interactive_unsliced {
                             engine.set_playback_interrupt(Some(interrupt.clone()));
                         } else {
                             engine.set_frame_interrupt(&scene, Some(interrupt.clone()));
                         }
-                        if matches!(spec.moment, Moment::Playing | Moment::Scrub) && !spec.exact {
-                            MATERIAL_PLAYBACK.replace(Some(interrupt));
+                        if interactive_unsliced {
+                            let mat_interrupt = if drag_commit {
+                                (Arc::new(std::sync::atomic::AtomicU64::new(0)), 0)
+                            } else {
+                                interrupt.clone()
+                            };
+                            MATERIAL_PLAYBACK.replace(Some(mat_interrupt));
                         }
                         engine.keep_playback_loop = keep_playback_loop;
                         let frame =
                             engine.frame(&scene, spec, layer.as_ref(), &overlays, read, trace);
                         MATERIAL_PLAYBACK.replace(None);
-                        if spec.moment == Moment::Playing {
+                        if interactive_unsliced {
                             engine.set_playback_interrupt(None);
                         } else {
                             engine.set_frame_interrupt(&scene, None);
@@ -4632,10 +4709,18 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     result.as_ref().err().and_then(|e| e.downcast_ref::<pm_render::RenderError>()),
                     Some(pm_render::RenderError::Abandoned)
                 );
+                let was_interrupted = interrupted();
+                let allow_moved = !abandoned
+                    && only_moved(v, stamp, moves, spec.moment, camera_motion, capture);
+                let drag_starved = spec.moment == Moment::Scrub
+                    && allow_moved
+                    && (drag_commit
+                        || v.scrub_rejections >= 1
+                        || v.last_scrub_present
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
                 if abandoned
-                    || interrupted()
-                    || (v.stamp != stamp
-                        && !only_moved(v, stamp, moves, spec.moment, camera_motion, capture))
+                    || (was_interrupted && !drag_starved)
+                    || (v.stamp != stamp && !allow_moved)
                 {
                     if let Some(recorder) = &recorder {
                         recorder.record(serde_json::json!({
@@ -4647,6 +4732,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         }));
                     }
                     v.status.stale_rejections += 1;
+                    if spec.moment == Moment::Scrub {
+                        v.scrub_rejections = v.scrub_rejections.saturating_add(1);
+                    }
                     v.capture |= capture;
                     v.dirty = true;
                     if spec.moment != Moment::Playing
@@ -4659,6 +4747,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         );
                     }
                     continue;
+                }
+                if spec.moment == Moment::Scrub {
+                    v.scrub_rejections = 0;
+                    v.last_scrub_present = Some(std::time::Instant::now());
+                    if was_interrupted || v.stamp != stamp {
+                        v.dirty = true;
+                    }
+                } else {
+                    v.scrub_rejections = 0;
+                    v.last_scrub_present = None;
                 }
                 if let Some(failure) = &engine.definition_failure {
                     v.status.error = Some(failure.clone());
@@ -4865,11 +4963,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         if let Some(r) = runtime.get_mut(&id) {
                             let now = trace::now();
                             r.refusals = r.refusals.saturating_add(1);
-                            // A playing frame retries at once each tick: a
-                            // backoff doubled up to 1 s held playback for a
-                            // second after a few refusals (a shader compiling).
+                            // Playing and scrubbing frames retry promptly each tick:
+                            // an exponential backoff up to 1 s froze the viewer on
+                            // cold clips or compiling shaders during drags.
                             r.not_before = now
-                                + if spec.moment == policy::Moment::Playing {
+                                + if matches!(
+                                    spec.moment,
+                                    policy::Moment::Playing | policy::Moment::Scrub
+                                ) {
                                     RETRY_SECONDS
                                 } else {
                                     drawable_retry(r.refusals - 1)
@@ -4882,7 +4983,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 Some(pm_render::RenderError::MediaPending)
                             ) {
                                 r.stand_in = Some(landed_before);
-                                if spec.moment != policy::Moment::Playing {
+                                if spec.moment == policy::Moment::Scrub {
+                                    r.not_before = now + 0.05;
+                                } else if spec.moment != policy::Moment::Playing {
                                     r.not_before = now + 1.;
                                 }
                             }
@@ -5184,6 +5287,9 @@ impl Headless {
     }
 
     fn preview_inner(&mut self, scene: &Scene, spec: FrameSpec) -> Result<()> {
+        self.engine
+            .set_visible_playback(spec.moment == Moment::Playing);
+        self.engine.govern_memory();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let rendered = objc2::rc::autoreleasepool(|_| -> Result<()> {
@@ -5216,7 +5322,10 @@ impl Headless {
             });
             match rendered {
                 Ok(_) => {
-                    self.engine.poll();
+                    objc2::rc::autoreleasepool(|_| {
+                        self.engine.govern_memory();
+                        self.engine.poll();
+                    });
                     return Ok(());
                 }
                 Err(e) if render::transient(&e) && std::time::Instant::now() < deadline => {
@@ -5453,12 +5562,7 @@ mod worker_tests {
             );
             assert_eq!(frame.time, Ticks::ZERO);
             assert!(viewer.status().layer_failures.is_empty());
-            frame
-                .bytes
-                .chunks_exact(frame.row)
-                .take(frame.height)
-                .flat_map(|row| row[..frame.width * 8].iter().copied())
-                .collect()
+            frame.rgba.to_vec()
         }
 
         let eager =
@@ -5609,13 +5713,18 @@ mod worker_tests {
         }
     }
 
-    /// A service whose engine keeps its translated shaders in a folder, as
-    /// the app's does. An engine rebuilt after a failure reads them back;
-    /// without the folder it translates every built-in shader again, which
-    /// takes longer than a test may wait for a restart (two rebuilds took
-    /// more than 20 s: a pending capture's failure was never seen).
+    /// Restart tests model a previous launch with a warm shader cache.
     fn rebuilding_service(label: &str) -> (tempfile::TempDir, EngineService) {
         let shaders = tempfile::tempdir().unwrap();
+        let cache = pm_glsl::Cache::new(
+            format!("{}; wgpu 30", std::env::consts::OS),
+            Some(shaders.path().join("glsl")),
+        );
+        for def in pm_render::builtin_definitions().definitions {
+            if let Some(glsl) = def.glsl {
+                assert!(cache.prepare_trusted(&glsl.source, glsl.body_line_offset).is_ok());
+            }
+        }
         let gpu = pm_gpu::Gpu::new(label).unwrap();
         let device = metal_device(&gpu);
         let engine =
@@ -6142,7 +6251,7 @@ mod worker_tests {
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         // Not copied again while the same picture is shown.
         let again = v.status().settled_picture.unwrap();
-        assert!(Arc::ptr_eq(&again.bytes, &picture.bytes));
+        assert!(Arc::ptr_eq(&again.rgba, &picture.rgba));
     }
     /// A hidden viewer gives its settled picture up at once (a reader that
     /// took it keeps its own), and at most `SETTLED_PICTURES` viewers keep
@@ -6158,7 +6267,7 @@ mod worker_tests {
         let taken = hidden.status().settled_picture.unwrap();
         hidden.set_shown(false).unwrap();
         assert!(hidden.status().settled_picture.is_none(), "a hidden viewer kept its still");
-        assert!(!taken.bytes.is_empty(), "a reader keeps the still it took");
+        assert!(!taken.rgba.is_empty(), "a reader keeps the still it took");
         let shown: Vec<_> = (0..SETTLED_PICTURES + 2)
             .map(|_| {
                 let v = shapes_viewer(&service, None);

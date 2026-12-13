@@ -8,6 +8,22 @@ fn doc(text: &str) -> Document {
     Document::new(Some(parse(text).unwrap()), 1)
 }
 
+#[test]
+fn interning_preserves_deeply_nested_arrays_and_objects_on_a_worker() {
+    let text = format!("{}42{}", r#"[0,{"nested":"#.repeat(240), "},1]".repeat(240));
+    let document = doc(&text);
+    let mut node = document.root().unwrap();
+    for _ in 0..240 {
+        let NodeKind::Array(items) = node.kind() else { panic!("array") };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind(), &NodeKind::Number(0.));
+        assert_eq!(items[2].kind(), &NodeKind::Number(1.));
+        node = items[1].get("nested").unwrap();
+    }
+    assert_eq!(node.kind(), &NodeKind::Number(42.));
+    assert_eq!(node.rev(), 1);
+}
+
 fn v(text: &str) -> Value {
     parse(text).unwrap()
 }

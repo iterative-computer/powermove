@@ -3,7 +3,8 @@
 //! order (`compositor.ts` `nativeContentQuad`, the `shader` and `extension`
 //! branches).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pm_eval::node;
 use pm_eval::{Content, JsResult, JsValue, Scope};
@@ -13,7 +14,7 @@ use pm_protocol::definitions::{DefinitionKind, LayerRenderer, ParamSpec};
 
 use super::fallback::FallbackRequest;
 use super::translate::{self, Translated, Verdict};
-use super::uniforms::{Control, parse_uniforms};
+use super::uniforms::{Control, UniformDef, parse_uniforms};
 use crate::capability::Feature;
 use crate::effects::program::Call;
 use crate::effects::{Effects, Status};
@@ -279,23 +280,241 @@ fn color_call(v: &JsValue) -> Call {
     f(&crate::effects::plan::hex2rgb(&v.to_js_string()))
 }
 
+#[derive(Clone)]
+struct CachedShaderCode {
+    source: Arc<str>,
+    key: Key,
+    verdict: Verdict,
+    defs: Arc<[UniformDef]>,
+}
+
+const MAX_SHADER_CODE_CACHE: usize = 512;
+
+fn shader_code_cache() -> &'static Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)> {
+    static CACHE: OnceLock<Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((0, HashMap::new())))
+}
+
+#[test]
+fn shader_presence_tracks_replacement_at_the_same_address() {
+    let mut doc = pm_model::Document::new(Some(pm_model::json::parse(r#"{"layers":[]}"#).unwrap()), 1);
+    assert!(!document_has_shader_layers(&doc));
+    let root = pm_model::json::parse(r#"{"layers":[{"type":"shader"}]}"#).unwrap();
+    doc = pm_model::Document::new(Some(root), 1);
+    assert!(document_has_shader_layers(&doc));
+}
+
+fn document_has_shader_layers(document: &pm_model::Document) -> bool {
+    let Some(root) = document.root() else {
+        return false;
+    };
+    let key = document.edition();
+    static CACHE: OnceLock<Mutex<Vec<(u64, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((_, has)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        return *has;
+    }
+    let layers_have_shader = |comp: &Node| {
+        node::array(comp.get("layers")).is_some_and(|layers| {
+            layers
+                .iter()
+                .any(|l| node::is_str(l.get("type"), "shader"))
+        })
+    };
+    let has = layers_have_shader(root)
+        || matches!(
+            root.get("comps").map(Node::kind),
+            Some(pm_model::NodeKind::Object(comps))
+                if comps.iter().any(|(_, c)| layers_have_shader(c))
+        );
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, has));
+    }
+    has
+}
+
+/// Pre-translates all uncached shader-layer programs active at `seconds`
+/// (recursing into active precomps) in parallel across up to
+/// `pm_glsl::compiler::PROCESS_SLOTS - 1` isolated compiler processes, and
+/// returns the active ready `(Key, Translated)` pairs for parallel GPU
+/// program/pipeline compilation.
+pub(crate) fn prewarm_active_shaders(
+    document: &pm_model::Document,
+    composition: &str,
+    seconds: f64,
+) -> Vec<(Key, translate::Translated)> {
+    if !document_has_shader_layers(document) {
+        return Vec::new();
+    }
+    fn collect(
+        document: &pm_model::Document,
+        comp_id: &str,
+        seconds: f64,
+        depth: usize,
+        out: &mut std::collections::HashSet<(String, bool)>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(comp) = pm_eval::Comp::resolve(document, comp_id) else {
+            return;
+        };
+        for layer in comp.layers() {
+            if node::member(Some(layer), "on").and_then(|n| match n.kind() {
+                pm_model::NodeKind::Bool(b) => Some(*b),
+                _ => None,
+            }) == Some(false)
+            {
+                continue;
+            }
+            if pm_eval::evaluator::outside_layer_span(layer, seconds) {
+                continue;
+            }
+            let ty = node::string(node::member(Some(layer), "type")).and_then(JsString::as_str);
+            match ty {
+                Some("shader") => {
+                    let d = node::member(Some(layer), "d");
+                    let code_node = node::member(d, "code");
+                    let truthy = node::truthy(code_node);
+                    let code = node::to_js_string(code_node).to_string_lossy();
+                    out.insert((code, truthy));
+                }
+                Some("precomp") => {
+                    if let Some(child) =
+                        node::string(node::member(node::member(Some(layer), "d"), "compId"))
+                            .and_then(JsString::as_str)
+                    {
+                        let from = node::number(node::member(Some(layer), "from")).unwrap_or(0.0);
+                        collect(document, child, (seconds - from).max(0.0), depth + 1, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut active = std::collections::HashSet::new();
+    collect(document, composition, seconds, 0, &mut active);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let generation = translate::cache_generation();
+    let mut ready = Vec::with_capacity(active.len());
+    let mut missing = Vec::new();
+    {
+        let guard = shader_code_cache().lock().expect("shader code cache");
+        if guard.0 != generation {
+            missing.extend(active);
+        } else {
+            for k in active {
+                if let Some(hit) = guard.1.get(&k) {
+                    if let Verdict::Ready(ref prepared) = hit.verdict {
+                        ready.push((hit.key, prepared.clone()));
+                    }
+                } else {
+                    missing.push(k);
+                }
+            }
+        }
+    }
+    if missing.len() > 1 {
+        let slots = missing
+            .len()
+            .min(pm_glsl::compiler::PROCESS_SLOTS.saturating_sub(1).max(1));
+        let chunk = missing.len().div_ceil(slots);
+        let built: Vec<Vec<(Key, translate::Translated)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (code, parse_defs) in part {
+                            let entry = cached_shader_code(code, *parse_defs);
+                            if let Verdict::Ready(prepared) = entry.verdict {
+                                local.push((entry.key, prepared));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+                .collect()
+        });
+        for chunk in built {
+            ready.extend(chunk);
+        }
+    } else if let Some((code, parse_defs)) = missing.into_iter().next() {
+        let entry = cached_shader_code(&code, parse_defs);
+        if let Verdict::Ready(prepared) = entry.verdict {
+            ready.push((entry.key, prepared));
+        }
+    }
+    ready
+}
+
+fn cached_shader_code(code: &str, parse_defs: bool) -> CachedShaderCode {
+    let generation = translate::cache_generation();
+    let lookup = (code.to_owned(), parse_defs);
+    {
+        let mut guard = shader_code_cache().lock().expect("shader code cache");
+        if guard.0 != generation {
+            guard.0 = generation;
+            guard.1.clear();
+        } else if let Some(hit) = guard.1.get(&lookup) {
+            return hit.clone();
+        }
+    }
+    let (wrapped, line_offset) = super::shader_layer_program(code);
+    let (key, verdict) = translate::verdict(&wrapped, line_offset);
+    let defs: Arc<[UniformDef]> = if parse_defs {
+        parse_uniforms(code).into()
+    } else {
+        Arc::from([])
+    };
+    let entry = CachedShaderCode {
+        source: wrapped.into(),
+        key,
+        verdict,
+        defs,
+    };
+    let mut guard = shader_code_cache().lock().expect("shader code cache");
+    if guard.0 == generation {
+        if guard.1.len() >= MAX_SHADER_CODE_CACHE {
+            guard.1.clear();
+        }
+        guard.1.insert(lookup, entry.clone());
+    }
+    entry
+}
+
 /// Translates a wrapped program and turns its verdict into a plan.
 #[allow(clippy::too_many_arguments)]
-fn program_plan(
+fn program_plan_resolved(
     layer: &Node,
     what: &str,
-    source: String,
-    line_offset: u32,
+    source: Arc<str>,
+    key: Key,
+    verdict: Verdict,
     calls: Vec<(String, Call)>,
     (w, h, tw, th): (f64, f64, u32, u32),
     fallback_runner: bool,
 ) -> Planned {
-    let (key, verdict) = translate::verdict(&source, line_offset);
     let program = match verdict {
         Verdict::Ready(prepared) => ProgramRef::Code {
             key,
             prepared,
-            source: source.into(),
+            source,
         },
         Verdict::Refused(failure) => {
             return Planned::Refused(format!(
@@ -310,7 +529,7 @@ fn program_plan(
             }
             ProgramRef::Fallback(Arc::new(super::fallback::request(
                 js::layer_id(layer),
-                source,
+                source.to_string(),
                 tw,
                 th,
                 &calls,
@@ -332,6 +551,30 @@ fn program_plan(
     }
 }
 
+/// Translates a wrapped program and turns its verdict into a plan.
+#[allow(clippy::too_many_arguments)]
+fn program_plan(
+    layer: &Node,
+    what: &str,
+    source: String,
+    line_offset: u32,
+    calls: Vec<(String, Call)>,
+    sized: (f64, f64, u32, u32),
+    fallback_runner: bool,
+) -> Planned {
+    let (key, verdict) = translate::verdict(&source, line_offset);
+    program_plan_resolved(
+        layer,
+        what,
+        source.into(),
+        key,
+        verdict,
+        calls,
+        sized,
+        fallback_runner,
+    )
+}
+
 /// A shader layer at `time` (comp seconds of its composition).
 pub(crate) fn shader_layer<'d>(
     scope: &mut Scope<'_, 'd>,
@@ -349,14 +592,8 @@ pub(crate) fn shader_layer<'d>(
     // `PM.SHADER_HEADER + '\n' + d.code` (string concatenation, so a missing
     // code is the text "undefined" and fails to compile, as today).
     let code = code_value.to_js_string().to_string_lossy();
-    let (source, line_offset) = super::shader_layer_program(&code);
+    let cached = cached_shader_code(&code, code_value.truthy());
     let mut calls = base_calls(scope, layer, time, sized.2, sized.3);
-    // `uniformDefsFor(codeKey, d.code)`: `PM.parseUniforms(d.code || '')`.
-    let defs = if code_value.truthy() {
-        parse_uniforms(&code)
-    } else {
-        Vec::new()
-    };
     let uniforms = node::member(node::member(Some(layer), "d"), "uniforms");
     for name in node::for_in_keys(uniforms) {
         let got = uniforms
@@ -364,7 +601,7 @@ pub(crate) fn shader_layer<'d>(
             .unwrap_or(node::Got::Undefined);
         let key = name.to_string_lossy();
         let value = scope.channel_p(layer, got.node(), time, &key)?;
-        let def = defs.iter().find(|u| u.name == key);
+        let def = cached.defs.iter().find(|u| u.name == key);
         let call = match def.map(|d| &d.control) {
             Some(Control::Color { .. }) => color_call(&value),
             Some(Control::Toggle { .. }) => Call::I(i32::from(value.truthy())),
@@ -372,11 +609,12 @@ pub(crate) fn shader_layer<'d>(
         };
         calls.push((key, call));
     }
-    Ok(program_plan(
+    Ok(program_plan_resolved(
         layer,
         "shader layer",
-        source,
-        line_offset,
+        cached.source,
+        cached.key,
+        cached.verdict,
         calls,
         sized,
         fallback_runner,

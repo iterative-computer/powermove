@@ -430,6 +430,7 @@ type ResolvedComp<'d> = (Comp<'d>, Arc<LayerIndex>);
 pub struct Evaluator {
     expressions: Option<Arc<dyn ExpressionEngine>>,
     hooks: Arc<dyn EvalHooks>,
+    has_hooks: bool,
     springs: SpringTables,
     compiled: CompiledCache,
     errors: HashMap<ErrorKey, String>,
@@ -499,6 +500,7 @@ impl Evaluator {
         Evaluator {
             expressions: None,
             hooks: Arc::new(NoHooks),
+            has_hooks: false,
             springs: SpringTables::new(),
             compiled: CompiledCache::default(),
             errors: HashMap::new(),
@@ -525,6 +527,7 @@ impl Evaluator {
     /// Uses `hooks`.
     pub fn with_hooks(mut self, hooks: Arc<dyn EvalHooks>) -> Evaluator {
         self.hooks = hooks;
+        self.has_hooks = true;
         self
     }
 
@@ -558,6 +561,10 @@ impl Evaluator {
     /// The interned-id cache counters.
     pub fn cache_stats(&self) -> CacheStats {
         self.stats
+    }
+
+    pub(crate) fn camera_indices(&mut self, cx: &Comp<'_>) -> Option<&[usize]> {
+        self.channel_memo.camera_indices(cx)
     }
 
     /// After an applied patch, proven unaffected layer-local plans validated
@@ -670,13 +677,32 @@ impl Evaluator {
         }
     }
 
+    fn has_owner_error(&self, cx: &Comp<'_>, layer: Option<&Node>) -> bool {
+        if self.error_layers.is_empty() {
+            return false;
+        }
+        let cid = cx.id().as_bytes();
+        let lid_node = layer.and_then(|l| node::string(l.get("id")));
+        let lid_bytes: Option<&[u8]> = lid_node.map(JsString::as_bytes);
+        if self.error_layers.len() <= 8 {
+            return self.error_layers.keys().any(|(c, l)| {
+                c.as_bytes() == cid
+                    && match lid_bytes {
+                        Some(b) => l.as_bytes() == b,
+                        None => l.as_bytes().is_empty(),
+                    }
+            });
+        }
+        self.error_layers
+            .contains_key(&(cx.id().clone(), layer_id_string(layer)))
+    }
+
     pub(crate) fn has_layer_errors(&self, cx: &Comp<'_>, layer: Option<&Node>) -> bool {
-        !self.error_layers.is_empty()
-            && self.error_layers.contains_key(&(cx.id().clone(), layer_id_string(layer)))
+        self.has_owner_error(cx, layer)
     }
 
     pub(crate) fn has_path_errors(&self, cx: &Comp<'_>, layer: &Node) -> bool {
-        if self.error_layers.is_empty() {
+        if !self.has_owner_error(cx, Some(layer)) {
             return false;
         }
         self.error_layers
@@ -685,7 +711,7 @@ impl Evaluator {
     }
 
     pub(crate) fn has_vertex_errors(&self, cx: &Comp<'_>, layer: &Node) -> bool {
-        if self.error_layers.is_empty() {
+        if !self.has_owner_error(cx, Some(layer)) {
             return false;
         }
         self.error_layers
@@ -699,7 +725,7 @@ impl Evaluator {
     }
 
     pub(crate) fn has_channel_error(&self, cx: &Comp<'_>, layer: &Node, key: &str) -> bool {
-        if self.errors.is_empty() {
+        if !self.has_owner_error(cx, Some(layer)) {
             return false;
         }
         self.errors.contains_key(&ErrorKey {
@@ -723,6 +749,19 @@ impl Evaluator {
         if self.error_layers.is_empty() {
             return;
         }
+        if self.error_layers.len() <= 8 {
+            let kb = key.as_bytes();
+            if !self
+                .error_layers
+                .values()
+                .any(|keys| keys.iter().any(|k| k.as_bytes() == kb))
+            {
+                return;
+            }
+            if !self.has_owner_error(cx, layer) {
+                return;
+            }
+        }
         let owner = (cx.id().clone(), layer_id_string(layer));
         if let std::collections::hash_map::Entry::Occupied(mut layer) = self.error_layers.entry(owner)
             && self
@@ -739,6 +778,26 @@ impl Evaluator {
                 layer.remove();
             }
         }
+    }
+
+    fn clear_error_str(&mut self, cx: &Comp<'_>, layer: Option<&Node>, key: &str) {
+        if self.error_layers.is_empty() {
+            return;
+        }
+        if self.error_layers.len() <= 8 {
+            let kb = key.as_bytes();
+            if !self
+                .error_layers
+                .values()
+                .any(|keys| keys.iter().any(|k| k.as_bytes() == kb))
+            {
+                return;
+            }
+            if !self.has_owner_error(cx, layer) {
+                return;
+            }
+        }
+        self.clear_error(cx, layer, &JsString::from(key));
     }
 
     // ── by node ──────────────────────────────────────────────────────────
@@ -902,7 +961,7 @@ impl Evaluator {
             return None;
         }
         let answer = |found: &Found| match found {
-            Found::Zero => Some((JsValue::Null, true)),
+            Found::Nullish | Found::Zero => Some((JsValue::Null, true)),
             Found::Static(v) => Some((v.clone(), true)),
             Found::Track { from, track } => {
                 let tl = time - from;
@@ -998,12 +1057,67 @@ impl Evaluator {
             && let Some(l) = layer
             && let Some((value, clear)) = self.memo_answer(cx, l, key.as_bytes(), time)
         {
-            if clear {
-                self.clear_error(cx, layer, &JsString::from(key));
+            if clear && !self.error_layers.is_empty() {
+                self.clear_error_str(cx, layer, key);
             }
             return Ok(value);
         }
         self.ev(cx, layer, &JsString::from(key), time)
+    }
+
+    /// Fast `value3d` backed by `ChannelMemo`: distinguishes missing/nullish
+    /// (`fallback`) from falsy (`0.0`) without touching `ObjectMap::get`.
+    pub(crate) fn ev_value3d(
+        &mut self,
+        cx: &Comp<'_>,
+        layer: &Node,
+        key: &str,
+        time: f64,
+        fallback: f64,
+    ) -> JsResult<f64> {
+        use crate::channel_memo::Found;
+        if !self.hooks.overrides_channels() && self.channel_memo.is_open() {
+            let answer = |found: &Found| match found {
+                Found::Nullish => Some((fallback, false)),
+                Found::Zero => Some((0.0, false)),
+                Found::Static(v) => {
+                    let n = v.to_number();
+                    Some((if n.is_finite() { n } else { fallback }, true))
+                }
+                Found::Track { from, track } => {
+                    let tl = time - from;
+                    tl.is_finite().then(|| {
+                        let n = track.value(tl).to_number();
+                        (if n.is_finite() { n } else { fallback }, true)
+                    })
+                }
+                Found::Ordinary => None,
+            };
+            let hit = if let Some(found) = self.channel_memo.get(cx, layer, key.as_bytes()) {
+                answer(found)
+            } else {
+                let found = self.find_channel(layer, key.as_bytes());
+                let res = answer(&found);
+                self.channel_memo.insert(cx, layer, key.as_bytes(), found);
+                res
+            };
+            if let Some((v, clear)) = hit {
+                if clear && !self.error_layers.is_empty() {
+                    self.clear_error_str(cx, Some(layer), key);
+                }
+                return Ok(v);
+            }
+        }
+        let p = node::get(layer, b"p");
+        let prop = match p {
+            node::Got::Node(p) => node::get(p, key.as_bytes()),
+            _ => node::Got::Undefined,
+        };
+        if prop.is_nullish() {
+            return Ok(fallback);
+        }
+        let v = self.ev_key(cx, Some(layer), key, time)?.to_number();
+        Ok(if v.is_finite() { v } else { fallback })
     }
 
     /// The channel memo's answer for `layer`'s channel `key` at `time`, and
@@ -1021,7 +1135,7 @@ impl Evaluator {
             return None;
         }
         let answer = |found: &Found| match found {
-            Found::Zero => Some((JsValue::Number(0.0), false)),
+            Found::Nullish | Found::Zero => Some((JsValue::Number(0.0), false)),
             Found::Static(v) => Some((v.clone(), true)),
             Found::Track { from, track } => {
                 let tl = time - from;
@@ -1053,6 +1167,9 @@ impl Evaluator {
             },
             _ => return Found::Ordinary,
         };
+        if prop.is_nullish() {
+            return Found::Nullish;
+        }
         if !prop.truthy() {
             return Found::Zero;
         }
@@ -1182,8 +1299,10 @@ impl Evaluator {
         }) else {
             return Ok(JsValue::Null);
         };
-        if (node::truthy(node::member(Some(p), "legacyVertices"))
-            || node::truthy(node::member(Some(p), "legacyShape")))
+        let is_path = key.as_bytes().ends_with(b".path");
+        if is_path
+            && (node::truthy(node::member(Some(p), "legacyVertices"))
+                || node::truthy(node::member(Some(p), "legacyShape")))
             && let Some(layer) = layer
             && let Some(prefix) = key.as_str().and_then(|s| s.strip_suffix(".path"))
             && let Some(path) = crate::vector::path_by_prefix(layer, prefix)
@@ -1192,8 +1311,16 @@ impl Evaluator {
             let geometry = scope.editable_path(layer, path, time, prefix)?;
             return Ok(JsValue::from(pm_model::schema::Codec::encode(&geometry)));
         }
-        let expr = node::get(p, b"expr");
         let color = interpolates_color(key.as_bytes());
+        if !is_path
+            && !color
+            && let Some(l) = layer
+            && let Some((value, _)) = self.memo_prop_no_error(cx, l, p, time)
+        {
+            self.clear_error(cx, layer, key);
+            return Ok(value);
+        }
+        let expr = node::get(p, b"expr");
         if !expr.truthy() {
             self.clear_error(cx, layer, key);
             let got = Got::Node(p);
@@ -1368,6 +1495,9 @@ impl Evaluator {
     /// `PM.active(L, T)`: whether the layer is on and its time span holds `T`.
     pub fn active(&mut self, cx: &Comp<'_>, layer: Option<&Node>, time: f64) -> JsResult<bool> {
         let base = self.active_base(cx, layer, time, false)?;
+        if !self.has_hooks {
+            return Ok(base);
+        }
         let hooks = self.hooks.clone();
         hooks.active(cx, layer, time, base, self)
     }
@@ -1382,6 +1512,9 @@ impl Evaluator {
         time: f64,
     ) -> JsResult<bool> {
         let base = self.active_base(cx, layer, time, true)?;
+        if !self.has_hooks {
+            return Ok(base);
+        }
         let hooks = self.hooks.clone();
         hooks.active(cx, layer, time, base, self)
     }
@@ -1458,32 +1591,52 @@ impl Evaluator {
     ) -> JsResult<Content> {
         let d = node::get_checked(Some(layer), b"d")?;
         let mut content = Content::new();
-        let mut sources: Vec<(JsString, Got<'_>)> = Vec::new();
-        if let Got::Node(d) = &d
-            && !node::is_nullish(Some(d))
-        {
-            sources = node::entries(d);
-        }
         let ty = node::to_js_string(node::member(Some(layer), "type"));
         let fields = address::content_fields(ty.as_bytes());
         let is_text = ty.as_bytes() == b"text";
         let skip_paths = drawn && ty.as_bytes() == b"shape";
-        for (key, value) in &sources {
-            if skip_paths && key.as_bytes() == b"paths" {
-                continue;
-            }
-            let declared = fields.iter().any(|f| f.as_bytes() == key.as_bytes())
-                || (is_text && address::is_font_axis_key(key.as_bytes()));
-            let resolved = if declared && node::is_property(value.node()) {
-                let path = concat_key("c.", key);
-                self.ev_p(cx, Some(layer), value.node(), time, &path)?
+        if let Got::Node(d) = &d
+            && !node::is_nullish(Some(d))
+        {
+            if let pm_model::NodeKind::Object(map) = d.kind()
+                && !map.keys().any(|k| node::array_index(k.as_bytes()).is_some())
+            {
+                for (key, value) in map.iter() {
+                    if skip_paths && key.as_bytes() == b"paths" {
+                        continue;
+                    }
+                    let declared = fields.iter().any(|f| f.as_bytes() == key.as_bytes())
+                        || (is_text && address::is_font_axis_key(key.as_bytes()));
+                    let resolved = if declared && node::is_property(Some(value)) {
+                        let path = concat_key("c.", key);
+                        self.ev_p(cx, Some(layer), Some(value), time, &path)?
+                    } else {
+                        Got::Node(value).to_js()
+                    };
+                    content.insert(key.clone(), resolved);
+                }
             } else {
-                value.to_js()
-            };
-            content.insert(key.clone(), resolved);
+                let sources = node::entries(d);
+                for (key, value) in &sources {
+                    if skip_paths && key.as_bytes() == b"paths" {
+                        continue;
+                    }
+                    let declared = fields.iter().any(|f| f.as_bytes() == key.as_bytes())
+                        || (is_text && address::is_font_axis_key(key.as_bytes()));
+                    let resolved = if declared && node::is_property(value.node()) {
+                        let path = concat_key("c.", key);
+                        self.ev_p(cx, Some(layer), value.node(), time, &path)?
+                    } else {
+                        value.to_js()
+                    };
+                    content.insert(key.clone(), resolved);
+                }
+            }
         }
-        let hooks = self.hooks.clone();
-        hooks.resolve_content(cx, layer, time, &mut content, self)?;
+        if self.has_hooks {
+            let hooks = self.hooks.clone();
+            hooks.resolve_content(cx, layer, time, &mut content, self)?;
+        }
         Ok(content)
     }
 

@@ -43,9 +43,9 @@ fn focus_group_key(group: Option<&str>) -> u64 {
 /// frame finding all of them held by frames on screen or in flight takes one
 /// past it (the pool comes back as they land); twice it held is a leak.
 const POOL_BOUND: usize = 11;
-/// The most a paused composition-size surface may take: half the frame
-/// cache, so it always holds two.
-pub const PAUSED_FULL_BYTES: u64 = FRAME_CACHE_BYTES / 2;
+/// The most a paused composition-size surface may take: keeps a full 4K
+/// RGBA16F paused surface (63.3 MiB) eligible at 100% scale.
+pub const PAUSED_FULL_BYTES: u64 = 64 * 1024 * 1024;
 /// Projects large enough that a speculative plan or one GPU submission
 /// can keep the viewer waiting well past its next refresh.
 const LARGE_SCENE_LAYERS: usize = 256;
@@ -879,15 +879,28 @@ impl Engine {
             self.renderer.release_idle_media();
         }
         self.renderer.trim(0);
+        if let Some(settler) = &self.settler
+            && !settler.busy()
+        {
+            settler.release();
+        }
         self.budgeted_playback = false;
         // The displayed surfaces are presentation state, not an idle cache.
         // Keep their pixels pinned until a replacement (or project close).
         self.invalidate_cache();
+        self.cache.shrink_to_fit();
         self.disk_next = None;
         self.pool.retain(|surface| Arc::strong_count(surface) > 1);
+        self.pool.shrink_to_fit();
         self.offscreen = None;
+        if let Some(compat) = &self.compat_document {
+            compat.release_idle();
+        }
         self.idle_released = true;
-        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        // Flush deferred wgpu/Metal command-buffer and resource destruction
+        // once the viewer is idle instead of holding them until the next frame.
+        self.gpu.queue.submit([]);
+        self.gpu.wait_idle();
     }
 
     /// Idle upkeep. The worker governed memory at the top of this loop pass
@@ -896,9 +909,13 @@ impl Engine {
     pub fn maintain_memory(&mut self) -> Maintained {
         let mut maintained = Maintained::default();
         // Kept paused decoders go when the app is hidden or in the
-        // background, or under memory pressure; drawing again (playhead
-        // moved, Play) and a project's release end them as well.
-        if self.idle_released && self.renderer.kept_decoders() > 0 && !keep_paused_decoders() {
+        // background, under memory pressure, or after 5 s of total idle
+        // (keeping immediate Play-after-Pause instant while stopping the 1 Hz
+        // wake timer and freeing VideoToolbox pixel-buffer pools once truly idle).
+        if self.idle_released
+            && self.renderer.kept_decoders() > 0
+            && (!keep_paused_decoders() || self.last_frame.elapsed() >= Duration::from_secs(5))
+        {
             self.renderer.release_kept_decoders();
             crate::memory::pressure_relief();
             maintained.released = true;
@@ -974,14 +991,19 @@ impl Engine {
     /// (60 %) and converted (40 %) frames receive it; it is returned at once
     /// on playback or export and two seconds after the drag otherwise.
     fn scrub_extra(&self) -> u64 {
-        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(0);
+        // Default to 64 MiB of temporary decoded/decoder/converted headroom
+        // while actively scrubbing (returned automatically 2 s after the drag
+        // stops and immediately under memory pressure) so 4K video scrubs hit
+        // cached GOP frames instead of re-seeking cold every tick.
+        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(64);
         if mib == 0
+            || self.visible_playback
             || crate::memory::pressure() != crate::memory::Pressure::Normal
             || !self.renderer.scrubbed_within(Duration::from_secs(2))
         {
             return 0;
         }
-        (mib << 20) * crate::memory::budget() / (160 << 20)
+        (mib << 20) * crate::memory::budget() / (224 << 20)
     }
 
     /// Called after transport updates, including turns with no new frame.
@@ -1020,7 +1042,9 @@ impl Engine {
         // playback has lived without it for two seconds so surface counts
         // oscillating 3<->4 never thrash cache trims mid-playback. Reserve
         // one surface of headroom after a burst or a render-grid change.
-        if playback && self.budgeted_playback && share == self.budgeted_grant && request == u64::MAX
+        if ((playback && self.budgeted_playback) || (extra > 0 && self.budgeted_extra > 0))
+            && share == self.budgeted_grant
+            && request == u64::MAX
         {
             if surfaces >= self.budgeted_surfaces {
                 self.surface_budget_peak_at = Instant::now();
@@ -1088,15 +1112,15 @@ impl Engine {
             if let Some(settler) = &self.settler {
                 settler.budget(settling);
             }
-            // PM_FIX_SHARES: the remainder after output frames favours
-            // decoded frames (35 %) over stills (10 %); the parts still sum
-            // to the grant.
-            let shares = knob("PM_FIX_SHARES") == Some(1);
+            // Favour decoded frames (35 %) over stills (10 %) while paused or
+            // scrubbing so 4K/HD video clips stay cached instead of re-seeking
+            // cold on every scrub move. Set `PM_FIX_SHARES=0` to revert.
+            let shares = knob("PM_FIX_SHARES") != Some(0);
             let (frame_part, image_part, decoder_part, vector_part, pool_part, text_part) =
                 if playback {
                     playback_cache_parts(reads_video)
                 } else if shares {
-                    (35, 10, 25, 5, 10, 10)
+                    (30, 8, 22, 8, 22, 10)
                 } else {
                     (15, 20, 25, 5, 10, 10)
                 };
@@ -1108,18 +1132,27 @@ impl Engine {
             } else {
                 0
             };
-            let targets = cache * pool_part / 100;
+            let targets = {
+                let raw = cache * pool_part / 100;
+                if share > 0 && request != 0 && pressure != crate::memory::Pressure::Critical {
+                    raw.max(16 << 20)
+                } else {
+                    raw
+                }
+            };
             self.renderer.set_image_cache_budget(images);
             self.renderer
                 .apply_media_lease(pm_media::decode::service::MediaLease {
-                    frame_cache: (frames + extra * 6 / 10) as usize,
-                    decoders: knob("PM_ABL_DECODERS_MIB")
-                        .map_or((cache * decoder_part / 100) as usize, |m| (m << 20) as usize),
+                    frame_cache: (frames + extra * 55 / 100) as usize,
+                    decoders: knob("PM_ABL_DECODERS_MIB").map_or(
+                        (cache * decoder_part / 100 + extra * 25 / 100) as usize,
+                        |m| (m << 20) as usize,
+                    ),
                 });
             self.renderer.set_converted_frame_budget(
                 knob("PM_ABL_CONVERTED_MIB")
                     .map_or(cache * if playback { 2 } else { 10 } / 100, |m| m << 20)
-                    + extra * 4 / 10,
+                    + extra * 20 / 100,
             );
             if playback {
                 self.renderer.set_playback_target_budget(
@@ -1137,18 +1170,45 @@ impl Engine {
                 pm_render::text::gpu::CACHE_BYTES
             };
             self.renderer.set_text_cache_budget(text_budget);
-            let vectors = cache * vector_part / 100;
+            // Keep at least 16 MiB (playback) / 12 MiB (interactive scrub) for
+            // vector rasters when not under critical pressure so 4K shapes
+            // never thrash CPU re-rasterization on every frame.
+            let vector_floor = if share == 0
+                || request == 0
+                || pressure == crate::memory::Pressure::Critical
+            {
+                0
+            } else if playback {
+                16 << 20
+            } else {
+                12 << 20
+            };
+            let vectors = (cache * vector_part / 100).max(vector_floor);
             self.renderer.set_vector_cache_budget(vectors, 512);
             if playback {
                 self.renderer.trim_playback_aux(cache / 25);
+            } else if request == u64::MAX && pressure != crate::memory::Pressure::Critical {
+                self.renderer.trim_interactive(targets, vectors, cache / 25);
             } else {
-                self.renderer.trim(vectors);
+                // Explicit rebalance / pressure trim: bound pool + vector to
+                // `targets + vectors`.
+                self.renderer.trim(targets + vectors);
             }
             if request != u64::MAX {
-                // The kept frames go; a settled picture handed over and
-                // about to be shown is not drawn a second time for a trim.
-                self.cache.clear();
-                self.pool.retain(|s| Arc::strong_count(s) > 1);
+                if request == 0 || pressure == crate::memory::Pressure::Critical {
+                    // Explicit zero-trim or critical pressure: release every
+                    // kept output frame (visible `showing` surfaces stay pinned).
+                    self.cache.clear();
+                    self.pool.retain(|s| Arc::strong_count(s) > 1);
+                } else {
+                    // Routine lease rebalance: trim oldest cached frames only
+                    // down to half the new grant so warm scrub frames survive.
+                    let target_surfaces = request / 2;
+                    while self.surface_bytes() > target_surfaces && self.cache.pop_front().is_some()
+                    {
+                        self.pool.retain(|s| Arc::strong_count(s) > 1);
+                    }
+                }
             }
             if request != u64::MAX || crate::memory::pressure() == crate::memory::Pressure::Critical
             {
@@ -1343,6 +1403,7 @@ impl Engine {
             decoders: 32 << 20,
         });
         renderer.set_draw_reuse(true);
+        renderer.set_collect_quads(false);
         // A/B diagnostics: `PM_VECTOR_BATCHING=0` resolves every vector scene
         // on its own (`Renderer::set_vector_batching`).
         if std::env::var_os("PM_VECTOR_BATCHING").is_some_and(|v| v == "0") {

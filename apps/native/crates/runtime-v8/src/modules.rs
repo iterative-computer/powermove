@@ -138,6 +138,11 @@ pub(crate) fn link(
     let Some(entry) = graph["entry"].as_str() else {
         return super::vm::throw(s, "Module graph entry required");
     };
+    let ctx_id = a.data().number_value(s).filter(|v| *v > 0.0).map(|v| v as u64);
+    let qualify = |url: &str| match ctx_id {
+        Some(id) => format!("ctx{id}:{url}"),
+        None => url.to_owned(),
+    };
     if s.get_slot::<Registry>().is_none() {
         s.set_slot(Registry::default());
     }
@@ -145,7 +150,7 @@ pub(crate) fn link(
         let registry = s.get_slot_mut::<Registry>().unwrap();
         for (url, code) in graph["sources"].as_object().into_iter().flatten() {
             if let Some(code) = code.as_str() {
-                registry.sources.insert(url.clone(), code.to_owned());
+                registry.sources.insert(qualify(url), code.to_owned());
             }
         }
         for (url, edges) in graph["edges"].as_object().into_iter().flatten() {
@@ -153,12 +158,17 @@ pub(crate) fn link(
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|(spec, target)| Some((spec.clone(), target.as_str()?.to_owned())));
-            registry.edges.entry(url.clone()).or_default().extend(edges);
+                .filter_map(|(spec, target)| Some((spec.clone(), qualify(target.as_str()?))));
+            registry
+                .edges
+                .entry(qualify(url))
+                .or_default()
+                .extend(edges);
         }
     }
+    let qualified_entry = qualify(entry);
     // A failed compile or link has already left its exception pending in `s`.
-    let Some(module) = compile(s, entry) else {
+    let Some(module) = compile(s, &qualified_entry) else {
         return;
     };
     if module.instantiate_module(s, resolve).is_none() {
@@ -178,4 +188,17 @@ pub(crate) fn install(isolate: &mut v8::Isolate) {
 
 pub(crate) fn clear(isolate: &mut v8::Isolate) {
     isolate.remove_slot::<Registry>();
+}
+
+pub(crate) fn clear_context(isolate: &mut v8::Isolate, ctx_id: u64) {
+    let prefix = format!("ctx{ctx_id}:");
+    if let Some(registry) = isolate.get_slot_mut::<Registry>() {
+        registry.sources.retain(|url, _| !url.starts_with(&prefix));
+        registry.edges.retain(|url, _| !url.starts_with(&prefix));
+        registry.modules.retain(|url, _| !url.starts_with(&prefix));
+        registry.urls.retain(|_, list| {
+            list.retain(|url| !url.starts_with(&prefix));
+            !list.is_empty()
+        });
+    }
 }

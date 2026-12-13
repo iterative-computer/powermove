@@ -358,6 +358,11 @@ impl Stage {
             self.view.update(&mut self.vcx, |v, cx| v.publish(p, cx));
         }
         self.vcx.run_until_parked();
+        // A mode change requests its outline on a separate channel. A normal
+        // publication can finish before the new rows reach the surface.
+        if !self.surface.read_with(&self.vcx, |s, _| s.outline_settled()) {
+            self.settle_outline(cx);
+        }
         let errors = self.rig.runtime.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
         self.surface.update(&mut self.vcx, |_, cx| cx.notify());
@@ -1329,7 +1334,7 @@ fn graph_view_drags_a_key_in_value_and_undo_restores_it(cx: &mut TestAppContext)
         );
     let value = |s: &Stage, id: &str| {
         s.surface.read_with(&s.vcx, |t, _| {
-            t.model().index.key(id).unwrap().2.value.as_f64().unwrap()
+            t.model().index.key(id).unwrap().2.value.to_value().as_f64().unwrap()
         })
     };
     let before = value(&s, &ids[0]);
@@ -1571,6 +1576,7 @@ fn a_dragged_graph_key_stays_under_the_pointer_and_lands_where_released(cx: &mut
             .unwrap()
             .2
             .value
+            .to_value()
             .as_f64()
             .unwrap()
     });
@@ -1583,6 +1589,7 @@ fn a_dragged_graph_key_stays_under_the_pointer_and_lands_where_released(cx: &mut
             .unwrap()
             .2
             .value
+            .to_value()
             .as_f64()
             .unwrap()
     });
@@ -1615,7 +1622,7 @@ fn a_speed_graph_drag_changes_speed_not_value(cx: &mut TestAppContext) {
         .iter()
         .map(|id| {
             s.surface.read_with(&s.vcx, |t, _| {
-                t.model().index.key(id).unwrap().2.value.as_f64().unwrap()
+                t.model().index.key(id).unwrap().2.value.to_value().as_f64().unwrap()
             })
         })
         .collect();
@@ -1731,6 +1738,7 @@ fn the_wheel_over_the_graph_pans_its_values(cx: &mut TestAppContext) {
             .unwrap()
             .2
             .value
+            .to_value()
             .as_f64()
             .unwrap()
     });
@@ -1764,6 +1772,7 @@ fn shift_keeps_a_graph_key_drag_on_its_main_axis(cx: &mut TestAppContext) {
             .unwrap()
             .2
             .value
+            .to_value()
             .as_f64()
             .unwrap()
     });
@@ -1908,6 +1917,7 @@ fn a_timeline_value_readout_scrubs_as_one_undo_step(cx: &mut TestAppContext) {
                 .channel("l0", "opacity")
                 .unwrap()
                 .value
+                .to_value()
                 .as_f64()
                 .unwrap()
         })
@@ -4361,6 +4371,7 @@ fn joined_position_value_columns_scrub_one_axis_and_undo(cx: &mut TestAppContext
                         .channel("l0", p)
                         .unwrap()
                         .value
+                        .to_value()
                         .as_f64()
                         .unwrap()
                 })
@@ -4471,6 +4482,7 @@ fn scale_axis_columns_follow_the_linked_ratio_and_undo(cx: &mut TestAppContext) 
                     .channel("l0", path)
                     .unwrap()
                     .value
+                    .to_value()
                     .as_f64()
                     .unwrap()
             })

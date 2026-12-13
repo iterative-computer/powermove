@@ -1206,7 +1206,7 @@ impl TimelineModel {
         }
         let mut commands = Vec::new();
         for l in &self.index.layers {
-            for c in &l.channels {
+            for c in l.channels() {
                 if !c.keys.iter().any(|k| selected.contains_key(&k.id)) {
                     continue;
                 }
@@ -1225,7 +1225,7 @@ impl TimelineModel {
                     .map(|k| {
                         let mut spec = KeyframeSpec::new(
                             k.time + selected.get(&k.id).copied().unwrap_or(0.) * total,
-                            k.value.clone(),
+                            k.value.to_value(),
                         );
                         spec.id = Some(k.id.clone());
                         spec.temporal = Some(k.stored.to_value());
@@ -1481,7 +1481,7 @@ impl TimelineModel {
                                 .index
                                 .layer(id)
                                 .unwrap()
-                                .channels
+                                .channels()
                                 .iter()
                                 .any(|c| !c.keys.is_empty())
                     })

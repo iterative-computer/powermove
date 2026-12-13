@@ -349,8 +349,7 @@ pub(crate) fn seed(
 
 const MAX_RETAINED_BYTES: u64 = 64 * 1024 * 1024;
 /// Transient retained budget while an export is actively running (released on
-/// `Renderer::end_export_reuse`), large enough for a 4K Float16 prefix + static
-/// group targets.
+/// `Renderer::end_export_reuse`).
 const EXPORT_MAX_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
 
 struct GroupTarget {

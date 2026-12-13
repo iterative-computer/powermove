@@ -82,16 +82,33 @@ struct PreparedScene {
     quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
     live_guided: bool,
+    instant_export: bool,
     orthographic: bool,
     reset: bool,
     width: u32,
     height: u32,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    scene_bound: f32,
     outputs: Vec<(String, u32, bool)>,
     key: Vec<u8>,
     resource_start: usize,
     adaptive: crate::environment::AdaptiveSampling,
     layers: Vec<String>,
     failures: Vec<pm_render::LayerFailure>,
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[derive(Clone, Debug)]
+struct InstantExportState {
+    composition: String,
+    revision: u64,
+    ticks: i64,
+    width: u32,
+    height: u32,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    geometry_uploads: u64,
 }
 
 /// The compositor's Fast path, attached on the shared worker device.
@@ -132,6 +149,8 @@ pub struct StudioService {
     // Retain the uploaded images, rather than another flattened copy.
     // Sources can reuse these bytes without a second decoded-image cache.
     uploaded_maps: Option<crate::extract::TextureMaps>,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    last_instant_export: Option<InstantExportState>,
 }
 
 impl StudioService {
@@ -288,15 +307,25 @@ impl StudioService {
         validate(&input, &extracted)?;
         let compile_ms = compile_start.elapsed().as_secs_f64()*1000.;
         let upload_start = std::time::Instant::now();
-        // The MetalFX denoised scaler biases low-albedo, procedurally colored
-        // ground dark at Live's half resolution, even with matching guides.
-        // Orthographic reference views also retain full pixel coverage and four
-        // stratified samples: half-size single rays leave metallic bevels speckled.
-        // Our linear temporal/edge-aware filter preserves its exposure. Use
-        // that existing GPU path for these scenes; product sets keep MetalFX.
-        let live_guided = input.view.orthographic_span.is_some() || extracted.prepared.materials.iter().any(|m| {
-            m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0
-        });
+        // Orthographic reference views retain full pixel coverage and four
+        // stratified samples; low-albedo procedurally colored terrain keeps
+        // linear guided filtering in half-res Live so exposure stays within 5%.
+        let live_guided = input.view.orthographic_span.is_some()
+            || extracted
+                .prepared
+                .materials
+                .iter()
+                .any(|m| m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0);
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        let mut instant_export = matches!(tier, Tier::Final { .. })
+            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides)
+            && input.view.orthographic_span.is_none()
+            && request.width >= 128
+            && request.height >= 72
+            && std::env::var_os("STUDIO_NO_METALFX").is_none()
+            && std::env::var_os("STUDIO_FORCE_OIDN").is_none();
+        #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
+        let instant_export = false;
         // Camera/instance motion retains immutable geometry. On a new identity,
         // compare all geometry bytes once, preserving reuse even for a caller
         // that replaces an Arc with byte-identical data. Dynamic resources are
@@ -334,14 +363,28 @@ impl StudioService {
             .is_none_or(|(r, k)| r != &request || *k != key)
             || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
             || !matches!(tier, Tier::QualityRefine { .. });
-        let (width, height) = match tier {
+        let (mut width, mut height) = match tier {
             Tier::QualityLive if input.view.orthographic_span.is_none() => (request.width.div_ceil(2), request.height.div_ceil(2)),
+            Tier::Final { .. } if instant_export && request.width > 960 => {
+                if quality.is_some_and(|q| q.fast_denoise) {
+                    (request.width.div_ceil(2), request.height.div_ceil(2))
+                } else {
+                    ((request.width * 2).div_ceil(3), (request.height * 2).div_ceil(3))
+                }
+            }
             _ => (request.width, request.height),
         };
         if self.renderer.is_some() {
             self.renderer.as_mut().unwrap().resize(width, height)?;
         } else {
             self.ensure_renderer(width, height)?;
+        }
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if instant_export && !self.renderer.as_ref().unwrap().metalfx_enabled {
+            instant_export = false;
+            width = request.width;
+            height = request.height;
+            self.renderer.as_mut().unwrap().resize(width, height)?;
         }
         let r = self.renderer.as_mut().unwrap();
         let limit = u64::from(r.device().limits().max_storage_buffer_binding_size);
@@ -406,6 +449,15 @@ impl StudioService {
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_PREPARE_TIMING ticks={} geometry_ms={geometry_ms:.3} scene_compile_ms={compile_ms:.3} resource_upload_ms={:.3} texture_upload_ms={:.3} positions={} triangles={} geometry_changed={geometry_changed} textures_changed={textures_changed}", request.ticks, upload_start.elapsed().as_secs_f64()*1000., texture_start.elapsed().as_secs_f64()*1000., extracted.prepared.positions.len(), extracted.prepared.tris.len());
         }
+        let c = input.scene.camera;
+        let (f_cam, _, _) = input
+            .view
+            .basis
+            .map_or_else(|| c.basis(), |b| (b[0], b[1], b[2]));
+        let scene_bound = (extracted.bounds.1 - extracted.bounds.0)
+            .length()
+            .max(0.001)
+            * 0.5;
         if reset {
             r.set_camera(&input.scene);
             // Ordinary native layers leave uncovered/alpha-tested samples for
@@ -414,7 +466,6 @@ impl StudioService {
                 input.view.backdrop_opaque.unwrap_or(input.scene.shadow_catcher)
                     .then(||input.scene.backdrop.to_array()),
             );
-            let c = input.scene.camera;
             let (f, right, up) = input
                 .view
                 .basis
@@ -428,10 +479,7 @@ impl StudioService {
                 .orthographic_span
                 .unwrap_or_else(|| (c.fov.to_radians() * 0.5).tan());
             let center = (extracted.bounds.0 + extracted.bounds.1) * 0.5;
-            let bound = (extracted.bounds.1 - extracted.bounds.0)
-                .length()
-                .max(0.001)
-                * 0.5;
+            let bound = scene_bound;
             let ground = input.view.ground.unwrap_or(input.scene.environment.1);
             r.set_view(
                 [
@@ -452,7 +500,11 @@ impl StudioService {
             }
         }
         Ok(PreparedScene {
-            quality, denoise, live_guided, reset, width, height, outputs, key, resource_start,
+            quality, denoise, live_guided, instant_export, reset, width, height,
+            cam_pos: c.position.to_array(),
+            cam_fwd: f_cam.to_array(),
+            scene_bound,
+            outputs, key, resource_start,
             orthographic: input.view.orthographic_span.is_some(),
             adaptive: input.scene.world.adaptive, layers: extracted.layers,
             failures,
@@ -488,8 +540,156 @@ impl StudioService {
             rendered.failures = source.layer_failures(&request)?;
             return Ok(rendered);
         }
-        let PreparedScene { quality, denoise, live_guided, orthographic, reset, width, height, outputs, key, resource_start, adaptive, failures, .. } =
-            self.prepare_scene(source, request.clone(), tier)?;
+        let PreparedScene {
+            quality,
+            denoise,
+            live_guided,
+            instant_export,
+            orthographic,
+            reset,
+            mut width,
+            mut height,
+            cam_pos,
+            cam_fwd,
+            scene_bound,
+            outputs,
+            key,
+            resource_start,
+            adaptive,
+            failures,
+            ..
+        } = self.prepare_scene(source, request.clone(), tier)?;
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if instant_export {
+            let consecutive = self.last_instant_export.as_ref().is_some_and(|prev| {
+                let dt = request.ticks - prev.ticks;
+                let pos_d2 = (0..3)
+                    .map(|i| (cam_pos[i] - prev.cam_pos[i]).powi(2))
+                    .sum::<f32>();
+                let fwd_dot = (0..3)
+                    .map(|i| cam_fwd[i] * prev.cam_fwd[i])
+                    .sum::<f32>();
+                let max_step = (scene_bound * 0.5 + 0.5).powi(2);
+                prev.composition == request.composition
+                    && prev.revision == request.revision
+                    && prev.width == request.width
+                    && prev.height == request.height
+                    && prev.geometry_uploads == self.geometry_uploads
+                    && dt > 0
+                    && dt <= 10_000_000
+                    && fwd_dot > 0.7
+                    && pos_d2 < max_step
+            });
+            let q = quality.unwrap();
+            let bounces = q.max_bounces.min(8);
+            let salt = match tier {
+                Tier::Final { salt, .. } => salt,
+                _ => 0,
+            };
+            let reset_history = !consecutive;
+            let (instant_spp, warmup_passes) = if consecutive {
+                (1u32, 1u32)
+            } else if q.fast_denoise {
+                (1u32, 2u32)
+            } else if q.max_samples <= 64 {
+                (1u32, 3u32)
+            } else {
+                (2u32, 4u32)
+            };
+            let r = self.renderer.as_mut().unwrap();
+            r.live = false;
+            r.sampling_policy = q.sampling;
+            r.caustics_enabled = q.caustics;
+            r.set_precomputed_caustics(q.caustics);
+            r.set_time_seed(salt);
+            timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
+            let mut layers = Vec::with_capacity(outputs.len());
+            let mut metalfx_ok = true;
+            for (index, (layer, mask, include_void)) in outputs.iter().enumerate() {
+                r.set_output_mask(Some(*mask), *include_void);
+                match r.render_instant_metalfx_texture(
+                    request.width,
+                    request.height,
+                    instant_spp,
+                    bounces,
+                    warmup_passes,
+                    reset_history,
+                    index > 0,
+                    flip_y,
+                ) {
+                    Ok((source_tex, _)) => {
+                        let texture = r.device().create_texture(&wgpu::TextureDescriptor {
+                            label: Some("Studio instant MetalFX export layer"),
+                            size: source_tex.size(),
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: source_tex.format(),
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST
+                                | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        });
+                        let mut encoder = r.device().create_command_encoder(&Default::default());
+                        encoder.copy_texture_to_texture(
+                            source_tex.as_image_copy(),
+                            texture.as_image_copy(),
+                            source_tex.size(),
+                        );
+                        r.queue().submit([encoder.finish()]);
+                        layers.push(LayerTexture {
+                            layer: layer.clone(),
+                            texture,
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Studio instant MetalFX export unavailable; falling back to portable denoiser: {error}"
+                        );
+                        metalfx_ok = false;
+                        break;
+                    }
+                }
+            }
+            if metalfx_ok {
+                timings.pipeline = r.timings;
+                timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
+                let samples_done = r.samples;
+                let adapter = r.adapter.clone();
+                let hardware_rt = r.uses_hardware_rt();
+                self.resource_start = resource_start;
+                self.previous = Some((request.clone(), key));
+                self.previous_tier = Some(tier);
+                self.last_instant_export = Some(InstantExportState {
+                    composition: request.composition.clone(),
+                    revision: request.revision,
+                    ticks: request.ticks,
+                    width: request.width,
+                    height: request.height,
+                    cam_pos,
+                    cam_fwd,
+                    geometry_uploads: self.geometry_uploads,
+                });
+                return Ok(RenderedScene {
+                    request,
+                    layers,
+                    samples: samples_done,
+                    adapter,
+                    hardware_rt,
+                    timings,
+                    failures,
+                });
+            }
+            // MetalFX runtime failure fallback: restore full output size for classic path.
+            self.last_instant_export = None;
+            width = request.width;
+            height = request.height;
+            self.renderer.as_mut().unwrap().resize(width, height)?;
+        } else {
+            self.last_instant_export = None;
+        }
+        #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
+        let _ = (instant_export, cam_pos, cam_fwd, scene_bound);
         let r = self.renderer.as_mut().unwrap();
         r.live = tier == Tier::QualityLive;
         r.sampling_policy=quality.map_or(Default::default(),|q|q.sampling);

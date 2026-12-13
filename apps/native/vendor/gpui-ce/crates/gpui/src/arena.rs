@@ -154,6 +154,10 @@ impl Arena {
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
+        if self.chunks.len() > 2 {
+            self.chunks.truncate(2);
+            self.chunks.shrink_to_fit();
+        }
         self.current_chunk_index = 0;
     }
 

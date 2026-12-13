@@ -31,6 +31,15 @@ impl AsyncApp {
             .upgrade()
             .expect("app was released before async operation completed")
     }
+
+    /// Returns true if the underlying `AppCell` is currently borrowed on this
+    /// thread (for example, when a synchronous platform callback fires inside
+    /// an active `App::update` or window draw).
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.app
+            .upgrade()
+            .is_some_and(|app| app.try_borrow_mut().is_err())
+    }
 }
 
 impl AppContext for AsyncApp {

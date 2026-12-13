@@ -123,11 +123,13 @@ fn dyadic_420_conversion_matches_the_area_average() {
                             );
                             let mut encoder =
                                 gpu.device.create_command_encoder(&Default::default());
+                            let mut uniforms = crate::exec::UniformPool::default();
                             dispatch_source(
                                 &gpu.device,
                                 &gpu.queue,
                                 &pipelines,
                                 &mut encoder,
+                                &mut uniforms,
                                 &out,
                                 &y,
                                 Some(chroma),
@@ -343,6 +345,7 @@ fn preview_video_conversion_does_not_replace_the_exact_source() {
         (target, pixels)
     };
     let (exact, pixels) = convert(&mut media, false);
+    assert_eq!(exact.format(), wgpu::TextureFormat::Rgba16Float);
     let (preview, _) = convert(&mut media, true);
     assert_eq!(
         (preview.width(), preview.height()),
@@ -589,11 +592,13 @@ fn source_read(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("source storage test"),
         });
+    let mut uniforms = crate::exec::UniformPool::default();
     let target = convert_format(
         &gpu.device,
         &gpu.queue,
         pipelines,
         &mut encoder,
+        &mut uniforms,
         &normalized,
         color,
         working,
@@ -979,11 +984,13 @@ fn chroma_follows_its_siting_with_section_9_filters_at_every_storage_depth() {
     };
     let converted = |format| {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut uniforms = crate::exec::UniformPool::default();
         let target = convert_format(
             &gpu.device,
             &gpu.queue,
             &pipelines,
             &mut encoder,
+            &mut uniforms,
             &normalized,
             &color,
             WorkingEncoding::Standard,
@@ -1189,12 +1196,14 @@ fn packed_still_fusion_matches_separate_normalization_byte_for_byte() {
                 let direct = Normalized::Rgb {
                     rgba: raw.texture.clone(),
                 };
+                let mut uniforms = crate::exec::UniformPool::default();
                 let mut convert = |input: &Normalized, packed| {
                     convert_format(
                         &gpu.device,
                         &gpu.queue,
                         &pipelines,
                         &mut encoder,
+                        &mut uniforms,
                         input,
                         &color,
                         working,
@@ -1681,12 +1690,14 @@ fn fused_progressive_yuv_matches_two_pass_conversion() {
                 ((13, 9), Precision::Unorm8),
                 ((11, 7), Precision::Float32),
             ] {
+                let mut uniforms = crate::exec::UniformPool::default();
                 let mut convert = |planes| {
                     convert_format_scaled(
                         &gpu.device,
                         &gpu.queue,
                         &pipelines,
                         &mut encoder,
+                        &mut uniforms,
                         planes,
                         &color,
                         WorkingEncoding::Standard,

@@ -176,6 +176,10 @@ pub fn identify(account_id: &str) {
 
 pub fn set_active(active: bool) {
     ACTIVE.store(active, Relaxed);
+    crate::main_thread::set_active(active);
+    if active {
+        send(Msg::Wake);
+    }
 }
 
 pub fn store_installed(id: &str, fresh: bool) {
@@ -338,11 +342,26 @@ impl Worker {
         self.state.sessions.iter_mut().rev().find(|s| s.pid == pid)
     }
 
+    fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = self.last_summary + SUMMARY_EVERY;
+        if self.folding.is_some() {
+            wait = wait.min(now + FOLD);
+        }
+        if ACTIVE.load(Relaxed) {
+            wait = wait.min(self.last_sample + SAMPLE_EVERY);
+        }
+        if !self.pending.is_empty() && self.may_send() {
+            wait = wait.min(self.next_send);
+        }
+        wait.saturating_duration_since(now).max(Duration::from_millis(50))
+    }
+
     fn run(mut self, rx: Receiver<Msg>) {
         self.begin();
         loop {
             self.follow_consent();
-            match rx.recv_timeout(TICK) {
+            match rx.recv_timeout(self.next_wait()) {
                 Ok(msg) => self.handle(msg),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -921,8 +940,8 @@ fn watch_hangs() {
     let mut last = Instant::now();
     let mut began: Option<u64> = None;
     loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let held = last.elapsed() > Duration::from_millis(1500);
+        let resumed = crate::main_thread::wait_while_active(Duration::from_millis(500));
+        let held = resumed || last.elapsed() > Duration::from_millis(1500);
         last = Instant::now();
         let late = crate::main_thread::since_beat_ms();
         match began {

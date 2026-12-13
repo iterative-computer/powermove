@@ -103,6 +103,50 @@ pub trait SyncHandler {
     /// on that owner here. Refusal must be explicit; no dropped acknowledgements.
     fn remote_dom(&self, payload: Value) -> Result<()>;
 }
+/// Shared immutable font bytes (either owned or zero-copy read-only mmap).
+#[derive(Clone)]
+pub struct SharedBytes(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl SharedBytes {
+    pub fn from_shared(shared: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
+        Self(shared)
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl From<Vec<u8>> for SharedBytes {
+    fn from(v: Vec<u8>) -> Self {
+        Self(std::sync::Arc::new(v))
+    }
+}
+impl From<std::sync::Arc<[u8]>> for SharedBytes {
+    fn from(v: std::sync::Arc<[u8]>) -> Self {
+        Self(std::sync::Arc::new(v))
+    }
+}
+impl std::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedBytes({} bytes)", self.as_slice().len())
+    }
+}
+impl PartialEq for SharedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// A face the page lays text out with: the engine's own face for what the
 /// project's text asks for, under the family name the page's CSS uses.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +155,7 @@ pub struct PageFace {
     pub weight: u16,
     pub italic: bool,
     /// One whole sfnt face.
-    pub bytes: std::sync::Arc<[u8]>,
+    pub bytes: SharedBytes,
 }
 impl PageFace {
     /// The face's name in the page's `font` route.

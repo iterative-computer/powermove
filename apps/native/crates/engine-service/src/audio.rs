@@ -145,7 +145,7 @@ impl Drop for SimDevice {
 }
 
 /// Decoded audio kept per viewer.
-const SOURCE_BUDGET: usize = 24 * 1024 * 1024;
+const SOURCE_BUDGET: usize = 16 * 1024 * 1024;
 const DECODE_WORKERS: usize = 2;
 
 // The audio control thread is ordinary-priority. Keep these clock reads and
@@ -530,6 +530,9 @@ impl Control {
             pending.store(share, std::sync::atomic::Ordering::Release);
         });
         let mut had_playback = false;
+        let mut idle_since: Option<Instant> = None;
+        let mut idle_trimmed = false;
+        const DEVICE_IDLE_PAUSE: Duration = Duration::from_secs(2);
         loop {
             let share = requested.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
             if share != u64::MAX || (!had_playback && self.playback.is_some()) {
@@ -548,7 +551,43 @@ impl Control {
                 ),
                 ..Default::default()
             });
-            let timeout = self.wait().min(Duration::from_millis(250));
+            // Pause the CoreAudio HAL stream after 2 s of paused silence so it
+            // stops firing 750 Hz real-time callbacks while the editor is idle.
+            let audio_idle = self.playback.is_some()
+                && !self.running()
+                && !self.levels_running
+                && self.skim.next_due().is_none()
+                && self.pending_commands.is_empty()
+                && !self.dirty
+                && self.watch_until.is_none_or(|w| Instant::now() >= w);
+            let idle_pause_wait = if audio_idle {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed >= DEVICE_IDLE_PAUSE {
+                    if let Some(playback) = &self.playback {
+                        playback.pause_device();
+                        if !idle_trimmed {
+                            playback.release_idle_cache();
+                            crate::memory::pressure_relief();
+                            idle_trimmed = true;
+                        }
+                    }
+                    None
+                } else {
+                    Some(DEVICE_IDLE_PAUSE - elapsed)
+                }
+            } else {
+                idle_since = None;
+                idle_trimmed = false;
+                None
+            };
+            let max_idle = if self.playback.is_some() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
+            let timeout = self.wait().min(max_idle);
+            let timeout = idle_pause_wait.map_or(timeout, |w| timeout.min(w));
             let first = match self.rx.recv_timeout(timeout) {
                 Ok(ctl) => Some(ctl),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -642,9 +681,9 @@ impl Control {
                     due.saturating_duration_since(Instant::now())
                 })
             }
-            // Paused preparation and device health continue changing
-            // without controls or levels; keep diagnostics current too.
-            _ if feeding => LEVELS_INTERVAL,
+            // Paused and settled: wake calmly for diagnostics instead of
+            // polling at 30 Hz forever while nothing is playing.
+            _ if feeding => Duration::from_secs(2),
             _ => Duration::from_secs(3600),
         };
         // Levels while the device plays (or is about to).

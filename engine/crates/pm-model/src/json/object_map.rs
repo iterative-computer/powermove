@@ -14,9 +14,121 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::JsString;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct KeySchema {
     keys: Vec<JsString>,
+    /// Precomputed 32-bit key hashes (same length as `keys`) when `1 <= keys.len() <= MAX_SCHEMA_KEYS`.
+    hashes: Box<[u32]>,
+    /// Power-of-two open-addressing table (`0xFF` = empty) mapping key hash -> index in `keys`.
+    /// At most 64 bytes (one cache line) for all interned schemas (`len <= MAX_SCHEMA_KEYS`).
+    slots: Box<[u8]>,
+}
+
+impl PartialEq for KeySchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+}
+
+/// Fast 32-bit hash for short JSON property names (unrolled for `len <= 8`).
+#[inline]
+fn key_hash_32(bytes: &[u8]) -> u32 {
+    let len = bytes.len();
+    let v: u64 = if len <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..len].copy_from_slice(bytes);
+        u64::from_le_bytes(buf) ^ ((len as u64) << 56)
+    } else {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (len as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            h = (h ^ u64::from_le_bytes(buf)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        h
+    };
+    let mixed = v.wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((mixed >> 32) ^ mixed) as u32
+}
+
+impl KeySchema {
+    fn new(keys: Vec<JsString>) -> Self {
+        let len = keys.len();
+        if len == 0 || len > MAX_SCHEMA_KEYS {
+            return Self {
+                keys,
+                hashes: Box::new([]),
+                slots: Box::new([]),
+            };
+        }
+        let mut hashes = Vec::with_capacity(len);
+        let table_len = (len * 2).next_power_of_two().max(4);
+        let mask = table_len - 1;
+        let mut slots = vec![0xFFu8; table_len];
+        for (i, k) in keys.iter().enumerate() {
+            let h = key_hash_32(k.as_bytes());
+            hashes.push(h);
+            let mut slot = (h as usize) & mask;
+            while slots[slot] != 0xFF {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = i as u8;
+        }
+        Self {
+            keys,
+            hashes: hashes.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn clear_index(&mut self) {
+        if !self.slots.is_empty() {
+            self.hashes = Box::new([]);
+            self.slots = Box::new([]);
+        }
+    }
+
+    #[inline]
+    fn lookup_bytes(&self, key: &[u8]) -> Option<usize> {
+        let keys = self.keys.as_slice();
+        if keys.is_empty() {
+            return None;
+        }
+        let slots = self.slots.as_ref();
+        if !slots.is_empty() {
+            let h = key_hash_32(key);
+            let mask = slots.len() - 1;
+            let mut slot = (h as usize) & mask;
+            let hashes = self.hashes.as_ref();
+            loop {
+                let idx = slots[slot];
+                if idx == 0xFF {
+                    return None;
+                }
+                let i = idx as usize;
+                if hashes[i] == h && keys[i].as_bytes() == key {
+                    return Some(i);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        let first = key.first().copied();
+        keys.binary_search_by(|k| {
+            let kb = k.as_bytes();
+            match kb.first().copied().cmp(&first) {
+                core::cmp::Ordering::Equal => kb.cmp(key),
+                ord => ord,
+            }
+        })
+        .ok()
+    }
 }
 
 const MAX_SCHEMAS: usize = 1024;
@@ -40,9 +152,7 @@ impl SchemaInterner {
                 return schema;
             }
         }
-        let schema = Arc::new(KeySchema {
-            keys: keys.cloned().collect(),
-        });
+        let schema = Arc::new(KeySchema::new(keys.cloned().collect()));
         // Replace collisions/expired entries without adding duplicate FIFO
         // slots. A collision merely loses a sharing opportunity.
         if !self.schemas.contains_key(&hash) {
@@ -61,7 +171,7 @@ impl SchemaInterner {
 fn empty_schema() -> Arc<KeySchema> {
     static EMPTY: OnceLock<Arc<KeySchema>> = OnceLock::new();
     EMPTY
-        .get_or_init(|| Arc::new(KeySchema { keys: Vec::new() }))
+        .get_or_init(|| Arc::new(KeySchema::new(Vec::new())))
         .clone()
 }
 
@@ -81,9 +191,7 @@ where
             })
             .is_some();
     if !eligible {
-        return Arc::new(KeySchema {
-            keys: keys.cloned().collect(),
-        });
+        return Arc::new(KeySchema::new(keys.cloned().collect()));
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     keys.len().hash(&mut hash);
@@ -191,6 +299,8 @@ impl<V> ObjectMap<V> {
         let bytes = 2 * core::mem::size_of::<usize>()
             + core::mem::size_of::<KeySchema>()
             + schema.keys.capacity() * core::mem::size_of::<JsString>()
+            + schema.hashes.len() * core::mem::size_of::<u32>()
+            + schema.slots.len()
             + schema.keys.iter().map(JsString::heap_bytes).sum::<usize>();
         (Arc::as_ptr(schema) as usize, bytes, self.values.capacity())
     }
@@ -209,6 +319,26 @@ impl<V> ObjectMap<V> {
         Q: Ord + ?Sized,
     {
         self.find(key).ok().map(|i| &self.values[i])
+    }
+
+    /// O(1) byte-keyed lookup via the shared schema's inline hash table.
+    #[inline]
+    pub fn get_bytes(&self, key: &[u8]) -> Option<&V> {
+        let idx = self.schema.lookup_bytes(key)?;
+        self.values.get(idx)
+    }
+
+    /// O(1) mutable byte-keyed lookup via the shared schema's inline hash table.
+    #[inline]
+    pub fn get_mut_bytes(&mut self, key: &[u8]) -> Option<&mut V> {
+        let idx = self.schema.lookup_bytes(key)?;
+        self.values.get_mut(idx)
+    }
+
+    /// O(1) byte-keyed membership check via the shared schema's inline hash table.
+    #[inline]
+    pub fn contains_bytes(&self, key: &[u8]) -> bool {
+        self.schema.lookup_bytes(key).is_some()
     }
 
     /// The identity of this map's key schema. Maps alive at once with the
@@ -268,7 +398,9 @@ impl<V> ObjectMap<V> {
                 // amortized Vec growth instead of cloning every key per set.
                 if self.len() >= MAX_SCHEMA_KEYS {
                     self.values.reserve(1);
-                    Arc::make_mut(&mut self.schema).keys.insert(i, key);
+                    let schema = Arc::make_mut(&mut self.schema);
+                    schema.clear_index();
+                    schema.keys.insert(i, key);
                     self.values.insert(i, value);
                     return None;
                 }
@@ -289,7 +421,9 @@ impl<V> ObjectMap<V> {
     {
         let i = self.find(key).ok()?;
         if self.len() > MAX_SCHEMA_KEYS + 1 {
-            Arc::make_mut(&mut self.schema).keys.remove(i);
+            let schema = Arc::make_mut(&mut self.schema);
+            schema.clear_index();
+            schema.keys.remove(i);
             return Some(self.values.remove(i));
         }
         let mut keys = self.schema.keys.clone();

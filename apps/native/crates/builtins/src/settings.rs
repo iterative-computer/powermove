@@ -932,7 +932,7 @@ impl Backend {
             {
                 // The host validates and keeps it; the row shows it at once.
                 let id = action["id"].as_str().unwrap_or_default();
-                if let Some(rows) = self.native.facts["mediaSettings"]["rows"].as_array_mut()
+                if let Some(rows) = std::sync::Arc::make_mut(&mut self.native.facts)["mediaSettings"]["rows"].as_array_mut()
                     && let Some(row) = rows.iter_mut().find(|r| r["id"] == id)
                 {
                     if !row["options"]
@@ -1012,7 +1012,7 @@ impl Backend {
                     .as_bool()
                     .ok_or("Hover to Scrub must be on or off")?;
                 // The row shows the choice at once; the app saves it.
-                self.native.facts["skimming"] = json!(on);
+                std::sync::Arc::make_mut(&mut self.native.facts)["skimming"] = json!(on);
                 let name = if on { "skimmingOn" } else { "skimmingOff" };
                 self.native
                     .platform

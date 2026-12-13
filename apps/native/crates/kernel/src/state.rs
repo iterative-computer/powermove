@@ -383,18 +383,18 @@ pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub tool: Value,
-    pub timeline: Value,
+    pub timeline: Arc<Value>,
     pub viewer: Value,
     pub transport: Value,
-    pub session: Value,
+    pub session: Arc<Value>,
 }
 impl Default for UiState {
     fn default() -> Self {
         Self {
     tool: default_tool_state(),
-    timeline: parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap(),
+    timeline: Arc::new(parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap()),
     viewer: parse(r#"{"pan":[0,0],"zoom":1,"fit":true,"shown":0,"showControls":true,"activePath":null,"textSelection":null,"canvasTextEditing":null,"preview":null}"#).unwrap(),
-    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Value::Object(Default::default()),
+    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Arc::new(Value::Object(Default::default())),
 }
     }
 }
@@ -716,10 +716,10 @@ impl StateSnapshot {
                 } => {
                     if ![
                         &ui.tool,
-                        &ui.timeline,
+                        ui.timeline.as_ref(),
                         &ui.viewer,
                         &ui.transport,
-                        &ui.session,
+                        ui.session.as_ref(),
                     ]
                     .iter()
                     .all(|v| v.as_object().is_some())
@@ -1232,9 +1232,9 @@ fn read_extension(record: &Value) -> Result<ExtensionEntry, String> {
 }
 
 impl UiState {
-    pub fn from_session(session: Value) -> Self {
+    pub fn from_session(session: impl Into<Arc<Value>>) -> Self {
         let mut ui = Self {
-            session,
+            session: session.into(),
             ..Default::default()
         };
         if let Some(timeline) = ui
@@ -1242,7 +1242,7 @@ impl UiState {
             .get("timeline")
             .filter(|v| v.as_object().is_some())
         {
-            ui.timeline = timeline.clone();
+            ui.timeline = Arc::new(timeline.clone());
         }
         if let Some(tool) = ui.session.get("tool").filter(|v| v.as_object().is_some()) {
             let mut normalized = tool.clone();
@@ -1270,7 +1270,7 @@ impl UiState {
     }
     pub fn to_session(&self) -> Value {
         let mut m = self.session.as_object().cloned().unwrap_or_default();
-        m.insert("timeline", self.timeline.clone());
+        m.insert("timeline", self.timeline.as_ref().clone());
         m.insert("tool", self.tool.clone());
         m.insert("view", self.viewer.clone());
         if let Some(time) = self.transport.get("time") {
