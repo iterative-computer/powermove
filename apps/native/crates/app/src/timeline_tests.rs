@@ -358,6 +358,11 @@ impl Stage {
             self.view.update(&mut self.vcx, |v, cx| v.publish(p, cx));
         }
         self.vcx.run_until_parked();
+        // A mode change requests its outline on a separate channel. A normal
+        // publication can finish before the new rows reach the surface.
+        if !self.surface.read_with(&self.vcx, |s, _| s.outline_settled()) {
+            self.settle_outline(cx);
+        }
         let errors = self.rig.runtime.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
         self.surface.update(&mut self.vcx, |_, cx| cx.notify());
