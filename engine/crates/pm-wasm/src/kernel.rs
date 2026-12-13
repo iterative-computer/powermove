@@ -454,8 +454,9 @@ mod tests {
         // fills. One shared identity set would charge it for every later map.
         let json = format!(
             "[{}]",
-            std::iter::repeat_n(r#"{"a":1}"#, 17000)
-                .chain(std::iter::repeat_n(r#"{"b":2}"#, 1000))
+            (0..17000)
+                .map(|i| format!(r#"{{"a":{i}}}"#))
+                .chain((0..1000).map(|i| format!(r#"{{"b":{i}}}"#)))
                 .collect::<Vec<_>>()
                 .join(",")
         );
