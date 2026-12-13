@@ -10,6 +10,8 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod vector;
+#[cfg(test)]
+mod text_weight_tests;
 
 #[derive(Default)]
 pub struct Properties {
@@ -208,7 +210,7 @@ impl Properties {
         };
         let mut runtime_error = None;
         for binding in &bindings {
-            if let Some(id) = binding.property_id() {
+            if let Some(id) = model.bound_property(binding) {
                 runtime_error = runtime_error.or(model
                     .expression_error(&id, time)
                     .map_err(|e| e.to_string())?);
@@ -340,6 +342,15 @@ impl Properties {
         let mut sections = vec![];
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
+            if kind == "text" {
+                model
+                    .bind_text_weights(|family| {
+                        let facts = self.fonts.entry(family.into())
+                            .or_insert_with(|| font_facts(family));
+                        facts.axes.iter().find(|axis| axis.tag == "wght").cloned()
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
             let audio = kind == "audio";
             let mut vector_sections = self.vector_sections(model, &layer, time)?;
             let vector_shape = vector_sections.iter().any(|section| section["id"] == "vector-fill");
@@ -522,10 +533,23 @@ impl Properties {
                                     json!({"v":800,"label":"Extra Bold"}),
                                     json!({"v":900,"label":"Black"}),
                                 ];
+                                if let Some(axis) = model.weight_axis(&layer) {
+                                    options.retain(|o| {
+                                        let w = o["v"].as_f64().unwrap();
+                                        axis.min.is_none_or(|min| w >= min)
+                                            && axis.max.is_none_or(|max| w <= max)
+                                    });
+                                    // Some older fonts use a scale like 0.5–3.2. Their
+                                    // numeric axis is the only meaningful weight control.
+                                    if options.is_empty() {
+                                        continue;
+                                    }
+                                }
                                 if let Some(weight) = value.as_f64()
-                                    && !options.iter().any(|o| o["v"] == value)
+                                    && !options.iter().any(|o| o["v"].as_f64() == Some(weight))
                                 {
-                                    options.push(json!({"v":weight,"label":weight.to_string()}));
+                                    let label = format!("{weight:.2}");
+                                    options.push(json!({"v":weight,"label":label.trim_end_matches('0').trim_end_matches('.')}));
                                     options.sort_by(|a, b| {
                                         a["v"]
                                             .as_f64()
@@ -4661,7 +4685,11 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
-            let focus_path = synthetic_channel.as_deref().unwrap_or(path);
+            let focus_path = if row == "content.weight" {
+                model.weight_path(layer)
+            } else {
+                synthetic_channel.as_deref().unwrap_or(path)
+            };
             self.commands
                 .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
         }

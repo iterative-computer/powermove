@@ -13,6 +13,14 @@ pub struct FontAxis {
     pub min: Option<f64>,
     pub max: Option<f64>,
 }
+impl FontAxis {
+    fn valid_range(&self) -> bool {
+        self.default.is_finite()
+            && self.min.is_none_or(f64::is_finite)
+            && self.max.is_none_or(f64::is_finite)
+            && !matches!((self.min, self.max), (Some(min), Some(max)) if min > max)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontFace {
     pub weight: f64,
@@ -100,7 +108,83 @@ pub(crate) fn precomp_node_carries_audio(comp: &str, comps: Option<&pm_model::No
 
     comps.is_some_and(|comps| visit(comp, comps, 0, &mut Vec::new()))
 }
+pub(crate) fn axis_channel(value: Value) -> Value {
+    object([
+        ("v", value),
+        ("kf", Value::Array(vec![])),
+        ("expr", Value::Null),
+    ])
+}
+
 impl Inspector {
+    /// Resolve the preset per layer. An explicit axis wins over the face
+    /// weight, but a saved axis from another family must not take over a
+    /// static font or hide an existing animation on the face weight.
+    pub fn bind_text_weights(
+        &mut self,
+        mut inspect: impl FnMut(&str) -> Option<FontAxis>,
+    ) -> Result<(), InspectorError> {
+        self.weight_axes.clear();
+        for layer in &self.selected {
+            let source = self.layer_node(layer)?;
+            let Some(d) = source.get("d") else { continue };
+            if crate::view::node_text(source, "type") != "text" {
+                continue;
+            }
+            if d.get("fontAxis.wght").is_none()
+                && let Some(weight) = d.get("weight")
+                && (!crate::view::node_array(weight.get("kf")).is_empty()
+                    || pm_eval::node::truthy(weight.get("expr")))
+            {
+                continue;
+            }
+            if let Some(axis) = inspect(crate::view::node_text(d, "font")) {
+                if axis.tag != "wght" || !axis.valid_range() {
+                    return Err(InspectorError::InvalidInput);
+                }
+                self.weight_axes.insert(layer.clone(), axis);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn weight_axis(&self, layer: &str) -> Option<&FontAxis> {
+        self.weight_axes.get(layer)
+    }
+    pub(crate) fn needs_weight_axis(&self, layer: &str) -> Result<bool, InspectorError> {
+        Ok(self.weight_axis(layer).is_some()
+            && self
+                .layer_node(layer)?
+                .get("d")
+                .and_then(|d| d.get("fontAxis.wght"))
+                .is_none())
+    }
+
+    pub fn weight_path(&self, layer: &str) -> &'static str {
+        if self.weight_axis(layer).is_some() {
+            "c.fontAxis.wght"
+        } else {
+            "c.weight"
+        }
+    }
+
+    pub(crate) fn initial_weight(
+        &mut self,
+        layer: &str,
+        axis: &FontAxis,
+        time: f64,
+    ) -> Result<Value, InspectorError> {
+        let value = match self.evaluate(&PropertyId::new(layer, "c.weight"), time) {
+            Ok(value) => value.as_f64().filter(|w| *w != 0.0),
+            Err(InspectorError::MissingProperty(_)) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Value::Number(value.unwrap_or(axis.default).clamp(
+            axis.min.unwrap_or(f64::NEG_INFINITY),
+            axis.max.unwrap_or(f64::INFINITY),
+        )))
+    }
+
     pub fn set_content_patch(
         &mut self,
         caller: Caller,
@@ -176,12 +260,7 @@ impl Inspector {
         facts: &FontFacts,
         time: f64,
     ) -> Result<Vec<AxisState>, InspectorError> {
-        if facts.axes.iter().any(|a| {
-            !a.default.is_finite()
-                || a.min.is_some_and(|v| !v.is_finite())
-                || a.max.is_some_and(|v| !v.is_finite())
-                || matches!((a.min,a.max),(Some(min),Some(max))if min>max)
-        }) {
+        if facts.axes.iter().any(|a| !a.valid_range()) {
             return Err(InspectorError::InvalidInput);
         }
         let source = self.layer(layer)?;
@@ -217,30 +296,13 @@ impl Inspector {
         }
         let mut out = Vec::new();
         for (axis, saved) in axes {
-            let id = PropertyId::new(layer, format!("c.fontAxis.{}", axis.tag));
-            let value = if self.property(&id)?.is_some() {
-                self.evaluate(&id, time)?
+            let field = format!("fontAxis.{}", axis.tag);
+            let value = if source.get("d").and_then(|d| d.get(&field)).is_some() {
+                self.evaluate(&PropertyId::new(layer, format!("c.{field}")), time)?
+            } else if axis.tag == "wght" {
+                self.initial_weight(layer, &axis, time)?
             } else {
-                let initial = if axis.tag == "wght" {
-                    self.binding_state(
-                        &Binding::Content {
-                            layer: layer.into(),
-                            field: "weight".into(),
-                        },
-                        time,
-                    )?
-                    .value
-                    .as_f64()
-                    .filter(|w| *w != 0.0)
-                    .unwrap_or(axis.default)
-                    .clamp(
-                        axis.min.unwrap_or(f64::NEG_INFINITY),
-                        axis.max.unwrap_or(f64::INFINITY),
-                    )
-                } else {
-                    axis.default
-                };
-                Value::Number(initial)
+                Value::Number(axis.default)
             };
             out.push(AxisState { axis, value, saved });
         }
@@ -278,14 +340,7 @@ impl Inspector {
                 .is_none()
             {
                 let mut patch = Map::new();
-                patch.insert(
-                    field.as_str(),
-                    object([
-                        ("v", axis.default.into()),
-                        ("kf", Value::Array(vec![])),
-                        ("expr", Value::Null),
-                    ]),
-                );
+                patch.insert(field.as_str(), axis_channel(axis.default.into()));
                 commands.push(
                     ContentCommand::Set {
                         layer_id: id.into(),
