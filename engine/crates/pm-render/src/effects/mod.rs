@@ -365,7 +365,8 @@ fn parse_identity_clauses(
     for (index, spec) in params.iter().enumerate() {
         use pm_protocol::definitions::ParamSpec;
         if matches!(spec, ParamSpec::GradientStops { .. }) {
-            continue;
+            // Generated count and stop uniforms can overwrite numeric guards.
+            return None;
         }
         let color = matches!(spec, ParamSpec::Color { .. });
         let name = param_uniform(spec.key(), index, color, |n| identifiers.contains(n));
@@ -577,6 +578,22 @@ mod physical_tests {
             void main() { if (u_p0 > .25) { o = texture(u_tex,v_st); return; }
             o = vec4(u_amount); }";
         assert!(super::parse_identity_clauses(source, &[num("amount")]).is_none());
+    }
+
+    #[test]
+    fn identity_rejects_gradient_count_overwriting_numeric_guard() {
+        use pm_protocol::definitions::{GradientStop, ParamSpec};
+        let source = "uniform float u_rampCount; void main() {
+            if (u_rampCount < 1.) { o = texture(u_tex,v_st); return; } o = vec4(1.); }";
+        let ramp = ParamSpec::GradientStops {
+            key: "ramp".into(),
+            default: vec![
+                GradientStop { position: 0., color: [0.; 4] },
+                GradientStop { position: 1., color: [1.; 4] },
+            ],
+        };
+        assert!(super::parse_identity_clauses(source, &[num("rampCount")]).is_some());
+        assert!(super::parse_identity_clauses(source, &[num("rampCount"), ramp]).is_none());
     }
 
     #[test]
