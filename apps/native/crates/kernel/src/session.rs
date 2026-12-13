@@ -4207,6 +4207,38 @@ mod deferred_tests {
     }
 
     #[test]
+    fn clean_journal_open_does_not_join_deferred_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::new(crate::KernelConfig {
+            journal_root: Some(dir.path().join("journals")),
+            ..Default::default()
+        });
+        kernel.shell(ShellCall::AttachLibrary {
+            profile: dir.path().to_owned(),
+            format: DiskFormat::V1_2,
+            electron_profile: None,
+        }).unwrap();
+        let opened = deferred_file();
+        let pending = opened.pending_history.clone().unwrap();
+        let info = kernel.open("P", OpenSource::File(opened)).unwrap();
+        assert!(info.journal.is_some());
+        assert_eq!(info.history_entries, 1);
+        assert!(!pending.resolved());
+        let undo = crate::Request::new(
+            crate::Caller::native(),
+            crate::Call::History(crate::HistoryCall::Undo),
+        );
+        kernel.handle("P", undo).unwrap().reply.unwrap();
+        assert!(pending.resolved());
+        kernel.flush_project("P").unwrap();
+        let Recovery::Recovered(work) = kernel.recover("P", Some(&info.base_hash), None) else {
+            panic!("the first undo should replay from checkpoint zero");
+        };
+        assert!(work.history.can_redo());
+        assert_eq!(work.document.root().unwrap().get("name").unwrap().to_value(), Value::from("Before"));
+    }
+
+    #[test]
     fn late_recovery_base_includes_deferred_undo() {
         let mut source = OpenSource::File(deferred_file());
         let (history, _) = saved_state(&mut source).unwrap();

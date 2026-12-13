@@ -673,6 +673,10 @@ impl DocumentStore {
         }
     }
 
+    pub(crate) fn pending_history(&self) -> Option<&crate::history::PendingHistory> {
+        self.pending_history.as_ref()
+    }
+
     pub fn history(&self) -> &History {
         if let Some(pending) = &self.pending_history {
             pending.history()
@@ -2374,7 +2378,13 @@ impl DocumentStore {
 
     /// Bytes the library's media store holds for assets the file lacks.
     pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) {
-        self.ensure_history();
+        // Migration can change the current document. Otherwise only undo
+        // records naming a media key can contribute extra assets.
+        if self.upgraded_on_open()
+            || self.pending_history.as_ref().is_some_and(|p| p.may_name_media())
+        {
+            self.ensure_history();
+        }
         if let Some(root) = self.root().cloned() {
             crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }

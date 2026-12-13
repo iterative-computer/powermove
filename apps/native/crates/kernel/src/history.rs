@@ -186,6 +186,8 @@ struct PendingHistoryInner {
     handle: std::sync::Mutex<Option<std::thread::JoinHandle<(CompactJson, Option<History>)>>>,
     done: std::sync::OnceLock<(CompactJson, History, bool)>,
     may_have_old_3d: bool,
+    may_name_media: bool,
+    stored_entries: Option<usize>,
 }
 
 impl std::fmt::Debug for PendingHistoryInner {
@@ -218,6 +220,11 @@ impl PendingHistory {
     pub(crate) fn spawn(raw: pm_model::json::RawHistory, open_comp: Option<String>) -> Self {
         let may_have_old_3d =
             contains_legacy_3d_parallel(raw.json().as_str().as_bytes());
+        let text = raw.json().as_str();
+        let may_name_media = text.contains("storageKey")
+            || text.contains("fingerprint")
+            || text.contains(r"\u");
+        let stored_entries = stored_entry_count(raw.json());
         let inner = Arc::new(PendingHistoryInner {
             gate: (
                 std::sync::Mutex::new((Some((raw, open_comp)), false, false)),
@@ -226,6 +233,8 @@ impl PendingHistory {
             handle: std::sync::Mutex::new(None),
             done: std::sync::OnceLock::new(),
             may_have_old_3d,
+            may_name_media,
+            stored_entries,
         });
         let weak = Arc::downgrade(&inner);
         let handle = std::thread::Builder::new()
@@ -264,6 +273,21 @@ impl PendingHistory {
         self.0.may_have_old_3d
     }
 
+    pub(crate) fn may_name_media(&self) -> bool {
+        self.0.may_name_media
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.0.done.get().map(|(_, h, _)| h.len())
+            .or(self.0.stored_entries)
+            .unwrap_or_else(|| self.history().len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved(&self) -> bool {
+        self.0.done.get().is_some()
+    }
+
     fn resolve(&self) -> &(CompactJson, History, bool) {
         self.0.done.get_or_init(|| {
             {
@@ -299,6 +323,18 @@ impl PendingHistory {
         let (retained, hist, valid) = self.resolve();
         (retained.clone(), valid.then(|| hist.clone()))
     }
+}
+
+/// Count saved entries without decoding records or expanding the dictionary.
+fn stored_entry_count(raw: JsonSlice<'_>) -> Option<usize> {
+    let mut members: SavedMembers<'_> = raw.members()?.into_iter().collect();
+    if members.get(&JsString::from("format"))
+        .is_some_and(|format| format.parse().as_str() == Some(DICTIONARY_FORMAT))
+    {
+        members = take_object(&mut members, "history")?;
+    }
+    let entries = take_array(&mut members, "entries")?;
+    (entries.len() <= MAX_ENTRIES).then_some(entries.len())
 }
 
 fn contains_legacy_3d_parallel(haystack: &[u8]) -> bool {
