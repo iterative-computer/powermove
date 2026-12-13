@@ -1650,9 +1650,9 @@ pub fn resolve_scene_with_camera(
         crate::model::comp_node(root, comp.as_deref()).ok_or_else(|| invalid("No composition"))?;
     type ProjectedScene = (std::sync::Arc<serde_json::Value>, std::sync::Arc<std::collections::HashMap<String, usize>>);
     static PROJECTED_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Vec<((usize, u64), ProjectedScene)>>,
+        std::sync::Mutex<Vec<((u64, usize), ProjectedScene)>>,
     > = std::sync::OnceLock::new();
-    let cache_key = (std::ptr::from_ref(c_node) as usize, c_node.rev());
+    let cache_key = (snapshot.document.edition(), std::ptr::from_ref(c_node) as usize);
     let (c, layer_indices) = {
         let mut cache = PROJECTED_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -1797,4 +1797,24 @@ pub fn resolve_scene_with_camera(
         },
     )
     .map_err(invalid)
+}
+
+#[test]
+fn projected_scene_isolated_when_document_address_is_reused() {
+    let mut snapshot = crate::Snapshot {
+        doc_id: 1,
+        revision: 1,
+        document: std::sync::Arc::new(pm_model::Document::default()),
+    };
+    for preset in ["draft", "final"] {
+        let root = serde_json::json!({
+            "id": "root", "layers": [],
+            "studioQuality": pm_scene3d::quality::preset(preset).unwrap(),
+        });
+        // Replace in place to reproduce allocator reuse deterministically.
+        *std::sync::Arc::get_mut(&mut snapshot.document).unwrap() =
+            pm_model::Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1);
+        let resolved = resolve_scene(&snapshot, None, 0.).unwrap();
+        assert_eq!(resolved.scene["studioQuality"]["preset"], preset);
+    }
 }
