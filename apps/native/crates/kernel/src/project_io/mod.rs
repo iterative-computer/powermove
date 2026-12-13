@@ -385,11 +385,14 @@ impl OpenedProject {
         }
     }
 
-    pub(crate) fn history_ref(&self) -> Option<&History> {
-        if let Some(pending) = &self.pending_history {
-            pending.valid_history()
-        } else {
-            self.history.as_ref()
+    /// Assemble an already hydrated project, such as a recovered session.
+    pub fn with_history(file: ProjectFile, document: pm_model::Document, history: History) -> Self {
+        Self {
+            file,
+            document,
+            open_comp: None,
+            history: Some(history),
+            pending_history: None,
         }
     }
 }
@@ -839,7 +842,7 @@ fn from_container_with_history(
                 (doc, oc)
             },
             || {
-                let res = if let Some(raw) = raw_history {
+                if let Some(raw) = raw_history {
                     let (retained, history) =
                         History::from_saved_json(raw.json(), open_comp.as_deref());
                     (Some(retained), history)
@@ -856,8 +859,7 @@ fn from_container_with_history(
                                 .and_then(|h| History::from_saved(h, open_comp.as_deref()))
                         },
                     )
-                };
-                res
+                }
             },
         )
     };

@@ -483,7 +483,7 @@ fn deferred_undo_migrates_escaped_legacy_definition() {
         pm_kernel::project_io::open_project(&file, Default::default()).unwrap(),
     );
     eager.undo().unwrap();
-    assert_ne!(layer(&eager, "old"), old);
+    assert_eq!(layer(&store, "old")["threeD"], true);
     assert_eq!(project(&store), project(&eager));
 }
 

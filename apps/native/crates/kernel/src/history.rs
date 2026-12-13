@@ -291,11 +291,6 @@ impl PendingHistory {
         &self.resolve().1
     }
 
-    pub(crate) fn valid_history(&self) -> Option<&History> {
-        let (_, hist, valid) = self.resolve();
-        valid.then_some(hist)
-    }
-
     pub(crate) fn retained(&self) -> &CompactJson {
         &self.resolve().0
     }

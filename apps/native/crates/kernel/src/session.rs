@@ -2572,13 +2572,11 @@ impl Kernel {
                     OpenSource::LibraryWithFile { mut file, .. } => {
                         file.envelope.workspace = Some(recovered.workspace);
                         OpenSource::RecoveredFile {
-                            opened: project_io::OpenedProject {
+                            opened: project_io::OpenedProject::with_history(
                                 file,
-                                document: recovered.document,
-                                open_comp: None,
-                                history: Some(recovered.history),
-                                pending_history: None,
-                            },
+                                recovered.document,
+                                recovered.history,
+                            ),
                             supersedes: vec![recovered.session],
                             ancestors,
                         }
