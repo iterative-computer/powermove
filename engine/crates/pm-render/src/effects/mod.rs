@@ -514,18 +514,23 @@ mod physical_tests {
         ));
     }
 
+    fn num(key: &str) -> pm_protocol::definitions::ParamSpec {
+        pm_protocol::definitions::ParamSpec::Number {
+            key: key.into(),
+            default: 0.,
+            min: 0.,
+            max: 100.,
+            step: None,
+        }
+    }
+
     #[test]
     fn identity_requires_a_uniform_guard_and_an_untouched_sample() {
         use super::plan::{Binding, Param};
         let parse = |body: &str| {
             super::parse_identity_clauses(
                 &format!("void main() {{ {body} o = vec4(0.); }}"),
-                &[pm_protocol::definitions::ParamSpec::Number {
-                    key: "resolve".into(),
-                    default: 0.,
-                    min: None,
-                    max: None,
-                }],
+                &[num("resolve")],
             )
         };
         for body in [
@@ -558,13 +563,6 @@ mod physical_tests {
 
     #[test]
     fn identity_clauses_detected_for_dot_matrix_blur_and_progressive_blur() {
-        use pm_protocol::definitions::ParamSpec;
-        let num = |key: &str| ParamSpec::Number {
-            key: key.to_owned(),
-            default: 0.0,
-            min: None,
-            max: None,
-        };
         let dm = super::parse_identity_clauses(
             "void main() {\n\
                vec4 crisp = texture(u_tex, v_st);\n\
