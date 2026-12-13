@@ -11776,8 +11776,8 @@ struct WaveEntry {
 }
 
 /// The waveform paths last drawn, least recently drawn out first, within
-/// `WAVE_CACHE_BYTES`. One per UI thread (GPUI's), emptied when the last
-/// timeline closes.
+/// `WAVE_CACHE_BYTES` or a single larger strip. One per UI thread (GPUI's),
+/// emptied when the last timeline closes.
 #[derive(Default)]
 struct WaveCache {
     entries: std::collections::HashMap<WaveKey, WaveEntry>,
@@ -11800,8 +11800,8 @@ impl WaveCache {
         entry.drawn = self.clock;
         Some(entry.paths.clone())
     }
-    /// Keeps `paths` unless they alone exceed the budget (they are drawn,
-    /// not kept); makes room by dropping the least recently drawn.
+    /// Always keep the newest strip, even if it alone exceeds the budget:
+    /// moving the playhead must not tessellate it again on every frame.
     fn insert(&mut self, key: WaveKey, peak: &str, peak2: Option<&str>, paths: WavePaths) {
         let bytes = std::mem::size_of::<WaveEntry>()
             + peak.len()
@@ -11814,9 +11814,6 @@ impl WaveCache {
                 .sum::<usize>();
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
-        }
-        if bytes > WAVE_CACHE_BYTES {
-            return;
         }
         while self.bytes + bytes > WAVE_CACHE_BYTES {
             let Some(oldest) = self
@@ -11934,17 +11931,20 @@ mod wave_cache_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn a_mesh_over_the_budget_is_drawn_not_kept() {
-        let mut cache = WaveCache::default();
-        cache.insert(key(1), "a", None, mesh(2));
-        cache.insert(key(9), "huge", None, mesh(17));
-        assert!(cache.get(&key(9), "huge", None).is_none());
-        // What was kept stays.
-        assert!(cache.get(&key(1), "a", None).is_some());
-        // Through the painter's path: the paths are still drawn.
+    fn an_oversized_strip_is_drawn_and_reused_until_replaced() {
         let paths = waveform_paths(key(9), "huge", None, || Rc::try_unwrap(mesh(17)).unwrap());
         assert!(paths[0].0.is_some());
-        WAVE_CACHE.with(|c| assert_eq!(c.borrow().bytes, 0));
+        let next = waveform_paths(key(9), "huge", None, || panic!("retessellated"));
+        assert!(Rc::ptr_eq(&paths, &next));
+        WAVE_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            assert!(cache.bytes > WAVE_CACHE_BYTES);
+            cache.insert(key(1), "a", None, mesh(2));
+            assert!(cache.get(&key(9), "huge", None).is_none());
+            assert!(cache.get(&key(1), "a", None).is_some());
+            assert!(cache.bytes <= WAVE_CACHE_BYTES);
+            cache.clear();
+        });
     }
 
     #[::core::prelude::v1::test]
