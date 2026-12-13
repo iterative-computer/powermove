@@ -1648,13 +1648,6 @@ impl MediaCache {
         }
     }
 
-    #[allow(dead_code)]
-    fn importer(&self) -> Result<&DecodeImporter, MediaFailure> {
-        self.importer
-            .as_ref()
-            .ok_or_else(|| MediaFailure::Failed("the device cannot import decoded frames".into()))
-    }
-
     /// The working texture of a still, read with the asset's Interpret
     /// Footage overrides when it has any: the native-depth samples
     /// ([`pm_media::image::read`]) converted in float by the source pass
