@@ -1018,6 +1018,23 @@ impl Effects {
         snapshot
     }
 
+    /// Explicit embedded sets populate the requested disk cache, including
+    /// trusted sources that would otherwise stay lazy until their first draw.
+    pub(crate) fn prepare_embedded_programs(
+        &mut self,
+        set: &DefinitionSetSnapshot,
+    ) -> Vec<EngineError> {
+        set.definitions
+            .iter()
+            .filter_map(|snapshot| {
+                let entry = self.entries.get(&(snapshot.kind, snapshot.id.clone()))?;
+                let (source, offset) = entry.lazy_source.as_ref()?;
+                let prepared = self.cache.prepare_trusted(source, *offset);
+                self.apply_prepared(snapshot, prepared, true)
+            })
+            .collect()
+    }
+
     /// Translates a batch of snapshots, preparing cache misses in parallel.
     fn translate_batch(&mut self, snapshots: &[DefinitionSnapshot]) -> Vec<EngineError> {
         let mut misses: Vec<usize> = Vec::new();
