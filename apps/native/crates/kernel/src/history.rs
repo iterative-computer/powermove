@@ -253,15 +253,20 @@ impl PendingHistory {
                 // Keep only the gate alive so dropping the last owner wakes us.
                 let (lock, cvar) = gate.as_ref();
                 let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
-                #[cfg(test)]
-                if let Some(waiting) = waiting {
-                    waiting.send(()).unwrap();
-                }
-                drop(cvar.wait_timeout_while(
-                    ready,
-                    std::time::Duration::from_millis(1200),
-                    |ready| !*ready,
-                ));
+                let wait_for_gate = || {
+                    #[cfg(test)]
+                    if let Some(waiting) = waiting {
+                        waiting.send(()).unwrap();
+                        drop(cvar.wait_while(ready, |ready| !*ready));
+                        return;
+                    }
+                    drop(cvar.wait_timeout_while(
+                        ready,
+                        std::time::Duration::from_millis(1200),
+                        |ready| !*ready,
+                    ));
+                };
+                wait_for_gate();
                 if weak.upgrade().is_none() {
                     return (CompactJson::text("null".into()), None);
                 }
