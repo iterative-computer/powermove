@@ -1967,6 +1967,35 @@ impl Scene3dRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_studio_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        layers: &[&str],
+        request: &super::provider::SceneRequest,
+        settings: super::provider::Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> Result<Option<Rendered3d>, Error3d> {
+        self.provider
+            .as_mut()
+            .ok_or("Studio scene provider is not attached")?
+            .render_layers(
+                device,
+                queue,
+                encoder,
+                pool,
+                layers,
+                request,
+                settings,
+                final_output,
+                shutters,
+            )
+    }
+
     /// Keeps only the shadow maps `scene`'s casting lights use (at most 4).
     fn keep_shadows(&mut self, scene: &Scene3d) {
         self.shadows.retain(|&i, _| {

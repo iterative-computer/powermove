@@ -103,16 +103,15 @@ pub(crate) fn plane_camera(
     }
     let pose = view.pose()?;
     let (width, height) = scope.comp_size();
-    let fov = scope.active_camera_3d(time).ok().flatten().map_or_else(
-        || {
-            if uses_default_25d_camera(scope.layers()) {
-                default_camera_25d(width, height).fov
-            } else {
-                45.
-            }
-        },
-        |camera| camera.fov,
-    );
+    // Match the gizmos and the traced viewport. A plane-only composition
+    // without a shot still needs its legacy pixel-for-pixel framing.
+    let fov = if uses_default_25d_camera(scope.layers())
+        && scope.active_camera_3d(time).ok().flatten().is_none()
+    {
+        default_camera_25d(width, height).fov
+    } else {
+        pm_eval::space3d::EDITOR_FOV
+    };
     let distance = (0..3)
         .map(|i| (pose.eye[i] - pose.target[i]).powi(2))
         .sum::<f64>()
@@ -140,6 +139,8 @@ pub enum Preview {
     Fast,
     #[default]
     Live,
+    /// Internal transport state, never stored as a user preference.
+    Playback,
     Refine,
     Final,
 }
@@ -150,9 +151,9 @@ impl Preview {
         if let Ok(value) = std::env::var("PM_NATIVE_STUDIO_TIER") {
             return Self::parse(&value);
         }
-        // The viewer previews with the Fast raster until someone picks Full
-        // or Quality; exports never read this (always Full).
-        Ok(Self::Fast)
+        // Quality follows camera motion and playback automatically. Explicit
+        // view overrides and export settings remain independent.
+        Ok(Self::Refine)
     }
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
@@ -273,9 +274,23 @@ fn preview_tier(
     preview: Preview,
 ) -> Result<Tier, String> {
     use pm_studio3d_engine::compositor::Source;
+    // At rest, use the composition's accelerated production renderer. Keep
+    // progressive, interruptible refinement for manual offline settings and
+    // small views that cannot use the Metal reconstruction path.
+    #[cfg(target_os = "macos")]
+    let preview = if preview == Preview::Refine
+        && request.width >= 128
+        && request.height >= 72
+        && source.final_quality(request)?.is_some_and(|q| q.denoise && q.half_resolution_guides)
+    {
+        Preview::Final
+    } else {
+        preview
+    };
     Ok(match preview {
         Preview::Fast => Tier::Fast,
         Preview::Live => Tier::QualityLive,
+        Preview::Playback => Tier::QualityPlayback,
         Preview::Refine => Tier::QualityRefine { samples: 32 },
         Preview::Final => Tier::Final {
             samples: source.final_samples(request)?,
@@ -292,7 +307,7 @@ fn preview_tier(
 pub(crate) struct ViewerSource {
     document: std::sync::RwLock<Option<DocumentSource>>,
     revision: u64,
-    tier: Tier,
+    tier: std::sync::RwLock<Tier>,
 }
 
 #[cfg(feature = "kernel")]
@@ -323,7 +338,7 @@ impl ViewerSource {
         Ok(Some(std::sync::Arc::new(Self {
             revision: document.revision(),
             document: std::sync::RwLock::new(Some(document)),
-            tier,
+            tier: std::sync::RwLock::new(tier),
         })))
     }
 
@@ -339,8 +354,27 @@ impl ViewerSource {
         Ok(())
     }
 
+    pub(crate) fn set_preview(
+        &self,
+        request: &SceneRequest,
+        preview: Preview,
+    ) -> Result<bool, String> {
+        let next = self.read(|source| preview_tier(source, request, preview))?;
+        let mut tier = self
+            .tier
+            .write()
+            .map_err(|_| "Studio tier lock poisoned")?;
+        let changed = *tier != next;
+        *tier = next;
+        Ok(changed)
+    }
+
     pub(crate) fn attach(self: &std::sync::Arc<Self>, renderer: &mut pm_render::Renderer) {
-        attach_provider(renderer, self.clone(), self.revision, self.tier);
+        let tier = *self
+            .tier
+            .read()
+            .expect("Studio tier lock poisoned");
+        attach_provider(renderer, self.clone(), self.revision, tier);
     }
 
     fn read<T>(&self, f: impl FnOnce(&DocumentSource) -> Result<T, String>) -> Result<T, String> {

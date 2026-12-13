@@ -21,6 +21,7 @@ impl Inputs {
                 "stage",
                 "effectiveQuality",
                 "studioDenoiser",
+                "studioRender",
                 "studioRefineProgress",
                 "timelineShown",
                 "playing",

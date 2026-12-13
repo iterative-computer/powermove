@@ -39,6 +39,8 @@ extern "C" void *studio_metalfx_create(void *rawDevice, void *rawQueue, unsigned
             d.outputTextureFormat=MTLPixelFormatRGBA16Float;
             // Disable auto-exposure so dark/low-albedo scenes and display
             // backdrops keep exact Cycles radiometric exposure with zero drift.
+            // Even a previously used resolution can miss the MetalFX
+            // binary cache. Never block the viewer on neural compilation.
             d.autoExposureEnabled=NO;d.requiresSynchronousInitialization=NO;
             id<MTLFXTemporalDenoisedScaler> scaler=[d newTemporalDenoisedScalerWithDevice:device];
             if (!scaler) return nullptr;
@@ -53,11 +55,15 @@ extern "C" bool studio_metalfx_encode(void *context,void **textures,const float 
     @autoreleasepool {
         if (@available(macOS 26.0, *)) {
             auto *ctx=static_cast<StudioMetalFX*>(context);auto s=ctx->scaler;
-            for (auto command:ctx->pending) {
+            for (auto &command:ctx->pending) {
+                if (!command) continue;
                 if (command.status==MTLCommandBufferStatusError) return false;
-                if (command.status==MTLCommandBufferStatusCompleted && command.GPUEndTime>=ctx->gpuEnd) {
-                    ctx->gpuEnd=command.GPUEndTime;
-                    ctx->gpuMilliseconds=(command.GPUEndTime-command.GPUStartTime)*1000.;
+                if (command.status==MTLCommandBufferStatusCompleted) {
+                    if (command.GPUEndTime>=ctx->gpuEnd) {
+                        ctx->gpuEnd=command.GPUEndTime;
+                        ctx->gpuMilliseconds=(command.GPUEndTime-command.GPUStartTime)*1000.;
+                    }
+                    command=nil;
                 }
             }
             // Bound in-flight scaler work and retained resources. Only a full
@@ -76,7 +82,7 @@ extern "C" bool studio_metalfx_encode(void *context,void **textures,const float 
             s.denoiseStrengthMaskTexture=(__bridge id<MTLTexture>)textures[10];
             s.outputTexture=(__bridge id<MTLTexture>)textures[7];
             s.preExposure=1.f;s.motionVectorScaleX=1.f;s.motionVectorScaleY=1.f;
-            s.jitterOffsetX=jitterX;s.jitterOffsetY=jitterY;s.shouldResetHistory=reset;s.depthReversed=NO;
+            s.jitterOffsetX=jitterX;s.jitterOffsetY=jitterY;s.shouldResetHistory=reset;s.depthReversed=YES;
             simd_float4x4 v,p;std::memcpy(&v,view,64);std::memcpy(&p,projection,64);s.worldToViewMatrix=v;s.viewToClipMatrix=p;
             id<MTLCommandBuffer> command=[ctx->queue commandBuffer];
             [s encodeToCommandBuffer:command];
@@ -115,5 +121,27 @@ extern "C" bool studio_metalfx_send(void *context,void *rawTexture,uint64_t fram
     }
 }
 extern "C" void studio_metalfx_release(void*context,uint64_t frame){auto*ctx=static_cast<StudioMetalFX*>(context);for(auto&slot:ctx->surfaces){if(slot.frame==frame)slot.frame=0;}}
+extern "C" void studio_metalfx_detach_textures(void *context) {
+    @autoreleasepool {
+        if (!context) return;
+        if (@available(macOS 26.0, *)) {
+            auto *ctx=static_cast<StudioMetalFX*>(context);
+            for (auto &command:ctx->pending) {
+                if (command) {
+                    if (command.status!=MTLCommandBufferStatusCompleted) {
+                        [command waitUntilCompleted];
+                    }
+                    command=nil;
+                }
+            }
+            auto s=ctx->scaler;
+            s.colorTexture=nil;s.depthTexture=nil;s.motionTexture=nil;
+            s.diffuseAlbedoTexture=nil;s.specularAlbedoTexture=nil;s.normalTexture=nil;
+            s.roughnessTexture=nil;s.specularHitDistanceTexture=nil;
+            s.reactiveMaskTexture=nil;s.denoiseStrengthMaskTexture=nil;
+            s.outputTexture=nil;
+        }
+    }
+}
 extern "C" void studio_metalfx_destroy(void *context) {auto*ctx=static_cast<StudioMetalFX*>(context);for(auto command:ctx->pending){[command waitUntilCompleted];}if(ctx->surfaceReceiver!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),ctx->surfaceReceiver);for(auto&slot:ctx->surfaces)if(slot.surface)CFRelease(slot.surface);delete ctx;}
 extern "C" uint64_t studio_metal_allocated_bytes(void *rawDevice){id<MTLDevice>device=(__bridge id<MTLDevice>)rawDevice;return device.currentAllocatedSize;}

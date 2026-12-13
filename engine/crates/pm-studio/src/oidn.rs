@@ -614,16 +614,28 @@ fn reduce_guide(input: &[f32], stride: usize, w: usize, h: usize, normal: bool) 
     });
     out
 }
+// Invert reduce_guide's fixed pairs. Their centers are 0.5, 2.5, 4.5, ...
+// An odd final pixel sits only 1.5 pixels beyond the preceding center.
+// Scaling the whole axis by ceil(n/2)/n shifts even the interior guides.
+fn guide_coordinate(p: usize, n: usize) -> f32 {
+    let last = ((n - 1) / 2) as f32;
+    if n % 2 == 1 && p + 2 >= n {
+        return last - (n - 1 - p) as f32 / 1.5;
+    }
+    (p as f32 * 0.5 - 0.25).clamp(0., last)
+}
+
 fn expand_guide(input: &[f32], size: (usize, usize), w: usize, h: usize, normal: bool) -> Vec<f32> {
     let (rw, rh) = size;
+    debug_assert_eq!(size, (w.div_ceil(2), h.div_ceil(2)));
     let mut out = vec![0.; w * h * 3];
     crate::parallel::rows(&mut out, w * 3, |y, row| {
-        let sy = ((y as f32 + 0.5) * rh as f32 / h as f32 - 0.5).clamp(0., (rh - 1) as f32);
+        let sy = guide_coordinate(y, h);
         let y0 = sy as usize;
         let y1 = (y0 + 1).min(rh - 1);
         let fy = sy - y0 as f32;
         for x in 0..w {
-            let sx = ((x as f32 + 0.5) * rw as f32 / w as f32 - 0.5).clamp(0., (rw - 1) as f32);
+            let sx = guide_coordinate(x, w);
             let x0 = sx as usize;
             let x1 = (x0 + 1).min(rw - 1);
             let fx = sx - x0 as f32;
@@ -656,6 +668,28 @@ impl Drop for Denoiser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_guide_linear_ramps_stay_registered_at_odd_sizes() {
+        // A 2x2 average of a linear ramp equals the value at the block
+        // center. The unpaired final column/row has its own pixel center.
+        for (w, h) in [(3, 3), (12, 9), (33, 26), (513, 257), (716, 403)] {
+            let ramp: Vec<_> = (0..w * h)
+                .flat_map(|i| [(i % w) as f32, (i / w) as f32, 1., 0.])
+                .collect();
+            let reduced = reduce_guide(&ramp, 4, w, h, false);
+            let full = expand_guide(&reduced, (w.div_ceil(2), h.div_ceil(2)), w, h, false);
+            let expected = |p: usize, n: usize| {
+                (p as f32).clamp(0.5, (n - 1) as f32 - if n % 2 == 0 { 0.5 } else { 0. })
+            };
+            for (i, pixel) in full.chunks_exact(3).enumerate() {
+                for (c, value) in [expected(i % w, w), expected(i / w, h)].iter().enumerate() {
+                    assert!((pixel[c] - value).abs() < 0.0001, "{w}x{h} pixel {i}: {pixel:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn host_pointer_binding_explicitly_uses_a_cpu_device() {
         let denoiser=Denoiser::new_with_device(DevicePreference::Cpu).unwrap();

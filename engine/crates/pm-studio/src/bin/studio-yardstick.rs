@@ -22,6 +22,79 @@ fn exr(path: &Path, w: u32, h: u32, pixels: Vec<f32>) {
         .save(path)
         .unwrap();
 }
+// Diagnostics stay in the test binary. Capture each stage before the next
+// one runs, so a later failure cannot erase the last known good state.
+#[cfg(any(test, all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
+fn rgb_summary(rgba: &[f32]) -> serde_json::Value {
+    let mut peak = 0f32;
+    let mut nonfinite = 0usize;
+    let mut lit = 0usize;
+    let mut sum = 0f64;
+    for px in rgba.chunks_exact(4) {
+        if px[..3].iter().any(|v| !v.is_finite()) {
+            nonfinite += 1;
+            continue;
+        }
+        let max_rgb = px[0].max(px[1]).max(px[2]);
+        peak = peak.max(max_rgb);
+        lit += usize::from(max_rgb > 0.);
+        sum += f64::from(px[0]) * 0.2126 + f64::from(px[1]) * 0.7152 + f64::from(px[2]) * 0.0722;
+    }
+    let count = rgba.len() / 4;
+    serde_json::json!({
+        "pixels":count, "lit":lit, "nonfinite":nonfinite, "peak":peak,
+        "mean_luma":sum / (count - nonfinite).max(1) as f64,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn stage_summary_excludes_alpha_and_flags_invalid_samples() {
+    let s = rgb_summary(&[0., 0., 0., 1., 2., 2., 2., 0., f32::NAN, 1., 0., 0.]);
+    assert_eq!(s["lit"], 1);
+    assert_eq!(s["nonfinite"], 1);
+    assert_eq!(s["peak"], 2.);
+    assert_eq!(s["mean_luma"], 1.);
+}
+
+/// Remove one or both layers before *either* renderer sees the scene.
+fn isolate_fiber_layers(scene: &mut scene::Scene, layers: &str) {
+    assert!(matches!(layers, "base" | "sheen" | "anisotropy"));
+    for material in &mut scene.materials {
+        if layers != "sheen" {
+            material.sheen = 0.;
+        }
+        if layers != "anisotropy" {
+            material.anisotropy = 0.;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fiber_controls_change_only_the_selected_material_fields() {
+    let original = scene::preset("fiber", "starlight", 0.).unwrap();
+    assert!(
+        original
+            .materials
+            .iter()
+            .any(|m| m.sheen > 0. && m.anisotropy > 0.)
+    );
+    for mode in ["base", "sheen", "anisotropy"] {
+        let mut expected = serde_json::to_value(&original).unwrap();
+        for m in expected["materials"].as_array_mut().unwrap() {
+            for key in ["sheen", "anisotropy"] {
+                if mode != key {
+                    m[key] = serde_json::json!(0.0);
+                }
+            }
+        }
+        let mut scene = original.clone();
+        isolate_fiber_layers(&mut scene, mode);
+        assert!(serde_json::to_value(&scene).unwrap() == expected, "{mode}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let name = arg(&args, "--scene", "hero");
@@ -39,22 +112,70 @@ fn main() {
     // The exact edge-on pose at zero is subpixel at this diagnostic size.
     let time = if name == "edge" { 0.125 } else { 0. };
     let input = arg(&args, "--input", "");
+    let fiber_layers = arg(&args, "--fiber-layers", "");
+    if args.iter().any(|a| a == "--fiber-layers") {
+        assert!(
+            name == "fiber" && input.is_empty() && !fiber_layers.is_empty(),
+            "--fiber-layers requires the fiber preset and a layer selection"
+        );
+    }
     let source = if input.is_empty() {
         scene::preset(&name, "starlight", time).expect("corpus scene")
     } else {
         serde_json::from_slice(&std::fs::read(input).expect("scene input")).expect("scene JSON")
     };
     let mut s = source.expanded().expect("expanded geometry");
+    if !fiber_layers.is_empty() {
+        isolate_fiber_layers(&mut s, &fiber_layers);
+    }
     s.world.adaptive.enabled = false;
+    let frame: u32 = arg(&args, "--orbit-frame", "0").parse().unwrap();
+    let variant: u32 = arg(&args, "--variant", "0").parse().unwrap();
+    assert!(variant < 4);
+    if variant & 1 != 0 {
+        for light in &mut s.lights {
+            light.radiance = light.radiance * 0.55;
+        }
+        if let Some(sky) = &mut s.world.sky {
+            sky.azimuth += 45.;
+        }
+    }
+    if variant & 2 != 0 {
+        let c = &mut s.camera;
+        c.focal_mm *= 1.14;
+        c.fov = 2. * (12. / c.focal_mm).atan().to_degrees();
+        c.f_stop = 5.6;
+    }
+    let camera = s.camera;
+    let candidate = args.iter().any(|a| a == "--candidate");
+    let poses: Vec<u32> = arg(&args, "--poses", "")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|v| v.parse().expect("orbit pose"))
+        .collect();
+    let independent = !poses.is_empty();
+    let frames: u32 = if independent {
+        assert!(candidate && frame == 0 && !args.iter().any(|a| a == "--frames"));
+        poses.len() as u32
+    } else {
+        arg(&args, "--frames", "1").parse().unwrap()
+    };
+    assert!((1..=180).contains(&frames) && (candidate || frames == 1));
+    if frame != 0 {
+        s.camera = s.camera.orbit_frame(frame);
+    }
     let start = Instant::now();
     let mut r = Renderer::new(w, h).expect("Studio GPU");
     r.hardware_rt = !args.iter().any(|a| a == "--no-rt");
     r.live = false;
-    let (sw, sh) = (512, 744);
-    let screen = scene::screen_wallpaper(sw, sh, 0.);
+    let (screen, sw, sh) = scene::preset_screen(&name);
     r.set_screen(&screen, sw, sh);
     write_png(&out.join("screen.png"), sw, sh, &screen).unwrap();
-    let prepared = s.prepare();
+    let prepared = if candidate && r.hardware_rt && r.has_hardware_rt() {
+        s.prepare_for_rt()
+    } else {
+        s.prepare()
+    };
     r.set_scene(&s, &prepared);
     if args.iter().any(|a| a == "--no-caustics") {
         r.caustics = false;
@@ -62,71 +183,251 @@ fn main() {
     // Final transport, eight bounces, no denoising. Keep the usual Final clamp
     // unless explicitly measuring an unclamped estimator.
     let clamp = arg(&args, "--clamp", "64").parse().unwrap();
-    r.trace(spp, 8, true, clamp);
-    let pixels = r.linear_beauty();
-    exr(&out.join("studio.exr"), w, h, pixels.clone());
-    let mut bytes = Vec::with_capacity(pixels.len() * 4);
-    for p in pixels {
-        bytes.extend(p.to_le_bytes());
-    }
-    std::fs::write(out.join("studio.rgba32f"), bytes).unwrap();
-    let ids = r.first_hit_ids();
-    std::fs::write(
-        out.join("studio.ids"),
-        ids.iter()
-            .flat_map(|id| id.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let (display, _) = r.finish(0);
-    write_png(&out.join("studio.png"), w, h, &display).unwrap();
-    let map = s
-        .world
-        .hdri
-        .clone()
-        .or_else(|| s.world.sky.map(|sky| sky.bake(128, 64)))
-        .unwrap_or_else(|| {
-            let (mw, mh) = (256, 128);
-            let pixels = (0..mh)
-                .flat_map(|y| {
-                    let dy = (std::f32::consts::PI * (y as f32 + 0.5) / mh as f32).cos();
-                    let color = if dy < 0. {
-                        s.environment.1 * (1. - 0.5 * (-dy * 4.).clamp(0., 1.))
-                    } else {
-                        s.environment.1 * (1. - dy) + s.environment.0 * dy
-                    };
-                    std::iter::repeat_n(color, mw as usize)
-                })
-                .collect();
-            EnvironmentMap {
-                width: mw,
-                height: mh,
-                pixels,
-                ..Default::default()
+    let root = out;
+    #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+    let features = pm_studio::strategy::Features::inspect(&s, &prepared);
+    #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+    let mut history = false;
+    for index in 0..frames {
+        let out = if frames == 1 {
+            root.clone()
+        } else {
+            root.join(format!("{index:03}"))
+        };
+        if frames > 1 {
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::copy(root.join("screen.png"), out.join("screen.png")).unwrap();
+        }
+        let frame = if independent {
+            poses[index as usize]
+        } else {
+            frame.checked_add(index).unwrap()
+        };
+        let moving = index > 0 && !independent;
+        if independent {
+            r.invalidate_history();
+        }
+        if index > 0 || independent {
+            s.camera = camera.orbit_frame(frame);
+            r.set_camera(&s);
+        }
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        let mut measure = serde_json::Value::Null;
+        #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
+        let measure = serde_json::Value::Null;
+        if candidate {
+            #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+            {
+                use pm_studio::strategy::Path as Strategy;
+                let native = w % 16 == 0 && w >= 128 && h >= 72 && r.has_zero_copy_oidn();
+                let temporal = w >= 128 && h >= 72 && r.metalfx_enabled;
+                // The diagnostic removes material layers, not the original
+                // preset's sampling floor, denoiser or animation policy.
+                let mut policy = features;
+                if !fiber_layers.is_empty() {
+                    policy.fiber = true;
+                }
+                let mut path = policy.choose(false, native, temporal);
+                if moving && temporal && policy.temporal_motion(w, h) {
+                    path = Strategy::Temporal;
+                }
+                r.resampled_gi = policy.cache_indirect(path, moving);
+                r.set_precomputed_caustics(r.caustics);
+                // Match the exporter's fixed seed. Temporal reconstruction
+                // advances its own jitter sequence across video frames.
+                r.set_time_seed(0);
+                let diagnose = args.iter().any(|a| a == "--diagnose");
+                let timer = Instant::now();
+                let pixels = match path {
+                    Strategy::Native => {
+                        r.render_instant_cycles(
+                            policy.native_scale(spp),
+                            8,
+                            pm_studio::oidn::Quality::High,
+                        )
+                        .unwrap()
+                        .0
+                    }
+                    Strategy::Temporal => {
+                        r.render_instant_metalfx(
+                            w,
+                            h,
+                            if history {
+                                policy.temporal_samples(false)
+                            } else if spp > 64 {
+                                2
+                            } else {
+                                1
+                            },
+                            8,
+                            if spp > 64 { 4 } else { 3 },
+                            !history,
+                        )
+                        .unwrap()
+                        .0
+                    }
+                    Strategy::Adaptive => {
+                        r.set_adaptive_sampling_with_floor(
+                            pm_studio::environment::AdaptiveSampling {
+                                enabled: true,
+                                min_samples: policy.floor(8, spp),
+                                relative_error: 0.08,
+                                absolute_error: 0.001,
+                            },
+                            true,
+                        );
+                        r.trace(spp, 8, true, clamp);
+                        let d = pm_studio::oidn::Denoiser::new().unwrap();
+                        d.set_half_resolution_guides(true);
+                        let failure = std::cell::Cell::new(None);
+                        let pixels = r
+                            .finish_with_layers(&|color, shade, albedo, normal| {
+                                if diagnose {
+                                    eprintln!(
+                                        "frame {frame} albedo {} normal {}",
+                                        rgb_summary(albedo),
+                                        rgb_summary(normal)
+                                    );
+                                }
+                                for (layer, rgb) in [("beauty", color), ("shade", shade)] {
+                                    if diagnose {
+                                        eprintln!(
+                                            "frame {frame} {layer} before OIDN {}",
+                                            rgb_summary(rgb)
+                                        );
+                                    }
+                                    if let Err(error) =
+                                        d.run(rgb, albedo, normal, 4, w as usize, h as usize)
+                                    {
+                                        failure
+                                            .set(Some(format!("frame {frame} {layer}: {error}")));
+                                        return Err(error);
+                                    }
+                                    if diagnose {
+                                        eprintln!(
+                                            "frame {frame} {layer} after OIDN {} {:?}",
+                                            rgb_summary(rgb),
+                                            d.timings()
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .0;
+                        // The editor can fall back to the noisy image. A benchmark
+                        // promising a denoised comparison must report that failure.
+                        if let Some(error) = failure.take() {
+                            panic!("Cannot compare a failed denoise: {error}");
+                        }
+                        pixels
+                    }
+                };
+                let seconds = timer.elapsed().as_secs_f64();
+                let reused = history && path == Strategy::Temporal;
+                history = !independent && path == Strategy::Temporal;
+                measure = serde_json::json!({"strategy":path,"history":reused,"requested_indirect_reuse":r.resampled_gi,"gi_history_available":r.timings.gi_history_available,"features":features,"seconds":seconds,"device_bytes":r.allocated_gpu_bytes()});
+                write_png(&out.join("candidate.png"), w, h, &pixels).unwrap();
+                if diagnose {
+                    measure["diagnostic"] = serde_json::json!(true);
+                    let lit = pixels.chunks_exact(4).filter(|p| p[..3] != [0; 3]).count();
+                    eprintln!("frame {frame} packed lit={lit}/{} strategy={path:?}", w * h);
+                    if path == Strategy::Adaptive {
+                        let counts = r.sample_counts();
+                        let sampled = counts.iter().filter(|&&c| c > 0.).count();
+                        eprintln!(
+                            "frame {frame} sampled={sampled}/{} raw {}",
+                            w * h,
+                            rgb_summary(&r.linear_beauty())
+                        );
+                        // Recompose the same accumulation after saving the candidate.
+                        // No new paths or guide samples. Keep the exact display
+                        // transform, emission and catcher used for the comparison.
+                        let (noisy, _) = r.finish(0);
+                        write_png(&out.join("before-denoise.png"), w, h, &noisy).unwrap();
+                        let samples = image::ImageBuffer::<image::Luma<u16>, _>::from_fn(
+                            w, h, |x, y| {
+                                let c = counts[(y * w + x) as usize];
+                                assert_eq!(c, c as u16 as f32, "invalid sample count");
+                                image::Luma([c as u16])
+                            },
+                        );
+                        samples.save(out.join("sample-counts.png")).unwrap();
+                    }
+                }
             }
-        });
-    let data = map
-        .pixels
-        .iter()
-        .flat_map(|p| [p.x, p.y, p.z, 1.])
-        .collect();
-    exr(&out.join("world.exr"), map.width, map.height, data);
-    let manifest = serde_json::json!({"scene":name,"time":time,"size":[w,h],"samples":spp,"bounces":8,"clamp":clamp,"adapter":r.adapter,"seconds":start.elapsed().as_secs_f64(),"hardware_rt":r.uses_hardware_rt(),"map":{"rotation":map.rotation,"intensity":map.intensity,"visible":s.world.hdri.as_ref().map_or_else(||s.world.sky.is_some_and(|s|s.visible),|m|m.visible)},"sun":s.world.sun(),"source":"scene.rs corpus, starlight finish","floor_albedo":0.82});
-    std::fs::write(
-        out.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(out.join("scene.json"), serde_json::to_string(&s).unwrap()).unwrap();
-    // Make layer identity explicit for region masks, including shared instances.
-    let layers: Vec<_> = s.instances.iter().enumerate().map(|(i,p)|serde_json::json!({"layer":p.layer.unwrap_or_else(||s.layers.as_ref().and_then(|l|l.get(p.object).copied()).unwrap_or(p.object as u32)),"object":p.object,"placement":i})).collect();
-    std::fs::write(
-        out.join("placements.json"),
-        serde_json::to_string(&layers).unwrap(),
-    )
-    .unwrap();
-    eprintln!(
-        "{name}: {w}x{h} {spp}spp {:.2}s",
-        start.elapsed().as_secs_f64()
-    );
+            #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
+            panic!("--candidate requires macOS with oidn and metalfx");
+        } else {
+            r.trace(spp, 8, true, clamp);
+            let pixels = r.linear_beauty();
+            exr(&out.join("studio.exr"), w, h, pixels.clone());
+            let mut bytes = Vec::with_capacity(pixels.len() * 4);
+            for p in pixels {
+                bytes.extend(p.to_le_bytes());
+            }
+            std::fs::write(out.join("studio.rgba32f"), bytes).unwrap();
+            let ids = r.first_hit_ids();
+            std::fs::write(
+                out.join("studio.ids"),
+                ids.iter()
+                    .flat_map(|id| id.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let (display, _) = r.finish(0);
+            write_png(&out.join("studio.png"), w, h, &display).unwrap();
+        }
+        let map = s
+            .world
+            .hdri
+            .clone()
+            .or_else(|| s.world.sky.map(|sky| sky.bake(128, 64)))
+            .unwrap_or_else(|| {
+                let (mw, mh) = (256, 128);
+                let pixels = (0..mh)
+                    .flat_map(|y| {
+                        let dy = (std::f32::consts::PI * (y as f32 + 0.5) / mh as f32).cos();
+                        let color = if dy < 0. {
+                            s.environment.1 * (1. - 0.5 * (-dy * 4.).clamp(0., 1.))
+                        } else {
+                            s.environment.1 * (1. - dy) + s.environment.0 * dy
+                        };
+                        std::iter::repeat_n(color, mw as usize)
+                    })
+                    .collect();
+                EnvironmentMap {
+                    width: mw,
+                    height: mh,
+                    pixels,
+                    ..Default::default()
+                }
+            });
+        let data = map
+            .pixels
+            .iter()
+            .flat_map(|p| [p.x, p.y, p.z, 1.])
+            .collect();
+        exr(&out.join("world.exr"), map.width, map.height, data);
+        let mut manifest = serde_json::json!({"scene":name,"candidate":measure,"variant":variant,"orbit_frame":frame,"time":time,"size":[w,h],"samples":spp,"bounces":8,"clamp":clamp,"adapter":r.adapter,"seconds":start.elapsed().as_secs_f64(),"hardware_rt":r.uses_hardware_rt(),"map":{"rotation":map.rotation,"intensity":map.intensity,"visible":s.world.hdri.as_ref().map_or_else(||s.world.sky.is_some_and(|s|s.visible),|m|m.visible)},"sun":s.world.sun(),"source":"scene.rs corpus, starlight finish","floor_albedo":0.82});
+        if !fiber_layers.is_empty() {
+            manifest["fiber_layers"] = serde_json::json!(fiber_layers);
+        }
+        std::fs::write(
+            out.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(out.join("scene.json"), serde_json::to_string(&s).unwrap()).unwrap();
+        // Make layer identity explicit for region masks, including shared instances.
+        let layers: Vec<_> = s.instances.iter().enumerate().map(|(i,p)|serde_json::json!({"layer":p.layer.unwrap_or_else(||s.layers.as_ref().and_then(|l|l.get(p.object).copied()).unwrap_or(p.object as u32)),"object":p.object,"placement":i})).collect();
+        std::fs::write(
+            out.join("placements.json"),
+            serde_json::to_string(&layers).unwrap(),
+        )
+        .unwrap();
+        eprintln!(
+            "{name}: {w}x{h} {spp}spp {:.2}s",
+            start.elapsed().as_secs_f64()
+        );
+    }
 }

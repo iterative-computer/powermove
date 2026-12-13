@@ -29,7 +29,7 @@ def scalar(nodes, op, a=None, b=None):
     return n
 
 
-def build(out, samples):
+def build(out, samples, denoise=False, seed=17, batch=1):
     data = json.loads((out / 'scene.json').read_text())
     meta = json.loads((out / 'manifest.json').read_text())
     scale = data['meters_per_unit']
@@ -47,9 +47,12 @@ def build(out, samples):
         device.use = device.type == 'METAL'
     scene.cycles.device = 'GPU'
     scene.cycles.samples = samples
-    scene.cycles.seed = 17
+    scene.cycles.seed = seed
     scene.cycles.use_adaptive_sampling = False
-    scene.cycles.use_denoising = False
+    scene.cycles.use_denoising = denoise
+    if denoise:
+        scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+        scene.cycles.denoising_input_passes = 'RGB_ALBEDO_NORMAL'
     scene.cycles.max_bounces = 8
     scene.cycles.diffuse_bounces = 8
     scene.cycles.glossy_bounces = 8
@@ -308,6 +311,10 @@ def build(out, samples):
         mesh.materials.append(mat)
         obj = bpy.data.objects.new(label, mesh)
         scene.collection.objects.link(obj)
+        # Cycles removes non-catcher meshes from its unoccluded lighting
+        # pass. Keep mesh emitters in BOTH passes or the shadow ratio loses
+        # the actual light source and the floor shadows disappear.
+        obj.is_shadow_catcher = data['shadow_catcher']
         obj.visible_camera = False
         obj.visible_shadow = False  # Studio's visibility traversal excludes explicit lights.
         return obj
@@ -379,11 +386,13 @@ def build(out, samples):
         links.new(add.outputs[0], output.inputs['Volume'])
         return mat
 
+    atmosphere = None
     fog = data['world']['atmosphere']
     if fog['density']:
         bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=fog['distance']*scale,
                                            location=vector(data['camera']['position'])*scale)
         obj = bpy.context.object
+        atmosphere = obj
         obj.name = 'finite camera-centered atmosphere'
         obj.data.materials.append(fog_material('atmosphere', fog['density'], fog['color'], fog['anisotropy'], fog))
         warnings.append('Global fog: shared camera-centered sphere; Cycles tessellation approximates the analytic boundary')
@@ -416,70 +425,94 @@ def build(out, samples):
         floor.data.materials.append(mat)
         warnings.append('Display-only catcher: physical metrics exclude the void; display shadow ratios use Cycles catcher alpha')
 
-    c = data['camera']
     camera = bpy.data.cameras.new('camera')
     obj = bpy.data.objects.new('camera', camera)
     scene.collection.objects.link(obj)
-    obj.location = vector(c['position']) * scale
-    forward = (vector(c['target']) - vector(c['position'])).normalized()
-    right = forward.cross(Vector((0, 1, 0)))
-    right = right.normalized() if right.length > 1e-6 else Vector((1, 0, 0))
-    up = right.cross(forward)
-    obj.rotation_euler = Matrix((right, up, -forward)).transposed().to_euler()
-    camera.sensor_fit = 'VERTICAL'
-    camera.sensor_height = 24
-    camera.lens = 12 / math.tan(math.radians(c['fov'])/2)
-    camera.clip_start = 0.00001
-    camera.clip_end = 100000
-    camera.dof.use_dof = c['f_stop'] > 0
-    if camera.dof.use_dof:
-        camera.dof.aperture_fstop = c['f_stop']
-        focus = vector(c['focus'] or c['target']) - vector(c['position'])
-        camera.dof.focus_distance = focus.dot(forward) * scale
-    scene.camera = obj
-    scene.render.image_settings.file_format = 'OPEN_EXR'
-    scene.render.image_settings.color_mode = 'RGBA'
-    scene.render.image_settings.color_depth = '32'
-    scene.render.filepath = str(out / 'cycles.exr')
-    start = time.perf_counter()
-    if dispersive:
-        # Wavelength channels do not exchange energy in this RGB contract.
-        # Render each at its own IOR, then retain that channel. Adding three
-        # colored BSDF closures would inject unnecessary channel-selection noise.
-        rgba = np.zeros((meta['size'][1],meta['size'][0],4),dtype=np.float32)
+    root = out
+    if batch > 1:
         scene.render.use_persistent_data = True
-        for band in range(3):
-            for node,material in dispersive:
-                node.inputs['IOR'].default_value = material['ior'] + material['dispersion']*.04*(band-1)
-            path = out / f'cycles-band-{band}.exr'
-            scene.render.filepath = str(path)
+    for index in range(batch):
+        if batch > 1:
+            out = root.parent / f'{index:03}'
+        if index:
+            # Batch mode is only used with the camera-only yardstick sweep.
+            # Reuse requires exactly the same world, materials and geometry.
+            next_meta = json.loads((out / 'manifest.json').read_text())
+            for key in ('size','map','sun','scene','variant'):
+                if next_meta[key] != meta[key]:
+                    raise ValueError(f'inconsistent camera sweep: {key}')
+            current = json.loads((out / 'scene.json').read_text())
+            if current.keys() != data.keys() or any(current[k] != data[k] for k in data if k != 'camera'):
+                raise ValueError('only the camera may change during a sweep')
+            c = current['camera']
+            del current
+        else:
+            c = data['camera']
+        if atmosphere is not None:
+            atmosphere.location = vector(c['position']) * scale
+        obj.location = vector(c['position']) * scale
+        forward = (vector(c['target']) - vector(c['position'])).normalized()
+        right = forward.cross(Vector((0, 1, 0)))
+        right = right.normalized() if right.length > 1e-6 else Vector((1, 0, 0))
+        up = right.cross(forward)
+        obj.rotation_euler = Matrix((right, up, -forward)).transposed().to_euler()
+        camera.sensor_fit = 'VERTICAL'
+        camera.sensor_height = 24
+        camera.lens = 12 / math.tan(math.radians(c['fov'])/2)
+        camera.clip_start = 0.00001
+        camera.clip_end = 100000
+        camera.dof.use_dof = c['f_stop'] > 0
+        if camera.dof.use_dof:
+            camera.dof.aperture_fstop = c['f_stop']
+            focus = vector(c['focus'] or c['target']) - vector(c['position'])
+            camera.dof.focus_distance = focus.dot(forward) * scale
+        scene.camera = obj
+        scene.render.image_settings.file_format = 'OPEN_EXR'
+        scene.render.image_settings.color_mode = 'RGBA'
+        scene.render.image_settings.color_depth = '32'
+        scene.render.filepath = str(out / 'cycles.exr')
+        start = time.perf_counter()
+        if dispersive:
+            # Wavelength channels do not exchange energy in this RGB contract.
+            # Render each at its own IOR, then retain that channel. Adding three
+            # colored BSDF closures would inject unnecessary channel-selection noise.
+            rgba = np.zeros((meta['size'][1],meta['size'][0],4),dtype=np.float32)
+            scene.render.use_persistent_data = True
+            for band in range(3):
+                for node,material in dispersive:
+                    node.inputs['IOR'].default_value = material['ior'] + material['dispersion']*.04*(band-1)
+                path = out / f'cycles-band-{band}.exr'
+                scene.render.filepath = str(path)
+                bpy.ops.render.render(write_still=True)
+                image = bpy.data.images.load(str(path),check_existing=False)
+                part = np.asarray(image.pixels[:],dtype=np.float32).reshape(meta['size'][1],meta['size'][0],4)[::-1]
+                rgba[...,band] = part[...,band]
+                rgba[...,3] += part[...,3]/3
+                bpy.data.images.remove(image)
+            image = bpy.data.images.new('Combined RGB reference',width=meta['size'][0],height=meta['size'][1],alpha=True,float_buffer=True)
+            image.pixels.foreach_set(rgba[::-1].ravel())
+            image.filepath_raw = str(out / 'cycles.exr')
+            image.file_format = 'OPEN_EXR'
+            image.save()
+        else:
             bpy.ops.render.render(write_still=True)
-            image = bpy.data.images.load(str(path),check_existing=False)
-            part = np.asarray(image.pixels[:],dtype=np.float32).reshape(meta['size'][1],meta['size'][0],4)[::-1]
-            rgba[...,band] = part[...,band]
-            rgba[...,3] += part[...,3]/3
-            bpy.data.images.remove(image)
-        image = bpy.data.images.new('Combined RGB reference',width=meta['size'][0],height=meta['size'][1],alpha=True,float_buffer=True)
-        image.pixels.foreach_set(rgba[::-1].ravel())
-        image.filepath_raw = str(out / 'cycles.exr')
-        image.file_format = 'OPEN_EXR'
-        image.save()
-    else:
-        bpy.ops.render.render(write_still=True)
-        image = bpy.data.images.load(str(out / 'cycles.exr'), check_existing=False)
-        rgba = np.asarray(image.pixels[:], dtype=np.float32).reshape(meta['size'][1], meta['size'][0], 4)[::-1]
-    np.save(out / 'cycles.npy', rgba)
-    result = dict(blender=bpy.app.version_string, device=[d.name for d in devices], samples=samples, channel_renders=3 if dispersive else 1,
-                  seconds=time.perf_counter()-start, warnings=warnings,
-                  filter_glossy=scene.cycles.blur_glossy,
-                  reflective_caustics=scene.cycles.caustics_reflective,
-                  refractive_caustics=scene.cycles.caustics_refractive,
-                  mnee_configured=False,
-                  sky_reference='Studio-baked map; tests transport, not independent sky accuracy')
-    (out / 'cycles-meta.json').write_text(json.dumps(result, indent=2))
-    print('YARDSTICK_RENDER', json.dumps(result))
+            image = bpy.data.images.load(str(out / 'cycles.exr'), check_existing=False)
+            rgba = np.asarray(image.pixels[:], dtype=np.float32).reshape(meta['size'][1], meta['size'][0], 4)[::-1]
+        np.save(out / 'cycles.npy', rgba)
+        result = dict(seed=seed, denoised=denoise, blender=bpy.app.version_string, device=[d.name for d in devices], samples=samples, channel_renders=3 if dispersive else 1,
+                      seconds=time.perf_counter()-start, warnings=warnings,
+                      filter_glossy=scene.cycles.blur_glossy,
+                      reflective_caustics=scene.cycles.caustics_reflective,
+                      refractive_caustics=scene.cycles.caustics_refractive,
+                      mnee_configured=False,
+                      sky_reference='Studio-baked map; tests transport, not independent sky accuracy')
+        (out / 'cycles-meta.json').write_text(json.dumps(result, indent=2))
+        print('YARDSTICK_RENDER', json.dumps(result))
+        bpy.data.images.remove(image)
 
 
 if __name__ == '__main__':
     args = sys.argv[sys.argv.index('--')+1:]
-    build(pathlib.Path(args[0]), int(args[1]))
+    build(pathlib.Path(args[0]), int(args[1]), '--denoise' in args,
+          int(args[args.index('--seed')+1]) if '--seed' in args else 17,
+          int(args[args.index('--batch')+1]) if '--batch' in args else 1)

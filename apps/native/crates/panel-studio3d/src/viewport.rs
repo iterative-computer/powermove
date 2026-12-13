@@ -72,7 +72,7 @@ pub struct Scene {
     /// An active authored camera can store camera navigation.
     pub has_camera: bool,
     pub lens: Lens,
-    /// Perspective lens retained separately from an orthographic shot camera.
+    /// Independent editor lens used for framing, picking and drag distances.
     pub editor_lens: Lens,
     pub width: f64,
     pub height: f64,
@@ -171,6 +171,44 @@ impl Eye {
             }
         }
     }
+    /// Signed translation along a move handle, in world units.
+    pub fn axis_drag(&self, pivot: Vec3, axis: Vec3, extent: f64, delta: [f64; 2]) -> Option<f64> {
+        let (base, z0) = self.project(pivot)?;
+        let (tip, z1) = self.project(add(pivot, mul(axis, extent)))?;
+        let (x, y) = (tip[0] - base[0], tip[1] - base[1]);
+        let squared = x * x + y * y;
+        if squared < 1e-9 {
+            return None;
+        }
+        let fraction = (delta[0] * x + delta[1] * y) / squared;
+        if self.ortho() {
+            return Some(extent * fraction);
+        }
+        // Invert perspective division along the line. Past its vanishing
+        // point the intersection would be behind the eye.
+        let denominator = z1 + fraction * (z0 - z1);
+        if denominator <= 1e-6 * z1 {
+            return None;
+        }
+        Some(extent * fraction * z0 / denominator)
+    }
+    /// Preserve where the pointer grabbed a two-axis handle, away from the pivot.
+    pub fn plane_drag(&self, pivot: Vec3, normal: Vec3, start: [f64; 2], delta: [f64; 2]) -> Option<Vec3> {
+        let meet = |px| {
+            let ray = self.ray(px);
+            let den = dot(ray.dir, normal);
+            if den.abs() < 1e-6 {
+                return None;
+            }
+            let t = dot(sub(pivot, ray.origin), normal) / den;
+            if !self.ortho() && t <= 0. {
+                return None;
+            }
+            Some(add(ray.origin, mul(ray.dir, t)))
+        };
+        let end = [start[0] + delta[0], start[1] + delta[1]];
+        Some(sub(meet(end)?, meet(start)?))
+    }
     /// World units per composition pixel at a point (for handle sizes).
     pub fn units_per_pixel(&self, p: Vec3) -> f64 {
         let (f, _, _) = basis(self.pose);
@@ -188,6 +226,26 @@ impl Eye {
     }
 }
 impl Scene {
+    /// Start at the shot's location and orientation, with the editor's own lens.
+    pub fn editor_pose(&self) -> Pose {
+        Pose { zoom: 1., ..self.shot }
+    }
+
+    /// Camera edits temporarily use the custom-view renderer. Express the
+    /// shot's projection in its zoom units until the camera edit commits.
+    pub fn shot_preview_zoom(&self, pose: Pose) -> f64 {
+        let Lens::Perspective { fov, .. } = self.editor_lens else {
+            return pose.zoom;
+        };
+        let tan = (fov.to_radians() / 2.).tan();
+        match self.lens {
+            Lens::Perspective { fov, .. } => pose.zoom * tan / (fov.to_radians() / 2.).tan(),
+            Lens::Orthographic { .. } => {
+                pose.zoom * length(sub(pose.position, pose.target)) * tan / 3.
+            }
+        }
+    }
+
     pub fn eye(&self, free: Option<Pose>) -> Eye {
         Eye {
             pose: free.unwrap_or(self.shot),
@@ -575,7 +633,7 @@ fn build_scene(
         fov: if legacy_framing {
             default_camera.fov
         } else {
-            n("fov", 45.)
+            pm_eval::space3d::EDITOR_FOV
         },
         aspect: width / height,
         near: n("near", 0.01).max(1e-4),
@@ -1494,6 +1552,50 @@ mod tests {
             width: 1920.,
             height: 1080.,
         }
+    }
+    #[test]
+    fn move_axis_tracks_pointer_in_perspective_and_orthographic_views() {
+        let mut e = eye();
+        e.pose.roll = 27.;
+        let pivot = [1., -0.5, 0.];
+        let axis = [0.6, 0., 0.8];
+        for lens in [e.lens, Lens::Orthographic { width: 16., height: 9. }] {
+            e.lens = lens;
+            let base = e.project(pivot).unwrap().0;
+            for distance in [-4., -1., 0., 0.25, 1., 3., 5.] {
+                let end = e.project(add(pivot, mul(axis, distance))).unwrap().0;
+                let d = [end[0] - base[0], end[1] - base[1]];
+                // Crossing the axis sideways must not move the object along it.
+                let delta = [d[0] - d[1] * 0.3, d[1] + d[0] * 0.3];
+                for extent in [0.3, 1., 2.] {
+                    let actual = e.axis_drag(pivot, axis, extent, delta).unwrap();
+                    assert!((actual - distance).abs() < 1e-9, "{actual} vs {distance}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn moving_past_a_vanishing_point_never_flips_the_selection() {
+        let e = eye();
+        let pivot = [0.; 3];
+        assert!(e.axis_drag(pivot, [0., 0., 1.], 1., [5., 0.]).is_none());
+        assert!(e.axis_drag(pivot, [0.6, 0., -0.8], 1., [1200., 0.]).is_none());
+        let plane = [0., -1., 0.];
+        let start = e.project(plane).unwrap().0;
+        assert!(e.plane_drag(plane, [0., 1., 0.], start, [0., -200.]).is_none());
+    }
+    #[test]
+    fn planar_drag_has_no_jump_when_grabbed_off_center() {
+        let e = eye();
+        let pivot = [0.; 3];
+        let normal = [0., 0., 1.];
+        let start = e.project([1., 1., 0.]).unwrap().0;
+        assert_eq!(e.plane_drag(pivot, normal, start, [0.; 2]), Some([0.; 3]));
+        let end = e.project([1.1, 0.8, 0.]).unwrap().0;
+        let delta = [end[0] - start[0], end[1] - start[1]];
+        let moved = e.plane_drag(pivot, normal, start, delta).unwrap();
+        assert!(length(sub(moved, [0.1, -0.2, 0.])) < 1e-9);
+        assert!(e.plane_drag(pivot, [1., 0., 0.], [960., 540.], delta).is_none());
     }
     #[test]
     fn projecting_and_casting_round_trip() {

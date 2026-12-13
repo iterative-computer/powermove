@@ -47,6 +47,10 @@ struct StudioResourceCacheInner {
         (std::path::PathBuf, u64, Option<std::time::SystemTime>),
         Arc<pm_scene3d::render::Resource>,
     )>,
+    environments: Vec<(
+        (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        Arc<pm_studio3d_engine::environment::EnvironmentMap>,
+    )>,
     meshes: Vec<Arc<Mesh>>,
     images: Vec<Arc<Vec<u8>>>,
     warming: std::collections::HashSet<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>,
@@ -55,6 +59,7 @@ impl StudioResourceCache {
     pub fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.resources.clear();
+            inner.environments.clear();
             inner.meshes.clear();
             inner.images.clear();
             inner.warming.clear();
@@ -63,6 +68,39 @@ impl StudioResourceCache {
     fn file_stamp(path: &std::path::Path) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
         let meta = std::fs::metadata(path).ok()?;
         Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
+    }
+    fn get_environment(
+        &self,
+        stamp: &(std::path::PathBuf, u64, Option<std::time::SystemTime>),
+    ) -> Option<Arc<pm_studio3d_engine::environment::EnvironmentMap>> {
+        let inner = self.inner.lock().ok()?;
+        inner
+            .environments
+            .iter()
+            .find(|(k, _)| k == stamp)
+            .map(|(_, m)| m.clone())
+    }
+    fn put_environment(
+        &self,
+        stamp: (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        map: Arc<pm_studio3d_engine::environment::EnvironmentMap>,
+    ) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(pos) = inner.environments.iter().position(|(k, _)| k == &stamp) {
+                inner.environments.remove(pos);
+            }
+            inner.environments.push((stamp, map));
+            while inner.environments.len() > 4
+                || inner
+                    .environments
+                    .iter()
+                    .map(|(_, m)| m.pixel_slice().len() * std::mem::size_of::<Vec3>())
+                    .sum::<usize>()
+                    > 32 * 1024 * 1024
+            {
+                inner.environments.remove(0);
+            }
+        }
     }
     fn get_resource(
         &self,
@@ -85,8 +123,18 @@ impl StudioResourceCache {
                 inner.resources.remove(pos);
             }
             inner.resources.push((stamp, resource));
-            while inner.resources.len() > 4 {
+            while inner.resources.len() > 32 {
                 inner.resources.remove(0);
+            }
+        }
+    }
+    fn retain_mesh(&self, mesh: Arc<Mesh>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if !inner.meshes.iter().any(|m| Arc::ptr_eq(m, &mesh)) {
+                inner.meshes.push(mesh);
+                while inner.meshes.len() > 512 {
+                    inner.meshes.remove(0);
+                }
             }
         }
     }
@@ -97,7 +145,7 @@ impl StudioResourceCache {
                     inner.meshes.push(mesh);
                 }
             }
-            while inner.meshes.len() > 128 {
+            while inner.meshes.len() > 512 {
                 inner.meshes.remove(0);
             }
             for img in images {
@@ -105,7 +153,7 @@ impl StudioResourceCache {
                     inner.images.push(img);
                 }
             }
-            while inner.images.len() > 64 {
+            while inner.images.len() > 256 {
                 inner.images.remove(0);
             }
         }
@@ -128,6 +176,7 @@ pub struct DocumentSource {
     snapshot: pm_kernel::Snapshot,
     media: pm_export::render::MediaPaths,
     meshes: Mutex<HashMap<String, Arc<Mesh>>>,
+    mesh_bounds: Mutex<HashMap<usize, (Arc<Mesh>, (Vec3, Vec3))>>,
     // Retaining the source makes identity safe against address reuse and
     // Arc::make_mut. Deformed geometry has a new identity.
     imported_meshes: Mutex<HashMap<usize, (Arc<pm_scene3d::render::Geometry>, Arc<Mesh>)>>,
@@ -165,6 +214,12 @@ fn xyz(p: &Value) -> Vec3 {
 fn color(p: &Value, key: &str, default: &str) -> Vec3 {
     srgb_hex(val(&p[key]).as_str().unwrap_or(default))
 }
+fn shared_mesh_cache() -> &'static Mutex<HashMap<String, std::sync::Weak<Mesh>>> {
+    static SHARED: std::sync::OnceLock<Mutex<HashMap<String, std::sync::Weak<Mesh>>>> =
+        std::sync::OnceLock::new();
+    SHARED.get_or_init(Default::default)
+}
+
 impl DocumentSource {
     pub(super) fn revision(&self) -> u64 {
         self.snapshot.revision
@@ -194,6 +249,7 @@ impl DocumentSource {
             },
             media,
             meshes: Mutex::default(),
+            mesh_bounds: Mutex::default(),
             imported_meshes: Mutex::default(),
             resources: Mutex::default(),
             resolved: Mutex::default(),
@@ -226,29 +282,39 @@ impl DocumentSource {
     /// worker so entering the 3D section during scrub or playback hits warm
     /// parsed geometry, converted meshes, and decoded textures.
     pub fn spawn_prewarm(self: &Arc<Self>, composition: &str) {
-        let Some(cache) = self.shared_resources.clone() else {
+        if self.shared_resources.is_none() {
             return;
-        };
+        }
         let Ok(comp) = pm_eval::Comp::resolve(&self.snapshot.document, composition) else {
             return;
         };
-        let mut to_warm = Vec::new();
+        let ids: Vec<_> = comp.layers().into_iter()
+            .filter(|layer| pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object))
+            .filter_map(|layer| crate::frame_inputs::model_asset_id(layer))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let source = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("pm-studio-prewarm".into())
+            .spawn(move || {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+                source.warm_models(ids, u64::MAX);
+            });
+    }
+
+    /// Runs on a utility worker. Even file metadata can block on cloud media.
+    pub(crate) fn warm_models(
+        &self,
+        ids: impl IntoIterator<Item = String>,
+        mut remaining_bytes: u64,
+    ) {
+        let Some(cache) = &self.shared_resources else {
+            return;
+        };
         let mut seen = std::collections::HashSet::new();
-        for layer in comp.layers() {
-            if pm_eval::parenting::Role3d::of(layer) != Some(pm_eval::parenting::Role3d::Object) {
-                continue;
-            }
-            let Some(asset_id) = layer
-                .get("d")
-                .and_then(|d| d.get("data"))
-                .and_then(|d| d.get("object"))
-                .and_then(|o| o.get("source"))
-                .and_then(|s| s.get("assetId"))
-                .and_then(|id| pm_eval::node::string(Some(id)))
-                .map(|s| s.to_string_lossy())
-            else {
-                continue;
-            };
+        for asset_id in ids {
             if !seen.insert(asset_id.clone()) {
                 continue;
             }
@@ -261,51 +327,46 @@ impl DocumentSource {
             if cache.get_resource(&stamp).is_some() {
                 continue;
             }
+            // Budget file bytes, not an estimate of decoded memory. A model
+            // outside the speculative budget will load normally at its cut.
+            if stamp.1 > remaining_bytes {
+                continue;
+            }
             let should_warm = cache
                 .inner
                 .lock()
                 .ok()
                 .is_some_and(|mut inner| inner.warming.insert(stamp.clone()));
-            if should_warm {
-                to_warm.push((asset_id, stamp));
+            if !should_warm {
+                continue;
             }
-        }
-        if to_warm.is_empty() {
-            return;
-        }
-        let source = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("pm-studio-prewarm".into())
-            .spawn(move || {
-                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
-                for (asset_id, stamp) in to_warm {
-                    if let Ok(resource) = source.resource(&asset_id) {
-                        let mut warmed_meshes = Vec::new();
-                        let mut warmed_images = Vec::new();
-                        if let Ok(parts) = resource.parts(0.) {
-                            for part in &parts {
-                                if let Ok(mesh) = source.imported_mesh(&part.geometry) {
-                                    warmed_meshes.push(mesh);
-                                }
-                            }
+            remaining_bytes -= stamp.1;
+            if let Ok(resource) = self.resource(&asset_id) {
+                let mut warmed_meshes = Vec::new();
+                let mut warmed_images = Vec::new();
+                if let Ok(parts) = resource.parts(0.) {
+                    for part in &parts {
+                        if let Ok(mesh) = self.imported_mesh(&part.geometry) {
+                            warmed_meshes.push(mesh);
                         }
-                        if let pm_scene3d::import::Model::Gltf(model) = &resource.model {
-                            let mut seen_imgs = std::collections::HashSet::new();
-                            for (tex_idx, tex) in model.textures.iter().enumerate() {
-                                if seen_imgs.insert(tex.image)
-                                    && let Ok(pixels) = imported::image(&resource, tex_idx)
-                                {
-                                    warmed_images.push(pixels);
-                                }
-                            }
-                        }
-                        cache.retain_warmed(warmed_meshes, warmed_images);
-                    }
-                    if let Ok(mut inner) = cache.inner.lock() {
-                        inner.warming.remove(&stamp);
                     }
                 }
-            });
+                if let pm_scene3d::import::Model::Gltf(model) = &resource.model {
+                    let mut seen_imgs = std::collections::HashSet::new();
+                    for (tex_idx, tex) in model.textures.iter().enumerate() {
+                        if seen_imgs.insert(tex.image)
+                            && let Ok(pixels) = imported::image(&resource, tex_idx)
+                        {
+                            warmed_images.push(pixels);
+                        }
+                    }
+                }
+                cache.retain_warmed(warmed_meshes, warmed_images);
+            }
+            if let Ok(mut inner) = cache.inner.lock() {
+                inner.warming.remove(&stamp);
+            }
+        }
     }
     pub fn with_text_fonts(self, fonts: Box<dyn pm_render::text::TextFonts>) -> Self {
         self.text
@@ -442,7 +503,11 @@ impl DocumentSource {
         }
         let mut file = std::fs::File::open(path).map_err(|e| format!("3D model resource: {e}"))?;
         use std::io::Read;
-        let mut bytes = vec![];
+        let cap = file
+            .metadata()
+            .ok()
+            .map_or(0, |m| (m.len() as usize).min(pm_scene3d::import::MAX_BYTES));
+        let mut bytes = Vec::with_capacity(cap);
         file.by_ref()
             .take(pm_scene3d::import::MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -510,12 +575,36 @@ impl DocumentSource {
             cache.push(entry);
             return Ok(image);
         }
-        let image = Arc::new(pm_studio3d_engine::environment::EnvironmentMap::load(path)?);
+        drop(cache);
+        let stamp = self
+            .shared_resources
+            .as_ref()
+            .and_then(|_| StudioResourceCache::file_stamp(path));
+        let image = if let (Some(shared), Some(stamp)) = (&self.shared_resources, &stamp)
+            && let Some(cached) = shared.get_environment(stamp)
+        {
+            cached
+        } else {
+            let loaded = Arc::new(
+                pm_studio3d_engine::environment::EnvironmentMap::load(path)?.into_shared()?,
+            );
+            if let (Some(shared), Some(stamp)) = (&self.shared_resources, stamp) {
+                shared.put_environment(stamp, loaded.clone());
+            }
+            loaded
+        };
+        let mut cache = self
+            .environment_maps
+            .lock()
+            .map_err(|_| "World image cache poisoned")?;
+        if let Some(index) = cache.iter().position(|(key, _)| key == id) {
+            cache.remove(index);
+        }
         cache.push((id.into(), image.clone()));
         while cache.len() > 4
             || cache
                 .iter()
-                .map(|(_, m)| m.pixels.len() * std::mem::size_of::<Vec3>())
+                .map(|(_, m)| m.pixel_slice().len() * std::mem::size_of::<Vec3>())
                 .sum::<usize>()
                 > 32 * 1024 * 1024
         {
@@ -534,6 +623,135 @@ impl DocumentSource {
                 &pm_render::scene3d::model::source_of(&map)?.geometry(),
             ))
         })
+    }
+    fn prewarm_imported_meshes(&self, parts: &[pm_scene3d::render::Part]) -> Result<(), String> {
+        if parts.len() <= 1 {
+            return Ok(());
+        }
+        let missing: Vec<Arc<pm_scene3d::render::Geometry>> = {
+            let cache = self
+                .imported_meshes
+                .lock()
+                .map_err(|_| "Studio imported mesh cache poisoned")?;
+            let mut seen = std::collections::HashSet::new();
+            parts
+                .iter()
+                .filter_map(|part| {
+                    let ptr = Arc::as_ptr(&part.geometry) as usize;
+                    if !cache.contains_key(&ptr) && seen.insert(ptr) {
+                        Some(part.geometry.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if missing.len() <= 1 {
+            return Ok(());
+        }
+        // Reuse meshes already converted and retained in the shared cache
+        // before spending CPU converting and validating them again after edits.
+        let mut to_build = Vec::with_capacity(missing.len());
+        {
+            let shared = shared_mesh_cache()
+                .lock()
+                .map_err(|_| "Studio shared mesh cache poisoned")?;
+            let mut local_meshes = self
+                .meshes
+                .lock()
+                .map_err(|_| "Studio geometry cache poisoned")?;
+            let mut imported_cache = self
+                .imported_meshes
+                .lock()
+                .map_err(|_| "Studio imported mesh cache poisoned")?;
+            for geom in missing {
+                let key = format!("asset:{}", pm_scene3d::render::geometry_key(&geom));
+                let existing = local_meshes
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| shared.get(&key).and_then(std::sync::Weak::upgrade));
+                if let Some(arc) = existing {
+                    local_meshes.entry(key).or_insert_with(|| arc.clone());
+                    let ptr = Arc::as_ptr(&geom) as usize;
+                    if imported_cache.len() >= 512 {
+                        imported_cache.clear();
+                    }
+                    imported_cache.insert(ptr, (geom, arc));
+                } else {
+                    to_build.push((geom, key));
+                }
+            }
+        }
+        if to_build.is_empty() {
+            return Ok(());
+        }
+        let built: Vec<Result<(Arc<pm_scene3d::render::Geometry>, String, Mesh, (Vec3, Vec3)), String>> =
+            pm_model::parallel::map(to_build.len(), |i| {
+                let (geom, key) = &to_build[i];
+                let mesh = convert_mesh(geom);
+                pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
+                let bounds = mesh.bounds();
+                Ok((geom.clone(), key.clone(), mesh, bounds))
+            });
+        for item in built {
+            let (geom, key, mesh, bounds) = item?;
+            let arc = self.cached_mesh_validated(key, mesh)?;
+            let ptr = Arc::as_ptr(&geom) as usize;
+            {
+                let mut cache = self
+                    .imported_meshes
+                    .lock()
+                    .map_err(|_| "Studio imported mesh cache poisoned")?;
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(ptr, (geom, arc.clone()));
+            }
+            {
+                let mut bcache = self
+                    .mesh_bounds
+                    .lock()
+                    .map_err(|_| "Studio mesh bounds cache poisoned")?;
+                if bcache.len() >= 1024 {
+                    bcache.clear();
+                }
+                bcache.insert(Arc::as_ptr(&arc) as usize, (arc, bounds));
+            }
+        }
+        Ok(())
+    }
+    fn cached_mesh_validated(&self, key: String, mesh: Mesh) -> Result<Arc<Mesh>, String> {
+        let mut meshes = self
+            .meshes
+            .lock()
+            .map_err(|_| "Studio geometry cache poisoned")?;
+        if let Some(existing) = meshes.get(&key) {
+            return Ok(existing.clone());
+        }
+        let shared = shared_mesh_cache();
+        if let Some(existing) = shared
+            .lock()
+            .map_err(|_| "Studio shared mesh cache poisoned")?
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            meshes.insert(key, existing.clone());
+            return Ok(existing);
+        }
+        let mesh = Arc::new(mesh);
+        let mut cache = shared
+            .lock()
+            .map_err(|_| "Studio shared mesh cache poisoned")?;
+        cache.retain(|_, m| m.strong_count() > 0);
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key.clone(), Arc::downgrade(&mesh));
+        if let Some(shared_resources) = &self.shared_resources {
+            shared_resources.retain_mesh(mesh.clone());
+        }
+        meshes.insert(key, mesh.clone());
+        Ok(mesh)
     }
     fn imported_mesh(&self, geometry: &Arc<pm_scene3d::render::Geometry>) -> Result<Arc<Mesh>, String> {
         let key = Arc::as_ptr(geometry) as usize;
@@ -561,9 +779,7 @@ impl DocumentSource {
         }
         // Share immutable derived geometry across snapshot/provider replacement.
         // Weak entries keep neither old documents nor mesh data alive.
-        static SHARED: std::sync::OnceLock<Mutex<HashMap<String, std::sync::Weak<Mesh>>>> =
-            std::sync::OnceLock::new();
-        let shared = SHARED.get_or_init(Default::default);
+        let shared = shared_mesh_cache();
         if let Some(mesh) = shared
             .lock()
             .map_err(|_| "Studio shared mesh cache poisoned")?
@@ -584,6 +800,9 @@ impl DocumentSource {
             cache.clear();
         }
         cache.insert(key.clone(), Arc::downgrade(&mesh));
+        if let Some(shared_resources) = &self.shared_resources {
+            shared_resources.retain_mesh(mesh.clone());
+        }
         meshes.insert(key, mesh.clone());
         Ok(mesh)
     }
@@ -835,7 +1054,13 @@ impl SceneSource for DocumentSource {
         } else {
             (eye, target, n(cp, "zoom", 1.))
         };
-        let fov = 2. * ((n(cp, "fov", 45.).to_radians() / 2.).tan() / zoom).atan();
+        let lens_degrees = if view.is_some() {
+            pm_eval::space3d::EDITOR_FOV as f32
+        } else {
+            n(cp, "fov", 45.)
+        };
+        let half_tan = (lens_degrees.to_radians() / 2.).tan();
+        let fov = 2. * (half_tan / zoom).atan();
         let e = &r.scene["environment"];
         let ep = &e["p"];
         let env = color(ep, "ambientColor", "#FFFFFF") * n(ep, "ambient", 0.5);
@@ -882,13 +1107,55 @@ impl SceneSource for DocumentSource {
         };
         let mut failures = vec![];
         let mut instances = vec![];
-        environment::apply(
-            &r,
-            &mut scene,
-            &request.composition,
-            &mut failures,
-            &|source| self.environment_image(source),
-        )?;
+        // Preload uncached imported 3D models (e.g. GLB) in parallel with HDRI
+        // decoding in `environment::apply`. Any error is surfaced cleanly by
+        // the per-object `self.resource(asset)?` path below.
+        let preload_assets: Vec<&str> = r.scene["objects"]
+            .as_array()
+            .map(|objs| {
+                let cached = self.resources.lock().ok();
+                let mut seen = std::collections::HashSet::new();
+                objs.iter()
+                    .filter(|o| o.get("world").is_none() && o.get("fog").is_none() && o.get("scatter").is_none())
+                    .filter_map(|o| o["source"]["assetId"].as_str())
+                    .filter(|&a| {
+                        seen.insert(a)
+                            && cached
+                                .as_ref()
+                                .is_none_or(|c| !c.contains_key(a))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if preload_assets.is_empty() {
+            environment::apply(
+                &r,
+                &mut scene,
+                &request.composition,
+                &mut failures,
+                &|source| self.environment_image(source),
+            )?;
+        } else {
+            let env_result = std::thread::scope(|scope| {
+                let workers = preload_assets.len().min(4);
+                let chunk = preload_assets.len().div_ceil(workers);
+                for slice in preload_assets.chunks(chunk) {
+                    scope.spawn(move || {
+                        for &asset in slice {
+                            let _ = self.resource(asset);
+                        }
+                    });
+                }
+                environment::apply(
+                    &r,
+                    &mut scene,
+                    &request.composition,
+                    &mut failures,
+                    &|source| self.environment_image(source),
+                )
+            });
+            env_result?;
+        }
         let mut materials: Vec<GpuMaterial> = vec![];
         let mut map_layers = vec![];
         let mut map_indices = HashMap::new();
@@ -987,13 +1254,14 @@ impl SceneSource for DocumentSource {
                         data.normalization().map_err(|e| e.to_string())?;
                         return Ok(());
                     }
-                    for part in resource
+                    let parts = resource
                         .parts_with_overrides(
                             request.ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64,
                             &object["parts"],
                         )
-                        .map_err(|e| e.to_string())?
-                    {
+                        .map_err(|e| e.to_string())?;
+                    self.prewarm_imported_meshes(&parts)?;
+                    for part in parts {
                         let source_material = (object["useSourceMaterials"] == true)
                             .then_some(part.material.as_ref())
                             .flatten();
@@ -1225,14 +1493,32 @@ impl SceneSource for DocumentSource {
             &mut failures,
         )?;
         let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for instance in &instances {
-            let (a, z) = instance.mesh.bounds();
-            for x in [a.x, z.x] {
-                for y in [a.y, z.y] {
-                    for z in [a.z, z.z] {
-                        let p = instance.world.point(v3(x, y, z));
-                        low = low.min(p);
-                        high = high.max(p);
+        {
+            let mut bounds_cache = self
+                .mesh_bounds
+                .lock()
+                .map_err(|_| "Studio mesh bounds cache poisoned")?;
+            if bounds_cache.len() >= 1024 {
+                bounds_cache.clear();
+            }
+            for instance in &instances {
+                let ptr = Arc::as_ptr(&instance.mesh) as usize;
+                let (a, z) = if let Some((kept, bounds)) = bounds_cache.get(&ptr)
+                    && Arc::ptr_eq(kept, &instance.mesh)
+                {
+                    *bounds
+                } else {
+                    let bounds = instance.mesh.bounds();
+                    bounds_cache.insert(ptr, (instance.mesh.clone(), bounds));
+                    bounds
+                };
+                for x in [a.x, z.x] {
+                    for y in [a.y, z.y] {
+                        for z in [a.z, z.z] {
+                            let p = instance.world.point(v3(x, y, z));
+                            low = low.min(p);
+                            high = high.max(p);
+                        }
                     }
                 }
             }
@@ -1412,8 +1698,7 @@ impl SceneSource for DocumentSource {
                 orthographic_span: match choice {
                     super::ViewCamera::Orthographic { span, .. } => Some(*span as f32 * 0.5),
                     super::ViewCamera::Custom { view } if view.ortho => Some(
-                        (target - eye).length() * (n(cp, "fov", 45.).to_radians() / 2.).tan()
-                            / zoom,
+                        (target - eye).length() * half_tan / zoom,
                     ),
                     super::ViewCamera::Custom { .. } => None,
                     _ => (c["projection"] == "orthographic").then(|| 3. / zoom),
@@ -1449,13 +1734,14 @@ fn convert_mesh(g: &pm_scene3d::render::Geometry) -> Mesh {
             .collect(),
         uvs: g.uvs.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
         indices: if g.indices.is_empty() {
-            (0..g.positions.len() as u32 / 3).collect::<Vec<_>>()
+            let n = g.positions.len() as u32 / 3;
+            (0..n / 3).map(|t| [t * 3, t * 3 + 1, t * 3 + 2]).collect()
         } else {
-            g.indices.clone()
-        }
-        .chunks_exact(3)
-        .map(|t| [t[0], t[1], t[2]])
-        .collect(),
+            g.indices
+                .chunks_exact(3)
+                .map(|t| [t[0], t[1], t[2]])
+                .collect()
+        },
         ..Default::default()
     }
 }
@@ -1537,6 +1823,40 @@ mod immutable_mesh_cache_tests {
             assert_eq!(scene.instances.len(), 1);
             assert!(scene.maps.is_none());
         }
+    }
+
+    #[test]
+    fn studio_lookahead_reuses_models_and_respects_budget_and_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("triangle.obj");
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        std::fs::write(&path, obj).unwrap();
+        let cache = StudioResourceCache::default();
+        let mut media = pm_export::render::MediaPaths::default();
+        media.insert("a", path.clone());
+        media.insert("alias", path.clone());
+        let source = || DocumentSource::new(
+            Arc::new(pm_model::Document::new(None, 0)), media.clone()
+        ).with_resource_cache(cache.clone());
+        let ids = || vec!["offline".into(), "a".into(), "a".into(), "alias".into()];
+        source().warm_models(ids(), obj.len() as u64 - 1);
+        assert!(cache.inner.lock().unwrap().resources.is_empty());
+        source().warm_models(ids(), obj.len() as u64);
+        let (first, mesh) = {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.warming.is_empty());
+            assert_eq!(inner.resources.len(), 1);
+            assert_eq!(inner.meshes.len(), 1);
+            (inner.resources[0].1.clone(), inner.meshes[0].clone())
+        };
+        let viewer = source();
+        let from_cache = viewer.resource("alias").unwrap();
+        assert!(Arc::ptr_eq(&first, &from_cache));
+        let geometry = &from_cache.parts(0.).unwrap()[0].geometry;
+        assert!(Arc::ptr_eq(&mesh, &viewer.imported_mesh(geometry).unwrap()));
+        std::fs::write(&path, obj.replace("v 1", "v 22")).unwrap();
+        let updated = source().resource("a").unwrap();
+        assert!(!Arc::ptr_eq(&first, &updated));
     }
 
     #[test]

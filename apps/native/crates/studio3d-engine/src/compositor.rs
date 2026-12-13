@@ -194,7 +194,11 @@ impl Pass {
         if self
             .cached
             .as_ref()
-            .is_none_or(|(t, s)| *t != tier || s.request != *request)
+            .is_none_or(|(t, s)| {
+                *t != tier
+                    || s.request != *request
+                    || (s.layers.len() == 1 && s.layers[0].layer.is_empty())
+            })
         {
             let rendered = self.service.as_mut().unwrap().render_bottom_up(
                 self.source.as_ref(),
@@ -203,8 +207,11 @@ impl Pass {
             )?;
             if std::env::var_os("STUDIO_TIMINGS").is_some() {
                 let service = self.service.as_ref().unwrap();
+                let gpu_mb = service
+                    .allocated_gpu_bytes()
+                    .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
                 eprintln!(
-                    "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
+                    "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
                     request.ticks,
                     request.width,
                     request.height,
@@ -243,6 +250,99 @@ impl Pass {
             .ok_or_else(|| format!("Studio did not produce layer {layer}"))?
             .texture;
         Ok(texture.clone())
+    }
+    fn render_layers_texture(
+        &mut self,
+        layers: &[&str],
+        request: &SceneRequest,
+        tier: Tier,
+    ) -> Result<Option<wgpu::Texture>, String> {
+        if tier == Tier::Fast || layers.len() < 2 {
+            return Ok(None);
+        }
+        let scaled = if matches!(tier, Tier::Final { .. }) {
+            Some(scaled_export_request(request, self.source.final_render_scale(request)?)?)
+        } else {
+            None
+        };
+        let request = scaled.as_ref().unwrap_or(request);
+        self.prepare_materials(request, tier)?;
+        if self
+            .splat_cache
+            .as_ref()
+            .is_none_or(|(key, _)| key != request)
+        {
+            self.splat_cache = Some((request.clone(), self.source.splat_layers(request)?));
+        }
+        if self
+            .splat_cache
+            .as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .any(|s| layers.contains(&s.id.as_str()))
+        {
+            return Ok(None);
+        }
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|(t, s)| *t != tier || s.request != *request)
+        {
+            let rendered = self.service.as_mut().unwrap().render_bottom_up_combined(
+                self.source.as_ref(),
+                request.clone(),
+                tier,
+                layers,
+            )?;
+            if std::env::var_os("STUDIO_TIMINGS").is_some() {
+                let service = self.service.as_ref().unwrap();
+                let gpu_mb = service
+                    .allocated_gpu_bytes()
+                    .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
+                eprintln!(
+                    "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
+                    request.ticks,
+                    request.width,
+                    request.height,
+                    rendered.hardware_rt,
+                    rendered.timings.prepare_ms,
+                    rendered.timings.total_ms,
+                    service.geometry_uploads(),
+                    service.texture_uploads(),
+                    service.scene_updates(),
+                    service.blas_builds(),
+                    rendered.timings.pipeline,
+                );
+                #[cfg(feature = "oidn")]
+                eprintln!(
+                    "STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",
+                    request.ticks,
+                    rendered.timings.oidn,
+                    rendered.timings.oidn_init_ms,
+                    rendered.timings.oidn_reused
+                );
+            }
+            self.cached = Some((tier, rendered));
+            self.traces += 1;
+        }
+        let scene = &self.cached.as_ref().unwrap().1;
+        for failure in &scene.failures {
+            if !self
+                .failures
+                .iter()
+                .any(|f| f.composition == failure.composition && f.layer == failure.layer)
+            {
+                self.failures.push(failure.clone());
+            }
+        }
+        if !scene.failures.is_empty() {
+            return Ok(None);
+        }
+        if scene.layers.len() == 1 && scene.layers[0].layer.is_empty() {
+            return Ok(Some(scene.layers[0].texture.clone()));
+        }
+        Ok(None)
     }
 }
 impl Backend for Pass {
@@ -307,6 +407,15 @@ impl Backend for Pass {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, String> {
         self.render_texture(layer, request, tier, encoder)
+    }
+    fn render_layers(
+        &mut self,
+        layers: &[&str],
+        request: &SceneRequest,
+        tier: Tier,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<Option<wgpu::Texture>, String> {
+        self.render_layers_texture(layers, request, tier)
     }
 }
 /// Freeze a document source onto the generic compositor seam.

@@ -146,7 +146,16 @@ impl ViewModel {
             }
             Action::Fit => Chrome::write_navigation(&mut ui, self.chrome.navigation.fit())?,
             Action::Navigate(navigation) => Chrome::write_navigation(&mut ui, navigation)?,
-            Action::Quality(quality) => Chrome::write_quality(&mut ui, quality)?,
+            Action::Quality(quality) => {
+                Chrome::write_quality(&mut ui, quality)?;
+                // A saved Fast/Live override must not pin the viewer to
+                // draft rendering after choosing Auto or Full Quality.
+                if matches!(quality, Quality::Auto | Quality::Full)
+                    && matches!(ui.viewer.get("studioTier").and_then(Value::as_str), Some("fast" | "live"))
+                {
+                    put(&mut ui.viewer, "studioTier", Value::from("refine"))?;
+                }
+            }
             Action::StudioUi(key, value) => put(&mut ui.viewer, key, Value::from(value))?,
             Action::ToggleControls => put(
                 &mut ui.viewer,

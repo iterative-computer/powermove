@@ -158,6 +158,102 @@ pub enum Quality {
     Half,
     Quarter,
 }
+/// Motion only. Changing the trace grid discards temporal history, so hold
+/// each step through warm-up, isolated stalls and brief changes in workload.
+#[derive(Default)]
+pub(crate) struct StudioAuto {
+    doc: u64,
+    comp: String,
+    size: (u32, u32),
+    step: usize,
+    epoch: u64,
+    last_completed: f64,
+    warm: bool,
+    recent_ms: [f64; 4],
+    cheap: u8,
+}
+
+impl StudioAuto {
+    const SCALES: [f64; 7] = [1., 5. / 6., 0.75, 2. / 3., 0.5, 0.375, 0.25];
+
+    fn change(&mut self, step: usize) {
+        self.step = step;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_completed = 0.;
+        self.warm = false;
+        self.recent_ms = [0.; 4];
+        self.cheap = 0;
+    }
+
+    pub fn motion(&mut self, doc: u64, comp: &str, size: (u32, u32)) -> (f64, u64) {
+        if self.doc != doc || self.comp != comp || self.size != size {
+            self.doc = doc;
+            self.comp = comp.to_owned();
+            self.size = size;
+            // Initial budget from 1600 × 900 playback. Measured headroom
+            // can bring even a large viewer back to native resolution.
+            let pixels = f64::from(size.0) * f64::from(size.1);
+            self.change(Self::SCALES.iter().position(|s| pixels * s * s <= 1_440_001.)
+                .unwrap_or(Self::SCALES.len() - 1));
+        }
+        (Self::SCALES[self.step], self.epoch)
+    }
+
+    pub fn completed(&mut self, epoch: u64, start: f64, end: f64) {
+        // Playback can queue multiple frames. Count overlapping time once.
+        // When paced by the display, exclude any idle gap before this frame.
+        if epoch != self.epoch || !start.is_finite() || !end.is_finite()
+            || end <= start || end <= self.last_completed
+        {
+            return;
+        }
+        let ms = (end - start.max(self.last_completed)) * 1000.;
+        self.last_completed = end;
+        self.record(ms);
+    }
+
+    fn record(&mut self, ms: f64) {
+        if !self.warm {
+            self.warm = true;
+            return;
+        }
+        self.recent_ms.rotate_left(1);
+        self.recent_ms[3] = ms;
+        // The third slowest time preserves the three-of-four debounce and
+        // ignores up to two startup stalls when predicting a new grid.
+        let mut ordered = self.recent_ms;
+        ordered.sort_unstable_by(f64::total_cmp);
+        let sustained = ordered[1];
+        let budget = 1000. / 30.;
+        if sustained > budget && self.step + 1 < Self::SCALES.len() {
+            // When even the next grid is likely to miss, avoid paying for
+            // several scaler rebuilds and history resets in the same drag.
+            // Assume cost scales with pixel count. A fixed overhead makes
+            // this optimistic, so follow-up measurements can still correct it.
+            let current = Self::SCALES[self.step];
+            let mut target = self.step + 1;
+            while target + 1 < Self::SCALES.len()
+                && sustained * (Self::SCALES[target] / current).powi(2) > budget
+            {
+                target += 1;
+            }
+            self.change(target);
+        } else if self.step > 0 {
+            let ratio = Self::SCALES[self.step - 1] / Self::SCALES[self.step];
+            // Allow margin for presentation and non-linear tracing costs.
+            self.cheap = if ms * ratio * ratio < 28. { self.cheap.saturating_add(1) } else { 0 };
+        }
+    }
+
+    /// A larger MetalFX grid can take hundreds of milliseconds to create.
+    /// Upgrade at a break in motion only. Start the next run with a fresh
+    /// timing window, so its startup costs cannot trigger a downgrade.
+    pub fn rest(&mut self) {
+        let upgrade = self.cheap >= 24 && self.step > 0;
+        self.change(self.step - usize::from(upgrade));
+    }
+}
+
 /// The resolution Auto drags at when an exact frame is slower than a refresh.
 pub const AUTO_FLOOR: f64 = 0.5;
 /// Half resolution costs about a quarter of the fill, so a reduced frame this
@@ -370,6 +466,99 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_auto_ignores_warmup_outliers_and_old_completions() {
+        let mut auto = StudioAuto::default();
+        let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
+        let (initial, epoch) = motion(&mut auto);
+        assert_eq!(initial, 5. / 6.);
+        for ms in [600., 50., 32., 32., 32., 32., 34., 28., 34.] {
+            auto.record(ms);
+            assert_eq!(motion(&mut auto).0, initial);
+        }
+        auto.record(35.);
+        assert_eq!(motion(&mut auto).0, 0.75);
+        for _ in 0..40 {
+            auto.completed(epoch, 1., 1.1);
+        }
+        assert_eq!(motion(&mut auto).0, 0.75);
+        assert_eq!(auto.motion(1, "other", (1920, 1080)).0, initial);
+        assert_eq!(auto.motion(1, "other", (714, 402)).0, 1.);
+    }
+
+    #[test]
+    fn studio_auto_skips_unaffordable_grids_without_counting_startup_stalls() {
+        let mut auto = StudioAuto::default();
+        let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
+        let (_, epoch) = motion(&mut auto);
+        for ms in [600., 92., 26., 95., 90.] {
+            auto.record(ms);
+        }
+        // At 90ms for 1600×900, 1280×720 would still cost about 58ms.
+        // 960×540 fits. Skip directly there with just one history reset.
+        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
+        auto.record(900.);
+        for _ in 0..30 { auto.record(32.); }
+        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
+        auto.motion(2, "second", (1920, 1080));
+        for ms in [900., 500., 400., 34.] { auto.record(ms); }
+        assert_eq!(auto.motion(2, "second", (1920, 1080)).0, 0.75);
+    }
+
+    #[test]
+    fn studio_auto_counts_queued_gpu_time_once() {
+        let mut auto = StudioAuto::default();
+        let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
+        let (initial, epoch) = motion(&mut auto);
+        for i in 0..40 {
+            let end = 1. + f64::from(i) * 0.026;
+            auto.completed(epoch, end - 0.078, end);
+        }
+        assert_eq!(motion(&mut auto).0, initial);
+        // Idle gaps, stale completions and invalid samples can't force a change.
+        for i in 0..10 {
+            let end = 4. + f64::from(i);
+            auto.completed(epoch, end - 0.026, end);
+            auto.completed(epoch, end - 0.09, end - 0.01);
+            auto.completed(epoch, end, f64::NAN);
+        }
+        assert_eq!(motion(&mut auto).0, initial);
+        for i in 0..4 {
+            let end = 16. + f64::from(i) * 0.04;
+            auto.completed(epoch, end - 0.12, end);
+        }
+        assert!(motion(&mut auto).0 < initial);
+    }
+
+    #[test]
+    fn studio_auto_has_a_floor_and_recovers_only_with_sustained_headroom() {
+        let mut auto = StudioAuto::default();
+        let motion = |a: &mut StudioAuto| a.motion(1, "main", (1280, 720));
+        for _ in 0..50 {
+            motion(&mut auto);
+            auto.record(90.);
+        }
+        let (floor, _) = motion(&mut auto);
+        assert_eq!(floor, 0.25);
+        for _ in 0..23 {
+            auto.record(10.);
+        }
+        assert_eq!(motion(&mut auto).0, floor);
+        for _ in 0..300 {
+            auto.record(10.);
+        }
+        assert_eq!(motion(&mut auto).0, floor, "never resize upwards mid-shot");
+        auto.rest();
+        assert_eq!(motion(&mut auto).0, 0.375);
+        for _ in 0..5 {
+            for _ in 0..25 {
+                auto.record(10.);
+            }
+            auto.rest();
+        }
+        assert_eq!(motion(&mut auto).0, 1.);
+    }
 
     /// Playback in Auto goes to half resolution only after frames keep
     /// missing their content frame, comes back only after a run of cheap

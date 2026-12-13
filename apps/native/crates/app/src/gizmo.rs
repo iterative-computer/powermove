@@ -1730,10 +1730,10 @@ impl GizmoSurface {
                         Arc::make_mut(sc).shot = end;
                     }
                     s.studio.scene = scene;
+                    if free_look && s.studio.free.is_none() {
+                        s.studio.free = s.studio.scene.as_ref().map(|sc| sc.editor_pose());
+                    }
                     if let Some(want) = adopt {
-                        if want && s.studio.free.is_none() {
-                            s.studio.free = s.studio.scene.as_ref().map(|sc| sc.shot);
-                        }
                         s.studio_ui("studioLook", if want { "free" } else { "camera" }, cx);
                     }
                     s.studio.selected = selected;

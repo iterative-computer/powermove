@@ -139,8 +139,15 @@ pub fn prepare(s: &Scene) -> Prepared {
         })
         .collect();
     let (top, order) = bvh::build(&boxes);
-    let top = bvh::widen(&top);
+    let mut top = bvh::widen(&top);
     let top_nodes = top.len();
+    // Moving an instance can change the number of internal nodes. Placement
+    // updates upload only the live prefix, so the resident mesh trees after
+    // it must start at a stable offset. A binary tree with N nonempty leaves
+    // has N-1 internal nodes. widen also stores a single-leaf root.
+    let capacity = s.instances.len().saturating_sub(1).max(1);
+    debug_assert!(top_nodes <= capacity);
+    top.resize(capacity, bvh::WideNode::default());
     let mut metadata = s.clone();
     metadata.objects.clear();
     metadata.instances.clear();
@@ -248,6 +255,25 @@ pub fn prepare(s: &Scene) -> Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_instances_keeps_mesh_roots_stable_across_tree_rebuilds() {
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.objects.truncate(1);
+        scene.instances = vec![Instance::default(); 16];
+        let clustered = scene.prepare();
+        for (i, instance) in scene.instances.iter_mut().enumerate() {
+            instance.position.x = i as f32 * 500.;
+        }
+        let spread = scene.prepare();
+        let root = |p: &Prepared| p.sdata[p.lights.len() * 4 + 3][3] as usize;
+        let live = |p: &Prepared| p.instancing.as_ref().unwrap().top_nodes;
+        assert!(live(&clustered) < live(&spread));
+        assert!(live(&spread) <= root(&clustered));
+        assert_eq!(root(&clustered), root(&spread));
+        assert_eq!(clustered.nodes.len(), spread.nodes.len());
+    }
+
     #[test]
     fn hundred_thousand_instances_keep_one_mesh() {
         let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();

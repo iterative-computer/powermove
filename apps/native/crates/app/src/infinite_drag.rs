@@ -43,8 +43,8 @@ fn dedup_delta<T: Copy>(
 mod macos {
     use super::EventStamp;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventType};
-    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+    use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventMask, NSEventType};
+    use objc2_foundation::MainThreadMarker;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -54,28 +54,12 @@ mod macos {
         y: f64,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGSize {
-        width: f64,
-        height: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGRect {
-        origin: CGPoint,
-        size: CGSize,
-    }
-
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventCreate(source: *const c_void) -> *const c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
-        fn CGMainDisplayID() -> u32;
-        fn CGDisplayBounds(display: u32) -> CGRect;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -96,20 +80,6 @@ mod macos {
         let app = NSApplication::sharedApplication(mtm);
         let event = app.currentEvent()?;
         (event.r#type() == NSEventType::LeftMouseDragged).then_some(event)
-    }
-
-    fn current_pointer_event() -> Option<Retained<NSEvent>> {
-        let mtm = MainThreadMarker::new()?;
-        let app = NSApplication::sharedApplication(mtm);
-        let event = app.currentEvent()?;
-        matches!(
-            event.r#type(),
-            NSEventType::MouseMoved
-                | NSEventType::LeftMouseDragged
-                | NSEventType::RightMouseDragged
-                | NSEventType::OtherMouseDragged
-        )
-        .then_some(event)
     }
 
     pub fn engage() -> Option<((f64, f64), EventStamp)> {
@@ -134,58 +104,48 @@ mod macos {
         }
     }
 
-    pub fn engage_pointer_lock(
-        window_point: Option<(f64, f64)>,
-    ) -> Option<((f64, f64), Option<EventStamp>)> {
-        let mtm = MainThreadMarker::new()?;
-        let app = NSApplication::sharedApplication(mtm);
-        if !app.isActive() {
-            return None;
+    pub struct FlyLock(Retained<objc2::runtime::AnyObject>);
+
+    impl FlyLock {
+        pub fn engage(motion: std::rc::Rc<super::FlyMotion>) -> Option<Self> {
+            let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+            if !app.isActive() {
+                return None;
+            }
+            let window = app.keyWindow()?.windowNumber();
+            // Lock in place. Warping to the viewer center contaminates the first
+            // relative movement with the distance from the original cursor.
+            // Listen before hit testing so starting over a native control works too.
+            let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                let e = unsafe { event.as_ref() };
+                if e.windowNumber() == window {
+                    motion.push(e.deltaX(), e.deltaY());
+                }
+                event.as_ptr()
+            });
+            let mask = NSEventMask::MouseMoved
+                | NSEventMask::LeftMouseDragged
+                | NSEventMask::RightMouseDragged
+                | NSEventMask::OtherMouseDragged;
+            unsafe {
+                let monitor = NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler)?;
+                if CGAssociateMouseAndMouseCursorPosition(0) != 0 {
+                    NSEvent::removeMonitor(&monitor);
+                    return None;
+                }
+                NSCursor::hide();
+                Some(Self(monitor))
+            }
         }
-        let stamp = current_pointer_event().as_deref().map(event_stamp);
-        let target = app.keyWindow().and_then(|window| {
-            let content_rect = window
-                .contentView()
-                .map(|v| v.frame())
-                .unwrap_or_else(|| window.contentLayoutRect());
-            let screen_rect = window.convertRectToScreen(NSRect::new(
-                NSPoint::new(content_rect.origin.x, content_rect.origin.y),
-                NSSize::new(content_rect.size.width, content_rect.size.height),
-            ));
-            let primary_h = unsafe { CGDisplayBounds(CGMainDisplayID()).size.height };
-            if !primary_h.is_finite() || primary_h <= 0. {
-                return None;
-            }
-            let (vx, vy) = window_point.unwrap_or((
-                screen_rect.size.width * 0.5,
-                screen_rect.size.height * 0.5,
-            ));
-            let cg_x = screen_rect.origin.x + vx.clamp(8., (screen_rect.size.width - 8.).max(8.));
-            let cg_y = primary_h
-                - (screen_rect.origin.y + screen_rect.size.height)
-                + vy.clamp(8., (screen_rect.size.height - 8.).max(8.));
-            (cg_x.is_finite() && cg_y.is_finite()).then_some(CGPoint { x: cg_x, y: cg_y })
-        });
-        unsafe {
-            let ev = CGEventCreate(std::ptr::null());
-            if ev.is_null() {
-                return None;
-            }
-            let loc = CGEventGetLocation(ev);
-            CFRelease(ev);
-            if !loc.x.is_finite() || !loc.y.is_finite() {
-                return None;
-            }
-            NSCursor::hide();
-            if let Some(pt) = target {
-                let _ = CGWarpMouseCursorPosition(pt);
-            }
-            if CGAssociateMouseAndMouseCursorPosition(0) != 0 {
-                let _ = CGWarpMouseCursorPosition(loc);
+    }
+
+    impl Drop for FlyLock {
+        fn drop(&mut self) {
+            unsafe {
+                NSEvent::removeMonitor(&self.0);
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
                 NSCursor::unhide();
-                return None;
             }
-            Some(((loc.x, loc.y), stamp))
         }
     }
 
@@ -193,12 +153,6 @@ mod macos {
         let ev = current_drag_event()?;
         let dx = ev.deltaX();
         dx.is_finite().then_some((event_stamp(&ev), dx))
-    }
-
-    pub fn delta_xy() -> Option<(EventStamp, (f64, f64))> {
-        let ev = current_pointer_event()?;
-        let (dx, dy) = (ev.deltaX(), ev.deltaY());
-        (dx.is_finite() && dy.is_finite()).then_some((event_stamp(&ev), (dx, dy)))
     }
 
     pub fn release(anchor: (f64, f64)) {
@@ -265,72 +219,59 @@ impl Drop for InfiniteDrag {
     }
 }
 
-/// Modal pointer lock for 3D Fly navigation on macOS.
-///
-/// Hides and disassociates the hardware cursor while parked inside the viewer
-/// so mouse-look reads unbounded raw hardware `(deltaX, deltaY)` without moving
-/// the actual OS cursor across panels or screen edges. Dropping the guard always
-/// restores the original cursor position, re-associates motion, and unhides the
-/// cursor. Under `#[cfg(test)]` or non-macOS targets, this is a safe no-op.
-#[derive(Debug, Default)]
+/// Only native motion events add input. A repaint, a timer tick and the
+/// viewer's mouse callback can all drain it, but each delta is applied once.
+#[derive(Default)]
+struct FlyMotion(Cell<(f64, f64)>);
+
+impl FlyMotion {
+    fn push(&self, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() {
+            let (x, y) = self.0.get();
+            self.0.set((x + dx, y + dy));
+        }
+    }
+
+    fn take(&self) -> Option<(f64, f64)> {
+        let delta = self.0.take();
+        (delta != (0., 0.)).then_some(delta)
+    }
+}
+
+/// Own the native lock for one flight. Tests and platforms without pointer
+/// lock use successive positions, seeded by the first event of this flight.
+#[derive(Default)]
 pub struct PointerLock {
-    anchor: Option<(f64, f64)>,
-    last_event: Cell<Option<EventStamp>>,
+    #[cfg(all(target_os = "macos", not(test)))]
+    lock: Option<macos::FlyLock>,
+    motion: std::rc::Rc<FlyMotion>,
+    last_pointer: Option<(f64, f64)>,
 }
 
 impl PointerLock {
-    pub fn new() -> Self {
+    pub fn engage() -> Self {
+        let motion = std::rc::Rc::new(FlyMotion::default());
         Self {
-            anchor: None,
-            last_event: Cell::new(None),
+            #[cfg(all(target_os = "macos", not(test)))]
+            lock: macos::FlyLock::engage(motion.clone()),
+            motion,
+            last_pointer: None,
         }
     }
 
-    pub fn engage(&mut self, window_point: Option<(f64, f64)>) {
-        if self.anchor.is_some() {
-            return;
-        }
+    pub fn pointer(&mut self, x: f64, y: f64) -> Option<(f64, f64)> {
         #[cfg(all(target_os = "macos", not(test)))]
-        {
-            if let Some((anchor, stamp)) = macos::engage_pointer_lock(window_point) {
-                self.anchor = Some(anchor);
-                self.last_event.set(stamp);
-            }
+        if self.lock.is_some() {
+            return self.take_delta();
         }
-        #[cfg(not(all(target_os = "macos", not(test))))]
-        let _ = window_point;
-    }
-
-    pub fn is_locked(&self) -> bool {
-        self.anchor.is_some()
+        if let Some((px, py)) = self.last_pointer.replace((x, y)) {
+            self.motion.push(x - px, y - py);
+        }
+        self.take_delta()
     }
 
     pub fn take_delta(&self) -> Option<(f64, f64)> {
-        self.anchor?;
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            Some(dedup_delta(&self.last_event, macos::delta_xy(), (0.0, 0.0)))
-        }
-        #[cfg(not(all(target_os = "macos", not(test))))]
-        {
-            None
-        }
-    }
-
-    pub fn release(&mut self) {
-        self.last_event.set(None);
-        if let Some(anchor) = self.anchor.take() {
-            #[cfg(all(target_os = "macos", not(test)))]
-            macos::release(anchor);
-            #[cfg(not(all(target_os = "macos", not(test))))]
-            let _ = anchor;
-        }
-    }
-}
-
-impl Drop for PointerLock {
-    fn drop(&mut self) {
-        self.release();
+        self.motion.take()
     }
 }
 
@@ -363,12 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn dedup_delta_tracks_xy_pairs_for_pointer_lock() {
-        let last = Cell::new(None);
-        let s1 = stamp(2.0, 20, 0x3000);
-        assert_eq!(dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)), (5.0, -3.0));
-        assert_eq!(dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)), (0.0, 0.0));
-        let s2 = stamp(2.016, 21, 0x3000);
-        assert_eq!(dedup_delta(&last, Some((s2, (0.0, 1.5))), (0.0, 0.0)), (0.0, 1.5));
+    fn fly_drains_native_motion_once_without_replaying_on_redraw() {
+        let motion = FlyMotion::default();
+        assert_eq!(motion.take(), None);
+        motion.push(2.5, -1.);
+        motion.push(-1., 0.25);
+        assert_eq!(motion.take(), Some((1.5, -0.75)));
+        assert_eq!(motion.take(), None);
+        motion.push(0., 1.);
+        assert_eq!(motion.take(), Some((0., 1.)));
+    }
+
+    #[test]
+    fn fly_fallback_is_independent_of_entry_position_and_previous_flight() {
+        for (x, y) in [(10., 800.), (1490., 15.), (-500., 250.)] {
+            let mut lock = PointerLock::engage();
+            assert_eq!(lock.pointer(x, y), None);
+            assert_eq!(lock.pointer(x, y), None);
+            assert_eq!(lock.pointer(x + 1., y - 2.), Some((1., -2.)));
+            assert_eq!(lock.take_delta(), None);
+        }
     }
 }

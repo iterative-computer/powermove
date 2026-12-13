@@ -29,7 +29,8 @@ pub(super) struct Compaction {
     reset: wgpu::ComputePipeline,
     pixels: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
-    rt_trace: Option<wgpu::ComputePipeline>,
+    rt_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+    rt_trace: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
     sw_trace: Option<wgpu::ComputePipeline>,
     active_pixels: wgpu::Buffer,
     pub(super) indirect: wgpu::Buffer,
@@ -109,7 +110,8 @@ impl Compaction {
             reset: make("compact_reset"),
             pixels: make("compact_pixels"),
             finalize: make("compact_finalize"),
-            rt_trace: None,
+            rt_src: None,
+            rt_trace: std::collections::HashMap::new(),
             sw_trace: None,
             active_pixels,
             indirect,
@@ -151,8 +153,9 @@ impl Compaction {
         device: &wgpu::Device,
         trace_layout: &wgpu::BindGroupLayout,
         rt_layout: &wgpu::BindGroupLayout,
+        cap_mask: Option<u32>,
     ) -> &wgpu::ComputePipeline {
-        if self.rt_trace.is_none() {
+        let (module, pl) = self.rt_src.get_or_insert_with(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("trace rt compact"),
                 source: wgpu::ShaderSource::Wgsl(
@@ -164,18 +167,30 @@ impl Compaction {
                 bind_group_layouts: &[Some(trace_layout), Some(rt_layout), Some(&self.read_layout)],
                 immediate_size: 0,
             });
-            self.rt_trace = Some(device.create_compute_pipeline(
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("trace rt compact"),
-                    layout: Some(&pl),
-                    module: &module,
-                    entry_point: Some("main_compact"),
-                    compilation_options: Default::default(),
-                    cache: None,
+            (module, pl)
+        });
+        if !self.rt_trace.contains_key(&cap_mask) {
+            if self.rt_trace.len() >= 16 {
+                self.rt_trace.clear();
+            }
+            let constants = cap_mask.map(|mask| [("cap_mask", f64::from(mask)), ("trace_mode", 0.0)]);
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("trace rt compact"),
+                layout: Some(pl),
+                module,
+                entry_point: Some("main_compact"),
+                compilation_options: match &constants {
+                    Some(c) => wgpu::PipelineCompilationOptions {
+                        constants: c,
+                        ..Default::default()
+                    },
+                    None => Default::default(),
                 },
-            ));
+                cache: None,
+            });
+            self.rt_trace.insert(cap_mask, pipe);
         }
-        self.rt_trace.as_ref().unwrap()
+        &self.rt_trace[&cap_mask]
     }
 
     fn ensure_sw_trace(
@@ -216,6 +231,7 @@ impl Renderer {
         enc: &mut wgpu::CommandEncoder,
         trace_group: &wgpu::BindGroup,
         run_compact: bool,
+        specialize_mask: Option<u32>,
     ) {
         let (w, h) = (self.width, self.height);
         let use_rt = self.uses_hardware_rt();
@@ -282,7 +298,7 @@ impl Renderer {
         }
         if use_rt {
             let rt = self.rt.as_ref().unwrap();
-            let pipe = compact.ensure_rt_trace(&self.device, &self.trace_layout, &rt.layout);
+            let pipe = compact.ensure_rt_trace(&self.device, &self.trace_layout, &rt.layout, specialize_mask);
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, trace_group, &[]);
@@ -297,5 +313,45 @@ impl Renderer {
             pass.set_bind_group(1, &compact.read_group, &[]);
             pass.dispatch_workgroups_indirect(&compact.indirect, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn specialized_compact_matches_unspecialized_pixels() {
+        let scene = crate::scene::preset("hero", "starlight", 0.).unwrap();
+        let prepared = scene.prepare();
+        let Ok(mut r) = super::Renderer::new(48, 32) else { return };
+        // The RT bind group only exists after set_scene.
+        if !r.hardware_rt {
+            return;
+        }
+        let adaptive = crate::environment::AdaptiveSampling {
+            enabled: true,
+            min_samples: 4,
+            relative_error: 0.02,
+            absolute_error: 0.002,
+        };
+        r.set_scene(&scene, &prepared);
+        assert!(r.uses_hardware_rt());
+        r.set_adaptive_sampling(adaptive);
+        r.trace(16, 4, true, 64);
+        let specialized = r.finish(0).0;
+
+        // Clear CAP_VALID so specialized_cap_mask returns None (unspecialized path).
+        r.scene_caps = 0;
+        r.set_adaptive_sampling(adaptive);
+        r.trace(16, 4, true, 64);
+        let unspecialized = r.finish(0).0;
+
+        assert_eq!(specialized.len(), unspecialized.len());
+        let max_diff = specialized
+            .iter()
+            .zip(&unspecialized)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "specialized compact diverged: max_diff={max_diff}");
     }
 }

@@ -311,6 +311,11 @@ pub fn presets() -> Value {
 fn pos(l: &Value) -> Vec3 {
     ["position.x", "position.y", "position.z"].map(|p| l["p"][p]["v"].as_f64().unwrap_or(0.))
 }
+// A thin lens focuses on a plane perpendicular to the optical axis.
+fn focus_depth(eye: Vec3, aim: Vec3, point: Vec3) -> Option<f64> {
+    let depth = dot(sub(point, eye), normalize(sub(aim, eye)));
+    (depth.is_finite() && depth > 0.).then_some(depth)
+}
 fn target(l: &Value) -> Vec3 {
     let role = schema::role(l).unwrap();
     ["targetX", "targetY", "targetZ"].map(|p| {
@@ -400,6 +405,8 @@ fn union(boxes: impl Iterator<Item = Result<Bounds>>) -> Result<Bounds> {
     }
     out.ok_or_else(|| Error("Add a model first".into()))
 }
+pub const DEFAULT_SHOT_DURATION: f64 = 4.;
+
 pub(crate) fn studio_plan(
     comp: &Value,
     args: &Value,
@@ -569,13 +576,22 @@ pub(crate) fn studio_plan(
         }
         "shot" => {
             let start = scalar(args, "start", comp["_scene3dTime"].as_f64().unwrap_or(0.))?;
-            let duration = scalar(args, "duration", 4.)?.max(0.1);
+            let duration = scalar(args, "duration", DEFAULT_SHOT_DURATION)?.max(0.1);
             if start < 0. || start + duration > 100000. {
                 return fail("Shot outside supported time range");
             }
             let mut actions = vec![];
             let l = if args["shot"] == "turntable" {
                 layer.ok_or_else(|| Error("Choose a model or group".into()))?
+            } else if args["shot"] == "rack_focus" {
+                layers
+                    .iter()
+                    .find(|l| {
+                        schema::role(l) == Some(Role::Camera)
+                            && l["on"] != false
+                            && source_in_range(l, start)
+                    })
+                    .ok_or_else(|| Error("Choose a time with an active camera".into()))?
             } else {
                 camera.ok_or_else(|| Error("Add a camera first".into()))?
             };
@@ -615,18 +631,58 @@ pub(crate) fn studio_plan(
                 }
                 Some("rack_focus") => {
                     let eye = pos(l);
-                    let near = scalar(args, "from", length(sub(eye, target(l))) * 0.7)?;
-                    let far = scalar(
+                    let subject = layer
+                        .filter(|subject| schema::role(subject) == Some(Role::Object))
+                        .and_then(|subject| focus_depth(eye, target(l), pos(subject)));
+                    let distance = length(sub(eye, target(l)));
+                    let near = scalar(
                         args,
-                        "to",
-                        layer
-                            .map(|l| length(sub(eye, pos(l))))
-                            .unwrap_or(near * 1.6),
+                        "from",
+                        args["to"].as_f64().or(subject).unwrap_or(distance) * 0.7,
                     )?;
+                    let far = scalar(args, "to", subject.unwrap_or(near * 1.6))?;
                     keys(
                         "camera.focusDistance",
                         vec![(start, near), (start + duration, far)],
                     )?;
+
+                    // A focus track alone has no optical effect on a pinhole camera.
+                    // Only supply the inspector's default blur for an unanimated,
+                    // closed lens, and keep it off outside the shot.
+                    let camera = &l["d"]["data"]["camera"];
+                    let lens = &camera["p"];
+                    let inactive = |c: &Value| {
+                        c["v"].as_f64().unwrap_or(0.) == 0.
+                            && c["kf"].as_array().is_none_or(Vec::is_empty)
+                            && c["expr"].as_str().is_none_or(str::is_empty)
+                    };
+                    if camera["projection"] != "orthographic"
+                        && inactive(&lens["blur"])
+                        && inactive(&lens["fStop"])
+                    {
+                        if lens.get("blur").is_none() {
+                            let mut data = l["d"]["data"].clone();
+                            data["camera"]["p"]["blur"] = schema::channel(json!(0.));
+                            actions.push(Action::Data {
+                                id: id.clone(),
+                                data,
+                            });
+                        }
+                        let from = l["from"].as_f64().unwrap_or(0.);
+                        let begin = (start - from).max(0.);
+                        let end = start + duration - from;
+                        let mut frames = vec![];
+                        if begin > 0. {
+                            frames.push(json!({"t":0.,"v":0.,"hold":true}));
+                        }
+                        frames.push(json!({"t":begin,"v":35.,"hold":true}));
+                        frames.push(json!({"t":end,"v":0.,"hold":true}));
+                        actions.push(Action::Channel {
+                            id: id.clone(),
+                            path: "camera.blur".into(),
+                            value: json!({"v":0.,"kf":frames,"expr":null}),
+                        });
+                    }
                 }
                 Some(shot @ ("push_in" | "orbit" | "hero_tilt")) => {
                     let eye = pos(l);
@@ -803,6 +859,15 @@ pub struct ResolvedScene {
     pub camera_id: Option<String>,
     pub camera_position: Option<Vec3>,
     pub camera_up: Option<Vec3>,
+}
+impl ResolvedScene {
+    /// Depth of a model's origin in the evaluated shot camera, including parenting.
+    pub fn model_focus_depth(&self, model: &str) -> Option<f64> {
+        let eye = self.camera_position?;
+        let aim = *self.targets.get(self.camera_id.as_ref()?)?;
+        let point = pm_geom3d::gltf::math::apply(self.model_worlds.get(model)?, [0.; 3]);
+        focus_depth(eye, aim, point)
+    }
 }
 pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<ResolvedScene> {
     use pm_geom3d::gltf::math;

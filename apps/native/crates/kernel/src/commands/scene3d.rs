@@ -19,6 +19,13 @@ use pm_scene3d::{
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Scene3dCommand {
+    /// Resolve against the gesture's scratch tree, which can predate the
+    /// published frame used to plan a replacement drag step.
+    EnsurePart {
+        layer_id: String,
+        key: String,
+        name: String,
+    },
     SetData {
         layer_id: String,
         data: Value,
@@ -103,6 +110,16 @@ impl Scene3dCommand {
                 *time,
                 *setup_studio,
             ),
+            Self::EnsurePart { layer_id, key, name } => {
+                let (_, layer) = cx.layer_mut_checked(layer_id)?;
+                let record = pm_scene3d::from_model(&layer).map_err(invalid)?;
+                if let Some(data) = pm_scene3d::part_material::install_part(&record, key, name)
+                    .map_err(invalid)?
+                {
+                    set_data(cx, layer_id, pm_scene3d::to_model(&data))?;
+                }
+                Ok(())
+            }
             Self::SetData { layer_id, data } => set_data(cx, layer_id, data.clone()),
             Self::Edit { layer_id, ops } => {
                 let raw = pm_scene3d::from_model(ops).map_err(invalid)?;

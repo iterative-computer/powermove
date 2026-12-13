@@ -1658,7 +1658,7 @@ fn retained_hdr_environment_preserves_energy_and_renders_in_live_and_final() {
         })
         .unwrap();
     let map = input.scene.world.hdri.unwrap();
-    assert_eq!(map.pixels[0].x, 4.);
+    assert_eq!(map.pixel_slice()[0].x, 4.);
     assert_eq!(map.intensity, 2.);
     let mut renderer = Renderer::headless().unwrap();
     studio::attach(&mut renderer, doc.clone(), &media);
@@ -3839,6 +3839,51 @@ fn refine_reports_completed_batches_and_denoising_and_honors_supersession() {
 }
 
 #[test]
+fn an_orbit_settles_without_another_input_or_intermediate_refinement() {
+    use pm_engine_service::{EngineService, Output, Quality, ViewerConfig};
+    use std::time::{Duration, Instant};
+    let doc = document(false, 100.);
+    let service = EngineService::start(pm_gpu::Gpu::new("orbit rest").unwrap()).unwrap();
+    let viewer = service.viewer(ViewerConfig {
+        snapshot: pm_kernel::DocumentStore::new_untitled(doc.to_value().unwrap()).snapshot(),
+        composition: "test".into(),
+        media: Default::default(),
+        output: Output { width: 32, height: 32, display: 1, headroom: 1., crop: None },
+        layer: None,
+        rate: pm_time::Rate::FPS_30,
+        end: None,
+        audio: false,
+    }).unwrap();
+    viewer.quality(Quality::Full).unwrap();
+    viewer.studio_preview(studio::Preview::Refine).unwrap();
+    let wait = |settled| {
+        let stamp = viewer.stamp().unwrap();
+        let start = Instant::now();
+        loop {
+            let status = viewer.status();
+            if let Some(frame) = &status.frame
+                && frame.stamp == stamp && frame.gpu_ok && frame.settled == settled
+            {
+                return (status.presented, frame.scale);
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{status:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(true);
+    for x in [0.1, 0.2] {
+        viewer.studio_view(Some(studio::FreeView {
+            eye: [x, 0., 5.], target: [0.; 3], zoom: 1., ortho: false, roll: 0.,
+        })).unwrap();
+        let (live, _) = wait(false);
+        let (rested, scale) = wait(true);
+        assert_eq!(scale, 2.);
+        assert_eq!(rested, live + 1, "only the full-size refinement is needed");
+    }
+    viewer.retire();
+}
+
+#[test]
 fn viewer_refine_progress_reaches_status_and_is_hidden_after_view_changes() {
     use pm_engine_service::{EngineService, Output, ViewerConfig};
     let doc = document(false, 100.);
@@ -4333,4 +4378,37 @@ fn still_times_batch_renders_multiple_3d_frames_in_one_child() {
         assert!(bytes.len() > 200, "each PNG frame must contain rendered image data");
     }
     eprintln!("AGENT_STILL_BATCH_4F total_ms={elapsed_ms:.1} per_frame_ms={:.1}", elapsed_ms / 4.0);
+}
+
+#[test]
+fn free_view_has_its_own_lens_while_active_and_named_cameras_keep_their_fov() {
+    use studio::{FreeView, SceneSource, ViewCamera};
+    for degrees in [12., 110.] {
+        let doc = camera_patch(document(false, 100.), "perspective", json!({"fov":degrees}), 5.);
+        let request = studio::SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
+        };
+        let lens = |camera| {
+            studio::DocumentSource::new(doc.clone(), Default::default())
+                .with_camera_for("test", camera)
+                .scene(&request)
+                .unwrap()
+                .scene.camera.fov
+        };
+        for shot in [ViewCamera::Active, ViewCamera::Layer { id: "camera".into() }] {
+            assert!((lens(shot) as f64 - degrees).abs() < 1e-4);
+        }
+        let view = FreeView {
+            eye: [0., 0., 5.],
+            target: [0.; 3],
+            zoom: 1.,
+            ortho: false,
+            roll: 0.,
+        };
+        assert!((lens(ViewCamera::Custom { view }) - 45.).abs() < 1e-4);
+    }
 }

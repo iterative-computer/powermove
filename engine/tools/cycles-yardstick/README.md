@@ -43,7 +43,8 @@ material; unsupported features are not hidden from it.
   once at the boundary and does not model path-length-dependent absorption.
   That is a remaining Studio model gap, not a solvable input conversion; its
   region remains scored.
-- **Droplets remain unmapped procedural normals.** Their error is labeled.
+- **The standard reference omits droplet normals.** The wet screen control
+  below can reproduce them in a separate Cycles render.
 
 The replay script embeds the small pure conversions in `mapping.py`, so it can
 be replayed without importing the repository. Reference reuse verifies the
@@ -116,14 +117,33 @@ noise fell from .1304 to .0843 while aggregate energy stayed within .2%.
 
 ## Sheen energy and wavelength correlation
 
-Charlie's directional albedo is integrated from the engine's own closure by
-`generate_sheen_lut.py`. A reciprocal layer reserves that energy from the base
-before adding sheen. The low-roughness grazing closure is also normalized by
-its maximum directional albedo, avoiding negative base weights. Underlying
-emission loses the same exiting share. A white-furnace regression improves from
-1.1255 to 1.0003, target 1. Reflection plus underlying white emission also sums
-to one in an independent oblique-plane check. This is still Charlie, not the
-Principled microfiber model.
+`generate_sheen_lut.py` integrates the Charlie sheen distribution using
+Gauss–Legendre quadrature in angle and cosine. The 16×16 table places more
+samples near grazing angles and low roughness, where reflectance changes
+fastest. The shader reserves the corresponding energy from the base layer
+and underlying emission. The table's average uses the same interpolation
+as the shader. The tests check the analytic head-on and grazing limits and
+independently integrate the interpolated values.
+
+For a matched fiber comparison, run `matrix.py --scenes fiber --keep`
+with a fresh output directory for each of the following settings.
+
+| Additional option | Material in both renderers |
+| --- | --- |
+| None | Original fibers with sheen and anisotropy |
+| `--fiber-layers base` | Both optional layers disabled |
+| `--fiber-layers sheen` | Sheen on an isotropic base |
+| `--fiber-layers anisotropy` | Directional highlights with sheen disabled |
+
+The test binary keeps the original fiber sampling policy when removing
+layers. Otherwise the missing layer would also change the denoiser and
+the minimum number of samples. Keep the camera, lights, samples and seed
+fixed across runs. Compare each
+single-layer run with the base before interpreting their combination.
+An error in one layer can mask an error in the other. Studio uses Charlie
+sheen and Cycles uses Principled microfiber, so some differences remain
+even when both conserve energy. The controls require separate reference
+caches and are excluded from the standard parity report.
 
 At the first dispersive interface, the three wavelength strata share random
 continuation numbers. Each individual channel retains its original marginal
@@ -168,3 +188,245 @@ The 128×72 regression keeps a 5.5 GB disk reserve; larger diagnostic runs keep
 8 GB. `PM_STUDIO_YARDSTICK_BIN=/absolute/studio-yardstick` lets the Rust test
 reuse a matching exporter built from the same checkout instead of retaining a
 second Cargo profile. All scenes and quality tolerances still run.
+
+## Denoised stills and moving cameras
+
+Use `matrix.py` on a Metal Mac with Blender and OIDN installed. From the repository root, run
+
+```sh
+source engine/env.sh
+export OIDN_DIR=/Applications/Blender.app/Contents/Resources
+cargo build --manifest-path engine/Cargo.toml -p pm-studio --release \
+  --bin studio-yardstick --features yardstick,oidn,metalfx
+python3 engine/tools/cycles-yardstick/matrix.py --out /tmp/studio-stills
+python3 engine/tools/cycles-yardstick/matrix.py --out /tmp/studio-orbit \
+  --scenes interior interior-night interior-white --frames 4 --keep
+```
+
+Each run needs a new output directory outside the repository. Use
+`--all --list` to inspect the 288 cases without starting either renderer.
+`--all` runs 18 base scenes under two lighting setups and two lens settings
+from four viewing angles. These are variations on 18 scenes. The default
+runs six cases. `--frames` moves the camera two degrees per frame and keeps
+Powermove's renderer alive. `--keep` retains intermediate geometry, images
+and replay scripts. Failed cases always retain their logs and return an error.
+
+For a suspect black frame, add `--diagnose` to retain the renders and log
+the number of lit output pixels in `studio.log`. Adaptive renders also log
+sample coverage, raw linear color, guides and both layers before and after
+denoising. These extra readbacks disqualify the run from timing comparisons.
+A failed adaptive denoise fails the comparison even without this flag.
+
+For adaptive frames, `before-denoise.png` shows the same traced samples as
+`candidate.png` with the same display transform and no denoising. Each pixel
+in the 16-bit grayscale `sample-counts.png` gives the actual sample count.
+The `adaptive_detail` field compares mean signed contrast across thin lines
+selected in Cycles. Each line uses the reference sign, so zero means no net
+contrast and a negative value means contrast reversed on average. The report
+also includes mean sample counts across the frame and at line centers.
+Compare several views before attributing a difference to the denoiser.
+
+The three interiors exercise sunlight, six indoor fixtures, and the same
+fixtures in a high-reflectance room. Only the last should offer cached
+indirect lighting after the first two frames. Check `gi_history_available`
+for the renderer's acceptance of prior lighting. Each pixel still checks
+visibility. The separate `history` flag tracks temporal reconstruction.
+
+The JSON Lines report includes the selected path, history use, device allocation
+snapshot, display SSIM, peak signal-to-noise ratio, mean absolute error, and error
+along strong reference edges. The separate `stroke_contrast_mae` measures
+contrast loss or overshoot at one-pixel ridges and troughs such as key legends.
+It compares the centre luminance with the mean of its two neighbours. Each
+horizontal or vertical crossing with both differences above 0.06 in Cycles
+contributes once to `stroke_count`. The score is null when no crossings
+qualify. These diagnostics leave the existing edge score and thresholds intact.
+
+Identical pixels give a null PSNR. The frame
+delta measures the mean absolute difference between the two engines' frame
+changes. It includes reference noise and changes in spatial error. It cannot
+isolate ghosting. All scores use the full frame and the same display curve,
+without exposure fitting. See the per-case warnings for material differences.
+
+For consecutive animation frames, `stroke_delta_mae` measures error in the
+change of local stroke contrast at fixed screen positions. It uses the union
+of crossings from both Cycles frames so it catches a line left behind after
+motion. `stroke_delta_count` counts these crossings once per direction.
+The score is null at the start of a sequence, for independent poses and
+when neither frame contains qualifying detail. Camera motion and reference
+noise can contribute to the error.
+
+The sample setting caps adaptive rendering. Native and temporal paths choose
+their own smaller budgets. Candidate seconds include tracing, reconstruction
+and readback. Cycles seconds cover rendering with the selected filter and file
+readback. Sequence and per-frame wall times include startup and serialization.
+The allocation snapshot measures current Metal usage, not peak memory.
+Use `run.py` for the original offline scene-linear transport comparison.
+
+
+### Checking the full still matrix
+
+For a comparison of finished frames, enable the same family of denoiser on
+both sides. Cycles uses Open Image Denoise with color, albedo and normal guides.
+The default remains an unfiltered Cycles render. Change the Cycles seed to
+check repeatability. Keep the first run to compare a new build against the
+same float references.
+
+```sh
+cd engine/tools/cycles-yardstick
+python3 matrix.py --all --denoise-cycles --size 160x90 --keep --out /tmp/pm-reference
+python3 matrix.py --all --denoise-cycles --size 160x90 --reuse /tmp/pm-reference --out /tmp/pm-new
+python3 parity.py /tmp/pm-new/results.jsonl --size 160x90 > /tmp/pm-similarity.md
+```
+
+The 0.995 SSIM threshold is a working goal for each view. The check exits
+with 0 if every view reaches it, 1 for a complete suite below target and 2
+for incomplete or inconsistent data. A 160×90 sweep exposes differences
+quickly. Check important shots again at delivery resolution. For a difficult
+view, render two independent Cycles seeds at a higher sample count before
+attributing the whole difference to Powermove. See the warnings in the
+report, especially for display shadows, dispersion and procedural materials.
+
+### Comparing images at similar recorded render times
+
+Start with an original `matrix.py --all --denoise-cycles --keep` run. The
+following command selects all independent stills where the longer recorded
+render took at most 1.10 times the shorter one. It then renders two independent
+1,024-sample CPU Cycles references per selected pose outside the timed run.
+
+```sh
+python3 time_match.py /tmp/pm-reference /tmp/pm-long-refs --render-missing > /tmp/pm-times.json
+```
+
+Omit `--render-missing` to require the saved references. The report records
+both the number of eligible pairs and the total number of views. It rejects
+replayed timings, shared temporal history, diagnostic passes and changed
+scene inputs. Keep the same hardware, versions and settings within a run.
+For rooms or fog lit by spherical bulbs, run a separate timed matrix with
+`--outward-lamps` to match the emitting side of Studio's analytic bulbs.
+Use a fresh reference folder for that run. The tool follows the original
+lamp setting and rejects mixes of one-sided and two-sided emitters.
+
+The metric compares each timed output at 8-bit RGB precision against the
+average of the two undenoised references in display space. `reference_mae`
+measures the disagreement between those seeds. `seed_mae` scores each output
+against each seed separately. For bright, noisy regions, `pooled_mae` combines
+the two equal-sample, premultiplied RGBA estimates before tone mapping.
+`pooling_shift` measures how far that target moved from the display average.
+The summary credits a lower error only when both seeds and both ways of
+averaging agree. The mean error weights every pose equally,
+including ties and splits. `residual_mse_255` estimates
+squared error after removing reference noise and can be negative for a small
+sample. Differences in the underlying material and light models still count.
+
+This is a retrospective subset of the matrix. It can overrepresent difficult
+scenes. Timers include each renderer's reconstruction and readback work.
+Cycles includes EXR output and reload, while Studio stops before PNG encoding.
+The comparison cannot establish equal end-to-end costs or relative speed
+across the entire corpus. Use sequence wall times for startup-inclusive costs.
+
+To measure reference noise, render matching frames with two Cycles seeds.
+The first argument to `repeatability.py` supplies the fixed Powermove images.
+The last two supply independent Cycles renders. The repeat set can be a subset
+of the other two runs. Keep all three sets with `--keep`.
+
+```sh
+python3 matrix.py --denoise-cycles --keep --scenes macro interior-white --seed 17 --out /tmp/pm-a
+python3 matrix.py --denoise-cycles --keep --scenes macro interior-white --seed 823 --out /tmp/pm-b
+python3 repeatability.py /tmp/pm-a /tmp/pm-a /tmp/pm-b
+```
+
+The diagnostic reports Cycles-to-Cycles SSIM and both Powermove comparisons.
+Half the mean squared difference between references estimates the variance
+of one reference. The mean product of the two signed Powermove errors estimates
+squared error against the expected Cycles image. Both are in squared 8-bit
+levels. This assumes independent reference noise and a fixed candidate.
+With only two seeds the estimate can be negative. Denoising bias remains in
+the expected image. These measurements do not change the per-view target.
+
+`contrast_mse_255` and `cycles_contrast_variance_255` use the same estimates
+for local luminance contrast. Each comparison subtracts the average of two
+neighbors from the center. The calculation includes every horizontal and
+vertical triplet inside the region, so neither noisy reference selects the
+pixels. A uniform brightness shift cancels. Like the RGB estimate, the
+contrast error estimate can be negative for a small sample. Both contrast
+fields are null for crops without a complete triplet.
+
+To isolate a small highlight, add `--scene caustics --region 87 46 26 18`
+to the repeatability command for a retained 160×90 caustics run. The region
+uses left, top, width and height in pixels. Choose the same box for each
+candidate. Full-frame scores remain in the report. Positive `mean_bias_255`
+means Powermove is brighter on average in display RGB. A shadow catcher
+measures a composited shadow, so use the `caustic_motion` integration tests
+for light energy, position and spread on a physical surface.
+
+### Wet screen control
+
+The standard wet scene renders procedural water beads only in Powermove.
+To measure the effect of including them in Cycles, use `--scenes wet`
+and repeat with `--scenes wet --wet-beads` in a separate output directory.
+Keep the seed, camera, dimensions and sample settings fixed. The optional
+exporter uses the same hashed bead centers and radii, then evaluates the
+nearest overlapping spherical cap at each ray hit. It tilts both base and
+coat normals on the upward-facing planar screen. This models shading only.
+The control adds no water volume, absorption or silhouette geometry.
+
+The two reference scripts are distinct, so their caches cannot be mixed.
+The standard parity check excludes the control. When measuring edges,
+use a fixed mask for both comparisons since the beads introduce new edges.
+
+### Emitter visibility
+
+For a separate check of round lights, run `matrix.py --closed-lamps` with
+the same scene, resolution and sample counts in a new output directory.
+The regular Cycles comparison hides explicit emitters from shadow rays.
+This allows light from the far side of a two-sided sphere to travel through
+its near side. The control lets sphere and spot emitter meshes block those
+rays. It also allows bulbs to cast shadows on each other, which Studio's
+analytic lights do not do. Panel lighting is unchanged. The two scripts
+cannot share cached references. The regular parity check rejects control
+rows so that changing the reference cannot improve its score.
+
+To isolate emission from occlusion, use `--outward-lamps` instead. This
+applies the panel shader's front-face test to sphere and spot meshes while
+leaving them invisible to shadow rays. Compare the same pose and seed in
+three folders. The ordinary reference versus outward emission measures
+back-face light. Outward emission versus closed lamps also tests occlusion
+by other bulbs. Mesh tessellation and sampling noise can still affect both
+comparisons. This control has its own exporter and is excluded from parity.
+
+Each group of four poses shares scene setup and resets history between poses.
+The sampling seed stays fixed across poses and moving frames. During a camera
+move, temporal reconstruction retains history and advances its own jitter
+sequence. Reuse compares the exporter, scene,
+placements, display texture, environment map and relevant render settings
+for each frame. It rejects ambiguous poses. Use the original reference folder
+for subsequent comparisons. Replayed frames have no Cycles wall time.
+
+Analytic studio skies and environment maps both light the shadow catcher
+according to their radiance. In an unlit scene the catcher leaves the backdrop
+unchanged. Both engines use a dark backing on one-sided panels. The back
+absorbs reflected and indirect rays without emitting light.
+
+## Comparing motion and stills across builds
+
+Use the same options for both runs. Retain the first run and reuse its Cycles
+frames to avoid reference sampling noise. For example, run these commands
+from this directory, rebuilding the candidate between them.
+
+```sh
+python3 matrix.py --out /tmp/studio-before --scenes hero interior glass --frames 12 --cycles-samples 512 --keep
+python3 matrix.py --out /tmp/studio-after --scenes hero interior glass --frames 12 --cycles-samples 512 --reuse /tmp/studio-before --baseline /tmp/studio-before/results.jsonl
+```
+
+The second run writes `comparison.json` and exits unsuccessfully on a
+regression. Each image carries a fingerprint of its displayed Cycles target.
+Regenerate older reports without fingerprints. The check rejects different
+references, devices, sample settings, missing frames and diagnostic runs.
+
+The default limits flag SSIM losses above 0.002 and individual RGB, edge,
+stroke or temporal error increases exceeding both 3% and a quarter of a
+display level. They also flag increases over 10% in warm p95 render time
+or 5% in maximum observed GPU allocation. Repeat speed failures on an idle
+machine. These are engineering thresholds. The renderer timer excludes PNG
+encoding and display presentation. Device allocation samples exclude CPU
+memory and may miss transient peaks. First-frame times are reported separately.

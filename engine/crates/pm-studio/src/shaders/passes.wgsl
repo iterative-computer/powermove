@@ -5,6 +5,7 @@
 fn data_pass(@builtin(global_invocation_id) gid:vec3u){
   if(gid.x>=P.dims.x || gid.y>=P.dims.y){return;}
   let idx=gid.y*P.dims.x+gid.x;seed=pcg(idx ^ pcg(P.dims.z));
+  cur_pixel_idx=idx;
   let ray=camera_ray(vec2f(gid.xy)+vec2f(0.5));
   var ro=ray[0];let rd=ray[1];
   var value=vec4f(0.);

@@ -2490,7 +2490,15 @@ impl Controller {
         if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&p.ui_state) {
             self.view.adopt(&chrome.navigation);
             // Preview Resolution in the viewer bar: the engine renders at it.
-            let quality = crate::viewer2::engine_quality(chrome.quality);
+            let mut quality = crate::viewer2::engine_quality(chrome.quality);
+            // Older projects can carry a fixed low preview resolution. Keep
+            // the stored 2D preference intact when entering a 3D composition.
+            use pm_engine_service::Quality;
+            if matches!(quality, Quality::Half | Quality::Quarter)
+                && pm_engine_service::draws_studio(&p.snapshot.document, &p.snapshot.render_comp())
+            {
+                quality = Quality::Auto;
+            }
             if self.quality != quality {
                 self.quality = quality;
                 viewer_changed = true;

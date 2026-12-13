@@ -220,7 +220,7 @@ impl Session {
             "labels"
         };
         let value = json!({"ticket":self.ticket.to_string(),"project":self.project,"visible":has_3d&&!source,"layout":layout,"overlay":overlay,"tools":self.tools,"freePose":self.free_pose,
-            "quality":quality,"qualityStored":quality,"tier":p.ui_state.viewer.get("studioTier").and_then(pm_model::Value::as_str).unwrap_or("fast"),"orthographic":orthographic,"allowed":{"move":view::allow_transform(&p,"move").is_ok(),"rotate":view::allow_transform(&p,"rotate").is_ok(),"scale":view::allow_transform(&p,"scale").is_ok()},"inspector":inspector,
+            "quality":quality,"qualityStored":quality,"tier":p.ui_state.viewer.get("studioTier").and_then(pm_model::Value::as_str).unwrap_or("refine"),"orthographic":orthographic,"allowed":{"move":view::allow_transform(&p,"move").is_ok(),"rotate":view::allow_transform(&p,"rotate").is_ok(),"scale":view::allow_transform(&p,"scale").is_ok()},"inspector":inspector,
             "lightPanel":if self.tools.light {light::projection(&p,time,&self.light_settings)?}else{Value::Null},"disclosures":p.ui_state.viewer.get("studioDisclosures").map(from_model).transpose()?.unwrap_or(json!({})),"finishes":pm_scene3d::service::presets(),"add":view::add_menu(),"shots":view::shots()});
         self.published = Some(p);
         Ok(value)
@@ -662,18 +662,11 @@ impl Session {
             .ok_or_else(|| invalid("Invalid composition width"))?;
         let h = pm_eval::node::number(c.get("h"))
             .ok_or_else(|| invalid("Invalid composition height"))?;
-        let lens = if cam["projection"] == "orthographic" {
-            Lens::Orthographic {
-                width: w,
-                height: h,
-            }
-        } else {
-            Lens::Perspective {
-                fov: n("fov")?,
-                aspect: w / h,
-                near: n("near")?,
-                far: n("far")?,
-            }
+        let lens = Lens::Perspective {
+            fov: pm_eval::space3d::EDITOR_FOV,
+            aspect: w / h,
+            near: n("near")?,
+            far: n("far")?,
         };
         lens.validate()?;
         let start = self.free_pose.unwrap_or(Pose {
@@ -688,7 +681,7 @@ impl Session {
                 .and_then(|id| resolved.targets.get(id))
                 .copied()
                 .unwrap_or([n("targetX")?, n("targetY")?, n("targetZ")?]),
-            zoom: n("zoom")?,
+            zoom: 1.,
         });
         start.validate()?;
         self.free_pose = Some(pm_scene3d::navigation::frame(start, b, lens));

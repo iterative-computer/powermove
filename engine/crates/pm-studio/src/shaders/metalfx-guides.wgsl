@@ -62,7 +62,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= P.dims.x || g.y >= P.dims.y) { return; }
   let i = g.y * P.dims.x + g.x;
   let pixel = vec2i(g.xy);
-  let px = vec2f(g.xy) + F.misc.zw + 0.5;
+  let px = vec2f(g.xy) + 0.5 - F.misc.zw;
   // Match the color path's RNG consumption before camera_ray (pinhole guide ray).
   seed = pcg(i ^ pcg(P.dims.z * 9781u + 1u));
   let unused_jitter = rnd2();
@@ -80,8 +80,33 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   if (camera_clip_on()) {
     ray0 += ray1 * max(0.0, camera_near() - dot(ray0 - P.cam_pos.xyz, P.cam_fwd.xyz)) / max(dot(ray1, P.cam_fwd.xyz), 1e-6);
   }
-  let hit = primary_intersect(ray0, ray1, camera_limit(ray0, ray1));
   let tf = floor_t(ray0, ray1);
+  let max_dist = min(camera_limit(ray0, ray1), tf);
+  var ro_g = ray0;
+  var min_g = ray_epsilon();
+  var rem_g = max_dist;
+  var hit = Hit(BIG, -1, vec2f(0.0), 0u);
+  var sf_hit: Surface;
+  var found_hit = false;
+  for (var step = 0u; step < 16u; step++) {
+    let h = primary_intersect_from(ro_g, ray1, min_g, rem_g);
+    if (h.tri < 0 || h.t >= rem_g) { break; }
+    let sf = surface(ro_g, ray1, h);
+    let front = dot(ray1, sf.ng) < 0.0;
+    let skip_alpha = spec_on(67108864u) && sf.m.extra.z < 0.5;
+    let skip_back = !front && (u32(sf.m.policy.y) & 4u) == 0u;
+    if (skip_alpha || skip_back) {
+      min_g = coverage_minimum(sf.p, h.t);
+      ro_g = sf.p;
+      rem_g -= h.t;
+      if (rem_g <= min_g) { break; }
+      continue;
+    }
+    hit = h;
+    sf_hit = sf;
+    found_hit = true;
+    break;
+  }
 
   let backdrop_lin = decode_srgb(P.backdrop.xyz);
   let visible_sky = map_count() > 0u && world_row(1u).z > 0.5;
@@ -89,7 +114,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   var diffuse = select(backdrop_lin, vec3f(0.82), visible_sky);
   var specular = vec3f(0.04);
   var roughness = 0.85;
-  var depth = 1.0;
+  var depth = 0.0;
   var specular_distance = 0.0;
   var point = ray0 + ray1 * 1e5;
   var prev_point = point;
@@ -97,25 +122,35 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   var reactive_kind = 0u; // 0: diffuse, 1: emissive, 2: glass, 3: polished metal, 4: thin-film, 5: floor caustics
   var denoise_ignore = 0.0;
 
-  if (hit.tri >= 0 && hit.t < tf) {
-    let sf = surface(ray0, ray1, hit);
+  if (found_hit) {
+    let sf = sf_hit;
     point = sf.p;
     prev_point = prev_world_point(hit.inst, sf.p);
     normal = sf.n;
     let m = sf.m;
     let tr = m.spec.w * (1.0 - m.base.w);
     diffuse = m.base.xyz * (1.0 - m.base.w) * (1.0 - tr);
+    let emit_lum = dot(m.emit.xyz, vec3f(0.2126, 0.7152, 0.0722));
+    if (emit_lum > 0.01) {
+      // Carry bounded emissive screen/artwork color in the diffuse guide so
+      // MetalFX preserves crisp textured screen detail while still denoising
+      // glossy or clearcoated reflections over that surface.
+      diffuse = max(diffuse, clamp(m.emit.xyz, vec3f(0.0), vec3f(1.0)));
+    }
     // Keep transmissive glass albedo near its optical throughput (m.base.xyz)
     // instead of dielectric F0 (0.04) so MetalFX albedo demodulation does not
     // amplify refracted radiance and noise by 25x.
-    specular = mix(fresnel_base(m, 1.0), m.base.xyz, tr);
+    specular = max(mix(fresnel_base(m, 1.0), m.base.xyz, tr), vec3f(0.04 * m.spec.y));
     roughness = m.spec.x;
     if (m.spec.y > 0.3 && m.spec.z < roughness) {
       roughness = mix(roughness, m.spec.z, m.spec.y * 0.5);
     }
-    // Preserve crisp direct screen content / unlit emissive artwork without blurring.
-    let emit_lum = dot(m.emit.xyz, vec3f(0.2126, 0.7152, 0.0722));
-    if (emit_lum > 0.05 && ((u32(m.policy.y) & 8u) != 0u || m.maps.y >= 0.0 || m.spec.y > 0.5)) {
+    // Only exempt purely unlit or matte non-reflective emissives from denoising.
+    // Glossy/clearcoated emissive screens (monitors, laptops) carry strong
+    // Monte Carlo reflection variance at oblique angles and must stay denoised.
+    let unlit = (u32(m.policy.y) & 8u) != 0u;
+    let reflective_emissive = !unlit && (m.spec.y > 0.05 || m.base.w > 0.2 || roughness < 0.5);
+    if (emit_lum > 0.05 && (unlit || (m.maps.y >= 0.0 && !reflective_emissive))) {
       denoise_ignore = clamp(emit_lum * 2.0, 0.0, 0.90);
       reactive_kind = 1u;
     }
@@ -164,8 +199,9 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     } else if (m.base.w > 0.5 && m.spec.x < 0.15) {
       reactive_kind = 3u;
     }
-    if (specular_distance == 0.0) {
-      let origin = point + direction * ray_epsilon();
+    if (specular_distance == 0.0 && (roughness < 0.55 || tr > 0.5 || m.spec.y > 0.1)) {
+      let ng_front = select(sf.ng, -sf.ng, dot(sf.ng, ray1) > 0.0);
+      let origin = point + select(ng_front, direction, tr > 0.5) * ray_epsilon();
       let secondary = secondary_intersect(origin, direction, BIG);
       let secondary_distance = min(secondary.t, floor_t(origin, direction));
       if (secondary_distance < BIG) { specular_distance = min(secondary_distance, 60000.0); }
@@ -184,7 +220,11 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   let viewz = dot(point - P.cam_pos.xyz, P.cam_fwd.xyz);
   let near = F.misc.x;
   let far = F.misc.y;
-  depth = clamp(select(far / (far - near) - near * far / ((far - near) * max(viewz, near)), (viewz - near) / (far - near), ortho), 0.0, 1.0);
+  // Reversed-Z depth (1.0 at near, 0.0 at far) keeps full 23-bit mantissa
+  // precision across distant product surfaces so MetalFX never sees depth steps.
+  let persp_z = near * (far - max(viewz, near)) / ((far - near) * max(viewz, near));
+  let ortho_z = (far - viewz) / (far - near);
+  depth = select(clamp(select(persp_z, ortho_z, ortho), 0.0, 1.0), 0.0, is_flat_backdrop);
 
   var motion = vec2f(0.0);
   if (!is_flat_backdrop) {
@@ -235,7 +275,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   // opaque studio backdrop is active in Instant Neural mode, so MetalFX
   // upscales silhouettes without any low-resolution coverage seam while
   // preserving the exact display backdrop color.
-  let bg_target = decode_srgb(clamp(P.backdrop.xyz * shade, vec3f(0.0), vec3f(1.0)));
+  let bg_target = decode_srgb(clamp(P.backdrop.xyz * min(shade, 1.), vec3f(0.0), vec3f(1.0)));
   let bg_linear = select(bg_target, inv_neutral(bg_target), P.backdrop.w >= 0.5 && F.flags.y != 0u);
   let color = (a.xyz + ebuf[i].xyz) / n_s * P.env_zenith.w + bg_linear * (1.0 - coverage);
   // Pack reactive into diffuse.w, denoise_ignore into specular.w, specular_distance into normal.w.

@@ -208,7 +208,7 @@ impl Controller {
             ("tool", ui("studioTool", "move")),
             ("axes", ui("studioAxes", "scene")),
             ("views", views),
-            ("tier", ui("studioTier", "fast")),
+            ("tier", ui("studioTier", "refine")),
         ];
         thread_local! {
             static LAST_VIEW3D: std::cell::RefCell<Option<[String; 5]>> =

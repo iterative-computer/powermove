@@ -489,6 +489,12 @@ pub fn draws_studio(doc: &pm_model::Document, comp: &str) -> bool {
     false
 }
 
+#[cfg(feature = "kernel")]
+pub(crate) fn model_asset_id(layer: &Node) -> Option<String> {
+    let source = layer.get("d")?.get("data")?.get("object")?.get("source")?;
+    string(source.get("assetId")?).filter(|id| !id.is_empty())
+}
+
 /// A cheap, conservative Studio check for the viewer. Direct object spans
 /// can be indexed once per setup edition. Nested comp time remapping and
 /// paired cuts are left to the render plan.
@@ -496,6 +502,12 @@ pub fn draws_studio(doc: &pm_model::Document, comp: &str) -> bool {
 pub(crate) struct StudioActivity {
     rate: Option<pm_model::ingest::IngestRate>,
     spans: Vec<(f64, f64)>,
+    #[cfg(feature = "kernel")]
+    models: Vec<(f64, f64, String)>,
+    #[cfg(feature = "kernel")]
+    requested: Vec<String>,
+    #[cfg(feature = "kernel")]
+    lifetime: std::sync::Arc<()>,
     dynamic: bool,
 }
 
@@ -552,20 +564,69 @@ impl StudioActivity {
                     0.
                 };
                 // Allow the evaluator's endpoint tolerance and all shutter taps.
-                activity.spans.push((from - shutter - 1e-6, from + dur + shutter + 2e-6));
+                let span = (from - shutter - 1e-6, from + dur + shutter + 2e-6);
+                activity.spans.push(span);
+                #[cfg(feature = "kernel")]
+                if Role3d::of(layer) == Some(Role3d::Object)
+                    && let Some(asset) = model_asset_id(layer)
+                {
+                    activity.models.push((span.0, span.1, asset));
+                }
             }
         }
         activity
+    }
+
+    fn seconds(&self, ticks: i64) -> f64 {
+        self.rate.map_or_else(
+            || pm_time::seconds_from_ticks(ticks),
+            |rate| rate.seconds_of(ticks),
+        )
+    }
+
+    /// Project release and setup changes retire this index. A worker may
+    /// finish its current file but should never keep reading the old list.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.lifetime)
+    }
+
+    // A short layer can start AND finish inside the window. Use the entry
+    // boundary in playback order, rather than testing only the far endpoint.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn upcoming_models(&mut self, now: i64, ahead: i64) -> Option<Vec<String>> {
+        let (now, ahead) = (self.seconds(now), self.seconds(ahead));
+        let mut entries = Vec::new();
+        for (start, end, id) in &self.models {
+            if now < *start && *start <= ahead {
+                entries.push((*start - now, id));
+            } else if ahead <= *end && *end < now {
+                entries.push((now - *end, id));
+            }
+        }
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ids = Vec::new();
+        for (_, id) in entries {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+                // Leave at least half the model cache for the current shot.
+                if ids.len() == 16 {
+                    break;
+                }
+            }
+        }
+        if ids == self.requested {
+            return None;
+        }
+        self.requested = ids;
+        (!self.requested.is_empty()).then(|| self.requested.clone())
     }
 
     pub(crate) fn may_draw(&self, ticks: i64) -> bool {
         if self.dynamic {
             return true;
         }
-        let time = self.rate.map_or_else(
-            || pm_time::seconds_from_ticks(ticks),
-            |rate| rate.seconds_of(ticks),
-        );
+        let time = self.seconds(ticks);
         self.spans.iter().any(|&(from, to)| from <= time && time <= to)
     }
 }
@@ -751,6 +812,37 @@ mod tests {
             serde_json::json!({"definition": "powermove.3d.object"});
         assert!(!studio(&apart));
     }
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn studio_lookahead_finds_short_layers_in_playback_order_and_rearms_on_loop() {
+        let model = |id: &str, asset: &str, from: f64, dur: f64, on: bool| {
+            serde_json::json!({"id":id,"type":"shape","from":from,"dur":dur,"on":on,
+                "d":{"definition":"powermove.3d.object",
+                     "data":{"object":{"source":{"assetId":asset}}}}})
+        };
+        let doc = project(serde_json::json!([
+            model("La","late",1.5,0.2,true),
+            model("Lb","early",1.1,0.1,true),
+            model("Lc","early",1.15,0.05,true),
+            model("Ld","off",1.2,0.1,false),
+            model("Le","present",0.,4.,true),
+            model("Lf","beyond",3.,0.25,true)
+        ]));
+        let parsed = pm_model::json::parse(&doc.to_string()).unwrap();
+        let mut activity = StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT);
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let forward = || Some(vec!["early".to_string(), "late".to_string()]);
+        assert_eq!(activity.upcoming_models(t, 2*t), forward());
+        assert_eq!(activity.upcoming_models(t + 1, 2*t + 1), None);
+        assert_eq!(activity.upcoming_models(2*t, 2*t), None);
+        assert_eq!(activity.upcoming_models(t, 2*t), forward());
+        assert_eq!(activity.upcoming_models(2*t, t), Some(vec!["late".into(), "early".into()]));
+        let lifetime = activity.lifetime();
+        assert!(lifetime.upgrade().is_some());
+        drop(activity);
+        assert!(lifetime.upgrade().is_none());
+    }
+
     fn digests(project: &serde_json::Value, whole: bool) -> Vec<[u8; 32]> {
         let parsed = pm_model::json::parse(&project.to_string()).unwrap();
         let doc = pm_model::Document::new(Some(parsed), 1);

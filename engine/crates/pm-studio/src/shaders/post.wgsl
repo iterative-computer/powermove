@@ -31,7 +31,8 @@ struct Post {
 // History: accumulated linear color (w: frames) and the surface it saw (as gbuf).
 struct Hist { c: vec4f, g: vec4f }
 
-// gbuf: first-hit normal (octahedral xy), object + 1 (z), distance (w; -1: the void).
+// gbuf: first-hit normal (octahedral xy), object + 1 (z), distance (w).
+// Void depth is -1. Pure catcher depth is -2 with irradiance sums in xy.
 fn oct_decode(e: vec2f) -> vec3f {
   var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
   if (n.z < 0.0) { n = vec3f((1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0)), n.z); }
@@ -62,7 +63,27 @@ fn resolve(@builtin(global_invocation_id) g: vec3u) {
   if (scene_n > 0.0) { rgb = a.xyz / scene_n; }
   var shade = 1.0;
   if (b.w > 0.0) { shade = dot(b.xyz / b.w, vec3f(1.0)) / max(dot(Q.backdrop.xyz, vec3f(1.0)), 1e-6); }
+  // Pure precomputed shadow catchers keep total lit and unobstructed
+  // irradiance in the unused normal channels, marked by depth -2.
+  if (b.w == a.w && b.w > 0.0) {
+    let receiver = gbuf[i];
+    if (receiver.w == -2. && receiver.y > 0.) { shade = receiver.x / receiver.y; }
+  }
   dst[i] = vec4f(rgb, shade);
+}
+
+// Filtering an almost constant unit matte can tint even an empty backdrop.
+// Only restore full brightness inside a neighbourhood where every raw
+// estimate is unattenuated. Keep the filtered penumbra and silhouettes.
+fn unshadowed(xy: vec2u) -> bool {
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let p = clamp(vec2i(xy) + vec2i(x, y), vec2i(0), vec2i(Q.dims.xy) - 1);
+      let r = gbuf[u32(p.y) * Q.dims.x + u32(p.x)];
+      if (r.w != -2. || r.x < r.y) { return false; }
+    }
+  }
+  return true;
 }
 
 @compute @workgroup_size(8, 8)
@@ -76,7 +97,11 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   let scene_n = max(a.w - b.w, 0.0);
   // Premultiplied: scene color weighted by coverage, plus the backdrop.
   let void_a = (b.w / n) * Q.backdrop.w;
-  var c = Q.backdrop.xyz * d.w * void_a;
+  // The display catcher is a shadow matte. Apply its opacity limit only
+  // after accumulation and filtering. Scene lighting retains HDR energy.
+  var shade = clamp(d.w, 0., 1.);
+  if (shade < 1. && void_a > 0. && gbuf[i].w == -2. && unshadowed(g.xy)) { shade = 1.; }
+  var c = Q.backdrop.xyz * shade * void_a;
   if (scene_n > 0.0) {
     let mean = (d.xyz + ebuf[i].xyz / scene_n) * Q.k.x;
     c += encode(clamp(neutral(mean), vec3f(0.0), vec3f(1.0))) * (scene_n / n);

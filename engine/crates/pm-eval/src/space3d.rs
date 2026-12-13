@@ -68,6 +68,10 @@ pub fn pixel_to_scene(width: f64, height: f64) -> Mat4 {
     ]
 }
 
+/// Vertical field of view in degrees for perspective navigation in the 3D editor.
+/// The lens belongs to the viewport and stays fixed across camera cuts.
+pub const EDITOR_FOV: f64 = 45.;
+
 /// Use legacy framing for the editor when only flat planes need a camera.
 pub fn uses_default_25d_camera<'a>(layers: impl IntoIterator<Item = &'a Node>) -> bool {
     let mut planes = false;

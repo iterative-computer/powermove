@@ -38,13 +38,53 @@ fn sample_mask_coverage(g: vec2u) -> vec4f {
   return vec4f(cov, 1.0 - cov, nearest.z, nearest.w);
 }
 
+// Symmetric pairs preserve a linear ramp, including the penumbra of a soft
+// shadow. Prefer neighbors along a ridge to avoid blending across its edges.
+// Bound the contribution in each color channel independently of exposure.
+fn clean_residual(pixel: vec2i, center: vec3f) -> vec3f {
+  let hi = vec2i(Q.dims.xy) - 1;
+  // Reject the entire footprint at a partial silhouette. Color there
+  // can contain a premultiplied background or a shadow catcher.
+  let mask_hi = vec2i(Q.dims.zw) - 1;
+  let coord = vec2i((vec2f(pixel) + 0.5) * vec2f(Q.dims.zw) / vec2f(Q.dims.xy));
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      if (textureLoad(masks, clamp(coord + vec2i(x, y), vec2i(0), mask_hi), 0).x < 0.999) {
+        return center;
+      }
+    }
+  }
+  let scale = 1.0 / (0.005 + 0.080 * sqrt(center));
+  var delta = vec3f(0.);
+  var total = 1.;
+  let axes = array<vec2i, 4>(vec2i(1,0), vec2i(0,1), vec2i(1,1), vec2i(1,-1));
+  for (var i = 0u; i < 4u; i++) {
+    var support = 1.;
+    for (var r = 1; r <= 2; r++) {
+      let offset = axes[i] * r;
+      let a = textureLoad(color, clamp(pixel + offset, vec2i(0), hi), 0).xyz - center;
+      let b = textureLoad(color, clamp(pixel - offset, vec2i(0), hi), 0).xyz - center;
+      let diff = max(abs(a), abs(b)) * scale;
+      let distance = max(diff.x, max(diff.y, diff.z));
+      support *= 1. - smoothstep(0.25, 1., distance);
+      let weight = support * select(0.55, 1., r == 1);
+      delta += weight * (a + b);
+      total += 2. * weight;
+    }
+  }
+  return max(center + delta / total, vec3f(0.));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let pixel = vec2i(g.xy);
   let m = sample_mask_coverage(g.xy);
-  let linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
+  var linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
   let cov = clamp(m.x, 0.0, 1.0);
+  if ((Q.mask.w & 4u) != 0u && cov >= 0.999) {
+    linear = clean_residual(pixel, linear);
+  }
   var c = vec4f(0.0);
   if (Q.backdrop.w < 0.5) {
     if (cov > 0.001) {
@@ -52,18 +92,22 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
       let scene_srgb = encode(clamp(neutral(straight), vec3f(0.0), vec3f(1.0)));
       c = vec4f(scene_srgb * cov, cov);
     }
-  } else if (Q.mask.w != 0u) {
+  } else if ((Q.mask.w & 1u) != 0u) {
     c = vec4f(encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0))), 1.0);
   } else {
     let scene_srgb = encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0)));
     let bg_srgb = encode(clamp(linear, vec3f(0.0), vec3f(1.0)));
     c = vec4f(mix(bg_srgb, scene_srgb, cov), 1.0);
   }
-  if (Q.mask.x > 0u && u32(m.z + 0.5) != Q.mask.x) {
+  if (Q.mask.x == 0xffffffffu) {
+    if (m.z <= 0.5 && Q.mask.y == 0u) { c = vec4f(0.0); }
+  } else if (Q.mask.x > 0u && u32(m.z + 0.5) != Q.mask.x) {
     if (m.z > 0.5 || Q.mask.y == 0u) { c = vec4f(0.0); }
   }
   let output_pixel = vec2i(i32(g.x), select(i32(g.y), i32(Q.dims.y - 1u - g.y), Q.mask.z > 0u));
   textureStore(frame_image, output_pixel, clamp(c, vec4f(0.0), vec4f(1.0)));
-  let q = vec4u(clamp(c, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5);
-  packed[g.y * Q.dims.x + g.x] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+  if ((Q.mask.w & 2u) == 0u) {
+    let q = vec4u(clamp(c, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5);
+    packed[g.y * Q.dims.x + g.x] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+  }
 }

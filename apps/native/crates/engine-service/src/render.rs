@@ -253,6 +253,20 @@ impl FrameSpec {
         let px = |v: u32| ((f64::from(v) * self.scale).round() as u32).max(1);
         Size::new(px(self.output.width), px(self.output.height))
     }
+    /// The 3D camera always fills its target. Draw the layers together at
+    /// the composition aspect, then crop once in the viewer. Magnifying
+    /// the view never allocates a magnified render target.
+    fn studio_canvas(&self, comp: Size) -> Size {
+        let Some(crop) = self.output.crop else { return comp };
+        let w = f64::from(comp.width);
+        let h = f64::from(comp.height);
+        let canvas_scale = (f64::from(crop.canvas_width) / w)
+            .min(f64::from(crop.canvas_height) / h);
+        let budget_scale = (PAUSED_FULL_BYTES as f64 / (8. * w * h)).sqrt();
+        let scale = (canvas_scale * self.scale).min(1.).min(budget_scale);
+        let side = |v: f64| ((v * scale).floor() as u32).max(1);
+        Size::new(side(w), side(h))
+    }
     /// The composition's own size, when this frame is the whole composition
     /// at its own size: a frame at the paused Full scale above 1
     /// ([`Self::paused_full_scale`]: paused or captured, not zoomed, within
@@ -631,6 +645,8 @@ pub struct Engine {
     studio_source: Option<Arc<crate::studio::ViewerSource>>,
     #[cfg(feature = "kernel")]
     studio_source_view: crate::studio::ViewCamera,
+    #[cfg(feature = "kernel")]
+    studio_source_preview: Option<crate::studio::Preview>,
     studio_presence: Option<((u64, u64, String), crate::frame_inputs::StudioActivity)>,
     frame_interrupt: Option<pm_render::media::Interrupt>,
     studio_content: Option<(
@@ -638,7 +654,6 @@ pub struct Engine {
         u64,
         u64,
         String,
-        crate::studio::Preview,
         u64,
         Option<u64>,
         u64,
@@ -669,6 +684,8 @@ pub struct Engine {
     point_edit_layer: Option<String>,
     #[cfg(feature = "kernel")]
     studio_resources: crate::studio::StudioResourceCache,
+    #[cfg(feature = "kernel")]
+    studio_lookahead: Option<std::thread::JoinHandle<()>>,
     /// Set by the device's lost callback or an internal GPU error: the
     /// worker rebuilds the engine on a new device.
     lost: Arc<AtomicBool>,
@@ -966,7 +983,11 @@ impl Engine {
         #[cfg(feature = "kernel")]
         {
             self.studio_source = None;
-            self.studio_resources.clear();
+            self.studio_source_preview = None;
+            // A previous project's worker may still finish an import. Its
+            // results must never repopulate the next project's cache.
+            self.studio_resources = Default::default();
+            self.studio_presence = None;
         }
         self.font_generation = None;
         self.hdr = None;
@@ -1446,6 +1467,8 @@ impl Engine {
             studio_source: None,
             #[cfg(feature = "kernel")]
             studio_source_view: Default::default(),
+            #[cfg(feature = "kernel")]
+            studio_source_preview: None,
             studio_presence: None,
             frame_interrupt: None,
             studio_content: None,
@@ -1464,6 +1487,8 @@ impl Engine {
             point_edit_layer: None,
             #[cfg(feature = "kernel")]
             studio_resources: crate::studio::StudioResourceCache::default(),
+            #[cfg(feature = "kernel")]
+            studio_lookahead: None,
             lost,
             failed,
             waker,
@@ -1616,7 +1641,7 @@ impl Engine {
             .filter(|(edition, _)| *edition == current)
             .map_or(current, |(_, reused)| reused)
     }
-    fn studio_activity(&mut self, scene: &Scene) -> &crate::frame_inputs::StudioActivity {
+    fn studio_activity(&mut self, scene: &Scene) -> &mut crate::frame_inputs::StudioActivity {
         let edition = self.setup_edition(scene);
         if self.studio_presence.as_ref().is_none_or(|((known, content, comp), _)| {
             *known != edition || *content != scene.content || *comp != scene.comp
@@ -1624,7 +1649,39 @@ impl Engine {
             let activity = crate::frame_inputs::StudioActivity::new(&scene.doc, &scene.comp);
             self.studio_presence = Some(((edition, scene.content, scene.comp.clone()), activity));
         }
-        &self.studio_presence.as_ref().unwrap().1
+        &mut self.studio_presence.as_mut().unwrap().1
+    }
+
+    #[cfg(feature = "kernel")]
+    pub(crate) fn prepare_studio_ahead(&mut self, scene: &Scene, now: Ticks, ahead: Ticks) {
+        if self.studio_lookahead.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let activity = self.studio_activity(scene);
+        let Some(ids) = activity.upcoming_models(now.get(), ahead.get()) else {
+            return;
+        };
+        let lifetime = activity.lifetime();
+        let doc = scene.doc.clone();
+        let media = scene.media.clone();
+        let cache = self.studio_resources.clone();
+        self.studio_lookahead = std::thread::Builder::new()
+            .name("pm-studio-ahead".into())
+            .spawn(move || {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+                let mut paths = pm_export::render::MediaPaths::default();
+                for id in &ids {
+                    if let Some(path) = media.paths.get(id) {
+                        paths.insert(id, path.clone());
+                    }
+                }
+                drop(media);
+                let pending = ids.into_iter().take_while(|_| lifetime.strong_count() != 0);
+                crate::studio::DocumentSource::new(doc, paths)
+                    .with_resource_cache(cache)
+                    .warm_models(pending, 64 * 1024 * 1024);
+            })
+            .ok();
     }
 
     pub(crate) fn draws_studio(&mut self, scene: &Scene, time: Ticks) -> bool {
@@ -1968,9 +2025,9 @@ impl Engine {
             if studio { scene.doc.edition() } else { edition },
             scene.content,
             scene.comp.clone(),
-            if studio { self.studio_preview } else { crate::studio::Preview::Fast },
             // Selecting a named camera changes document evaluation. Free View
-            // and orthographic poses only change projection.
+            // and orthographic poses only change projection. Preview tier
+            // transitions keep the same DocumentSource and its asset caches.
             if studio && matches!(self.studio_view, crate::studio::ViewCamera::Layer { .. }) {
                 self.studio_view.key()
             } else {
@@ -2047,6 +2104,9 @@ impl Engine {
             #[cfg(feature = "kernel")]
             {
                 if studio {
+                    // Select a stable preview policy for this composition. The
+                    // compositor provides the actual drawable size per frame.
+                    let size = composition_size(scene).unwrap_or(Size::new(1, 1));
                     self.studio_source = crate::studio::ViewerSource::new(
                         &self.renderer,
                         scene.doc.clone(),
@@ -2055,8 +2115,8 @@ impl Engine {
                             composition: scene.comp.clone(),
                             revision: scene.doc.revision(),
                             ticks: time.get(),
-                            width: 1,
-                            height: 1,
+                            width: size.width,
+                            height: size.height,
                         },
                         self.studio_preview,
                         self.studio_view.clone(),
@@ -2072,6 +2132,7 @@ impl Engine {
                     self.renderer.set_studio_source(None, Default::default());
                 }
                 self.studio_source_view = self.studio_view.clone();
+                self.studio_source_preview = self.studio_source.as_ref().map(|_| self.studio_preview);
             }
             if need_prewarm && !self.drag_frame {
                 // Background program compilation (effects + custom GLSL shader
@@ -2088,14 +2149,35 @@ impl Engine {
             self.studio_content = Some(key);
         }
         #[cfg(feature = "kernel")]
-        if self.studio_source_view != self.studio_view
-            && let Some(source) = &self.studio_source
-        {
-            source
-                .set_camera(&scene.comp, self.studio_view.clone())
-                .map_err(anyhow::Error::msg)?;
-            source.attach(&mut self.renderer);
-            self.studio_source_view = self.studio_view.clone();
+        if let Some(source) = &self.studio_source {
+            let mut reattach = false;
+            if self.studio_source_view != self.studio_view {
+                source
+                    .set_camera(&scene.comp, self.studio_view.clone())
+                    .map_err(anyhow::Error::msg)?;
+                self.studio_source_view = self.studio_view.clone();
+                reattach = true;
+            }
+            if self.studio_source_preview != Some(self.studio_preview) {
+                let size = composition_size(scene).unwrap_or(Size::new(1, 1));
+                let tier_changed = source
+                    .set_preview(
+                        &crate::studio::SceneRequest {
+                            composition: scene.comp.clone(),
+                            revision: scene.doc.revision(),
+                            ticks: time.get(),
+                            width: size.width,
+                            height: size.height,
+                        },
+                        self.studio_preview,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                self.studio_source_preview = Some(self.studio_preview);
+                reattach |= tier_changed;
+            }
+            if reattach {
+                source.attach(&mut self.renderer);
+            }
         }
         Ok(())
     }
@@ -2244,7 +2326,7 @@ impl Engine {
             && spec.moment == Moment::Paused
             && spec.scale >= 1.
             && output.crop.is_some()
-            && !self.draws_studio(scene, time))
+            && (output.is_zoomed() || !self.draws_studio(scene, time)))
         .then_some(comp_size)
         .flatten()
         .filter(|cs| {
@@ -2253,13 +2335,21 @@ impl Engine {
                 .saturating_mul(8)
                 <= PAUSED_FULL_BYTES
         });
-        let size = zoom_whole_size.unwrap_or_else(|| spec.size_in(scene));
-        let drawn_whole = spec.whole_composition(scene).is_some() || zoom_whole_size.is_some();
+        let studio_canvas = if zoom_whole_size.is_none() && output.is_zoomed()
+            && self.draws_studio(scene, time)
+        {
+            comp_size.map(|cs| spec.studio_canvas(cs))
+        } else {
+            None
+        };
+        let whole_size = zoom_whole_size.or(studio_canvas);
+        let size = whole_size.unwrap_or_else(|| spec.size_in(scene));
+        let drawn_whole = spec.whole_composition(scene).is_some() || whole_size.is_some();
         let hdr = self.sync_hdr(scene);
-        let key = if let Some(cs) = zoom_whole_size {
+        let key = if let Some(cs) = whole_size {
             let mut k = self.cache_key(scene, &spec, cs);
             k.crop = None;
-            k.finished = true;
+            k.finished |= zoom_whole_size.is_some();
             k
         } else {
             self.cache_key(scene, &spec, size)
@@ -2504,7 +2594,13 @@ impl Engine {
                     req.viewer = true;
                     req
                 } else {
-                    spec.request(scene)?
+                    let mut req = spec.request(scene)?;
+                    if let Some(canvas) = studio_canvas {
+                        req.output_size = canvas;
+                        req.scale = None;
+                        req.origin = None;
+                    }
+                    req
                 };
                 if !spec.exact && (self.camera_motion || spec.moment == Moment::Scrub) {
                     request.output_kind = pm_render::OutputKind::Preview;
@@ -6567,6 +6663,79 @@ mod layer_drag_profile {
     }
 
     #[test]
+    fn studio_zoom_and_pan_crop_the_same_picture_as_fit() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+
+        let mut comp = json!({"id":"test","w":128,"h":72,"fps":30,"dur":1,"layers":[]});
+        let object = new_layer(
+            &comp, "sphere", "Sphere", Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
+        ).unwrap();
+        comp["layers"] = json!([object]);
+        let project = json!({"id":"studio-zoom","compId":"test","comps":{"test":comp},"assets":{}});
+        let scene = Scene {
+            doc: pm_kernel::DocumentStore::new_untitled(
+                pm_model::json::parse(&project.to_string()).unwrap(),
+            ).snapshot().document,
+            comp: "test".into(),
+            media: Default::default(),
+            content: 1,
+        };
+        let mut engine = Engine::new(Gpu::new("studio-zoom").unwrap()).unwrap();
+        engine.studio_preview(crate::studio::Preview::Fast);
+        let draw = |engine: &mut Engine, output, moment| {
+            let spec = FrameSpec { exact: false, moment, ..FrameSpec::exact(Ticks::ZERO, output) };
+            let trace = Arc::new(Mutex::new(Trace::default()));
+            let frame = engine.frame(&scene, spec, None, &Default::default(), true, trace.clone())
+                .unwrap().unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            frame.commit();
+            frame.complete().unwrap();
+            let cached = trace.lock().unwrap().cache_hit;
+            (frame.pixels(), cached)
+        };
+        let fit = Output { width: 128, height: 72, display: 0, headroom: 1., crop: None };
+        let (reference, _) = draw(&mut engine, fit, Moment::Paused);
+        assert!(reference.windows(2).any(|p| p[0] != p[1]));
+        for moment in [Moment::Paused, Moment::Scrub, Moment::Playing] {
+            // A cold zoom cannot rely on an already cached Fit surface.
+            engine.clear_cache();
+            for (x, y) in [(0, 0), (45, 18), (64, 36)] {
+                let output = Output {
+                    width: 64, height: 36,
+                    crop: Some(crate::policy::Crop { x, y, canvas_width: 128, canvas_height: 72 }),
+                    ..fit
+                };
+                let (pixels, cached) = draw(&mut engine, output, moment);
+                let error = pixels.iter().enumerate().map(|(i, pixel)| {
+                    let index = (y as usize + i / 64) * 128 + x as usize + i % 64;
+                    (pixel[0] - reference[index][0]).abs()
+                }).fold(0.0_f64, f64::max);
+                assert!(error < 0.005, "{moment:?} crop ({x},{y}) error {error}");
+                if x != 0 && moment == Moment::Paused {
+                    assert!(cached, "panning should reuse the full 3D frame");
+                }
+            }
+            // At 400%, a fresh render into a non-16:9 viewport must agree
+            // with a crop of the full frame already held by the viewer.
+            let zoom = Output {
+                width: 80, height: 64,
+                crop: Some(crate::policy::Crop {
+                    x: 156, y: 110, canvas_width: 512, canvas_height: 288,
+                }),
+                ..fit
+            };
+            let (warm, cached) = draw(&mut engine, zoom, moment);
+            assert!(cached, "{moment:?} should reuse the same canvas at 400%");
+            engine.clear_cache();
+            let (cold, cached) = draw(&mut engine, zoom, moment);
+            assert!(!cached);
+            assert!(cold.iter().zip(&warm).all(|(a, b)| (a[0] - b[0]).abs() < 0.005));
+        }
+    }
+
+    #[test]
     fn studio_camera_motion_keeps_the_document_source() {
         use crate::studio::SceneSource;
         use pm_scene3d::{schema::Role, service::new_layer};
@@ -6607,6 +6776,24 @@ mod layer_drag_profile {
             let input = source.scene(&request).unwrap();
             assert_eq!(input.scene.camera.position.x, x as f32);
             assert!(!input.instances.is_empty());
+        }
+
+        // Preview-tier transitions (Paused Refine <-> Playing Playback <-> Scrub Live)
+        // must reuse the same ViewerSource/DocumentSource and never re-register effects.
+        for preview in [
+            crate::studio::Preview::Refine,
+            crate::studio::Preview::Playback,
+            crate::studio::Preview::Live,
+            crate::studio::Preview::Refine,
+            crate::studio::Preview::Final,
+        ] {
+            engine.studio_preview(preview);
+            engine.sync_studio(&scene, Ticks::ZERO).unwrap();
+            assert!(
+                Arc::ptr_eq(engine.studio_source.as_ref().unwrap(), &source),
+                "preview transition to {preview:?} rebuilt ViewerSource"
+            );
+            assert_eq!(engine.effects_registered, effects_registered);
         }
     }
 

@@ -131,28 +131,66 @@ pub struct VertexAttributes {
     pub flat_shading: bool,
 }
 impl VertexAttributes {
-    /// Exact-byte interning preserves BLAS identity across snapshot replacement.
+    fn digest(&self) -> [u64; 4] {
+        let mut h = [0u64; 4];
+        let mut hdr = [0u8; 17];
+        hdr[0] = u8::from(self.flat_shading);
+        hdr[1..9].copy_from_slice(&(self.colors.len() as u64).to_le_bytes());
+        hdr[9..17].copy_from_slice(&(self.secondary_uvs.len() as u64).to_le_bytes());
+        fold_digest(&mut h, digest_bytes(&hdr, 0x7661_7474_7268_6472));
+        fold_digest(
+            &mut h,
+            digest_bytes(bytemuck::cast_slice(&self.colors), 0x7661_7474_7263_6f6c),
+        );
+        fold_digest(
+            &mut h,
+            digest_bytes(
+                bytemuck::cast_slice(&self.secondary_uvs),
+                0x7661_7474_7275_7632,
+            ),
+        );
+        h
+    }
+
+    fn same_bytes(&self, other: &Self) -> bool {
+        self.flat_shading == other.flat_shading
+            && bytemuck::cast_slice::<_, u8>(&self.colors)
+                == bytemuck::cast_slice::<_, u8>(&other.colors)
+            && bytemuck::cast_slice::<_, u8>(&self.secondary_uvs)
+                == bytemuck::cast_slice::<_, u8>(&other.secondary_uvs)
+    }
+
+    /// Exact-byte interning preserves BLAS identity across snapshot replacement
+    /// without retaining duplicate raw copies of vertex buffers in the cache key.
     pub fn shared(self) -> Result<Arc<Self>, String> {
         static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<Vec<u8>, std::sync::Weak<VertexAttributes>>>,
+            std::sync::Mutex<HashMap<[u64; 4], Vec<std::sync::Weak<VertexAttributes>>>>,
         > = std::sync::OnceLock::new();
-        let mut key = vec![u8::from(self.flat_shading)];
-        key.extend_from_slice(&(self.colors.len() as u64).to_le_bytes());
-        key.extend_from_slice(bytemuck::cast_slice(&self.colors));
-        key.extend_from_slice(bytemuck::cast_slice(&self.secondary_uvs));
+        let key = self.digest();
         let mut cache = CACHE
             .get_or_init(Default::default)
             .lock()
             .map_err(|_| "Studio vertex attribute cache poisoned")?;
-        if let Some(value) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
-            return Ok(value);
+        if let Some(bucket) = cache.get_mut(&key) {
+            bucket.retain(|w| w.strong_count() > 0);
+            for weak in bucket.iter() {
+                if let Some(value) = weak.upgrade()
+                    && self.same_bytes(&value)
+                {
+                    return Ok(value);
+                }
+            }
         }
-        cache.retain(|_, value| value.strong_count() > 0);
-        if cache.len() >= 512 {
+        cache.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
+        let total: usize = cache.values().map(Vec::len).sum();
+        if total >= 512 {
             cache.clear();
         }
         let value = Arc::new(self);
-        cache.insert(key, Arc::downgrade(&value));
+        cache.entry(key).or_default().push(Arc::downgrade(&value));
         Ok(value)
     }
 }
@@ -246,31 +284,467 @@ pub struct SceneInput {
     pub view: View,
 }
 
-struct Blas {
-    mesh: Arc<Mesh>,
-    _attributes: Option<Arc<VertexAttributes>>,
+struct BlasData {
     positions: Vec<[f32; 4]>,
     tris: Vec<GpuTri>,
     nodes: Vec<WideNode>,
+}
+
+struct Blas {
+    mesh: Arc<Mesh>,
+    _attributes: Option<Arc<VertexAttributes>>,
     bounds: (Vec3, Vec3),
+    tri_count: usize,
+    pos_count: usize,
+    node_count: usize,
+    has_bvh: bool,
+    data: Option<BlasData>,
+}
+
+struct WorldCache {
+    lights: Vec<crate::scene::GpuLight>,
+    key: Vec<u8>,
+    shared: Option<Arc<[Vec3]>>,
+    pixels_len: usize,
+    pixels_digest: [u64; 4],
+    header: [[f32; 4]; 6],
+    len: usize,
+    baked_pixels: Vec<Vec3>,
+    tail: Option<Vec<[f32; 4]>>,
 }
 
 #[derive(Default)]
 pub struct Extractor {
     cache: HashMap<(usize, usize), Blas>,
-    world_cache: Option<(Vec<u8>, Vec<[f32; 4]>)>,
+    world_cache: Option<WorldCache>,
+    world_generation: u64,
+    environment_generation: u64,
     pub builds: u64,
 }
 
+pub(crate) struct RtStreamJob {
+    mesh: Arc<Mesh>,
+    attributes: Option<Arc<VertexAttributes>>,
+    material: usize,
+    material_palette: Option<Arc<Vec<usize>>>,
+    tri_offset: usize,
+    tri_count: usize,
+}
+
+pub(crate) struct RtGeometryStream {
+    jobs: Vec<RtStreamJob>,
+    total_tris: usize,
+}
+
+const STREAM_DIGEST_BLOCK: usize = 4096;
+
+impl RtGeometryStream {
+    /// Compute per-material triangle counts directly from job metadata in O(jobs)
+    /// when meshes have uniform materials (avoiding a 244 MB full-scene scan).
+    pub(crate) fn material_tri_counts(&self, mat_count: usize) -> Vec<u32> {
+        let mut counts = vec![0u32; mat_count];
+        for job in &self.jobs {
+            let mesh = &job.mesh;
+            if mesh.triangle_materials.is_empty() {
+                if let Some(c) = counts.get_mut(job.material) {
+                    *c = c.saturating_add(job.tri_count as u32);
+                }
+            } else {
+                let palette = job.material_palette.as_deref().map(Vec::as_slice);
+                for &local in &mesh.triangle_materials[..job.tri_count] {
+                    let idx = palette.map_or(local as usize, |p| p[local as usize]);
+                    if let Some(c) = counts.get_mut(idx) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    fn pack_block(
+        &self,
+        block_start: usize,
+        block_len: usize,
+        out_positions: &mut [[f32; 4]],
+        out_tris: &mut [GpuTri],
+        compute_digest: bool,
+    ) -> ([u64; 4], bool) {
+        const PACKED_WHITE: f32 = f32::from_bits(0xffff_ffff);
+        // Locate first job overlapping block_start via binary search.
+        let mut job_idx = self
+            .jobs
+            .partition_point(|j| j.tri_offset + j.tri_count <= block_start);
+        let mut written = 0usize;
+        let mut has_vertex_alpha = false;
+        while written < block_len && job_idx < self.jobs.len() {
+            let job = &self.jobs[job_idx];
+            let local_start = (block_start + written).saturating_sub(job.tri_offset);
+            let avail = job.tri_count.saturating_sub(local_start);
+            let take = avail.min(block_len - written);
+            let mesh = &job.mesh;
+            let extra = job.attributes.as_deref();
+            let default_mat = job.material as f32;
+            let palette = job.material_palette.as_deref().map(Vec::as_slice);
+            let has_face_mats = !mesh.triangle_materials.is_empty();
+            let flat = extra.is_some_and(|a| a.flat_shading);
+            let has_normals = !flat && mesh.normals.len() >= mesh.positions.len();
+            let has_full_uvs = mesh.uvs.len() >= mesh.positions.len();
+            let no_uvs = mesh.uvs.is_empty();
+            let has_sec_uvs = extra.is_some_and(|a| !a.secondary_uvs.is_empty());
+            let has_extra_colors = extra.is_some_and(|a| !a.colors.is_empty());
+            let has_colors = !mesh.colors.is_empty() || has_extra_colors;
+
+            if has_normals && !has_sec_uvs && !has_colors && (has_full_uvs || no_uvs) {
+                let positions = &mesh.positions;
+                let normals = &mesh.normals;
+                let uvs = &mesh.uvs;
+                let indices = &mesh.indices[local_start..local_start + take];
+                if has_full_uvs && !has_face_mats {
+                    for (k, &t) in indices.iter().enumerate() {
+                        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                        let p = [positions[i0], positions[i1], positions[i2]];
+                        let uv = [uvs[i0], uvs[i1], uvs[i2]];
+                        let tan = crate::packing::tangent(p, uv);
+                        let dst = written + k;
+                        out_positions[dst * 3] = p[0].to4(0.);
+                        out_positions[dst * 3 + 1] = p[1].to4(0.);
+                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_tris[dst] = GpuTri {
+                            n: [
+                                normals[i0].to4(PACKED_WHITE),
+                                normals[i1].to4(PACKED_WHITE),
+                                normals[i2].to4(PACKED_WHITE),
+                            ],
+                            uv01: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
+                            uv2m: [uv[2][0], uv[2][1], default_mat, 0.],
+                            tangent: tan,
+                            uv01_secondary: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
+                            uv2_secondary: [uv[2][0], uv[2][1], 0., 0.],
+                            tangent_secondary: tan,
+                        };
+                    }
+                } else {
+                    for (k, &t) in indices.iter().enumerate() {
+                        let face_index = local_start + k;
+                        let mat_id = if !has_face_mats {
+                            default_mat
+                        } else {
+                            let local = mesh.triangle_materials[face_index] as usize;
+                            palette.map_or(local, |p| p[local]) as f32
+                        };
+                        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                        let p = [positions[i0], positions[i1], positions[i2]];
+                        let uv = if has_full_uvs {
+                            [uvs[i0], uvs[i1], uvs[i2]]
+                        } else {
+                            [[0.; 2]; 3]
+                        };
+                        let tan = crate::packing::tangent(p, uv);
+                        let dst = written + k;
+                        out_positions[dst * 3] = p[0].to4(0.);
+                        out_positions[dst * 3 + 1] = p[1].to4(0.);
+                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_tris[dst] = GpuTri {
+                            n: [
+                                normals[i0].to4(PACKED_WHITE),
+                                normals[i1].to4(PACKED_WHITE),
+                                normals[i2].to4(PACKED_WHITE),
+                            ],
+                            uv01: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
+                            uv2m: [uv[2][0], uv[2][1], mat_id, 0.],
+                            tangent: tan,
+                            uv01_secondary: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
+                            uv2_secondary: [uv[2][0], uv[2][1], 0., 0.],
+                            tangent_secondary: tan,
+                        };
+                    }
+                }
+            } else {
+                for k in 0..take {
+                    let face_index = local_start + k;
+                    let t = mesh.indices[face_index];
+                    let mat_id = if !has_face_mats {
+                        default_mat
+                    } else {
+                        let local = mesh.triangle_materials[face_index] as usize;
+                        palette.map_or(local, |p| p[local]) as f32
+                    };
+                    let (p, tri) = pack_triangle(mesh, extra, face_index, t, mat_id);
+                    if has_extra_colors
+                        && !has_vertex_alpha
+                        && (((tri.n[0][3].to_bits() & tri.n[1][3].to_bits() & tri.n[2][3].to_bits()) >> 24) < 255)
+                    {
+                        has_vertex_alpha = true;
+                    }
+                    let dst = written + k;
+                    out_positions[dst * 3] = p[0].to4(0.);
+                    out_positions[dst * 3 + 1] = p[1].to4(0.);
+                    out_positions[dst * 3 + 2] = p[2].to4(0.);
+                    out_tris[dst] = tri;
+                }
+            }
+            written += take;
+            job_idx += 1;
+        }
+        let h = if compute_digest {
+            let mut h = digest_bytes(
+                bytemuck::cast_slice(&out_positions[..block_len * 3]),
+                block_start as u64 ^ 1,
+            );
+            fold_digest(
+                &mut h,
+                digest_bytes(
+                    bytemuck::cast_slice(&out_tris[..block_len]),
+                    block_start as u64 ^ 2,
+                ),
+            );
+            h
+        } else {
+            [0u64; 4]
+        };
+        (h, has_vertex_alpha)
+    }
+
+    /// Pack triangles `[tri_start .. tri_start + written)` directly into the
+    /// provided staging slices in parallel across CPU cores, folding each
+    /// fixed 4,096-tri block hash into `digest_acc` in deterministic order.
+    /// Returns `(written, has_vertex_alpha)`.
+    pub(crate) fn fill_range(
+        &self,
+        tri_start: usize,
+        out_positions: &mut [[f32; 4]],
+        out_tris: &mut [GpuTri],
+        digest_acc: Option<&mut [u64; 4]>,
+    ) -> (usize, bool) {
+        let cap = out_tris.len().min(out_positions.len() / 3);
+        let written = self.total_tris.saturating_sub(tri_start).min(cap);
+        if written == 0 {
+            return (0, false);
+        }
+        let compute_digest = digest_acc.is_some();
+        let block_count = written.div_ceil(STREAM_DIGEST_BLOCK);
+        let workers = if block_count >= 2 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(block_count)
+        } else {
+            1
+        };
+        let mut results = vec![([0u64; 4], false); block_count];
+        if workers <= 1 {
+            for (bi, slot) in results.iter_mut().enumerate() {
+                let rel = bi * STREAM_DIGEST_BLOCK;
+                let len = (written - rel).min(STREAM_DIGEST_BLOCK);
+                *slot = self.pack_block(
+                    tri_start + rel,
+                    len,
+                    &mut out_positions[rel * 3..(rel + len) * 3],
+                    &mut out_tris[rel..rel + len],
+                    compute_digest,
+                );
+            }
+        } else {
+            let blocks_per_worker = block_count.div_ceil(workers);
+            let faces_per_worker = blocks_per_worker * STREAM_DIGEST_BLOCK;
+            std::thread::scope(|scope| {
+                let mut pos_rest = &mut out_positions[..written * 3];
+                let mut tri_rest = &mut out_tris[..written];
+                let mut res_rest = &mut results[..];
+                let mut rel_offset = 0usize;
+                while rel_offset < written {
+                    let take_faces = (written - rel_offset).min(faces_per_worker);
+                    let take_blocks = take_faces.div_ceil(STREAM_DIGEST_BLOCK);
+                    let (p_head, p_tail) = pos_rest.split_at_mut(take_faces * 3);
+                    let (t_head, t_tail) = tri_rest.split_at_mut(take_faces);
+                    let (r_head, r_tail) = res_rest.split_at_mut(take_blocks);
+                    pos_rest = p_tail;
+                    tri_rest = t_tail;
+                    res_rest = r_tail;
+                    let base = tri_start + rel_offset;
+                    scope.spawn(move || {
+                        for (bi, slot) in r_head.iter_mut().enumerate() {
+                            let local = bi * STREAM_DIGEST_BLOCK;
+                            let len = (take_faces - local).min(STREAM_DIGEST_BLOCK);
+                            *slot = self.pack_block(
+                                base + local,
+                                len,
+                                &mut p_head[local * 3..(local + len) * 3],
+                                &mut t_head[local..local + len],
+                                compute_digest,
+                            );
+                        }
+                    });
+                    rel_offset += take_faces;
+                }
+            });
+        }
+        let mut has_vertex_alpha = false;
+        if let Some(acc) = digest_acc {
+            for (h, alpha) in results {
+                fold_digest(acc, h);
+                has_vertex_alpha |= alpha;
+            }
+        } else {
+            for (_, alpha) in results {
+                has_vertex_alpha |= alpha;
+            }
+        }
+        (written, has_vertex_alpha)
+    }
+
+    /// Compute the exact same deterministic 256-bit digest as `fill_range`
+    /// using small per-thread scratch buffers (~750 KB/thread) with zero
+    /// full-scene CPU allocation.
+    pub(crate) fn compute_digest(&self) -> [u64; 4] {
+        if self.total_tris == 0 {
+            return [0u64; 4];
+        }
+        let block_count = self.total_tris.div_ceil(STREAM_DIGEST_BLOCK);
+        let workers = if block_count >= 2 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(block_count)
+        } else {
+            1
+        };
+        let mut hashes = vec![[0u64; 4]; block_count];
+        if workers <= 1 {
+            let mut pos_buf = vec![[0f32; 4]; STREAM_DIGEST_BLOCK * 3];
+            let mut tri_buf: Vec<GpuTri> = vec![bytemuck::Zeroable::zeroed(); STREAM_DIGEST_BLOCK];
+            for (bi, h_slot) in hashes.iter_mut().enumerate() {
+                let start = bi * STREAM_DIGEST_BLOCK;
+                let len = (self.total_tris - start).min(STREAM_DIGEST_BLOCK);
+                *h_slot = self.pack_block(start, len, &mut pos_buf, &mut tri_buf, true).0;
+            }
+        } else {
+            let chunk_blocks = block_count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (wi, h_chunk) in hashes.chunks_mut(chunk_blocks).enumerate() {
+                    let b0 = wi * chunk_blocks;
+                    scope.spawn(move || {
+                        let mut pos_buf = vec![[0f32; 4]; STREAM_DIGEST_BLOCK * 3];
+                        let mut tri_buf: Vec<GpuTri> =
+                            vec![bytemuck::Zeroable::zeroed(); STREAM_DIGEST_BLOCK];
+                        for (bi, h_slot) in h_chunk.iter_mut().enumerate() {
+                            let start = (b0 + bi) * STREAM_DIGEST_BLOCK;
+                            let len = (self.total_tris - start).min(STREAM_DIGEST_BLOCK);
+                            *h_slot = self.pack_block(start, len, &mut pos_buf, &mut tri_buf, true).0;
+                        }
+                    });
+                }
+            });
+        }
+        let mut acc = [0u64; 4];
+        for h in hashes {
+            fold_digest(&mut acc, h);
+        }
+        acc
+    }
+}
+
 pub struct Extracted {
+    pub(crate) world_generation: u64,
+    pub(crate) environment_generation: u64,
+    // Before per-mesh vertex color flags are applied.
+    material_input: Vec<GpuMaterial>,
     pub(crate) tlas_capacity: usize,
+    pub(crate) placement_order: Vec<u32>,
+    pub(crate) position_count: usize,
+    pub(crate) triangle_count: usize,
+    pub(crate) blas_node_count: usize,
+    pub(crate) sdata_len: usize,
+    pub(crate) geometry_digest: [u64; 4],
+    pub(crate) digest_ready: bool,
+    pub(crate) rt_stream: Option<RtGeometryStream>,
     pub prepared: Prepared,
     /// Stable first-appearance order; indices are exactly the shader's IDs.
     pub layers: Vec<String>,
     pub bounds: (Vec3, Vec3),
 }
 
-pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<(), String> {
+impl Extracted {
+    /// Ensure `geometry_digest` is populated (computing from `rt_stream` if
+    /// hardware-RT streaming deferred it).
+    pub(crate) fn ensure_rt_digest(&mut self) {
+        if !self.digest_ready
+            && let Some(stream) = &self.rt_stream
+        {
+            self.geometry_digest = stream.compute_digest();
+            self.digest_ready = true;
+        }
+    }
+
+    /// Drop immutable CPU geometry buffers and streaming job handles after they
+    /// have been uploaded to the GPU, retaining counts, TLAS prefix, materials,
+    /// dynamic `sdata` + 6-row world header, and the 256-bit geometry digest.
+    pub(crate) fn release_uploaded_geometry(&mut self) {
+        self.prepared.positions = Vec::new();
+        self.prepared.tris = Vec::new();
+        self.rt_stream = None;
+        if self.prepared.nodes.len() > self.tlas_capacity {
+            self.prepared.nodes.truncate(self.tlas_capacity);
+            self.prepared.nodes.shrink_to_fit();
+        }
+        let world_start = self.prepared.lights.len() * 4 + self.placement_order.len() * 9;
+        let keep_sdata = (world_start + 6).min(self.prepared.sdata.len());
+        if self.prepared.sdata.len() > keep_sdata {
+            self.prepared.sdata.truncate(keep_sdata);
+            self.prepared.sdata.shrink_to_fit();
+        }
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn digest_bytes(bytes: &[u8], seed: u64) -> [u64; 4] {
+    let mut h0 = mix64(seed ^ 0x243f_6a88_85a3_08d3 ^ bytes.len() as u64);
+    let mut h1 = mix64(seed ^ 0x1319_8a2e_0370_7344);
+    let mut h2 = mix64(seed ^ 0xa409_3822_299f_31d0);
+    let mut h3 = mix64(seed ^ 0x082e_fa98_ec4e_6c89);
+    let mut chunks = bytes.chunks_exact(32);
+    for c in &mut chunks {
+        let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        h0 = h0.wrapping_add(w0).rotate_left(27).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        h1 = h1.wrapping_add(w1).rotate_left(31).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        h2 = h2.wrapping_add(w2).rotate_left(29).wrapping_mul(0x1656_67b1_9e37_79f9);
+        h3 = h3.wrapping_add(w3).rotate_left(33).wrapping_mul(0x85eb_ca77_c2b2_ae63);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 32];
+        tail[..rem.len()].copy_from_slice(rem);
+        h0 = mix64(h0 ^ u64::from_le_bytes(tail[0..8].try_into().unwrap()));
+        h1 = mix64(h1 ^ u64::from_le_bytes(tail[8..16].try_into().unwrap()));
+        h2 = mix64(h2 ^ u64::from_le_bytes(tail[16..24].try_into().unwrap()));
+        h3 = mix64(h3 ^ u64::from_le_bytes(tail[24..32].try_into().unwrap()));
+    }
+    [
+        mix64(h0 ^ h2),
+        mix64(h1 ^ h3),
+        mix64(h2 ^ h0.rotate_left(17)),
+        mix64(h3 ^ h1.rotate_left(19)),
+    ]
+}
+
+fn fold_digest(acc: &mut [u64; 4], part: [u64; 4]) {
+    acc[0] = mix64(acc[0] ^ part[0].wrapping_add(0x9e37_79b9_7f4a_7c15));
+    acc[1] = mix64(acc[1] ^ part[1].wrapping_add(acc[0]));
+    acc[2] = mix64(acc[2] ^ part[2].wrapping_add(acc[1]));
+    acc[3] = mix64(acc[3] ^ part[3].wrapping_add(acc[2]));
+}
+
+fn validate_mesh_except_indices(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<(), String> {
     if extra.is_some_and(|a| {
         (!a.colors.is_empty() && a.colors.len() != mesh.positions.len())
             || (!a.secondary_uvs.is_empty() && a.secondary_uvs.len() != mesh.positions.len())
@@ -299,112 +773,394 @@ pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<()
     {
         return Err("Invalid Studio vertex colors or face materials".into());
     }
+    Ok(())
+}
+
+pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<(), String> {
+    validate_mesh_except_indices(mesh, extra)?;
     if mesh.indices.iter().flatten().any(|&i|i as usize>=mesh.positions.len()) {
         return Err("Studio triangle index out of bounds".into());
     }
     Ok(())
 }
 
-fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<Blas, String> {
-    let extra=attributes.as_deref();
-    validate_mesh(&mesh,extra)?;
-    let mut corners = Vec::new();
-    let mut raw = Vec::new();
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for (face_index, t) in mesh.indices.iter().enumerate() {
-        if t.iter().any(|&i| i as usize >= mesh.positions.len()) {
-            return Err("Studio triangle index out of bounds".into());
+fn pack_triangle(
+    mesh: &Mesh,
+    extra: Option<&VertexAttributes>,
+    face_index: usize,
+    t: [u32; 3],
+    material_id: f32,
+) -> ([Vec3; 3], GpuTri) {
+    let p = t.map(|i| mesh.positions[i as usize]);
+    let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+    let uv = t.map(|i| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
+    let secondary = t.map(|i| {
+        extra
+            .and_then(|a| a.secondary_uvs.get(i as usize))
+            .copied()
+            .unwrap_or_else(|| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]))
+    });
+    let flat = extra.is_some_and(|a| a.flat_shading);
+    let tri = GpuTri {
+        n: t.map(|i| {
+            let normal = if flat {
+                face
+            } else {
+                mesh.normals.get(i as usize).copied().unwrap_or(face)
+            };
+            let color = extra
+                .and_then(|a| a.colors.get(i as usize))
+                .copied()
+                .unwrap_or_else(|| mesh.colors.get(i as usize).map_or([1.; 4], |c| c.to4(1.)));
+            let b = color.map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
+            normal.to4(f32::from_bits(b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24))
+        }),
+        uv01: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
+        uv2m: [uv[2][0], uv[2][1], material_id, 0.],
+        tangent: crate::packing::tangent(p, uv),
+        uv01_secondary: [
+            secondary[0][0],
+            secondary[0][1],
+            secondary[1][0],
+            secondary[1][1],
+        ],
+        uv2_secondary: [secondary[2][0], secondary[2][1], 0., 0.],
+        tangent_secondary: crate::packing::tangent(p, secondary),
+    };
+    let _ = face_index;
+    (p, tri)
+}
+
+fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>, build_bvh: bool) -> Result<Blas, String> {
+    let extra = attributes.as_deref();
+    let face_count = mesh.indices.len();
+    if !build_bvh {
+        validate_mesh_except_indices(&mesh, extra)?;
+        // Fuse triangle index bounds check and tight vertex bounds into one pass
+        // (hardware RT builds its own Metal BLAS).
+        let pos_len = mesh.positions.len();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &t in &mesh.indices {
+            for i in t {
+                let idx = i as usize;
+                if idx >= pos_len {
+                    return Err("Studio triangle index out of bounds".into());
+                }
+                let v = mesh.positions[idx];
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
         }
-        let p = t.map(|i| mesh.positions[i as usize]);
+        return Ok(Blas {
+            mesh,
+            _attributes: attributes,
+            bounds: (lo, hi),
+            tri_count: face_count,
+            pos_count: face_count * 3,
+            node_count: 0,
+            has_bvh: false,
+            data: None,
+        });
+    }
+    validate_mesh(&mesh, extra)?;
+    let mut corners = Vec::with_capacity(face_count);
+    let mut raw = Vec::with_capacity(face_count);
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for (face_index, &t) in mesh.indices.iter().enumerate() {
+        let local_mat = mesh
+            .triangle_materials
+            .get(face_index)
+            .copied()
+            .unwrap_or(0) as f32;
+        let (p, tri) = pack_triangle(&mesh, extra, face_index, t, local_mat);
         for v in p {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
-        let uv = t.map(|i| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
-        let secondary = t.map(|i| {
-            extra
-                .and_then(|a| a.secondary_uvs.get(i as usize))
-                .copied()
-                .unwrap_or_else(|| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]))
-        });
-        raw.push(GpuTri {
-            n: t.map(|i| {
-                let normal = if extra.is_some_and(|a| a.flat_shading) {
-                    face
-                } else {
-                    mesh.normals.get(i as usize).copied().unwrap_or(face)
-                };
-                let color = extra
-                    .and_then(|a| a.colors.get(i as usize))
-                    .copied()
-                    .unwrap_or_else(|| mesh.colors.get(i as usize).map_or([1.; 4], |c| c.to4(1.)));
-                let b = color.map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
-                normal.to4(f32::from_bits(b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24))
-            }),
-            uv01: [uv[0][0], uv[0][1], uv[1][0], uv[1][1]],
-            uv2m: [
-                uv[2][0],
-                uv[2][1],
-                mesh.triangle_materials
-                    .get(face_index)
-                    .copied()
-                    .unwrap_or(0) as f32,
-                0.,
-            ],
-            tangent: crate::packing::tangent(p, uv),
-            uv01_secondary: [
-                secondary[0][0],
-                secondary[0][1],
-                secondary[1][0],
-                secondary[1][1],
-            ],
-            uv2_secondary: [secondary[2][0], secondary[2][1], 0., 0.],
-            tangent_secondary: crate::packing::tangent(p, secondary),
-        });
+        raw.push(tri);
         corners.push(p);
     }
     let (nodes, order) = bvh::build(&corners);
+    let mut positions = Vec::with_capacity(face_count * 3);
+    let mut tris = Vec::with_capacity(face_count);
+    for &i in &order {
+        let p = corners[i as usize];
+        positions.push(p[0].to4(0.));
+        positions.push(p[1].to4(0.));
+        positions.push(p[2].to4(0.));
+        tris.push(raw[i as usize]);
+    }
+    let wide = bvh::widen(&nodes);
+    let node_count = wide.len();
     Ok(Blas {
         mesh,
         _attributes: attributes,
-        positions: order
-            .iter()
-            .flat_map(|&i| corners[i as usize].map(|p| p.to4(0.)))
-            .collect(),
-        tris: order.iter().map(|&i| raw[i as usize]).collect(),
-        nodes: bvh::widen(&nodes),
         bounds: (lo, hi),
+        tri_count: face_count,
+        pos_count: face_count * 3,
+        node_count,
+        has_bvh: true,
+        data: Some(BlasData {
+            positions,
+            tris,
+            nodes: wide,
+        }),
     })
 }
 
 impl Extractor {
+    fn world_key<'a>(
+        input: &'a SceneInput,
+    ) -> (Vec<u8>, Option<&'a Arc<[Vec3]>>, &'a [u8]) {
+        let world = &input.scene.world;
+        let mut key = format!(
+            "{:?}{:?}{:?}{:?}",
+            world.sky, world.atmosphere, world.volumes, world.adaptive
+        )
+        .into_bytes();
+        if let Some(map) = &world.hdri {
+            key.extend_from_slice(
+                format!(
+                    "map:{:?}",
+                    (
+                        map.width,
+                        map.height,
+                        map.rotation,
+                        map.intensity,
+                        map.visible
+                    )
+                )
+                .as_bytes(),
+            );
+            if map.pixels.is_empty()
+                && let Some(shared) = &map.shared_pixels
+            {
+                return (key, Some(shared.as_arc()), bytemuck::cast_slice(shared.as_arc()));
+            }
+            return (key, None, bytemuck::cast_slice(&map.pixels));
+        }
+        (key, None, &[])
+    }
+
+    fn same_lights(&self, lights: &[crate::scene::GpuLight]) -> bool {
+        self.world_cache.as_ref().is_some_and(|w| {
+            bytemuck::cast_slice::<_, u8>(&w.lights) == bytemuck::cast_slice::<_, u8>(lights)
+        })
+    }
+
+    fn same_world(&self, header: &[u8], shared: Option<&Arc<[Vec3]>>, pixels: &[u8]) -> bool {
+        self.world_cache.as_ref().is_some_and(|w| {
+            if let (Some(a), Some(b)) = (shared, &w.shared) {
+                return Arc::ptr_eq(a, b) && w.key.as_slice() == header;
+            }
+            if w.shared.is_some() {
+                return false;
+            }
+            w.key.as_slice() == header
+                && w.pixels_len == pixels.len()
+                && w.pixels_digest == digest_bytes(pixels, 0x776f_726c_6470_6978)
+        })
+    }
+
+    /// Borrow the streamable world upload (header + borrowed HDRI pixels +
+    /// distribution/volumes/lights tail), repacking only the tail on demand if
+    /// it was released after an earlier GPU upload.
+    pub(crate) fn world_upload<'a>(
+        &'a mut self,
+        world: &'a crate::environment::World,
+        lights: &[pm_studio::scene::GpuLight],
+    ) -> pm_studio::gpu::WorldUpload<'a> {
+        let cache = self.world_cache.as_mut().expect("world cache populated");
+        if cache.tail.is_none() {
+            let parts = world.pack_parts(lights);
+            cache.len = parts.total_vec4s();
+            cache.header = parts.header;
+            cache.baked_pixels = parts.baked_pixels;
+            cache.tail = Some(parts.tail);
+        }
+        let pixels = world
+            .hdri
+            .as_ref()
+            .map_or(cache.baked_pixels.as_slice(), |m| m.pixel_slice());
+        pm_studio::gpu::WorldUpload {
+            header: cache.header,
+            pixels,
+            tail: cache.tail.as_deref().unwrap(),
+        }
+    }
+
+    /// Free the packed CPU world tail (~32 MB for 2K HDRI CDF/alias table)
+    /// once it is resident on the GPU, keeping its 96-byte header and cache key.
+    pub(crate) fn release_world_pack(&mut self) {
+        if let Some(cache) = &mut self.world_cache {
+            cache.tail = None;
+            cache.baked_pixels = Vec::new();
+        }
+    }
+
+    // A revision alone is insufficient: animated lights and HDR pixels can
+    // change under the same revision. Compare the borrowed pixels in place.
+    pub(crate) fn same_shading(&self, input: &SceneInput, old: &Extracted) -> bool {
+        let lights = input.scene.gpu_lights();
+        let (key, shared, pixels) = Self::world_key(input);
+        let generated;
+        let materials = match &input.materials {
+            Some(m) => m,
+            None => { generated = input.scene.gpu_materials(); &generated }
+        };
+        old.world_generation == self.world_generation
+            && bytemuck::cast_slice::<_,u8>(materials) == bytemuck::cast_slice::<_,u8>(&old.material_input)
+            && self.same_lights(&lights)
+            && self.same_world(&key, shared, pixels)
+    }
+
     pub fn extract(&mut self, input: &SceneInput) -> Result<Extracted, String> {
+        self.assemble(input, None, true)
+    }
+
+    /// Hardware-RT extraction: skips CPU SAH BLAS BVH construction and streams
+    /// geometry directly into flat GPU upload buffers in parallel across cores.
+    pub(crate) fn extract_for_rt(&mut self, input: &SceneInput) -> Result<Extracted, String> {
+        self.assemble(input, None, false)
+    }
+
+    // Only called for unchanged mesh bindings, materials, lights and world.
+    // Rebuild the small placement tree in the same order as a fresh extract.
+    pub(crate) fn refit(&mut self, input: &SceneInput, old: &mut Extracted) -> Result<(), String> {
+        let build_bvh = old.blas_node_count > 0;
+        *old = self.assemble(input, Some(old), build_bvh)?;
+        Ok(())
+    }
+
+    fn assemble(
+        &mut self,
+        input: &SceneInput,
+        retained: Option<&mut Extracted>,
+        build_bvh: bool,
+    ) -> Result<Extracted, String> {
         let mut layers = Vec::new();
         let mut ids = BTreeMap::new();
         let mut used = Vec::new();
-        let mut boxes = Vec::new();
-        let mut transforms = Vec::new();
+        let mut boxes = Vec::with_capacity(input.instances.len());
+        let mut transforms = Vec::with_capacity(input.instances.len());
         let mut materials = input
             .materials
             .clone()
             .unwrap_or_else(|| input.scene.gpu_materials());
-        let mut positions = Vec::new();
-        let mut tris = Vec::new();
-        let mut blases = Vec::new();
-        let mut roots = Vec::new();
+        let material_input = materials.clone();
+        let mut triangle_count = 0usize;
+        let mut node_count = 0usize;
+        let mut roots = Vec::with_capacity(input.instances.len());
         let mut uploaded = HashMap::new();
         let mut geometries = Vec::new();
-        let mut placement_inputs = Vec::new();
+        let mut placement_inputs = Vec::with_capacity(input.instances.len());
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         // TLAS capacity is independent of the SAH tree's shape.
         let capacity = input.instances.len() * 2 + 1;
+
+        // Pre-validate and build all uncached meshes in parallel across CPU cores.
+        let mut pending: Vec<((usize, usize), Arc<Mesh>, Option<Arc<VertexAttributes>>)> = Vec::new();
+        let mut pending_seen = std::collections::HashSet::new();
         for instance in &input.instances {
             if instance.mesh.indices.is_empty() {
                 continue;
             }
             if instance.material >= materials.len() || instance.layer.is_empty() {
                 return Err("Studio instance has no material or layer ID".into());
+            }
+            let key = (
+                Arc::as_ptr(&instance.mesh) as usize,
+                instance
+                    .attributes
+                    .as_ref()
+                    .map_or(0, |a| Arc::as_ptr(a) as usize),
+            );
+            let need_build = match self.cache.get(&key) {
+                Some(b) => build_bvh && !b.has_bvh,
+                None => true,
+            };
+            if need_build && pending_seen.insert(key) {
+                pending.push((key, instance.mesh.clone(), instance.attributes.clone()));
+            }
+        }
+        // Reuse exactly the source's softbox/light encoding early so world
+        // packing can overlap with parallel mesh validation/bounds on Frame 0.
+        let lights = input.scene.gpu_lights();
+        let (world_key, world_shared, world_pixels) = if retained.is_none() {
+            Self::world_key(input)
+        } else {
+            (Vec::new(), None, &[][..])
+        };
+        // The upload includes light sampling data. Track environment changes
+        // separately so a moving emitter can keep screen-space history while
+        // still rebuilding the light distribution and invalidating GI.
+        let environment_changed = retained.is_none() && !self.same_world(&world_key, world_shared, world_pixels);
+        let need_world_pack = environment_changed || (retained.is_none() && !self.same_lights(&lights));
+        let mut prepacked_world: Option<([[f32; 4]; 6], usize, Vec<Vec3>, Vec<[f32; 4]>)> = None;
+
+        if pending.len() == 1 && !need_world_pack {
+            let (key, mesh, attrs) = pending.pop().unwrap();
+            let was_present = self.cache.contains_key(&key);
+            self.cache.insert(key, build(mesh, attrs, build_bvh)?);
+            if !was_present {
+                self.builds += 1;
+            }
+        } else if !pending.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(pending.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out: Vec<std::sync::Mutex<Option<Result<((usize, usize), Blas), String>>>> =
+                (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let pending_ref = &pending;
+            let out_ref = &out;
+            let next_ref = &next;
+            let lights_ref = &lights;
+            std::thread::scope(|scope| {
+                let world_handle = need_world_pack.then(|| {
+                    scope.spawn(move || {
+                        let parts = input.scene.world.pack_parts(lights_ref);
+                        let len = parts.total_vec4s();
+                        (parts.header, len, parts.baked_pixels, parts.tail)
+                    })
+                });
+                for _ in 0..workers {
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= pending_ref.len() {
+                            break;
+                        }
+                        let (key, ref mesh, ref attrs) = pending_ref[idx];
+                        let res = build(mesh.clone(), attrs.clone(), build_bvh).map(|b| (key, b));
+                        *out_ref[idx].lock().unwrap() = Some(res);
+                    });
+                }
+                if let Some(h) = world_handle {
+                    prepacked_world = Some(h.join().expect("world pack worker"));
+                }
+            });
+            for slot in out {
+                let (key, blas) = slot.into_inner().unwrap().unwrap()?;
+                let was_present = self.cache.contains_key(&key);
+                self.cache.insert(key, blas);
+                if !was_present {
+                    self.builds += 1;
+                }
+            }
+        }
+
+        // Track unique geometries to pack into flat buffers after exact sizes are known.
+        struct UploadJob<'a> {
+            key: (usize, usize),
+            instance: &'a MeshInstance,
+            tri_offset: usize,
+            node_offset: u32,
+        }
+        let mut upload_jobs: Vec<UploadJob<'_>> = Vec::new();
+
+        for instance in &input.instances {
+            if instance.mesh.indices.is_empty() {
+                continue;
             }
             let binding = (
                 (
@@ -417,7 +1173,7 @@ impl Extractor {
                 instance.material,
                 instance.material_palette.clone(),
             );
-            if !uploaded.contains_key(&binding) {
+            if retained.is_none() && !uploaded.contains_key(&binding) {
                 let face_material = |local: usize| -> Result<usize, String> {
                     let m = if instance.mesh.triangle_materials.is_empty() {
                         instance.material
@@ -456,10 +1212,6 @@ impl Extractor {
             }
             let mut rows = instance.world.rows()?;
             let key = binding.0;
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entry(key) {
-                entry.insert(build(instance.mesh.clone(), instance.attributes.clone())?);
-                self.builds += 1;
-            }
             used.push(key);
             let b = &self.cache[&key];
             debug_assert!(Arc::ptr_eq(&b.mesh, &instance.mesh));
@@ -495,50 +1247,36 @@ impl Extractor {
                 roots.push(root);
                 continue;
             }
-            let tri_offset = tris.len() as u32;
-            let node_offset = (capacity + blases.len()) as u32;
+            let tri_offset = triangle_count as u32;
+            let node_offset = (capacity + node_count) as u32;
+            triangle_count += b.tri_count;
+            node_count += if build_bvh { b.node_count } else { 0 };
             roots.push(node_offset);
             let geometry_index = geometries.len();
             geometries.push(crate::gpu::RtGeometry {
                 first_vertex: tri_offset * 3,
-                vertex_count: b.positions.len() as u32,
+                vertex_count: b.pos_count as u32,
             });
             placement_inputs.push((geometry_index, tri_offset, instance.world));
             uploaded.insert(binding, (node_offset, geometry_index, tri_offset));
-            positions.extend_from_slice(&b.positions);
-            tris.extend(b.tris.iter().map(|t| {
-                let mut t = *t;
-                t.uv2m[2] = if instance.mesh.triangle_materials.is_empty() {
-                    instance.material
-                } else if let Some(palette) = &instance.material_palette {
-                    palette[t.uv2m[2] as usize]
-                } else {
-                    t.uv2m[2] as usize
-                } as f32;
-                t
-            }));
-            blases.extend(b.nodes.iter().map(|n| {
-                let mut n = *n;
-                for (link, count) in [(&mut n.left, n.lcount), (&mut n.right, n.rcount)] {
-                    if count != u32::MAX {
-                        *link += if count == 0 { node_offset } else { tri_offset };
-                    }
-                }
-                n
-            }));
+            if retained.is_none() {
+                upload_jobs.push(UploadJob {
+                    key,
+                    instance,
+                    tri_offset: tri_offset as usize,
+                    node_offset,
+                });
+            }
         }
         self.cache.retain(|k, _| used.contains(k));
         let (top, order) = bvh::build(&boxes);
         let mut nodes = bvh::widen(&top);
         nodes.resize(capacity, WideNode::default());
-        nodes.extend(blases);
-        // Reuse exactly the source's softbox/light encoding.
-        let lights = input.scene.gpu_lights();
         let mut sdata: Vec<_> = lights
             .iter()
             .flat_map(|l| [l.pos, l.u, l.v, l.radiance])
             .collect();
-        let mut placements = Vec::new();
+        let mut placements = Vec::with_capacity(order.len());
         for &i in &order {
             let (geometry, triangle_offset, transform) = placement_inputs[i as usize];
             let w = transform.0;
@@ -553,40 +1291,168 @@ impl Extractor {
             rows[3][3] = roots[i as usize] as f32;
             sdata.extend(rows);
         }
+        let mut positions;
+        let mut tris;
+        let mut geometry_digest = [0u64; 4];
+        let mut digest_ready = true;
+        let mut rt_stream = None;
+        let position_count = triangle_count * 3;
+        let blas_node_count;
+        let sdata_len;
         // The physical sky bake is independent of camera and object motion.
         // Retain its trailer until the exact world/light input changes.
-        let world = &input.scene.world;
-        let mut key = format!(
-            "{:?}{:?}{:?}{:?}{lights:?}",
-            world.sky, world.atmosphere, world.volumes, world.adaptive
-        )
-        .into_bytes();
-        if let Some(map) = &world.hdri {
-            key.extend_from_slice(
-                format!(
-                    "map:{:?}",
+        if let Some(old) = retained {
+            // All fallible validation and transform work is complete. Keep
+            // the BLAS and packed environment tails at their original offsets.
+            let previous = &mut old.prepared;
+            previous.nodes[..capacity].copy_from_slice(&nodes);
+            previous.sdata[..sdata.len()].copy_from_slice(&sdata);
+            nodes = std::mem::take(&mut previous.nodes);
+            sdata = std::mem::take(&mut previous.sdata);
+            positions = std::mem::take(&mut previous.positions);
+            tris = std::mem::take(&mut previous.tris);
+            materials = std::mem::take(&mut previous.materials);
+            geometry_digest = old.geometry_digest;
+            digest_ready = old.digest_ready;
+            blas_node_count = old.blas_node_count;
+            sdata_len = old.sdata_len;
+        } else {
+            blas_node_count = node_count;
+            if build_bvh {
+                positions = Vec::with_capacity(position_count);
+                tris = Vec::with_capacity(triangle_count);
+                nodes.reserve(node_count);
+                for job in &upload_jobs {
+                    let b = &self.cache[&job.key];
+                    let data = b.data.as_ref().expect("BVH build populates BlasData");
+                    let pos_start = positions.len();
+                    let tri_start = tris.len();
+                    let node_start = nodes.len();
+                    positions.extend_from_slice(&data.positions);
+                    let palette = job.instance.material_palette.as_deref();
+                    let default_mat = job.instance.material;
+                    let no_face_mats = job.instance.mesh.triangle_materials.is_empty();
+                    tris.extend(data.tris.iter().map(|t| {
+                        let mut t = *t;
+                        t.uv2m[2] = if no_face_mats {
+                            default_mat
+                        } else if let Some(palette) = palette {
+                            palette[t.uv2m[2] as usize]
+                        } else {
+                            t.uv2m[2] as usize
+                        } as f32;
+                        t
+                    }));
+                    let node_offset = job.node_offset;
+                    let tri_offset = job.tri_offset as u32;
+                    nodes.extend(data.nodes.iter().map(|n| {
+                        let mut n = *n;
+                        for (link, count) in [(&mut n.left, n.lcount), (&mut n.right, n.rcount)] {
+                            if count != u32::MAX {
+                                *link += if count == 0 { node_offset } else { tri_offset };
+                            }
+                        }
+                        n
+                    }));
+                    fold_digest(
+                        &mut geometry_digest,
+                        digest_bytes(bytemuck::cast_slice(&positions[pos_start..]), 1),
+                    );
+                    fold_digest(
+                        &mut geometry_digest,
+                        digest_bytes(bytemuck::cast_slice(&tris[tri_start..]), 2),
+                    );
+                    fold_digest(
+                        &mut geometry_digest,
+                        digest_bytes(bytemuck::cast_slice(&nodes[node_start..]), 3),
+                    );
+                }
+            } else {
+                // Hardware-RT streamed geometry: defer packing into chunked GPU
+                // staging buffers during upload instead of allocating full-scene
+                // CPU triangle/position vectors (~325 MB for 1.7M tris).
+                positions = Vec::new();
+                tris = Vec::new();
+                digest_ready = triangle_count == 0;
+                let jobs = upload_jobs
+                    .iter()
+                    .map(|job| RtStreamJob {
+                        mesh: job.instance.mesh.clone(),
+                        attributes: job.instance.attributes.clone(),
+                        material: job.instance.material,
+                        material_palette: job.instance.material_palette.clone(),
+                        tri_offset: job.tri_offset,
+                        tri_count: self.cache[&job.key].tri_count,
+                    })
+                    .collect();
+                rt_stream = Some(RtGeometryStream {
+                    jobs,
+                    total_tris: triangle_count,
+                });
+            }
+            if need_world_pack {
+                let (pixels_len, pixels_digest) = if world_shared.is_none() {
                     (
-                        map.width,
-                        map.height,
-                        map.rotation,
-                        map.intensity,
-                        map.visible
+                        world_pixels.len(),
+                        digest_bytes(world_pixels, 0x776f_726c_6470_6978),
                     )
-                )
-                .as_bytes(),
-            );
-            key.extend_from_slice(bytemuck::cast_slice(&map.pixels));
+                } else {
+                    (0, [0; 4])
+                };
+                if environment_changed {
+                    self.environment_generation = self.environment_generation.wrapping_add(1);
+                }
+                self.world_generation = self.world_generation.wrapping_add(1);
+                let (header, len, baked_pixels, tail) = prepacked_world.unwrap_or_else(|| {
+                    let parts = input.scene.world.pack_parts(&lights);
+                    let len = parts.total_vec4s();
+                    (parts.header, len, parts.baked_pixels, parts.tail)
+                });
+                self.world_cache = Some(WorldCache {
+                    key: world_key,
+                    lights: lights.clone(),
+                    shared: world_shared.cloned(),
+                    pixels_len,
+                    pixels_digest,
+                    header,
+                    len,
+                    baked_pixels,
+                    tail: Some(tail),
+                });
+            }
+            if build_bvh {
+                let wu = self.world_upload(&input.scene.world, &lights);
+                sdata.reserve(wu.header.len() + wu.pixels.len() + wu.tail.len());
+                sdata.extend_from_slice(&wu.header);
+                sdata.extend(wu.pixels.iter().map(|p| p.to4(0.)));
+                sdata.extend_from_slice(wu.tail);
+                sdata_len = sdata.len();
+            } else {
+                // Retain only the 6-row world header (96 B) in `prepared.sdata`;
+                // the full trailer streams directly from `Extractor::world_upload`
+                // into GPU `scene_buffers[3]` without duplicating ~64 MB on CPU.
+                let cache = self.world_cache.as_ref().unwrap();
+                sdata_len = sdata.len() + cache.len;
+                sdata.extend_from_slice(&cache.header);
+            }
         }
-        if self.world_cache.as_ref().is_none_or(|(old, _)| *old != key) {
-            self.world_cache = Some((key, world.pack(&lights)));
-        }
-        sdata.extend_from_slice(&self.world_cache.as_ref().unwrap().1);
         if boxes.is_empty() {
             lo = Vec3::ZERO;
             hi = Vec3::ZERO;
         }
         Ok(Extracted {
+            world_generation: self.world_generation,
+            environment_generation: self.environment_generation,
+            material_input,
             tlas_capacity: capacity,
+            placement_order: order,
+            position_count,
+            triangle_count,
+            blas_node_count,
+            sdata_len,
+            geometry_digest,
+            digest_ready,
+            rt_stream,
             prepared: Prepared {
                 instancing: Some(pm_studio::geometry::Instancing {
                     geometries,

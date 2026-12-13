@@ -20,6 +20,7 @@ pub mod nature;
 pub mod scene;
 pub mod validation;
 pub mod sampling;
+pub mod strategy;
 #[cfg(feature = "oidn")]
 pub mod oidn;
 
