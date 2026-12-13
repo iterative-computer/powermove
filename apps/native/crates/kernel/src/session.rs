@@ -806,17 +806,16 @@ fn source_document(source: &OpenSource) -> pm_model::Document {
 }
 // A durable rebase checkpoint after a clean close contains no unsaved work.
 // Compare history and workspace too; document equality alone would hide edits.
-fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
+fn saved_state(source: &mut OpenSource) -> Option<(crate::History, Value)> {
     match source {
-        OpenSource::File(opened) => Some((
-            opened.history.clone().unwrap_or_default(),
-            opened
-                .file
-                .envelope
-                .workspace
-                .clone()
-                .unwrap_or(Value::Null),
-        )),
+        OpenSource::File(opened) => {
+            // A renamed file can acquire its journal after preflight.
+            opened.ensure_history();
+            Some((
+                opened.history.clone().unwrap_or_default(),
+                opened.file.envelope.workspace.clone().unwrap_or(Value::Null),
+            ))
+        }
         OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
             let canonical = crate::model::to_canonical(lib.project.clone());
             let history = lib.history.as_ref().and_then(|h| {
@@ -1862,7 +1861,7 @@ impl Kernel {
         // A file entry whose unsaved work may be this file's (id, file name).
         let mut maybe_left: Option<(String, String)> = None;
         let mut pre_recovered = None;
-        let (source, destination, base) = match source {
+        let (mut source, destination, base) = match source {
             SessionSource::New(value) => {
                 let w = self
                     .library
@@ -2265,7 +2264,7 @@ impl Kernel {
         let mut recovered = Recovery::Nothing;
         if journaled {
             let document = source_document(&source);
-            let saved = saved_state(&source);
+            let saved = saved_state(&mut source);
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2313,7 +2312,7 @@ impl Kernel {
             && let Some((entry, name)) = maybe_left
         {
             let document = source_document(&source);
-            let saved = saved_state(&source);
+            let saved = saved_state(&mut source);
             let found = self.recover_from(
                 &entry,
                 Some(&base),
@@ -2553,7 +2552,7 @@ impl Kernel {
                 // the undo history it holds now. A start base alone matches any
                 // history, so another writer's same document with its own
                 // history would be adopted in place and its history replaced.
-                let history = saved_state(&source).map(|(h, _)| h.identity());
+                let history = saved_state(&mut source).map(|(h, _)| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
                     .iter()
@@ -4183,4 +4182,34 @@ fn file_metadata(meta: Value, store: &crate::DocumentStore) -> Value {
     }
     m.insert("file", Value::Object(file));
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    fn deferred_file() -> project_io::OpenedProject {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saved.pmv");
+        let header = serde_json::json!({"document":{
+            "proj":{"id":"P","name":"Saved","compId":"C","w":640,"h":360,"fps":30,"dur":10,"layers":[],"assets":{}},
+            "history":{"version":1,"paths":"composition","index":0,"padding":"x".repeat(256 * 1024),
+                "entries":[{"label":"Rename","forward":[{"path":["name"],"exists":true,"value":"Saved"}],
+                    "backward":[{"path":["name"],"exists":true,"value":"Before"}]}]}
+        },"media":[]}).to_string();
+        let mut bytes = b"PMV3\n".to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        std::fs::write(&file, bytes).unwrap();
+        let opened = project_io::open_project_deferred(&file, Default::default()).unwrap();
+        assert!(opened.history.is_none());
+        opened
+    }
+
+    #[test]
+    fn late_recovery_base_includes_deferred_undo() {
+        let mut source = OpenSource::File(deferred_file());
+        let (history, _) = saved_state(&mut source).unwrap();
+        assert!(history.can_undo());
+    }
 }
