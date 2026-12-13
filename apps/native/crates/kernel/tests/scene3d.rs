@@ -460,6 +460,34 @@ fn animated_legacy_upgrade_uses_original_expression_context() {
     assert_eq!(model["p"]["rotation.y"]["kf"][30]["v"], 50.);
 }
 #[test]
+fn deferred_undo_migrates_escaped_legacy_definition() {
+    let dir = common::TempDir::new("scene3d-deferred");
+    let file = dir.path("escaped.json");
+    let path = json!(["comps", "C", "layers"]);
+    let old = json!({"id":"old","name":"Old","type":"extension","from":0,"dur":5,"p":{},
+        "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"primitive":"box"}}}}});
+    let envelope = json!({
+        "proj":{"id":"P","name":"History","compId":"C","w":640,"h":360,"fps":30,"dur":10,"layers":[],"assets":{}},
+        "history":{"version":1,"paths":"composition","index":0,"padding":"x".repeat(256 * 1024),
+            "entries":[{"label":"Remove","forward":[{"path":path,"exists":true,"value":[]}],
+                "backward":[{"path":path,"exists":true,"value":[old]}]}]}
+    });
+    let raw = envelope.to_string().replace("3d.object", r"3d.\u006fbject");
+    std::fs::write(&file, raw).unwrap();
+    let mut store = DocumentStore::open(
+        pm_kernel::project_io::open_project_deferred(&file, Default::default()).unwrap(),
+    );
+    assert!(store.upgraded_on_open());
+    store.undo().unwrap();
+    let mut eager = DocumentStore::open(
+        pm_kernel::project_io::open_project(&file, Default::default()).unwrap(),
+    );
+    eager.undo().unwrap();
+    assert_ne!(layer(&eager, "old"), old);
+    assert_eq!(project(&store), project(&eager));
+}
+
+#[test]
 fn legacy_history_and_redo_are_upgraded_without_duplicate_archive() {
     let mut dir = common::TempDir::new("scene3d-history");
     dir.0 = std::fs::canonicalize(&dir.0).unwrap();

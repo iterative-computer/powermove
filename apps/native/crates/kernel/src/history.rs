@@ -307,6 +307,11 @@ impl PendingHistory {
 }
 
 fn contains_legacy_3d_parallel(haystack: &[u8]) -> bool {
+    // Before hydration, escaped identifiers must conservatively flag the file.
+    // The decoded history determines whether migration actually runs.
+    if haystack.windows(2).any(|pair| pair == br"\u") {
+        return true;
+    }
     const PREFIX: &[u8] = b"\"powermove.3d.";
     const LEGACY_TAILS: &[&[u8]] = &[
         b"scene\"",

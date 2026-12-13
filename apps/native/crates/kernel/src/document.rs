@@ -627,7 +627,6 @@ impl DocumentStore {
 
     fn ensure_history(&mut self) {
         if let Some(pending) = self.pending_history.take() {
-            let may_have_old_3d = pending.may_have_old_3d();
             let pre_upgrade = self.pre_upgrade_doc.take();
             let (retained, history) = pending.into_parts();
             self.file.envelope.history = Some(retained);
@@ -643,9 +642,7 @@ impl DocumentStore {
                 history = upgraded_history;
                 self.upgraded_on_open = true;
                 self.file_followed = true;
-            } else if may_have_old_3d
-                && crate::commands::scene3d::needs_upgrade(&self.current, &history)
-            {
+            } else if crate::commands::scene3d::needs_upgrade(&self.current, &history) {
                 let (mut upgraded_doc, upgraded_history) =
                     crate::commands::scene3d::upgrade_document_history(
                         (*self.current).clone(),
