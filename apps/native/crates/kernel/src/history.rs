@@ -178,11 +178,7 @@ fn needs_exact(value: &Value) -> bool {
 }
 
 struct PendingHistoryInner {
-    /// `(raw_history_and_open_comp, wake_immediately, cancelled)`
-    gate: (
-        std::sync::Mutex<(Option<(pm_model::json::RawHistory, Option<String>)>, bool, bool)>,
-        std::sync::Condvar,
-    ),
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     handle: std::sync::Mutex<Option<std::thread::JoinHandle<(CompactJson, Option<History>)>>>,
     done: std::sync::OnceLock<(CompactJson, History, bool)>,
     may_have_old_3d: bool,
@@ -199,14 +195,17 @@ impl std::fmt::Debug for PendingHistoryInner {
     }
 }
 
+impl PendingHistoryInner {
+    fn wake(&self) {
+        let (lock, cvar) = self.gate.as_ref();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+}
+
 impl Drop for PendingHistoryInner {
     fn drop(&mut self) {
-        let (lock, cvar) = &self.gate;
-        if let Ok(mut state) = lock.lock() {
-            state.2 = true;
-            state.0 = None;
-            cvar.notify_all();
-        }
+        self.wake();
     }
 }
 
@@ -226,43 +225,30 @@ impl PendingHistory {
             || text.contains(r"\u");
         let stored_entries = stored_entry_count(raw.json());
         let inner = Arc::new(PendingHistoryInner {
-            gate: (
-                std::sync::Mutex::new((Some((raw, open_comp)), false, false)),
-                std::sync::Condvar::new(),
-            ),
+            gate: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             handle: std::sync::Mutex::new(None),
             done: std::sync::OnceLock::new(),
             may_have_old_3d,
             may_name_media,
             stored_entries,
         });
+        let gate = inner.gate.clone();
         let weak = Arc::downgrade(&inner);
         let handle = std::thread::Builder::new()
             .name("pm-history-hydrate".into())
             .spawn(move || {
-                let Some(inner) = weak.upgrade() else {
+                // Keep only the gate alive so dropping the last owner wakes us.
+                let (lock, cvar) = gate.as_ref();
+                let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                drop(cvar.wait_timeout_while(
+                    ready,
+                    std::time::Duration::from_millis(1200),
+                    |ready| !*ready,
+                ));
+                if weak.upgrade().is_none() {
                     return (CompactJson::text("null".into()), None);
-                };
-                let (lock, cvar) = &inner.gate;
-                let payload = {
-                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !state.1 && !state.2 {
-                        let (s, _) = cvar
-                            .wait_timeout(state, std::time::Duration::from_millis(1200))
-                            .unwrap_or_else(|e| e.into_inner());
-                        state = s;
-                    }
-                    if state.2 {
-                        return (CompactJson::text("null".into()), None);
-                    }
-                    state.0.take()
-                };
-                match payload {
-                    Some((raw, open_comp)) => {
-                        History::from_saved_json(raw.json(), open_comp.as_deref())
-                    }
-                    None => (CompactJson::text("null".into()), None),
                 }
+                History::from_saved_json(raw.json(), open_comp.as_deref())
             })
             .expect("spawn pm-history-hydrate");
         *inner.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -290,12 +276,7 @@ impl PendingHistory {
 
     fn resolve(&self) -> &(CompactJson, History, bool) {
         self.0.done.get_or_init(|| {
-            {
-                let (lock, cvar) = &self.0.gate;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                state.1 = true;
-                cvar.notify_all();
-            }
+            self.0.wake();
             let h = self
                 .0
                 .handle
@@ -2243,6 +2224,22 @@ pub fn pack(saved: Value) -> Value {
 mod tests {
     use super::*;
     use pm_model::json::parse;
+
+    #[test]
+    fn dropping_pending_history_skips_decode() {
+        use pm_model::container::{ReadOptions, read_container_with_history};
+        let header = br#"{"document":{"proj":{},"history":{"version":1,"entries":[],"index":-1}},"media":[]}"#;
+        let mut bytes = b"PMV3\n".to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(header);
+        let (_, raw) = read_container_with_history(&bytes, ReadOptions { verify_media: false }).unwrap();
+        let pending = PendingHistory::spawn(raw.unwrap(), None);
+        let worker = pending.0.handle.lock().unwrap().take().unwrap();
+        drop(pending);
+        let (retained, history) = worker.join().unwrap();
+        assert_eq!(retained.value(), Value::Null);
+        assert!(history.is_none());
+    }
 
     #[test]
     fn import_keeps_v1_history_with_100_mib_of_undo_and_redo() {
