@@ -3140,22 +3140,7 @@ impl SurfaceView {
     }
     /// Whether a native view draws anywhere in the panel.
     pub(crate) fn has_native(&self) -> bool {
-        self.prepared.nodes.values().any(|n| n.native.is_some())
-    }
-    /// Whether a native view (the timeline, the viewer's gizmos) draws
-    /// inside this node: its content is not drawn by the panel's scene.
-    fn holds_native(&self, id: Id) -> bool {
-        let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            let Some(node) = self.prepared.node(at) else {
-                continue;
-            };
-            if node.native.is_some() {
-                return true;
-            }
-            stack.extend(node.children.iter().copied());
-        }
-        false
+        !self.prepared.native_subtrees.is_empty()
     }
     /// Whether a node is the panel's header or inside it.
     fn in_header(&self, mut id: Id) -> bool {
@@ -4813,86 +4798,18 @@ impl SurfaceView {
         );
         true
     }
-    fn quote_owner(&self, mut id: Id) -> Option<Id> {
-        if self.publication.panel != "agent" {
-            return None;
-        }
-        loop {
-            if self
-                .publication
-                .surface
-                .node(id)?
-                .listeners
-                .contains_key("click")
-            {
-                return None;
-            }
-            if self
-                .publication
-                .surface
-                .node(id)?
-                .props
-                .get("metadata")
-                .and_then(|m| m.get("quoteSource"))
-                .is_some()
-            {
-                return Some(id);
-            }
-            id = self.prepared.node(id)?.parent?;
-        }
-    }
-    fn quote_plain<'a>(&'a self, id: Id, display: &'a str) -> &'a str {
-        let mut at = Some(id);
-        while let Some(id) = at {
-            let metadata = self.publication.surface.node(id).and_then(|n| n.props.get("metadata"));
-            if let Some(plain) = metadata.and_then(|m| m.get("quoteText")).and_then(Value::as_str) {
-                return plain;
-            }
-            if metadata.and_then(|m| m.get("quoteSource")).is_some() {
-                break;
-            }
-            at = self.prepared.node(id).and_then(|n| n.parent);
-        }
-        display
-    }
-    fn quote_blocks(&self, root: Id, out: &mut Vec<(Id, String)>) {
-        if self
-            .publication
-            .surface
-            .node(root)
-            .is_some_and(|n| n.listeners.contains_key("click"))
-        {
-            return;
-        }
-        let Some(n) = self.prepared.node(root) else {
-            return;
-        };
-        if let Some(rich) = &n.rich {
-            out.push((root, self.quote_plain(root, &rich.text).to_owned()));
-        } else if let Some(text) = &n.text {
-            out.push((root, self.quote_plain(root, text).to_owned()));
-        }
-        for child in &n.children {
-            self.quote_blocks(*child, out);
-        }
-    }
     fn quote_range(&self, id: Id) -> Option<std::ops::Range<usize>> {
         let selected = self.quote_selection.borrow();
-        let block = selected.blocks.get(&id)?;
-        if selected.owner != Some(block.owner) {
+        let owner = selected.owner?;
+        let source = self.prepared.quotes.block(id)?;
+        if owner != source.owner {
             return None;
         }
         let range = selected.range();
-        let node = self.prepared.node(id)?;
-        let current: &str = node
-            .rich
-            .as_ref()
-            .map(|r| r.text.as_ref())
-            .or_else(|| node.text.as_deref())?;
-        let plain = self.quote_plain(id, current);
-        let indices = crate::v4_quote::Indices::new(plain, current);
-        let mut start = range.start.saturating_sub(block.offset).min(plain.len());
-        let mut end = range.end.saturating_sub(block.offset).min(plain.len());
+        let plain: &str = &source.text;
+        let indices = &source.indices;
+        let mut start = range.start.saturating_sub(source.offset).min(plain.len());
+        let mut end = range.end.saturating_sub(source.offset).min(plain.len());
         while !plain.is_char_boundary(start) {
             start -= 1;
         }
@@ -4902,8 +4819,8 @@ impl SurfaceView {
         (start < end).then(|| indices.display(start)..indices.display(end))
     }
     fn plain_or_quote_text(&self, id: Id, text: &SharedString) -> AnyElement {
-        if self.quote_owner(id).is_some() {
-            self.quote_text(id, StyledText::new(text.clone()), text.to_string())
+        if self.prepared.quotes.block(id).is_some() {
+            self.quote_text(id, StyledText::new(text.clone()))
         } else {
             text.clone().into_any_element()
         }
@@ -4924,8 +4841,8 @@ impl SurfaceView {
             })
     }
 
-    fn quote_text(&self, id: Id, mut text: StyledText, plain: String) -> AnyElement {
-        let Some(owner) = self.quote_owner(id) else {
+    fn quote_text(&self, id: Id, mut text: StyledText) -> AnyElement {
+        let Some(source) = self.prepared.quotes.block(id) else {
             return text.into_any_element();
         };
         if self.prepared.node(id).is_none_or(|n| n.rich.is_none()) {
@@ -4939,15 +4856,6 @@ impl SurfaceView {
                 )]);
             }
         }
-        let mut blocks = Vec::new();
-        self.quote_blocks(owner, &mut blocks);
-        let mut offset = 0;
-        for (block, content) in blocks {
-            if block == id {
-                break;
-            }
-            offset += content.len() + 1;
-        }
         let links = self
             .prepared
             .node(id)
@@ -4956,10 +4864,10 @@ impl SurfaceView {
             .unwrap_or_default();
         crate::v4_quote::Selectable {
             block: crate::v4_quote::Block {
-                owner,
-                offset,
-                indices: crate::v4_quote::Indices::new(self.quote_plain(id, &plain), &plain),
-                text: self.quote_plain(id, &plain).to_owned(),
+                owner: source.owner,
+                offset: source.offset,
+                indices: source.indices.clone(),
+                text: source.text.clone(),
                 layout: text.layout().clone(),
             },
             text,
@@ -5502,9 +5410,7 @@ impl SurfaceView {
         {
             element.style().background = Some(background.clone());
         }
-        if self.publication.surface.node(id).and_then(|node| node.props.get("metadata"))
-            .is_some_and(|m| m["wordEllipsis"] == true)
-        {
+        if node.word_ellipsis {
             let label: SharedString = self.shown_text(id, 2).into();
             let t = &self.table.tokens;
             let mut text = window.text_style();
@@ -5723,7 +5629,10 @@ impl SurfaceView {
             }
             // Project replays wheel steps within a viewport of its layout.
             let fits = scroll.max_offset().y <= px(0.);
-            if self.layered() && !self.holds_native(id) && !(fits && self.culls_in(id)) {
+            if self.layered()
+                && !self.prepared.native_subtrees.contains(&id)
+                && !(fits && self.culls_in(id))
+            {
                 element = element.scroll_layer();
             }
             if follows || starts {
@@ -5923,9 +5832,7 @@ impl SurfaceView {
         // Animate real layout height so the existing conversation anchor follows
         // expansion at the bottom and preserves the position of a reader above it.
         if self.publication.panel == "agent"
-            && let Some(kit) = self.publication.surface.node(id)
-                .and_then(|n| n.props.get("metadata")).and_then(|m| m.get("pmKit"))
-            && let Some(open) = kit["agentFolder"].as_bool()
+            && let Some((open, rows)) = node.agent_folder
         {
             use pm_design::motion::{Animated, Spring};
             let mut values = self.motion.values.borrow_mut();
@@ -5940,7 +5847,6 @@ impl SurfaceView {
                 window.request_animation_frame();
             }
             let amount = value.get().clamp(0., 1.);
-            let rows = kit["rows"].as_u64().unwrap_or_default().min(4);
             let height = self.table.tokens.metrics.agent_attachment * rows as f32;
             element = element.flex_none().overflow_hidden().h(px(height * amount)).opacity(amount);
         }
@@ -5969,7 +5875,7 @@ impl SurfaceView {
             let focus = &focus.clone().tab_stop(tab >= 0).tab_index(tab.max(0));
             element = element.track_focus(focus).tab_index(tab.max(0));
         }
-        if self.quote_owner(id) == Some(id) {
+        if self.prepared.quotes.is_message(id) {
             if self.keyboard_focused_user_message == Some(id) {
                 let (ink, width, _) = self.table.tokens.focus_ring();
                 element = element.focus_visible_style(move |style| {
@@ -5988,13 +5894,7 @@ impl SurfaceView {
                 let nonce = range.get(2).and_then(Value::as_u64).unwrap_or(0);
                 if selected.reveal_seen != Some((id, nonce)) {
                     selected.reveal_seen = Some((id, nonce));
-                    let mut blocks = Vec::new();
-                    self.quote_blocks(id, &mut blocks);
-                    let text = blocks
-                        .into_iter()
-                        .map(|(_, text)| text)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let text = self.prepared.quotes.text(id);
                     let byte = |offset: usize| {
                         text.char_indices()
                             .scan(0, |units, (i, c)| {
@@ -6213,12 +6113,10 @@ impl SurfaceView {
                     .into_any_element(),
             );
         }
-        let ring_only = self.publication.surface.node(id).and_then(|n| n.props.get("metadata"))
-            .and_then(|m| m.get("selectionRingOnly")) == Some(&Value::Bool(true));
         // A cell can keep its id when list switches to grid. Its old hover
         // animation must not paint a wash behind a ring-only grid card.
         // A split pill's part washes through the pill its row draws.
-        let own_wash = !ring_only && node.pill != Some(pm_shell::pill::Role::Part);
+        let own_wash = !node.selection_ring_only && node.pill != Some(pm_shell::pill::Role::Part);
         let wash = if own_wash {
             self.motion.hovers.amount(id)
         } else {
@@ -7070,27 +6968,8 @@ impl SurfaceView {
         // Effect Controls) is not one.
         // A selectable item (a media row is a `cell` with `aria-selected`)
         // or a control by role washes; a plain container does not.
-        let props = self.publication.surface.node(id).map(|n| &n.props);
-        let control_role = props.is_some_and(|p| {
-            p.contains_key("aria-selected")
-                || p.get("role").and_then(Value::as_str).is_some_and(|r| {
-                    matches!(
-                        r,
-                        "button"
-                            | "link"
-                            | "tab"
-                            | "option"
-                            | "menuitem"
-                            | "cell"
-                            | "gridcell"
-                            | "row"
-                            | "listitem"
-                            | "treeitem"
-                    )
-                })
-        });
-        let ring_only = props.and_then(|p| p.get("metadata")).and_then(|m| m.get("selectionRingOnly")) == Some(&Value::Bool(true));
-        let wash = clickable && (node.component.is_some() || control_role) && !ring_only;
+        let wash = clickable && (node.component.is_some() || node.control_role)
+            && !node.selection_ring_only;
         if wash {
             // Pressed while the button is down on it; any release ends it.
             element = element
@@ -7213,13 +7092,7 @@ impl SurfaceView {
         // Keys reach the panel's root and its header slot's root: the shell
         // draws a header slot (the viewer's bar) apart from the body, so the
         // body's root isn't an ancestor of the controls there.
-        let slot_root = self
-            .publication
-            .surface
-            .nodes()
-            .get(&id)
-            .is_some_and(|n| n.props.get("data-pm-slot").is_some());
-        if (node.parent == Some(0) || slot_root) && self.prepared.has_keydown {
+        if (node.parent == Some(0) || node.slot_root) && self.prepared.has_keydown {
             element =
                 element.on_key_down(cx.listener(move |v, event: &KeyDownEvent, window, cx| {
                     v.key_down(id, event, window, cx);
@@ -7401,8 +7274,7 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.table.tokens;
-        if self.publication.surface.node(node.id).and_then(|n| n.props.get("metadata"))
-            .and_then(|m| m.get("tooltipWhenTruncated")) == Some(&Value::Bool(true)) {
+        if node.tooltip_when_truncated {
             let text: SharedString = self.shown_text(node.id, 3).into();
             let mut style = window.text_style();
             // The surface's root font is applied after its children are built.
@@ -7422,11 +7294,7 @@ impl SurfaceView {
                 }
             }, |_, _, _, _| {}).absolute().inset_0());
         }
-        if self.prepared.anchors.contains(&node.id)
-            || self.quote_owner(node.id) == Some(node.id)
-            || self.publication.surface.node(node.id).and_then(|node| node.props.get("metadata"))
-                .is_some_and(|m| m["menuAnchor"] == true)
-        {
+        if self.prepared.anchors.contains(&node.id) || self.prepared.quotes.is_message(node.id) {
             let (id, anchors) = (node.id, self.anchors.clone());
             let wake = self
                 .prepared
@@ -7756,8 +7624,8 @@ impl SurfaceView {
         }
         if let Some(rich) = &node.rich {
             let text = rich_text(rich, t, self.quote_range(node.id));
-            if self.quote_owner(node.id).is_some() || rich.links.is_empty() {
-                element = element.child(self.quote_text(node.id, text, rich.text.to_string()));
+            if self.prepared.quotes.block(node.id).is_some() || rich.links.is_empty() {
+                element = element.child(self.quote_text(node.id, text));
             } else {
                 let links = rich.links.clone();
                 element = element.child(
@@ -8048,23 +7916,11 @@ impl Render for SurfaceView {
         let _span = crate::diag::span("panel.render");
         // Presences take their targets before the frame steps, so a surface
         // that just appeared or was marked closing starts moving now.
-        let surface = self.publication.surface.clone();
-        let mut presence = HashMap::new();
-        for id in self.prepared.nodes.keys() {
-            let Some(kit) = surface
-                .node(*id)
-                .and_then(|n| n.props.get("metadata"))
-                .and_then(|m| m.get("pmKit"))
-            else {
-                continue;
-            };
-            if kit.get("presence") == Some(&Value::Bool(true)) {
-                let shown = kit.get("closing") != Some(&Value::Bool(true));
-                let amount = self.motion.presence(*id, shown, &self.table.tokens);
-                presence.insert(*id, amount);
-            }
+        self.presence.clear();
+        for &(id, shown) in &self.prepared.presences {
+            let amount = self.motion.presence(id, shown, &self.table.tokens);
+            self.presence.insert(id, amount);
         }
-        self.presence = presence;
         self.motion.frame(window);
         self.plan_cull(window, cx);
         let viewport = window.viewport_size();
@@ -8079,13 +7935,12 @@ impl Render for SurfaceView {
             // The vertical scrollers shown, with their floors: each fills what
             // the panel leaves it (`element`), so the panel's height is
             // measured without what they stretched past their floor.
-            let fillers: Vec<(Id, ScrollHandle, f32)> = self
-                .prepared
-                .nodes
-                .values()
-                .filter(|n| n.scroll_y && !n.hidden && !self.left_out(n.id))
-                .filter_map(|n| {
-                    Some((n.id, self.scrolls.get(&n.id)?.clone(), self.row_floor(n.id)))
+            let fillers: Vec<(Id, ScrollHandle, f32)> = scrolls
+                .iter()
+                .filter_map(|(id, handle)| {
+                    let node = self.prepared.node(*id)?;
+                    (node.scroll_y && !node.hidden && !self.left_out(*id))
+                        .then(|| (*id, handle.clone(), self.row_floor(*id)))
                 })
                 .collect();
             let origin = self.origin.clone();
@@ -8688,7 +8543,7 @@ impl SurfaceView {
         let menu_value = props.is_some_and(|p| p.contains_key("aria-haspopup"))
             && (!shown.trim().is_empty()
                 || props.is_some_and(|p| p.get("value").is_some_and(|v| !v.is_null())));
-        if props.and_then(|p| p.get("metadata")).and_then(|m| m.get("tooltipWhenTruncated")) == Some(&Value::Bool(true)) {
+        if node.tooltip_when_truncated {
             return self.truncated.borrow().get(&id).copied().unwrap_or(false).then(|| node.title.clone()).flatten();
         }
         node.title

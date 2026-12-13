@@ -10,7 +10,10 @@ use pm_surface::{
     kit::{Component, Decoration, Panel},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// One flattened lookup per token set. Rebuilt only when the theme changes.
 pub struct TokenTable {
@@ -229,6 +232,12 @@ pub struct NodeView {
     pub component: Option<Component>,
     pub style: StyleRefinement,
     pub hidden: bool,
+    pub word_ellipsis: bool,
+    pub selection_ring_only: bool,
+    pub control_role: bool,
+    pub slot_root: bool,
+    pub tooltip_when_truncated: bool,
+    pub agent_folder: Option<(bool, u8)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
     /// scroller): content past an edge fades into that ground there, so a
@@ -468,9 +477,15 @@ pub struct Prepared {
     pub semantics: HashMap<String, Id>,
     pub header: Option<Id>,
     pub has_keydown: bool,
-    pub anchors: Vec<Id>,
+    pub anchors: HashSet<Id>,
+    /// Nodes containing a native view can't replay their own scroll layer.
+    pub native_subtrees: HashSet<Id>,
+    /// Only these nodes need an animation target on each frame.
+    pub presences: Vec<(Id, bool)>,
     /// The clock button and its containing transport group.
     pub timeline_time: Option<(Id, Id)>,
+    /// The Agent transcript's quotable text (no other panel has any).
+    pub quotes: crate::v4_quote::Sources,
 }
 impl NumberFacts {
     /// The shipped field's reading: the declared precision, else two places
@@ -542,7 +557,9 @@ impl Prepared {
             .collect();
         let mut nodes = HashMap::with_capacity(surface.nodes().len());
         let mut semantics = HashMap::new();
-        let mut anchors = vec![];
+        let mut anchors = HashSet::new();
+        let mut native_subtrees = HashSet::new();
+        let mut presences = Vec::new();
         let mut has_keydown = false;
         let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
         let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
@@ -578,11 +595,28 @@ impl Prepared {
                 anchor: Some(id), ..
             } = view.kit
             {
-                anchors.push(id);
+                anchors.insert(id);
             }
             // A control that opens a menu: the menu hangs from where it is.
-            if node.props.contains_key("aria-haspopup") {
-                anchors.push(node.id);
+            let metadata = node.props.get("metadata");
+            if node.props.contains_key("aria-haspopup")
+                || metadata.is_some_and(|m| m["menuAnchor"] == true)
+            {
+                anchors.insert(node.id);
+            }
+            if let Some(kit) = metadata.and_then(|m| m.get("pmKit"))
+                && kit["presence"] == true
+            {
+                presences.push((node.id, kit["closing"] != true));
+            }
+            if view.native.is_some() {
+                let mut at = Some(node.id);
+                while let Some(id) = at {
+                    if !native_subtrees.insert(id) {
+                        break;
+                    }
+                    at = surface.node(id).and_then(|n| n.parent);
+                }
             }
             has_keydown |= view.events.key_down;
             nodes.insert(node.id, view);
@@ -596,7 +630,15 @@ impl Prepared {
             anchors.extend([time, transport]);
         }
         let header = header(&surface);
+        let quotes = if panel_name == "agent" {
+            crate::v4_quote::Sources::of(&surface, &nodes)
+        } else {
+            Default::default()
+        };
         Self {
+            quotes,
+            presences,
+            native_subtrees,
             nodes,
             semantics,
             header,
@@ -1287,6 +1329,21 @@ fn compile(
     let fixed_items = virtual_window.is_some()
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
     NodeView {
+        slot_root: node.props.contains_key("data-pm-slot"),
+        control_role: node.props.contains_key("aria-selected")
+            || matches!(
+                node.props.get("role").and_then(Value::as_str),
+                Some("button" | "link" | "tab" | "option" | "menuitem" | "cell"
+                    | "gridcell" | "row" | "listitem" | "treeitem")
+            ),
+        word_ellipsis: meta.is_some_and(|m| m["wordEllipsis"] == true),
+        selection_ring_only: meta.is_some_and(|m| m["selectionRingOnly"] == true),
+        tooltip_when_truncated: meta.is_some_and(|m| m["tooltipWhenTruncated"] == true),
+        agent_folder: meta.and_then(|m| {
+            let kit = m.get("pmKit")?;
+            let open = kit["agentFolder"].as_bool()?;
+            Some((open, kit["rows"].as_u64().unwrap_or_default().min(4) as u8))
+        }),
         vector_thumbnail: meta.and_then(|m| m.get("vectorThumbnail"))
             .and_then(crate::vector_panels::Thumbnail::read)
             .map(std::sync::Arc::new),

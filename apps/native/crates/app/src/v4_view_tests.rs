@@ -4192,3 +4192,173 @@ fn reply_folder_follows_the_bottom_but_keeps_a_reader_in_history(cx: &mut TestAp
         );
     }
 }
+
+#[test]
+fn panel_layout_inputs_follow_the_published_tree() {
+    let mut ops = node_ops(1, 0, "div", json!({"metadata":{"menuAnchor":true}}), &[]);
+    ops.extend(node_ops(2, 1, "canvas", json!({"surface":"viewer"}), &[]));
+    ops.extend(node_ops(
+        3,
+        1,
+        "div",
+        json!({"metadata":{"pmKit":{"presence":true,"closing":true}}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepare =
+        |tree| crate::v4_compile::Prepared::new_for_panel(Arc::new(tree), "viewer", &table);
+    let before = prepare(surface.clone());
+    assert!(before.anchors.contains(&1));
+    assert_eq!(before.presences, vec![(3, false)]);
+    assert_eq!(
+        before.native_subtrees,
+        std::collections::HashSet::from([0, 1, 2])
+    );
+
+    surface
+        .apply(Commit {
+            base_revision: surface.revision(),
+            ops: vec![Op::Remove { id: 1 }],
+        })
+        .unwrap();
+    let after = prepare(surface);
+    assert!(after.anchors.is_empty());
+    assert!(after.presences.is_empty());
+    assert!(after.native_subtrees.is_empty());
+}
+
+/// Where each text block of a transcript starts in its message's quoted text:
+/// controls hold no quotable words, `quoteText` stands for the drawn words,
+/// and a message inside a message is part of both.
+#[test]
+fn quoted_blocks_are_placed_once_for_the_whole_tree() {
+    let mut ops = node_ops(1, 0, "div", json!({"metadata":{"quoteSource":"a"}}), &[]);
+    let text = |id: u64, parent: u64, words: &str| {
+        let mut ops = node_ops(id, parent, "text", json!({}), &[]);
+        ops.push(Op::SetText {
+            id,
+            text: words.into(),
+        });
+        ops
+    };
+    ops.extend(text(2, 1, "alpha"));
+    ops.extend(node_ops(3, 1, "div", json!({}), &["click"]));
+    ops.extend(text(4, 3, "control"));
+    ops.extend(node_ops(
+        5,
+        1,
+        "div",
+        json!({"metadata":{"quoteText":"beta"}}),
+        &[],
+    ));
+    ops.extend(text(6, 5, "be\u{200b}ta"));
+    ops.extend(node_ops(
+        7,
+        1,
+        "div",
+        json!({"metadata":{"quoteSource":"b"}}),
+        &[],
+    ));
+    ops.extend(text(8, 7, "gamma"));
+    ops.extend(text(9, 1, "delta"));
+    ops.extend(node_ops(
+        10,
+        3,
+        "div",
+        json!({"metadata":{"quoteSource":"c", "runs":[{"t":"inside", "b":true}]}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let surface = Arc::new(surface);
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepared = crate::v4_compile::Prepared::new_for_panel(surface.clone(), "agent", &table);
+    let quotes = &prepared.quotes;
+    let placed = |id| {
+        let block = quotes.block(id)?;
+        Some((block.owner, block.offset, block.text.to_string()))
+    };
+    assert_eq!(placed(2), Some((1, 0, "alpha".into())));
+    assert_eq!(placed(4), None, "a control's words are not quoted");
+    assert_eq!(placed(6), Some((1, 6, "beta".into())));
+    assert_eq!(placed(8), Some((7, 0, "gamma".into())));
+    assert_eq!(placed(9), Some((1, 17, "delta".into())));
+    assert_eq!(placed(10), Some((10, 0, "inside".into())));
+    assert!(quotes.is_message(1));
+    assert_eq!(quotes.block(6).unwrap().indices.display(2), 5);
+    assert_eq!(quotes.text(1), "alpha\nbeta\ngamma\ndelta");
+    assert_eq!(quotes.text(7), "gamma");
+    let mut changed = (*surface).clone();
+    changed
+        .apply(Commit {
+            base_revision: surface.revision(),
+            ops: vec![Op::SetText {
+                id: 2,
+                text: "😀".into(),
+            }],
+        })
+        .unwrap();
+    let next = crate::v4_compile::Prepared::new_for_panel(Arc::new(changed), "agent", &table);
+    assert_eq!(next.quotes.block(6).unwrap().offset, 5);
+    assert_eq!(quotes.block(6).unwrap().offset, 6);
+    let other = crate::v4_compile::Prepared::new_for_panel(surface, "inspector", &table);
+    assert!(other.quotes.block(2).is_none());
+}
+
+/// Each block used to walk the whole message on every redraw. Exercise
+/// real frames and leave a wide margin for slower debug builds.
+#[gpui::test]
+fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"id":"quote-source-reply","metadata":{"quoteSource":"thread:reply"},
+            "style":{"display":"flex","flexDirection":"column"}}),
+        &["select"],
+    );
+    const BLOCKS: u64 = 1500;
+    for i in 0..BLOCKS {
+        let id = 2 + i;
+        ops.extend(node_ops(id, 1, "text", json!({}), &[]));
+        ops.push(Op::SetText {
+            id,
+            text: format!("Paragraph {i} of a long reply."),
+        });
+    }
+    let mut first = synthetic(&rig, ops);
+    first.panel = "agent".into();
+    let (view, mut vcx) = window(cx, &rig, first, Default::default());
+    vcx.run_until_parked();
+    let (before, prepared) = view.read_with(&vcx, |v, _| (v.renders, v.prepared.clone()));
+    assert_eq!(prepared.quotes.block(BLOCKS + 1).unwrap().owner, 1);
+    let frame = (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            view.update(&mut vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    view.read_with(&vcx, |v, _| {
+        assert!(v.renders >= before + 3);
+        assert!(std::rc::Rc::ptr_eq(&v.prepared, &prepared));
+    });
+    println!("a {BLOCKS}-block reply draws in {frame:?}");
+    assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
+}

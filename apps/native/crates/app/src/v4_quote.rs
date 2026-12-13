@@ -1,15 +1,21 @@
 //! Selection on the existing shaped prose; Markdown styling stays in StyledText.
+use crate::v4_compile::NodeView;
 #[cfg(test)]
 use ::core::prelude::v1::test;
 use gpui::*;
-use pm_surface::Id;
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+use pm_surface::{Id, Surface};
+use serde_json::Value;
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 /// Byte boundaries in the source and in shaped text containing synthetic wrap points.
 /// Authored zero-width spaces remain part of the source; only inserted ones are skipped.
 #[derive(Clone, Default)]
-pub struct Indices(Vec<(usize, usize)>);
+pub struct Indices(Arc<[(usize, usize)]>);
 impl Indices {
     pub fn new(source: &str, display: &str) -> Self {
+        // ASCII byte offsets are already character boundaries.
+        if source == display && source.is_ascii() {
+            return Self::default();
+        }
         let mut source_at = 0;
         let mut pairs = vec![(0, 0)];
         for (display_at, c) in display.char_indices() {
@@ -21,7 +27,7 @@ impl Indices {
             pairs.push((source_at, display_at + c.len_utf8()));
         }
         debug_assert_eq!(source_at, source.len());
-        Self(pairs)
+        Self(pairs.into())
     }
     pub fn source(&self, display: usize) -> usize {
         self.0
@@ -42,11 +48,118 @@ impl Indices {
             .map_or(source, |(_, d)| *d)
     }
 }
+/// Prepared once per Agent publication. Each message spans a contiguous
+/// range of blocks, so nested messages share their text with the outer one.
+#[derive(Default)]
+pub struct Sources {
+    messages: HashMap<Id, Range<usize>>,
+    blocks: HashMap<Id, Source>,
+    order: Vec<SharedString>,
+}
+
+pub struct Source {
+    pub owner: Id,
+    pub offset: usize,
+    pub text: SharedString,
+    pub indices: Indices,
+}
+
+impl Sources {
+    pub fn of(surface: &Surface, nodes: &HashMap<Id, NodeView>) -> Self {
+        // Walk in display order without recursing on the worker's stack.
+        // The current message carries its starting byte in the whole stream.
+        enum Visit<'a> {
+            Node(Id, Option<(Id, usize)>, Option<&'a str>),
+            End(Id, usize),
+        }
+        let mut sources = Self::default();
+        let mut bytes = 0;
+        let mut pending = vec![Visit::Node(0, None, None)];
+        let mut controls = Vec::new();
+        while let Some(visit) = pending.pop().or_else(|| controls.pop()) {
+            let (id, mut message, mut words) = match visit {
+                Visit::Node(id, message, words) => (id, message, words),
+                Visit::End(id, start) => {
+                    sources.messages.insert(id, start..sources.order.len());
+                    continue;
+                }
+            };
+            let (Some(source), Some(node)) = (surface.node(id), nodes.get(&id)) else {
+                continue;
+            };
+            if source.listeners.contains_key("click") {
+                // A control interrupts selection. Process its children separately
+                // in case they contain independent quote sources.
+                controls.extend(
+                    node.children
+                        .iter()
+                        .rev()
+                        .map(|&id| Visit::Node(id, None, None)),
+                );
+                continue;
+            }
+            let metadata = source.props.get("metadata");
+            if metadata.and_then(|m| m.get("quoteSource")).is_some() {
+                message = Some((id, bytes));
+                words = None;
+                pending.push(Visit::End(id, sources.order.len()));
+            }
+            if let Some(text) = metadata
+                .and_then(|m| m.get("quoteText"))
+                .and_then(Value::as_str)
+            {
+                words = Some(text);
+            }
+            let display = node.rich.as_ref().map(|r| &r.text).or(node.text.as_ref());
+            if let (Some((owner, start)), Some(display)) = (message, display) {
+                let text: SharedString = match words {
+                    Some(words) if words != display.as_ref() => words.to_owned().into(),
+                    _ => display.clone(),
+                };
+                let block = Source {
+                    owner,
+                    offset: bytes - start,
+                    indices: Indices::new(&text, display),
+                    text: text.clone(),
+                };
+                bytes += text.len() + 1; // newline between blocks
+                sources.order.push(text);
+                sources.blocks.insert(id, block);
+            }
+            pending.extend(
+                node.children
+                    .iter()
+                    .rev()
+                    .map(|&id| Visit::Node(id, message, words)),
+            );
+        }
+        sources
+    }
+
+    pub fn is_message(&self, id: Id) -> bool {
+        self.messages.contains_key(&id)
+    }
+
+    pub fn block(&self, id: Id) -> Option<&Source> {
+        self.blocks.get(&id)
+    }
+
+    pub fn text(&self, owner: Id) -> String {
+        let Some(range) = self.messages.get(&owner) else {
+            return String::new();
+        };
+        self.order[range.clone()]
+            .iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
 #[derive(Clone)]
 pub struct Block {
     pub owner: Id,
     pub offset: usize,
-    pub text: String,
+    pub text: SharedString,
     pub layout: TextLayout,
     pub indices: Indices,
 }
@@ -95,7 +208,7 @@ impl Selection {
         blocks.sort_by_key(|b| b.offset);
         blocks
             .iter()
-            .map(|b| b.text.as_str())
+            .map(|b| b.text.as_ref())
             .collect::<Vec<_>>()
             .join("\n")
     }
