@@ -1862,6 +1862,8 @@ impl DocumentStore {
         if self.is_saving() {
             return Err(ProjectIoError::SaveInProgress);
         }
+        // A receipt must capture the real history token even if undo runs before adoption.
+        self.ensure_history();
         let plan = self.freeze_save(target, options, stripped)?;
         self.save_ticket = Arc::downgrade(&plan.ticket);
         self.save_metadata_token = self.metadata_token;

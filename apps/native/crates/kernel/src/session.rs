@@ -4207,6 +4207,23 @@ mod deferred_tests {
     }
 
     #[test]
+    fn deferred_save_as_is_clean_after_undo_during_save_and_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::DocumentStore::open(deferred_file());
+        let target = SaveTarget::SaveAs {
+            path: dir.path().join("copy.pmv"),
+            replace: false,
+        };
+        let plan = store.prepare_save(target, Default::default()).unwrap();
+        store.undo().unwrap();
+        store.finish_save(plan.run().unwrap()).unwrap();
+        assert!(store.is_dirty());
+        store.redo().unwrap();
+        assert!(!store.is_dirty());
+        assert!(!store.needs_save());
+    }
+
+    #[test]
     fn clean_journal_open_does_not_join_deferred_undo() {
         let dir = tempfile::tempdir().unwrap();
         let mut kernel = Kernel::new(crate::KernelConfig {
