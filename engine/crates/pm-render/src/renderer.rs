@@ -483,7 +483,6 @@ pub struct Renderer {
     /// Effect, transition, and layer definitions and their programs
     /// (`crate::effects`, contract 10): the renderer's own effect host.
     effects: Effects,
-    persist_programs: bool,
     /// Another effect host in place of the renderer's own (tests).
     effect_host: Option<Arc<dyn EffectHost>>,
     /// Shader-layer programs and the decision 19 fallback runner's state
@@ -576,7 +575,6 @@ impl Renderer {
             queue,
             bracket: None,
             effects,
-            persist_programs: false,
             effect_host: None,
             shaders: Default::default(),
             fallback_host: None,
@@ -817,9 +815,7 @@ impl Renderer {
             .filter(|d| d.kind == pm_protocol::definitions::DefinitionKind::Effect)
             .map(|d| d.id.as_str().to_owned())
             .collect();
-        // The document catalog includes every historical revision. Prepare
-        // those on demand even when the host has a disk cache.
-        let failures = self.install_definitions(&set).map_err(|e| e.to_string())?;
+        let failures = self.set_definitions(&set).map_err(|e| e.to_string())?;
         let (own, pinned): (Vec<_>, Vec<_>) = failures.into_iter().partition(|failure| {
             matches!(&failure.scope, ErrorScope::Definition { definition } if accepted.contains(definition))
         });
@@ -902,17 +898,6 @@ impl Renderer {
     /// failures. Without definitions, layers with effects or transitions
     /// are routed.
     pub fn set_definitions(
-        &mut self,
-        set: &pm_protocol::definitions::DefinitionSetSnapshot,
-    ) -> Result<Vec<pm_protocol::error::EngineError>, pm_protocol::definitions::UpdateError> {
-        let mut failures = self.install_definitions(set)?;
-        if self.persist_programs {
-            failures.extend(self.effects.prepare_embedded_programs(set));
-        }
-        Ok(failures)
-    }
-
-    fn install_definitions(
         &mut self,
         set: &pm_protocol::definitions::DefinitionSetSnapshot,
     ) -> Result<Vec<pm_protocol::error::EngineError>, pm_protocol::definitions::UpdateError> {
@@ -1688,7 +1673,6 @@ impl Renderer {
     /// translated GLSL (`dir/glsl`, plan section 11) in `dir` across
     /// processes; the engine host passes its shader cache folder.
     pub fn set_program_cache_dir(&mut self, dir: Option<std::path::PathBuf>) {
-        self.persist_programs = dir.is_some();
         // Translated GLSL (`pm_glsl::Cache`: source hash and device) in its
         // own folder; definition sets made before keep their cache.
         self.effects

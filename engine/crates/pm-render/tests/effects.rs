@@ -1251,9 +1251,8 @@ fn adjustment_layers_run_real_definitions_on_the_stack_beneath() {
     ));
 }
 
-/// `Renderer::set_program_cache_dir` keeps translated GLSL on disk
-/// (`dir/glsl`): a second renderer (the next engine launch) loads the
-/// built-ins from it instead of translating them again.
+/// Installing a catalog leaves trusted programs lazy. A changed shader
+/// still translates on installation and is available to a second renderer.
 #[test]
 fn translated_programs_are_kept_in_the_program_cache_folder() {
     let _gpu = gpu();
@@ -1261,28 +1260,18 @@ fn translated_programs_are_kept_in_the_program_cache_folder() {
     std::fs::remove_dir_all(&dir).ok();
     let mut first = Renderer::headless().unwrap();
     first.set_program_cache_dir(Some(dir.clone()));
-    let started = std::time::Instant::now();
-    assert!(
-        first
-            .set_definitions(&builtin_definitions())
-            .unwrap()
-            .is_empty()
-    );
-    let cold = started.elapsed();
-    let entries = std::fs::read_dir(dir.join("glsl")).unwrap().count();
-    assert_eq!(entries, 20, "one entry per built-in program");
+    let mut set = builtin_definitions();
+    assert!(first.set_definitions(&set).unwrap().is_empty());
+    let entries = || std::fs::read_dir(dir.join("glsl")).map_or(0, |files| files.count());
+    assert_eq!(entries(), 0);
+    let glow = set.definitions.iter_mut().find(|d| d.id.as_str() == "glow").unwrap();
+    glow.glsl.as_mut().unwrap().source.push_str("\n// custom glow");
+    assert!(first.set_definitions(&set).unwrap().is_empty());
+    assert_eq!(entries(), 1);
     let mut second = Renderer::headless().unwrap();
     second.set_program_cache_dir(Some(dir.clone()));
-    let started = std::time::Instant::now();
-    assert!(
-        second
-            .set_definitions(&builtin_definitions())
-            .unwrap()
-            .is_empty()
-    );
-    let warm = started.elapsed();
-    eprintln!("20 built-ins: cold {cold:?}, from the folder {warm:?}");
-    assert!(warm < cold, "loaded from disk: {warm:?} vs {cold:?}");
+    assert!(second.set_definitions(&set).unwrap().is_empty());
+    assert_eq!(entries(), 1);
     // The cached programs draw what fresh ones draw.
     let (doc, res) = document(vec![fx("f1", "glow", json!({}))], None);
     let a = render(&mut first, &doc, &res, 0.5, &request()).unwrap();

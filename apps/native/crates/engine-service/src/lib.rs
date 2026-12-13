@@ -5666,13 +5666,18 @@ mod worker_tests {
         }
     }
 
-    /// A service whose engine keeps its translated shaders in a folder, as
-    /// the app's does. An engine rebuilt after a failure reads them back;
-    /// without the folder it translates every built-in shader again, which
-    /// takes longer than a test may wait for a restart (two rebuilds took
-    /// more than 20 s: a pending capture's failure was never seen).
+    /// Restart tests model a previous launch with a warm shader cache.
     fn rebuilding_service(label: &str) -> (tempfile::TempDir, EngineService) {
         let shaders = tempfile::tempdir().unwrap();
+        let cache = pm_glsl::Cache::new(
+            format!("{}; wgpu 30", std::env::consts::OS),
+            Some(shaders.path().join("glsl")),
+        );
+        for def in pm_render::builtin_definitions().definitions {
+            if let Some(glsl) = def.glsl {
+                assert!(cache.prepare_trusted(&glsl.source, glsl.body_line_offset).is_ok());
+            }
+        }
         let gpu = pm_gpu::Gpu::new(label).unwrap();
         let device = metal_device(&gpu);
         let engine =
