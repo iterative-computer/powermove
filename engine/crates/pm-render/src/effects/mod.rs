@@ -1856,7 +1856,11 @@ impl crate::composite::EffectHost for Effects {
         // `progressive-blur` at `mix <= 0`). When every step on a layer is an
         // identity, returning `None` avoids offscreen layer isolation, `EncodeE`,
         // effect shading, and `DecodeE` entirely with bit-identical pixels.
-        steps.retain(|step| !self.is_identity_step(step));
+        // Frame evaluation has resolved expressions and keyframes, but text
+        // buckets still need the base steps to apply per-character overrides.
+        if !pm_eval::text_anim::has_effect_channels(layer) {
+            steps.retain(|step| !self.is_identity_step(step));
+        }
         if steps.is_empty() {
             return Ok(Ok(None));
         }
