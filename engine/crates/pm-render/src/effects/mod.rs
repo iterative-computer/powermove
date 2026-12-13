@@ -344,7 +344,18 @@ fn parse_identity_clauses(
     }) {
         return None;
     }
-    let (_, main) = code.split_once("void main")?;
+    let (header, main) = code.split_once("void main")?;
+    let mut floats = std::collections::HashSet::new();
+    for declaration in header.split(';') {
+        let mut words = declaration.split_whitespace();
+        if words.next() == Some("uniform") && words.next() == Some("float") {
+            for name in declaration.split_once("float")?.1.split(',').map(str::trim) {
+                if is_ident(name) {
+                    floats.insert(name);
+                }
+            }
+        }
+    }
     // A named uniform used by the guard is active. If it occurs anywhere
     // else, conservatively decline to prove a guard through its fallback.
     let identifiers: std::collections::HashSet<_> = code
@@ -358,7 +369,11 @@ fn parse_identity_clauses(
         }
         let color = matches!(spec, ParamSpec::Color { .. });
         let name = param_uniform(spec.key(), index, color, |n| identifiers.contains(n));
-        bindings.entry(name).and_modify(|p| *p = None).or_insert(Some(spec.key()));
+        let numeric = matches!(spec, ParamSpec::Number { .. }) && floats.contains(name.as_str());
+        bindings
+            .entry(name)
+            .and_modify(|p| *p = None)
+            .or_insert(numeric.then_some(spec.key()));
     }
     let params = &bindings;
     let (signature, body) = main.split_once('{')?;
@@ -547,11 +562,26 @@ mod physical_tests {
     }
 
     #[test]
+    fn identity_requires_a_declared_float_and_number_parameter() {
+        let source = "uniform float u_amount; void main() {
+            if (u_amount > .25) { o = texture(u_tex,v_st); return; } o = vec4(0.); }";
+        for ty in ["int", "bool", "vec4"] {
+            let shader = source.replace("float", ty);
+            assert!(super::parse_identity_clauses(&shader, &[num("amount")]).is_none());
+        }
+        let toggle = pm_protocol::definitions::ParamSpec::Toggle {
+            key: "amount".into(),
+            default: false,
+        };
+        assert!(super::parse_identity_clauses(source, &[toggle]).is_none());
+    }
+
+    #[test]
     fn identity_requires_a_uniform_guard_and_an_untouched_sample() {
         use super::plan::{Binding, Param};
         let parse = |body: &str| {
             super::parse_identity_clauses(
-                &format!("void main() {{ {body} o = vec4(0.); }}"),
+                &format!("uniform float u_resolve; void main() {{ {body} o = vec4(0.); }}"),
                 &[num("resolve")],
             )
         };
@@ -586,7 +616,7 @@ mod physical_tests {
     #[test]
     fn identity_clauses_detected_for_dot_matrix_blur_and_progressive_blur() {
         let dm = super::parse_identity_clauses(
-            "void main() {\n\
+            "uniform float u_resolve; void main() {\n\
                vec4 crisp = texture(u_tex, v_st);\n\
                float res = clamp(u_resolve / 100.0, 0.0, 1.0);\n\
                if (res >= 0.999) { o = crisp; return; }\n\
@@ -602,7 +632,7 @@ mod physical_tests {
         assert!(!dm.holds(50.0));
 
         let blur = super::parse_identity_clauses(
-            "void main() {\n\
+            "uniform float u_p0; void main() {\n\
                float r = u_p0;\n\
                if (r < .25) { o = texture(u_tex, v_st); return; }\n\
                vec2 dir = u_pass == 0 ? vec2(1., 0.) : vec2(0., 1.);\n\
@@ -618,7 +648,7 @@ mod physical_tests {
         assert!(!blur.holds(4.0));
 
         let pb = super::parse_identity_clauses(
-            "void main() {\n\
+            "uniform float u_mix; void main() {\n\
                vec4 original = texture(u_tex, v_st);\n\
                float radius = 5.0;\n\
                if (radius < 0.001 || u_mix <= 0.0) { o = original; return; }\n\
