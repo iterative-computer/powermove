@@ -346,7 +346,7 @@ fn parse_identity_clauses(
     }
     let (header, main) = code.split_once("void main")?;
     let mut floats = std::collections::HashSet::new();
-    for declaration in header.split(';') {
+    for declaration in header.split([';', '}']) {
         let mut words = declaration.split_whitespace();
         if words.next() == Some("uniform") && words.next() == Some("float") {
             for name in declaration.split_once("float")?.1.split(',').map(str::trim) {
@@ -550,6 +550,24 @@ mod physical_tests {
             min: 0.,
             max: 100.,
             step: None,
+        }
+    }
+
+    #[test]
+    fn identity_rebinds_positional_guards_on_reinstall() {
+        let mut effects = super::Effects::new("test");
+        let mut set = super::builtin_definitions();
+        set.definitions.retain(|d| d.id.as_str() == "blur");
+        let def = &mut set.definitions[0];
+        def.params.push(num("second"));
+        let key = (def.kind, def.id.clone());
+        for expected in ["amount", "second"] {
+            effects.set_snapshot(&set).unwrap();
+            let Some(super::IdentityGuard::Comparison(c)) = &effects.entries[&key].identity else {
+                panic!("expected blur guard");
+            };
+            assert_eq!(c.param, expected);
+            set.definitions[0].params.swap(0, 1);
         }
     }
 
@@ -1100,25 +1118,7 @@ impl Effects {
                 continue;
             }
             if is_trusted_builtin_glsl(&glsl.source, glsl.body_line_offset) {
-                self.watchdog.forget(snapshot.kind, &snapshot.id);
-                self.entries.insert(
-                    key,
-                    Entry {
-                        key: source_key,
-                        status: Status::Ready,
-                        prepared: None,
-                        program: None,
-                        retry: None,
-                        physical: physical_idiom(&glsl.source),
-                        trusted_builtin: true,
-                        lazy_source: Some((glsl.source.clone(), glsl.body_line_offset)),
-                        identity: if snapshot.kind == DefinitionKind::Effect {
-                            parse_identity_clauses(&glsl.source, &snapshot.params)
-                        } else {
-                            None
-                        },
-                    },
-                );
+                // Install lazy entries in the second pass, alongside cache hits.
                 continue;
             }
             misses.push(i);
@@ -1164,9 +1164,14 @@ impl Effects {
             return None;
         };
         let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
-        if let Some(entry) = self.entries.get(&key)
+        if let Some(entry) = self.entries.get_mut(&key)
             && entry.key == source_key
         {
+            // The program is source-keyed, but positional bindings depend on
+            // the current parameter order and types.
+            if snapshot.kind == DefinitionKind::Effect {
+                entry.identity = parse_identity_clauses(&glsl.source, &snapshot.params);
+            }
             return definition_error(&snapshot.id, &entry.status);
         }
         if is_trusted_builtin_glsl(&glsl.source, glsl.body_line_offset) {
