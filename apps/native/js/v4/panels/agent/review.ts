@@ -30,6 +30,24 @@ export function reviewBridge(env: BuiltinEnv, model: AgentModel) {
       })
       .catch(report);
   });
+  // The Comments capture button uses exactly the same native region picker
+  // and attachment limits as the Agent composer. Never accept a file path.
+  const stopCapture = env.commands.register(
+    { id: "reviewCapture", title: "Capture Window for Agent" },
+    async ([project]) => {
+      if (!mounted || project !== host.identity.project) return;
+      const { snapshot: s, native } = model.inspect();
+      if (project !== s.projectId) return;
+      if (
+        s.attachments.length >= 6 ||
+        s.composerDisabled ||
+        (native.connection !== "connected" && s.runId === null)
+      ) {
+        throw Error("Check Agent availability and its attachment limit.");
+      }
+      await model.dispatch({ type: "pickRegion" });
+    },
+  );
   // The review preview may append reference text to an existing draft. This
   // path never submits, changes access or creates a thread.
   const unsubscribe = env.commands?.register(
@@ -69,6 +87,7 @@ export function reviewBridge(env: BuiltinEnv, model: AgentModel) {
   return () => {
     mounted = false;
     stopMentions();
+    stopCapture();
     unsubscribe?.();
   };
 }

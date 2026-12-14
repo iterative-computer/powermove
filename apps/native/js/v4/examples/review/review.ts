@@ -12,6 +12,7 @@ export type Note = {
   text: string;
   frame: number;
   layer?: string;
+  image?: string;
   resolved?: boolean;
   replies?: string[];
 };

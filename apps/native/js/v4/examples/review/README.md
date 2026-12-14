@@ -1,15 +1,17 @@
-# Comments preview
+# Powermove Aero local demo
 
-Open **Comments** in the native editor. The preview is local and works with any provider.
+Launch Film in the separate **Powermove Aero Preview** profile is connected to a local web review. The Aero panel has Comments, History, Sync and Share tabs. The **Main** toolbar item is a second entry point. Other compositions use private extension storage.
 
-- Click a timecode to move the playhead. **+ New** captures the current frame and selected layer, if any. The panel saves comments and replies in extension storage for the current project and composition.
-- Choose **@ Add to prompt**, type **@** in the draft or click the **@** icon. Choose an item to attach it and click its × to remove it. The **↗** button opens Agent and appends the selected references to the current draft without sending it.
-- With the Agent fork installed and Comments visible, a trailing **@** in Agent opens the same picker in Comments. Choosing a result there inserts its text directly into Agent.
-- Use the filter icon beside search to switch between open and resolved comments. Hover to see the current count.
-- The web comments in Launch Film are sample data. There is no network sync, remote delivery or merge.
+- **Comments** supports timecode jumps, frame comments, replies, search and resolution. Use **+** or type **@** to tag layers or comments. The arrow or Return appends text to an unsent Agent draft. Shift-Return starts a new line. The same picker works across providers while Aero is open.
+- **Capture Window** uses the existing native Agent picker. Click for the window or drag for a region. Draw on the frozen image, then clear, cancel or attach. The desktop image goes to Agent. Web captures include only the review viewport and attach to the comment. They are saved locally when posted.
+- **Sync** copies the saved Launch Film project and its original media into two local folders for a simulated iPad and iPhone. Pause or resume these copies in the app. The demo supports up to 32 MB for the project and its media. Use the web device selector to try title changes. A saved web version is marked as missing on Mac until downloaded. An offline edit stays separate. Review the iPad example and choose a title size before merging.
+- **History** compares, restores and branches title versions. **Edit branch** opens the private editor. Suggest changes, request revisions, send an update or merge. Only the submitted snapshot is reviewed. Native actions apply to the two sample text layers. Web changes wait for **Get latest** on Mac. Version history tracks headline text, vertical position, size and kicker text.
+- **Share** opens the review, access controls, link editor and extension previews. Invitations, access levels, installs and suggested agent edits are local demonstrations. The vote, countdown, frame download and comment changes work locally. The browser player animates the sample artwork. Use sample data only. There are no accounts, cloud sync or remote recipients.
 
-## Local development
+## Running locally
 
-On a separate profile, stage this directory's manifest, index.tsx and review.ts as the aero-review extension. Fork the built-in agent and copy panels/agent/mount.tsx and panels/agent/review.ts into that fork, changing the relative builtin import to powermove/builtin. Install both with the local publish_extensions tool. The built-in's regular draft and submit paths stay intact.
+The local launcher uses an isolated Launch Film profile with the sample composition, its artwork and the Agent fork. From the web directory, run `npm ci --ignore-scripts --workspaces=false` and `bun server.ts`. The server listens only on the Mac at http://127.0.0.1:47831/owner and http://127.0.0.1:47831/launch-film. Stop it to disconnect the web demo. State and posted captures stay under the preview profile’s review-demo folder. The server has no endpoint to operate the native editor.
 
-From the repository root, run the focused tests with `bun test ./apps/native/js/v4/{panels/agent,examples/review}/review.test.ts`.
+For this sample, copy the native helper from the web directory into the profile’s review-demo folder. Stage the manifest, index.tsx, connection.ts, aero.ts and review.ts as the aero-review extension. Fork the built-in agent and copy panels/agent/mount.tsx and panels/agent/review.ts into that fork, changing the relative builtin import to powermove/builtin. Install the two extensions with the local publish_extensions tool.
+
+Run `bun test ./apps/native/js/v4/{panels/agent,examples/review}/review.test.ts ./apps/native/js/v4/examples/review/{aero,web/project}.test.ts` from the repository root. For browser checks use a fresh test directory and port 47832 with `AERO_DEMO_PORT=47832 AERO_DEMO_DATA="$(mktemp -d)" bun server.ts` and run `node smoke.mjs` in the web folder. CHROMIUM can point to a local Chromium executable.
