@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <title>Launch Film · Aero revision preview</title>
+    <!--PREVIEW_STYLE-->
+  </head>
+  <body>
+    <img
+      id="agentLogo"
+      hidden
+      alt=""
+      src="data:image/svg+xml;base64,@@ICON@@"
+    />
+    <header>
+      <img
+        class="pmWordmark"
+        alt="Powermove"
+        src="data:image/svg+xml;base64,@@BRAND@@"
+      /><span class="spacer"></span>
+      <h1>Launch Film</h1>
+      <span id="version">v14</span
+      ><span class="divider" aria-hidden="true"></span>
+      <button
+        class="btn wide"
+        id="share"
+        aria-label="Share review"
+        title="Share review"
+      >
+        @@share@@<span>Share</span>
+      </button>
+      <button
+        class="btn"
+        id="commentsBtn"
+        aria-controls="notes"
+        aria-pressed="true"
+        title="Hide review"
+        aria-label="Hide review"
+      >
+        @@layers@@
+      </button>
+      <a
+        class="btn"
+        id="download"
+        href="#"
+        download="Launch-Film.mp4"
+        aria-label="Download film"
+        title="Download film"
+        >@@download@@</a
+      >
+    </header>
+    <main>
+      <section id="player" aria-label="Movie">
+        <div id="group">
+          <div id="screen">
+            <video
+              id="film"
+              preload="metadata"
+              playsinline
+              src="data:video/mp4;base64,@@VIDEO@@"
+              aria-label="Launch Film, version 14"
+            ></video>
+            <div id="reflection"></div>
+            <canvas id="ink" width="1440" height="810"></canvas>
+            <div id="pencilBar" hidden>
+              <button id="undoPen">Undo</button
+              ><button id="clearPen">Clear</button
+              ><button id="cancelPen">Cancel</button
+              ><button id="finishPen">Done</button>
+            </div>
+          </div>
+
+          <div id="draftState" hidden>
+            <div class="revisionBar">
+              <button
+                type="button"
+                id="previewText"
+                title="Play this revision"
+              ></button>
+              <div id="mode">
+                <button type="button" id="compare">Original</button
+                ><button type="button" id="after">Preview</button>
+              </div>
+              <button type="button" id="viewInk" hidden>Annotation</button
+              ><button type="button" id="viewRef" hidden>Reference</button
+              ><button type="button" id="cancel">Close</button>
+              <button id="resume" hidden>Resume draft</button>
+            </div>
+            <div id="summary" hidden></div>
+          </div>
+          <form id="composer">
+            <input
+              id="referenceFile"
+              type="file"
+              hidden
+              accept="image/jpeg,image/png,image/webp"
+            />
+            <div id="extras"></div>
+            <div id="suggestions" hidden></div>
+            <div class="tools">
+              <button
+                type="button"
+                id="examples"
+                title="Add a reference or try an example"
+                aria-label="Add"
+                aria-expanded="false"
+                aria-controls="suggestions"
+              >
+                @@plus@@</button
+              ><button
+                type="button"
+                id="annotate"
+                title="Annotate this frame"
+                aria-label="Annotate this frame"
+                aria-pressed="false"
+              >
+                @@pen@@</button
+              ><span id="agentTime"></span>
+            </div>
+            <textarea
+              id="draft"
+              rows="1"
+              aria-label="Describe a revision to your agent"
+              placeholder="Ask Powermove for a change at 0:06…"
+              maxlength="320"
+            ></textarea>
+            <button
+              class="send"
+              id="send"
+              title="Preview revision"
+              aria-label="Preview revision"
+              disabled
+            >
+              @@send@@
+            </button>
+          </form>
+        </div>
+      </section>
+      <aside id="notes" aria-label="Review">
+        <div class="panelTitle">
+          <h2>Review</h2>
+          <span id="count">2</span><span class="spacer"></span
+          ><button id="addPlain" type="button" title="Comment at playhead (C)">
+            @@plus@@ Comment</button
+          ><label class="filter"
+            ><select id="filter" aria-label="Filter review">
+              <option value="open">Open</option>
+              <option value="resolved">Resolved</option>
+              <option value="denied">Denied</option>
+              <option value="all">All</option>
+              <option value="comments">Comments</option>
+              <option value="revisions">Revisions</option></select
+            >@@chevron@@</label
+          >
+        </div>
+        <form id="plainForm" hidden>
+          <div class="plainTop">
+            <strong>New comment</strong><time id="plainAt"></time
+            ><span class="spacer"></span
+            ><button id="closePlain" type="button" aria-label="Cancel comment">
+              @@x@@
+            </button>
+          </div>
+          <div class="plainRow">
+            <textarea
+              id="plainText"
+              aria-label="Add a comment at this frame"
+              rows="1"
+              maxlength="1500"
+              placeholder="Leave a comment…"
+            ></textarea
+            ><button
+              id="plainPost"
+              aria-label="Post comment"
+              title="Post comment"
+              disabled
+            >
+              @@send@@
+            </button>
+          </div>
+        </form>
+        <div id="thread" aria-live="polite"></div>
+        <div id="keys" aria-label="Keyboard shortcuts">
+          <span><kbd>↑</kbd><kbd>↓</kbd> Browse</span
+          ><span><kbd>D</kbd> Deny</span><span><kbd>R</kbd> Resolve</span>
+        </div>
+        <section id="session" aria-label="Revision draft" hidden>
+          <div class="draftHead">
+            <strong>Revision draft</strong><span>@@lock@@ Only you</span
+            ><button
+              id="hideChat"
+              title="Back to revisions"
+              aria-label="Back to revisions"
+            >
+              @@layers@@
+            </button>
+          </div>
+          <div
+            id="messages"
+            role="log"
+            aria-label="Draft conversation"
+            aria-live="polite"
+          ></div>
+          <div id="chatEnd">
+            <div id="chatDock"></div>
+            <div class="stageActions">
+              <button id="discard">Discard</button><span class="spacer"></span
+              ><button id="undoStep" title="Undo last change">
+                @@back@@ Undo</button
+              ><button type="button" id="post" hidden>Suggest revision</button>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </main>
+    <footer>
+      <button class="btn" id="play" title="Play" aria-label="Play">
+        @@play@@
+      </button>
+      <div class="clock"><b id="now">0:06</b><span>/ 0:15</span></div>
+      <div class="bar">
+        <div class="track"><div id="elapsed"></div></div>
+        <input
+          id="scrub"
+          title="Seek"
+          type="range"
+          aria-label="Seek in film"
+          min="0"
+          max="450"
+          step="1"
+          value="180"
+        />
+        <div id="markers"></div>
+      </div>
+      <button class="btn" id="sound" title="Mute" aria-label="Mute">
+        @@speaker@@
+      </button>
+      <button
+        class="btn"
+        id="full"
+        title="Full screen"
+        aria-label="Full screen"
+      >
+        @@expand@@
+      </button>
+    </footer>
+    <dialog id="reviewPop" aria-labelledby="popTitle">
+      <div class="popHead">
+        <span id="popNum"></span><span class="headLine"></span>
+        <h2 id="popTitle"></h2>
+        <span class="spacer"></span
+        ><button
+          id="popPrev"
+          title="Previous revision"
+          aria-label="Previous revision"
+        >
+          @@chevron@@</button
+        ><button id="popNext" title="Next revision" aria-label="Next revision">
+          @@chevron@@</button
+        ><button id="popClose" autofocus title="Close" aria-label="Close">
+          @@x@@
+        </button>
+      </div>
+      <div class="popBody">
+        <div class="popLeft">
+          <div class="clipBox">
+            <video id="clipAudio" hidden playsinline preload="auto"></video
+            ><canvas
+              id="clipView"
+              width="1440"
+              height="810"
+              aria-label="Revision playback"
+            ></canvas>
+            <div class="clipModes">
+              <button id="popBase" aria-pressed="false">Original</button
+              ><button id="popNew" aria-pressed="true">Revised</button>
+            </div>
+          </div>
+          <div class="popControls">
+            <button id="clipPlay" title="Pause" aria-label="Pause">
+              @@pause@@</button
+            ><span id="clipTime"></span
+            ><input
+              id="clipScrub"
+              type="range"
+              min="0"
+              max="450"
+              step="1"
+              aria-label="Seek within the revision"
+            /><span id="clipEnd"></span
+            ><button
+              id="clipRepeat"
+              title="Loop selection"
+              aria-label="Loop selection"
+              aria-pressed="true"
+            >
+              @@repeat@@</button
+            ><button id="clipSound" aria-label="Mute">@@speaker@@</button>
+          </div>
+        </div>
+        <div class="popRight">
+          <div id="popScroll">
+            <div id="popRequest"></div>
+            <div id="popChanges"></div>
+            <h3 id="popCount">Comments</h3>
+            <div id="popReplies" aria-live="polite"></div>
+          </div>
+          <form id="popForm">
+            <textarea
+              id="popText"
+              rows="1"
+              placeholder="Add a comment…"
+              maxlength="1500"
+              aria-label="Add a revision comment"
+            ></textarea
+            ><button
+              id="popSend"
+              title="Post comment"
+              aria-label="Post comment"
+              disabled
+            >
+              @@send@@
+            </button>
+          </form>
+          <div id="popButtons">
+            <button id="popDeny">@@x@@ Deny</button
+            ><button id="popResolve">@@check@@ Resolve</button
+            ><button id="popReopen" hidden>@@back@@ Reopen</button>
+          </div>
+        </div>
+      </div>
+      <div id="popToast" role="status" hidden>
+        <span id="popMsg"></span><button id="popUndo">Undo</button>
+      </div>
+    </dialog>
+    <dialog id="sharing">
+      <div class="row">
+        <h2>Share review</h2>
+        <span class="spacer"></span
+        ><button id="close" class="btn" aria-label="Close">@@x@@</button>
+      </div>
+      <p>
+        Save the film, suggested revisions, decisions and comments in one review
+        file. Send the file to share this version. Changes stay in each copy.
+      </p>
+      <button class="btn" id="save">Save review copy</button>
+    </dialog>
+    <dialog id="refDialog">
+      <img id="refImage" alt="Reference" /><button class="btn" id="closeRef">
+        Close
+      </button>
+    </dialog>
+    <div id="toast" role="status"></div>
+    <script id="data" type="application/json">
+      {}
+    </script>
+    <!--PREVIEW_SCRIPT-->
+  </body>
+</html>

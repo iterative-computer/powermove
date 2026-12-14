@@ -8,6 +8,17 @@ Launch Film in the separate **Powermove Aero Studio** profile is connected to a 
 - **History** compares, restores and branches title versions. Select a version by name for these actions. Switch between Side by Side, Swipe and Difference in the viewer. The right panel shows changes and the timeline highlights affected clips. Open a private branch from **Main** and edit it in the regular editor. Choose **Submit branch…** to check the changes and include frame comments. Submitted branches appear at the top of **History**. Private comments go with the submitted version. The owner can comment, request changes or merge. Only the submitted snapshot is reviewed. Native actions apply to the two sample text layers. Web changes wait for **Get latest** on Mac. Version history tracks the title, its vertical position and size, and the text above it.
 - **Share** opens the review, access controls, and the link editor. Browse the Store grid or preview Beat Markers and Liquid Chrome. Use **Yours** for private extension sharing and **Shared** to see shared items. Invitations, access levels, installs and suggested agent edits are local demonstrations. The vote, countdown, frame download and comment changes work locally. The browser player animates the sample artwork. Use sample data only. There are no accounts, cloud sync or remote recipients.
 
+## Revision preview
+
+Choose **Revision preview** on the local owner page or visit [Launch Film revisions](http://127.0.0.1:47833/launch-film/revisions). **View link** still opens the Mac-connected review at `/launch-film`.
+
+- Select a revision to loop the affected section, compare the original with the proposed change, reply, deny or resolve. In the open list, use ↑ and ↓ to browse, R to resolve and D to deny.
+- Use **+ Comment** or press C to leave a timestamped note without suggesting a change.
+- Try “Make the title blue” and then “A little bigger”. The local demo interprets a limited set of edits to the sample film. It does not contact an agent or edit a PMV file.
+- **Suggest revision** posts the resulting changes to this page. **Share → Save review copy** downloads a standalone HTML file with the sample film, posted revisions, attachments, comments and decisions. Unsubmitted prompts stay out of the copy. Save before closing or reloading. Changes made in one copy do not sync to another copy or to the Mac.
+
+Run `node revisions/smoke.mjs` against the test server on port 47832 for the revision and offline-copy checks. Restart the server after editing the preview sources.
+
 ## Running locally
 
 Build the native app from this branch for its toolbar popover, viewer, Recents and Store integrations. The local launcher uses an isolated Launch Film profile with the sample composition, its artwork and the Agent fork. From the web directory, run `npm ci --ignore-scripts --workspaces=false` and `bun server.ts`. The server listens only on the Mac at http://127.0.0.1:47833/owner and http://127.0.0.1:47833/launch-film. Stop it to disconnect the web demo. State and posted captures stay under the preview profile’s review-demo folder. The server has no endpoint to operate the native editor.

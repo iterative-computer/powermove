@@ -882,33 +882,37 @@ function render() {
       default:
         side = notes();
     }
+  const section = ["edit", "compare", "version"].includes(mode)
+    ? "history"
+    : mode === "customize"
+      ? "share"
+      : mode === "bundle"
+        ? "extensions"
+        : mode;
+  const focusTabs = app.querySelector('[role="tab"]:focus') !== null;
   const nav = owner
-    ? "<nav>" +
+    ? '<nav role="tablist" aria-label="Project sections">' +
       ["Comments", "History", "Sync", "Share", "Extensions"]
-        .map((v) =>
-          btn(
-            v,
-            v === "Sync" ? "devices" : v.toLowerCase(),
-            mode === (v === "Sync" ? "devices" : v.toLowerCase()) ||
-              (v === "Share" && mode === "customize") ||
-              (v === "Extensions" && mode === "bundle") ||
-              (v === "History" && ["edit", "compare", "version"].includes(mode))
-              ? "active"
-              : "",
-          ),
-        )
+        .map((name) => {
+          const target = name === "Sync" ? "devices" : name.toLowerCase();
+          const selected = section === target;
+          return `<button id="tab-${target}" role="tab" aria-selected="${selected}" aria-controls="aero-view aero-sidebar" tabindex="${selected ? 0 : -1}" data-act="${target}">${name}</button>`;
+        })
         .join("") +
       "</nav>"
+    : "";
+  const panel = owner
+    ? ` role="tabpanel" aria-labelledby="tab-${esc(section)}"`
     : "";
   const reviewPage = publicReview();
   app.classList.toggle("public-review", reviewPage);
   app.classList.toggle("hide-comments", reviewPage && !commentsVisible);
   const reviewHeader = () =>
-    "<header><h1>" +
+    '<header><img src="/wordmark.svg" class="review-wordmark" alt="Powermove"><div class="grow"></div><h1>' +
     esc(page.heading) +
     "</h1><code>v" +
     esc(state.history[0].id) +
-    '</code><div class="grow"></div>' +
+    "</code>" +
     (canSuggest() ? btn("Make edits", "branch:") : "") +
     btn("Copy link", "copy") +
     icon(
@@ -923,23 +927,35 @@ function render() {
     : '<header><svg class="logo" viewBox="0 0 24 24" fill="#ff621e"><path d="M2 5h8v14H2zM12 5h10l-5 7 5 7H12z"/></svg><strong class="hide-small">Powermove</strong><h1 class="grow name">Launch Film</h1>' +
       sub("Local demo") +
       (owner
-        ? '<a class="btn" href="/launch-film" target="_blank">View link</a>'
+        ? '<a class="btn" href="/launch-film/revisions" target="_blank" rel="noopener">Revision preview</a>' +
+          '<a class="btn" href="/launch-film" target="_blank">View link</a>'
         : !isTool && canSuggest()
           ? btn("Make edits", "branch:")
           : "");
-  const credit = "<small>Made in Powermove</small>";
   app.innerHTML =
     header +
     '</header><div class="workspace"><section class="stage">' +
     nav +
-    '<div class="viewer">' +
+    '<div class="viewer" id="aero-view"' +
+    panel +
+    ">" +
     stage +
     "</div>" +
-    (reviewPage ? "" : credit) +
-    "</section><aside>" +
+    '</section><aside id="aero-sidebar"' +
+    panel +
+    ">" +
     side +
-    (reviewPage ? credit : "") +
     "</aside></div>";
+  const activeTab = app.querySelector<HTMLElement>(
+    '[role="tab"][aria-selected="true"]',
+  );
+  if (activeTab) {
+    if (focusTabs) activeTab.focus({ preventScroll: true });
+    const bar = activeTab.parentElement!;
+    if (bar.scrollWidth > bar.clientWidth)
+      bar.scrollLeft =
+        activeTab.offsetLeft - (bar.clientWidth - activeTab.offsetWidth) / 2;
+  }
   if ($(".scroll")) $(".scroll").scrollTop = oldScroll;
   setFrame(frame);
 }
@@ -1362,6 +1378,24 @@ app.onchange = (e) => {
     });
 };
 app.onkeydown = (e) => {
+  if ((e.target as HTMLElement).matches('[role="tab"]')) {
+    const tabs = Array.from(
+      app.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    );
+    const i = tabs.indexOf(e.target as HTMLButtonElement);
+    const n = tabs.length;
+    const next = new Map([
+      ["Home", 0],
+      ["End", n - 1],
+      ["ArrowLeft", (i + n - 1) % n],
+      ["ArrowRight", (i + 1) % n],
+    ]).get(e.key);
+    if (next !== undefined) {
+      e.preventDefault();
+      tabs[next]?.click();
+    }
+    return;
+  }
   if (
     (e.target as HTMLElement).id === "branch-comment" &&
     e.key === "Enter" &&

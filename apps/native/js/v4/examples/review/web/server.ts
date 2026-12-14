@@ -1,6 +1,7 @@
 // A single-project, local preview. Never accepts a filesystem path, shell
 // command or Powermove operation from the browser.
 import { checkAttachments, type FileUpload } from "../review";
+import { revisionPreview, wordmark } from "./revision-preview";
 import { mirrorProject } from "./project";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -106,6 +107,8 @@ Bun.serve({
     )
       return new Response(null, { status: 403 });
     if (req.method === "GET") {
+      if (path === "/launch-film/revisions") return revisionPreview();
+      if (path === "/wordmark.svg") return asset(wordmark, "image/svg+xml");
       if (path === "/state") return answer(state);
       if (path === "/app.js")
         return new Response(bundle.outputs[0], {
