@@ -6,7 +6,10 @@
  */
 import { Component, createContext, type ComponentChildren } from "preact";
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { citationLabel, quoteSelection, type Citation } from "./citations";
+import { ReferenceTag, References, useCompletions } from "./completions";
+import { reviewBridge, type ReviewOptions } from "./review";
+import type { BuiltinEnv } from "../../src/builtin";
+import { citationLabel, quoteSelection, isCitation, type Citation } from "./citations";
 import * as UI from "../../src/components";
 import { json, type Json, type SurfaceEvent } from "../../src/protocol";
 import type {
@@ -34,7 +37,6 @@ import {
   presentError,
   SIGN_IN_TITLE,
   providerName,
-  slashCopy,
   str,
   suggestions,
   threadName,
@@ -533,7 +535,11 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
       label="Quoted context"
       style={{ ...row, flexWrap: "wrap", gap: t("metrics.gap") }}
     >
-      {quotes.map((q, i) => (
+      {quotes.map((q, i) => q.review ? (
+        <ReferenceTag key={q.messageId} quote={q} remove={() => send({
+          type:"citations",citations:quotes.filter((_,index)=>index!==i)
+        })} />
+      ) : (
         <div
           key={i}
           role="group"
@@ -1849,6 +1855,7 @@ function UserMessageView({
             }}
           >
             {citations.map((value, i) => {
+              if (isCitation(value) && value.review) return <ReferenceTag key={i} quote={value} />;
               const q = obj(value);
               return (
                 <div
@@ -3961,7 +3968,7 @@ function Composer({
     : working
       ? "Add direction…"
       : "Ask, edit, build anything.";
-  const hasDraft = s.draft.text.trim().length > 0 || s.attachments.length > 0;
+  const hasDraft = s.draft.text.trim().length > 0 || s.attachments.length > 0 || !!s.draft.citations?.length;
   // The composer's one surface: lifted off the panel; in the popover, whose
   // ground is the floating surface, a step more. Drops add only the
   // selected-fill wash. The draft is written on it (the field takes the
@@ -4250,10 +4257,7 @@ function Composer({
       : working
         ? "Send direction"
         : "Send";
-  // The shortcuts menu hangs from the composer, once per draft that asks
-  // for it (the window's searchable menu); closing it unchosen leaves the
-  // draft as typed.
-  const composerNode = useRef<number | null>(null);
+  const completions = useCompletions(s,n,send);
   const edit = (event: SurfaceEvent) => {
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
@@ -4268,28 +4272,6 @@ function Composer({
     });
   };
   const focused = useRef(false);
-  const opened = useRef<string | null>(null);
-  const slashDraft =
-    s.slash.visible && s.slash.choices.length ? s.draft.text : null;
-  useLayoutEffect(() => {
-    if (slashDraft === null) {
-      opened.current = null;
-      return;
-    }
-    if (!menu || opened.current === slashDraft || composerNode.current === null)
-      return;
-    opened.current = slashDraft;
-    void menu({
-      anchor: composerNode.current,
-      placeholder: "Search commands",
-      options: s.slash.choices.map((c) => {
-        const copy = n.slashCopy[c.id] ?? slashCopy(c.id, c.value, s);
-        return { label: `${copy.label} — ${copy.description}`, value: c.id };
-      }),
-    }).then((id) => {
-      if (typeof id === "string") send({ type: "chooseSlash", id });
-    });
-  }, [slashDraft]);
   // The "+" menu: what can go with the draft (files or a screen region).
   const full = s.attachments.length >= 6;
   const canAttach = !disabled;
@@ -4475,6 +4457,7 @@ function Composer({
         disabled={fieldDisabled}
         metadata={{
           placeholder,
+          ...completions.metadata,
           submitOnReturn: true,
           ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
           ...(optimistic === undefined ? {} : { composerSending: optimistic }),
@@ -4485,7 +4468,7 @@ function Composer({
         tabIndex={0}
         onInput={(event) => {
           edit(event);
-          composerNode.current = Number(event.currentTarget);
+          completions.onEdit();
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });
@@ -4494,6 +4477,7 @@ function Composer({
         onChange={edit}
         onKeyDown={(event) => {
           event.stopPropagation();
+          if (completions.keyboard(event)) return;
           const action = composerKey(event, s.draft.sent);
           if (event.key === "Enter" && !event.shiftKey && !event.composing) {
             if (!event.repeat && !disabled) submit(action);
@@ -4735,7 +4719,7 @@ function Composer({
       </div>
     </div>
   );
-  return composer;
+  return <>{completions.list}{composer}</>;
 }
 
 // ── The panel ────────────────────────────────────────────────────────────
@@ -4815,7 +4799,7 @@ export function AgentView({
     const authored = action.type === "submit" ? action.text
       : action.type === "key" ? action.key.value : undefined;
     const text = typeof authored === "string" ? authored : published.draft.text;
-    if (!text.trim() && published.attachments.length === 0) return;
+    if (!text.trim() && published.attachments.length === 0 && !published.draft.citations?.length) return;
     pending.current = true;
     requestedStop.current = null;
     setStopPending(false);
@@ -5228,14 +5212,18 @@ export function AgentView({
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */
 export function AgentPanel({
+  env,
   model,
   onError,
   menu,
 }: {
+  env?: BuiltinEnv;
   model: AgentModel;
   onError: (error: unknown) => void;
   menu?: Menu;
 }) {
+  const [references,setReferences] = useState<ReviewOptions>();
+  useLayoutEffect(()=>env ? reviewBridge(env,model,setReferences) : undefined,[env,model]);
   const [publication, setPublication] = useState(() => model.inspect());
   useLayoutEffect(() => {
     const update = () => {
@@ -5250,7 +5238,7 @@ export function AgentPanel({
     return stop;
   }, [model, onError]);
   return (
-    <AgentView
+    <References.Provider value={references}><AgentView
       publication={publication}
       menu={menu}
       send={(action) => {
@@ -5258,7 +5246,7 @@ export function AgentPanel({
         void dispatch.catch(onError);
         return dispatch;
       }}
-    />
+    /></References.Provider>
   );
 }
 const namedKeys: Record<string, string> = {

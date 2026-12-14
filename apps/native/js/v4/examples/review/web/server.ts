@@ -22,6 +22,19 @@ function persist(next: Demo) {
   renameSync(db + ".tmp", db);
   state = next;
 }
+// Refresh only the unchanged sample thread in existing preview profiles.
+const sampleNote = state.notes.find(
+  (n) =>
+    n.id === "kicker" &&
+    n.text === "Hold the kicker 6 frames longer before Headline fades in.",
+);
+if (sampleNote) {
+  const updated = initial().notes.find((n) => n.id === sampleNote.id);
+  if (updated) {
+    sampleNote.text = updated.text;
+    persist({ ...state, revision: state.revision + 1 });
+  }
+}
 // Preserve messages from the first demo as comments on their submitted branches.
 for (const b of state.branches) {
   if ("message" in b) {
@@ -154,7 +167,7 @@ Bun.serve({
           const { revision, action, files } = (await req.json()) as {
             revision: number;
             action: Action;
-            files?: FileUpload[];
+            files?: (FileUpload & { commentId?: string })[];
           };
           if (revision !== state.revision)
             return answer(
@@ -165,10 +178,22 @@ Bun.serve({
               409,
             );
           const next = update(state, action);
-          if (action.type === "comment" && files?.length) {
+          if (
+            (action.type === "comment" || action.type === "suggest") &&
+            files?.length
+          ) {
             if (!Array.isArray(files) || files.length > 6)
               throw Error("Invalid attachments.");
-            const parts = files.map(({ name, data }) => {
+            const parts = files.map(({ name, data, commentId }) => {
+              const noteId =
+                action.type === "comment" ? action.note.id : commentId;
+              if (
+                action.type === "suggest" &&
+                !action.comments?.some((n) => n.id === noteId)
+              )
+                throw Error("Invalid branch attachment.");
+              const note = next.notes.find((n) => n.id === noteId);
+              if (!note) throw Error("Missing comment.");
               if (
                 typeof name !== "string" ||
                 !name.trim() ||
@@ -183,18 +208,19 @@ Bun.serve({
                 throw Error("Invalid attachment.");
               return {
                 id: crypto.randomUUID(),
+                note,
                 name,
                 bytes,
                 size: bytes.length,
               };
             });
             checkAttachments(parts);
-            next.notes[0].files = parts.map(({ id, name, bytes }) => {
+            parts.forEach(({ id, name, bytes, note }) => {
               writeFileSync(join(root, id + ".bin"), bytes, {
                 mode: 0o600,
                 flag: "wx",
               });
-              return { id, name };
+              (note.files ??= []).push({ id, name });
             });
           }
           persist(next);

@@ -1,6 +1,6 @@
 """Read or update only the two title layers in the isolated Launch Film preview."""
 from pathlib import Path
-import json, subprocess, sys
+import json, re, subprocess, sys
 
 profile = Path.home() / "Library/Application Support/Powermove Aero Studio"
 app = str(profile / "Editor/Powermove.app/Contents/MacOS/Powermove")
@@ -33,7 +33,8 @@ def call(name, **args):
 def run():
     job = json.load(sys.stdin)
     comp = job["composition"]
-    if comp not in ("Camhnuvy", "sky-title"):
+    private = re.fullmatch(r"aero-private-[A-Za-z0-9_-]{1,80}", comp)
+    if comp not in ("Camhnuvy", "sky-title") and not private:
         raise ValueError("Open the Launch Film sample.")
     rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
                            clientInfo=dict(name="aero-preview", version="1")))
@@ -44,6 +45,16 @@ def run():
     try:
         if call("list_projects")["currentProjectId"] != "Pbgbvovy":
             raise ValueError("Open the Launch Film demo.")
+        if private and job.get("createBranch"):
+            existing = call("get_project_state")["compositions"]
+            if any(c["id"] == comp for c in existing):
+                # Returning to a draft must preserve edits made in the regular editor.
+                job.pop("apply", None)
+            else:
+                call("apply_commands", compositionId="Camhnuvy", atomic=True,
+                     label="Create private branch",
+                     commands=[dict(type="duplicate_composition", target="Camhnuvy", id=comp),
+                               dict(type="rename_composition", target=comp, name=job["createBranch"][:55])])
         state = call("get_project_state", compositionId=comp)
         layers = {l["name"]: l for l in state["layers"]}
         title, kicker = layers["Headline"], layers["Kicker"]

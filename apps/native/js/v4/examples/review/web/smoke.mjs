@@ -34,6 +34,14 @@ try {
     await page.goto(origin + "/launch-film");
     await page.waitForSelector("#draft");
     await snap("web");
+    await click("toggle-comments");
+    assert.equal(await page.locator("aside").isVisible(), false);
+    await click("toggle-comments");
+    await page.waitForSelector("#draft");
+    await click("tag:snare");
+    assert.match(await page.locator(".prompt-ref").innerText(), /orb land/);
+    await page.locator(".prompt-ref").click();
+    assert.equal(await page.locator(".prompt-ref").count(), 0);
     await click("capture");
     await page.waitForSelector("#capture canvas");
     const drag = async (x, y, x2, y2) => {
@@ -63,7 +71,7 @@ try {
     assert.equal(await page.locator("#capture").count(), 0);
     assert.equal(
       await page.locator("#draft").getAttribute("placeholder"),
-      "leave a comment",
+      "Leave a comment",
     );
     await fill("draft", "Keep the beat");
     const [chooser] = await Promise.all([
@@ -87,8 +95,8 @@ try {
     );
     assert.equal(await download.text(), "beat.txt");
     assert.match(download.headers()["content-disposition"], /^attachment/);
-    await fill("draft", "@He");
-    await click("tag:Headline");
+    await fill("draft", "@Ti");
+    await click("tag:Title");
     await fill("draft", "move this higher");
     await click("assist");
     await page.waitForSelector("#branch-comment");
@@ -138,12 +146,27 @@ try {
     await click("bundle");
     await click("both");
     await page.goto(origin + "/x/beat-markers");
+    await page.waitForSelector(".beat-panel");
+    await snap("beat");
+    assert.equal(await page.locator(".film").count(), 0);
     await click("markers");
     await page.waitForSelector("#beats small");
     await page.goto(origin + "/x/liquid-chrome");
+    await page.waitForSelector(".chrome b");
+    await snap("chrome");
     await fill("effectText", "Motion");
     assert.equal(await page.locator(".chrome b").innerText(), "Motion");
     await page.setViewportSize({ width: 390, height: 844 });
+    for (const path of ["liquid-chrome", "beat-markers"]) {
+      await page.goto(origin + "/x/" + path);
+      await page.waitForSelector(".ext-body");
+      assert(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+      await snap(path + "-mobile");
+    }
     await page.goto(origin + "/launch-film");
     await page.waitForSelector("#draft");
     await snap("mobile");

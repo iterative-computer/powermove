@@ -136,6 +136,10 @@ pub enum Page {
     Shared,
 }
 impl Page {
+    fn is_store(self) -> bool {
+        matches!(self, Self::Extensions | Self::MadeByYou | Self::Shared)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Extensions => "Store",
@@ -2172,10 +2176,9 @@ impl StoreWindow {
         items
     }
 
-    fn extensions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn catalog_controls(&self, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let known = self.known_listings();
-        let items = self.display_listings();
         let counts = kind_counts(&known);
         let chip = |filter: Option<usize>, label: &str| {
             let id = filter.map_or_else(
@@ -2212,24 +2215,27 @@ impl StoreWindow {
                 .size_full(),
             )
             .on_click(cx.listener(|v, _, window, cx| v.open_sort_menu(window, cx)));
-        let mut body = div().flex().flex_col().gap(px(t.space.lg)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(t.space.xs))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .flex_1()
-                        .gap(px(t.space.xs))
-                        .child(chip(None, "All"))
-                        .children(counts.into_iter().enumerate().filter_map(|(i, count)| {
-                            (count > 0).then(|| chip(Some(i), KINDS[i].1))
-                        })),
-                )
-                .child(sort),
-        );
+        div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_1()
+                    .gap(px(t.space.xs))
+                    .child(chip(None, "All"))
+                    .children(counts.into_iter().enumerate().filter_map(|(i, count)| {
+                        (count > 0).then(|| chip(Some(i), KINDS[i].1))
+                    })),
+            )
+            .child(sort)
+    }
+    fn extensions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let items = self.display_listings();
+        let mut body = div().flex().flex_col().gap(px(t.space.lg));
         let width = self.gallery_width(window);
         body = body.child(div().flex().flex_wrap().gap(px(t.space.xl))
             .children(items.iter().map(|listing| self.catalog_row(listing, width, window, cx))));
@@ -2368,8 +2374,38 @@ impl StoreWindow {
         self.tokens.metrics.control * 5.
     }
 
+    // Read-only preview of the published panel's connected import form.
+    // Never run third-party extension code while browsing the catalog.
+    fn figma_panel_preview(&self, width: f32) -> Div {
+        let t = &self.tokens;
+        let scale = (width / 272.).min(1.18);
+        let well = || div().flex().items_center().justify_center().h(px(24. * scale))
+            .rounded(px(5. * scale));
+        let segment = |text: &'static str, selected| {
+            div().flex().flex_1().items_center().justify_center().h_full()
+                .rounded(px(3. * scale))
+                .when(selected, |d| d.bg(rgb(0x454340)).text_color(rgb(0xffffff)))
+                .child(text)
+        };
+        div().flex_none().flex().items_center().justify_center()
+            .w(px(width)).h(px(width * 9. / 16.)).corner(t, t.radius.lg).overflow_hidden()
+            .bg(linear_gradient(135., linear_color_stop(rgb(0x312936), 0.),
+                linear_color_stop(rgb(0x1a3440), 1.)))
+            .child(div().flex().flex_col().w(px(224. * scale)).p(px(9. * scale))
+                .gap(px(6. * scale)).rounded(px(14. * scale)).bg(rgb(0x201e1e))
+                .text_size(px(11. * scale)).text_color(rgb(0xbcbaba))
+                .child(well().bg(rgb(0x141313)).justify_start().px(px(8. * scale))
+                    .child("Paste a Figma frame link"))
+                .child(well().p(px(2. * scale)).bg(rgb(0x141313))
+                    .child(segment("Editable layers", true)).child(segment("Single image", false)))
+                .child(well().bg(rgb(t.colors.accent)).text_color(rgb(0xffffff)).child("Import")))
+    }
+
     fn listing_tile(&self, listing: &Listing, icon: Option<Arc<Image>>, width: f32) -> Div {
         let t = &self.tokens;
+        if listing.handle == "zellzoi" && listing.slug == "figma-import" {
+            return self.figma_panel_preview(width);
+        }
         if let Some(icon) = icon {
             return self.preview_tile(&listing.repo_id, Some(icon), width);
         }
@@ -2440,7 +2476,7 @@ impl StoreWindow {
             .when(
                 action == DetailAction::Install && self.busy.is_none(),
                 |d| {
-                    d.group_hover_style(id.clone(), |style| {
+                    d.hover_style(|style| {
                         style.bg(rgb(c.accent)).text_color(rgb(c.selected_text))
                     })
                 },
@@ -2476,7 +2512,7 @@ impl StoreWindow {
         let icon = self.icon_for_url(listing.icon_url.as_deref());
         let tile = self.listing_tile(listing, icon, width);
         let category = kind_label(&listing.category);
-        div().id(id.clone()).group(id.clone())
+        div().id(id.clone())
             .flex().flex_col().flex_none().w(px(width)).gap(px(t.space.md))
             .child(tile.hover_style(|d| d.opacity(0.88)))
             .child(div().flex().items_center().gap(px(t.space.md))
@@ -2490,7 +2526,6 @@ impl StoreWindow {
                             .child(pm_shell::symbol::symbol("checkmark.seal.fill",
                                 t.metrics.symbol_inline, Weight::Semibold, c.verified, window))))))
                 .child(action))
-            .when(!listing.tagline.is_empty(), |d| d.tooltip(kit::tooltip(t, &listing.tagline)))
         .role(Role::Button)
         .aria_label(listing.name.clone())
         .cursor_pointer()
@@ -2567,6 +2602,22 @@ impl StoreWindow {
             )
     }
 
+    fn store_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let inset = t.space.hair * 2.;
+        let tab = |page: Page, id: &'static str, name: &'static str| {
+            self.kit().button(id, name, Button::Quiet, None, None)
+                .debug_selector(move || id.into())
+                .corner(t, t.radius.nested(t.radius.lg, inset))
+                .when(self.page == page, |d| d.bg(rgb(t.colors.fill_strong)).text_color(rgb(t.colors.text)))
+                .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
+        };
+        div().flex().items_center().p(px(inset)).corner(t, t.radius.lg)
+            .bg(rgb(t.colors.fill))
+            .child(tab(Page::Extensions, "store-community", "Community"))
+            .child(tab(Page::MadeByYou, "store-made-by-you", "Yours"))
+            .child(tab(Page::Shared, "store-shared", "Shared"))
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let c = &t.colors;
@@ -2586,7 +2637,7 @@ impl StoreWindow {
                     symbol,
                     label.to_owned(),
                     count.filter(|_| !badge),
-                    self.page == page,
+                    self.page == page || (page == Page::Extensions && self.page.is_store()),
                 )
                 .debug_selector(move || id.into())
                 .when_some(count.filter(|_| badge), |d, n| {
@@ -2631,9 +2682,6 @@ impl StoreWindow {
             .child(nav(Page::Extensions, "store-extensions", "Store", "basket.fill", None))
             .child(nav(Page::Installed, "store-library", "Installed", "square.grid.2x2", (!installed.is_empty()).then_some(installed.len())).pl(px(t.space.xxl)))
             .child(nav(Page::Updates, "store-updates", "Updates", "arrow.clockwise", (updates > 0).then_some(updates)).pl(px(t.space.xxl)))
-            .child(div().h(px(t.space.md)))
-            .child(nav(Page::MadeByYou, "store-made-by-you", "Made by you", "pencil", None).pl(px(t.space.xxl)))
-            .child(nav(Page::Shared, "store-shared", "Shared extensions", "person.2", None).pl(px(t.space.xxl)))
             .child(div().flex_1())
             .when(identity.is_none() && self.embedded, |d| {
                 let owner = self.owner.clone();
@@ -3645,21 +3693,14 @@ impl StoreWindow {
         let shown = self.transitions.page().1;
         let back = div()
             .flex()
-            .items_center()
-            .gap(px(t.space.xs))
             .mb(px(t.space.xl))
             .opacity(shown)
             .child(
                 self.kit()
-                    .icon_button("store-back", "chevron.left", "Back", false)
+                    .button("store-back", self.page.title(), Button::Quiet, Some("chevron.left"), None)
+                    .aria_label(format!("Back to {}", self.page.title()))
                     .debug_selector(|| "store-back".into())
                     .on_click(cx.listener(|v, _, _, cx| v.back(cx))),
-            )
-            .child(
-                div()
-                    .text_role(t, Text::Label)
-                    .text_color(rgb(c.muted))
-                    .child(self.page.title()),
             );
         let icon = self.icon_for_url(listing.icon_url.as_deref());
         let hero = self.icon_well(&listing.repo_id, icon.clone().or_else(|| effect_cover(&listing.name)), self.hero_size());
@@ -4404,18 +4445,19 @@ impl Render for StoreWindow {
             .when(self.detail.is_some(), |d| d.max_w(px(t.metrics.store_column)));
         if self.detail.is_none() {
             let wide = f32::from(window.viewport_size().width) - t.metrics.sidebar;
-            let search_width = (wide - 320.).clamp(132., 360.);
-            let side = || div().flex().items_center().flex_1().min_w(px(0.));
+            let search_width = (wide - 440.).clamp(120., 360.);
             let header = div().flex().items_center().gap(px(t.space.xl))
                 .h(px(t.space.xxl * 2.)).mb(px(t.space.lg))
-                .child(side().child(
+                .when(self.page.is_store(), |d| d.child(self.store_tabs(cx)))
+                .when(!self.page.is_store(), |d| d.child(
                     div().id("store-heading").role(Role::Heading)
                         .text_role(&t, Text::Headline).child(self.page.title())))
+                .child(div().flex_1())
                 .when(self.page == Page::Extensions, |d| d.child(
                     div().flex().items_center().w(px(search_width)).h(px(t.metrics.control))
                         .children(self.search.clone())
                 ))
-                .child(side().justify_end()
+                .child(div().flex().items_center().justify_end()
                     .children((self.page == Page::Updates).then(|| self.updates_actions(cx)))
                     .when(self.page == Page::Extensions, |d| d.child(
                         self.button("store-publish-start", "Publish…", true, false)
@@ -4423,6 +4465,7 @@ impl Render for StoreWindow {
                             .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx)))
                     )));
             column = column.child(header)
+                .when(self.page == Page::Extensions, |d| d.child(self.catalog_controls(cx).mb(px(t.space.lg))))
                 .children(self.message_line(cx));
         }
         let [top_slots, bottom_slots] = ["store.top", "store.bottom"]

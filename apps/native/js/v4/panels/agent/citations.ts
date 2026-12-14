@@ -5,6 +5,17 @@ export interface Citation {
   start: number;
   end: number;
   comment: string;
+  review?: {
+    kind: "layer" | "comment";
+    id: string;
+    composition: string;
+    detail?: string;
+    author?: string;
+    time?: string;
+    frame?: number;
+    layerId?: string;
+    branchId?: string;
+  };
 }
 export function citationLabel(text: string): string {
   const characters = Array.from(text.replace(/\s+/g, " ").trim());

@@ -1,4 +1,3 @@
-import { reviewBridge } from "./review";
 import { AgentPanel, HostAgentModel } from "./index";
 import type { Menu } from "./view";
 import type { BuiltinEnv, Mounted } from "../../src/builtin";
@@ -19,7 +18,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
   const r = root();
   // The panel's pop-up menus are the window's own (the kit's field menu).
   const menu: Menu = (request) => platform("agentMenu", request);
-  await r.render(<AgentPanel model={model} onError={report} menu={menu} />);
+  await r.render(<AgentPanel env={env} model={model} onError={report} menu={menu} />);
   const mounted: Mounted = {
     root: r,
     async dispose() {
@@ -34,10 +33,8 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     (p) => agentPublish?.(p),
     ["agent"],
   );
-  const stopReview = reviewBridge(env, model);
   const dispose = mounted.dispose.bind(mounted);
   mounted.dispose = async () => {
-    stopReview?.();
     await stop();
     await dispose();
   };

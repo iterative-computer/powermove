@@ -22,6 +22,7 @@ mod alert;
 mod appearance;
 mod backdrop;
 mod builtins;
+mod versions_popover;
 mod tabs;
 #[cfg(test)]
 mod builtins_tests;

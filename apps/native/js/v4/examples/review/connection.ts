@@ -64,6 +64,7 @@ export async function localCut(
   env: BuiltinEnv,
   composition: string,
   apply?: Cut,
+  createBranch?: string,
 ): Promise<Cut> {
   if (!env.shell || !env.fs) throw Error("Open the desktop preview.");
   const root =
@@ -72,7 +73,10 @@ export async function localCut(
   const result = await env.shell.exec(
     "/usr/bin/python3",
     [root + "/native.py"],
-    { stdin: JSON.stringify({ composition, apply }), timeoutMs: 12000 },
+    {
+      stdin: JSON.stringify({ composition, apply, createBranch }),
+      timeoutMs: 12000,
+    },
   );
   if (result.code !== 0)
     throw Error(

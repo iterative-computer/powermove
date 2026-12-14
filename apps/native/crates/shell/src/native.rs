@@ -6897,7 +6897,9 @@ impl Host {
     }
 
     fn ext_toolbar_item_hidden(&self, entry: &ExtensionToolbarItem, strip: &str) -> bool {
-        if self.hide_extension_items {
+        if self.hide_extension_items || (self.aside() && matches!(
+            entry.id.as_str(), "aero-submit" | "aero-launch" | "aero-comments"
+        )) {
             return true;
         }
         let zone_target = format!("toolbar.{}", entry.zone);
@@ -6915,6 +6917,23 @@ impl Host {
 
     fn sync_toolbar_items(&self) {
         for (strip, zone) in EXT_TOOLBAR_ZONES {
+            if zone == "leading" && self.home.get() && self.shown_page().is_none() {
+                // No branch controls on Home. This window may have no open document.
+                let back = self.shown_project_name().map(|name| {
+                    let short: String = name.chars().take(30).collect();
+                    let suffix = if short != name { "…" } else { "" };
+                    ExtensionToolbarItem {
+                        id: "back-to-project".into(), zone: zone.into(),
+                        label: format!("Back to {short}{suffix}"),
+                        tooltip: format!("Back to {name}"),
+                        icon: Some("chevron.left".into()), command: "leaveHome".into(),
+                        active: false, disabled: false, order: 0, group: None, badge: None,
+                        variant: "subtle".into(), menu: vec![], state_key: None,
+                    }
+                });
+                self.set_extension_toolbar_zone(strip, &back.iter().collect::<Vec<_>>());
+                continue;
+            }
             let combined: Vec<ExtensionToolbarItem> = self
                 .ext_toolbar_items
                 .iter()
@@ -7108,8 +7127,17 @@ impl Host {
                     Some(badge) if !badge.is_empty() => format!("{} ({badge})", entry.label),
                     _ => entry.label.clone(),
                 };
-                if ext_flat {
-                    let btn = PMFlatToolbarButton::new(mtm, t, &ext_resolved);
+                // Give labelled leading controls a full toolbar-height hover target.
+                let labelled = zone_name == "leading" && entry.icon.is_some() && !title.is_empty();
+                if ext_flat || labelled {
+                    let mut style = ext_resolved.clone();
+                    if labelled {
+                        style.height = Some(36.);
+                        style.padding_x = Some(13.);
+                        style.radius = 18.;
+                        style.hover_fill.get_or_insert(t.colors.fill_strong);
+                    }
+                    let btn = PMFlatToolbarButton::new(mtm, t, &style);
                     btn.setTitle(&NSString::from_str(&title));
                     if let Some(icon) = &entry.icon
                         && let Some(img) = extension_toolbar_image(icon, &entry.label, t)
@@ -10689,7 +10717,9 @@ impl Host {
                 .map(|p| objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(p)));
             self.window.setRepresentedURL(url.as_deref());
         }
+        let refresh_back = self.home.get() && self.document.borrow().0 != title;
         *self.document.borrow_mut() = (title.into(), subtitle.into());
+        if refresh_back { self.sync_toolbar_items(); }
         self.sync_tabs();
     }
     /// The bar's leading strip, by the "Open projects in" setting: project
@@ -11585,7 +11615,7 @@ impl Host {
             .ivars()
             .home
             .select(self.home.get() && self.pages.borrow().1.is_none());
-        // A page's sidebar is as wide as its own.
+        self.sync_toolbar_items();
         if let Some(view) = self.sidebar.borrow_mut().take() {
             view.removeFromSuperview();
         }
@@ -11694,13 +11724,10 @@ impl Host {
             _ => {}
         }
     }
-    /// The width of the sidebar column under Home or the page showing.
+    /// Home and the embedded Store share a column. Its native background and
+    /// the start of the GPUI tint must meet at the same edge as the rows.
     pub fn sidebar_width(&self) -> f32 {
-        if self.pages.borrow().1.is_some() {
-            self.tokens.metrics.settings_sidebar
-        } else {
-            self.tokens.metrics.sidebar
-        }
+        self.tokens.metrics.sidebar
     }
     /// Home's sidebar column, which the GPUI view leaves unpainted, gets the
     /// chrome's ground (`sidebar_material`): one tone with the title bar and

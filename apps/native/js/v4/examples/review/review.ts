@@ -53,7 +53,7 @@ export function initialNotes(p: Project): Note[] {
       author: "You",
       source: "In app",
       frame: 60,
-      text: "Hold the kicker 6 frames longer before Headline fades in.",
+      text: "Keep the small text on screen 6 frames longer before the title fades in.",
       layer: "kicker",
     },
   ];
@@ -69,29 +69,30 @@ export function referenceLabel(ref: Reference, p: Project, notes: Note[]) {
   const n = notes.find((n) => n.id === ref.id);
   return n && n.author + " · " + timecode(n.frame, p.composition.fps);
 }
-export function prompt(
-  text: string,
-  refs: Reference[],
-  p: Project,
-  notes: Note[],
-) {
-  const context = refs.map((ref) => {
-    const label = referenceLabel(ref, p, notes);
-    if (!label)
-      throw Error("A tagged item is unavailable. Remove it and try again.");
-    if (ref.kind === "layer") return "Layer @" + label + " (ID " + ref.id + ")";
-    const n = notes.find((n) => n.id === ref.id)!;
-    return (
-      "Review comment @" +
-      label +
-      " (frame " +
-      n.frame +
-      (n.layer ? ", layer ID " + n.layer : "") +
-      "): " +
-      JSON.stringify(n.text)
-    );
-  });
-  return [text.trim(), ...context].filter(Boolean).join("\n");
+export function agentReference(ref: Reference, p: Project, notes: Note[]): Record<string, string | number> {
+  const n = notes.find((n) => n.id === ref.id);
+  const layer = p.layers.find((l) => l.id === ref.id);
+  if (ref.kind === "layer" && layer)
+    return {
+      kind: "layer",
+      id: layer.id,
+      text: layer.name,
+      detail: layer.type,
+      composition: p.composition.id,
+    } as const;
+  if (ref.kind === "comment" && n)
+    return {
+      kind: "comment",
+      id: n.id,
+      text: n.text,
+      author: n.author,
+      frame: n.frame,
+      time: timecode(n.frame, p.composition.fps),
+      ...(n.layer ? { layerId: n.layer } : {}),
+      ...(n.branchId ? { branchId: n.branchId } : {}),
+      composition: p.composition.id,
+    } as const;
+  throw Error("A tagged item is unavailable. Remove it and try again.");
 }
 
 export const attachmentLimit = 6 * 1024 * 1024;

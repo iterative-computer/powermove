@@ -370,6 +370,7 @@ pub struct Host {
     /// Layer 3: live v4 extension UI slots embedded inside built-in panels
     /// keyed by `<owner>@slot:<slotId>`.
     pending_slots: BTreeMap<String, Publication>,
+    versions_popover: Option<crate::versions_popover::VersionsPopover>,
     slots: BTreeMap<String, Entity<SurfaceView>>,
     pub natives: crate::v4_view::Natives,
     pub timeline: Option<Entity<crate::timeline_surface::TimelineSurface>>,
@@ -2280,6 +2281,9 @@ impl Controller {
             }
         }
         for id in runtime.take_cleared_slots() {
+            if id == crate::versions_popover::SLOT {
+                self.builtins.versions_popover.take();
+            }
             let removed = self.builtins.slots.remove(&id).is_some()
                 | self.builtins.pending_slots.remove(&id).is_some();
             mounted |= removed;
@@ -2325,6 +2329,16 @@ impl Controller {
                     let runtime = runtime.clone();
                     overlays.update(cx, |o, cx| o.publish(runtime, p, cx));
                 }
+                continue;
+            }
+            if p.panel == crate::versions_popover::SLOT
+                && crate::versions_popover::present(
+                    &mut self.builtins.versions_popover,
+                    &self.host.borrow().window, &self.profile, &runtime, &p,
+                )
+            {
+                self.builtins.slots.remove(&p.panel);
+                self.builtins.pending_slots.remove(&p.panel);
                 continue;
             }
             if p.panel.contains(pm_builtins::SLOT_PREFIX) {
@@ -4583,6 +4597,52 @@ impl Controller {
                 // Select part of the screen (v1's): the popover gives way to a
                 // crosshair over the editor; what is selected is attached, and
                 // the popover comes back either way.
+                "ext.workspace.pickCommentRegion" if request.panel == "aero-review" => {
+                    if self.builtins.agent_picking {
+                        runtime.platform_reply(request.id, Err("Finish the current capture first.".into()));
+                        continue;
+                    }
+                    let editor = self.host.borrow().window.clone();
+                    let tokens = self.host.borrow().tokens.clone();
+                    let folder = self.profile.join("caches").join("comment-captures");
+                    let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
+                    let runtime = runtime.clone();
+                    self.builtins.agent_picking = true;
+                    cx.spawn(async move |this, cx| {
+                        use pm_shell::region_pick::{pick, Picked};
+                        // Pixels only leave the native picker on the user's Attach.
+                        let answers = pick(&editor, &tokens);
+                        let mut result = Ok(Value::Null);
+                        while let Ok(answer) = answers.recv().await {
+                            match answer {
+                                Picked::Chosen { .. } => continue,
+                                Picked::Cancelled => break,
+                                Picked::Failed(message) => result = Err(message.to_string()),
+                                Picked::Attached(selection) => {
+                                    result = cx.background_executor().spawn(async move {
+                                        use std::io::Write;
+                                        use std::os::unix::fs::OpenOptionsExt;
+                                        let image = selection.image;
+                                        let png = crate::region_attach::encode_png(image.width, image.height, &image.rgba)?;
+                                        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                                        let path = folder.join(format!("{}.png", pm_kernel::new_id("Capture")));
+                                        let mut file = std::fs::OpenOptions::new().create_new(true).write(true)
+                                            .mode(0o600).open(&path).map_err(|e| e.to_string())?;
+                                        file.write_all(&png).map_err(|e| e.to_string())?;
+                                        Ok(json!({"path":path, "size":png.len(), "name":"Capture.png"}))
+                                    }).await;
+                                }
+                            }
+                            break;
+                        }
+                        let current = this.update(cx, |v, _| {
+                            v.builtins.agent_picking = false;
+                            v.published.as_ref().map(|p| p.snapshot.doc_id)
+                        }).ok().flatten();
+                        runtime.platform_reply(request.id, if current == document { result } else { Ok(Value::Null) });
+                    }).detach();
+                    continue;
+                }
                 "agent.pickRegion" => 'pick: {
                     let (Some(project), Some(thread)) = (
                         request.input["project"].as_str(),
@@ -5208,7 +5268,18 @@ impl Controller {
                             .as_array()
                             .cloned()
                             .unwrap_or_default();
-                        if name == "workspaceSetLayout" {
+                        if name == "openProjectComposition" {
+                            // A branch can finish preparing after the editor switched projects.
+                            if let (Some(project), Some(id)) = (
+                                args.first().and_then(Value::as_str),
+                                args.get(1).and_then(Value::as_str),
+                            ) && self.published.as_ref().is_some_and(|p| p.project == project) {
+                                self.open_builtin_composition(id, cx);
+                                Ok(Value::Null)
+                            } else {
+                                Err("Open the original project first.".into())
+                            }
+                        } else if name == "workspaceSetLayout" {
                             crate::panel_bridge::begin_interface_mod(self, cx);
                             let shell = self.shell.clone();
                             let layout = args.first().cloned().unwrap_or(Value::Null);

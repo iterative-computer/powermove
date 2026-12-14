@@ -3,31 +3,52 @@ import type { BuiltinEnv } from "../../src/builtin";
 import type { Json } from "../../src/protocol";
 import { fixture } from "./fixtures";
 import type { Action, AgentModel } from "./contract";
-import { reviewBridge } from "./review";
-
+import {
+  reviewBridge,
+  addReference,
+  type ReviewItem,
+  type ReviewOptions,
+} from "./review";
+const comment: ReviewItem = {
+  kind: "comment",
+  id: "a",
+  text: "Move it 🟠",
+  frame: 120,
+  time: "0:04",
+  author: "Dana",
+  composition: "one",
+};
 function setup(installed = true) {
-  const pub = fixture();
-  const sent: Json[][] = [],
-    actions: Action[] = [];
-  let update = () => {};
-  let capture = async (_: Json[]) => {};
-  let insert = async (_: Json[]) => {};
+  const pub = fixture(),
+    actions: Action[] = [],
+    sent: Json[][] = [];
+  const callbacks = new Map<string, (args: Json[]) => void>();
+  let update = () => {},
+    options: ReviewOptions | undefined;
   const env = {
-    host: { identity: { project: pub.snapshot.projectId } },
+    host: {
+      identity: { project: pub.snapshot.projectId },
+      query: async () => ({
+        value: {
+          project: pub.snapshot.projectId,
+          composition: { id: "one" },
+          layers: [{ name: "Title", id: "title", type: "text" }],
+        },
+      }),
+    },
     workspace: {
       getLayout: async () => ({
         contributedPanels: installed ? [{ id: "aero-review" }] : [],
       }),
       runCommand: async (_: string, args: Json[]) => sent.push(args),
-      notify: async () => {},
     },
     commands: {
-      register: ({ id }: { id: string }, cb: typeof insert) => {
-        if (id === "reviewCapture") capture = cb;
-        else insert = cb;
-        return () => {};
+      register: ({ id }: { id: string }, cb: (args: Json[]) => void) => {
+        callbacks.set(id, cb);
+        return () => callbacks.delete(id);
       },
     },
+    report: console.error,
   } as unknown as BuiltinEnv;
   const model: AgentModel = {
     inspect: () => pub,
@@ -39,71 +60,68 @@ function setup(installed = true) {
     },
     dispatch: async (a) => {
       actions.push(a);
+      if (a.type === "draft") pub.snapshot.draft.text = a.text;
+      if (a.type === "citations") pub.snapshot.draft.citations = a.citations;
+      update();
     },
   };
-  const dispose = reviewBridge(env, model);
+  const dispose = reviewBridge(env, model, (items) => (options = items));
   return {
-    capture,
-    pub,
+    model,
     sent,
+    callbacks,
+    pub,
     actions,
     dispose,
+    options: () => options,
     async change(text: string) {
       pub.snapshot.draft.text = text;
       update();
       await Promise.resolve();
-    },
-    async tag(replace: string, project = pub.snapshot.projectId) {
-      await insert([
-        { project, replace, prompt: "Layer @Headline (ID title)" },
-      ]);
+      await Promise.resolve();
     },
   };
 }
-test("a standard provider gets the picker and only the trailing fragment leaves its draft", async () => {
+test("Agent searches layers locally and never sends the draft or query to Comments", async () => {
   const x = setup();
-  await x.change("do not expose this @He");
-  expect(x.sent).toEqual([["synthetic-project", "He"]]);
-  await x.tag("He");
-  expect(x.actions).toEqual([
-    {
-      type: "draft",
-      text: "do not expose this Layer @Headline (ID title) ",
-      selection: [46, 46],
-      base: "do not expose this @He",
-    },
-  ]);
-  x.dispose?.();
-  await x.change("Next @");
+  await x.change("private example @He");
+  expect(x.sent).toEqual([["synthetic-project", "one", "1"]]);
+  await x.change("private example @Hea");
   expect(x.sent).toHaveLength(1);
-});
-test("a stale insertion cannot affect a different draft or project", async () => {
-  const x = setup();
-  await x.change("Test a@site.com");
-  expect(x.sent).toHaveLength(0);
-  await x.change("Test @foo");
-  await x.tag("bar");
-  await x.tag("foo", "other");
-  expect(x.actions).toHaveLength(0);
-});
-test("an absent preview extension gets no commands", async () => {
-  const x = setup(false);
-  await x.change("Mention @");
-  expect(x.sent).toHaveLength(0);
-});
-
-test("a review capture starts the native picker for this project without sending", async () => {
-  const x = setup();
-  await x.capture(["other"]);
-  expect(x.actions).toHaveLength(0);
-  await x.capture(["synthetic-project"]);
-  expect(x.actions).toEqual([{ type: "pickRegion" }]);
-  x.pub.snapshot.composerDisabled = true;
-  await expect(x.capture(["synthetic-project"])).rejects.toThrow();
-  x.pub.snapshot.composerDisabled = false;
-  x.pub.snapshot.attachments = Array(6).fill({});
-  await expect(x.capture(["synthetic-project"])).rejects.toThrow();
+  expect(x.options()?.items[0]?.text).toBe("Title");
+  x.callbacks.get("reviewItems")!(["synthetic-project", "1", [comment]]);
+  expect(x.options()?.items).toHaveLength(2);
+  await x.change("private example");
+  x.callbacks.get("reviewItems")!(["synthetic-project", "1", [comment]]);
+  expect(x.options()?.items).toEqual([]);
   x.dispose?.();
-  await x.capture(["synthetic-project"]);
-  expect(x.actions).toHaveLength(1);
+});
+test("an inline reference preserves prose and includes the exact comment and frame once", async () => {
+  const x = setup();
+  await x.change("Move @Da");
+  await addReference(x.model, comment, "Move @Da");
+  await addReference(x.model, comment);
+  expect(x.pub.snapshot.draft.text).toBe("Move ");
+  expect(x.pub.snapshot.draft.citations).toHaveLength(1);
+  expect(x.pub.snapshot.draft.citations![0]).toMatchObject({
+    text: comment.text,
+    end: comment.text.length,
+    review: { frame: 120, author: "Dana" },
+  });
+  expect(x.actions.some((a) => a.type === "submit")).toBeFalse();
+});
+test("a stale picker or a different project cannot alter the draft", async () => {
+  const x = setup();
+  await x.change("New draft");
+  await addReference(x.model, comment, "Old @Da");
+  await x.callbacks.get("reviewDraft")!([
+    { project: "other", reference: comment },
+  ]);
+  expect(x.actions).toHaveLength(0);
+});
+test("layers are available with no Aero extension", async () => {
+  const x = setup(false);
+  await x.change("@");
+  expect(x.sent).toHaveLength(0);
+  expect(x.options()?.items[0]?.kind).toBe("layer");
 });

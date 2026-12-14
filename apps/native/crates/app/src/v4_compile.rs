@@ -238,6 +238,8 @@ pub struct NodeView {
     pub slot_root: bool,
     pub tooltip_when_truncated: bool,
     pub agent_folder: Option<(bool, u8)>,
+    /// A disclosure's open state and estimated content height during the slide.
+    pub disclosure: Option<(bool, f32)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
     /// scroller): content past an edge fades into that ground there, so a
@@ -1215,7 +1217,8 @@ fn compile(
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
     let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
-    let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
+    let bare = inline_rename || (component == Some(Component::TextField)
+        && (in_colour || node.props.get("metadata").is_some_and(|m| m["bare"] == true)));
     let control_style = resolve_v4_control_style(panel_name, node, component, table);
     if let Some(ref cs) = control_style {
         hidden |= cs.hidden;
@@ -1339,6 +1342,10 @@ fn compile(
         word_ellipsis: meta.is_some_and(|m| m["wordEllipsis"] == true),
         selection_ring_only: meta.is_some_and(|m| m["selectionRingOnly"] == true),
         tooltip_when_truncated: meta.is_some_and(|m| m["tooltipWhenTruncated"] == true),
+        disclosure: meta.and_then(|m| {
+            let panel = m.get("pmKit")?.get("disclosure")?;
+            Some((panel["open"].as_bool()?, panel["height"].as_f64()?.clamp(0., 4096.) as f32))
+        }),
         agent_folder: meta.and_then(|m| {
             let kit = m.get("pmKit")?;
             let open = kit["agentFolder"].as_bool()?;

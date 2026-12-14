@@ -15,8 +15,9 @@ import {
   type Role,
 } from "./aero";
 import { useDemo, localCut } from "./connection";
-import { useState, useEffect, useRef } from "preact/hooks";
-import { TextField, token as t } from "powermove/components";
+import { useState, useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import type { ComponentChildren } from "preact";
+import { PopoverAnchor, TextField, token as t } from "powermove/components";
 import type { BuiltinEnv, SlotName } from "powermove/builtin";
 import {
   initialNotes,
@@ -24,7 +25,7 @@ import {
   attachmentLimit,
   matches,
   mentionQuery,
-  prompt,
+  agentReference,
   referenceLabel,
   timecode,
   type Note,
@@ -67,6 +68,7 @@ const composerHit = {
   borderRadius: t("metrics.hit"),
 };
 const composerSurface = t("colors.floating");
+const pillHover = { hoverGroup: true, hoverStyle: { background: "#514D49" } };
 const rule = { height: 1, flexShrink: 0, background: hairline };
 const shareText = { ...text, fontSize: 13, lineHeight: 16, color: "#F5F5F4" };
 const shareMuted = { ...shareText, fontSize: 12, color: "#9C9B99" };
@@ -191,7 +193,7 @@ function Artwork({ chrome }: { chrome: boolean }) {
     <canvas
       label={chrome ? "Chrome lettering" : "Audio beat markers"}
       {...sizeEvents}
-      style={{ ...fill }}
+      style={{ ...fill, width: "100%", height: "100%" }}
       ops={ops}
     />
   );
@@ -206,7 +208,6 @@ type CompareProps = {
   right: string;
   close: () => void;
   branch: () => void;
-  restore?: () => void;
 };
 function CompareViewer({
   base,
@@ -216,16 +217,14 @@ function CompareViewer({
   right,
   close,
   branch,
-  restore,
 }: CompareProps) {
   const [mode, setMode] = useState<ViewMode>("Side by Side");
   const [wipe, setWipe] = useState(0.5);
-  const [menu, showMenu] = useState(false);
   const [zoom, zoomIn] = useState(false);
   const [area, measure] = useState({ width: 826, height: 468 });
   const both = mode === "Side by Side";
-  const compact = area.width < 510;
-  const narrow = area.width < 400;
+  const compact = area.width < 600;
+  const narrow = area.width < 530;
   const frameW = Math.max(
     1,
     Math.floor(
@@ -430,9 +429,11 @@ function CompareViewer({
       >
         <div style={{ ...row, ...fill }}>
           <button
-            label="Compare menu"
-            id="compare-actions"
-            onClick={() => showMenu(!menu)}
+            label="Branch from here"
+            title="Branch from here"
+            id="branch-menu"
+            metadata={pillHover}
+            onClick={branch}
             style={{
               ...row,
               gap: 7,
@@ -443,13 +444,11 @@ function CompareViewer({
               borderRadius: 8,
             }}
           >
-            {compact ? (
-              symbol("ellipsis", 15, "#F5F5F4")
-            ) : (
-              <>
-                <text style={{ ...shareText, fontWeight: 500 }}>Compare</text>
-                {symbol("chevron.down", 10, "#F5F5F4")}
-              </>
+            {symbol("point.3.connected.trianglepath.dotted", 15, "#F5F5F4")}
+            {area.width >= 590 && (
+              <text style={{ ...shareText, fontWeight: 500 }}>
+                Branch from here
+              </text>
             )}
           </button>
         </div>
@@ -469,7 +468,6 @@ function CompareViewer({
               key={m}
               onClick={() => {
                 setMode(m);
-                showMenu(false);
               }}
               style={{
                 ...row,
@@ -503,18 +501,31 @@ function CompareViewer({
             </button>
           ))}
         </div>
-        <div style={{ ...row, ...fill, justifyContent: "flex-end", gap: 16 }}>
-          {area.width >= 650 && (
+        <div
+          style={{
+            ...row,
+            ...fill,
+            justifyContent: "flex-end",
+            gap: compact ? 6 : 12,
+          }}
+        >
+          {area.width >= 345 && (
             <button
               label="Toggle zoom"
               id="fit"
               onClick={() => zoomIn(!zoom)}
               style={{ ...row, gap: 4, height: 28 }}
             >
-              <text style={shareText}>
-                {(zoom ? "Zoom" : "Fit") + " (" + Math.round(w / 19.2) + "%)"}
-              </text>
-              {symbol("chevron.up.chevron.down", 10)}
+              {area.width < 650 ? (
+                symbol(
+                  zoom ? "minus.magnifyingglass" : "plus.magnifyingglass",
+                  16,
+                )
+              ) : (
+                <text style={shareText}>
+                  {(zoom ? "Zoom" : "Fit") + " (" + Math.round(w / 19.2) + "%)"}
+                </text>
+              )}
             </button>
           )}
           <button
@@ -541,83 +552,54 @@ function CompareViewer({
         style={{ ...fill, minHeight: 0 }}
         ops={ops}
         onPointerDown={(e) => {
-          showMenu(false);
           move(e);
         }}
         onPointerMove={move}
       />
-      {menu && (
-        <div
-          style={{
-            ...column,
-            position: "absolute",
-            left: compact ? 8 : 16,
-            top: 42,
-            width: 182,
-            padding: 5,
-            gap: 4,
-            background: "#302D2B",
-            borderWidth: 1,
-            borderColor: "#FFFFFF22",
-            borderRadius: 10,
-          }}
-        >
-          <button
-            label="Branch from here"
-            id="branch-menu"
-            onClick={branch}
-            style={{
-              ...row,
-              paddingLeft: 8,
-              gap: 8,
-              height: 28,
-              borderRadius: 5,
-            }}
-          >
-            {symbol("point.3.connected.trianglepath.dotted", 14, "#FFFFFF")}
-            <text style={shareText}>Branch from here</text>
-          </button>
-          {area.width < 650 && (
-            <button
-              label="Toggle zoom"
-              id="menu-zoom"
-              onClick={() => {
-                zoomIn(!zoom);
-                showMenu(false);
-              }}
-              style={{ ...row, paddingLeft: 8, gap: 8, height: 28 }}
-            >
-              {symbol("magnifyingglass", 14, "#F5F5F4")}
-              <text style={shareText}>
-                {zoom ? "Fit to viewer" : "Zoom in"}
-              </text>
-            </button>
-          )}
-          {restore && (
-            <>
-              <div style={rule} />
-              <button
-                label="Restore…"
-                id="restore-menu"
-                onClick={restore}
-                style={{ ...row, paddingLeft: 8, gap: 8, height: 28 }}
-              >
-                {symbol("arrow.counterclockwise", 14, "#F5F5F4")}
-                <text style={shareText}>Restore…</text>
-              </button>
-            </>
-          )}
+    </div>
+  );
+}
+const keyNames = {
+  title: "Title",
+  kicker: "Text above title",
+  position: "Position",
+  size: "Size",
+};
+// The host animates the height and respects Reduce Motion. Keep the content
+// mounted through the closing spring, then remove its keyboard targets.
+function LayerDetails({
+  open,
+  height,
+  children,
+}: {
+  open: boolean;
+  height: number;
+  children: ComponentChildren;
+}) {
+  const [visible, setVisible] = useState(open);
+  useLayoutEffect(() => {
+    if (open) {
+      setVisible(true);
+      return;
+    }
+    if (!visible) return;
+    const timer = setTimeout(() => setVisible(false), 220);
+    return () => clearTimeout(timer);
+  }, [open, visible]);
+  return (
+    <div
+      metadata={{ pmKit: { disclosure: { open, height } } }}
+      style={{ ...column, flexShrink: 0, overflow: "hidden" }}
+    >
+      {(open || visible) && (
+        <div style={{ ...column, flexShrink: 0, gap: 12, paddingTop: 12 }}>
+          {children}
         </div>
       )}
     </div>
   );
 }
-const keyNames = {
-  title: "Headline",
-  kicker: "Kicker",
-  position: "Position",
-  size: "Size",
-};
+
 function Button({
   id,
   label,
@@ -636,12 +618,16 @@ function Button({
     <button
       id={id}
       label={label}
+      metadata={kind === "subtle" ? pillHover : undefined}
       disabled={disabled}
       onClick={click}
       style={{
         ...row,
         justifyContent: "center",
         flexShrink: 0,
+        ...(id === "back" || id === "request"
+          ? { flexGrow: 1, flexBasis: 0, minWidth: 0 }
+          : {}),
         height: kind === "chip" ? 24 : 28,
         paddingLeft: kind === "plain" || kind === "accent" ? 0 : 10,
         paddingRight: kind === "plain" || kind === "accent" ? 0 : 10,
@@ -649,9 +635,11 @@ function Button({
         background:
           kind === "primary"
             ? t("colors.accent")
-            : kind === "subtle" || kind === "chip"
-              ? surface
-              : "transparent",
+            : id === "back" || id === "request"
+              ? "#393532"
+              : kind === "subtle" || kind === "chip"
+                ? surface
+                : "transparent",
         opacity: disabled ? 0.45 : 1,
       }}
     >
@@ -693,7 +681,7 @@ function Field({
       id={id}
       label={placeholder}
       value={value}
-      metadata={{ placeholder }}
+      metadata={{ placeholder, bare: id === "filter" || id === "branch-reply" }}
       tabIndex={0}
       onInput={(e) => update(String(e.value ?? ""))}
       onChange={(e) => update(String(e.value ?? ""))}
@@ -705,11 +693,13 @@ function Field({
         borderRadius: 7,
         padding: 7,
         background:
-          id === "invite-name"
-            ? "#1F1D1B"
-            : lines
-              ? t("colors.panel")
-              : surface,
+          id === "filter"
+            ? "transparent"
+            : id === "invite-name"
+              ? "#1F1D1B"
+              : lines
+                ? t("colors.panel")
+                : surface,
         ...(id === "invite-name"
           ? { borderColor: "#403C3A", borderWidth: 1, paddingLeft: 10 }
           : {}),
@@ -752,7 +742,10 @@ function useSurface(
   }, [child]);
 }
 function Review({ env, p, initial, storageKey }: Props) {
-  const shared = p.project === sample && p.composition.id === main;
+  const branchComposition = (b: Branch) => "aero-private-" + b.id;
+  const inPrivate = p.composition.id.startsWith("aero-private-");
+  const shared =
+    p.project === sample && (p.composition.id === main || inPrivate);
   const { demo, online, send } = useDemo(env, shared);
   // The demo has one local background asset. Use its registered thumbnail
   // instead of putting a path or any image bytes into the panel tree.
@@ -781,20 +774,25 @@ function Review({ env, p, initial, storageKey }: Props) {
     [resolved, showResolved] = useState(false),
     [search, searchFor] = useState(""),
     [error, warn] = useState("");
-  const notes = demo?.notes ?? local;
+  const notes = inPrivate
+    ? local
+    : (demo?.notes ?? local).filter((n) => !n.branchId);
   const [tab, view] = useState<"Comments" | "History" | "Share">("Comments");
   const [draftCut, setCut] = useState<Cut>();
-  const [draftPage, setPage] = useState<Page>();
-  const [role, setRole] = useState<Role>("Can comment");
+
   const [tool, setTool] = useState("");
+  const [shareAnchor, setShareAnchor] = useState(0);
   const [recipient, recipientName] = useState("");
-  const [details, showDetails] = useState(false);
+  const [syncAnchor, showDetails] = useState<number | null>(null);
   const [section, setSection] = useState(0),
-    [submitting, setSubmitting] = useState(false),
-    [opened, setOpened] = useState(""),
+    [steps, setSteps] = useState<Record<string, number>>({}),
+    [opened, setOpened] = useState<Record<string, boolean>>({}),
     [requesting, setRequesting] = useState(false);
-  const [branchDraft, writeBranchDraft] = useState(""),
-    [queued, setQueued] = useState<Note[]>([]);
+  const [branchReply, setBranchReply] = useState<{
+    id: string;
+    text: string;
+  }>();
+  const [queued, setQueued] = useState<Note[]>([]);
   const privateKey = storageKey + "-branch-comments";
   useEffect(() => {
     void env.storage?.get<Note[]>(privateKey).then((n) => {
@@ -805,27 +803,15 @@ function Review({ env, p, initial, storageKey }: Props) {
     await env.storage?.set(privateKey, n);
     setQueued(n);
   }
-  async function postBranch(b: Branch) {
-    const project = (await env.host.query("project")).value as Project;
-    if (project.project !== p.project || project.composition.id !== main)
-      throw Error("Reopen the sample.");
-    const note: Note = {
-      id: "branch-" + Date.now(),
-      branchId: b.id,
-      frame: Math.round(project.time * fps),
-      text: branchDraft.trim(),
-      author: editing ? "You" : "Owner",
-      source: "In app",
-    };
-    if (!note.text || note.text.length > 4000)
-      throw Error("Write a comment of up to 4,000 characters.");
-    if (editing) await saveQueued([...queued, note]);
-    else await send({ type: "comment", note });
-    writeBranchDraft("");
-  }
-  function runComment(id: string) {
+  function postReply() {
+    if (!branchReply?.text.trim()) return;
     void perform(async () => {
-      await send({ type: "resolve", id, resolved: true });
+      await send({
+        type: "reply",
+        id: branchReply.id,
+        text: branchReply.text.trim(),
+      });
+      setBranchReply(undefined);
     });
   }
   const [forkCut, setForkCut] = useState<Cut>();
@@ -836,12 +822,15 @@ function Review({ env, p, initial, storageKey }: Props) {
   }
   function resetInspector() {
     setSection(0);
-    setSubmitting(false);
-    setOpened("");
+    searchFor("");
+    showResolved(false);
+
+    setOpened({});
+    setSteps({});
+    setBranchReply(undefined);
     setRequesting(false);
-    writeBranchDraft("");
   }
-  const [branchList, showBranches] = useState(false);
+
   const currentRoute = useRef((action: string) => {});
 
   const [expanded, expand] = useState("");
@@ -854,34 +843,68 @@ function Review({ env, p, initial, storageKey }: Props) {
       reply: string;
     }>(),
     [body, write] = useState("");
-  const [refs, tag] = useState<Reference[]>([]),
-    [draft, type] = useState(""),
-    [files, attach] = useState<{ path: string; size: number; name: string }[]>(
-      [],
-    );
-  const [agentQuery, forAgent] = useState<string>();
+  // Moving between a branch and Main must never retarget an unsent comment.
+  type Draft = {
+    text: string;
+    refs: Reference[];
+    files: { path: string; size: number; name: string }[];
+  };
+  const scope =
+    expanded.startsWith("compare-") || expanded.startsWith("edit-")
+      ? expanded
+      : "main";
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const empty: Draft = { text: "", refs: [], files: [] };
+  const { text: draft, refs, files } = drafts[scope] ?? empty;
+  const updateDraft = (changes: Partial<Draft>) =>
+    setDrafts((previous) => ({
+      ...previous,
+      [scope]: { ...(previous[scope] ?? empty), ...changes },
+    }));
+  const attach = (files: Draft["files"]) => updateDraft({ files });
+  const type = (text: string) => updateDraft({ text });
+  const tag = (refs: Reference[]) => updateDraft({ refs });
+  const reviews = demo?.branches.filter((b) => b.status === "In review") ?? [];
+  const latestNotes = useRef(notes);
+
   useEffect(
     () =>
       env.commands?.register(
-        { id: "mention", title: "Mention a layer or comment" },
-        ([project, q]) => {
-          if (project === p.project) {
-            if (typeof q === "string") view("Comments");
-            forAgent(typeof q === "string" ? q : undefined);
-          }
+        { id: "mention", title: "List comment references" },
+        ([project, composition, request]) => {
+          if (
+            project !== p.project ||
+            composition !== p.composition.id ||
+            typeof request !== "string"
+          )
+            return;
+          return env.workspace?.runCommand("extension.v4:agent:reviewItems", [
+            p.project,
+            request,
+            latestNotes.current
+              .filter((n) => !n.resolved)
+              .map((n) =>
+                agentReference(
+                  { kind: "comment", id: n.id },
+                  p,
+                  latestNotes.current,
+                ),
+              ),
+          ]);
         },
       ),
-    [env, p.project],
+    [env, p.project, p.composition.id],
   );
   useEffect(() => {
     if (!shared) return;
     const remove = env.toolbar?.contribute({
       id: "aero-launch",
       zone: "leading",
-      label: "Main",
+      label: inPrivate ? "My edits" : "Main",
+      badge: !inPrivate && reviews.length ? String(reviews.length) : undefined,
       icon: "point.3.connected.trianglepath.dotted",
-      tooltip: "History and sharing",
-      onClick: () => currentRoute.current("toggle"),
+      tooltip: inPrivate ? "Return to Main" : "History and sharing",
+      onClick: () => currentRoute.current(inPrivate ? "main" : "toggle"),
     });
     const stop = env.commands?.register(
       { id: "versions", title: "Show version history" },
@@ -906,23 +929,11 @@ function Review({ env, p, initial, storageKey }: Props) {
       stop?.();
       listen?.();
     };
-  }, [shared, env]);
+  }, [shared, env, inPrivate, reviews.length]);
   const fps = p.composition.fps;
-  const openCount = notes.filter((n) => !n.resolved).length;
-  const filterLabel = resolved
-    ? `Resolved (${notes.length - openCount}) · Show open comments`
-    : `Open (${openCount}) · Show resolved comments`;
-  const filtered = notes.filter(
-    (n) =>
-      !!n.resolved === resolved &&
-      [n.author, n.text, ...(n.replies ?? []), timecode(n.frame, fps)]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.toLowerCase()),
-  );
   const save = async (next: Note[]) => {
     try {
-      if (shared) {
+      if (shared && !inPrivate) {
         const added = next.find((n) => !notes.some((x) => x.id === n.id));
         const edited = next.find((n) => notes.find((x) => x.id === n.id) !== n);
         if (added) await send({ type: "comment", note: added });
@@ -999,21 +1010,22 @@ function Review({ env, p, initial, storageKey }: Props) {
       refs.find((r) => r.kind === "layer")?.id ??
       project.layers.find((l) => l.id === selection?.primary)?.id;
     const tags = refs.map((r) => {
-      const label = referenceLabel(r, p, notes);
+      const label = referenceLabel(r, p, visibleNotes);
       if (!label) throw Error("Remove unavailable tags to post this comment.");
       return "@" + label;
     });
     const note: Note = {
       id: "local-" + Date.now(),
+      ...(inDiscussion && activeBranch ? { branchId: activeBranch.id } : {}),
       frame: Math.round(project.time * fps),
       ...(layer ? { layer } : {}),
-      author: "You",
+      author: inDiscussion && comparing ? "Owner" : "You",
       source: "In app",
       text:
         [...tags, message.trim()].filter(Boolean).join(" ") ||
         "See attached files.",
     };
-    if (shared) {
+    if (shared && !inPrivate) {
       const uploads = [];
       for (const file of files) {
         if (!env.fs) throw Error("File unavailable.");
@@ -1032,9 +1044,7 @@ function Review({ env, p, initial, storageKey }: Props) {
     select(note.id);
     showResolved(false);
     searchFor("");
-    type("");
-    tag([]);
-    attach([]);
+    updateDraft(empty);
   }
   async function jump(n: Note) {
     select(n.id);
@@ -1049,67 +1059,23 @@ function Review({ env, p, initial, storageKey }: Props) {
       warn("Could not jump to this frame.");
     }
   }
-  const query = agentQuery ?? mentionQuery(draft);
-  const choosing = query !== undefined;
-  const canPost =
-    !pending &&
-    !choosing &&
-    (files.length > 0 || refs.length > 0 || draft.trim().length > 0);
-  const results: Reference[] = [
-    ...p.layers.map((l) => ({ kind: "layer" as const, id: l.id })),
-    ...notes.map((n) => ({ kind: "comment" as const, id: n.id })),
-  ].filter(
-    (r) =>
-      (agentQuery !== undefined || !refs.some((t) => matches(t, r))) &&
-      [
-        referenceLabel(r, p, notes),
-        r.kind === "comment" ? notes.find((n) => n.id === r.id)?.text : "",
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(query?.toLowerCase() ?? ""),
-  );
-  function toggle(r: Reference) {
-    if (agentQuery !== undefined) {
-      const value = prompt("", [r], p, notes);
-      void env
-        .workspace!.runCommand("extension.v4:agent:reviewDraft", [
-          { project: p.project, prompt: value, replace: agentQuery },
-        ])
-        .catch(() => warn("Could not update the Agent draft."));
-      forAgent(undefined);
-      return;
-    }
-    tag(
-      refs.some((a) => matches(a, r))
-        ? refs.filter((a) => !matches(a, r))
-        : [...refs, r],
-    );
-    if (query !== undefined) type(draft.slice(0, -query.length - 1));
-
-    warn("");
-  }
   async function capture() {
-    if (!env.workspace) return;
-    try {
-      warn("");
-      await env.workspace.openPanel("agent");
-      await env.workspace.runCommand("extension.v4:agent:reviewCapture", [
-        p.project,
-      ]);
-    } catch {
-      warn("Couldn’t capture. Check Agent and its attachment limit.");
-    }
+    if (files.length >= 6) throw Error("Remove an attachment first.");
+    const file = await env.platform("ext.workspace.pickCommentRegion");
+    if (!file) return;
+    const next = [...files, file];
+    checkAttachments(next);
+    attach(next);
   }
-  async function transfer(ref: Reference) {
+  async function transfer(ref: Reference, threads = notes) {
     try {
-      const value = prompt("", [ref], p, notes);
+      const value = agentReference(ref, p, threads);
       if (!value) return;
       if (!env.workspace) throw Error("Agent unavailable");
       warn("");
       await env.workspace.openPanel("agent");
       await env.workspace.runCommand("extension.v4:agent:reviewDraft", [
-        { project: p.project, prompt: value },
+        { project: p.project, reference: value },
       ]);
     } catch (e) {
       warn(String(e));
@@ -1243,97 +1209,35 @@ function Review({ env, p, initial, storageKey }: Props) {
   }
   function navigate(next: typeof tab) {
     view(next);
-    showBranches(false);
+
     resetInspector();
     expand("");
     choose({});
     writeMessage("");
     warn("");
   }
-  const tabs = (
-    <div
-      style={{
-        ...row,
-        paddingTop: popoverInset,
-        paddingLeft: popoverInset,
-        paddingRight: popoverInset,
-        height: 44,
-        gap: 8,
-        flexShrink: 0,
-      }}
-    >
-      <div
-        style={{
-          ...row,
-          padding: 2,
-          background: "#1D1A19",
-          borderRadius: 7,
-        }}
-      >
-        {(["History", "Share"] as const).map((k) => (
-          <button
-            key={k}
-            label={k}
-            id={"tab-" + k}
-            onClick={() => navigate(k)}
-            style={{
-              ...row,
-              height: 24,
-              borderRadius: 5,
-              paddingLeft: 12,
-              paddingRight: 12,
-              background: k === tab ? "#3C3937" : "transparent",
-            }}
-          >
-            <text
-              style={{
-                ...meta,
-                fontSize: 12,
-                fontWeight: 500,
-                color: k === tab ? "#F5F5F4" : "#9C9B99",
-              }}
-            >
-              {k}
-            </text>
-          </button>
-        ))}
-      </div>
-      <div style={fill} />
-      {tab === "History" && (
-        <>
-          <button
-            id="branches"
-            label="Branches"
-            style={{ ...row, gap: 5, padding: 5 }}
-            onClick={() => {
-              view("History");
-              showBranches(!branchList);
-              expand("");
-              writeMessage("");
-            }}
-          >
-            <text style={strong}>Main</text>
-            <div
-              metadata={{ symbol: "chevron.up.chevron.down" }}
-              style={{
-                width: 12,
-                height: 16,
-                symbolSize: 10,
-                color: meta.color,
-              }}
-            />
-          </button>
-        </>
-      )}
-      <button
-        label="Close"
-        id="close-popover"
-        metadata={{ symbol: "xmark" }}
-        style={{ ...composerHit, color: meta.color, symbolSize: 11 }}
-        onClick={() => navigate("Comments")}
-      />
-    </div>
+  // A native NSPopover owns the transient UI. The project and its edits
+  // stay here so the native and web clients share one revision history.
+  const activePrivate = demo?.branches.find(
+    (b) => branchComposition(b) === p.composition.id && b.status !== "Merged",
   );
+  const switchComposition = (id: string) =>
+    env.workspace?.runCommand("openProjectComposition", [sample, id]);
+  async function openPrivate(branch: Branch) {
+    const id = branchComposition(branch);
+    await localCut(env, id, branch.cut, branch.name);
+    navigate("Comments");
+    await switchComposition(id);
+    await env.workspace?.openPanel("inspector");
+  }
+  async function inspectPrivate(branch: Branch) {
+    const cut = await localCut(env, p.composition.id);
+    setCut(cut);
+    resetInspector();
+
+    view("History");
+    expand("edit-" + branch.id);
+  }
   const comparing = demo?.branches.find(
     (b) => expanded === "compare-" + b.id && b.status === "In review",
   );
@@ -1341,158 +1245,21 @@ function Review({ env, p, initial, storageKey }: Props) {
     (b) => expanded === "edit-" + b.id && b.status !== "Merged",
   );
   const version = demo?.history.find((v) => expanded === "diff-" + v.id);
+  const previewBranch = demo?.branches.find(
+    (b) => expanded === "preview-" + b.id,
+  );
   const sync = demo?.projectSync;
   const latest = demo?.history[0];
   const onMac = demo?.history.find((v) => !v.remote) ?? latest;
   const remote = demo?.history.filter((v) => v.remote) ?? [];
-  const edit = (b: Branch) => {
-    resetInspector();
-    view("History");
-    setCut({ ...b.cut });
-    writeMessage("");
-    expand("edit-" + b.id);
-  };
   const review = (b: Branch) => {
-    resetInspector();
-    view("History");
-    choose({});
-    writeMessage("");
+    navigate("History");
     expand("compare-" + b.id);
   };
-  const back = () =>
-    navigate(editing || comparing || version ? "Comments" : tab);
-  const title = (label: string) => (
-    <div style={{ ...row, gap: 8 }}>
-      <text style={{ ...strong, ...fill, fontSize: 15, lineHeight: 22 }}>
-        {label}
-      </text>
-      {btn("back", "Done", back, "accent")}
-    </div>
-  );
-  const input = (label: string, value: string, update: (v: string) => void) => (
-    <div style={{ ...column, gap: 5 }}>
-      <text style={meta}>{label}</text>
-      <div style={{ ...row, height: 30, flexShrink: 0 }}>
-        <Field
-          id={"input-" + label}
-          placeholder={label}
-          value={value}
-          update={update}
-        />
-      </div>
-    </div>
-  );
-  const getLatest = !!remote.length && latest && (
-    <div style={{ ...row, gap: 8 }}>
-      {symbol("icloud.and.arrow.down", 16, "#FF914D")}
-      <text style={{ ...strong, ...fill }}>
-        {remote.length === 1
-          ? "1 new version"
-          : remote.length + " new versions"}
-      </text>
-      {btn(
-        "latest",
-        "Get latest",
-        () => applyVersion({ type: "sync" }, latest.cut),
-        "primary",
-      )}
-    </div>
-  );
-  function branchEditor(b: Branch, c: Cut) {
-    return (
-      <>
-        <div style={line}>
-          {symbol("point.3.connected.trianglepath.dotted", 14)}
-          <text style={strong}>{b.name}</text>
-        </div>
-
-        <text style={meta}>
-          {b.feedback || "Private until you submit this branch."}
-        </text>
-        {input("Headline", c.title, (title) => setCut({ ...c, title }))}
-        {input("Kicker", c.kicker, (kicker) => setCut({ ...c, kicker }))}
-        {(["position", "size"] as const).map((k) => {
-          const pos = k === "position",
-            step = pos ? 60 : 4,
-            min = pos ? 90 : 32,
-            max = pos ? 1010 : 180;
-          return (
-            <div key={k} style={line}>
-              <text style={{ ...text, ...fill }}>
-                {(pos ? "Position   " : "Size   ") +
-                  c[k] +
-                  (pos ? " px" : " pt")}
-              </text>
-              {btn(
-                k + "-minus",
-                pos ? "Higher" : "Smaller",
-                () => setCut({ ...c, [k]: Math.max(min, c[k] - step) }),
-                "subtle",
-                c[k] <= min,
-              )}
-              {btn(
-                k + "-plus",
-                pos ? "Lower" : "Larger",
-                () => setCut({ ...c, [k]: Math.min(max, c[k] + step) }),
-                "subtle",
-                c[k] >= max,
-              )}
-            </div>
-          );
-        })}
-        {btn(
-          "from-mac",
-          "Use current Mac title edits",
-          () => perform(async () => setCut(await localCut(env, main))),
-          "accent",
-        )}
-      </>
-    );
-  }
-  function pageEditor(page: Page) {
-    return (
-      <>
-        {title("Review page")}
-
-        {input("Page title", page.heading, (heading) =>
-          setPage({ ...page, heading }),
-        )}
-        {input("Note for reviewers", page.note, (note) =>
-          setPage({ ...page, note }),
-        )}
-        {input("Deadline (YYYY-MM-DD)", page.deadline, (deadline) =>
-          setPage({ ...page, deadline }),
-        )}
-        {(["vote", "download", "dark"] as const).map((k) => (
-          <div style={line} key={k}>
-            <text style={{ ...text, ...fill }}>
-              {k === "vote"
-                ? "Allow voting"
-                : k === "download"
-                  ? "Allow frame downloads"
-                  : "Dark appearance"}
-            </text>
-            {btn(
-              "toggle-" + k,
-              page[k] ? "On" : "Off",
-              () => setPage({ ...page, [k]: !page[k] }),
-              page[k] ? "primary" : "subtle",
-            )}
-          </div>
-        ))}
-        {btn(
-          "publish",
-          "Save review page",
-          () => run({ type: "publish", page }),
-          "primary",
-          !page.heading.trim(),
-        )}
-      </>
-    );
-  }
-  const inspecting = !!(comparing || editing || version);
+  const inspecting = !!(comparing || editing || version || previewBranch);
   useEffect(() => {
     if (!inspecting || !env.panelHeader) return;
+    void env.workspace?.openPanel("aero-review");
     const show = env.panelHeader.modify("viewer", { hidden: true });
     const side = env.panelHeader.modify("aero-review", { hidden: true });
     return () => {
@@ -1501,553 +1268,166 @@ function Review({ env, p, initial, storageKey }: Props) {
     };
   }, [env, inspecting]);
   const popoverOpen = shared && tab !== "Comments" && !inspecting;
+
   currentRoute.current = (action) => {
-    if (action === "toggle") navigate(popoverOpen ? "Comments" : "History");
+    if (action === "submit" && activePrivate)
+      void perform(() => inspectPrivate(activePrivate));
+    else if (action === "main") void switchComposition(main);
+    else if (action === "comments") {
+      if (inspecting && activeBranch)
+        setSection(tabOptions.indexOf("Comments"));
+      else if (inspecting) navigate("Comments");
+      else {
+        if (popoverOpen) navigate("Comments");
+        void env.workspace?.togglePanel("aero-review");
+      }
+    } else if (action === "toggle")
+      navigate(popoverOpen ? "Comments" : "History");
     else if (popoverOpen) navigate("Comments");
   };
-  const reviews = demo?.branches.filter((b) => b.status === "In review") ?? [];
-  // The popover is hosted in a scroll view. Size its body to the visible rows,
-  // leaving the header fixed and scrolling longer histories.
-  function popoverHeight() {
-    if (!demo) return 80;
-    if (expanded === "fork") return 172;
-    if (expanded) return 414;
-    if (tab === "Share") return Math.min(465, 262 + 40 * demo.people.length);
-    if (branchList) {
-      const branches = demo.branches.filter((b) => b.status !== "Merged");
-      return Math.min(450, (remote.length ? 146 : 106) + 52 * branches.length);
+  useEffect(() => {
+    if (!shared || !env.toolbar) return;
+    if (activePrivate)
+      return env.toolbar.contribute({
+        id: "aero-submit",
+        zone: "trailing",
+        label: "Submit branch…",
+        icon: "square.and.arrow.up",
+        tooltip: "Check your changes before submitting",
+        onClick: () => currentRoute.current("submit"),
+      });
+  }, [env, shared, activePrivate?.id]);
+  useEffect(
+    () =>
+      env.toolbar?.contribute({
+        id: "aero-comments",
+        label: "Comments",
+        icon: "bubble.left",
+        zone: "trailing",
+        tooltip: "Comments",
+        onClick: () => currentRoute.current("comments"),
+      }),
+    [env],
+  );
+  function handleVersions(value: unknown) {
+    if (typeof value !== "string" || !demo || !latest) return;
+    const [action, id, arg] = JSON.parse(value) as string[];
+    const branch = demo.branches.find((b) => b.id === id);
+    const item = demo.history.find((v) => v.id === id);
+    switch (action) {
+      case "dismiss":
+        navigate("Comments");
+        break;
+      case "tab":
+        navigate(id === "Share" ? "Share" : "History");
+        break;
+      case "branch":
+        if (branch?.status === "In review") review(branch);
+        else if (branch) void perform(() => openPrivate(branch));
+        break;
+      case "compareBranch":
+        if (branch?.status === "In review") review(branch);
+        else if (branch) expand("preview-" + id);
+        break;
+      case "compare":
+        if (item) expand("diff-" + id);
+        break;
+      case "restore":
+        if (item) applyVersion({ type: "restore", id }, item.cut);
+        break;
+      case "sync":
+        applyVersion({ type: "sync" }, latest.cut);
+        break;
+      case "invite":
+        if (arg === "Remove" || roles.includes(arg as Role))
+          void run({ type: "invite", name: id, role: arg as Role | "Remove" });
+        break;
+      case "access":
+        if (id === "Restricted" || roles.includes(id as Role))
+          void run({ type: "access", role: id as Role | "Restricted" });
+        break;
+      case "page":
+        void run({ type: "publish", page: JSON.parse(id) as Page });
+        break;
+      case "open":
+        web("/launch-film");
+        break;
+      case "copy":
+        void perform(async () => {
+          if (!env.clipboard) throw Error("Clipboard unavailable.");
+          await env.clipboard.writeText(baseURL + "/launch-film");
+          await env.workspace?.notify("Local preview link copied.");
+        });
+        break;
+      case "save":
+        void perform(async () => {
+          const cut = await localCut(env, main);
+          await send({ type: "save", name: arg, author: "You · Mac", cut });
+        });
+        break;
+      case "create":
+        void perform(async () => {
+          const cut =
+            item?.cut ??
+            (expanded === "fork" ? forkCut : undefined) ??
+            (await localCut(env, main));
+          const uid = "b" + Date.now();
+          const next = await send({ type: "branch", id: uid, name: arg, cut });
+          await openPrivate(next.branches.find((b) => b.id === uid)!);
+        });
+        break;
     }
-    const reviewHeight = reviews.length ? 46 * reviews.length + 13 : 0;
-    const historyHeight = 51 * demo.history.length + (remote.length ? 40 : 0);
-    return Math.min(450, 60 + historyHeight + reviewHeight);
   }
-  const auxiliary = (
-    <div
-      style={{
-        ...column,
-        ...fill,
-        background: inspecting ? t("colors.panel") : "#292524",
-        ...(!inspecting
-          ? { borderRadius: 14, borderColor: "#403C3A", borderWidth: 1 }
-          : {}),
-      }}
-    >
-      {!inspecting && tabs}
-      <div
-        key={tab + expanded}
-        style={{
-          ...column,
-          ...fill,
-          overflow: "scroll",
-          gap: 12,
-          padding: popoverInset,
-          ...(!inspecting
-            ? {
-                minHeight: popoverHeight(),
-                flexGrow: 0,
-                flexShrink: 1,
-              }
-            : {}),
+  const auxiliary =
+    demo && online ? (
+      <button
+        id="versions"
+        label="History and sharing"
+        onClick={(e) => handleVersions(e.value)}
+        metadata={{
+          versionsPopover: JSON.stringify({
+            history: demo.history.map(({ id, name, author, remote }) => ({
+              id,
+              name: name.replace(/^Headline in /, "Title in "),
+              author,
+              remote,
+            })),
+            branches: demo.branches.map(
+              ({ id, name, status, submitted, base }) => ({
+                id,
+                name,
+                status,
+                comment: demo.notes.find(
+                  (n) => n.branchId === id && !n.resolved,
+                )?.text,
+                changes: submitted
+                  ? Number(
+                      submitted.size !== base.size ||
+                        submitted.position !== base.position ||
+                        submitted.title !== base.title,
+                    ) +
+                    Number(
+                      submitted.kicker !== base.kicker ||
+                        submitted.position !== base.position,
+                    )
+                  : 0,
+              }),
+            ),
+            people: demo.people,
+            access: demo.access,
+            page: demo.page,
+            tab,
+            pending,
+            error,
+            fork: expanded === "fork",
+          }),
         }}
       >
-        {!demo || !latest || !onMac || !sync || !online ? (
-          <text style={meta}>Connecting to the local Aero preview…</text>
-        ) : expanded === "fork" && forkCut ? (
-          <>
-            {title("Branch from here")}
-            {input("Branch name", message, writeMessage)}
-            {btn(
-              "create",
-              "Create private branch",
-              () =>
-                perform(async () => {
-                  const id = "b" + Date.now();
-                  const next = await send({
-                    type: "branch",
-                    id,
-                    cut: forkCut,
-                    name: message,
-                  });
-                  edit(next.branches.find((b) => b.id === id)!);
-                }),
-              "primary",
-              !message.trim(),
-            )}
-          </>
-        ) : tab === "Share" ? (
-          expanded === "page" && draftPage ? (
-            pageEditor(draftPage)
-          ) : expanded === "invite" || expanded === "access" ? (
-            <>
-              {title(expanded === "access" ? "Link access" : "People")}
-              {expanded === "invite" &&
-                input("Name or email", message, writeMessage)}
-              {(expanded === "access"
-                ? (["Restricted", ...roles] as const)
-                : roles
-              ).map((r) =>
-                btn(
-                  "role-" + r,
-                  r,
-                  () =>
-                    expanded === "access"
-                      ? run({ type: "access", role: r })
-                      : r !== "Restricted" && setRole(r),
-                  r === (expanded === "access" ? demo.access : role)
-                    ? "primary"
-                    : "subtle",
-                ),
-              )}
-              {expanded === "invite" && (
-                <div style={line}>
-                  {btn(
-                    "invite",
-                    "Save access",
-                    () => run({ type: "invite", role, name: message }),
-                    "primary",
-                    !message.trim(),
-                  )}
-                  {demo.people.some((p) => p.name === message) &&
-                    btn(
-                      "remove",
-                      "Remove",
-                      () =>
-                        run({
-                          type: "invite",
-                          role: "Remove",
-                          name: message,
-                        }),
-                      "plain",
-                    )}
-                </div>
-              )}
-              <text style={meta}>
-                Preview permissions only. No invitations are sent.
-              </text>
-            </>
-          ) : (
-            <div style={{ ...column, gap: 12, flexShrink: 0 }}>
-              <div style={{ ...row, gap: 8, height: 28 }}>
-                <Field
-                  id="invite-name"
-                  placeholder="Name or email"
-                  value={message}
-                  update={writeMessage}
-                />
-                <button
-                  id="invite-person"
-                  label="Invite"
-                  disabled={!message.trim()}
-                  onClick={() => {
-                    setRole("Can comment");
-                    expand("invite");
-                  }}
-                  style={{
-                    ...row,
-                    background: "#3A3735",
-                    height: 28,
-                    borderRadius: 7,
-                    paddingLeft: 12,
-                    paddingRight: 12,
-                  }}
-                >
-                  <text
-                    style={{
-                      ...shareText,
-                      color: message.trim() ? "#F5F5F4" : "#B4B3B2",
-                      fontWeight: 500,
-                    }}
-                  >
-                    Invite
-                  </text>
-                </button>
-              </div>
-              <div style={{ ...column, gap: 8, flexShrink: 0 }}>
-                {[{ name: "You", role: "Owner" as const }, ...demo.people].map(
-                  (person, i) => {
-                    const own = i === 0;
-                    return (
-                      <div
-                        key={person.name + i}
-                        style={{ ...row, height: 32, gap: 10 }}
-                      >
-                        <div
-                          style={{
-                            ...row,
-                            justifyContent: "center",
-                            width: 26,
-                            height: 26,
-                            borderRadius: 13,
-                            background: ["#4B6371", "#83556D", "#2D5A3D"][
-                              i % 3
-                            ],
-                          }}
-                        >
-                          <text
-                            style={{
-                              ...strong,
-                              color: "#FFFFFF",
-                              fontSize: 11,
-                              lineHeight: 14,
-                            }}
-                          >
-                            {own ? "C" : person.name[0]?.toUpperCase()}
-                          </text>
-                        </div>
-                        <div style={{ ...column, ...fill, gap: 1 }}>
-                          <text
-                            style={{
-                              ...shareText,
-                              whiteSpace: "nowrap",
-                              textOverflow: "ellipsis",
-                            }}
-                          >
-                            {person.name}
-                          </text>
-                        </div>
-                        {person.role === "Owner" ? (
-                          <text style={shareMuted}>Owner</text>
-                        ) : (
-                          <button
-                            label={person.name + " · " + person.role}
-                            id={"access-" + i}
-                            style={{ ...row, height: 28, gap: 4 }}
-                            onClick={() => {
-                              writeMessage(person.name);
-                              setRole(person.role);
-                              expand("invite");
-                            }}
-                          >
-                            <text style={{ ...shareMuted, color: "#B4B3B2" }}>
-                              {person.role}
-                            </text>
-                            {symbol("chevron.up.chevron.down", 10)}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  },
-                )}
-              </div>
-              <div
-                style={{ height: 1, background: "#403C3A", flexShrink: 0 }}
-              />
-              <div style={{ ...row, gap: 10, height: 38 }}>
-                <button
-                  label="Open review"
-                  id="open-link"
-                  onClick={() => web("/launch-film")}
-                  style={{ ...row, ...fill, gap: 10 }}
-                >
-                  <div
-                    style={{
-                      ...column,
-                      width: 58,
-                      height: 38,
-                      padding: 4,
-                      gap: 3,
-                      borderRadius: 6,
-                      background: "#FFFFFF",
-                    }}
-                  >
-                    <div
-                      style={{
-                        height: 22,
-                        borderRadius: 3,
-                        overflow: "hidden",
-                        background: "#421F0D",
-                      }}
-                    >
-                      {!!poster && (
-                        <img
-                          resource={poster}
-                          alt="Review page"
-                          style={{ width: 50, height: 22, borderRadius: 3 }}
-                        />
-                      )}
-                    </div>
-                    <div style={{ ...row, gap: 3 }}>
-                      <div
-                        style={{
-                          ...fill,
-                          height: 5,
-                          borderRadius: 2,
-                          background: "#E5E5E5",
-                        }}
-                      />
-                      <div
-                        style={{
-                          ...fill,
-                          height: 5,
-                          borderRadius: 2,
-                          background: "#FA6310",
-                        }}
-                      />
-                    </div>
-                  </div>
-                  <div style={{ ...column, ...fill, gap: 3 }}>
-                    <text
-                      style={{ ...shareText, fontSize: 12.5, fontWeight: 500 }}
-                    >
-                      {baseURL.replace("http://", "") + "/launch-film"}
-                    </text>
-                    <div style={{ ...row, gap: 4 }}>
-                      {symbol("point.3.connected.trianglepath.dotted", 12)}
-                      <text style={shareMuted}>Main</text>
-                    </div>
-                  </div>
-                </button>
-                <button
-                  id="customize"
-                  label="Edit review page"
-                  onClick={() => {
-                    setPage({ ...demo.page });
-                    expand("page");
-                  }}
-                  style={{
-                    ...row,
-                    height: 24,
-                    gap: 4,
-                    paddingLeft: 8,
-                    paddingRight: 8,
-                    borderRadius: 6,
-                    background: "#393534",
-                  }}
-                >
-                  {symbol("pencil", 12)}
-                  <text
-                    style={{ ...shareText, fontSize: 12, color: "#D4D3D1" }}
-                  >
-                    Edit
-                  </text>
-                </button>
-              </div>
-              <button
-                id="access"
-                label="Link access"
-                onClick={() => expand("access")}
-                style={{
-                  ...row,
-                  height: 34,
-                  gap: 8,
-                  paddingLeft: 11,
-                  paddingRight: 11,
-                  background: "#22201E",
-                  borderWidth: 1,
-                  borderColor: "#403C3A",
-                  borderRadius: 8,
-                }}
-              >
-                {symbol("globe", 15)}
-                <text style={{ ...shareText, ...fill, fontSize: 12.5 }}>
-                  {demo.access === "Restricted"
-                    ? "Only invited people can access"
-                    : "Anyone with the link " + demo.access.toLowerCase()}
-                </text>
-                {symbol("chevron.down", 11)}
-              </button>
-              <button
-                id="copy-link"
-                label="Copy Link"
-                disabled={pending}
-                onClick={() =>
-                  perform(async () => {
-                    if (!env.clipboard) throw Error("Clipboard unavailable.");
-                    await env.clipboard.writeText(baseURL + "/launch-film");
-                    await env.workspace?.notify("Local preview link copied.");
-                  })
-                }
-                style={{
-                  ...row,
-                  justifyContent: "center",
-                  height: 30,
-                  background: "#FA6310",
-                  borderRadius: 7,
-                }}
-              >
-                <text
-                  style={{ ...shareText, color: "#FFFFFF", fontWeight: 500 }}
-                >
-                  Copy Link
-                </text>
-              </button>
-            </div>
-          )
-        ) : (
-          <>
-            {branchList || expanded === "save" ? (
-              <>
-                <div style={line}>
-                  <text style={{ ...strong, ...fill }}>Launch Film · Main</text>
-                  {btn(
-                    "save-version",
-                    "Save version…",
-                    () => {
-                      writeMessage("");
-                      expand("save");
-                    },
-                    "accent",
-                  )}
-                </div>
-                {expanded === "save" && (
-                  <>
-                    {input("Version name", message, writeMessage)}
-                    {btn(
-                      "save",
-                      "Save title edits",
-                      () =>
-                        perform(async () => {
-                          const cut = await localCut(env, main);
-                          await send({
-                            type: "save",
-                            name: message,
-                            cut,
-                            author: "You · Mac",
-                          });
-                          back();
-                        }),
-                      "primary",
-                      !message.trim(),
-                    )}
-                  </>
-                )}
-                {getLatest}
-
-                {heading("Branches")}
-                {demo.branches
-                  .filter((b) => b.status !== "Merged")
-                  .map((b) => (
-                    <div key={b.id} style={{ ...column, gap: 4 }}>
-                      <div style={line}>
-                        <div style={{ ...column, ...fill, gap: 3 }}>
-                          <text style={strong}>{b.name}</text>
-                          <text style={meta}>{b.status}</text>
-                        </div>
-                        {b.status === "In review"
-                          ? btn(
-                              "review-" + b.id,
-                              "Review",
-                              () => review(b),
-                              "accent",
-                            )
-                          : btn(
-                              "edit-" + b.id,
-                              "Edit branch",
-                              () => edit(b),
-                              "accent",
-                            )}
-                      </div>
-                      {!!b.feedback && <text style={meta}>{b.feedback}</text>}
-                    </div>
-                  ))}
-              </>
-            ) : (
-              <>
-                {reviews.map((b) => (
-                  <div key={b.id} style={line}>
-                    <div style={{ ...column, ...fill }}>
-                      <text style={strong}>{b.name}</text>
-                      <text style={meta}>Branch for review</text>
-                    </div>
-                    {btn("review-" + b.id, "Review", () => review(b), "accent")}
-                  </div>
-                ))}
-                {reviews.length > 0 && <div style={rule} />}
-                {getLatest}
-                {demo.history.map((v, i) => (
-                  <div key={v.id} style={{ ...column, gap: 8 }}>
-                    {!v.remote && (i === 0 || demo.history[i - 1].remote) && (
-                      <text style={meta}>On this Mac</text>
-                    )}
-                    <button
-                      label={v.name}
-                      id={"version-" + v.id}
-                      onClick={() => {
-                        expand(expanded === v.id ? "" : v.id);
-                        writeMessage("");
-                      }}
-                      style={{
-                        ...row,
-                        gap: 12,
-                        paddingTop: 2,
-                        paddingBottom: 2,
-                      }}
-                    >
-                      <div style={{ ...column, ...fill, gap: 3 }}>
-                        <text
-                          style={{
-                            ...strong,
-                            whiteSpace: "nowrap",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {v.name}
-                        </text>
-                        <text
-                          style={{
-                            ...meta,
-                            color: v.remote ? accent : meta.color,
-                          }}
-                        >
-                          {v.author + (v.remote ? "  ·  Not on this Mac" : "")}
-                        </text>
-                      </div>
-                      <div
-                        style={{
-                          ...column,
-                          width: 62,
-                          height: 35,
-                          flexShrink: 0,
-                        }}
-                      >
-                        {still(v.cut, 35)}
-                      </div>
-                    </button>
-                    {expanded === v.id && (
-                      <>
-                        <div style={line}>
-                          {btn(
-                            "compare",
-                            "Compare",
-                            () => expand("diff-" + v.id),
-                            "accent",
-                          )}
-                          {btn("start", "Branch from here", () =>
-                            startFrom(v.cut),
-                          )}
-                          {btn(
-                            "restore",
-                            "Restore…",
-                            () => expand("restore" + v.id),
-                            "plain",
-                          )}
-                        </div>
-                      </>
-                    )}
-                    {expanded === "restore" + v.id && (
-                      <>
-                        <text style={meta}>
-                          Restore these title settings as a new version?
-                        </text>
-                        {btn(
-                          "confirm",
-                          "Restore version",
-                          () =>
-                            applyVersion({ type: "restore", id: v.id }, v.cut),
-                          "primary",
-                        )}
-                      </>
-                    )}
-                  </div>
-                ))}
-              </>
-            )}
-          </>
-        )}
-      </div>
-      {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
-    </div>
-  );
+        <text style={shareText}>History and sharing</text>
+      </button>
+    ) : (
+      <text style={meta}>Connecting to the local Aero preview…</text>
+    );
   const base = editing
     ? (editing.submitted ?? latest?.cut)
     : comparing
@@ -2055,18 +1435,28 @@ function Review({ env, p, initial, storageKey }: Props) {
       : onMac?.cut;
   const other =
     version?.cut ??
+    previewBranch?.cut ??
     (editing ? draftCut : (comparing?.submitted ?? comparing?.cut));
   const activeBranch = editing ?? comparing;
-  const otherLabel = version?.name ?? activeBranch?.name ?? "Edit";
+  const otherLabel =
+    version?.name ?? previewBranch?.name ?? activeBranch?.name ?? "Edit";
   const changed = props.filter((k) => base && other && base[k] !== other[k]);
   const conflictsHere = comparing && base ? conflicts(comparing, base) : [];
   const unresolved = conflictsHere.filter((k) => choices[k] === undefined);
   const privateNotes = editing
-    ? queued.filter((n) => n.branchId === editing.id)
+    ? [
+        ...queued.filter((n) => n.branchId === editing.id),
+        ...local.filter((n) => !n.resolved),
+      ]
     : [];
-  const discussion = activeBranch
-    ? notes.filter((n) => n.branchId === activeBranch.id && !n.resolved)
-    : [];
+  const discussion =
+    activeBranch && demo
+      ? demo.notes.filter((n) => n.branchId === activeBranch.id && !n.resolved)
+      : [];
+  useEffect(() => {
+    if (branchReply && !discussion.some((n) => n.id === branchReply.id))
+      setBranchReply(undefined);
+  }, [demo, activeBranch?.id, branchReply?.id]);
   const detailsFor = (k: Key) => {
     if (!base || !other) return "";
     if (k === "position")
@@ -2079,20 +1469,73 @@ function Review({ env, p, initial, storageKey }: Props) {
     if (k === "size") return base.size + " → " + other.size + " pt";
     return "Text changed";
   };
-  const changes = [
-    { name: "Headline", keys: changed.filter((k) => k !== "kicker") },
+  const changes: { id: string; name: string; keys: Key[] }[] = [
+    { id: "title", name: "Title", keys: changed.filter((k) => k !== "kicker") },
     {
-      name: "Kicker",
+      id: "subtitle",
+      name: "Text above title",
       keys: changed.filter((k) => k === "kicker" || k === "position"),
     },
   ].filter((c) => c.keys.length);
   const mark = "#F59E0A";
   const sectionText = { ...shareMuted, color: "#B4B3B2" };
   const tabOptions = editing
-    ? [submitting ? "Submit branch" : "Private branch", "Comments"]
+    ? ["Submit branch", "Comments"]
     : comparing
       ? ["Changes", "Properties", "Comments"]
       : ["Changes", "Properties"];
+  const inDiscussion = !!activeBranch && tabOptions[section] === "Comments";
+  const visibleNotes = activeBranch
+    ? [
+        ...privateNotes,
+        ...(demo?.notes.filter((n) => n.branchId === activeBranch?.id) ?? []),
+      ]
+    : notes;
+  latestNotes.current = visibleNotes;
+  const query = mentionQuery(draft);
+  const choosing = query !== undefined;
+  const canPost =
+    !pending &&
+    !choosing &&
+    (files.length > 0 || refs.length > 0 || draft.trim().length > 0);
+  const results: Reference[] = [
+    ...p.layers.map((l) => ({ kind: "layer" as const, id: l.id })),
+    ...visibleNotes.map((n) => ({ kind: "comment" as const, id: n.id })),
+  ].filter(
+    (r) =>
+      !refs.some((t) => matches(t, r)) &&
+      [
+        referenceLabel(r, p, visibleNotes),
+        r.kind === "comment"
+          ? visibleNotes.find((n) => n.id === r.id)?.text
+          : "",
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(query?.toLowerCase() ?? ""),
+  );
+  function toggle(r: Reference) {
+    tag(
+      refs.some((a) => matches(a, r))
+        ? refs.filter((a) => !matches(a, r))
+        : [...refs, r],
+    );
+    if (query !== undefined) type(draft.slice(0, -query.length - 1));
+
+    warn("");
+  }
+  const openCount = visibleNotes.filter((n) => !n.resolved).length;
+  const filterLabel = resolved
+    ? `Resolved (${visibleNotes.length - openCount}) · Show open comments`
+    : `Open (${openCount}) · Show resolved comments`;
+  const filtered = visibleNotes.filter(
+    (n) =>
+      !!n.resolved === resolved &&
+      [n.author, n.text, ...(n.replies ?? []), timecode(n.frame, fps)]
+        .join(" ")
+        .toLowerCase()
+        .includes(search.toLowerCase()),
+  );
   const origin = editing?.submitted ? "Last submitted" : "Main";
   function primary(
     id: string,
@@ -2122,52 +1565,278 @@ function Review({ env, p, initial, storageKey }: Props) {
       </button>
     );
   }
-  const revisionPanel =
-    inspecting && base && other && demo ? (
-      <div style={{ ...column, ...fill, background: "#191815" }}>
+  function commentRow(n: Note, inComparison = false) {
+    const ref: Reference = { kind: "comment", id: n.id },
+      selected = active === n.id;
+    const isPrivate = inComparison && privateNotes.includes(n);
+    const replying = inComparison ? !!branchReply : !!editor;
+    const showingReply = inComparison && branchReply?.id === n.id;
+    const inset = inComparison && !inDiscussion ? 0 : panelInset;
+    return (
+      <div key={n.id} style={{ ...column, flexShrink: 0 }}>
+        <div style={rule} />
         <div
           style={{
             ...row,
-            gap: 4,
-            paddingLeft: panelInset,
-            paddingRight: panelInset,
-            height: 48,
-            flexShrink: 0,
+            alignItems: "start",
+            background: selected && !inComparison ? surface : "transparent",
           }}
         >
-          {tabOptions.map((name, i) => (
-            <button
-              key={i}
-              id={"inspect-" + i}
-              label={name}
-              onClick={() => setSection(i)}
-              style={{
-                ...row,
-                gap: 5,
-                paddingLeft: 10,
-                paddingRight: 10,
-                borderRadius: 7,
-                height: 28,
-                background: section === i ? "#363332" : "transparent",
-              }}
-            >
-              <text
-                style={{
-                  ...shareText,
-                  color: section === i ? "#F5F5F4" : "#B4B3B2",
-                }}
-              >
-                {name}
+          <div
+            style={{
+              width: inComparison ? 0 : 2,
+              alignSelf: "stretch",
+              background: selected ? t("colors.accent") : "transparent",
+            }}
+          />
+          <div
+            style={{
+              ...row,
+              justifyContent: "center",
+              width: 24,
+              height: 24,
+              borderRadius: 12,
+              marginTop: panelInset,
+              marginLeft: Math.max(0, inset - 2),
+              background:
+                n.author === "Dana"
+                  ? "#087CD9"
+                  : n.author === "Rui"
+                    ? "#218A68"
+                    : "#4E6473",
+            }}
+          >
+            <text style={{ ...strong, fontSize: 11, color: "#FFFFFF" }}>
+              {n.author[0]}
+            </text>
+          </div>
+          <div
+            style={{
+              ...column,
+              ...fill,
+              paddingLeft: 8,
+              paddingRight: inset,
+              paddingTop: panelInset,
+              paddingBottom: panelInset,
+              gap: 4,
+            }}
+          >
+            <div style={{ ...row, gap: 8 }}>
+              <text style={strong}>{n.author}</text>
+              <text style={{ ...meta, ...fill }}>
+                {isPrivate
+                  ? "Private"
+                  : (demo?.branches.find((b) => b.id === n.branchId)?.name ??
+                    n.source)}
               </text>
-              {name === "Comments" &&
-                !!(privateNotes.length + discussion.length) && (
-                  <text style={{ ...shareMuted, color: accent }}>
-                    {String(privateNotes.length + discussion.length)}
-                  </text>
+              <Button
+                id={"jump-" + n.id}
+                label={timecode(n.frame, fps)}
+                kind="chip"
+                click={() => jump(n)}
+              />
+            </div>
+            <text style={{ ...text, lineHeight: 19 }}>{n.text}</text>
+            {n.image &&
+              btn(
+                "capture-" + n.id,
+                "View capture",
+                () => web("/image/" + encodeURIComponent(n.image!)),
+                "accent",
+              )}
+            {n.files?.map((file, i) => (
+              <button
+                key={file.id}
+                id={"file-" + n.id + "-" + i}
+                label={file.name}
+                metadata={{ userGestureOnly: true }}
+                onClick={() =>
+                  shared && !isPrivate && (!inPrivate || inComparison)
+                    ? web("/file/" + encodeURIComponent(file.id))
+                    : void env.shell?.revealInFinder(file.id)
+                }
+                style={{ ...row, gap: 5 }}
+              >
+                <div
+                  metadata={{ symbol: "paperclip" }}
+                  style={{
+                    width: 14,
+                    height: 14,
+                    symbolSize: 12,
+                    color: accent,
+                  }}
+                />
+                <text
+                  style={{
+                    ...meta,
+                    ...fill,
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                    color: accent,
+                  }}
+                >
+                  {file.name}
+                </text>
+              </button>
+            ))}
+            {n.replies?.map((reply, i) => (
+              <text key={i} style={{ ...meta, paddingTop: 3 }}>
+                You · {reply}
+              </text>
+            ))}
+            {isPrivate ? (
+              <div style={row}>
+                {btn(
+                  "remove-" + n.id,
+                  "Remove",
+                  () =>
+                    perform(() =>
+                      local.includes(n)
+                        ? save(local.filter((d) => d.id !== n.id))
+                        : saveQueued(queued.filter((d) => d.id !== n.id)),
+                    ),
+                  "plain",
                 )}
-            </button>
-          ))}
+              </div>
+            ) : showingReply && branchReply ? (
+              <div style={{ ...column, gap: 6, paddingTop: 4 }}>
+                <Field
+                  id="branch-reply"
+                  lines
+                  placeholder="Write a reply…"
+                  value={branchReply.text}
+                  update={(text) => setBranchReply({ id: n.id, text })}
+                />
+                <div style={{ ...row, justifyContent: "end", gap: 12 }}>
+                  {btn(
+                    "cancel-reply",
+                    "Cancel",
+                    () => setBranchReply(undefined),
+                    "plain",
+                  )}
+                  {btn(
+                    "post-reply",
+                    "Reply",
+                    postReply,
+                    "primary",
+                    !branchReply.text.trim(),
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div style={{ ...row, gap: 12 }}>
+                {!n.resolved && (
+                  <Button
+                    id={"reply-" + n.id}
+                    label="Reply"
+                    click={() => {
+                      select(n.id);
+                      if (inComparison) {
+                        setBranchReply({ id: n.id, text: "" });
+                        return;
+                      }
+                      compose({ reply: n.id, frame: n.frame });
+                      write("");
+                    }}
+                    disabled={replying || pending}
+                  />
+                )}
+                <Button
+                  id={"tag-" + n.id}
+                  label="@ Add to prompt"
+                  kind={selected ? "accent" : "plain"}
+                  click={() => {
+                    select(n.id);
+                    void transfer(ref, [n]);
+                  }}
+                />
+                <div style={fill} />
+                <button
+                  id={"resolve-" + n.id}
+                  label={n.resolved ? "Reopen" : "Resolve"}
+                  title={n.resolved ? "Reopen" : "Resolve"}
+                  tabIndex={0}
+                  onClick={() =>
+                    inComparison
+                      ? perform(() =>
+                          send({
+                            type: "resolve",
+                            id: n.id,
+                            resolved: !n.resolved,
+                          }),
+                        )
+                      : save(
+                          notes.map((c) =>
+                            c.id === n.id ? { ...n, resolved: !n.resolved } : c,
+                          ),
+                        )
+                  }
+                  disabled={replying || pending}
+                  style={{ ...composerHit, opacity: replying ? 0.45 : 1 }}
+                >
+                  {symbol(
+                    n.resolved
+                      ? "arrow.uturn.backward.circle"
+                      : "checkmark.circle",
+                    16,
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
+      </div>
+    );
+  }
+  const comparisonTabs = (
+    <div
+      style={{
+        ...row,
+        gap: 4,
+        paddingLeft: panelInset,
+        paddingRight: panelInset,
+        height: 48,
+        flexShrink: 0,
+      }}
+    >
+      {tabOptions.map((name, i) => (
+        <button
+          key={i}
+          id={"inspect-" + i}
+          label={name}
+          onClick={() => setSection(i)}
+          style={{
+            ...row,
+            gap: 5,
+            paddingLeft: 10,
+            paddingRight: 10,
+            borderRadius: 7,
+            height: 28,
+            background: section === i ? "#363332" : "transparent",
+          }}
+        >
+          <text
+            style={{
+              ...shareText,
+              color: section === i ? "#F5F5F4" : "#B4B3B2",
+            }}
+          >
+            {name}
+          </text>
+          {name === "Comments" &&
+            !!(privateNotes.length + discussion.length) && (
+              <text style={{ ...shareMuted, color: accent }}>
+                {String(privateNotes.length + discussion.length)}
+              </text>
+            )}
+        </button>
+      ))}
+    </div>
+  );
+  const revisionPanel =
+    !inDiscussion && inspecting && base && other && demo ? (
+      <div style={{ ...column, ...fill, background: "#191815" }}>
+        {comparisonTabs}
         <div
           style={{
             ...column,
@@ -2177,78 +1846,9 @@ function Review({ env, p, initial, storageKey }: Props) {
             paddingTop: 8,
             gap: 12,
           }}
-          key={expanded + section + String(submitting)}
+          key={expanded + section}
         >
-          {tabOptions[section] === "Comments" && activeBranch ? (
-            <>
-              <div style={line}>
-                {symbol("point.3.connected.trianglepath.dotted", 15)}
-                <text style={{ ...strong, ...fill }}>{activeBranch.name}</text>
-              </div>
-              {editing && (
-                <text style={sectionText}>
-                  Private until you submit this branch.
-                </text>
-              )}
-              {[...privateNotes, ...discussion].map((n) => (
-                <div key={n.id} style={{ ...column, gap: 5, paddingTop: 6 }}>
-                  <div style={line}>
-                    <text style={strong}>{n.author}</text>
-                    <text style={{ ...sectionText, ...fill }}>
-                      {privateNotes.includes(n) ? "Private" : n.source}
-                    </text>
-                    {btn(
-                      "seek-" + n.id,
-                      timecode(n.frame, fps),
-                      () => jump(n),
-                      "accent",
-                    )}
-                  </div>
-                  <text style={text}>{n.text}</text>
-                  {n.replies?.map((r, i) => (
-                    <text key={i} style={sectionText}>
-                      {r}
-                    </text>
-                  ))}
-                  {privateNotes.includes(n) ? (
-                    btn(
-                      "remove-" + n.id,
-                      "Remove",
-                      () =>
-                        perform(() =>
-                          saveQueued(queued.filter((d) => d.id !== n.id)),
-                        ),
-                      "plain",
-                    )
-                  ) : (
-                    <div style={line}>
-                      {btn(
-                        "reply-" + n.id,
-                        "Reply",
-                        () => {
-                          navigate("Comments");
-                          select(n.id);
-                          compose({ reply: n.id, frame: n.frame });
-                          write("");
-                        },
-                        "plain",
-                      )}
-                      {btn(
-                        "resolve-" + n.id,
-                        "Resolve",
-                        () => runComment(n.id),
-                        "plain",
-                      )}
-                    </div>
-                  )}
-                  <div style={rule} />
-                </div>
-              ))}
-              {!privateNotes.length && !discussion.length && (
-                <text style={sectionText}>No comments on this branch yet.</text>
-              )}
-            </>
-          ) : section === 1 && !editing ? (
+          {section === 1 && !editing ? (
             <>
               <text style={strong}>Title properties</text>
               {props.map((k) => (
@@ -2261,8 +1861,6 @@ function Review({ env, p, initial, storageKey }: Props) {
                 </div>
               ))}
             </>
-          ) : editing && draftCut && !submitting ? (
-            branchEditor(editing, draftCut)
           ) : (
             <>
               <div style={{ ...column, gap: 10 }}>
@@ -2301,9 +1899,13 @@ function Review({ env, p, initial, storageKey }: Props) {
                   ? "1 layer changed"
                   : changes.length + " layers changed"}
               </text>
-              {changes.map(({ name, keys }) => {
+              {changes.map(({ id, name, keys }) => {
                 const conflict = keys.some((k) => unresolved.includes(k));
-                const open = opened === name;
+                const open = !!opened[id];
+                const step = Math.min(steps[id] ?? 0, keys.length - 1);
+                const goStep = (next: number) =>
+                  setSteps((prev) => ({ ...prev, [id]: next }));
+                const guided = !!comparing && keys.length > 1;
                 const summary = keys.map(detailsFor).join(" · ");
                 const selected = keys.some(
                   (k) =>
@@ -2311,21 +1913,25 @@ function Review({ env, p, initial, storageKey }: Props) {
                     (comparing ? other[k] !== comparing.base[k] : true),
                 );
                 return (
-                  <div
-                    key={name}
-                    style={{
-                      ...column,
-                      borderRadius: 14,
-                      background: open || conflict ? "#363332" : "transparent",
-                      padding: 8,
-                      gap: 12,
-                    }}
-                  >
+                  <div key={id} style={{ ...column, flexShrink: 0 }}>
                     <button
                       label={name}
                       id={"layer-" + name}
-                      onClick={() => setOpened(open ? "" : name)}
-                      style={{ ...row, gap: 8 }}
+                      aria-expanded={open}
+                      metadata={{
+                        hoverGroup: true,
+                        hoverStyle: { background: "#282522" },
+                      }}
+                      onClick={() =>
+                        setOpened((prev) => ({ ...prev, [id]: !prev[id] }))
+                      }
+                      style={{
+                        ...row,
+                        gap: 8,
+                        paddingTop: 5,
+                        paddingBottom: 5,
+                        borderRadius: 6,
+                      }}
                     >
                       {conflict ? (
                         symbol("exclamationmark.triangle", 15, mark)
@@ -2371,10 +1977,23 @@ function Review({ env, p, initial, storageKey }: Props) {
                           {summary}
                         </text>
                       </div>
-                      {symbol(open ? "chevron.up" : "chevron.down", 10)}
+                      <div
+                        metadata={{ symbol: "chevron.right", disclose: open }}
+                        style={{
+                          width: 12,
+                          height: 12,
+                          symbolSize: 10,
+                          color: meta.color,
+                        }}
+                      />
                     </button>
-                    {open &&
-                      keys.map((k) => (
+                    <LayerDetails
+                      open={open}
+                      height={
+                        guided ? 125 : keys.length * (comparing ? 85 : 51)
+                      }
+                    >
+                      {(guided ? keys.slice(step, step + 1) : keys).map((k) => (
                         <div key={k} style={{ ...column, gap: 5 }}>
                           <text
                             style={
@@ -2395,7 +2014,14 @@ function Review({ env, p, initial, storageKey }: Props) {
                                     ? undefined
                                     : other[k] !== comparing.base[k]);
                                 const value =
-                                  String(use ? other[k] : base[k]) +
+                                  String(
+                                    k === "position" && id === "subtitle"
+                                      ? (use ? other.position : base.position) -
+                                          96
+                                      : use
+                                        ? other[k]
+                                        : base[k],
+                                  ) +
                                   (k === "size"
                                     ? " pt"
                                     : k === "position"
@@ -2404,24 +2030,34 @@ function Review({ env, p, initial, storageKey }: Props) {
                                 return (
                                   <button
                                     key={String(use)}
-                                    id={"take-" + k + use}
+                                    id={"take-" + id + "-" + k + use}
+                                    aria-pressed={chosen === use}
+                                    metadata={{
+                                      hoverGroup: true,
+                                      hoverStyle: {
+                                        background:
+                                          chosen === use
+                                            ? "#713819"
+                                            : "#423D39",
+                                      },
+                                    }}
                                     label={
                                       (use ? otherLabel : "Main") + " " + value
                                     }
-                                    onClick={() =>
-                                      choose({ ...choices, [k]: use })
-                                    }
+                                    onClick={() => {
+                                      choose({ ...choices, [k]: use });
+                                      if (guided && step + 1 < keys.length)
+                                        goStep(step + 1);
+                                    }}
                                     style={{
                                       ...column,
                                       ...fill,
                                       flexBasis: 0,
                                       padding: 8,
                                       gap: 4,
-                                      borderRadius: 6,
-                                      borderWidth: 1,
-                                      borderColor:
-                                        chosen === use ? "#FA6310" : "#484541",
-                                      background: "#24211F",
+                                      borderRadius: 8,
+                                      background:
+                                        chosen === use ? "#522C19" : "#302D2A",
                                     }}
                                   >
                                     <text
@@ -2446,29 +2082,53 @@ function Review({ env, p, initial, storageKey }: Props) {
                           )}
                         </div>
                       ))}
+                      {guided && (
+                        <div style={{ ...row, gap: 10 }}>
+                          {btn(
+                            "previous-" + id,
+                            "Back",
+                            () => goStep(step - 1),
+                            "subtle",
+                            step === 0,
+                          )}
+                          <text
+                            style={{ ...meta, ...fill, textAlign: "center" }}
+                          >
+                            {step + 1 + " of " + keys.length}
+                          </text>
+                          {btn(
+                            "next-" + id,
+                            step === keys.length - 1 ? "Done" : "Next",
+                            () => {
+                              if (step === keys.length - 1) {
+                                setOpened((prev) => ({ ...prev, [id]: false }));
+                                goStep(0);
+                              } else goStep(step + 1);
+                            },
+                            "subtle",
+                            unresolved.includes(keys[step]),
+                          )}
+                        </div>
+                      )}
+                    </LayerDetails>
                   </div>
                 );
               })}
               {activeBranch && discussion.length > 0 && (
-                <>
-                  <div style={rule} />
-                  <button
-                    id="view-discussion"
-                    label="View branch comments"
-                    onClick={() => setSection(tabOptions.indexOf("Comments"))}
-                    style={{ ...column, gap: 5 }}
-                  >
-                    <div style={line}>
-                      {symbol("bubble.left", 14)}
-                      <text style={sectionText}>
-                        {discussion[0].author +
-                          " · " +
-                          timecode(discussion[0].frame, fps)}
-                      </text>
-                    </div>
-                    <text style={shareText}>{discussion[0].text}</text>
-                  </button>
-                </>
+                <div style={{ ...column, flexShrink: 0 }}>
+                  {commentRow(
+                    discussion.find((n) => n.id === branchReply?.id) ??
+                      discussion[0],
+                    true,
+                  )}
+                  {discussion.length > 1 &&
+                    btn(
+                      "view-discussion",
+                      "View all " + discussion.length + " comments",
+                      () => setSection(tabOptions.indexOf("Comments")),
+                      "plain",
+                    )}
+                </div>
               )}
               {!!privateNotes.length && (
                 <text style={sectionText}>
@@ -2482,94 +2142,67 @@ function Review({ env, p, initial, storageKey }: Props) {
         </div>
         {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
         <div style={{ ...column, padding: panelInset, flexShrink: 0, gap: 12 }}>
-          {tabOptions[section] === "Comments" && activeBranch ? (
-            <div
-              style={{
-                ...row,
-                gap: 8,
-                background: "#292524",
-                borderRadius: 15,
-                padding: 8,
-              }}
-            >
-              <Field
-                id="branch-comment"
-                placeholder="leave a comment"
-                value={branchDraft}
-                update={writeBranchDraft}
-              />
-              <button
-                label="Post comment"
-                id="post-branch"
-                disabled={pending || !branchDraft.trim()}
-                onClick={() => perform(() => postBranch(activeBranch))}
-                style={{
-                  ...composerHit,
-                  background: branchDraft.trim() ? "#FA6310" : "#484541",
-                }}
-              >
-                {symbol("composer.send", 14, "#FFFFFF")}
-              </button>
-            </div>
-          ) : editing && draftCut ? (
+          {editing && draftCut ? (
             <>
-              {submitting && (
-                <text style={sectionText}>
-                  The owner can review this branch and merge it into Main.
-                </text>
-              )}
+              <text style={sectionText}>
+                The owner can review this branch and merge it into Main.
+              </text>
               <div style={{ ...row, gap: 10 }}>
-                {submitting ? (
-                  <>
-                    {btn("keep-editing", "Keep editing", () =>
-                      setSubmitting(false),
-                    )}
-                    {primary(
-                      "submit-branch",
-                      editing.submitted ? "Submit update" : "Submit branch",
-                      () =>
-                        perform(async () => {
-                          if (branchDraft.trim()) {
-                            setSection(tabOptions.indexOf("Comments"));
-                            throw Error(
-                              "Post or clear your draft comment first.",
-                            );
-                          }
-                          await send({
-                            type: "suggest",
-                            id: editing.id,
-                            cut: draftCut,
-                            comments: privateNotes,
+                {btn("keep-editing", "Keep editing", () => {
+                  navigate("Comments");
+                  void env.workspace?.openPanel("inspector");
+                })}
+                {primary(
+                  "submit-branch",
+                  editing.submitted ? "Submit update" : "Submit branch",
+                  () =>
+                    perform(async () => {
+                      if (
+                        draft.trim() ||
+                        files.length ||
+                        refs.length ||
+                        branchReply
+                      ) {
+                        setSection(tabOptions.indexOf("Comments"));
+                        throw Error("Post or clear your draft comment first.");
+                      }
+                      const uploads = [];
+                      for (const n of privateNotes)
+                        for (const f of n.files ?? []) {
+                          if (!env.fs) throw Error("File unavailable.");
+                          const data = await env.fs.readBytes(f.id, {
+                            maxBytes: attachmentLimit,
                           });
-                          await saveQueued(
-                            queued.filter((n) => n.branchId !== editing.id),
-                          );
-                          navigate("History");
-                          showBranches(true);
-                        }),
-                      !changed.length,
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {btn("private", "Save privately", () =>
-                      run({ type: "edit", id: editing.id, cut: draftCut }),
-                    )}
-                    {primary(
-                      "review-branch",
-                      "Review branch",
-                      () => {
-                        setSubmitting(true);
-                        setOpened("");
-                      },
-                      !changed.length ||
-                        !props.some(
-                          (k) =>
-                            draftCut[k] !==
-                            (editing.submitted ?? editing.base)[k],
-                        ),
-                    )}
-                  </>
+                          uploads.push({ name: f.name, data, commentId: n.id });
+                        }
+                      await send(
+                        {
+                          type: "suggest",
+                          id: editing.id,
+                          cut: draftCut,
+                          comments: privateNotes.map(({ id, text, frame }) => ({
+                            id,
+                            text,
+                            frame,
+                          })),
+                        },
+                        uploads,
+                      );
+                      await saveQueued(
+                        queued.filter((n) => n.branchId !== editing.id),
+                      );
+                      if (local.length)
+                        await save(
+                          local.filter((n) => !privateNotes.includes(n)),
+                        );
+                      navigate("Comments");
+                      await switchComposition(main);
+                    }),
+                  !changed.length ||
+                    !props.some(
+                      (k) =>
+                        draftCut[k] !== (editing.submitted ?? editing.base)[k],
+                    ),
                 )}
               </div>
             </>
@@ -2585,7 +2218,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                   "back",
                   "Keep separate",
                   () => navigate("Comments"),
-                  "plain",
+                  "subtle",
                 )}
                 {btn(
                   "request",
@@ -2612,9 +2245,24 @@ function Review({ env, p, initial, storageKey }: Props) {
                         (unresolved.length === 1 ? " conflict" : " conflicts"),
                       () => {
                         setSection(0);
-                        setOpened(
-                          unresolved[0] === "kicker" ? "Kicker" : "Headline",
+                        const layer = changes.find((c) =>
+                          c.keys.includes(unresolved[0]),
                         );
+                        if (layer)
+                          setSteps((prev) => ({
+                            ...prev,
+                            [layer.id]: layer.keys.indexOf(unresolved[0]),
+                          }));
+                        setOpened((prev) => ({
+                          ...prev,
+                          ...Object.fromEntries(
+                            changes
+                              .filter((layer) =>
+                                layer.keys.some((k) => unresolved.includes(k)),
+                              )
+                              .map((layer) => [layer.id, true]),
+                          ),
+                        }));
                       },
                     )
                   : primary("merge", "Merge into Main", () =>
@@ -2628,9 +2276,9 @@ function Review({ env, p, initial, storageKey }: Props) {
           ) : (
             version && (
               <div style={row}>
-                {primary("version-branch", "Branch from here", () =>
-                  startFrom(version.cut),
-                )}
+                {btn("version-restore", "Show version history", () => {
+                  navigate("History");
+                })}
               </div>
             )
           )}
@@ -2662,18 +2310,14 @@ function Review({ env, p, initial, storageKey }: Props) {
           " · " +
           duration +
           " · " +
-          (editing ? "Private" : comparing ? "For review" : version?.author)
+          (editing || previewBranch
+            ? "Private"
+            : comparing
+              ? "For review"
+              : version?.author)
         }
         close={() => navigate("Comments")}
         branch={() => startFrom(other)}
-        restore={
-          version
-            ? () => {
-                navigate("History");
-                expand("restore" + version.id);
-              }
-            : undefined
-        }
       />
     ) : null;
   const timeline =
@@ -2694,7 +2338,12 @@ function Review({ env, p, initial, storageKey }: Props) {
       </div>
     ) : null;
   const affected = changes
-    .map((c) => p.layers.find((l) => l.name === c.name)?.id)
+    .map(
+      (c) =>
+        p.layers.find(
+          (l) => l.name === (c.name === "Title" ? "Headline" : "Kicker"),
+        )?.id,
+    )
     .filter(Boolean)
     .join(",");
   useEffect(() => {
@@ -2719,169 +2368,237 @@ function Review({ env, p, initial, storageKey }: Props) {
       return result;
     });
   }, [env, inspecting, affected]);
-  const incoming = reviews[0];
-  const openIncoming = () => {
-    if (!incoming || !latest) return;
-    showDetails(false);
-    void env.workspace?.runCommand("leaveHome");
-    review(incoming);
-  };
-  const hasUpdates = !!incoming || remote.length > 0;
+  const count = remote.length + reviews.length;
+  const statusLabel = count
+    ? count + (count === 1 ? " update" : " updates")
+    : !sync?.enabled
+      ? "Sync paused"
+      : sync.status;
+  const closeUpdates = () => showDetails(null);
   const statusButton =
     shared && sync ? (
-      <button
-        id="show-sync"
-        label="Project sync"
-        title={
-          hasUpdates
-            ? "Review changes from other devices"
-            : "Project sync · " + sync.status
-        }
-        onClick={() => showDetails(!details)}
+      <div
         style={{
           ...row,
-          height: 28,
-          gap: 5,
-          justifyContent: "flex-end",
-          paddingRight: 3,
+          gap: 10,
+          height: 42,
+          paddingLeft: 2,
+          paddingRight: 2,
         }}
       >
         {symbol(
-          !sync.enabled
-            ? "icloud.slash"
-            : hasUpdates
-              ? "icloud.and.arrow.down"
-              : sync.status === "Synced"
-                ? "checkmark.icloud"
-                : "arrow.triangle.2.circlepath.icloud",
+          count ? "point.3.connected.trianglepath.dotted" : "icloud",
           16,
-          details || hasUpdates ? "#FF914D" : "#B4B3B2",
+          count ? "#5AA8FF" : "#AAA8A7",
         )}
-        <text style={{ ...shareMuted, fontSize: 11 }}>
-          {sync.enabled
-            ? hasUpdates
-              ? "Review"
-              : sync.status === "Synced"
-                ? "Synced"
-                : "Syncing"
-            : "Paused"}
-        </text>
-      </button>
-    ) : null;
-  function bannerAction(
-    id: string,
-    label: string,
-    click: () => void,
-    primary = false,
-  ) {
-    return (
-      <button
-        id={id}
-        label={label}
-        onClick={click}
-        disabled={pending}
-        style={{
-          ...row,
-          height: 24,
-          paddingLeft: 12,
-          paddingRight: 12,
-          borderRadius: 6,
-          background: primary ? "#FA6310" : "#403E3C",
-        }}
-      >
         <text
           style={{
             ...shareText,
-            fontSize: 12,
-            fontWeight: primary ? 500 : 400,
+            ...fill,
+            flexGrow: 0,
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
           }}
         >
-          {label}
+          {remote.length
+            ? "Launch Film has " +
+              remote.length +
+              (remote.length === 1 ? " new version" : " new versions") +
+              " on another device"
+            : reviews.length === 1
+              ? "Launch Film · " + reviews[0].name + " is ready to view"
+              : reviews.length
+                ? "Launch Film · " + reviews.length + " suggested branches"
+                : "Launch Film · " + statusLabel}
         </text>
-      </button>
-    );
-  }
-  const recents =
-    shared && demo && sync && details ? (
-      <div style={{ ...column, paddingTop: 4, paddingBottom: 8, gap: 8 }}>
-        <div
+        {!!remote.length && latest && (
+          <>
+            {btn("see-version", "Compare", () => {
+              void env.workspace?.runCommand("leaveHome");
+              navigate("History");
+              expand("diff-" + remote[0].id);
+            })}
+            {btn(
+              "get-version",
+              "Get latest",
+              () => applyVersion({ type: "sync" }, latest.cut),
+              "primary",
+            )}
+          </>
+        )}
+        {!remote.length &&
+          !!reviews.length &&
+          btn(
+            "see-edits",
+            reviews.length === 1 ? "View edits" : "Suggestions",
+            () => {
+              if (reviews.length > 1) {
+                showDetails(null);
+                navigate("History");
+              } else review(reviews[0]);
+              void env.workspace?.runCommand("leaveHome");
+            },
+          )}
+
+        <button
+          id="show-sync"
+          label="Project sync options"
+          title="Project sync options"
+          metadata={pillHover}
+          onClick={(e) =>
+            showDetails(syncAnchor === null ? e.currentTarget : null)
+          }
           style={{
-            ...column,
-            padding: 12,
-            gap: 12,
-            background: "#24211F",
-            borderColor: "#363332",
-            borderWidth: 1,
-            borderRadius: 12,
+            ...row,
+            justifyContent: "center",
+            height: 28,
+            width: 28,
+            borderRadius: 7,
+            background: syncAnchor !== null ? "#514D49" : "transparent",
           }}
         >
-          <div style={line}>
-            {symbol("icloud", 18, "#B4B3B2")}
-            <div style={{ ...column, ...fill, minWidth: 144, gap: 2 }}>
-              <text style={strong}>Launch Film</text>
+          {symbol("ellipsis", 15, "#CAC8C6")}
+        </button>
+        {syncAnchor !== null && (
+          <PopoverAnchor
+            id="project-updates"
+            anchor={syncAnchor}
+            label="Project updates"
+            open
+            onClose={closeUpdates}
+            style={{
+              ...column,
+              width: 342,
+              padding: 12,
+              gap: 12,
+              borderWidth: 1,
+              borderColor: "#FFFFFF20",
+              background: "#292524",
+              borderRadius: 14,
+            }}
+          >
+            <div style={{ ...row, gap: 8 }}>
+              <text style={{ ...strong, ...fill }}>Launch Film</text>
               <text style={shareMuted}>
-                {(hasUpdates && sync.status === "Synced"
-                  ? "Changes available"
-                  : sync.status) +
-                  " · " +
-                  Math.round(sync.bytes / 1024) +
-                  " KB"}
+                {!sync.enabled
+                  ? "Sync paused"
+                  : count
+                    ? statusLabel
+                    : sync.status}
               </text>
+              <button
+                label="Close"
+                id="close-sync"
+                metadata={{ ...pillHover, symbol: "xmark" }}
+                style={{ ...composerHit, color: meta.color, symbolSize: 11 }}
+                onClick={closeUpdates}
+              />
             </div>
-            {bannerAction("devices", "Devices", () => web("/owner#devices"))}
-            {bannerAction(
-              "pause",
-              sync.enabled ? "Pause sync" : "Resume sync",
-              () =>
-                perform(() =>
-                  send({ type: "projectSync", enabled: !sync.enabled }),
-                ),
-            )}
-            {bannerAction("close-sync", "Done", () => showDetails(false))}
-          </div>
-          {hasUpdates && <div style={rule} />}
-          {incoming && (
-            <>
-              <div style={line}>
-                {symbol("point.3.connected.trianglepath.dotted", 16, "#FF914D")}
-                <text style={{ ...shareText, ...fill }}>
-                  {incoming.id === "ipad"
-                    ? "Offline edits from iPad"
-                    : incoming.name + " is ready for review"}
+            {!!count && <div style={rule} />}
+            {!!remote.length && latest && (
+              <div style={{ ...column, gap: 8 }}>
+                <text style={shareMuted}>
+                  {remote.length === 1
+                    ? "New version on another device"
+                    : remote.length + " versions on other devices"}
                 </text>
-                {bannerAction("review-offline", "Review branch", openIncoming)}
-              </div>
-            </>
-          )}
-          {!!remote.length && (
-            <>
-              {incoming && <div style={rule} />}
-              <div style={line}>
-                {symbol("icloud.and.arrow.down", 16, "#FF914D")}
-                <text style={{ ...shareText, ...fill }}>
-                  {remote.length +
-                    " new version" +
-                    (remote.length === 1 ? "" : "s") +
-                    " on another device"}
-                </text>
-                {bannerAction("review-remote", "Compare", () => {
-                  showDetails(false);
-                  void env.workspace?.runCommand("leaveHome");
-                  navigate("History");
-                  expand("diff-" + remote[0].id);
-                })}
-                {latest &&
-                  bannerAction(
+                <div style={{ ...row, gap: 10 }}>
+                  <div
+                    style={{
+                      width: 66,
+                      height: 37,
+                      borderRadius: 6,
+                      overflow: "hidden",
+                    }}
+                  >
+                    {still(remote[0].cut, 37)}
+                  </div>
+                  <div style={{ ...column, ...fill, gap: 2 }}>
+                    <text style={strong}>{remote[0].name}</text>
+                    <text style={shareMuted}>{remote[0].author}</text>
+                  </div>
+                </div>
+                <div style={{ ...row, gap: 8, justifyContent: "flex-end" }}>
+                  {btn("review-remote", "See changes", () => {
+                    closeUpdates();
+                    void env.workspace?.runCommand("leaveHome");
+                    navigate("History");
+                    expand("diff-" + remote[0].id);
+                  })}
+                  {btn(
                     "latest",
                     "Get latest",
                     () => applyVersion({ type: "sync" }, latest.cut),
-                    true,
+                    "primary",
                   )}
+                </div>
               </div>
-            </>
-          )}
-        </div>
-        {!!error && <text style={meta}>{error}</text>}
+            )}
+            {!!reviews.length && (
+              <div style={{ ...column, gap: 8 }}>
+                {!!remote.length && <div style={rule} />}
+                <text style={shareMuted}>
+                  {reviews.length === 1
+                    ? "Suggested branch"
+                    : "Suggested branches"}
+                </text>
+                <div
+                  style={{
+                    ...column,
+                    gap: 6,
+                    maxHeight: 144,
+                    overflow: "scroll",
+                  }}
+                >
+                  {reviews.map((b) => (
+                    <div key={b.id} style={{ ...row, gap: 8 }}>
+                      {symbol(
+                        "point.3.connected.trianglepath.dotted",
+                        16,
+                        "#D6D4D1",
+                      )}
+                      <text style={{ ...shareText, ...fill }}>{b.name}</text>
+                      {btn("view-" + b.id, "View edits", () => {
+                        closeUpdates();
+                        void env.workspace?.runCommand("leaveHome");
+                        review(b);
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {!count && (
+              <text style={shareMuted}>
+                {sync.enabled
+                  ? "No new versions or suggestions."
+                  : "Resume syncing to keep this project up to date."}
+              </text>
+            )}
+            <div style={rule} />
+            <div style={{ ...row, justifyContent: "space-between" }}>
+              {btn(
+                "devices",
+                "Manage devices…",
+                () => {
+                  closeUpdates();
+                  web("/owner#devices");
+                },
+                "plain",
+              )}
+              {btn(
+                "pause",
+                sync.enabled ? "Pause sync" : "Resume sync",
+                () =>
+                  perform(() =>
+                    send({ type: "projectSync", enabled: !sync.enabled }),
+                  ),
+                "plain",
+              )}
+            </div>
+            {!!error && <text style={meta}>{error}</text>}
+          </PopoverAnchor>
+        )}
       </div>
     ) : null;
   const tools = [
@@ -2917,7 +2634,7 @@ function Review({ env, p, initial, storageKey }: Props) {
             {symbol("person.2", 34)}
             <text style={strong}>No shared extensions yet</text>
             <text style={sectionText}>
-              Share an extension from Made by you to see it here.
+              Share an extension from Yours to see it here.
             </text>
           </div>
         )}
@@ -2932,7 +2649,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                   gap: 8,
                   width: page === "featured" ? 308 : 264,
                   flexGrow: page === "featured" ? 1 : 0,
-                  maxWidth: page === "featured" ? 780 : 264,
+                  ...(page === "featured" ? {} : { maxWidth: 264 }),
                   flexShrink: 1,
                   minWidth: 190,
                 }}
@@ -2983,9 +2700,11 @@ function Review({ env, p, initial, storageKey }: Props) {
                       page === "featured" ? "Open " + name : "Share " + name
                     }
                     id={"share-" + kind}
-                    onClick={() => {
+                    metadata={pillHover}
+                    onClick={(event) => {
                       if (page === "featured") web(path);
                       else {
+                        setShareAnchor(event.currentTarget);
                         setTool(tool === name ? "" : name);
                         recipientName("");
                       }
@@ -3017,13 +2736,17 @@ function Review({ env, p, initial, storageKey }: Props) {
           })}
         </div>
         {page !== "featured" && listed.some((i) => i.name === tool) && (
-          <div
+          <PopoverAnchor
+            anchor={shareAnchor}
+            open
+            label={"Share " + tool}
+            onClose={() => setTool("")}
             style={{
               ...column,
               gap: 12,
-              maxWidth: 352,
+              width: 352,
               padding: 16,
-              background: surface,
+              background: "#2C2827",
               borderRadius: 16,
             }}
           >
@@ -3072,7 +2795,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                   ),
                 "accent",
               )}
-              {btn("copy-private", "Copy link", () =>
+              {primary("copy-private", "Copy link", () =>
                 perform(async () => {
                   await env.clipboard?.writeText(
                     baseURL +
@@ -3085,13 +2808,12 @@ function Review({ env, p, initial, storageKey }: Props) {
               )}
             </div>
             {!!error && <text style={meta}>{error}</text>}
-          </div>
+          </PopoverAnchor>
         )}
       </div>
     );
   }
-  useSurface(env, "home.activeProject", statusButton);
-  useSurface(env, "home.recents", recents);
+  useSurface(env, "home.recents", statusButton);
   useSurface(env, "store.madeByYou", shelf("made"));
   useSurface(env, "store.featured", shelf("featured"));
   useSurface(env, "store.shared", shelf("shared"));
@@ -3101,13 +2823,27 @@ function Review({ env, p, initial, storageKey }: Props) {
   if (revisionPanel) return revisionPanel;
   return (
     <div style={{ ...column, ...fill, background: t("colors.panel") }}>
-      <div style={{ ...row, gap: 8, padding: panelInset, flexShrink: 0 }}>
+      {inDiscussion && comparisonTabs}
+      <div
+        style={{
+          ...row,
+          gap: 8,
+          padding: panelInset,
+          paddingTop: 3,
+          paddingBottom: 8,
+          flexShrink: 0,
+        }}
+      >
         <div
           style={{
             ...row,
             ...fill,
-            borderRadius: 7,
-            paddingLeft: 8,
+            height: 30,
+            minHeight: 30,
+            gap: 6,
+            borderRadius: 8,
+            paddingLeft: 10,
+            paddingRight: 8,
             background: surface,
           }}
         >
@@ -3149,7 +2885,7 @@ function Review({ env, p, initial, storageKey }: Props) {
           />
         </button>
       </div>
-      {editor && (
+      {editor && !inDiscussion && (
         <div
           style={{
             ...column,
@@ -3201,176 +2937,16 @@ function Review({ env, p, initial, storageKey }: Props) {
               ? "No matching comments"
               : resolved
                 ? "No resolved comments"
-                : "No open comments"}
+                : inDiscussion
+                  ? "No comments on this branch yet"
+                  : "No open comments"}
           </text>
         )}
-        {filtered.map((n) => {
-          const ref: Reference = { kind: "comment", id: n.id },
-            selected = active === n.id;
-          return (
-            <div key={n.id} style={{ ...column, flexShrink: 0 }}>
-              <div style={rule} />
-              <div
-                style={{
-                  ...row,
-                  alignItems: "start",
-                  background: selected ? surface : "transparent",
-                }}
-              >
-                <div
-                  style={{
-                    width: 2,
-                    alignSelf: "stretch",
-                    background: selected ? t("colors.accent") : "transparent",
-                  }}
-                />
-                <div
-                  style={{
-                    ...row,
-                    justifyContent: "center",
-                    width: 24,
-                    height: 24,
-                    borderRadius: 12,
-                    marginTop: panelInset,
-                    marginLeft: panelInset - 2,
-                    background:
-                      n.author === "Dana"
-                        ? "#087CD9"
-                        : n.author === "Rui"
-                          ? "#218A68"
-                          : "#4E6473",
-                  }}
-                >
-                  <text style={{ ...strong, fontSize: 11, color: "#FFFFFF" }}>
-                    {n.author[0]}
-                  </text>
-                </div>
-                <div
-                  style={{
-                    ...column,
-                    ...fill,
-                    paddingLeft: 8,
-                    paddingRight: panelInset,
-                    paddingTop: panelInset,
-                    paddingBottom: panelInset,
-                    gap: 4,
-                  }}
-                >
-                  <div style={{ ...row, gap: 8 }}>
-                    <text style={strong}>{n.author}</text>
-                    <text style={{ ...meta, ...fill }}>
-                      {demo?.branches.find((b) => b.id === n.branchId)?.name ??
-                        n.source}
-                    </text>
-                    <Button
-                      id={"jump-" + n.id}
-                      label={timecode(n.frame, fps)}
-                      kind="chip"
-                      click={() => jump(n)}
-                    />
-                  </div>
-                  <text style={{ ...text, lineHeight: 19 }}>{n.text}</text>
-                  {n.image &&
-                    btn(
-                      "capture-" + n.id,
-                      "View capture",
-                      () => web("/image/" + encodeURIComponent(n.image!)),
-                      "accent",
-                    )}
-                  {n.files?.map((file, i) => (
-                    <button
-                      key={file.id}
-                      id={"file-" + n.id + "-" + i}
-                      label={file.name}
-                      metadata={{ userGestureOnly: true }}
-                      onClick={() =>
-                        shared
-                          ? web("/file/" + encodeURIComponent(file.id))
-                          : void env.shell?.revealInFinder(file.id)
-                      }
-                      style={{ ...row, gap: 5 }}
-                    >
-                      <div
-                        metadata={{ symbol: "paperclip" }}
-                        style={{
-                          width: 14,
-                          height: 14,
-                          symbolSize: 12,
-                          color: accent,
-                        }}
-                      />
-                      <text
-                        style={{
-                          ...meta,
-                          ...fill,
-                          whiteSpace: "nowrap",
-                          textOverflow: "ellipsis",
-                          color: accent,
-                        }}
-                      >
-                        {file.name}
-                      </text>
-                    </button>
-                  ))}
-                  {n.replies?.map((reply, i) => (
-                    <text key={i} style={{ ...meta, paddingTop: 3 }}>
-                      You · {reply}
-                    </text>
-                  ))}
-                  <div style={{ ...row, gap: 12 }}>
-                    {!n.resolved && (
-                      <Button
-                        id={"reply-" + n.id}
-                        label="Reply"
-                        click={() => {
-                          select(n.id);
-                          compose({ reply: n.id, frame: n.frame });
-                          write("");
-                        }}
-                        disabled={!!editor}
-                      />
-                    )}
-                    <Button
-                      id={"tag-" + n.id}
-                      label="@ Add to prompt"
-                      kind={selected ? "accent" : "plain"}
-                      click={() => {
-                        select(n.id);
-                        void transfer(ref);
-                      }}
-                    />
-                    <div style={fill} />
-                    <button
-                      id={"resolve-" + n.id}
-                      label={n.resolved ? "Reopen" : "Resolve"}
-                      title={n.resolved ? "Reopen" : "Resolve"}
-                      tabIndex={0}
-                      onClick={() =>
-                        save(
-                          notes.map((c) =>
-                            c.id === n.id ? { ...n, resolved: !n.resolved } : c,
-                          ),
-                        )
-                      }
-                      disabled={!!editor}
-                      style={{ ...composerHit, opacity: editor ? 0.45 : 1 }}
-                    >
-                      {symbol(
-                        n.resolved
-                          ? "arrow.uturn.backward.circle"
-                          : "checkmark.circle",
-                        16,
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          );
-        })}
+        {filtered.map((n) => commentRow(n, inDiscussion))}
       </div>
-      {!editor && (
+      {!(inDiscussion ? branchReply : editor) && (
         <div
+          key={scope}
           style={{
             ...column,
             padding: t("metrics.text_padding"),
@@ -3378,16 +2954,6 @@ function Review({ env, p, initial, storageKey }: Props) {
             flexShrink: 0,
           }}
         >
-          {agentQuery !== undefined && (
-            <div style={row}>
-              <text style={{ ...strong, ...fill }}>Insert into Agent</text>
-              <Button
-                id="cancel-insert"
-                label="Cancel"
-                click={() => forAgent(undefined)}
-              />
-            </div>
-          )}
           {choosing && (
             <div
               style={{
@@ -3412,12 +2978,12 @@ function Review({ env, p, initial, storageKey }: Props) {
                         <button
                           key={r.id}
                           id={"pick-" + r.kind + "-" + r.id}
-                          label={referenceLabel(r, p, notes)}
+                          label={referenceLabel(r, p, visibleNotes)}
                           onClick={() => toggle(r)}
                           style={{ ...row, padding: 5, gap: 10 }}
                         >
                           <text style={text}>
-                            {referenceLabel(r, p, notes)}
+                            {referenceLabel(r, p, visibleNotes)}
                           </text>
                           <text
                             style={{
@@ -3429,7 +2995,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                           >
                             {kind === "layer"
                               ? p.layers.find((l) => l.id === r.id)?.type
-                              : notes.find((n) => n.id === r.id)?.text}
+                              : visibleNotes.find((n) => n.id === r.id)?.text}
                           </text>
                         </button>
                       ))}
@@ -3439,215 +3005,210 @@ function Review({ env, p, initial, storageKey }: Props) {
               })}
             </div>
           )}
-          {agentQuery === undefined && (
-            <div
-              style={{
-                ...column,
-                flexShrink: 0,
-                background: composerSurface,
-                borderWidth: t("metrics.border"),
-                borderColor: hairline,
-                borderRadius: t("metrics.composer_radius"),
-              }}
-            >
-              {files.map((f, i) => (
-                <div
-                  key={f.path}
-                  style={{
-                    ...row,
-                    gap: 6,
-                    paddingLeft: 10,
-                    paddingRight: 8,
-                    paddingTop: 4,
-                  }}
-                >
-                  <div
-                    metadata={{ symbol: "paperclip" }}
-                    style={{
-                      width: 14,
-                      height: 14,
-                      symbolSize: 12,
-                      color: meta.color,
-                    }}
-                  />
-                  <text
-                    style={{
-                      ...meta,
-                      ...fill,
-                      whiteSpace: "nowrap",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {f.name}
-                  </text>
-                  <button
-                    id={"remove-file-" + i}
-                    label={"Remove " + f.name}
-                    disabled={pending}
-                    onClick={() =>
-                      attach(files.filter((a) => a.path !== f.path))
-                    }
-                    metadata={{ symbol: "xmark.circle.fill" }}
-                    style={{
-                      ...composerHit,
-                      symbolSize: 13,
-                      color: meta.color,
-                    }}
-                  />
-                </div>
-              ))}
-              {!!refs.length && (
-                <div
-                  style={{
-                    ...row,
-                    paddingTop: t("space.md"),
-                    paddingLeft: t("space.md"),
-                    paddingRight: t("space.md"),
-                    gap: t("metrics.gap"),
-                    flexWrap: "wrap",
-                    maxHeight: 90,
-                    overflow: "scroll",
-                  }}
-                >
-                  {refs.map((r) => (
-                    <Button
-                      key={r.kind + r.id}
-                      id={"remove-" + r.kind + r.id}
-                      kind="chip"
-                      label={
-                        "@" +
-                        (referenceLabel(r, p, notes) ?? "Unavailable") +
-                        "  ×"
-                      }
-                      click={() => toggle(r)}
-                    />
-                  ))}
-                </div>
-              )}
-              <PromptField
-                id="draft"
-                disabled={pending}
-                label="leave a comment"
-                multiline
-                metadata={{
-                  placeholder: "leave a comment",
-                  submitOnReturn: true,
-                }}
-                value={draft}
-                tabIndex={0}
-                onInput={(e) => type(String(e.value ?? ""))}
-                onChange={(e) => type(String(e.value ?? ""))}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.composing &&
-                    !e.repeat &&
-                    canPost
-                  )
-                    void perform(() =>
-                      postComment(
-                        typeof e.value === "string" ? e.value : draft,
-                      ),
-                    );
-                }}
+          <div
+            style={{
+              ...column,
+              flexShrink: 0,
+              background: composerSurface,
+              borderWidth: t("metrics.border"),
+              borderColor: hairline,
+              borderRadius: t("metrics.composer_radius"),
+            }}
+          >
+            {files.map((f, i) => (
+              <div
+                key={f.path}
                 style={{
-                  fontSize: t("typography.body"),
-                  color: t("colors.text"),
-                  background: composerSurface,
-                  minWidth: t("metrics.hit"),
+                  ...row,
+                  gap: 6,
+                  paddingLeft: 10,
+                  paddingRight: 8,
+                  paddingTop: 4,
                 }}
-              />
+              >
+                <div
+                  metadata={{ symbol: "paperclip" }}
+                  style={{
+                    width: 14,
+                    height: 14,
+                    symbolSize: 12,
+                    color: meta.color,
+                  }}
+                />
+                <text
+                  style={{
+                    ...meta,
+                    ...fill,
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {f.name}
+                </text>
+                <button
+                  id={"remove-file-" + i}
+                  label={"Remove " + f.name}
+                  disabled={pending}
+                  onClick={() => attach(files.filter((a) => a.path !== f.path))}
+                  metadata={{ symbol: "xmark.circle.fill" }}
+                  style={{
+                    ...composerHit,
+                    symbolSize: 13,
+                    color: meta.color,
+                  }}
+                />
+              </div>
+            ))}
+            {!!refs.length && (
               <div
                 style={{
                   ...row,
-                  height: t("metrics.hit"),
-                  marginTop: t("space.xl"),
-                  marginBottom: t("space.md"),
-                  paddingLeft: t("space.sm"),
+                  paddingTop: t("space.md"),
+                  paddingLeft: t("space.md"),
                   paddingRight: t("space.md"),
-                  gap: t("space.xs"),
+                  gap: t("metrics.gap"),
+                  flexWrap: "wrap",
+                  maxHeight: 90,
+                  overflow: "scroll",
                 }}
               >
-                <button
-                  id="attach"
-                  role="button"
-                  tabIndex={0}
-                  label="Attach files"
-                  title="Attach files"
-                  disabled={pending}
-                  metadata={{ symbol: "composer.add", userGestureOnly: true }}
+                {refs.map((r) => (
+                  <Button
+                    key={r.kind + r.id}
+                    id={"remove-" + r.kind + r.id}
+                    kind="chip"
+                    label={
+                      "@" +
+                      (referenceLabel(r, p, visibleNotes) ?? "Unavailable") +
+                      "  ×"
+                    }
+                    click={() => toggle(r)}
+                  />
+                ))}
+              </div>
+            )}
+            <PromptField
+              id="draft"
+              disabled={pending}
+              label="Leave a comment"
+              multiline
+              metadata={{
+                placeholder: "Leave a comment",
+                submitOnReturn: true,
+              }}
+              value={draft}
+              tabIndex={0}
+              onInput={(e) => type(String(e.value ?? ""))}
+              onChange={(e) => type(String(e.value ?? ""))}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.composing &&
+                  !e.repeat &&
+                  canPost
+                )
+                  void perform(() =>
+                    postComment(typeof e.value === "string" ? e.value : draft),
+                  );
+              }}
+              style={{
+                fontSize: t("typography.body"),
+                color: t("colors.text"),
+                background: composerSurface,
+                minWidth: t("metrics.hit"),
+              }}
+            />
+            <div
+              style={{
+                ...row,
+                height: t("metrics.hit"),
+                marginTop: t("space.xl"),
+                marginBottom: t("space.md"),
+                paddingLeft: t("space.sm"),
+                paddingRight: t("space.md"),
+                gap: t("space.xs"),
+              }}
+            >
+              <button
+                id="attach"
+                role="button"
+                tabIndex={0}
+                label="Attach files"
+                title="Attach files"
+                disabled={pending}
+                metadata={{ symbol: "composer.add", userGestureOnly: true }}
+                style={{
+                  ...composerHit,
+                  color: t("colors.secondary"),
+                  symbolSize: t("metrics.composer_add_symbol"),
+                }}
+                preventDefault={{ keydown: ["Enter", " "] }}
+                onClick={() => void perform(pickFiles)}
+                onKeyDown={(e) => {
+                  if (!e.repeat && (e.key === "Enter" || e.key === " "))
+                    void perform(pickFiles);
+                }}
+              />
+              <button
+                id="capture"
+                role="button"
+                label="Capture part of the window"
+                title="Capture part of the window"
+                tabIndex={0}
+                metadata={{
+                  symbol: "composer.capture",
+                  userGestureOnly: true,
+                }}
+                preventDefault={{ keydown: ["Enter", " "] }}
+                disabled={pending || files.length >= 6}
+                onClick={() => void perform(capture)}
+                onKeyDown={(e) => {
+                  if (
+                    !e.repeat &&
+                    !e.metaKey &&
+                    !e.ctrlKey &&
+                    !e.altKey &&
+                    (e.key === "Enter" || e.key === " ")
+                  )
+                    void perform(capture);
+                }}
+                style={{
+                  ...composerHit,
+                  color: t("colors.muted"),
+                  symbolSize: t("metrics.composer_symbol"),
+                }}
+              />
+              <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
+              <button
+                id="post-comment"
+                role="button"
+                tabIndex={0}
+                label="Post comment"
+                title="Post comment"
+                disabled={!canPost}
+                onClick={() => void perform(() => postComment(draft))}
+                style={composerHit}
+              >
+                <div
+                  metadata={{ symbol: "composer.send" }}
                   style={{
-                    ...composerHit,
-                    color: t("colors.secondary"),
-                    symbolSize: t("metrics.composer_add_symbol"),
-                  }}
-                  preventDefault={{ keydown: ["Enter", " "] }}
-                  onClick={() => void perform(pickFiles)}
-                  onKeyDown={(e) => {
-                    if (!e.repeat && (e.key === "Enter" || e.key === " "))
-                      void perform(pickFiles);
-                  }}
-                />
-                <button
-                  id="capture"
-                  role="button"
-                  label="Capture Window"
-                  title="Capture the window or drag over part of it, then mark it up"
-                  tabIndex={0}
-                  metadata={{
-                    symbol: "composer.capture",
-                    userGestureOnly: true,
-                  }}
-                  preventDefault={{ keydown: ["Enter", " "] }}
-                  onClick={capture}
-                  onKeyDown={(e) => {
-                    if (
-                      !e.repeat &&
-                      !e.metaKey &&
-                      !e.ctrlKey &&
-                      !e.altKey &&
-                      (e.key === "Enter" || e.key === " ")
-                    )
-                      void capture();
-                  }}
-                  style={{
-                    ...composerHit,
-                    color: t("colors.muted"),
+                    ...row,
+                    justifyContent: "center",
+                    width: t("metrics.hit"),
+                    height: t("metrics.hit"),
+                    borderRadius: t("metrics.inner_radius"),
+                    background: t(
+                      canPost ? "colors.text" : "colors.composer_send_idle",
+                    ),
+                    color: canPost ? composerSurface : t("colors.muted"),
                     symbolSize: t("metrics.composer_symbol"),
                   }}
                 />
-                <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
-                <button
-                  id="post-comment"
-                  role="button"
-                  tabIndex={0}
-                  label="Post comment"
-                  title="Post comment"
-                  disabled={!canPost}
-                  onClick={() => void perform(() => postComment(draft))}
-                  style={composerHit}
-                >
-                  <div
-                    metadata={{ symbol: "composer.send" }}
-                    style={{
-                      ...row,
-                      justifyContent: "center",
-                      width: t("metrics.hit"),
-                      height: t("metrics.hit"),
-                      borderRadius: t("metrics.inner_radius"),
-                      background: t(
-                        canPost ? "colors.text" : "colors.composer_send_idle",
-                      ),
-                      color: canPost ? composerSurface : t("colors.muted"),
-                      symbolSize: t("metrics.composer_symbol"),
-                    }}
-                  />
-                </button>
-              </div>
+              </button>
             </div>
-          )}
+          </div>
         </div>
       )}
       {!!error && <text style={{ ...meta, padding: 8 }}>{error}</text>}
@@ -3666,7 +3227,8 @@ export async function mount(env: BuiltinEnv) {
       const storageKey = "comments-" + p.project + "-" + p.composition.id;
       if (storageKey !== last) {
         initial =
-          (await env.storage?.get<Note[]>(storageKey)) ?? initialNotes(p);
+          (await env.storage?.get<Note[]>(storageKey)) ??
+          (p.composition.id.startsWith("aero-private-") ? [] : initialNotes(p));
         last = storageKey;
       }
       await root.render(

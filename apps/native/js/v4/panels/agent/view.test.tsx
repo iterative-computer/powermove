@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { References } from "./completions";
 import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
@@ -1088,7 +1089,7 @@ test("a live run keeps its conversation and Stop after its account signs out", a
   expect(actions).toEqual([{ type: "stop" }]);
   root.dispose();
 });
-test("typing / opens the original's shortcuts in the window's menu; a pick reaches the model", async () => {
+test("typing / shows shortcuts in Agent and sends the selected command", async () => {
   const { root } = mount();
   const actions: Action[] = [];
   const asked: MenuOption[][] = [];
@@ -1123,10 +1124,9 @@ test("typing / opens the original's shortcuts in the window's menu; a pick reach
     />,
   );
   await Promise.resolve();
-  expect(asked[0]!.map((o) => o.label)).toEqual([
-    "/new — Start a new conversation",
-    "/settings — Open agent connections",
-  ]);
+  expect(asked).toHaveLength(0);
+  expect(byId(root,"completion-settings").props.label).toBe("/settings");
+  await root.drive(byId(root,"completion-new").id,"click",{});
   expect(actions.slice(-1)).toEqual([{ type: "chooseSlash", id: "new" }]);
   expect(actions).toContainEqual({ type: "focus", focused: true });
   root.dispose();
@@ -3163,6 +3163,58 @@ test("reply files stay flat until a folder is returned, with separate Finder act
     path: "/Movies/Empty",
     reveal: true,
   });
+  assertWire(commits);
+  root.dispose();
+});
+
+test("Agent keeps review tags apart from text and removes just the selected tag",async()=>{
+  const {root,commits}=mount();
+  const actions:Action[]=[];
+  const p=fixture();
+  const text="Can we land on the snare?";
+  p.snapshot.draft.text="Try this";
+  p.snapshot.draft.citations=[{messageId:"review:demo",text,start:0,end:text.length,comment:"",review:{kind:"comment",id:"demo",composition:"main",author:"Dana",frame:120,time:"0:04"}}];
+  await root.render(<AgentView publication={p} send={a=>actions.push(a)}/>);
+  expect(byId(root,"agent-composer-text").props.value).toBe("Try this");
+  const label="Dana · 0:04 · "+text;
+  expect(has(root,label)).toBe(true);
+  await root.drive(byLabel(root,"Remove "+label).id,"click",{});
+  expect(actions.at(-1)).toEqual({type:"citations",citations:[]});
+  assertWire(commits);
+  root.dispose();
+});
+test("slash suggestions navigate without sending a message", async()=>{
+  const {root,commits}=mount();
+  const actions:Action[]=[];
+  const p=state({draft:{text:"/",selection:[1,1],armed:null}});
+  p.snapshot.slash={visible:true,index:0,choices:[{id:"new",value:null},{id:"settings",value:null}]};
+  await root.render(<AgentView publication={p} send={a=>actions.push(a)}/>);
+  const id=byId(root,"agent-composer-text").id;
+  await root.drive(id,"keydown",{key:"ArrowDown"});
+  await root.drive(id,"keydown",{key:"Enter",value:"/"});
+  expect(actions).toEqual([{type:"chooseSlash",id:"settings"}]);
+  assertWire(commits);
+  root.dispose();
+});
+
+test("Agent shows a comment and a layer at the prompt and selects with Tab", async () => {
+  const {root,commits}=mount();
+  const selected:string[]=[];
+  const p = state({draft:{text:"Try @",selection:[5,5],armed:null}});
+  await root.render(
+    <References.Provider value={{items:[
+      {kind:"layer",id:"sky",composition:"one",text:"Sky",detail:"image"},
+      {kind:"comment",id:"beat",composition:"one",text:"On the beat",author:"Dana",frame:120,time:"0:04"},
+    ],select:(item,base)=>selected.push(base+" "+item.id)}}>
+      <AgentView publication={p} send={()=>{}}/>
+    </References.Provider>
+  );
+  expect(byId(root,"completion-layer-sky").props.label).toBe("Sky");
+  expect(byId(root,"completion-comment-beat").props.label).toBe("Dana · 0:04");
+  const id=byId(root,"agent-composer-text").id;
+  await root.drive(id,"keydown",{key:"ArrowDown"});
+  await root.drive(id,"keydown",{key:"Tab"});
+  expect(selected).toEqual(["Try @ beat"]);
   assertWire(commits);
   root.dispose();
 });

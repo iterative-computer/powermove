@@ -2264,6 +2264,9 @@ impl SurfaceView {
             .props
             .get("metadata")
             .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
+        let completion = node.props.get("metadata").filter(|_| composer);
+        let picks = completion.is_some_and(|m| m["completionOpen"] == true);
+        let completion_base = completion.and_then(|m| m["completionBase"].as_str());
         let field_bare = interface_field_bare(
             view.bare, node.r#type == "textarea" && composer, view.control_style.as_ref());
         if let Some(field) = self.fields.get(&id) {
@@ -2294,12 +2297,19 @@ impl SurfaceView {
                 // The field is reused after a retheme. Reset the bare
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
+                if composer { f.set_host_navigation(picks); }
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
                     .is_some_and(|epoch| f.composer_epoch().is_some_and(|prev| prev < epoch));
                 if input_in_flight && composer_sending.is_none() && host.is_none() && !epoch_advanced {
                     return;
+                }
+                // Accept the selected completion only if typing hasn't already moved on.
+                if let Some(base) = completion_base
+                    && value != base && !input_in_flight && f.editing_text() == base
+                {
+                    f.replace_text(&value, cx);
                 }
                 match (composer_epoch, host) {
                     (Some(epoch), _) => f.set_composer_value(&value, epoch, composer_sending, cx),
@@ -2351,6 +2361,7 @@ impl SurfaceView {
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
+            if composer { field.set_host_navigation(picks); }
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
@@ -2533,6 +2544,12 @@ impl SurfaceView {
                                 };
                                 this.send(id, "keydown", detail, cx);
                             }
+                        }
+                        TextEvent::Key(key @ ("up" | "down" | "complete")) if composer => {
+                            let name = match *key { "up" => "ArrowUp", "down" => "ArrowDown", _ => "Tab" };
+                            this.send(id, "keydown", EventDetail {
+                                key: Some(name.into()), ..Default::default()
+                            }, cx);
                         }
                         // Up and Down in a number field step its value (Shift:
                         // ten steps) and write it, as a spin field does.
@@ -5829,11 +5846,10 @@ impl SurfaceView {
             }
             element = element.opacity(amount);
         }
-        // Animate real layout height so the existing conversation anchor follows
-        // expansion at the bottom and preserves the position of a reader above it.
-        if self.publication.panel == "agent"
-            && let Some((open, rows)) = node.agent_folder
-        {
+        // Animate layout height so following rows and the scroll anchor move together.
+        let folder = node.agent_folder.filter(|_| self.publication.panel == "agent")
+            .map(|(open, rows)| (open, self.table.tokens.metrics.agent_attachment * rows as f32));
+        if let Some((open, height)) = folder.or(node.disclosure) {
             use pm_design::motion::{Animated, Spring};
             let mut values = self.motion.values.borrow_mut();
             let value = values.entry(id | FOLDER_KEY).or_insert_with(|| Animated::unit(0.));
@@ -5847,8 +5863,11 @@ impl SurfaceView {
                 window.request_animation_frame();
             }
             let amount = value.get().clamp(0., 1.);
-            let height = self.table.tokens.metrics.agent_attachment * rows as f32;
-            element = element.flex_none().overflow_hidden().h(px(height * amount)).opacity(amount);
+            // Once open, let wrapped content take its natural height. Agent folders
+            // keep their fixed row limit even when fully open.
+            if folder.is_some() || !open || value.moving() {
+                element = element.flex_none().overflow_hidden().h(px(height * amount)).opacity(amount);
+            }
         }
         // A floating surface springs in when it appears and out while its
         // panel keeps it for the exit (`pmKit.closing`): opacity, and a

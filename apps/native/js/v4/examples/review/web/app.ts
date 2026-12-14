@@ -1,3 +1,4 @@
+import { extensionPage } from "./extension";
 import { capture, paintFrame } from "./capture";
 import {
   conflicts,
@@ -44,6 +45,9 @@ let tags: string[] = [],
 let hide = 0,
   playing = 0;
 const icons: Record<string, string> = {
+  comments:
+    "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z",
+  download: "M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4",
   resolve: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M7 12l3 3 7-7",
   reopen: "M4 7v6h6 M4 13a8 8 0 1 1 2 5",
   plus: "M4 12h16M12 4v16",
@@ -180,9 +184,13 @@ function film(c: Cut) {
     "</span></div>"
   );
 }
+let commentsVisible = true;
+function publicReview() {
+  return !owner && mode === "comments" && state.access !== "Restricted";
+}
 function viewer(c: Cut) {
   return (
-    film(c) +
+    (publicReview() ? '<div class="screen">' + film(c) + "</div>" : film(c)) +
     '<div class="playbar">' +
     btn(playing ? "Ⅱ" : "▶", "play") +
     '<span id="clock">' +
@@ -191,7 +199,13 @@ function viewer(c: Cut) {
     frame +
     '"><span>0:15</span></div><div class="markers">' +
     state.notes
-      .filter((n) => !n.resolved)
+      .filter(
+        (n) =>
+          !n.resolved &&
+          (mode === "edit" || mode === "compare"
+            ? n.branchId === id
+            : !n.branchId),
+      )
       .map(
         (n) =>
           '<button style="left:' +
@@ -258,7 +272,7 @@ function notes() {
     ) +
     '<div class="scroll">' +
     (state.notes
-      .filter((n) => !!n.resolved === filter)
+      .filter((n) => !n.branchId && !!n.resolved === filter)
       .map(
         (n) =>
           "<article>" +
@@ -300,7 +314,11 @@ function notes() {
             ? ""
             : row(
                 (!n.resolved ? btn("Reply", "reply:" + n.id, "quiet") : "") +
-                  btn("@ Add to prompt", "tag:" + n.id, "quiet") +
+                  btn(
+                    tags.includes(n.id) ? "✓ In prompt" : "@ Add to prompt",
+                    "tag:" + n.id,
+                    "quiet",
+                  ) +
                   icon(
                     n.resolved ? "reopen" : "resolve",
                     n.resolved ? "Reopen" : "Resolve",
@@ -319,14 +337,16 @@ function notes() {
 }
 function items() {
   return [
-    ...["Headline", "Kicker", "Atmosphere.jpg"].map((n) => ({
+    ...["Title", "Text above title", "Atmosphere.jpg"].map((n) => ({
       id: n,
       label: n,
     })),
-    ...state.notes.map((n) => ({
-      id: n.id,
-      label: n.author + " · " + time(n.frame) + "  " + n.text,
-    })),
+    ...state.notes
+      .filter((n) => !n.branchId)
+      .map((n) => ({
+        id: n.id,
+        label: n.author + " · " + time(n.frame) + "  " + n.text,
+      })),
   ];
 }
 function picker() {
@@ -383,29 +403,39 @@ function composer() {
         '"></button>'
       : "") +
     tags
-      .map((t) =>
-        btn(
-          "@" +
-            (items()
-              .find((i) => i.id === t)
-              ?.label.split("  ")[0] || t) +
-            " ×",
-          "tag:" + t,
-          "chip",
-        ),
-      )
+      .map((id) => {
+        const note = state.notes.find((n) => n.id === id);
+        const description = note
+          ? note.author + " · " + time(note.frame) + " · " + note.text
+          : id;
+        return (
+          '<button class="prompt-ref" data-act="tag:' +
+          esc(id) +
+          '" title="' +
+          esc(description) +
+          '" aria-label="Remove ' +
+          esc(description) +
+          '"><b>' +
+          (note ? esc(Array.from(note.author)[0]) : "▱") +
+          "</b><span>" +
+          esc(note?.text ?? id) +
+          "</span>×</button>"
+        );
+      })
       .join("") +
     files
       .map((f, i) => btn(f.name + " ×", "remove-file:" + i, "chip attachment"))
       .join("") +
     '<textarea id="draft" aria-label="Comment" rows="1" placeholder="' +
-    (reply ? "Write a reply…" : "leave a comment") +
+    (reply ? "Write a reply…" : "Leave a comment") +
     '">' +
     esc(draft) +
     "</textarea>" +
     row(
       (!reply ? icon("plus", "Attach files", "plus") : "") +
-        (!reply ? icon("capture", "Capture Window", "capture") : "") +
+        (!reply
+          ? icon("capture", "Capture part of the window", "capture")
+          : "") +
         '<div class="grow"></div>' +
         icon("send", reply ? "Post reply" : "Post comment", "post", "send"),
     ) +
@@ -413,8 +443,8 @@ function composer() {
   );
 }
 const labels = {
-  title: "Headline",
-  kicker: "Kicker",
+  title: "Title",
+  kicker: "Text above title",
   size: "Title size",
   position: "Title position",
 };
@@ -573,7 +603,7 @@ function branchDiscussion(privateDraft: boolean) {
       )
       .join("") +
     row(
-      input("branch-comment", "leave a comment") +
+      input("branch-comment", "Leave a comment") +
         icon("send", "Post comment", "branch-comment", "send"),
     ) +
     (privateDraft
@@ -718,7 +748,9 @@ function extensions() {
 function display(c: Cut) {
   const p = mode === "customize" ? custom : state.page;
   let out =
-    h(p.heading) + (p.note ? "<p>" + esc(p.note) + "</p>" : "") + viewer(c);
+    (publicReview() ? "" : h(p.heading)) +
+    (p.note ? "<p>" + esc(p.note) + "</p>" : "") +
+    viewer(c);
   if (p.deadline && Number.isFinite(Date.parse(p.deadline)))
     out += sub(
       Math.max(0, Math.ceil((Date.parse(p.deadline) - Date.now()) / 86400000)) +
@@ -742,11 +774,16 @@ function display(c: Cut) {
         btn("Switch cut", "switch", "quiet"),
       "wrap",
     );
-  if (p.download) out += btn("Download frame", "download");
+  if (p.download && !publicReview()) out += btn("Download frame", "download");
   return out;
 }
 let alternate = false;
 function render() {
+  if (isTool) {
+    if (!$(".ext-head"))
+      extensionPage(app, currentTool() === "Liquid Chrome", currentTool());
+    return;
+  }
   const oldScroll = $(".scroll")?.scrollTop || 0;
   const page = mode === "customize" ? custom : state.page;
   document.body.classList.toggle("light", !page.dark);
@@ -760,32 +797,7 @@ function render() {
     h(r) +
     film(b) +
     "</div></div>";
-  if (isTool) {
-    const name = currentTool(),
-      chrome = name === "Liquid Chrome";
-    stage = chrome
-      ? '<div class="film chrome"><b>Flow</b></div>'
-      : film(head()) + '<div id="beats"></div>';
-    side =
-      h(name) +
-      sub(chrome ? "Effect · v2.1" : "Panel · v1.3") +
-      (chrome
-        ? '<label>Light angle<input id="angle" type="range" min="0" max="360" value="172"></label>' +
-          input("effectText", "Preview text", "Flow")
-        : "<label>Mark every " +
-          select("beatsPer", ["1 beat", "2 beats", "4 beats"], "2 beats") +
-          "</label>" +
-          sub("118 BPM · Read timeline audio · Add markers") +
-          btn("Preview markers", "markers")) +
-      btn(
-        state.installed.includes(name) ? "Enabled in demo" : "Enable in demo",
-        "install",
-        "primary",
-        state.installed.includes(name),
-      ) +
-      btn("Copy link", "copy-tool") +
-      sub("Private extension preview · Local sample only.");
-  } else if (!owner && state.access === "Restricted") {
+  if (!owner && state.access === "Restricted") {
     stage = h("This review is private.");
     side = sub("Ask the owner for access.");
   } else
@@ -888,20 +900,45 @@ function render() {
         .join("") +
       "</nav>"
     : "";
+  const reviewPage = publicReview();
+  app.classList.toggle("public-review", reviewPage);
+  app.classList.toggle("hide-comments", reviewPage && !commentsVisible);
+  const reviewHeader = () =>
+    "<header><h1>" +
+    esc(page.heading) +
+    "</h1><code>v" +
+    esc(state.history[0].id) +
+    '</code><div class="grow"></div>' +
+    (canSuggest() ? btn("Make edits", "branch:") : "") +
+    btn("Copy link", "copy") +
+    icon(
+      "comments",
+      commentsVisible ? "Hide comments" : "Show comments",
+      "toggle-comments",
+      commentsVisible ? "selected" : "",
+    ) +
+    (page.download ? icon("download", "Download frame", "download") : "");
+  const header = reviewPage
+    ? reviewHeader()
+    : '<header><svg class="logo" viewBox="0 0 24 24" fill="#ff621e"><path d="M2 5h8v14H2zM12 5h10l-5 7 5 7H12z"/></svg><strong class="hide-small">Powermove</strong><h1 class="grow name">Launch Film</h1>' +
+      sub("Local demo") +
+      (owner
+        ? '<a class="btn" href="/launch-film" target="_blank">View link</a>'
+        : !isTool && canSuggest()
+          ? btn("Make edits", "branch:")
+          : "");
+  const credit = "<small>Made in Powermove</small>";
   app.innerHTML =
-    '<header><svg class="logo" viewBox="0 0 24 24" fill="#ff621e"><path d="M2 5h8v14H2zM12 5h10l-5 7 5 7H12z"/></svg><strong class="hide-small">Powermove</strong><h1 class="grow name">Launch Film</h1>' +
-    sub("Local demo") +
-    (owner
-      ? '<a class="btn" href="/launch-film" target="_blank">View link</a>'
-      : !isTool && canSuggest()
-        ? btn("Make edits", "branch:")
-        : "") +
+    header +
     '</header><div class="workspace"><section class="stage">' +
     nav +
     '<div class="viewer">' +
     stage +
-    "</div><small>Made in Powermove</small></section><aside>" +
+    "</div>" +
+    (reviewPage ? "" : credit) +
+    "</section><aside>" +
     side +
+    (reviewPage ? credit : "") +
     "</aside></div>";
   if ($(".scroll")) $(".scroll").scrollTop = oldScroll;
   setFrame(frame);
@@ -994,6 +1031,9 @@ async function action(command: string) {
       if (image || files.length)
         throw Error("Post or remove the attachments first.");
       reply = key;
+      break;
+    case "toggle-comments":
+      commentsVisible = !commentsVisible;
       break;
     case "filter":
       filter = !filter;
@@ -1199,26 +1239,15 @@ async function action(command: string) {
       });
       break;
     case "install":
-      await send({ type: "install", tool: currentTool() });
+      if (!state.installed.includes(currentTool()))
+        await send({ type: "install", tool: currentTool() });
+      toast(currentTool() + " is enabled in the local Powermove demo.");
       break;
     case "both":
       for (const tool of ["Beat Markers", "Liquid Chrome"])
         await send({ type: "install", tool });
       go("extensions");
       return;
-    case "markers": {
-      const count = Math.floor((15 * 118) / 60 / parseInt(value("beatsPer")));
-      $("#beats").innerHTML =
-        row(
-          Array.from(
-            { length: count },
-            () =>
-              '<div style="height:30px;width:3px;background:#ff752d"></div>',
-          ).join(""),
-          "spread",
-        ) + sub(count + " markers · 118 BPM");
-      return;
-    }
     case "custom-agent": {
       const q = value("ask").toLowerCase();
       let understood = false;
@@ -1303,12 +1332,6 @@ app.oninput = (e) => {
     scenes[0].outerHTML = film(editor);
     if (scenes.length > 1) scenes[scenes.length - 1].outerHTML = film(editor);
   }
-  if (k === "effectText") $(".chrome b").textContent = el.value;
-  if (k === "angle")
-    $(".chrome b").style.backgroundImage =
-      "linear-gradient(" +
-      el.value +
-      "deg,#fff 22%,#999 42%,#111 48%,#fff 60%,#999)";
   if (mode === "customize" && Object.hasOwn(custom, k)) {
     Object.assign(custom, {
       [k]: el.type === "checkbox" ? el.checked : el.value,

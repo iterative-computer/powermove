@@ -1,93 +1,204 @@
 import type { BuiltinEnv } from "../../src/builtin";
 import type { AgentModel } from "./contract";
+import type { Citation } from "./citations";
 
-// Only active in a local fork running alongside the Comments preview.
-export function reviewBridge(env: BuiltinEnv, model: AgentModel) {
+export type ReviewItem = {
+  id: string;
+  text: string;
+  composition: string;
+} & (
+  | { kind: "layer"; detail: string }
+  | {
+      kind: "comment";
+      author: string;
+      time: string;
+      frame: number;
+      layerId?: string;
+      branchId?: string;
+    }
+);
+export type ReviewOptions = {
+  items: ReviewItem[];
+  select: (item: ReviewItem, base: string) => void;
+};
+export const mention = (text: string) => text.match(/(?:^|\s)@([^@\s]*)$/)?.[1];
+
+function valid(item: unknown): item is ReviewItem {
+  if (!item || typeof item !== "object") return false;
+  const r = item as ReviewItem;
+  return (
+    typeof r.id === "string" &&
+    !!r.id &&
+    typeof r.text === "string" &&
+    !!r.text.trim() &&
+    typeof r.composition === "string" &&
+    !!r.composition &&
+    ((r.kind === "layer" && typeof r.detail === "string") ||
+      (r.kind === "comment" &&
+        typeof r.author === "string" &&
+        typeof r.time === "string" &&
+        Number.isSafeInteger(r.frame)))
+  );
+}
+
+// Store references with the thread's existing quoted context. Text, attachments,
+// and quotes remain separate, including across draft saves and queue edits.
+export async function addReference(
+  model: AgentModel,
+  item: ReviewItem,
+  base?: string,
+) {
+  const { threadId, draft, projectId } = model.inspect().snapshot;
+  if (base !== undefined) {
+    const query = mention(base);
+    if (query === undefined || draft.text !== base) return;
+    const text = base.slice(0, -query.length - 1);
+    await model.dispatch({
+      type: "draft",
+      text,
+      base,
+      selection: [text.length, text.length],
+      ...(draft.sent === undefined ? {} : { composerEpoch: draft.sent }),
+    });
+  }
+  const current = model.inspect().snapshot;
+  if (
+    current.projectId !== projectId ||
+    current.threadId !== threadId ||
+    current.draft.sent !== draft.sent
+  )
+    return;
+  const { text, ...review } = item;
+  const messageId =
+    "review:" + JSON.stringify([item.composition, item.kind, item.id]);
+  const citation: Citation = {
+    messageId,
+    text,
+    start: 0,
+    end: text.length,
+    comment: "",
+    review,
+  };
+  const old = current.draft.citations ?? [];
+  const existing = old.findIndex((q) => q.messageId === messageId);
+  const citations = old.slice();
+  if (existing < 0) citations.push(citation);
+  else citations[existing] = citation;
+  await model.dispatch({ type: "citations", citations });
+}
+
+export function reviewBridge(
+  env: BuiltinEnv,
+  model: AgentModel,
+  publish: (options: ReviewOptions) => void,
+) {
   const { workspace, host, report } = env;
   if (!env.commands || !workspace) return;
+  let request = 0;
+  let thread: string | undefined;
+  let layers: ReviewItem[] = [];
+  let composition = "";
   let mounted = true;
-  // This preview uses the same picker for every provider. Only the search
-  // fragment crosses panels, never the rest of the draft or conversation.
-  let previous: string | undefined;
-  const stopMentions = model.subscribe(() => {
-    const { draft } = model.inspect().snapshot;
-    const query = draft.text.match(/(?:^|\s)@([^@\s]*)$/)?.[1];
-    if (previous === query) return;
-    previous = query;
-    void workspace
-      .getLayout()
-      .then((layout) => {
+  function show(items: ReviewItem[]) {
+    const current = request;
+    publish({
+      items,
+      select(item, base) {
         if (
-          !mounted ||
-          previous !== query ||
-          !layout.contributedPanels.some(({ id }) => id === "aero-review")
+          mounted &&
+          request === current &&
+          model.inspect().snapshot.threadId === thread
         )
-          return;
-        return workspace.runCommand("extension.v4:aero-review:mention", [
-          host.identity.project,
-          query ?? null,
-        ]);
-      })
-      .catch(report);
-  });
-  // The Comments capture button uses exactly the same native region picker
-  // and attachment limits as the Agent composer. Never accept a file path.
-  const stopCapture = env.commands.register(
-    { id: "reviewCapture", title: "Capture Window for Agent" },
-    async ([project]) => {
-      if (!mounted || project !== host.identity.project) return;
-      const { snapshot: s, native } = model.inspect();
-      if (project !== s.projectId) return;
+          void addReference(model, item, base).catch(report);
+      },
+    });
+  }
+  // Search is local to Agent. Only ask Comments for the current composition's
+  // open threads, once per picker opening. Layer search works without Comments.
+  const update = () => {
+    const s = model.inspect().snapshot;
+    const next = mention(s.draft.text) === undefined ? undefined : s.threadId;
+    if (thread === next) return;
+    thread = next;
+    const current = ++request;
+    layers = [];
+    show([]);
+    if (next === undefined) return;
+    void (async () => {
+      const p = (await host.query("project")).value as {
+        project: string;
+        composition: { id: string };
+        layers: { name: string; type: string; id: string }[];
+      };
       if (
-        s.attachments.length >= 6 ||
-        s.composerDisabled ||
-        (native.connection !== "connected" && s.runId === null)
-      ) {
-        throw Error("Check Agent availability and its attachment limit.");
-      }
-      await model.dispatch({ type: "pickRegion" });
-    },
-  );
-  // The review preview may append reference text to an existing draft. This
-  // path never submits, changes access or creates a thread.
-  const unsubscribe = env.commands?.register(
-    { id: "reviewDraft", title: "Draft from review comments" },
-    async ([data]) => {
-      if (!data || typeof data !== "object" || Array.isArray(data)) return;
-      const { project, prompt, replace } = data;
-      if (
-        project !== host.identity.project ||
-        typeof prompt !== "string" ||
-        !prompt.trim()
+        !mounted ||
+        current !== request ||
+        p.project !== host.identity.project
       )
         return;
-      const { draft } = model.inspect().snapshot;
-      if (typeof replace === "string" && !draft.text.endsWith("@" + replace))
+      composition = p.composition.id;
+      layers = p.layers
+        .map((l) => ({
+          kind: "layer" as const,
+          id: l.id,
+          text: l.name,
+          detail: l.type,
+          composition,
+        }))
+        .filter(valid);
+      show(layers);
+      const layout = await workspace!.getLayout();
+      if (
+        mounted &&
+        current === request &&
+        layout.contributedPanels.some((p) => p.id === "aero-review")
+      )
+        await workspace!.runCommand("extension.v4:aero-review:mention", [
+          p.project,
+          composition,
+          String(current),
+        ]);
+    })().catch(report);
+  };
+  const stopList = env.commands.register(
+    { id: "reviewItems", title: "Show comment references" },
+    ([project, key, items]) => {
+      if (
+        !mounted ||
+        project !== host.identity.project ||
+        key !== String(request) ||
+        !Array.isArray(items) ||
+        thread === undefined
+      )
         return;
-      const text =
-        typeof replace === "string"
-          ? draft.text.slice(0, -replace.length - 1) + prompt + " "
-          : draft.text.endsWith(prompt)
-            ? draft.text
-            : [draft.text.trimEnd(), prompt].filter(Boolean).join("\n\n");
-      if (text !== draft.text) {
-        await model.dispatch({
-          type: "draft",
-          text,
-          base: draft.text,
-          selection: [text.length, text.length],
-          ...(draft.sent === undefined ? {} : { composerEpoch: draft.sent }),
-        });
-      }
-      await env.workspace?.notify(
-        "Added to Agent. Review the draft before sending.",
-      );
+      show([
+        ...layers,
+        ...items
+          .filter(valid)
+          .filter((i) => i.kind === "comment" && i.composition === composition),
+      ]);
     },
   );
+  const stopAdd = env.commands.register(
+    { id: "reviewDraft", title: "Add reference to Agent" },
+    async ([data]) => {
+      if (!mounted || !data || typeof data !== "object" || Array.isArray(data))
+        return;
+      if (
+        data.project !== host.identity.project ||
+        data.project !== model.inspect().snapshot.projectId ||
+        !valid(data.reference)
+      )
+        return;
+      await addReference(model, data.reference);
+    },
+  );
+  const stop = model.subscribe(update);
+  update();
   return () => {
     mounted = false;
-    stopMentions();
-    stopCapture();
-    unsubscribe?.();
+    stop();
+    stopList();
+    stopAdd();
   };
 }

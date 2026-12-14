@@ -645,7 +645,19 @@ impl TextDelegate {
             return false;
         }
         // Opt-in dialog fields keep Tab, Return and Escape inside their host.
-        if self.ivars().host_navigation.get() {
+        if self.ivars().host_navigation.get() && self.ivars().kind == TextKind::Composer {
+            // Keep the insertion point while a completion list owns navigation.
+            let key = match command {
+                c if c == objc2::sel!(moveUp:) => Some("up"),
+                c if c == objc2::sel!(moveDown:) => Some("down"),
+                c if c == objc2::sel!(insertTab:) => Some("complete"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.ivars().emit(TextEvent::Key(key));
+                return true;
+            }
+        } else if self.ivars().host_navigation.get() {
             let key=if command==objc2::sel!(insertTab:) {Some("tab")}else if command==objc2::sel!(insertBacktab:) {Some("backtab")}else if command==objc2::sel!(cancelOperation:) {Some("escape")}else{None};
             if let Some(key)=key {self.ivars().emit(TextEvent::Key(key));return true;}
             if command==objc2::sel!(insertNewline:) {self.ivars().emit(TextEvent::Submitted(self.ivars().editor.value()));return true;}

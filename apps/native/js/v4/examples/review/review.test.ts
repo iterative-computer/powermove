@@ -4,7 +4,7 @@ import {
   attachmentLimit,
   checkAttachments,
   mentionQuery,
-  prompt,
+  agentReference,
   timecode,
   type Project,
 } from "./review";
@@ -26,22 +26,21 @@ test("sample threads remain confined to Launch Film / Main", () => {
 });
 test("references resolve to stable layer IDs and time-coded feedback", () => {
   const notes = initialNotes(sample);
-  const text = prompt(
-    "Move it",
-    [
-      { kind: "layer", id: "headline" },
-      { kind: "comment", id: "title" },
-    ],
-    sample,
-    notes,
-  );
-  expect(text).toContain("Layer @Headline (ID headline)");
-  expect(text).toContain(
-    "Review comment @Rui · 0:09 (frame 270, layer ID headline)",
-  );
-  expect(text).toContain(notes[1]!.text);
+  expect(
+    agentReference({ kind: "layer", id: "headline" }, sample, notes),
+  ).toMatchObject({ kind: "layer", id: "headline", text: "Headline" });
+  expect(
+    agentReference({ kind: "comment", id: "title" }, sample, notes),
+  ).toMatchObject({
+    kind: "comment",
+    author: "Rui",
+    time: "0:09",
+    frame: 270,
+    layerId: "headline",
+    text: notes[1]!.text,
+  });
   expect(() =>
-    prompt("", [{ kind: "layer", id: "missing" }], sample, notes),
+    agentReference({ kind: "layer", id: "missing" }, sample, notes),
   ).toThrow("unavailable");
 });
 test("picker trigger and subsecond time labels", () => {
