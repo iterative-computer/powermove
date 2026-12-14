@@ -30,6 +30,7 @@ const strong = { ...text, fontWeight: t("typography.semibold_weight") };
 const accent = t("colors.accent_text"),
   surface = t("colors.fill"),
   hairline = t("colors.hairline");
+const composerSurface = t("colors.floating");
 const rule = { height: 1, flexShrink: 0, background: hairline };
 function Button({
   id,
@@ -87,18 +88,77 @@ function Button({
     </button>
   );
 }
+function IconButton({
+  id,
+  label,
+  symbol,
+  onClick,
+  active = false,
+  disabled = false,
+  primary = false,
+}: {
+  id: string;
+  label: string;
+  symbol: string;
+  onClick: () => void;
+  active?: boolean;
+  disabled?: boolean;
+  primary?: boolean;
+}) {
+  return (
+    <button
+      id={id}
+      label={label}
+      title={label}
+      tabIndex={0}
+      disabled={disabled}
+      onClick={onClick}
+      style={{
+        ...row,
+        justifyContent: "center",
+        width: t("metrics.hit"),
+        height: t("metrics.hit"),
+        borderRadius: t("metrics.inner_radius"),
+        flexShrink: 0,
+        background: primary
+          ? t(disabled ? "colors.composer_send_idle" : "colors.text")
+          : active
+            ? t("colors.selected_fill")
+            : "transparent",
+      }}
+    >
+      <div
+        metadata={{ symbol }}
+        style={{
+          width: t("metrics.composer_symbol"),
+          height: t("metrics.composer_symbol"),
+          symbolSize: t("metrics.composer_symbol"),
+          color: primary
+            ? disabled
+              ? t("colors.muted")
+              : composerSurface
+            : active
+              ? accent
+              : meta.color,
+        }}
+      />
+    </button>
+  );
+}
 function Field({
   id,
   value,
   update,
   placeholder,
   lines = false,
+  seamless = false,
 }: {
   id: string;
   value: string;
   update: (v: string) => void;
   placeholder: string;
   lines?: boolean;
+  seamless?: boolean;
 }) {
   const C = lines ? "textarea" : "input";
   return (
@@ -117,9 +177,13 @@ function Field({
         ...fill,
         minHeight: lines ? 52 : 28,
         height: lines ? 52 : 28,
-        borderRadius: 7,
-        padding: 7,
-        background: lines ? t("colors.panel") : surface,
+        borderRadius: seamless ? 0 : 7,
+        padding: seamless ? 0 : 7,
+        background: seamless
+          ? composerSurface
+          : lines
+            ? t("colors.panel")
+            : surface,
       }}
     />
   );
@@ -158,27 +222,11 @@ function Review({ env, p, initial, storageKey }: Props) {
       ),
     [env, p.project],
   );
-  const sample =
-    p.project === "Pbgbvovy" &&
-    ["Camhnuvy", "sky-title"].includes(p.composition.id);
-  const branch = p.composition.id === "sky-title";
-  const [showBranch, openBranch] = useState(false);
-  const [proposal, setProposal] = useState(
-    "I moved the title and kicker into the sky so the runner stays in view.",
-  );
-  const [review, setReview] = useState(false);
-  async function compare() {
-    try {
-      await env.host.command("panel.timeline", {
-        type: "tab",
-        id: branch ? "Camhnuvy" : "sky-title",
-        close: false,
-      });
-    } catch {
-      warn("Open the other composition in Project to compare.");
-    }
-  }
   const fps = p.composition.fps;
+  const openCount = notes.filter((n) => !n.resolved).length;
+  const filterLabel = resolved
+    ? `Resolved (${notes.length - openCount}) · Show open comments`
+    : `Open (${openCount}) · Show resolved comments`;
   const filtered = notes.filter(
     (n) =>
       !!n.resolved === resolved &&
@@ -326,15 +374,16 @@ function Review({ env, p, initial, storageKey }: Props) {
             update={searchFor}
           />
         </div>
-        <Button
+        <IconButton
           id="filter-state"
-          label={
+          label={filterLabel}
+          symbol={
             resolved
-              ? "Resolved"
-              : "Open " + notes.filter((n) => !n.resolved).length
+              ? "checkmark.circle.fill"
+              : "line.3.horizontal.decrease.circle"
           }
-          click={() => showResolved(!resolved)}
-          kind="subtle"
+          active={resolved}
+          onClick={() => showResolved(!resolved)}
         />
         <Button
           id="new"
@@ -344,71 +393,6 @@ function Review({ env, p, initial, storageKey }: Props) {
           disabled={!!editor}
         />
       </div>
-      {sample && (
-        <div
-          style={{
-            ...column,
-            padding: 10,
-            paddingTop: 0,
-            gap: 7,
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ ...row, gap: 10 }}>
-            <text style={{ ...strong, ...fill }}>
-              {branch ? "Sky title  ·  Local branch" : "Main"}
-            </text>
-            <Button
-              id="compare"
-              label={branch ? "View Main" : "View Sky title"}
-              kind="subtle"
-              click={compare}
-            />
-            <Button
-              id="proposal"
-              label={showBranch ? "Close" : "Propose edits"}
-              kind="accent"
-              click={() => openBranch(!showBranch)}
-            />
-          </div>
-          {showBranch && (
-            <div
-              style={{
-                ...column,
-                background: surface,
-                borderRadius: 12,
-                gap: 7,
-                padding: 10,
-              }}
-            >
-              <text style={strong}>Sky title → Main</text>
-              <text style={meta}>
-                {review ? "Mara’s view  ·  Owner preview" : "To Mara  ·  Owner"}
-              </text>
-              {review ? (
-                <text style={text}>{proposal}</text>
-              ) : (
-                <Field
-                  id="proposal-note"
-                  value={proposal}
-                  update={setProposal}
-                  lines
-                  placeholder="Describe your changes…"
-                />
-              )}
-              <text style={meta}>
-                Local preview only. Main stays unchanged.
-              </text>
-              <Button
-                id="proposal-review"
-                label={review ? "Edit note" : "Preview as owner"}
-                kind="subtle"
-                click={() => setReview(!review)}
-              />
-            </div>
-          )}
-        </div>
-      )}
       {editor && (
         <div
           style={{
@@ -579,23 +563,25 @@ function Review({ env, p, initial, storageKey }: Props) {
           );
         })}
       </div>
-      <div style={rule} />
-      {!showBranch && !editor && (
-        <div style={{ ...column, padding: 12, gap: 9, flexShrink: 0 }}>
-          <div style={row}>
-            <text style={{ ...strong, ...fill }}>
-              {agentQuery === undefined ? "Agent draft" : "Insert into Agent"}
-            </text>
-            {agentQuery === undefined ? (
-              <text style={meta}>Type @ to tag layers or comments</text>
-            ) : (
+      {!editor && (
+        <div
+          style={{
+            ...column,
+            padding: t("metrics.text_padding"),
+            gap: t("space.md"),
+            flexShrink: 0,
+          }}
+        >
+          {agentQuery !== undefined && (
+            <div style={row}>
+              <text style={{ ...strong, ...fill }}>Insert into Agent</text>
               <Button
                 id="cancel-insert"
                 label="Cancel"
                 click={() => forAgent(undefined)}
               />
-            )}
-          </div>
+            </div>
+          )}
           {choosing && (
             <div
               style={{
@@ -651,12 +637,12 @@ function Review({ env, p, initial, storageKey }: Props) {
             <div
               style={{
                 ...column,
-                padding: 8,
-                gap: 7,
-                background: surface,
-                borderWidth: 1,
+                padding: t("space.md"),
+                gap: t("space.sm"),
+                background: composerSurface,
+                borderWidth: t("metrics.border"),
                 borderColor: hairline,
-                borderRadius: 14,
+                borderRadius: t("metrics.composer_radius"),
               }}
             >
               {!!refs.length && (
@@ -686,29 +672,31 @@ function Review({ env, p, initial, storageKey }: Props) {
               )}
               <Field
                 id="draft"
-                placeholder="Ask your agent or type @…"
+                placeholder="Ask your agent…"
                 value={draft}
                 update={type}
                 lines
+                seamless
               />
-              <div style={{ ...row, gap: 10 }}>
-                <Button
+              <div style={{ ...row, justifyContent: "space-between" }}>
+                <IconButton
                   id="mention"
-                  label={choosing ? "Close" : "@ Mention"}
-                  kind="accent"
-                  click={() => {
+                  label={choosing ? "Close" : "Mention a layer or comment"}
+                  symbol={choosing ? "xmark" : "at"}
+                  active={choosing}
+                  onClick={() => {
                     if (query !== undefined)
                       type(draft.slice(0, -query.length - 1));
                     pick(!choosing);
                   }}
                 />
-                <div style={fill} />
-                <Button
+                <IconButton
                   id="transfer"
                   label="Open in Agent"
-                  kind="primary"
+                  symbol="arrow.up.right"
+                  primary
                   disabled={(!refs.length && !draft.trim()) || choosing}
-                  click={transfer}
+                  onClick={transfer}
                 />
               </div>
             </div>
