@@ -7638,6 +7638,7 @@ impl ModelPresenter for Presenter<'_> {
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false
                 && animator["mode"] == "stagger"
+                && animator["timing"] != "appear"
                 && animator["p"].get("duration").is_some()
         }) {
             return vec![];
@@ -7659,6 +7660,7 @@ impl ModelPresenter for Presenter<'_> {
             for animator in raw.as_array().into_iter().flatten() {
                 if animator["enabled"] == false
                     || animator["mode"] != "stagger"
+                    || animator["timing"] == "appear"
                     || animator["p"].get("duration").is_none()
                 {
                     continue;

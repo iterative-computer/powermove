@@ -251,6 +251,7 @@ pub struct NodeView {
     pub vector_thumbnail: Option<std::sync::Arc<crate::vector_panels::Thumbnail>>,
     /// An audio effect's response or gain-reduction meter (`audioGraph`).
     pub audio_graph: Option<std::sync::Arc<crate::audio_graph::AudioGraph>>,
+    pub spring_graph: Option<Arc<crate::spring_graph::SpringGraph>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -1351,6 +1352,10 @@ fn compile(
             .and_then(|m| m.get("audioGraph"))
             .and_then(crate::audio_graph::AudioGraph::read)
             .map(std::sync::Arc::new),
+        spring_graph: meta
+            .and_then(|m| m.get("springGraph"))
+            .and_then(crate::spring_graph::SpringGraph::read)
+            .map(Arc::new),
         drag_item,
         fixed_items,
         well: slot_control

@@ -116,6 +116,7 @@ mod migration_report;
 mod mixer_panel;
 mod audio_fixes;
 mod audio_graph;
+mod spring_graph;
 mod notes_panel;
 mod notifications;
 mod panel_bridge;

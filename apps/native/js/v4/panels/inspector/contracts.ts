@@ -273,6 +273,7 @@ export type Intent =
   | { type: "collapse"; section: string; collapsed: boolean }
   | { type: "section-action"; section: string; action: SectionAction }
   | { type: "drop-effect"; effect: Json; target: string }
+  | { type: "stagger-curve"; row: string; handle: string; curve: number[] }
   | { type: "add-animator"; preset: string }
   | { type: "remove-animator"; animator: string }
   | { type: "add-animator-property"; animator: string; item: string }

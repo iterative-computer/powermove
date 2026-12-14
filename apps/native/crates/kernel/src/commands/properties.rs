@@ -161,6 +161,11 @@ fn reset(
 ) -> Result<(), CommandError> {
     let (loc, layer, key, _) = resolve(cx, layer_id, channel)?;
     let value = default.cloned().or_else(|| {
+        if let Some((_, field)) = key.strip_prefix("ta.").and_then(|s| s.split_once('.'))
+            && let Some(spec) = pm_eval::text_anim::stagger_control(field)
+        {
+            return Some(Value::Number(spec.default));
+        }
         let comp = cx.comp_node(loc.comp_id.as_deref()).ok()?.to_value();
         let context = pm_fx_defs::DefaultContext {
             width: values::num(&comp, "w")?,
