@@ -39,7 +39,7 @@ a.btn,
 select {
   border: none;
   border-radius: 8px;
-  padding: 7px 11px;
+  padding: 8px 12px;
   background: var(--field);
   white-space: nowrap;
 }
@@ -152,7 +152,7 @@ article,
 .rail {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
 }
 .wrap {
@@ -183,7 +183,7 @@ main {
   min-height: 0;
 }
 .stage {
-  padding: clamp(18px, 3vw, 52px);
+  padding: clamp(16px, 3vw, 48px);
   min-width: 0;
   overflow: auto;
   display: flex;
@@ -254,12 +254,12 @@ main {
 aside {
   border-left: 1px solid var(--line);
   background: var(--panel);
-  padding: 18px;
+  padding: 16px;
   overflow: auto;
-  gap: 18px;
+  gap: 16px;
 }
 .rail {
-  gap: 18px;
+  gap: 16px;
 }
 .scroll {
   overflow: auto;
@@ -269,7 +269,7 @@ aside {
 article {
   padding: 16px 0;
   border-top: 1px solid var(--line);
-  gap: 8px;
+  gap: 4px;
 }
 article p,
 article small {
@@ -294,6 +294,25 @@ article .body {
   display: grid;
   gap: 8px;
 }
+.note-actions {
+  gap: 12px;
+  font-size: 12px;
+}
+.note-actions button:hover,
+.note-actions button:focus-visible {
+  color: var(--orange);
+}
+.note-actions .resolve {
+  margin-left: auto;
+  color: var(--sub);
+  background: none;
+  padding: 6px;
+}
+article .grow {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .composer {
   background: var(--field);
   border: 1px solid var(--line);
@@ -311,7 +330,7 @@ article .body {
   line-height: 18px;
 }
 .composer .row {
-  margin: 16px 8px 8px 6px;
+  margin: 16px 8px 8px;
   gap: 4px;
 }
 .composer button.icon {
@@ -391,7 +410,7 @@ nav button.active {
   display: grid;
   width: 100%;
   gap: 4px;
-  padding: 10px 0;
+  padding: 12px 0;
 }
 .device {
   border-top: 1px solid var(--line);
@@ -405,7 +424,7 @@ nav button.active {
 .split {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 14px;
+  gap: 16px;
 }
 .split .film {
   border-radius: 9px;
@@ -425,6 +444,7 @@ label {
   gap: 6px;
 }
 hr {
+  margin: 0;
   border: none;
   border-top: 1px solid var(--line);
   width: 100%;
@@ -537,7 +557,7 @@ hr {
     display: none;
   }
   header {
-    padding: 0 14px;
+    padding: 0 16px;
     height: 55px;
   }
   header .name {

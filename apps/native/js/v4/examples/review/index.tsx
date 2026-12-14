@@ -34,6 +34,9 @@ import {
 
 const column = { display: "flex", flexDirection: "column" };
 const row = { display: "flex", flexDirection: "row", alignItems: "center" };
+// Match the Store and Home spacing scale, keeping the Agent composer's own metrics.
+const panelInset = 12;
+const popoverInset = 16;
 const fill = { flexGrow: 1, flexShrink: 1, minWidth: 0, overflow: "hidden" };
 const text = {
   fontSize: t("typography.body"),
@@ -221,11 +224,13 @@ function CompareViewer({
   const [zoom, zoomIn] = useState(false);
   const [area, measure] = useState({ width: 826, height: 468 });
   const both = mode === "Side by Side";
+  const compact = area.width < 510;
+  const narrow = area.width < 400;
   const frameW = Math.max(
     1,
     Math.floor(
       Math.min(
-        (area.width - 30 - (both ? 12 : 0)) / (both ? 2 : 1),
+        (area.width - 32 - (both ? 16 : 0)) / (both ? 2 : 1),
         ((area.height - 50) * 16) / 9,
       ),
     ),
@@ -233,7 +238,7 @@ function CompareViewer({
   const frameH = Math.round((frameW * 9) / 16);
   const top = Math.max(0, Math.round((area.height - frameH - 30) / 2) - 4);
   const start = Math.round(
-    (area.width - frameW * (both ? 2 : 1) - (both ? 12 : 0)) / 2,
+    (area.width - frameW * (both ? 2 : 1) - (both ? 16 : 0)) / 2,
   );
   const factor = zoom ? 1.5 : 1;
   const w = frameW * factor,
@@ -302,7 +307,7 @@ function CompareViewer({
   if (both) {
     ops.push(
       frame(start, [image, ...titles(base)]),
-      frame(start + frameW + 12, [image, ...titles(other)]),
+      frame(start + frameW + 16, [image, ...titles(other)]),
     );
   } else if (mode === "Swipe") {
     ops.push(
@@ -376,7 +381,7 @@ function CompareViewer({
       });
     ops.push({
       t: "text",
-      text: label,
+      text: captionWidth < 200 ? label.split(" · ")[0] : label,
       x: pos + 21,
       y: cy,
       w: captionWidth - 22,
@@ -385,9 +390,9 @@ function CompareViewer({
       weight: 500,
     });
   };
-  const labelW = both ? frameW : (frameW - 12) / 2;
+  const labelW = both ? frameW : (frameW - 16) / 2;
   caption(start, labelW, left, false);
-  caption(start + labelW + 12, labelW, right, true);
+  caption(start + labelW + 16, labelW, right, true);
   function move(e: { value?: unknown }) {
     const point = e.value as { x: number };
     if (mode === "Swipe" && Number.isFinite(point?.x))
@@ -416,10 +421,10 @@ function CompareViewer({
       <div
         style={{
           ...row,
-          height: 42,
-          paddingLeft: 10,
-          paddingRight: 12,
-          gap: 6,
+          height: 48,
+          paddingLeft: compact ? 8 : 16,
+          paddingRight: compact ? 8 : 16,
+          gap: 8,
           flexShrink: 0,
         }}
       >
@@ -438,8 +443,14 @@ function CompareViewer({
               borderRadius: 8,
             }}
           >
-            <text style={{ ...shareText, fontWeight: 500 }}>Compare</text>
-            {symbol("chevron.down", 10, "#F5F5F4")}
+            {compact ? (
+              symbol("ellipsis", 15, "#F5F5F4")
+            ) : (
+              <>
+                <text style={{ ...shareText, fontWeight: 500 }}>Compare</text>
+                {symbol("chevron.down", 10, "#F5F5F4")}
+              </>
+            )}
           </button>
         </div>
         <div
@@ -453,6 +464,7 @@ function CompareViewer({
           {(["Side by Side", "Swipe", "Difference"] as const).map((m) => (
             <button
               label={m}
+              title={m}
               id={"mode-" + m}
               key={m}
               onClick={() => {
@@ -463,23 +475,35 @@ function CompareViewer({
                 ...row,
                 height: 26,
                 borderRadius: 13,
-                paddingLeft: 11,
-                paddingRight: 11,
+                paddingLeft: compact ? 8 : 12,
+                paddingRight: compact ? 8 : 12,
                 background: mode === m ? "#464441" : "transparent",
               }}
             >
-              <text
-                style={{
-                  ...shareText,
-                  color: mode === m ? "#F5F5F4" : "#B4B3B2",
-                }}
-              >
-                {m}
-              </text>
+              {narrow ? (
+                symbol(
+                  m === "Side by Side"
+                    ? "rectangle.split.2x1"
+                    : m === "Swipe"
+                      ? "arrow.left.and.right"
+                      : "circle.lefthalf.filled",
+                  15,
+                  mode === m ? "#F5F5F4" : "#B4B3B2",
+                )
+              ) : (
+                <text
+                  style={{
+                    ...shareText,
+                    color: mode === m ? "#F5F5F4" : "#B4B3B2",
+                  }}
+                >
+                  {m}
+                </text>
+              )}
             </button>
           ))}
         </div>
-        <div style={{ ...row, ...fill, justifyContent: "flex-end", gap: 18 }}>
+        <div style={{ ...row, ...fill, justifyContent: "flex-end", gap: 16 }}>
           {area.width >= 650 && (
             <button
               label="Toggle zoom"
@@ -527,8 +551,8 @@ function CompareViewer({
           style={{
             ...column,
             position: "absolute",
-            left: 10,
-            top: 40,
+            left: compact ? 8 : 16,
+            top: 42,
             width: 182,
             padding: 5,
             gap: 4,
@@ -548,12 +572,27 @@ function CompareViewer({
               gap: 8,
               height: 28,
               borderRadius: 5,
-              background: "#087FFC",
             }}
           >
             {symbol("point.3.connected.trianglepath.dotted", 14, "#FFFFFF")}
             <text style={shareText}>Branch from here</text>
           </button>
+          {area.width < 650 && (
+            <button
+              label="Toggle zoom"
+              id="menu-zoom"
+              onClick={() => {
+                zoomIn(!zoom);
+                showMenu(false);
+              }}
+              style={{ ...row, paddingLeft: 8, gap: 8, height: 28 }}
+            >
+              {symbol("magnifyingglass", 14, "#F5F5F4")}
+              <text style={shareText}>
+                {zoom ? "Fit to viewer" : "Zoom in"}
+              </text>
+            </button>
+          )}
           {restore && (
             <>
               <div style={rule} />
@@ -603,9 +642,9 @@ function Button({
         ...row,
         justifyContent: "center",
         flexShrink: 0,
-        height: kind === "chip" ? 23 : 27,
-        paddingLeft: kind === "plain" || kind === "accent" ? 0 : 9,
-        paddingRight: kind === "plain" || kind === "accent" ? 0 : 9,
+        height: kind === "chip" ? 24 : 28,
+        paddingLeft: kind === "plain" || kind === "accent" ? 0 : 10,
+        paddingRight: kind === "plain" || kind === "accent" ? 0 : 10,
         borderRadius: 7,
         background:
           kind === "primary"
@@ -1117,7 +1156,7 @@ function Review({ env, p, initial, storageKey }: Props) {
       click={() => void click()}
     />
   );
-  const line = { ...row, gap: 10, flexWrap: "wrap" };
+  const line = { ...row, gap: 8, flexWrap: "wrap" };
   const heading = (label: string) => (
     <text style={{ ...strong, fontSize: 15, lineHeight: 22 }}>{label}</text>
   );
@@ -1215,11 +1254,11 @@ function Review({ env, p, initial, storageKey }: Props) {
     <div
       style={{
         ...row,
-        paddingTop: 14,
-        paddingLeft: 14,
-        paddingRight: 14,
-        height: 40,
-        gap: 5,
+        paddingTop: popoverInset,
+        paddingLeft: popoverInset,
+        paddingRight: popoverInset,
+        height: 44,
+        gap: 8,
         flexShrink: 0,
       }}
     >
@@ -1239,7 +1278,7 @@ function Review({ env, p, initial, storageKey }: Props) {
             onClick={() => navigate(k)}
             style={{
               ...row,
-              height: 22,
+              height: 24,
               borderRadius: 5,
               paddingLeft: 12,
               paddingRight: 12,
@@ -1262,7 +1301,6 @@ function Review({ env, p, initial, storageKey }: Props) {
       <div style={fill} />
       {tab === "History" && (
         <>
-          {" "}
           <button
             id="branches"
             label="Branches"
@@ -1285,15 +1323,15 @@ function Review({ env, p, initial, storageKey }: Props) {
               }}
             />
           </button>
-          <button
-            label="Close"
-            id="close-popover"
-            metadata={{ symbol: "xmark" }}
-            style={{ ...composerHit, color: meta.color, symbolSize: 11 }}
-            onClick={() => navigate("Comments")}
-          />
         </>
       )}
+      <button
+        label="Close"
+        id="close-popover"
+        metadata={{ symbol: "xmark" }}
+        style={{ ...composerHit, color: meta.color, symbolSize: 11 }}
+        onClick={() => navigate("Comments")}
+      />
     </div>
   );
   const comparing = demo?.branches.find(
@@ -1345,21 +1383,19 @@ function Review({ env, p, initial, storageKey }: Props) {
     </div>
   );
   const getLatest = !!remote.length && latest && (
-    <div style={{ ...column, gap: 6 }}>
-      <text style={{ ...strong, color: accent }}>
+    <div style={{ ...row, gap: 8 }}>
+      {symbol("icloud.and.arrow.down", 16, "#FF914D")}
+      <text style={{ ...strong, ...fill }}>
         {remote.length === 1
-          ? "1 new version on another device"
-          : remote.length + " new versions on other devices"}
+          ? "1 new version"
+          : remote.length + " new versions"}
       </text>
-      <div style={line}>
-        <text style={{ ...text, ...fill }}>{remote[0].name}</text>
-        {btn(
-          "latest",
-          "Get latest",
-          () => applyVersion({ type: "sync" }, latest.cut),
-          "primary",
-        )}
-      </div>
+      {btn(
+        "latest",
+        "Get latest",
+        () => applyVersion({ type: "sync" }, latest.cut),
+        "primary",
+      )}
     </div>
   );
   function branchEditor(b: Branch, c: Cut) {
@@ -1371,7 +1407,7 @@ function Review({ env, p, initial, storageKey }: Props) {
         </div>
 
         <text style={meta}>
-          {b.feedback || "Only you can see these edits until you send them."}
+          {b.feedback || "Private until you submit this branch."}
         </text>
         {input("Headline", c.title, (title) => setCut({ ...c, title }))}
         {input("Kicker", c.kicker, (kicker) => setCut({ ...c, kicker }))}
@@ -1469,6 +1505,22 @@ function Review({ env, p, initial, storageKey }: Props) {
     if (action === "toggle") navigate(popoverOpen ? "Comments" : "History");
     else if (popoverOpen) navigate("Comments");
   };
+  const reviews = demo?.branches.filter((b) => b.status === "In review") ?? [];
+  // The popover is hosted in a scroll view. Size its body to the visible rows,
+  // leaving the header fixed and scrolling longer histories.
+  function popoverHeight() {
+    if (!demo) return 80;
+    if (expanded === "fork") return 172;
+    if (expanded) return 414;
+    if (tab === "Share") return Math.min(465, 262 + 40 * demo.people.length);
+    if (branchList) {
+      const branches = demo.branches.filter((b) => b.status !== "Merged");
+      return Math.min(450, (remote.length ? 146 : 106) + 52 * branches.length);
+    }
+    const reviewHeight = reviews.length ? 46 * reviews.length + 13 : 0;
+    const historyHeight = 51 * demo.history.length + (remote.length ? 40 : 0);
+    return Math.min(450, 60 + historyHeight + reviewHeight);
+  }
   const auxiliary = (
     <div
       style={{
@@ -1487,15 +1539,11 @@ function Review({ env, p, initial, storageKey }: Props) {
           ...column,
           ...fill,
           overflow: "scroll",
-          gap: 14,
-          padding: 14,
-          paddingTop: 12,
+          gap: 12,
+          padding: popoverInset,
           ...(!inspecting
             ? {
-                minHeight:
-                  tab === "Share" && !expanded && demo && !error
-                    ? Math.min(465, 329 + 40 * (demo.people.length - 2))
-                    : 418,
+                minHeight: popoverHeight(),
                 flexGrow: 0,
                 flexShrink: 1,
               }
@@ -1618,10 +1666,6 @@ function Review({ env, p, initial, storageKey }: Props) {
                 {[{ name: "You", role: "Owner" as const }, ...demo.people].map(
                   (person, i) => {
                     const own = i === 0;
-                    const note =
-                      person.name === "Mara"
-                        ? "Can suggest edits on a branch"
-                        : "";
                     return (
                       <div
                         key={person.name + i}
@@ -1651,18 +1695,15 @@ function Review({ env, p, initial, storageKey }: Props) {
                           </text>
                         </div>
                         <div style={{ ...column, ...fill, gap: 1 }}>
-                          <text style={shareText}>{person.name}</text>
-                          {note && person.role === "Can suggest" && (
-                            <text
-                              style={{
-                                ...shareMuted,
-                                fontSize: 11,
-                                lineHeight: 13,
-                              }}
-                            >
-                              {note}
-                            </text>
-                          )}
+                          <text
+                            style={{
+                              ...shareText,
+                              whiteSpace: "nowrap",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {person.name}
+                          </text>
                         </div>
                         {person.role === "Owner" ? (
                           <text style={shareMuted}>Owner</text>
@@ -1902,26 +1943,19 @@ function Review({ env, p, initial, storageKey }: Props) {
               </>
             ) : (
               <>
-                {getLatest}
-                {demo.branches
-                  .filter((b) => b.status === "In review")
-                  .map((b) => (
-                    <div key={b.id} style={line}>
-                      <div style={{ ...column, ...fill }}>
-                        <text style={strong}>{b.name}</text>
-                        <text style={meta}>Suggested edits</text>
-                      </div>
-                      {btn(
-                        "review-" + b.id,
-                        "Review",
-                        () => review(b),
-                        "accent",
-                      )}
+                {reviews.map((b) => (
+                  <div key={b.id} style={line}>
+                    <div style={{ ...column, ...fill }}>
+                      <text style={strong}>{b.name}</text>
+                      <text style={meta}>Branch for review</text>
                     </div>
-                  ))}
-                <div style={rule} />
+                    {btn("review-" + b.id, "Review", () => review(b), "accent")}
+                  </div>
+                ))}
+                {reviews.length > 0 && <div style={rule} />}
+                {getLatest}
                 {demo.history.map((v, i) => (
-                  <div key={v.id} style={{ ...column, gap: 5 }}>
+                  <div key={v.id} style={{ ...column, gap: 8 }}>
                     {!v.remote && (i === 0 || demo.history[i - 1].remote) && (
                       <text style={meta}>On this Mac</text>
                     )}
@@ -1934,13 +1968,21 @@ function Review({ env, p, initial, storageKey }: Props) {
                       }}
                       style={{
                         ...row,
-                        gap: 8,
-                        paddingTop: 4,
-                        paddingBottom: 4,
+                        gap: 12,
+                        paddingTop: 2,
+                        paddingBottom: 2,
                       }}
                     >
                       <div style={{ ...column, ...fill, gap: 3 }}>
-                        <text style={strong}>{v.name}</text>
+                        <text
+                          style={{
+                            ...strong,
+                            whiteSpace: "nowrap",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {v.name}
+                        </text>
                         <text
                           style={{
                             ...meta,
@@ -2084,7 +2126,14 @@ function Review({ env, p, initial, storageKey }: Props) {
     inspecting && base && other && demo ? (
       <div style={{ ...column, ...fill, background: "#191815" }}>
         <div
-          style={{ ...row, gap: 3, paddingLeft: 6, height: 42, flexShrink: 0 }}
+          style={{
+            ...row,
+            gap: 4,
+            paddingLeft: panelInset,
+            paddingRight: panelInset,
+            height: 48,
+            flexShrink: 0,
+          }}
         >
           {tabOptions.map((name, i) => (
             <button
@@ -2098,7 +2147,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                 paddingLeft: 10,
                 paddingRight: 10,
                 borderRadius: 7,
-                height: 27,
+                height: 28,
                 background: section === i ? "#363332" : "transparent",
               }}
             >
@@ -2124,9 +2173,9 @@ function Review({ env, p, initial, storageKey }: Props) {
             ...column,
             ...fill,
             overflow: "scroll",
-            padding: 12,
-            paddingTop: 6,
-            gap: 14,
+            padding: panelInset,
+            paddingTop: 8,
+            gap: 12,
           }}
           key={expanded + section + String(submitting)}
         >
@@ -2216,13 +2265,6 @@ function Review({ env, p, initial, storageKey }: Props) {
             branchEditor(editing, draftCut)
           ) : (
             <>
-              <text style={sectionText}>
-                {editing
-                  ? "Submitting branch"
-                  : comparing
-                    ? "Review branch"
-                    : "Comparing compositions"}
-              </text>
               <div style={{ ...column, gap: 10 }}>
                 {[otherLabel, origin].map((label, i) => (
                   <div key={i} style={{ ...row, gap: 7 }}>
@@ -2273,10 +2315,10 @@ function Review({ env, p, initial, storageKey }: Props) {
                     key={name}
                     style={{
                       ...column,
-                      borderRadius: 7,
+                      borderRadius: 14,
                       background: open || conflict ? "#363332" : "transparent",
-                      padding: 7,
-                      gap: 8,
+                      padding: 8,
+                      gap: 12,
                     }}
                   >
                     <button
@@ -2334,7 +2376,16 @@ function Review({ env, p, initial, storageKey }: Props) {
                     {open &&
                       keys.map((k) => (
                         <div key={k} style={{ ...column, gap: 5 }}>
-                          <text style={sectionText}>{keyNames[k]}</text>
+                          <text
+                            style={
+                              unresolved.includes(k)
+                                ? { ...sectionText, color: mark }
+                                : sectionText
+                            }
+                          >
+                            {keyNames[k] +
+                              (unresolved.includes(k) ? " · Choose one" : "")}
+                          </text>
                           {comparing ? (
                             <div style={{ ...row, gap: 6 }}>
                               {[false, true].map((use) => {
@@ -2364,8 +2415,8 @@ function Review({ env, p, initial, storageKey }: Props) {
                                       ...column,
                                       ...fill,
                                       flexBasis: 0,
-                                      padding: 6,
-                                      gap: 3,
+                                      padding: 8,
+                                      gap: 4,
                                       borderRadius: 6,
                                       borderWidth: 1,
                                       borderColor:
@@ -2430,15 +2481,15 @@ function Review({ env, p, initial, storageKey }: Props) {
           )}
         </div>
         {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
-        <div style={{ ...column, padding: 12, flexShrink: 0, gap: 9 }}>
+        <div style={{ ...column, padding: panelInset, flexShrink: 0, gap: 12 }}>
           {tabOptions[section] === "Comments" && activeBranch ? (
             <div
               style={{
                 ...row,
-                gap: 6,
+                gap: 8,
                 background: "#292524",
-                borderRadius: 14,
-                padding: 7,
+                borderRadius: 15,
+                padding: 8,
               }}
             >
               <Field
@@ -2480,7 +2531,9 @@ function Review({ env, p, initial, storageKey }: Props) {
                         perform(async () => {
                           if (branchDraft.trim()) {
                             setSection(tabOptions.indexOf("Comments"));
-                            throw Error("Post or clear your draft comment first.");
+                            throw Error(
+                              "Post or clear your draft comment first.",
+                            );
                           }
                           await send({
                             type: "suggest",
@@ -2556,7 +2609,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                       "review-conflict",
                       "Review " +
                         unresolved.length +
-                        (unresolved.length === 1 ? " Conflict" : " Conflicts"),
+                        (unresolved.length === 1 ? " conflict" : " conflicts"),
                       () => {
                         setSection(0);
                         setOpened(
@@ -2624,30 +2677,20 @@ function Review({ env, p, initial, storageKey }: Props) {
       />
     ) : null;
   const timeline =
-    shared && inspecting ? (
+    shared && inspecting && changes.length > 0 ? (
       <div
         style={{
           ...row,
-          gap: 12,
-          paddingLeft: 8,
-          paddingRight: 8,
-          height: 28,
+          gap: 6,
+          paddingRight: panelInset,
+          height: 24,
           justifyContent: "flex-end",
         }}
       >
-        {["Added", "Changed", "Removed", "As on Main"].map((label, i) => (
-          <div key={label} style={{ ...row, gap: 5 }}>
-            <div
-              style={{
-                width: i === 3 ? 12 : 8,
-                height: 8,
-                borderRadius: 2,
-                background: ["#40CF8E", "#F59E0A", "#F36357", "#363332"][i],
-              }}
-            />
-            <text style={shareMuted}>{label}</text>
-          </div>
-        ))}
+        <div
+          style={{ width: 8, height: 8, borderRadius: 2, background: mark }}
+        />
+        <text style={shareMuted}>Changed layers</text>
       </div>
     ) : null;
   const affected = changes
@@ -2676,22 +2719,24 @@ function Review({ env, p, initial, storageKey }: Props) {
       return result;
     });
   }, [env, inspecting, affected]);
-  const incoming = demo?.branches.find((b) => b.status === "In review");
-  const openIncoming = (resolve = false) => {
+  const incoming = reviews[0];
+  const openIncoming = () => {
     if (!incoming || !latest) return;
+    showDetails(false);
     void env.workspace?.runCommand("leaveHome");
     review(incoming);
-    if (resolve) {
-      const overlap = conflicts(incoming, latest.cut);
-      setOpened(overlap[0] === "kicker" ? "Kicker" : "Headline");
-    }
   };
+  const hasUpdates = !!incoming || remote.length > 0;
   const statusButton =
     shared && sync ? (
       <button
         id="show-sync"
         label="Project sync"
-        title={"Project sync · " + sync.status}
+        title={
+          hasUpdates
+            ? "Review changes from other devices"
+            : "Project sync · " + sync.status
+        }
         onClick={() => showDetails(!details)}
         style={{
           ...row,
@@ -2704,17 +2749,21 @@ function Review({ env, p, initial, storageKey }: Props) {
         {symbol(
           !sync.enabled
             ? "icloud.slash"
-            : sync.status === "Synced"
-              ? "checkmark.icloud"
-              : "arrow.triangle.2.circlepath.icloud",
+            : hasUpdates
+              ? "icloud.and.arrow.down"
+              : sync.status === "Synced"
+                ? "checkmark.icloud"
+                : "arrow.triangle.2.circlepath.icloud",
           16,
-          details ? "#FA6310" : "#B4B3B2",
+          details || hasUpdates ? "#FF914D" : "#B4B3B2",
         )}
         <text style={{ ...shareMuted, fontSize: 11 }}>
           {sync.enabled
-            ? sync.status === "Synced"
-              ? "Synced"
-              : "Syncing"
+            ? hasUpdates
+              ? "Review"
+              : sync.status === "Synced"
+                ? "Synced"
+                : "Syncing"
             : "Paused"}
         </text>
       </button>
@@ -2753,14 +2802,12 @@ function Review({ env, p, initial, storageKey }: Props) {
     );
   }
   const recents =
-    shared && demo && sync && (details || incoming || remote.length) ? (
-      <div style={{ ...column, paddingTop: 6, paddingBottom: 12, gap: 6 }}>
+    shared && demo && sync && details ? (
+      <div style={{ ...column, paddingTop: 4, paddingBottom: 8, gap: 8 }}>
         <div
           style={{
-            ...row,
-            height: 44,
-            paddingLeft: 16,
-            paddingRight: 12,
+            ...column,
+            padding: 12,
             gap: 12,
             background: "#24211F",
             borderColor: "#363332",
@@ -2768,70 +2815,69 @@ function Review({ env, p, initial, storageKey }: Props) {
             borderRadius: 12,
           }}
         >
-          {details ? (
-            <>
-              {symbol("icloud", 18, "#3098FF")}
-              <text style={{ ...shareText, ...fill }}>
-                {"Launch Film · " +
-                  sync.status +
+          <div style={line}>
+            {symbol("icloud", 18, "#B4B3B2")}
+            <div style={{ ...column, ...fill, minWidth: 144, gap: 2 }}>
+              <text style={strong}>Launch Film</text>
+              <text style={shareMuted}>
+                {(hasUpdates && sync.status === "Synced"
+                  ? "Changes available"
+                  : sync.status) +
                   " · " +
                   Math.round(sync.bytes / 1024) +
                   " KB"}
               </text>
-              {bannerAction("devices", "Devices", () => web("/owner#devices"))}
-              {bannerAction(
-                "pause",
-                sync.enabled ? "Pause sync" : "Resume sync",
-                () =>
-                  perform(() =>
-                    send({ type: "projectSync", enabled: !sync.enabled }),
-                  ),
-              )}
-              {bannerAction(
-                "close-sync",
-                "Done",
-                () => showDetails(false),
-                true,
-              )}
-            </>
-          ) : incoming ? (
+            </div>
+            {bannerAction("devices", "Devices", () => web("/owner#devices"))}
+            {bannerAction(
+              "pause",
+              sync.enabled ? "Pause sync" : "Resume sync",
+              () =>
+                perform(() =>
+                  send({ type: "projectSync", enabled: !sync.enabled }),
+                ),
+            )}
+            {bannerAction("close-sync", "Done", () => showDetails(false))}
+          </div>
+          {hasUpdates && <div style={rule} />}
+          {incoming && (
             <>
-              {symbol("point.3.connected.trianglepath.dotted", 16, "#0A84FF")}
-              <text style={{ ...shareText, ...fill }}>
-                {incoming.id === "ipad"
-                  ? "Launch Film has offline edits from iPad"
-                  : "Launch Film · " + incoming.name + " is ready for review"}
-              </text>
-              {bannerAction("review-offline", "Compare", () => openIncoming())}
-              {bannerAction(
-                "merge-offline",
-                "Merge…",
-                () => openIncoming(true),
-                true,
-              )}
+              <div style={line}>
+                {symbol("point.3.connected.trianglepath.dotted", 16, "#FF914D")}
+                <text style={{ ...shareText, ...fill }}>
+                  {incoming.id === "ipad"
+                    ? "Offline edits from iPad"
+                    : incoming.name + " is ready for review"}
+                </text>
+                {bannerAction("review-offline", "Review branch", openIncoming)}
+              </div>
             </>
-          ) : (
+          )}
+          {!!remote.length && (
             <>
-              {symbol("icloud.and.arrow.down", 17, "#0A84FF")}
-              <text style={{ ...shareText, ...fill }}>
-                {"Launch Film · " +
-                  remote.length +
-                  " new version" +
-                  (remote.length === 1 ? "" : "s") +
-                  " on another device"}
-              </text>
-              {bannerAction("review-remote", "Compare", () => {
-                void env.workspace?.runCommand("leaveHome");
-                navigate("History");
-                expand("diff-" + remote[0].id);
-              })}
-              {latest &&
-                bannerAction(
-                  "latest",
-                  "Get latest",
-                  () => applyVersion({ type: "sync" }, latest.cut),
-                  true,
-                )}
+              {incoming && <div style={rule} />}
+              <div style={line}>
+                {symbol("icloud.and.arrow.down", 16, "#FF914D")}
+                <text style={{ ...shareText, ...fill }}>
+                  {remote.length +
+                    " new version" +
+                    (remote.length === 1 ? "" : "s") +
+                    " on another device"}
+                </text>
+                {bannerAction("review-remote", "Compare", () => {
+                  showDetails(false);
+                  void env.workspace?.runCommand("leaveHome");
+                  navigate("History");
+                  expand("diff-" + remote[0].id);
+                })}
+                {latest &&
+                  bannerAction(
+                    "latest",
+                    "Get latest",
+                    () => applyVersion({ type: "sync" }, latest.cut),
+                    true,
+                  )}
+              </div>
             </>
           )}
         </div>
@@ -2858,10 +2904,10 @@ function Review({ env, p, initial, storageKey }: Props) {
       (t) => page !== "shared" || demo.shared.some((i) => i.tool === t.name),
     );
     return (
-      <div style={{ ...column, gap: 14, paddingBottom: 26 }}>
-        {page === "featured" && (
-          <text style={{ ...shareText, fontSize: 14, fontWeight: 600 }}>
-            Featured extensions
+      <div style={{ ...column, gap: 12, paddingBottom: 32 }}>
+        {page !== "shared" && (
+          <text style={{ ...strong, fontSize: 13 }}>
+            {page === "featured" ? "Featured" : "Available to share"}
           </text>
         )}
         {!listed.length && (
@@ -2875,7 +2921,7 @@ function Review({ env, p, initial, storageKey }: Props) {
             </text>
           </div>
         )}
-        <div style={{ ...row, gap: 24, flexWrap: "wrap" }}>
+        <div style={{ ...row, gap: 16, flexWrap: "wrap" }}>
           {listed.map(({ name, path, kind, version }) => {
             const invites = demo.shared.filter((i) => i.tool === name).length;
             return (
@@ -2883,7 +2929,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                 key={name}
                 style={{
                   ...column,
-                  gap: 9,
+                  gap: 8,
                   width: page === "featured" ? 308 : 264,
                   flexGrow: page === "featured" ? 1 : 0,
                   maxWidth: page === "featured" ? 780 : 264,
@@ -2897,7 +2943,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                   onClick={() => web(path)}
                   style={{
                     height: page === "featured" ? 248 : 148,
-                    borderRadius: 15,
+                    borderRadius: 12,
                     overflow: "hidden",
                     background: "#101416",
                     borderWidth: 2,
@@ -2909,13 +2955,13 @@ function Review({ env, p, initial, storageKey }: Props) {
                 >
                   <Artwork chrome={kind === "Effect"} />
                 </button>
-                <div style={{ ...row, gap: 10, paddingLeft: 3 }}>
-                  <div style={{ ...column, ...fill, gap: 3 }}>
+                <div style={{ ...row, gap: 8 }}>
+                  <div style={{ ...column, ...fill, gap: 2 }}>
                     <text
                       style={{
                         ...shareText,
-                        fontSize: 14,
-                        fontWeight: 550,
+                        fontSize: page === "featured" ? 14 : 13,
+                        fontWeight: 600,
                         lineHeight: 18,
                       }}
                     >
@@ -2946,12 +2992,12 @@ function Review({ env, p, initial, storageKey }: Props) {
                     }}
                     style={{
                       ...row,
-                      height: 26,
-                      paddingLeft: 10,
-                      paddingRight: 10,
-                      gap: 5,
+                      height: 28,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      gap: 6,
                       background: "#373430",
-                      borderRadius: 13,
+                      borderRadius: 14,
                     }}
                   >
                     {symbol(
@@ -2974,11 +3020,11 @@ function Review({ env, p, initial, storageKey }: Props) {
           <div
             style={{
               ...column,
-              gap: 10,
+              gap: 12,
               maxWidth: 352,
-              padding: 14,
+              padding: 16,
               background: surface,
-              borderRadius: 14,
+              borderRadius: 16,
             }}
           >
             <div style={line}>
@@ -3055,7 +3101,7 @@ function Review({ env, p, initial, storageKey }: Props) {
   if (revisionPanel) return revisionPanel;
   return (
     <div style={{ ...column, ...fill, background: t("colors.panel") }}>
-      <div style={{ ...row, gap: 10, padding: 12, flexShrink: 0 }}>
+      <div style={{ ...row, gap: 8, padding: panelInset, flexShrink: 0 }}>
         <div
           style={{
             ...row,
@@ -3107,9 +3153,10 @@ function Review({ env, p, initial, storageKey }: Props) {
         <div
           style={{
             ...column,
-            padding: 10,
-            marginLeft: 10,
-            marginRight: 10,
+            padding: panelInset,
+            marginLeft: panelInset,
+            marginRight: panelInset,
+            marginBottom: panelInset,
             background: surface,
             borderRadius: 12,
             gap: 8,
@@ -3184,8 +3231,8 @@ function Review({ env, p, initial, storageKey }: Props) {
                     width: 24,
                     height: 24,
                     borderRadius: 12,
-                    marginTop: 15,
-                    marginLeft: 11,
+                    marginTop: panelInset,
+                    marginLeft: panelInset - 2,
                     background:
                       n.author === "Dana"
                         ? "#087CD9"
@@ -3202,11 +3249,11 @@ function Review({ env, p, initial, storageKey }: Props) {
                   style={{
                     ...column,
                     ...fill,
-                    paddingLeft: 10,
-                    paddingRight: 14,
-                    paddingTop: 13,
-                    paddingBottom: 11,
-                    gap: 5,
+                    paddingLeft: 8,
+                    paddingRight: panelInset,
+                    paddingTop: panelInset,
+                    paddingBottom: panelInset,
+                    gap: 4,
                   }}
                 >
                   <div style={{ ...row, gap: 8 }}>
@@ -3270,7 +3317,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                       You · {reply}
                     </text>
                   ))}
-                  <div style={{ ...row, gap: 14 }}>
+                  <div style={{ ...row, gap: 12 }}>
                     {!n.resolved && (
                       <Button
                         id={"reply-" + n.id}
@@ -3284,9 +3331,21 @@ function Review({ env, p, initial, storageKey }: Props) {
                       />
                     )}
                     <Button
+                      id={"tag-" + n.id}
+                      label="@ Add to prompt"
+                      kind={selected ? "accent" : "plain"}
+                      click={() => {
+                        select(n.id);
+                        void transfer(ref);
+                      }}
+                    />
+                    <div style={fill} />
+                    <button
                       id={"resolve-" + n.id}
                       label={n.resolved ? "Reopen" : "Resolve"}
-                      click={() =>
+                      title={n.resolved ? "Reopen" : "Resolve"}
+                      tabIndex={0}
+                      onClick={() =>
                         save(
                           notes.map((c) =>
                             c.id === n.id ? { ...n, resolved: !n.resolved } : c,
@@ -3294,16 +3353,15 @@ function Review({ env, p, initial, storageKey }: Props) {
                         )
                       }
                       disabled={!!editor}
-                    />
-                    <Button
-                      id={"tag-" + n.id}
-                      label="@ Add to prompt"
-                      kind="accent"
-                      click={() => {
-                        select(n.id);
-                        void transfer(ref);
-                      }}
-                    />
+                      style={{ ...composerHit, opacity: editor ? 0.45 : 1 }}
+                    >
+                      {symbol(
+                        n.resolved
+                          ? "arrow.uturn.backward.circle"
+                          : "checkmark.circle",
+                        16,
+                      )}
+                    </button>
                   </div>
                 </div>
               </div>

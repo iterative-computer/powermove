@@ -129,6 +129,7 @@ try {
         (await (await fetch(origin + "/state")).json()).revision +
         '"]',
     );
+    await click("share");
     await click("customize");
     await fill("ask", "add a vote and download");
     await click("custom-agent");

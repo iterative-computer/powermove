@@ -44,6 +44,8 @@ let tags: string[] = [],
 let hide = 0,
   playing = 0;
 const icons: Record<string, string> = {
+  resolve: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M7 12l3 3 7-7",
+  reopen: "M4 7v6h6 M4 13a8 8 0 1 1 2 5",
   plus: "M4 12h16M12 4v16",
   capture:
     "M8 4H5a1 1 0 0 0-1 1v3M16 4h3a1 1 0 0 1 1 1v3M4 16v3a1 1 0 0 0 1 1h3M20 16v3a1 1 0 0 1-1 1h-3M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
@@ -78,7 +80,7 @@ function icon(name: string, label: string, act: string, cls = "") {
     '<button class="icon ' +
     cls +
     '" data-act="' +
-    act +
+    esc(act) +
     '" aria-label="' +
     esc(label) +
     '" title="' +
@@ -298,13 +300,14 @@ function notes() {
             ? ""
             : row(
                 (!n.resolved ? btn("Reply", "reply:" + n.id, "quiet") : "") +
-                  btn(
+                  btn("@ Add to prompt", "tag:" + n.id, "quiet") +
+                  icon(
+                    n.resolved ? "reopen" : "resolve",
                     n.resolved ? "Reopen" : "Resolve",
                     "resolve:" + n.id,
-                    "quiet",
-                  ) +
-                  btn("+ Add to prompt", "tag:" + n.id, "action"),
-                "wrap",
+                    "resolve",
+                  ),
+                "note-actions",
               )) +
           "</div></article>",
       )
@@ -869,12 +872,15 @@ function render() {
     }
   const nav = owner
     ? "<nav>" +
-      ["Comments", "History", "Sync", "Share", "Customize", "Extensions"]
+      ["Comments", "History", "Sync", "Share", "Extensions"]
         .map((v) =>
           btn(
             v,
             v === "Sync" ? "devices" : v.toLowerCase(),
-            mode === (v === "Sync" ? "devices" : v.toLowerCase())
+            mode === (v === "Sync" ? "devices" : v.toLowerCase()) ||
+              (v === "Share" && mode === "customize") ||
+              (v === "Extensions" && mode === "bundle") ||
+              (v === "History" && ["edit", "compare", "version"].includes(mode))
               ? "active"
               : "",
           ),
