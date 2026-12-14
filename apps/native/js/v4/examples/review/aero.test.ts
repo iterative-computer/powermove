@@ -43,15 +43,13 @@ test("a requested change needs a fresh submission", () => {
   expect(() =>
     update(s, { type: "merge", id: "ipad", choices: { size: false } }),
   ).toThrow();
-  expect(() =>
-    update(s, { type: "suggest", id: "ipad", message: "No change" }),
-  ).toThrow();
+  expect(() => update(s, { type: "suggest", id: "ipad" })).toThrow();
   s = update(s, {
     type: "edit",
     id: "ipad",
     cut: { ...original, position: 338 },
   });
-  s = update(s, { type: "suggest", id: "ipad", message: "Lowered" });
+  s = update(s, { type: "suggest", id: "ipad" });
   expect(s.branches[0].previous?.position).toBe(216);
   expect(s.branches[0].submitted?.position).toBe(338);
 });
@@ -82,12 +80,36 @@ test("desktop suggestions submit the edited title and leave Main untouched until
   const s = update(initial(), {
     type: "suggest",
     id: "placement",
-    message: "Clear the runner",
+    comments: [{ id: "frame-comment", frame: 80, text: "Clear the runner" }],
     cut: edit,
+  });
+  expect(s.notes[0]).toMatchObject({
+    branchId: "placement",
+    frame: 80,
+    text: "Clear the runner",
   });
   expect(s.branches.find((b) => b.id === "placement")?.submitted).toEqual(edit);
   expect(s.history[0].cut).toEqual(original);
   expect(
     update(s, { type: "merge", id: "placement", choices: {} }).history[0].cut,
   ).toEqual(edit);
+});
+
+test("submitting a branch needs no message and rejects invalid comments atomically", () => {
+  const s = initial();
+  const submission = { type: "suggest" as const, id: "placement" };
+  expect(update(s, submission).notes).toEqual(s.notes);
+  expect(() =>
+    update(s, {
+      ...submission,
+      comments: [{ id: "invalid", text: "Past the end", frame: 999 }],
+    }),
+  ).toThrow();
+  expect(s.branches[1].status).toBe("Private");
+  expect(() =>
+    update(s, {
+      type: "comment",
+      note: { ...s.notes[0], id: "leak", branchId: "placement" },
+    }),
+  ).toThrow();
 });

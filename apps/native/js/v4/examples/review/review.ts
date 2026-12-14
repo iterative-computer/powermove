@@ -6,6 +6,7 @@ export type Project = {
   time: number;
 };
 export type Note = {
+  branchId?: string;
   id: string;
   author: string;
   source: "Web review" | "In app";

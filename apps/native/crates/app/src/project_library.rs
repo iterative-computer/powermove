@@ -2421,6 +2421,11 @@ impl Render for ProjectLibrary {
                 .gap(px(t.space.xl))
                 .pb(px(m.toolbar * 2.))
         };
+        // Only the open project owns a live extension surface. Keep it outside
+        // the card's click target so checking sync never opens a project.
+        let mut status = (section == Section::Recents).then(|| {
+            crate::builtins::window_slot(self.slot_owner.as_ref(), "home.activeProject", &t, window, cx)
+        }).unwrap_or_default();
         let body: AnyElement = match self.controller.content() {
             // Loading: the grid's own shape, breathing, so nothing jumps when
             // the projects arrive.
@@ -2523,10 +2528,13 @@ impl Render for ProjectLibrary {
                                 line as f32 * (card_height + row_gap),
                                 slide,
                             );
-                            grid =
-                                grid.child(div().absolute().left(px(x)).top(px(y)).child(
-                                    self.card(&kit, row, (card_width, card_height), now, cx),
-                                ));
+                            let active = self.active.as_deref() == Some(row.id.as_str());
+                            let card = self.card(&kit, row, (card_width, card_height), now, cx);
+                            grid = grid.child(div().absolute().left(px(x)).top(px(y)).child(card)
+                                .when(active && !status.is_empty(), |d| d.child(
+                                    div().absolute().right(px(0.)).bottom(px(0.))
+                                        .w(px(86.)).children(std::mem::take(&mut status))
+                                )));
                         }
                         list.child(grid).into_any_element()
                     }
@@ -2535,7 +2543,14 @@ impl Render for ProjectLibrary {
                         list.child(
                             div().flex().flex_col().gap(px(t.space.hair)).children(
                                 rows.iter()
-                                    .map(|row| self.list_row(&kit, row, now, cx))
+                                    .map(|row| {
+                                        let active = self.active.as_deref() == Some(row.id.as_str());
+                                        div().flex().items_center()
+                                            .child(div().flex_1().min_w(px(0.)).child(self.list_row(&kit, row, now, cx)))
+                                            .when(active && !status.is_empty(), |d| d.child(
+                                                div().w(px(86.)).children(std::mem::take(&mut status))
+                                            ))
+                                    })
                                     .collect::<Vec<_>>(),
                             ),
                         )

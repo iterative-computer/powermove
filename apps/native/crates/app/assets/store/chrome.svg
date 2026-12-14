@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <defs>
+    <radialGradient id="night" cy=".95" r="1"><stop stop-color="#5c67a4"/><stop offset=".52" stop-color="#1e2342"/><stop offset="1" stop-color="#090a12"/></radialGradient>
+    <linearGradient id="silver" x1=".1" x2=".16" y2="1">
+      <stop stop-color="#687491"/><stop offset=".09" stop-color="#f5faff"/><stop offset=".18" stop-color="#99a9c3"/>
+      <stop offset=".28" stop-color="#3c476b"/><stop offset=".41" stop-color="#ebf9ff"/><stop offset=".47" stop-color="#7c92ae"/>
+      <stop offset=".5" stop-color="#101323"/><stop offset=".59" stop-color="#2d2030"/><stop offset=".64" stop-color="#ffc4ae"/>
+      <stop offset=".69" stop-color="#fff7e0"/><stop offset=".79" stop-color="#757588"/><stop offset=".9" stop-color="#1c2037"/><stop offset="1" stop-color="#d5e5ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#night)"/>
+  <g transform="translate(320 180) rotate(-28)" fill="none">
+    <ellipse rx="196" ry="95" stroke="url(#silver)" stroke-width="62"/>
+    <ellipse rx="212" ry="110" stroke="#f9ffff" stroke-opacity=".44" stroke-width="2"/>
+    <ellipse rx="169" ry="68" stroke="#111522" stroke-opacity=".48" stroke-width="2"/>
+    <ellipse rx="140" ry="42" stroke="url(#silver)" stroke-width="26"/>
+  </g>
+</svg>

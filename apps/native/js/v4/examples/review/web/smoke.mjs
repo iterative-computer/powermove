@@ -91,8 +91,16 @@ try {
     await click("tag:Headline");
     await fill("draft", "move this higher");
     await click("assist");
-    await page.waitForSelector("#message");
-    await fill("message", "Raised title");
+    await page.waitForSelector("#branch-comment");
+    assert.equal(await page.locator("#message").count(), 0);
+    await fill("branch-comment", "Raised title");
+    await click("branch-comment");
+    assert.equal(
+      (await (await fetch(origin + "/state")).json()).notes.some(
+        (n) => n.text === "Raised title",
+      ),
+      false,
+    );
     await click("suggest");
     await page.goto(origin + "/owner#history");
     await page.waitForSelector('[data-act^="compare:"]');
@@ -101,11 +109,12 @@ try {
       .first()
       .getAttribute("data-act");
     await click(key);
+    await page.getByText("Raised title", { exact: true }).first().waitFor();
     await fill("feedback", "Lower a little");
     await click("request");
     await click("edit:" + key.split(":")[1]);
     await fill("cut-title", "A NEW CUT");
-    await fill("message", "New title");
+
     await click("suggest");
     await page.goto(origin + "/owner#devices");
     await page.waitForSelector("#device");

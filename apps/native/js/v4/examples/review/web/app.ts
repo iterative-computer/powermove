@@ -4,6 +4,7 @@ import {
   props,
   roles,
   type Cut,
+  type BranchComment,
   type Key,
   type Demo,
   type Action,
@@ -265,7 +266,10 @@ function notes() {
               "</span><strong>" +
               esc(n.author) +
               '</strong><small class="grow">' +
-              esc(n.source) +
+              esc(
+                state.branches.find((b) => b.id === n.branchId)?.name ??
+                  n.source,
+              ) +
               "</small>" +
               btn(time(n.frame), "seek:" + n.frame, "action"),
           ) +
@@ -533,15 +537,54 @@ function history() {
     btn("Create branch", "branch:", "primary")
   );
 }
+function pendingComments(): BranchComment[] {
+  return JSON.parse(localStorage.getItem("branch-draft-" + id) ?? "[]");
+}
+function branchDiscussion(privateDraft: boolean) {
+  const queued = privateDraft ? pendingComments() : [];
+  const shared = state.notes.filter((n) => n.branchId === id && !n.resolved);
+  return (
+    "<hr>" +
+    h("Comments") +
+    shared
+      .map(
+        (n) =>
+          row(btn(time(n.frame), "seek:" + n.frame, "action") + sub(n.author)) +
+          "<p>" +
+          esc(n.text) +
+          "</p>" +
+          (n.replies ?? []).map((r) => sub(r)).join(""),
+      )
+      .join("") +
+    queued
+      .map(
+        (n) =>
+          row(
+            btn(time(n.frame), "seek:" + n.frame, "action") +
+              sub("Private") +
+              btn("Remove", "remove-comment:" + n.id, "quiet"),
+          ) +
+          "<p>" +
+          esc(n.text) +
+          "</p>",
+      )
+      .join("") +
+    row(
+      input("branch-comment", "leave a comment") +
+        icon("send", "Post comment", "branch-comment", "send"),
+    ) +
+    (privateDraft
+      ? sub("Comments go with your branch when you submit it.")
+      : "")
+  );
+}
 function comparison() {
   const b = branch(),
     other = b.submitted!,
     overlap = conflicts(b, head());
   return (
     h("Review " + b.name) +
-    "<p>" +
-    esc(b.message) +
-    "</p>" +
+    branchDiscussion(false) +
     (overlap.length
       ? sub(
           "Both versions changed " +
@@ -793,9 +836,10 @@ function render() {
           (b.feedback ? "<p>" + esc(b.feedback) + "</p>" : "") +
           controls() +
           btn("Save privately", "save-edit") +
-          input("message", "Describe your edits", b.message) +
+          branchDiscussion(true) +
+          sub(b.name + " → Main") +
           btn(
-            b.submitted ? "Send update" : "Suggest edits",
+            b.submitted ? "Submit update" : "Submit branch",
             "suggest",
             "primary",
           ) +
@@ -1040,7 +1084,6 @@ async function action(command: string) {
       await send({
         type: "suggest",
         id: key,
-        message: "Offline changes from " + device,
       });
       go("compare/" + key);
       return;
@@ -1056,23 +1099,58 @@ async function action(command: string) {
     case "branch":
       await createBranch(key, what === "assist");
       return;
-    case "save-edit":
-    case "suggest": {
-      const message = value("message");
-      if (what === "suggest" && !message)
-        throw Error("Describe the changes first.");
-      await send({ type: "edit", id, cut: editor });
-      if (what === "suggest") {
-        await send({ type: "suggest", id, message });
-        toast("Ready for owner review.");
-        go(owner ? "history" : "comments");
-        return;
+    case "remove-comment":
+    case "branch-comment": {
+      const keyName = "branch-draft-" + id;
+      if (what === "remove-comment") {
+        localStorage.setItem(
+          keyName,
+          JSON.stringify(pendingComments().filter((c) => c.id !== key)),
+        );
+        break;
       }
-      toast("Saved privately.");
+      const text = value("branch-comment");
+      if (!text || text.length > 4000)
+        throw Error("Write a comment of up to 4,000 characters.");
+      const comment = { id: crypto.randomUUID(), frame, text };
+      if (mode === "edit") {
+        localStorage.setItem(
+          keyName,
+          JSON.stringify([...pendingComments(), comment]),
+        );
+      } else {
+        await send({
+          type: "comment",
+          note: {
+            ...comment,
+            branchId: id,
+            author: "Owner",
+            source: "Web review",
+          },
+        });
+      }
       break;
     }
+    case "save-edit":
+      await send({ type: "edit", id, cut: editor });
+      toast("Saved privately.");
+      break;
+    case "suggest": {
+      if (value("branch-comment"))
+        throw Error("Post or clear your draft comment first.");
+      await send({
+        type: "suggest",
+        id,
+        cut: editor,
+        comments: pendingComments(),
+      });
+      localStorage.removeItem("branch-draft-" + id);
+      toast("Branch submitted for review.");
+      go(owner ? "history" : "comments");
+      return;
+    }
     case "request":
-      await send({ type: "request", id, message: value("feedback") });
+      await send({ type: "request", id, frame, message: value("feedback") });
       go("history");
       return;
     case "main":
@@ -1255,6 +1333,15 @@ app.onchange = (e) => {
     });
 };
 app.onkeydown = (e) => {
+  if (
+    (e.target as HTMLElement).id === "branch-comment" &&
+    e.key === "Enter" &&
+    !e.isComposing
+  ) {
+    e.preventDefault();
+    void perform(() => action("branch-comment"));
+    return;
+  }
   if (
     (e.target as HTMLElement).id === "draft" &&
     e.key === "Enter" &&

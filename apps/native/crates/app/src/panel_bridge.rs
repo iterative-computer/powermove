@@ -2170,6 +2170,9 @@ fn grab_window(
         .and_then(|ns| u32::try_from(ns.windowNumber()).ok())
         .filter(|&n| n > 0)
         && let Some(image) = capture_native_window(number)
+        // An occluded preview can return a solid blank bitmap. In that case
+        // use the same in-process surface render as individual panel captures.
+        && image.pixels().any(|pixel| pixel != image.get_pixel(0, 0))
     {
         return Ok(WindowCapture {
             image,

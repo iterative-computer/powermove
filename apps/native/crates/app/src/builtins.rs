@@ -3249,7 +3249,8 @@ impl Controller {
         {
             return vec![];
         }
-        let bounded = matches!(slot_id, "toolbar.popover" | "viewer.comparison");
+        let bounded = slot_id == "viewer.comparison";
+        let popover = slot_id == "toolbar.popover";
         let horizontal = slot_id.starts_with("toolbar.")
             || slot_id.starts_with("statusBar.")
             || slot_id.starts_with("viewer.controls.");
@@ -3298,7 +3299,8 @@ impl Controller {
                 });
                 div()
                     .when(bounded, |d| d.size_full().overflow_hidden())
-                    .when(!bounded && horizontal, |d| d.min_w(px(0.)).overflow_hidden())
+                    .when(popover, |d| d.w_full().min_h(px(0.)).overflow_hidden())
+                    .when(!bounded && !popover && horizontal, |d| d.min_w(px(0.)).overflow_hidden())
                     .when(!bounded && !horizontal, |d| d.w_full().flex_none())
                     .child(view)
                     .into_any_element()

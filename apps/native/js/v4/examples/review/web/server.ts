@@ -22,6 +22,22 @@ function persist(next: Demo) {
   renameSync(db + ".tmp", db);
   state = next;
 }
+// Preserve messages from the first demo as comments on their submitted branches.
+for (const b of state.branches) {
+  if ("message" in b) {
+    if (typeof b.message === "string" && b.message.trim() && b.submitted)
+      state.notes.push({
+        id: "legacy-" + b.id,
+        branchId: b.id,
+        frame: 0,
+        text: b.message,
+        source: "In app",
+        author: "You",
+      });
+    delete b.message;
+    persist({ ...state, revision: state.revision + 1 });
+  }
+}
 function syncProject() {
   const old = state.projectSync ?? initial().projectSync;
   const next = mirrorProject(profile, root, old);

@@ -23,13 +23,13 @@ export type Version = {
   cut: Cut;
   remote?: boolean;
 };
+export type BranchComment = Pick<Note, "id" | "frame" | "text">;
 export type Branch = {
   id: string;
   name: string;
   cut: Cut;
   base: Cut;
   status: "Private" | "In review" | "Changes requested" | "Merged";
-  message: string;
   feedback: string;
   previous?: Cut;
   submitted?: Cut;
@@ -115,7 +115,6 @@ export function initial(): Demo {
         base: { ...original, size: 124 },
         cut: { ...original, size: 92, position: 216 },
         status: "In review",
-        message: "Give the runner more room.",
         feedback: "",
         submitted: { ...original, size: 92, position: 216 },
       },
@@ -125,7 +124,6 @@ export function initial(): Demo {
         base: { ...original },
         cut: { ...original, position: 280 },
         status: "Private",
-        message: "",
         feedback: "",
       },
     ],
@@ -158,8 +156,8 @@ export type Action = { backup?: Cut; fromWeb?: boolean } & (
   | { type: "restore"; id: string }
   | { type: "branch"; name: string; id: string; cut: Cut }
   | { type: "edit"; id: string; cut: Cut }
-  | { type: "suggest"; id: string; message: string; cut?: Cut }
-  | { type: "request"; id: string; message: string }
+  | { type: "suggest"; id: string; comments?: BranchComment[]; cut?: Cut }
+  | { type: "request"; id: string; message: string; frame?: number }
   | { type: "merge"; id: string; choices: Partial<Record<Key, boolean>> }
   | { type: "access"; role: Demo["access"] }
   | { type: "invite"; name: string; role: Role | "Remove" }
@@ -250,7 +248,10 @@ export function update(prev: Demo, a: Action): Demo {
         throw Error("Comment already saved.");
       if (n.image && !/^[a-f0-9-]{36}$/.test(n.image))
         throw Error("Invalid capture.");
+      if (n.branchId && !branch(n.branchId).submitted)
+        throw Error("Submit this branch first.");
       s.notes.unshift({
+        ...(n.branchId ? { branchId: n.branchId } : {}),
         id: clean(n.id, 80),
         author: clean(n.author, 60),
         frame: frame(n.frame),
@@ -293,7 +294,6 @@ export function update(prev: Demo, a: Action): Demo {
         name: clean(a.name, 55),
         cut: cut(a.cut),
         base: cut(a.cut),
-        message: "",
         feedback: "",
         status: "Private",
       });
@@ -311,7 +311,21 @@ export function update(prev: Demo, a: Action): Demo {
       b.previous = b.submitted;
       b.submitted = { ...b.cut };
       b.status = "In review";
-      b.message = clean(a.message);
+      if (a.comments && (!Array.isArray(a.comments) || a.comments.length > 100))
+        throw Error("Too many branch comments.");
+      for (const comment of a.comments ?? []) {
+        const id = clean(comment.id, 80);
+        if (s.notes.some((n) => n.id === id))
+          throw Error("Duplicate branch comment.");
+        s.notes.unshift({
+          id,
+          branchId: b.id,
+          frame: frame(comment.frame),
+          text: clean(comment.text, 4000),
+          author: "You",
+          source: a.fromWeb ? "Web review" : "In app",
+        });
+      }
       b.feedback = "";
       break;
     }
@@ -319,6 +333,14 @@ export function update(prev: Demo, a: Action): Demo {
       const b = branch(a.id);
       if (b.status !== "In review") throw Error("Open a suggestion first.");
       b.feedback = clean(a.message);
+      s.notes.unshift({
+        id: "request-" + s.revision,
+        branchId: b.id,
+        frame: frame(a.frame ?? 0),
+        text: b.feedback,
+        author: "Owner",
+        source: a.fromWeb ? "Web review" : "In app",
+      });
       b.status = "Changes requested";
       break;
     }

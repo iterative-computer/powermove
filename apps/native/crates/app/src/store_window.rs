@@ -133,6 +133,7 @@ pub enum Page {
     Installed,
     Updates,
     MadeByYou,
+    Shared,
 }
 impl Page {
     fn title(self) -> &'static str {
@@ -140,7 +141,8 @@ impl Page {
             Self::Extensions => "Extensions",
             Self::Installed => "Installed",
             Self::Updates => "Updates",
-            Self::MadeByYou => "Publish an extension",
+            Self::MadeByYou => "Made by you",
+            Self::Shared => "Shared extensions",
         }
     }
 }
@@ -2125,7 +2127,8 @@ impl StoreWindow {
             Page::Extensions => vec![self.extensions(window, cx).into_any_element()],
             Page::Installed => self.installed_rows(cx),
             Page::Updates => self.updates_rows(cx),
-            Page::MadeByYou => self.made_rows(cx),
+            Page::MadeByYou => self.made_rows(window, cx),
+            Page::Shared => vec![],
         }
     }
 
@@ -2232,11 +2235,9 @@ impl StoreWindow {
                 )
                 .child(sort),
         );
-        body = body.children(
-            items
-                .iter()
-                .map(|listing| self.catalog_row(listing, window, cx)),
-        );
+        let width = self.gallery_width(window, 210.);
+        body = body.child(div().flex().flex_wrap().gap(px(t.space.xl))
+            .children(items.iter().map(|listing| self.catalog_row(listing, width, window, cx))));
         match self.catalog.state {
             CatalogState::Failed(_)
                 if items.is_empty()
@@ -2376,9 +2377,19 @@ impl StoreWindow {
         self.tokens.metrics.control * 5.
     }
 
+    fn gallery_width(&self, window: &Window, min_width: f32) -> f32 {
+        let t = &self.tokens;
+        let available = (f32::from(window.viewport_size().width) - t.metrics.sidebar
+            - t.space.sm - 2. * t.space.xxl - t.space.md).max(160.);
+        let gap = t.space.xl;
+        let columns = ((available + gap) / (min_width + gap)).floor().clamp(1., 6.);
+        ((available + gap) / columns - gap).floor()
+    }
+
     fn catalog_row(
         &self,
         listing: &Listing,
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2453,42 +2464,37 @@ impl StoreWindow {
             }))
             .into_any_element()
         };
-        self.list_row(
-            &id,
-            self.preview_tile(
-                &listing.repo_id,
-                self.icon_for_url(listing.icon_url.as_deref()),
-                self.row_preview_width(),
-            ),
-            &listing.name,
-            &listing.tagline,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(t.space.xs))
-                .child(format!(
-                    "{} · {}",
-                    kind_label(&listing.category),
-                    listing.handle
-                ))
-                .when(listing.verified, |d| {
-                    d.child(
-                        div()
-                            .id(format!("{id}-verified"))
-                            .role(Role::Image)
-                            .aria_label("Verified")
-                            .child(pm_shell::symbol::symbol(
-                                "checkmark.seal.fill",
-                                t.metrics.symbol_inline,
-                                Weight::Semibold,
-                                c.verified,
-                                window,
-                            )),
-                    )
-                }),
-            div().child(format!("{} installs", short_count(listing.install_count))),
-            action,
-        )
+        let icon = self.icon_for_url(listing.icon_url.as_deref());
+        let cover = icon.is_none().then(|| effect_cover(&listing.name)).flatten();
+        let tile = if let Some(image) = &cover {
+            div().flex_none().w(px(width)).h(px(width * 9. / 16.))
+                .corner(t, t.radius.lg).overflow_hidden()
+                .child(img(ImageSource::Image(image.clone())).size_full().object_fit(ObjectFit::Cover))
+        } else {
+            self.preview_tile(&listing.repo_id, icon.clone(), width)
+        };
+        let category = kind_label(&listing.category);
+        div().id(id.clone()).group(id.clone())
+            .flex().flex_col().flex_none().w(px(width)).gap(px(t.space.sm))
+            .child(tile.relative().when(icon.is_none() && cover.is_none(), |d| d.child(
+                div().absolute().inset_0().flex().items_center().justify_center()
+                    .child(self.kit().symbol(
+                        if category == "Panel" { "rectangle.split.3x1" } else { "wand.and.stars" },
+                        30., Weight::Medium, 0xffffff,
+                    ))
+            )).hover_style(|d| d.opacity(0.88)))
+            .child(div().flex().items_center().gap(px(t.space.sm))
+                .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(t.space.hair))
+                    .child(div().flex().items_center().gap(px(t.space.xs))
+                        .child(div().truncate().text_role(t, Text::Title).child(listing.name.clone()))
+                        .when(listing.verified, |d| d.child(div().id(format!("{id}-verified"))
+                            .role(Role::Image).aria_label("Verified")
+                            .child(pm_shell::symbol::symbol("checkmark.seal.fill",
+                                t.metrics.symbol_inline, Weight::Semibold, c.verified, window)))))
+                    .child(div().truncate().text_role(t, Text::Caption).text_color(rgb(c.muted))
+                        .child(format!("{category} · {} · {} installs", listing.handle, short_count(listing.install_count)))))
+                .child(action))
+            .when(!listing.tagline.is_empty(), |d| d.tooltip(kit::tooltip(t, &listing.tagline)))
         .role(Role::Button)
         .aria_label(listing.name.clone())
         .cursor_pointer()
@@ -2602,80 +2608,43 @@ impl StoreWindow {
                 })
                 .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
         };
+        let home = |id: &'static str, symbol: &str, label: &str, section| {
+            let controller = self.slot_owner.clone();
+            self.kit().nav_row(id, symbol, label.to_owned(), None, false)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let Some(controller) = controller.as_ref().and_then(WeakEntity::upgrade) else { return };
+                    controller.update(cx, |editor, cx| {
+                        editor.leave_page(cx);
+                        editor.show_home(cx);
+                        if let Some(library) = editor.library(cx) {
+                            library.update(cx, |library, cx| library.set_section(section, cx));
+                        }
+                    });
+                }))
+        };
+        use crate::library_surface::model::Section;
         div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(t.metrics.settings_sidebar))
-            .p(px(Kit::SIDEBAR_INSET))
-            .gap(px(t.space.xs))
+            .flex().flex_col().flex_none()
+            .w(px(t.metrics.sidebar))
+            .px(px(Kit::SIDEBAR_INSET)).pt(px(t.space.sm)).pb(px(t.space.md))
             .when(!self.embedded, |d| d.bg(rgb(c.panel_secondary)))
-            .child(div().mb(px(t.space.md)).children(self.search.clone()).when(
-                self.search.is_none(),
-                |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .h(px(t.metrics.control))
-                            .px(px(t.space.sm))
-                            .corner(t, t.radius.md)
-                            .bg(rgb(c.fill))
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.muted))
-                            .child(self.kit().symbol(
-                                "magnifyingglass",
-                                t.metrics.symbol_inline,
-                                Weight::Regular,
-                                c.muted,
-                            ))
-                            .child(div().flex_1().truncate().child("Search extensions"))
-                            .child(div().text_color(rgb(c.faint)).child("⌘K")),
-                    )
-                },
-            ))
-            .child(nav(
-                Page::Extensions,
-                "store-extensions",
-                "Extensions",
-                "sparkle",
-                None,
-            ))
-            .child(
-                div()
-                    .px(px(t.space.sm))
-                    .mt(px(t.space.md))
-                    .text_role(t, Text::Caption)
-                    .text_color(rgb(c.muted))
-                    .child("YOUR LIBRARY"),
-            )
-            .child(nav(
-                Page::Installed,
-                "store-library",
-                "Installed",
-                "square.grid.2x2",
-                Some(installed.len()),
-            ))
-            .child(nav(
-                Page::Updates,
-                "store-updates",
-                "Updates",
-                "arrow.clockwise",
-                (updates > 0).then_some(updates),
-            ))
-            .child(nav(
-                Page::MadeByYou,
-                "store-made-by-you",
-                "Made by you",
-                "pencil",
-                Some(self.yours.len()),
-            ))
+            .when(self.embedded, |d| d
+                .child(home("store-recents", "clock.fill", "Recents", Section::Recents))
+                .child(home("store-trash", "trash", "Trash", Section::Deleted))
+                .child(div().h(px(t.space.lg))))
+            .child(nav(Page::Extensions, "store-extensions", "Store", "basket.fill", None))
+            .child(nav(Page::Installed, "store-library", "Installed", "square.grid.2x2", Some(installed.len())).pl(px(27.)))
+            .child(nav(Page::Updates, "store-updates", "Updates", "arrow.clockwise", (updates > 0).then_some(updates)).pl(px(27.)))
+            .child(nav(Page::MadeByYou, "store-made-by-you", "Made by you", "pencil", None).pl(px(27.)))
+            .child(nav(Page::Shared, "store-shared", "Shared extensions", "person.2", None).pl(px(27.)))
             .child(div().flex_1())
-            .child(
-                self.button("store-publish-start", "Publish an Extension", true, false)
-                    .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx))),
-            )
+            .when(identity.is_none() && self.embedded, |d| {
+                let owner = self.owner.clone();
+                d.child(self.kit().nav_row("store-account", "person.crop.circle", "Sign In".to_string(), None, false)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(owner) = owner.clone() { crate::cloud::open_sign_in(owner, cx); }
+                    })))
+            })
             .children(identity.map(|handle| {
                 let initial = handle
                     .trim_start_matches('@')
@@ -3477,14 +3446,12 @@ impl StoreWindow {
         cx.notify();
     }
 
-    fn made_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn made_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = &self.tokens;
         let c = &t.colors;
-        let title = self.heading("MADE BY YOU");
-        let rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.sm))
+        let title = self.heading("LOCAL EXTENSIONS");
+        let width = self.gallery_width(window, 240.);
+        let rows = div().flex().flex_wrap().gap(px(t.space.xl))
             .children(self.yours.iter().map(|item| {
                 let id = item.id.clone();
                 let disabled = self.busy.is_some() || self.publishing.is_some();
@@ -3526,56 +3493,23 @@ impl StoreWindow {
                     .into_any_element()
                 };
                 let row_id = format!("store-yours-{id}");
-                div()
-                    .id(row_id.clone())
-                    .debug_selector(move || row_id.clone())
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.md))
-                    .p(px(t.space.md))
-                    .corner(t, t.radius.lg)
-                    .bg(rgb(c.panel_secondary))
-                    .child(self.icon_well(
-                        &id,
-                        self.shelf_icon_by_coordinate(item.coordinate.as_deref()),
-                        t.metrics.control * 1.5,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_role(t, Text::Heading)
-                                    .child(item.name.clone()),
-                            )
-                            .child(div().truncate().text_color(rgb(c.muted)).child(format!(
-                                "{} · {}",
-                                kind_label(&item.category),
-                                format_size(item.size_bytes)
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .id(format!("store-status-{id}"))
-                            .flex_none()
-                            .rounded_full()
-                            .px(px(t.space.sm))
-                            .py(px(t.space.xs))
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(color))
-                            .when_some(fill, |d, fill| d.bg(fill))
-                            .when_some(item.broken.clone(), |d, why| {
-                                d.tooltip(kit::tooltip(t, why))
-                            })
-                            .child(status),
-                    )
+                let icon = self.shelf_icon_by_coordinate(item.coordinate.as_deref());
+                let symbol = if item.name.contains("Comments") { "bubble.left.and.bubble.right.fill" }
+                    else if item.name.contains("Agent") { "sparkles" }
+                    else { "puzzlepiece.extension.fill" };
+                div().id(row_id.clone()).debug_selector(move || row_id.clone())
+                    .flex().flex_col().flex_none().w(px(width)).gap(px(t.space.sm))
+                    .child(self.preview_tile(&id, icon.clone(), width).relative()
+                        .when(icon.is_none(), |d| d.child(
+                            div().absolute().inset_0().flex().items_center().justify_center()
+                                .child(self.kit().symbol(symbol, 30., Weight::Medium, 0xffffff))
+                        )))
+                    .child(div().flex().items_center().gap(px(t.space.sm))
+                        .child(div().flex_1().min_w(px(0.)).text_role(t, Text::Title)
+                            .truncate().child(item.name.clone()))
                     .child(self.card_corner(
                         CardMenu {
-                            id,
+                            id: id.clone(),
                             name: item.name.clone(),
                             repo: None,
                             yours: true,
@@ -3585,7 +3519,15 @@ impl StoreWindow {
                         },
                         Some(actions),
                         cx,
-                    ))
+                    )))
+                    .child(div().flex().items_center().gap(px(t.space.xs)).text_role(t, Text::Caption)
+                        .child(div().flex_1().truncate().text_color(rgb(c.muted))
+                            .child(format!("{} · {} · {}",kind_label(&item.category),item.version,format_size(item.size_bytes))))
+                        .child(div().id(format!("store-status-{id}")).rounded_full()
+                            .px(px(t.space.sm)).text_color(rgb(color))
+                            .when_some(fill, |d, fill| d.bg(fill))
+                            .when_some(item.broken.clone(), |d, why| d.tooltip(kit::tooltip(t, why)))
+                            .child(status)))
             }));
         let (drop_fill, drop_edge) = (c.accent_wash, c.accent);
         let drop = div()
@@ -4489,11 +4431,21 @@ impl Render for StoreWindow {
             } else {
                 self.list(window, cx)
             };
-            let content = div().when(self.page == Page::MadeByYou, |column| {
-                column.children(crate::builtins::window_slot(
-                    self.slot_owner.as_ref(), "store.madeByYou", &t, window, cx,
-                ))
-            }).children(list);
+            let surface = match self.page {
+                Page::MadeByYou => Some("store.madeByYou"),
+                Page::Shared => Some("store.shared"),
+                Page::Extensions if self.query.is_empty() && self.kind_filter.is_none() => Some("store.featured"),
+                _ => None,
+            };
+            let slots = surface.map(|id| crate::builtins::window_slot(
+                self.slot_owner.as_ref(), id, &t, window, cx,
+            )).unwrap_or_default();
+            let empty = self.page == Page::Shared && slots.is_empty();
+            let content = div().flex().flex_col().children(slots)
+                .when(empty, |d| d.child(self.kit().empty_state(
+                    "person.2", "No shared extensions", "Extensions shared with you will appear here.",
+                )))
+                .children(list);
             self.settling(kind, loading, content, window)
         };
         let (x, opacity) = self.transitions.page();
@@ -4501,32 +4453,25 @@ impl Render for StoreWindow {
             .relative()
             .left(px(x))
             .when(self.detail.is_none(), |d| d.opacity(opacity));
-        // v1.2.0's Store column: a readable width centred however wide the
-        // window grows. A list page says what happened under its header; a
-        // detail page says it under its action (`detail_view`).
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .max_w(px(t.metrics.store_column));
+        let mut column = div().flex().flex_col().flex_1().min_w(px(0.))
+            .when(self.detail.is_some(), |d| d.max_w(px(t.metrics.store_column)));
         if self.detail.is_none() {
             column = column
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .mb(px(t.space.xl))
-                        .child(
-                            div()
-                                .id("store-heading")
-                                .role(Role::Heading)
-                                .text_role(&t, Text::Display)
-                                .child(self.page.title()),
-                        )
-                        .children((self.page == Page::Updates).then(|| self.updates_actions(cx))),
-                )
+                .child(div().flex().items_center().gap(px(t.space.lg)).mb(px(t.space.xl))
+                    .child(div().flex_1().min_w(px(0.)).child(
+                        div().id("store-heading").role(Role::Heading)
+                            .text_role(&t, Text::Heading).child(self.page.title())))
+                    .child(div().w(px(360.)).min_w(px(100.)).children(self.search.clone()))
+                    .child(div().flex_1().flex().justify_end()
+                        .children((self.page == Page::Updates).then(|| self.updates_actions(cx)))
+                        .when(self.page != Page::Updates, |d| d.child(
+                            self.button("store-publish-start", "Publish Extension", true, false)
+                                .rounded_full()
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    if v.page == Page::MadeByYou { v.choose_folder(window, cx); }
+                                    else { v.show_made_library(cx); }
+                                }))
+                        ))))
                 .children(self.message_line(cx));
         }
         let [top_slots, bottom_slots] = ["store.top", "store.bottom"]
@@ -4560,8 +4505,7 @@ impl Render for StoreWindow {
             } else {
                 &self.scroll
             })
-            // v1.2.0's page starts 48 pt down.
-            .pt(px(t.space.section + t.space.xl))
+            .pt(px(t.space.lg))
             .pb(px(t.space.section * 2.))
             .px(px(t.space.xxl))
             .child(div().flex().justify_center().child(column.child(content)));
@@ -4586,7 +4530,10 @@ impl Render for StoreWindow {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .bg(rgb(t.colors.window))
+                            .bg(rgb(t.colors.panel))
+                            .corner(&t, t.radius.xl)
+                            .mr(px(t.space.sm)).mb(px(t.space.sm))
+                            .overflow_hidden()
                             .children(top_slots)
                             .child(body)
                             .children(bottom_slots),
@@ -4598,6 +4545,25 @@ impl Render for StoreWindow {
             .into_any_element()
     }
 }
+/// Generic material illustrations for listings without a publisher icon.
+fn effect_cover(name: &str) -> Option<Arc<Image>> {
+    use std::sync::LazyLock;
+    static GLASS: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../assets/store/glass.svg").to_vec()))
+    });
+    static CHROME: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../assets/store/chrome.svg").to_vec()))
+    });
+    let name = name.to_lowercase();
+    if name.contains("glass") {
+        Some(GLASS.clone())
+    } else if name.contains("chrome") {
+        Some(CHROME.clone())
+    } else {
+        None
+    }
+}
+
 /// A listing's artwork when it has none: two hues fixed by its repository
 /// (v1.2.0's `artFor`), as a diagonal ramp.
 pub(crate) fn art(seed: &str) -> (u32, u32) {
