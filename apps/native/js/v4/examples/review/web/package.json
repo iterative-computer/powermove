@@ -1,0 +1,14 @@
+{
+  "name": "powermove-aero-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun server.ts"
+  },
+  "dependencies": {
+    "html2canvas": "1.4.1"
+  },
+  "devDependencies": {
+    "playwright-core": "1.56.1"
+  }
+}

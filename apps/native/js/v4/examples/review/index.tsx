@@ -1,5 +1,18 @@
+import {
+  baseURL,
+  sample,
+  main,
+  props,
+  combined,
+  conflicts,
+  type Action,
+  type Key,
+  type Cut,
+  type Branch,
+} from "./aero";
+import { useDemo, localCut } from "./connection";
 import { useState, useEffect } from "preact/hooks";
-import { token as t } from "powermove/components";
+import { TextField, token as t } from "powermove/components";
 import type { BuiltinEnv } from "powermove/builtin";
 import {
   initialNotes,
@@ -30,6 +43,20 @@ const strong = { ...text, fontWeight: t("typography.semibold_weight") };
 const accent = t("colors.accent_text"),
   surface = t("colors.fill"),
   hairline = t("colors.hairline");
+// Like Agent, the prompt owns its draft instead of binding to a project property.
+const PromptField = TextField as (
+  props: Omit<Parameters<typeof TextField>[0], "binding">,
+) => ReturnType<typeof TextField>;
+const composerHit = {
+  ...row,
+  justifyContent: "center",
+  flexShrink: 0,
+  minWidth: t("metrics.hit"),
+  minHeight: t("metrics.hit"),
+  width: t("metrics.hit"),
+  height: t("metrics.hit"),
+  borderRadius: t("metrics.hit"),
+};
 const composerSurface = t("colors.floating");
 const rule = { height: 1, flexShrink: 0, background: hairline };
 function Button({
@@ -88,77 +115,18 @@ function Button({
     </button>
   );
 }
-function IconButton({
-  id,
-  label,
-  symbol,
-  onClick,
-  active = false,
-  disabled = false,
-  primary = false,
-}: {
-  id: string;
-  label: string;
-  symbol: string;
-  onClick: () => void;
-  active?: boolean;
-  disabled?: boolean;
-  primary?: boolean;
-}) {
-  return (
-    <button
-      id={id}
-      label={label}
-      title={label}
-      tabIndex={0}
-      disabled={disabled}
-      onClick={onClick}
-      style={{
-        ...row,
-        justifyContent: "center",
-        width: t("metrics.hit"),
-        height: t("metrics.hit"),
-        borderRadius: t("metrics.inner_radius"),
-        flexShrink: 0,
-        background: primary
-          ? t(disabled ? "colors.composer_send_idle" : "colors.text")
-          : active
-            ? t("colors.selected_fill")
-            : "transparent",
-      }}
-    >
-      <div
-        metadata={{ symbol }}
-        style={{
-          width: t("metrics.composer_symbol"),
-          height: t("metrics.composer_symbol"),
-          symbolSize: t("metrics.composer_symbol"),
-          color: primary
-            ? disabled
-              ? t("colors.muted")
-              : composerSurface
-            : active
-              ? accent
-              : meta.color,
-        }}
-      />
-    </button>
-  );
-}
 function Field({
   id,
   value,
   update,
   placeholder,
   lines = false,
-  seamless = false,
 }: {
   id: string;
   value: string;
   update: (v: string) => void;
   placeholder: string;
   lines?: boolean;
-  seamless?: boolean;
 }) {
   const C = lines ? "textarea" : "input";
   return (
@@ -177,13 +145,9 @@ function Field({
         ...fill,
         minHeight: lines ? 52 : 28,
         height: lines ? 52 : 28,
-        borderRadius: seamless ? 0 : 7,
-        padding: seamless ? 0 : 7,
-        background: seamless
-          ? composerSurface
-          : lines
-            ? t("colors.panel")
-            : surface,
+        borderRadius: 7,
+        padding: 7,
+        background: lines ? t("colors.panel") : surface,
       }}
     />
   );
@@ -196,10 +160,43 @@ type Props = {
   storageKey: string;
 };
 function Review({ env, p, initial, storageKey }: Props) {
-  const [notes, setNotes] = useState(initial),
+  const shared = p.project === sample && p.composition.id === main;
+  const { demo, online, send } = useDemo(env, shared);
+  // The demo has one local background asset. Use its registered thumbnail
+  // instead of putting a path or any image bytes into the panel tree.
+  const [poster, setPoster] = useState("");
+  useEffect(() => {
+    if (!shared || !env.fs) return;
+    const fs = env.fs;
+    void fs
+      .homeDir()
+      .then((home) =>
+        fs.listDir(
+          home +
+            "/Library/Application Support/Powermove Aero Preview/media-cache/media-thumbnails",
+        ),
+      )
+      .then((dir) => {
+        const files = dir.entries.filter((e) =>
+          /^[0-9a-f]{32}\.png$/.test(e.name),
+        );
+        if (files.length === 1)
+          setPoster("thumb/" + files[0].name.slice(0, -4));
+      })
+      .catch(() => {});
+  }, [shared, env]);
+  const [local, setNotes] = useState(initial),
     [resolved, showResolved] = useState(false),
     [search, searchFor] = useState(""),
     [error, warn] = useState("");
+  const notes = demo?.notes ?? local;
+  const [tab, view] = useState<"Comments" | "Devices" | "History" | "Share">(
+    "Comments",
+  );
+  const [expanded, expand] = useState("");
+  const [choices, choose] = useState<Partial<Record<Key, boolean>>>({});
+  const [pending, busy] = useState(false);
+  const [message, writeMessage] = useState("");
   const [active, select] = useState(initial[0]?.id),
     [editor, compose] = useState<{
       frame: number;
@@ -222,6 +219,18 @@ function Review({ env, p, initial, storageKey }: Props) {
       ),
     [env, p.project],
   );
+  useEffect(() => {
+    if (!shared || !env.toolbar) return;
+    const remove = env.toolbar.contribute({
+      id: "aero-launch",
+      zone: "leading",
+      label: "Main",
+      icon: "point.3.connected.trianglepath.dotted",
+      tooltip: "Versions, devices and sharing",
+      onClick: () => view("History"),
+    });
+    return () => remove();
+  }, [shared, env]);
   const fps = p.composition.fps;
   const openCount = notes.filter((n) => !n.resolved).length;
   const filterLabel = resolved
@@ -237,6 +246,28 @@ function Review({ env, p, initial, storageKey }: Props) {
   );
   const save = async (next: Note[]) => {
     try {
+      if (shared) {
+        const added = next.find((n) => !notes.some((x) => x.id === n.id));
+        const edited = next.find((n) => notes.find((x) => x.id === n.id) !== n);
+        if (added) await send({ type: "comment", note: added });
+        else if (edited) {
+          const prior = notes.find((n) => n.id === edited.id)!;
+          if (prior.resolved !== edited.resolved)
+            await send({
+              type: "resolve",
+              id: edited.id,
+              resolved: !!edited.resolved,
+            });
+          else
+            await send({
+              type: "reply",
+              id: edited.id,
+              text: edited.replies!.at(-1)!,
+            });
+        }
+        warn("");
+        return true;
+      }
       if (!env.storage) throw Error("Storage unavailable");
       await env.storage.set(storageKey, next);
       setNotes(next);
@@ -303,6 +334,7 @@ function Review({ env, p, initial, storageKey }: Props) {
   }
   const query = agentQuery ?? mentionQuery(draft);
   const choosing = open || query !== undefined;
+  const canTransfer = !choosing && (refs.length > 0 || draft.trim().length > 0);
   const results: Reference[] = [
     ...p.layers.map((l) => ({ kind: "layer" as const, id: l.id })),
     ...notes.map((n) => ({ kind: "comment" as const, id: n.id })),
@@ -337,9 +369,22 @@ function Review({ env, p, initial, storageKey }: Props) {
     pick(false);
     warn("");
   }
-  async function transfer() {
+  async function capture() {
+    if (!env.workspace) return;
     try {
-      const value = prompt(draft, refs, p, notes);
+      warn("");
+      await env.workspace.openPanel("agent");
+      await env.workspace.runCommand("extension.v4:agent:reviewCapture", [
+        p.project,
+      ]);
+    } catch {
+      warn("Couldn’t capture. Check Agent and its attachment limit.");
+    }
+  }
+  async function transfer(message = draft) {
+    if (choosing) return;
+    try {
+      const value = prompt(message, refs, p, notes);
       if (!value) return;
       if (!env.workspace) throw Error("Agent unavailable");
       warn("");
@@ -350,6 +395,570 @@ function Review({ env, p, initial, storageKey }: Props) {
     } catch (e) {
       warn(String(e));
     }
+  }
+  async function perform(task: () => Promise<unknown>) {
+    if (pending) return;
+    busy(true);
+    warn("");
+    try {
+      await task();
+    } catch (e) {
+      warn(String(e).replace(/^Error: /, ""));
+    } finally {
+      busy(false);
+    }
+  }
+  const run = (a: Action) =>
+    perform(async () => {
+      await send(a);
+      expand("");
+      writeMessage("");
+    });
+  const web = (path: string) =>
+    void perform(async () => {
+      if (!(await env.shell?.openUrl(baseURL + path)))
+        throw Error("Could not open the preview.");
+    });
+  const btn = (
+    id: string,
+    label: string,
+    click: () => unknown,
+    kind: "plain" | "subtle" | "accent" | "primary" = "subtle",
+    disabled = false,
+  ) => (
+    <Button
+      key={id}
+      id={id}
+      label={label}
+      kind={kind}
+      disabled={disabled || pending}
+      click={() => void click()}
+    />
+  );
+  const line = { ...row, gap: 10, flexWrap: "wrap" };
+  const heading = (label: string) => (
+    <text style={{ ...strong, fontSize: 15, lineHeight: 22 }}>{label}</text>
+  );
+  const field = (placeholder: string) => (
+    <Field
+      id="details"
+      placeholder={placeholder}
+      value={message}
+      update={writeMessage}
+    />
+  );
+  function applyVersion(a: Action, cut: Cut) {
+    void perform(async () => {
+      // Preserve changes made since the last save as a recoverable version.
+      const previous = await localCut(env, main, cut);
+      try {
+        await send({ ...a, backup: previous } as Action);
+      } catch (e) {
+        await localCut(env, main, previous);
+        throw e;
+      }
+      expand("");
+      choose({});
+      view("History");
+    });
+  }
+  function still(cut: Cut, height: number) {
+    if (!poster) return null;
+    return (
+      <div
+        style={{
+          ...column,
+          position: "relative",
+          height,
+          flexGrow: height === 83 ? 1 : 0,
+          flexShrink: 0,
+          borderRadius: 10,
+          overflow: "hidden",
+          background: surface,
+        }}
+      >
+        <img
+          resource={poster}
+          alt="Launch Film"
+          style={{ position: "absolute", inset: "fill", borderRadius: 10 }}
+        />
+        <div
+          style={{
+            ...column,
+            alignItems: "center",
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: Math.max(2, (height * cut.position) / 1080 - height * 0.07),
+          }}
+        >
+          <text
+            style={{
+              ...strong,
+              fontSize: Math.max(8, (cut.size * height) / 1160),
+              color: "#FFF5EA",
+              lineHeight: Math.max(12, height * 0.13),
+            }}
+          >
+            {cut.title}
+          </text>
+        </div>
+      </div>
+    );
+  }
+  function comparison(b: Branch) {
+    const current = demo!.history[0].cut,
+      other = b.submitted ?? b.cut;
+    const overlap = conflicts(b, current);
+    return (
+      <div style={{ ...column, gap: 12 }}>
+        {heading("Review " + b.name)}
+        <text style={text}>{b.message}</text>
+        {poster && (
+          <div style={{ ...row, gap: 10 }}>
+            {still(current, 83)}
+            {still(other, 83)}
+          </div>
+        )}
+        {!!overlap.length && (
+          <text style={meta}>
+            {"Both versions changed " +
+              overlap.map((k) => (k === "size" ? "title size" : k)).join(", ") +
+              ". Choose what to keep."}
+          </text>
+        )}
+        {props
+          .filter((k) => current[k] !== other[k])
+          .map((k) => (
+            <div key={k} style={{ ...column, gap: 5 }}>
+              <text style={strong}>
+                {k === "position"
+                  ? "Title position"
+                  : k === "size"
+                    ? "Title size"
+                    : k === "title"
+                      ? "Headline"
+                      : "Kicker"}
+              </text>
+              <div style={line}>
+                {[false, true].map((use) => {
+                  const selected =
+                    choices[k] ??
+                    (overlap.includes(k) ? undefined : other[k] !== b.base[k]);
+                  return btn(
+                    k + use,
+                    (use ? (b.id === "ipad" ? "iPad  " : "Edit  ") : "Main  ") +
+                      (k === "position"
+                        ? (use ? other[k] : current[k]) < 540
+                          ? "Higher"
+                          : "Lower"
+                        : String(use ? other[k] : current[k]).slice(0, 15) +
+                          (k === "size" ? " pt" : "")),
+                    () => choose({ ...choices, [k]: use }),
+                    selected === use ? "primary" : "subtle",
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        {btn(
+          "compare-web",
+          "Compare side by side",
+          () => web("/owner#compare/" + encodeURIComponent(b.id)),
+          "accent",
+        )}
+        <div style={line}>
+          {btn("back", "Keep separate", () => expand(""), "plain")}
+          {btn(
+            "merge",
+            "Merge into Main",
+            () =>
+              applyVersion(
+                { type: "merge", id: b.id, choices },
+                combined(b, current, choices),
+              ),
+            "primary",
+            overlap.some((k) => choices[k] === undefined),
+          )}
+        </div>
+        {field("What needs to change?")}
+        {btn(
+          "request",
+          "Request changes",
+          () => run({ type: "request", id: b.id, message }),
+          "subtle",
+          !message.trim(),
+        )}
+      </div>
+    );
+  }
+  if (shared && tab !== "Comments") {
+    const incoming =
+      demo?.branches.filter((b) => b.status === "In review") ?? [];
+    const comparing = incoming.find((b) => "compare-" + b.id === expanded);
+    const ipad = incoming.find((b) => b.id === "ipad");
+    const remote = demo?.history.filter((v) => v.remote) ?? [];
+    const navigate = (next: typeof tab | "Comments") => {
+      view(next);
+      expand("");
+      choose({});
+      writeMessage("");
+      warn("");
+    };
+    const openReview = (b: Branch) => {
+      choose({});
+      expand("compare-" + b.id);
+    };
+    return (
+      <div
+        style={{
+          ...column,
+          ...fill,
+          padding: 12,
+          gap: 14,
+          background: t("colors.panel"),
+        }}
+      >
+        <div style={{ ...row, justifyContent: "space-between" }}>
+          {btn(
+            "back-comments",
+            "‹ Comments",
+            () => navigate("Comments"),
+            "plain",
+          )}
+          {(["History", "Devices", "Share"] as const).map((k) =>
+            btn(
+              "tab-" + k,
+              k,
+              () => navigate(k),
+              tab === k ? "subtle" : "plain",
+            ),
+          )}
+        </div>
+        <div style={{ ...column, ...fill, overflow: "scroll", gap: 14 }}>
+          {!online && (
+            <text style={meta}>Waiting for the local review demo…</text>
+          )}
+          {demo &&
+            (comparing ? (
+              comparison(comparing)
+            ) : tab === "Devices" ? (
+              <>
+                {heading("Launch Film")}
+                {still(demo.history[0].cut, 166)}
+                <div
+                  style={{
+                    ...column,
+                    gap: 8,
+                  }}
+                >
+                  <text style={strong}>
+                    {"Continue from " + demo.device.name}
+                  </text>
+                  <text style={meta}>
+                    {"Main · " + timecode(demo.device.frame, 30) + " / 0:15"}
+                  </text>
+                  <div style={{ ...row, height: 3, background: hairline }}>
+                    <div
+                      style={{
+                        height: 3,
+                        width: (demo.device.frame / 450) * 100 + "%",
+                        background: accent,
+                      }}
+                    />
+                  </div>
+                  <div style={line}>
+                    {btn(
+                      "resume",
+                      "Resume",
+                      () =>
+                        perform(async () => {
+                          await env.host.command("panel.timeline", {
+                            type: "seek",
+                            time: demo.device.frame / 30,
+                          });
+                          navigate("Comments");
+                        }),
+                      "primary",
+                    )}
+                    {btn(
+                      "save-device",
+                      "Use this frame",
+                      () =>
+                        run({
+                          type: "resume",
+                          device: "Mac",
+                          frame: Math.round(p.time * 30),
+                        }),
+                      "plain",
+                    )}
+                  </div>
+                </div>
+                {["This Mac", "iPad", "iPhone"].map((d, i) => (
+                  <div key={d} style={{ ...column, gap: 7 }}>
+                    <div style={rule} />
+                    <div style={line}>
+                      <div
+                        metadata={{
+                          symbol: ["laptopcomputer", "ipad", "iphone"][i],
+                        }}
+                        style={{
+                          width: 20,
+                          height: 20,
+                          symbolSize: 17,
+                          color: meta.color,
+                        }}
+                      />
+                      <text style={{ ...strong, ...fill }}>{d}</text>
+                      {i === 1 && ipad
+                        ? btn(
+                            "offline-review",
+                            "Review",
+                            () => openReview(ipad),
+                            "accent",
+                          )
+                        : i === 0 && remote.length
+                          ? btn(
+                              "download",
+                              "Get latest",
+                              () =>
+                                applyVersion(
+                                  { type: "sync" },
+                                  demo.history[0].cut,
+                                ),
+                              "accent",
+                            )
+                          : btn(
+                              "handoff" + i,
+                              "Open",
+                              () =>
+                                web("/owner#devices/" + (i === 0 ? "Mac" : d)),
+                              "plain",
+                            )}
+                    </div>
+                    <text style={meta}>
+                      {i === 1 && ipad
+                        ? "Offline edits saved separately"
+                        : i === 0 && remote.length
+                          ? remote.length + " new versions to review"
+                          : demo.device.name === (i === 0 ? "Mac" : d)
+                            ? "Last active · " + timecode(demo.device.frame, 30)
+                            : "Main up to date"}
+                    </text>
+                  </div>
+                ))}
+                {btn(
+                  "devices-web",
+                  "Open device preview",
+                  () => web("/owner#devices"),
+                  "accent",
+                )}
+              </>
+            ) : tab === "Share" ? (
+              <>
+                {heading("Share Launch Film")}
+                <text style={meta}>{"Local preview · " + demo.access}</text>
+                <div style={line}>
+                  {btn(
+                    "open-link",
+                    "Open review",
+                    () => web("/launch-film"),
+                    "primary",
+                  )}
+                  {btn("copy-link", "Copy link", () =>
+                    perform(async () => {
+                      await env.clipboard?.writeText(baseURL + "/launch-film");
+                      warn("Local link copied.");
+                    }),
+                  )}
+                </div>
+                {btn("customize", "Customize link page", () =>
+                  web("/owner#customize"),
+                )}
+                <div style={rule} />
+                {heading("People")}
+                {demo.people.map((person) => (
+                  <div key={person.name} style={line}>
+                    <text style={{ ...text, ...fill }}>{person.name}</text>
+                    <text style={meta}>{person.role}</text>
+                  </div>
+                ))}
+                {btn(
+                  "manage",
+                  "Manage access",
+                  () => web("/owner#share"),
+                  "accent",
+                )}
+                <div style={rule} />
+                {heading("Made by you")}
+                {btn("share-tools", "Share extensions privately", () =>
+                  web("/owner#extensions"),
+                )}
+              </>
+            ) : (
+              <>
+                <div style={line}>
+                  <text style={{ ...strong, ...fill }}>Launch Film · Main</text>
+                  {btn("all", "Compare", () => web("/owner#history"), "accent")}
+                </div>
+                {!!incoming.length && heading("For review")}
+                {incoming.map((b) => (
+                  <div key={b.id} style={line}>
+                    <text style={{ ...text, ...fill }}>{b.name}</text>
+                    {btn(
+                      "review-" + b.id,
+                      "Review",
+                      () => openReview(b),
+                      "accent",
+                    )}
+                  </div>
+                ))}
+                <div style={rule} />
+                {heading("Versions")}
+                {demo.history.map((v) => (
+                  <div key={v.id} style={{ ...column, gap: 5 }}>
+                    <button
+                      label={v.name}
+                      id={"version-" + v.id}
+                      onClick={() => {
+                        expand(expanded === v.id ? "" : v.id);
+                        writeMessage("");
+                      }}
+                      style={{
+                        ...column,
+                        gap: 3,
+                        paddingTop: 4,
+                        paddingBottom: 4,
+                      }}
+                    >
+                      <text style={strong}>{v.name}</text>
+                      <text
+                        style={{
+                          ...meta,
+                          color: v.remote ? accent : meta.color,
+                        }}
+                      >
+                        {v.author + (v.remote ? "  ·  Not on this Mac" : "")}
+                      </text>
+                    </button>
+                    {expanded === v.id && (
+                      <>
+                        <div style={line}>
+                          {btn(
+                            "compare",
+                            "Compare",
+                            () => web("/owner#version/" + v.id),
+                            "accent",
+                          )}
+                          {btn("start", "Branch from here", () =>
+                            expand("from" + v.id),
+                          )}
+                          {btn(
+                            "restore",
+                            "Restore…",
+                            () => expand("restore" + v.id),
+                            "plain",
+                          )}
+                        </div>
+                      </>
+                    )}
+                    {expanded === "restore" + v.id && (
+                      <>
+                        <text style={meta}>
+                          Restore these title settings as a new version?
+                        </text>
+                        {btn(
+                          "confirm",
+                          "Restore version",
+                          () =>
+                            applyVersion({ type: "restore", id: v.id }, v.cut),
+                          "primary",
+                        )}
+                      </>
+                    )}
+                    {expanded === "from" + v.id && (
+                      <>
+                        {field("Branch name")}
+                        {btn(
+                          "create",
+                          "Create private branch",
+                          () =>
+                            run({
+                              type: "branch",
+                              name: message,
+                              id: "b" + Date.now(),
+                              cut: v.cut,
+                            }),
+                          "primary",
+                          !message.trim(),
+                        )}
+                      </>
+                    )}
+                  </div>
+                ))}
+                {expanded === "save" ? (
+                  <>
+                    {field("Version name")}
+                    {btn(
+                      "save",
+                      "Save title edits",
+                      () =>
+                        perform(async () => {
+                          const cut = await localCut(env, main);
+                          await send({
+                            type: "save",
+                            name: message,
+                            author: "You · Mac",
+                            cut,
+                          });
+                          expand("");
+                          writeMessage("");
+                        }),
+                      "primary",
+                      !message.trim(),
+                    )}
+                  </>
+                ) : (
+                  btn("save-version", "Save current title edits…", () => {
+                    expand("save");
+                    writeMessage("");
+                  })
+                )}
+                <div style={rule} />
+                {heading("Branches")}
+                {demo.branches
+                  .filter((b) => b.status !== "Merged")
+                  .map((b) => (
+                    <div key={b.id} style={{ ...column, gap: 4 }}>
+                      <text style={strong}>{b.name + " · " + b.status}</text>
+                      {!!b.feedback && <text style={meta}>{b.feedback}</text>}
+                      <div style={line}>
+                        {btn(
+                          "edit-" + b.id,
+                          "Edit branch",
+                          () => web("/owner#edit/" + encodeURIComponent(b.id)),
+                          "accent",
+                        )}
+                        {btn(
+                          "copy-" + b.id,
+                          "Use Mac title edits",
+                          () =>
+                            perform(async () => {
+                              const cut = await localCut(env, main);
+                              await send({ type: "edit", id: b.id, cut });
+                              web("/owner#edit/" + encodeURIComponent(b.id));
+                            }),
+                          "plain",
+                        )}
+                      </div>
+                    </div>
+                  ))}
+              </>
+            ))}
+        </div>
+        {!!error && <text style={meta}>{error}</text>}
+      </div>
+    );
   }
   return (
     <div style={{ ...column, ...fill, background: t("colors.panel") }}>
@@ -374,17 +983,47 @@ function Review({ env, p, initial, storageKey }: Props) {
             update={searchFor}
           />
         </div>
-        <IconButton
+        {shared && (
+          <button
+            id="versions"
+            label="History and sharing"
+            title="History, devices and sharing"
+            tabIndex={0}
+            onClick={() => view("History")}
+            metadata={{ symbol: "clock.arrow.circlepath" }}
+            style={{
+              ...composerHit,
+              color: meta.color,
+              symbolSize: t("metrics.composer_symbol"),
+            }}
+          />
+        )}
+        <button
           id="filter-state"
           label={filterLabel}
-          symbol={
-            resolved
-              ? "checkmark.circle.fill"
-              : "line.3.horizontal.decrease.circle"
-          }
-          active={resolved}
+          title={filterLabel}
+          tabIndex={0}
           onClick={() => showResolved(!resolved)}
-        />
+          style={{
+            ...composerHit,
+            borderRadius: t("metrics.inner_radius"),
+            background: resolved ? t("colors.selected_fill") : "transparent",
+          }}
+        >
+          <div
+            metadata={{
+              symbol: resolved
+                ? "checkmark.circle.fill"
+                : "line.3.horizontal.decrease.circle",
+            }}
+            style={{
+              width: t("metrics.composer_symbol"),
+              height: t("metrics.composer_symbol"),
+              symbolSize: t("metrics.composer_symbol"),
+              color: resolved ? accent : meta.color,
+            }}
+          />
+        </button>
         <Button
           id="new"
           label="+ New"
@@ -517,6 +1156,13 @@ function Review({ env, p, initial, storageKey }: Props) {
                     />
                   </div>
                   <text style={{ ...text, lineHeight: 19 }}>{n.text}</text>
+                  {n.image &&
+                    btn(
+                      "capture-" + n.id,
+                      "View capture",
+                      () => web("/image/" + encodeURIComponent(n.image!)),
+                      "accent",
+                    )}
                   {n.replies?.map((reply, i) => (
                     <text key={i} style={{ ...meta, paddingTop: 3 }}>
                       You · {reply}
@@ -637,8 +1283,7 @@ function Review({ env, p, initial, storageKey }: Props) {
             <div
               style={{
                 ...column,
-                padding: t("space.md"),
-                gap: t("space.sm"),
+                flexShrink: 0,
                 background: composerSurface,
                 borderWidth: t("metrics.border"),
                 borderColor: hairline,
@@ -649,7 +1294,10 @@ function Review({ env, p, initial, storageKey }: Props) {
                 <div
                   style={{
                     ...row,
-                    gap: 5,
+                    paddingTop: t("space.md"),
+                    paddingLeft: t("space.md"),
+                    paddingRight: t("space.md"),
+                    gap: t("metrics.gap"),
                     flexWrap: "wrap",
                     maxHeight: 90,
                     overflow: "scroll",
@@ -670,34 +1318,129 @@ function Review({ env, p, initial, storageKey }: Props) {
                   ))}
                 </div>
               )}
-              <Field
+              <PromptField
                 id="draft"
-                placeholder="Ask your agent…"
+                label="Ask your agent…"
+                multiline
+                metadata={{
+                  placeholder: "Ask your agent…",
+                  submitOnReturn: true,
+                }}
                 value={draft}
-                update={type}
-                lines
-                seamless
+                tabIndex={0}
+                onInput={(e) => type(String(e.value ?? ""))}
+                onChange={(e) => type(String(e.value ?? ""))}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.composing &&
+                    !e.repeat &&
+                    canTransfer
+                  )
+                    void transfer(
+                      typeof e.value === "string" ? e.value : draft,
+                    );
+                }}
+                style={{
+                  fontSize: t("typography.body"),
+                  color: t("colors.text"),
+                  background: composerSurface,
+                  minWidth: t("metrics.hit"),
+                }}
               />
-              <div style={{ ...row, justifyContent: "space-between" }}>
-                <IconButton
+              <div
+                style={{
+                  ...row,
+                  height: t("metrics.hit"),
+                  marginTop: t("space.xl"),
+                  marginBottom: t("space.md"),
+                  paddingLeft: t("space.sm"),
+                  paddingRight: t("space.md"),
+                  gap: t("space.xs"),
+                }}
+              >
+                <button
                   id="mention"
-                  label={choosing ? "Close" : "Mention a layer or comment"}
-                  symbol={choosing ? "xmark" : "at"}
-                  active={choosing}
+                  role="button"
+                  tabIndex={0}
+                  label={choosing ? "Close" : "Add a layer or comment"}
+                  title={choosing ? "Close" : "Add a layer or comment"}
+                  open={choosing}
+                  aria-expanded={choosing}
+                  metadata={{ symbol: "composer.add" }}
+                  style={{
+                    ...composerHit,
+                    ...(choosing
+                      ? { background: t("colors.selected_fill") }
+                      : {}),
+                    color: t("colors.secondary"),
+                    symbolSize: t("metrics.composer_add_symbol"),
+                  }}
                   onClick={() => {
                     if (query !== undefined)
                       type(draft.slice(0, -query.length - 1));
                     pick(!choosing);
                   }}
                 />
-                <IconButton
-                  id="transfer"
-                  label="Open in Agent"
-                  symbol="arrow.up.right"
-                  primary
-                  disabled={(!refs.length && !draft.trim()) || choosing}
-                  onClick={transfer}
+                <button
+                  id="capture"
+                  role="button"
+                  label="Capture Window"
+                  title="Capture the window or drag over part of it, then mark it up"
+                  tabIndex={0}
+                  metadata={{
+                    symbol: "composer.capture",
+                    userGestureOnly: true,
+                  }}
+                  preventDefault={{ keydown: ["Enter", " "] }}
+                  onClick={capture}
+                  onKeyDown={(e) => {
+                    if (
+                      !e.repeat &&
+                      !e.metaKey &&
+                      !e.ctrlKey &&
+                      !e.altKey &&
+                      (e.key === "Enter" || e.key === " ")
+                    )
+                      void capture();
+                  }}
+                  style={{
+                    ...composerHit,
+                    color: t("colors.muted"),
+                    symbolSize: t("metrics.composer_symbol"),
+                  }}
                 />
+                <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
+                <button
+                  id="transfer"
+                  role="button"
+                  tabIndex={0}
+                  label="Open in Agent"
+                  title="Open in Agent"
+                  disabled={!canTransfer}
+                  onClick={() => void transfer()}
+                  style={composerHit}
+                >
+                  <div
+                    metadata={{ symbol: "composer.send" }}
+                    style={{
+                      ...row,
+                      justifyContent: "center",
+                      width: t("metrics.hit"),
+                      height: t("metrics.hit"),
+                      borderRadius: t("metrics.inner_radius"),
+                      background: t(
+                        canTransfer
+                          ? "colors.text"
+                          : "colors.composer_send_idle",
+                      ),
+                      color: canTransfer ? composerSurface : t("colors.muted"),
+                      symbolSize: t("metrics.composer_symbol"),
+                    }}
+                  />
+                </button>
               </div>
             </div>
           )}

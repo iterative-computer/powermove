@@ -1,0 +1,138 @@
+// A single-project, local preview. Never accepts a filesystem path, shell
+// command or Powermove operation from the browser.
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { initial, update, type Action, type Demo } from "../aero";
+const profile = join(
+  homedir(),
+  "Library/Application Support/Powermove Aero Preview",
+);
+const root = process.env.AERO_DEMO_DATA || join(profile, "review-demo");
+mkdirSync(root, { recursive: true, mode: 0o700 });
+const db = join(root, "launch.json");
+const port = Number(process.env.AERO_DEMO_PORT || 47831);
+const host = "127.0.0.1:" + port;
+const data = Bun.file(db);
+let state: Demo = (await data.exists()) ? await data.json() : initial();
+const bundle = await Bun.build({
+  entrypoints: [join(import.meta.dir, "app.ts")],
+  target: "browser",
+});
+if (!bundle.success) throw Error(bundle.logs.join("\n"));
+function answer(body: unknown, status = 200) {
+  return Response.json(body, {
+    status,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+function asset(file: string, type: string) {
+  return new Response(Bun.file(file), {
+    headers: {
+      "Content-Type": type,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy":
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    },
+  });
+}
+Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  maxRequestBodySize: 9_000_000,
+  async fetch(req) {
+    const url = new URL(req.url),
+      path = url.pathname;
+    if (
+      req.headers.get("host") !== host ||
+      (req.headers.has("origin") &&
+        req.headers.get("origin") !== "http://" + host) ||
+      (req.headers.get("sec-fetch-site") === "cross-site" &&
+        req.headers.get("sec-fetch-mode") !== "navigate")
+    )
+      return new Response(null, { status: 403 });
+    if (req.method === "GET") {
+      if (path === "/state") return answer(state);
+      if (path === "/app.js")
+        return new Response(bundle.outputs[0], {
+          headers: { "Content-Type": "text/javascript" },
+        });
+      if (path === "/app.css")
+        return asset(join(import.meta.dir, "app.css"), "text/css");
+      if (path === "/film.jpg")
+        return asset(join(profile, "Atmosphere.jpg"), "image/jpeg");
+      if (/^\/image\/[a-f0-9-]{36}$/.test(path))
+        return asset(join(root, path.slice(7) + ".png"), "image/png");
+      if (
+        path === "/" ||
+        path === "/launch-film" ||
+        path === "/owner" ||
+        path === "/x/beat-markers" ||
+        path === "/x/liquid-chrome"
+      )
+        return asset(join(import.meta.dir, "index.html"), "text/html");
+    }
+    if (
+      req.method === "POST" &&
+      req.headers.get("content-type")?.startsWith("application/json")
+    ) {
+      try {
+        if (path === "/image") {
+          const { image } = await req.json();
+          if (
+            typeof image !== "string" ||
+            !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(image)
+          )
+            throw Error("Invalid capture");
+          const id = crypto.randomUUID();
+          writeFileSync(
+            join(root, id + ".png"),
+            Buffer.from(image.split(",")[1], "base64"),
+            { mode: 0o600 },
+          );
+          return answer({ id });
+        }
+        if (path === "/state") {
+          const { revision, action } = (await req.json()) as {
+            revision: number;
+            action: Action;
+          };
+          if (revision !== state.revision)
+            return answer(
+              {
+                error:
+                  "This view has changed. Review the latest version and try again.",
+              },
+              409,
+            );
+          const next = update(state, action);
+          writeFileSync(db + ".tmp", JSON.stringify(next), { mode: 0o600 });
+          renameSync(db + ".tmp", db);
+          state = next;
+          return answer(state);
+        }
+      } catch (e) {
+        return answer(
+          { error: e instanceof Error ? e.message : "Invalid request" },
+          400,
+        );
+      }
+    }
+    return new Response("Not found", { status: 404 });
+  },
+});
+console.log("Aero review ready on http://" + host + "/launch-film");
+
+// When the local preview launcher starts the demo, close the companion
+// service with that specific preview process.
+const editorPid = Number(process.env.AERO_EDITOR_PID);
+if (Number.isInteger(editorPid) && editorPid > 1) {
+  setInterval(() => {
+    try {
+      process.kill(editorPid, 0);
+    } catch {
+      process.exit(0);
+    }
+  }, 5000);
+}
