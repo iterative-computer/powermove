@@ -777,6 +777,16 @@ impl pm_shell::integration::Integration for Bridge {
                         && v.builtins.has_mounted_surface(id))
                 });
             let target_id = render_id.as_deref().unwrap_or(id);
+            if target_id == "viewer" && v.comparing_in_viewer() {
+                let tokens = v.host.borrow().tokens.clone();
+                let comparison = v.slot_elements("viewer.comparison", &tokens, w, cx);
+                if !comparison.is_empty() {
+                    // panel_replaced hides the Metal layer while comparison owns the canvas.
+                    v.hide_viewer_chrome(&tokens);
+                    return Some(gpui::div().size_full().overflow_hidden()
+                        .children(comparison).into_any_element());
+                }
+            }
             let content = v
                 .extension_panel(target_id, bounds, cx)
                 .or_else(|| panels::scopes(v, target_id, cx))
@@ -829,8 +839,10 @@ impl pm_shell::integration::Integration for Bridge {
             && !c.extensions.panel_replacements.contains_key(id)
     }
     fn panel_replaced(&self, id: &str, cx: &App) -> bool {
+        let c = self.0.read(cx);
         !id.eq_ignore_ascii_case("settings")
-            && self.0.read(cx).extensions.panel_replacements.contains_key(id)
+            && (c.extensions.panel_replacements.contains_key(id)
+                || (id == "viewer" && c.comparing_in_viewer()))
     }
     fn native_panel_id(&self, id: &str, cx: &App) -> String {
         let c = self.0.read(cx);

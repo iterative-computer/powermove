@@ -68,7 +68,7 @@ export async function localCut(
   if (!env.shell || !env.fs) throw Error("Open the desktop preview.");
   const root =
     (await env.fs.homeDir()) +
-    "/Library/Application Support/Powermove Aero Preview/review-demo";
+    "/Library/Application Support/Powermove Aero Studio/review-demo";
   const result = await env.shell.exec(
     "/usr/bin/python3",
     [root + "/native.py"],

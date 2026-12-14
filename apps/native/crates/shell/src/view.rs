@@ -7912,6 +7912,33 @@ impl Editor {
         if let Some(i) = &self.integration {
             i.publish_panel_header_regions(header_facts, cx);
         }
+        // Anchor a transient extension surface to the actual AppKit toolbar item,
+        // including when the project title changes width or the window resizes.
+        let popover = slot("toolbar.popover", w, cx);
+        if !popover.is_empty() {
+            let inset = t.space.md;
+            let width = (f32::from(viewport.width) - 2. * inset).clamp(1., 380.);
+            let top = native_top + t.space.xs;
+            let height = (f32::from(viewport.height) - top - inset).clamp(1., 460.);
+            let center = self.host.as_ref().and_then(|host| {
+                let bounds = host.borrow().interface_toolbar_bounds();
+                let item = bounds.get("extToolbarLeading")?;
+                Some((item["x"].as_f64()? + item["w"].as_f64()? / 2.) as f32)
+            }).unwrap_or(width / 2. + inset);
+            let left = (center - width / 2.).clamp(inset,
+                (f32::from(viewport.width) - width - inset).max(inset));
+            root = root.child(
+                kit.menu().id("toolbar-popover")
+                    .absolute().left(px(left)).top(px(top))
+                    .w(px(width)).h(px(height)).overflow_hidden()
+                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                        if let Some(host) = &this.host {
+                            host.borrow().send_command("dismissToolbarPopover", vec![]);
+                        }
+                    }))
+                    .children(popover),
+            );
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }

@@ -696,6 +696,10 @@ export type InspectorSectionSlotId =
   | `inspector.section:${string}`;
 
 export type SlotName =
+  | "toolbar.popover"
+  | "viewer.comparison"
+  | "home.recents"
+  | "store.madeByYou"
   | "inspector.top"
   | "inspector.bottom"
   | InspectorSectionSlotId

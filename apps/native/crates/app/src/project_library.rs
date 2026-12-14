@@ -2388,7 +2388,12 @@ impl Render for ProjectLibrary {
             .pb(px(t.space.md))
             .child(title_row)
             .child(controls_row)
-            .children(header_slots);
+            .children(header_slots)
+            .when(section == Section::Recents, |header| {
+                header.children(crate::builtins::window_slot(
+                    self.slot_owner.as_ref(), "home.recents", &t, window, cx,
+                ))
+            });
         // Body: cards or rows; an empty section says so with v1's copy.
         let width = (sheet - 2. * INSET).max(0.);
         // As many cards of the usual width as fit when four or more do;

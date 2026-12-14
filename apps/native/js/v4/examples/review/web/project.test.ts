@@ -70,3 +70,54 @@ test("both local devices get the saved project and verified media, respect pause
     rmSync(profile, { recursive: true, force: true });
   }
 });
+
+test("file-backed sample mirrors the whole PMV4 and retains both copies if a media record is damaged", () => {
+  const profile = mkdtempSync(join(tmpdir(), "aero-pmv-"));
+  try {
+    const root = join(profile, "demo");
+    const directory = join(profile, "recovery-files");
+    mkdirSync(directory);
+    const name = sample + ".pmv",
+      path = join(directory, name);
+    const document = Buffer.from(
+      JSON.stringify({ proj: { id: sample, comps: { other: {} } } }),
+    );
+    const media = Buffer.from("film");
+    const digest = (data: Buffer) => createHash("sha256").update(data).digest();
+    const item = (offset: number, data: Buffer) => ({
+      offset,
+      length: data.length,
+      sha256: digest(data).toString("hex"),
+    });
+    const index = Buffer.from(
+      JSON.stringify({
+        version: 4,
+        document: item(5, document),
+        media: [item(5 + document.length, media)],
+      }),
+    );
+    const footer = Buffer.alloc(64);
+    footer.write("PMV4END\n");
+    footer.writeDoubleLE(5 + document.length + media.length, 8);
+    footer.writeUInt32LE(index.length, 16);
+    digest(index).copy(footer, 32);
+    const saved = Buffer.concat([
+      Buffer.from("PMV4\n"),
+      document,
+      media,
+      index,
+      footer,
+    ]);
+    writeFileSync(path, saved);
+    const next = mirrorProject(profile, root, initial().projectSync);
+    expect(next).toMatchObject({ status: "Synced", files: 1, compositions: 2 });
+    const broken = Buffer.from(saved);
+    broken[5 + document.length] ^= 1;
+    writeFileSync(path, broken);
+    expect(mirrorProject(profile, root, next).status).toContain("Waiting");
+    for (const device of ["iPhone", "iPad"])
+      expect(readFileSync(join(root, "replicas", device, name))).toEqual(saved);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});

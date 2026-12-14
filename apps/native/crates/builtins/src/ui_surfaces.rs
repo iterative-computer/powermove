@@ -41,7 +41,11 @@ const CONTEXT_MENUS: [&str; 10] = [
 ];
 
 /// Named slots where extensions can publish live UI.
-pub const BUILTIN_SLOTS: [&str; 44] = [
+pub const BUILTIN_SLOTS: [&str; 48] = [
+    "toolbar.popover",
+    "viewer.comparison",
+    "home.recents",
+    "store.madeByYou",
     "inspector.top",
     "inspector.bottom",
     "timeline.toolbar",

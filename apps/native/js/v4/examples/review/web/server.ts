@@ -8,12 +8,12 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { initial, update, type Action, type Demo } from "../aero";
 const profile = join(
   homedir(),
-  "Library/Application Support/Powermove Aero Preview",
+  "Library/Application Support/Powermove Aero Studio",
 );
 const root = process.env.AERO_DEMO_DATA || join(profile, "review-demo");
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const db = join(root, "launch.json");
-const port = Number(process.env.AERO_DEMO_PORT || 47831);
+const port = Number(process.env.AERO_DEMO_PORT || 47833);
 const host = "127.0.0.1:" + port;
 const data = Bun.file(db);
 let state: Demo = (await data.exists()) ? await data.json() : initial();

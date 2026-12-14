@@ -14,9 +14,9 @@ import {
   type Role,
 } from "./aero";
 import { useDemo, localCut } from "./connection";
-import { useState, useEffect } from "preact/hooks";
+import { useState, useEffect, useRef } from "preact/hooks";
 import { TextField, token as t } from "powermove/components";
-import type { BuiltinEnv } from "powermove/builtin";
+import type { BuiltinEnv, SlotName } from "powermove/builtin";
 import {
   initialNotes,
   checkAttachments,
@@ -162,6 +162,33 @@ type Props = {
   initial: Note[];
   storageKey: string;
 };
+// A slot is its own native view. Keep the view mounted across edits so that
+// a re-render of the Comments panel never resets text focus or scroll position.
+function useSurface(
+  env: BuiltinEnv,
+  slot: SlotName,
+  child: ReturnType<typeof Button> | null,
+) {
+  const content = useRef(child);
+  const refresh = useRef<(() => void) | undefined>(undefined);
+  content.current = child;
+  const mounted = child !== null;
+  useEffect(() => {
+    if (!mounted || !env.slots) return;
+    const remove = env.slots.contribute(slot, function Surface() {
+      const [, redraw] = useState(0);
+      refresh.current = () => redraw((n) => n + 1);
+      return content.current;
+    });
+    return () => {
+      refresh.current = undefined;
+      remove();
+    };
+  }, [env, slot, mounted]);
+  useEffect(() => {
+    refresh.current?.();
+  }, [child]);
+}
 function Review({ env, p, initial, storageKey }: Props) {
   const shared = p.project === sample && p.composition.id === main;
   const { demo, online, send } = useDemo(env, shared);
@@ -176,15 +203,15 @@ function Review({ env, p, initial, storageKey }: Props) {
       .then((home) =>
         fs.listDir(
           home +
-            "/Library/Application Support/Powermove Aero Preview/media-cache/media-thumbnails",
+            "/Library/Application Support/Powermove Aero Studio/media-cache/media-thumbnails",
         ),
       )
       .then((dir) => {
         const files = dir.entries.filter((e) =>
           /^[0-9a-f]{32}\.png$/.test(e.name),
         );
-        if (files.length === 1)
-          setPoster("thumb/" + files[0].name.slice(0, -4));
+        files.sort((a, b) => (b.modifiedMs ?? 0) - (a.modifiedMs ?? 0));
+        if (files.length) setPoster("thumb/" + files[0].name.slice(0, -4));
       })
       .catch(() => {});
   }, [shared, env]);
@@ -193,13 +220,19 @@ function Review({ env, p, initial, storageKey }: Props) {
     [search, searchFor] = useState(""),
     [error, warn] = useState("");
   const notes = demo?.notes ?? local;
-  const [tab, view] = useState<"Comments" | "Sync" | "History" | "Share">(
-    "Comments",
-  );
+  const [tab, view] = useState<"Comments" | "History" | "Share">("Comments");
   const [draftCut, setCut] = useState<Cut>();
   const [draftPage, setPage] = useState<Page>();
   const [role, setRole] = useState<Role>("Can comment");
-  const [tool, setTool] = useState("Beat Markers");
+  const [tool, setTool] = useState("");
+  const [recipient, recipientName] = useState("");
+  const [details, showDetails] = useState(false);
+  const [split, setSplit] = useState<"Side by side" | "Main" | "Edit">(
+    "Side by side",
+  );
+  const [branchList, showBranches] = useState(false);
+  const currentRoute = useRef((action: string) => {});
+
   const [expanded, expand] = useState("");
   const [choices, choose] = useState<Partial<Record<Key, boolean>>>({});
   const [pending, busy] = useState(false);
@@ -230,16 +263,38 @@ function Review({ env, p, initial, storageKey }: Props) {
     [env, p.project],
   );
   useEffect(() => {
-    if (!shared || !env.toolbar) return;
-    const remove = env.toolbar.contribute({
+    if (!shared) return;
+    const remove = env.toolbar?.contribute({
       id: "aero-launch",
       zone: "leading",
       label: "Main",
       icon: "point.3.connected.trianglepath.dotted",
-      tooltip: "Versions, project sync and sharing",
-      onClick: () => navigate("History"),
+      tooltip: "History and sharing",
+      onClick: () => currentRoute.current("toggle"),
     });
-    return () => remove();
+    const stop = env.commands?.register(
+      { id: "versions", title: "Show version history" },
+      () => currentRoute.current("toggle"),
+    );
+    const listen = env.events?.on("command", (payload) => {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload))
+        return;
+      if (
+        [
+          "dismissToolbarPopover",
+          "cancel",
+          "home",
+          "projects",
+          "store",
+        ].includes(String(payload.name))
+      )
+        currentRoute.current("dismiss");
+    });
+    return () => {
+      remove?.();
+      stop?.();
+      listen?.();
+    };
   }, [shared, env]);
   const fps = p.composition.fps;
   const openCount = notes.filter((n) => !n.resolved).length;
@@ -464,6 +519,8 @@ function Review({ env, p, initial, storageKey }: Props) {
   const run = (a: Action) =>
     perform(async () => {
       await send(a);
+      if (a.type === "edit" || a.type === "suggest" || a.type === "request")
+        navigate("Comments");
       expand("");
       writeMessage("");
     });
@@ -512,7 +569,7 @@ function Review({ env, p, initial, storageKey }: Props) {
       }
       expand("");
       choose({});
-      view("History");
+      navigate("Comments");
     });
   }
   function still(cut: Cut, height: number) {
@@ -562,9 +619,9 @@ function Review({ env, p, initial, storageKey }: Props) {
           <text
             style={{
               ...strong,
-              fontSize: Math.max(8, (cut.size * height) / 1100),
+              fontSize: Math.max(4, (cut.size * height) / 1100),
               color: "#FFF5EA",
-              lineHeight: Math.max(12, height * 0.13),
+              lineHeight: Math.max(5, height * 0.13),
             }}
           >
             {cut.title}
@@ -581,12 +638,6 @@ function Review({ env, p, initial, storageKey }: Props) {
       <div style={{ ...column, gap: 12 }}>
         {heading("Review " + b.name)}
         <text style={text}>{b.message}</text>
-        {poster && (
-          <div style={{ ...row, gap: 10 }}>
-            {still(current, 83)}
-            {still(other, 83)}
-          </div>
-        )}
         {!!overlap.length && (
           <text style={meta}>
             {"Both versions changed " +
@@ -619,8 +670,9 @@ function Review({ env, p, initial, storageKey }: Props) {
                         ? (use ? other[k] : current[k]) < 540
                           ? "Higher"
                           : "Lower"
-                        : String(use ? other[k] : current[k]).slice(0, 15) +
-                          (k === "size" ? " pt" : "")),
+                        : k === "size"
+                          ? (use ? other[k] : current[k]) + " pt"
+                          : ""),
                     () => choose({ ...choices, [k]: use }),
                     selected === use ? "primary" : "subtle",
                   );
@@ -628,14 +680,8 @@ function Review({ env, p, initial, storageKey }: Props) {
               </div>
             </div>
           ))}
-        {btn(
-          "compare-web",
-          "Open larger comparison",
-          () => web("/owner#compare/" + encodeURIComponent(b.id)),
-          "accent",
-        )}
         <div style={line}>
-          {btn("back", "Keep separate", () => expand(""), "plain")}
+          {btn("back", "Keep separate", () => navigate("Comments"), "plain")}
           {btn(
             "merge",
             "Merge into Main",
@@ -664,304 +710,794 @@ function Review({ env, p, initial, storageKey }: Props) {
   }
   function navigate(next: typeof tab) {
     view(next);
+    showBranches(false);
+    setSplit("Side by side");
     expand("");
     choose({});
     writeMessage("");
     warn("");
   }
-  const tabs = shared && (
-    <div style={{ ...row, padding: 10, flexShrink: 0 }}>
+  const tabs = (
+    <div style={{ ...row, padding: 10, gap: 5, flexShrink: 0 }}>
       <div
         style={{
           ...row,
-          ...fill,
           padding: 3,
+          background: t("colors.panel"),
           borderRadius: 9,
-          background: surface,
         }}
       >
-        {(["Comments", "History", "Sync", "Share"] as const).map((section) => (
+        {(["History", "Share"] as const).map((k) => (
           <button
-            key={section}
-            id={"tab-" + section}
-            label={section}
-            onClick={() => navigate(section)}
+            key={k}
+            label={k}
+            id={"tab-" + k}
+            onClick={() => navigate(k)}
             style={{
               ...row,
-              flexGrow: 1,
-              justifyContent: "center",
-              height: 26,
-              paddingLeft: 5,
-              paddingRight: 5,
+              height: 25,
               borderRadius: 6,
-              background:
-                tab === section ? t("colors.selected_fill") : "transparent",
+              paddingLeft: 12,
+              paddingRight: 12,
+              background: k === tab ? surface : "transparent",
             }}
           >
             <text
               style={{
                 ...meta,
                 fontSize: 12,
-                color: tab === section ? text.color : meta.color,
+                color: k === tab ? text.color : meta.color,
               }}
             >
-              {section}
+              {k}
             </text>
           </button>
         ))}
       </div>
+      <div style={fill} />
+      <button
+        id="branches"
+        label="Branches"
+        style={{ ...row, gap: 5, padding: 5 }}
+        onClick={() => {
+          view("History");
+          showBranches(!branchList);
+          expand("");
+          writeMessage("");
+        }}
+      >
+        <text style={strong}>Main</text>
+        <div
+          metadata={{ symbol: "chevron.up.chevron.down" }}
+          style={{ width: 12, height: 16, symbolSize: 10, color: meta.color }}
+        />
+      </button>
+      <button
+        label="Close"
+        id="close-popover"
+        metadata={{ symbol: "xmark" }}
+        style={{ ...composerHit, color: meta.color, symbolSize: 11 }}
+        onClick={() => navigate("Comments")}
+      />
     </div>
   );
-  if (shared && tab !== "Comments") {
-    const comparing = demo?.branches.find(
-      (b) => expanded === "compare-" + b.id && b.status === "In review",
-    );
-    const editing = demo?.branches.find(
-      (b) => expanded === "edit-" + b.id && b.status !== "Merged",
-    );
-    const version = demo?.history.find((v) => expanded === "diff-" + v.id);
-    const sync = demo?.projectSync;
-    const latest = demo?.history[0];
-    const onMac = demo?.history.find((v) => !v.remote) ?? latest;
-    const remote = demo?.history.filter((v) => v.remote) ?? [];
-    const edit = (b: Branch) => {
-      setCut({ ...b.cut });
-      writeMessage("");
-      expand("edit-" + b.id);
-    };
-    const review = (b: Branch) => {
-      choose({});
-      writeMessage("");
-      expand("compare-" + b.id);
-    };
-    const back = () => navigate(tab);
-    const title = (label: string) => (
-      <div style={{ ...row, gap: 8 }}>
-        <text style={{ ...strong, ...fill, fontSize: 15, lineHeight: 22 }}>
-          {label}
-        </text>
-        {btn("back", "Done", back, "accent")}
+  const comparing = demo?.branches.find(
+    (b) => expanded === "compare-" + b.id && b.status === "In review",
+  );
+  const editing = demo?.branches.find(
+    (b) => expanded === "edit-" + b.id && b.status !== "Merged",
+  );
+  const version = demo?.history.find((v) => expanded === "diff-" + v.id);
+  const sync = demo?.projectSync;
+  const latest = demo?.history[0];
+  const onMac = demo?.history.find((v) => !v.remote) ?? latest;
+  const remote = demo?.history.filter((v) => v.remote) ?? [];
+  const edit = (b: Branch) => {
+    setCut({ ...b.cut });
+    writeMessage("");
+    expand("edit-" + b.id);
+  };
+  const review = (b: Branch) => {
+    choose({});
+    writeMessage("");
+    expand("compare-" + b.id);
+  };
+  const back = () =>
+    navigate(editing || comparing || version ? "Comments" : tab);
+  const title = (label: string) => (
+    <div style={{ ...row, gap: 8 }}>
+      <text style={{ ...strong, ...fill, fontSize: 15, lineHeight: 22 }}>
+        {label}
+      </text>
+      {btn("back", "Done", back, "accent")}
+    </div>
+  );
+  const input = (label: string, value: string, update: (v: string) => void) => (
+    <div style={{ ...column, gap: 5 }}>
+      <text style={meta}>{label}</text>
+      <div style={{ ...row, height: 30, flexShrink: 0 }}>
+        <Field
+          id={"input-" + label}
+          placeholder={label}
+          value={value}
+          update={update}
+        />
       </div>
-    );
-    const input = (
-      label: string,
-      value: string,
-      update: (v: string) => void,
-    ) => (
-      <div style={{ ...column, gap: 5 }}>
-        <text style={meta}>{label}</text>
-        <div style={{ ...row, height: 30, flexShrink: 0 }}>
-          <Field
-            id={"input-" + label}
-            placeholder={label}
-            value={value}
-            update={update}
-          />
-        </div>
+    </div>
+  );
+  const getLatest = !!remote.length && latest && (
+    <div style={{ ...column, gap: 6 }}>
+      <text style={{ ...strong, color: accent }}>
+        {remote.length === 1
+          ? "1 new version on another device"
+          : remote.length + " new versions on other devices"}
+      </text>
+      <div style={line}>
+        <text style={{ ...text, ...fill }}>{remote[0].name}</text>
+        {btn(
+          "latest",
+          "Get latest",
+          () => applyVersion({ type: "sync" }, latest.cut),
+          "primary",
+        )}
       </div>
-    );
-    const getLatest = !!remote.length && latest && (
-      <div style={{ ...column, gap: 6 }}>
-        <text style={{ ...strong, color: accent }}>
-          {remote.length === 1
-            ? "1 new version on another device"
-            : remote.length + " new versions on other devices"}
+    </div>
+  );
+  function branchEditor(b: Branch, c: Cut) {
+    const changed = props.some((k) => c[k] !== (b.submitted ?? b.base)[k]);
+    return (
+      <>
+        {title(b.name)}
+
+        <text style={meta}>
+          {b.feedback || "Only you can see these edits until you send them."}
         </text>
+        {input("Headline", c.title, (title) => setCut({ ...c, title }))}
+        {input("Kicker", c.kicker, (kicker) => setCut({ ...c, kicker }))}
+        {(["position", "size"] as const).map((k) => {
+          const pos = k === "position",
+            step = pos ? 60 : 4,
+            min = pos ? 90 : 32,
+            max = pos ? 1010 : 180;
+          return (
+            <div key={k} style={line}>
+              <text style={{ ...text, ...fill }}>
+                {(pos ? "Position   " : "Size   ") +
+                  c[k] +
+                  (pos ? " px" : " pt")}
+              </text>
+              {btn(
+                k + "-minus",
+                pos ? "Higher" : "Smaller",
+                () => setCut({ ...c, [k]: Math.max(min, c[k] - step) }),
+                "subtle",
+                c[k] <= min,
+              )}
+              {btn(
+                k + "-plus",
+                pos ? "Lower" : "Larger",
+                () => setCut({ ...c, [k]: Math.min(max, c[k] + step) }),
+                "subtle",
+                c[k] >= max,
+              )}
+            </div>
+          );
+        })}
+        {btn(
+          "from-mac",
+          "Use current Mac title edits",
+          () => perform(async () => setCut(await localCut(env, main))),
+          "accent",
+        )}
+        <div style={rule} />
+        {input("Message to the owner", message, writeMessage)}
         <div style={line}>
-          <text style={{ ...text, ...fill }}>{remote[0].name}</text>
+          {btn("private", "Save privately", () =>
+            run({ type: "edit", id: b.id, cut: c }),
+          )}
           {btn(
-            "latest",
-            "Get latest",
-            () => applyVersion({ type: "sync" }, latest.cut),
+            "suggest",
+            b.submitted ? "Send update" : "Suggest edits",
+            () => run({ type: "suggest", id: b.id, cut: c, message }),
             "primary",
+            !changed || !message.trim(),
           )}
         </div>
-      </div>
+      </>
     );
-    function branchEditor(b: Branch, c: Cut) {
-      const changed = props.some((k) => c[k] !== (b.submitted ?? b.base)[k]);
-      return (
-        <>
-          {title(b.name)}
-          {still(c, 166)}
-          <text style={meta}>
-            {b.feedback || "Only you can see these edits until you send them."}
+  }
+  function pageEditor(page: Page) {
+    return (
+      <>
+        {title("Review page")}
+
+        {input("Page title", page.heading, (heading) =>
+          setPage({ ...page, heading }),
+        )}
+        {input("Note for reviewers", page.note, (note) =>
+          setPage({ ...page, note }),
+        )}
+        {input("Deadline (YYYY-MM-DD)", page.deadline, (deadline) =>
+          setPage({ ...page, deadline }),
+        )}
+        {(["vote", "download", "dark"] as const).map((k) => (
+          <div style={line} key={k}>
+            <text style={{ ...text, ...fill }}>
+              {k === "vote"
+                ? "Allow voting"
+                : k === "download"
+                  ? "Allow frame downloads"
+                  : "Dark appearance"}
+            </text>
+            {btn(
+              "toggle-" + k,
+              page[k] ? "On" : "Off",
+              () => setPage({ ...page, [k]: !page[k] }),
+              page[k] ? "primary" : "subtle",
+            )}
+          </div>
+        ))}
+        {btn(
+          "publish",
+          "Save review page",
+          () => run({ type: "publish", page }),
+          "primary",
+          !page.heading.trim(),
+        )}
+      </>
+    );
+  }
+  const inspecting = !!(comparing || editing || version);
+  const inspectorTitle = editing
+    ? "Edit branch"
+    : comparing
+      ? "Review edits"
+      : version
+        ? "Compare"
+        : "";
+  useEffect(() => {
+    if (!inspectorTitle || !env.panelHeader) return;
+    return env.panelHeader.modify("aero-review", { title: inspectorTitle });
+  }, [env, inspectorTitle]);
+  const popoverOpen = shared && tab !== "Comments" && !inspecting;
+  currentRoute.current = (action) => {
+    if (action === "toggle") navigate(popoverOpen ? "Comments" : "History");
+    else if (popoverOpen) navigate("Comments");
+  };
+  const auxiliary = (
+    <div
+      style={{
+        ...column,
+        ...fill,
+        background: inspecting ? t("colors.panel") : t("colors.floating"),
+      }}
+    >
+      {!inspecting && tabs}
+      <div
+        key={tab + expanded}
+        style={{
+          ...column,
+          ...fill,
+          overflow: "scroll",
+          gap: 14,
+          padding: 14,
+        }}
+      >
+        {!demo || !latest || !onMac || !sync || !online ? (
+          <text style={meta}>Connecting to the local Aero preview…</text>
+        ) : comparing ? (
+          comparison(comparing)
+        ) : editing && draftCut ? (
+          branchEditor(editing, draftCut)
+        ) : version ? (
+          <>
+            {title("Compare versions")}
+            <text style={meta}>{"This Mac  ·  " + onMac.name}</text>
+            <text style={strong}>{version.name}</text>
+
+            {props.every((k) => onMac.cut[k] === version.cut[k]) && (
+              <text style={meta}>These title settings match.</text>
+            )}
+            {props
+              .filter((k) => onMac.cut[k] !== version.cut[k])
+              .map((k) => (
+                <div key={k} style={{ ...column, gap: 4 }}>
+                  <text style={meta}>
+                    {
+                      {
+                        title: "Headline",
+                        size: "Title size",
+                        position: "Vertical position",
+                        kicker: "Kicker",
+                      }[k]
+                    }
+                  </text>
+                  <text style={text}>
+                    {onMac.cut[k] +
+                      "  →  " +
+                      version.cut[k] +
+                      (k === "size" ? " pt" : k === "position" ? " px" : "")}
+                  </text>
+                </div>
+              ))}
+            <div style={line}>
+              {btn("from-version", "Branch from here", () =>
+                expand("from" + version.id),
+              )}
+              {btn(
+                "restore-version",
+                "Restore…",
+                () => expand("restore" + version.id),
+                "plain",
+              )}
+            </div>
+          </>
+        ) : tab === "Share" ? (
+          expanded === "page" && draftPage ? (
+            pageEditor(draftPage)
+          ) : expanded === "invite" || expanded === "access" ? (
+            <>
+              {title(expanded === "access" ? "Link access" : "People")}
+              {expanded === "invite" &&
+                input("Name or email", message, writeMessage)}
+              {(expanded === "access"
+                ? (["Restricted", ...roles] as const)
+                : roles
+              ).map((r) =>
+                btn(
+                  "role-" + r,
+                  r,
+                  () =>
+                    expanded === "access"
+                      ? run({ type: "access", role: r })
+                      : r !== "Restricted" && setRole(r),
+                  r === (expanded === "access" ? demo.access : role)
+                    ? "primary"
+                    : "subtle",
+                ),
+              )}
+              {expanded === "invite" && (
+                <div style={line}>
+                  {btn(
+                    "invite",
+                    "Save access",
+                    () => run({ type: "invite", role, name: message }),
+                    "primary",
+                    !message.trim(),
+                  )}
+                  {demo.people.some((p) => p.name === message) &&
+                    btn(
+                      "remove",
+                      "Remove",
+                      () =>
+                        run({
+                          type: "invite",
+                          role: "Remove",
+                          name: message,
+                        }),
+                      "plain",
+                    )}
+                </div>
+              )}
+              <text style={meta}>
+                Preview permissions only. No invitations are sent.
+              </text>
+            </>
+          ) : (
+            <>
+              {heading("Share Launch Film")}
+
+              <div style={line}>
+                {btn(
+                  "open-link",
+                  "Open review",
+                  () => web("/launch-film"),
+                  "primary",
+                )}
+                {btn("copy-link", "Copy link", () =>
+                  perform(async () => {
+                    await env.clipboard?.writeText(baseURL + "/launch-film");
+                    warn("Local link copied.");
+                  }),
+                )}
+              </div>
+              <div style={line}>
+                <text style={{ ...text, ...fill }}>Link access</text>
+                {btn("access", demo.access, () => expand("access"))}
+              </div>
+              {btn(
+                "customize",
+                "Customize review page",
+                () => {
+                  setPage({ ...demo.page });
+                  expand("page");
+                },
+                "accent",
+              )}
+              <div style={rule} />
+              <div style={line}>
+                <text style={{ ...strong, ...fill }}>People</text>
+                {btn(
+                  "add",
+                  "Add person",
+                  () => {
+                    writeMessage("");
+                    setRole("Can comment");
+                    expand("invite");
+                  },
+                  "accent",
+                )}
+              </div>
+              {demo.people.map((person) => (
+                <div key={person.name} style={line}>
+                  <text style={{ ...text, ...fill }}>{person.name}</text>
+                  {btn("person-" + person.name, person.role, () => {
+                    writeMessage(person.name);
+                    setRole(person.role);
+                    expand("invite");
+                  })}
+                </div>
+              ))}
+              <text style={meta}>Links and permissions stay on this Mac.</text>
+            </>
+          )
+        ) : (
+          <>
+            {branchList || expanded === "save" ? (
+              <>
+                <div style={line}>
+                  <text style={{ ...strong, ...fill }}>Launch Film · Main</text>
+                  {btn(
+                    "save-version",
+                    "Save version…",
+                    () => {
+                      writeMessage("");
+                      expand("save");
+                    },
+                    "accent",
+                  )}
+                </div>
+                {expanded === "save" && (
+                  <>
+                    {input("Version name", message, writeMessage)}
+                    {btn(
+                      "save",
+                      "Save title edits",
+                      () =>
+                        perform(async () => {
+                          const cut = await localCut(env, main);
+                          await send({
+                            type: "save",
+                            name: message,
+                            cut,
+                            author: "You · Mac",
+                          });
+                          back();
+                        }),
+                      "primary",
+                      !message.trim(),
+                    )}
+                  </>
+                )}
+                {getLatest}
+
+                {heading("Branches")}
+                {demo.branches
+                  .filter((b) => b.status !== "Merged")
+                  .map((b) => (
+                    <div key={b.id} style={{ ...column, gap: 4 }}>
+                      <div style={line}>
+                        <div style={{ ...column, ...fill, gap: 3 }}>
+                          <text style={strong}>{b.name}</text>
+                          <text style={meta}>{b.status}</text>
+                        </div>
+                        {b.status === "In review"
+                          ? btn(
+                              "review-" + b.id,
+                              "Review",
+                              () => review(b),
+                              "accent",
+                            )
+                          : btn(
+                              "edit-" + b.id,
+                              "Edit branch",
+                              () => edit(b),
+                              "accent",
+                            )}
+                      </div>
+                      {!!b.feedback && <text style={meta}>{b.feedback}</text>}
+                    </div>
+                  ))}
+              </>
+            ) : (
+              <>
+                {getLatest}
+                {demo.branches
+                  .filter((b) => b.status === "In review")
+                  .map((b) => (
+                    <div key={b.id} style={line}>
+                      <div style={{ ...column, ...fill }}>
+                        <text style={strong}>{b.name}</text>
+                        <text style={meta}>Suggested edits</text>
+                      </div>
+                      {btn(
+                        "review-" + b.id,
+                        "Review",
+                        () => review(b),
+                        "accent",
+                      )}
+                    </div>
+                  ))}
+                <div style={rule} />
+                {demo.history.map((v, i) => (
+                  <div key={v.id} style={{ ...column, gap: 5 }}>
+                    {!v.remote && (i === 0 || demo.history[i - 1].remote) && (
+                      <text style={meta}>On this Mac</text>
+                    )}
+                    <button
+                      label={v.name}
+                      id={"version-" + v.id}
+                      onClick={() => {
+                        expand(expanded === v.id ? "" : v.id);
+                        writeMessage("");
+                      }}
+                      style={{
+                        ...row,
+                        gap: 8,
+                        paddingTop: 4,
+                        paddingBottom: 4,
+                      }}
+                    >
+                      <div style={{ ...column, ...fill, gap: 3 }}>
+                        <text style={strong}>{v.name}</text>
+                        <text
+                          style={{
+                            ...meta,
+                            color: v.remote ? accent : meta.color,
+                          }}
+                        >
+                          {v.author + (v.remote ? "  ·  Not on this Mac" : "")}
+                        </text>
+                      </div>
+                      <div
+                        style={{
+                          ...column,
+                          width: 62,
+                          height: 35,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {still(v.cut, 35)}
+                      </div>
+                    </button>
+                    {expanded === v.id && (
+                      <>
+                        <div style={line}>
+                          {btn(
+                            "compare",
+                            "Compare",
+                            () => expand("diff-" + v.id),
+                            "accent",
+                          )}
+                          {btn("start", "Branch from here", () =>
+                            expand("from" + v.id),
+                          )}
+                          {btn(
+                            "restore",
+                            "Restore…",
+                            () => expand("restore" + v.id),
+                            "plain",
+                          )}
+                        </div>
+                      </>
+                    )}
+                    {expanded === "restore" + v.id && (
+                      <>
+                        <text style={meta}>
+                          Restore these title settings as a new version?
+                        </text>
+                        {btn(
+                          "confirm",
+                          "Restore version",
+                          () =>
+                            applyVersion({ type: "restore", id: v.id }, v.cut),
+                          "primary",
+                        )}
+                      </>
+                    )}
+                    {expanded === "from" + v.id && (
+                      <>
+                        {input("Branch name", message, writeMessage)}
+                        {btn(
+                          "create",
+                          "Create private branch",
+                          () =>
+                            run({
+                              type: "branch",
+                              name: message,
+                              id: "b" + Date.now(),
+                              cut: v.cut,
+                            }),
+                          "primary",
+                          !message.trim(),
+                        )}
+                      </>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
+    </div>
+  );
+  const base = comparing || editing ? latest?.cut : onMac?.cut;
+  const other =
+    version?.cut ??
+    (editing ? draftCut : (comparing?.submitted ?? comparing?.cut));
+  const otherLabel =
+    version?.name ?? editing?.name ?? comparing?.name ?? "Edit";
+  const changed = props.filter((k) => base && other && base[k] !== other[k]);
+  const comparisonView =
+    shared && inspecting && base && other ? (
+      <div
+        style={{
+          ...column,
+          ...fill,
+          background: t("colors.panel"),
+          padding: 12,
+          gap: 12,
+        }}
+      >
+        <div style={{ ...row, gap: 12 }}>
+          <text style={{ ...strong, ...fill }}>
+            {editing ? "My edits" : "Compare"}
           </text>
-          {input("Headline", c.title, (title) => setCut({ ...c, title }))}
-          {input("Kicker", c.kicker, (kicker) => setCut({ ...c, kicker }))}
-          {(["position", "size"] as const).map((k) => {
-            const pos = k === "position",
-              step = pos ? 60 : 4,
-              min = pos ? 90 : 32,
-              max = pos ? 1010 : 180;
+          {(["Side by side", "Main", "Edit"] as const).map((mode) =>
+            btn(
+              "split-" + mode,
+              mode,
+              () => setSplit(mode),
+              mode === split ? "subtle" : "plain",
+            ),
+          )}
+          <div style={fill} />
+          {btn("close-compare", "Done", () => navigate("Comments"), "accent")}
+        </div>
+        <div style={{ ...row, ...fill, justifyContent: "center", gap: 12 }}>
+          {[base, other].map((cut, i) => {
+            if ((i === 0 && split === "Edit") || (i === 1 && split === "Main"))
+              return null;
+            const h = split === "Side by side" ? 210 : 315;
             return (
-              <div key={k} style={line}>
-                <text style={{ ...text, ...fill }}>
-                  {(pos ? "Position   " : "Size   ") +
-                    c[k] +
-                    (pos ? " px" : " pt")}
-                </text>
-                {btn(
-                  k + "-minus",
-                  pos ? "Higher" : "Smaller",
-                  () => setCut({ ...c, [k]: Math.max(min, c[k] - step) }),
-                  "subtle",
-                  c[k] <= min,
-                )}
-                {btn(
-                  k + "-plus",
-                  pos ? "Lower" : "Larger",
-                  () => setCut({ ...c, [k]: Math.min(max, c[k] + step) }),
-                  "subtle",
-                  c[k] >= max,
-                )}
+              <div
+                key={i}
+                style={{
+                  ...column,
+                  flexGrow: 1,
+                  flexBasis: 0,
+                  minWidth: 0,
+                  maxWidth: Math.round((h * 16) / 9),
+                  gap: 10,
+                }}
+              >
+                {still(cut, h)}
+                <div style={{ ...row, gap: 7 }}>
+                  <div
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 4,
+                      background: i ? accent : meta.color,
+                    }}
+                  />
+                  <text style={strong}>{i ? otherLabel : "Main"}</text>
+                  <text style={meta}>
+                    {i
+                      ? editing
+                        ? "Private"
+                        : comparing
+                          ? "For review"
+                          : version?.author
+                      : (editing || comparing) && latest?.remote
+                        ? latest.author
+                        : "This Mac"}
+                  </text>
+                </div>
               </div>
             );
           })}
+        </div>
+      </div>
+    ) : null;
+  const timeline =
+    shared && inspecting && base && other ? (
+      <div style={{ ...row, gap: 14, padding: 10, background: surface }}>
+        <text style={strong}>Changes</text>
+        {changed.length === 0 && (
+          <text style={meta}>Matching title layers</text>
+        )}
+        {changed.map((k) => (
+          <div key={k} style={{ ...row, gap: 6 }}>
+            <div
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                background: accent,
+              }}
+            />
+            <text style={text}>
+              {
+                {
+                  title: "Headline",
+                  kicker: "Kicker",
+                  size: "Size",
+                  position: "Position",
+                }[k]
+              }
+            </text>
+            <text style={meta}>
+              {typeof base[k] === "number"
+                ? base[k] + " → " + other[k] + (k === "size" ? " pt" : " px")
+                : "Text changed"}
+            </text>
+          </div>
+        ))}
+      </div>
+    ) : null;
+  const incoming = demo?.branches.find((b) => b.status === "In review");
+  const recents =
+    shared && demo && sync ? (
+      <div
+        style={{
+          ...column,
+          gap: 10,
+          background: surface,
+          borderRadius: 12,
+          padding: 12,
+        }}
+      >
+        <div style={line}>
+          <div
+            metadata={{ symbol: sync.enabled ? "icloud" : "icloud.slash" }}
+            style={{ width: 19, height: 19, symbolSize: 17, color: meta.color }}
+          />
+          <text style={strong}>Launch Film</text>
+          <text style={{ ...meta, ...fill }}>
+            {incoming
+              ? incoming.name +
+                " · " +
+                (incoming.id === "ipad" ? "Offline edits" : "Suggested edits")
+              : sync.status}
+          </text>
+          {incoming &&
+            btn(
+              "review-offline",
+              "Compare",
+              () => {
+                void env.workspace?.runCommand("leaveHome");
+                view("History");
+                review(incoming);
+              },
+              "subtle",
+            )}
           {btn(
-            "from-mac",
-            "Use current Mac title edits",
-            () => perform(async () => setCut(await localCut(env, main))),
+            "show-sync",
+            details ? "Done" : "Project sync",
+            () => showDetails(!details),
             "accent",
           )}
-          <div style={rule} />
-          {input("Message to the owner", message, writeMessage)}
-          <div style={line}>
-            {btn("private", "Save privately", () =>
-              run({ type: "edit", id: b.id, cut: c }),
-            )}
-            {btn(
-              "suggest",
-              b.submitted ? "Send update" : "Suggest edits",
-              () => run({ type: "suggest", id: b.id, cut: c, message }),
-              "primary",
-              !changed || !message.trim(),
-            )}
-          </div>
-        </>
-      );
-    }
-    function pageEditor(page: Page) {
-      return (
-        <>
-          {title("Review page")}
-          {latest && still(latest.cut, 166)}
-          {input("Page title", page.heading, (heading) =>
-            setPage({ ...page, heading }),
-          )}
-          {input("Note for reviewers", page.note, (note) =>
-            setPage({ ...page, note }),
-          )}
-          {input("Deadline (YYYY-MM-DD)", page.deadline, (deadline) =>
-            setPage({ ...page, deadline }),
-          )}
-          {(["vote", "download", "dark"] as const).map((k) => (
-            <div style={line} key={k}>
+        </div>
+        {details && (
+          <>
+            <div style={line}>
               <text style={{ ...text, ...fill }}>
-                {k === "vote"
-                  ? "Allow voting"
-                  : k === "download"
-                    ? "Allow frame downloads"
-                    : "Dark appearance"}
-              </text>
-              {btn(
-                "toggle-" + k,
-                page[k] ? "On" : "Off",
-                () => setPage({ ...page, [k]: !page[k] }),
-                page[k] ? "primary" : "subtle",
-              )}
-            </div>
-          ))}
-          {btn(
-            "publish",
-            "Save review page",
-            () => run({ type: "publish", page }),
-            "primary",
-            !page.heading.trim(),
-          )}
-        </>
-      );
-    }
-    return (
-      <div style={{ ...column, ...fill, background: t("colors.panel") }}>
-        {tabs}
-        <div
-          key={tab + expanded}
-          style={{
-            ...column,
-            ...fill,
-            overflow: "scroll",
-            gap: 14,
-            padding: 14,
-          }}
-        >
-          {!demo || !latest || !onMac || !sync || !online ? (
-            <text style={meta}>Connecting to the local Aero preview…</text>
-          ) : comparing ? (
-            comparison(comparing)
-          ) : editing && draftCut ? (
-            branchEditor(editing, draftCut)
-          ) : version ? (
-            <>
-              {title("Compare versions")}
-              <text style={strong}>{"This Mac  ·  " + onMac.name}</text>
-              {still(onMac.cut, 145)}
-              <text style={strong}>{version.name}</text>
-              {still(version.cut, 145)}
-              {props.every((k) => onMac.cut[k] === version.cut[k]) && (
-                <text style={meta}>These title settings match.</text>
-              )}
-              {props
-                .filter((k) => onMac.cut[k] !== version.cut[k])
-                .map((k) => (
-                  <div key={k} style={{ ...column, gap: 4 }}>
-                    <text style={meta}>
-                      {
-                        {
-                          title: "Headline",
-                          size: "Title size",
-                          position: "Vertical position",
-                          kicker: "Kicker",
-                        }[k]
-                      }
-                    </text>
-                    <text style={text}>
-                      {onMac.cut[k] +
-                        "  →  " +
-                        version.cut[k] +
-                        (k === "size" ? " pt" : k === "position" ? " px" : "")}
-                    </text>
-                  </div>
-                ))}
-              <div style={line}>
-                {btn("from-version", "Branch from here", () =>
-                  expand("from" + version.id),
-                )}
-                {btn(
-                  "restore-version",
-                  "Restore…",
-                  () => expand("restore" + version.id),
-                  "plain",
-                )}
-              </div>
-            </>
-          ) : tab === "Sync" ? (
-            <>
-              {heading("Project sync")}
-              {still(onMac.cut, 166)}
-              <div style={line}>
-                <text style={{ ...strong, ...fill }}>Launch Film</text>
-                <text
-                  style={{
-                    ...meta,
-                    color: sync.status === "Synced" ? "#55BE85" : accent,
-                  }}
-                >
-                  {sync.status}
-                </text>
-              </div>
-              <text style={meta}>
-                {sync.compositions +
+                {sync.status +
+                  "  ·  " +
+                  sync.compositions +
                   " compositions  ·  " +
                   sync.files +
                   " media file" +
@@ -970,390 +1506,169 @@ function Review({ env, p, initial, storageKey }: Props) {
                   Math.round(sync.bytes / 1024) +
                   " KB"}
               </text>
-              {btn(
-                "toggle-sync",
-                sync.enabled ? "Pause sync" : "Turn on sync",
-                () => run({ type: "projectSync", enabled: !sync.enabled }),
+              {btn("pause", sync.enabled ? "Pause sync" : "Turn on sync", () =>
+                perform(() =>
+                  send({ type: "projectSync", enabled: !sync.enabled }),
+                ),
               )}
-              {getLatest}
-              <div style={rule} />
-              {heading("Devices")}
-              {["This Mac", "iPad", "iPhone"].map((name, i) => {
-                const separate =
-                  i === 1 &&
-                  demo.branches.find(
-                    (b) => b.id === "ipad" && b.status === "In review",
-                  );
-                return (
-                  <div key={name} style={{ ...row, gap: 12 }}>
-                    <div
-                      metadata={{
-                        symbol: ["laptopcomputer", "ipad", "iphone"][i],
-                      }}
-                      style={{
-                        width: 24,
-                        height: 24,
-                        symbolSize: 19,
-                        color: meta.color,
-                      }}
-                    />
-                    <div style={{ ...column, ...fill, gap: 3 }}>
-                      <text style={strong}>{name}</text>
-                      <text style={meta}>
-                        {i === 0
-                          ? "Original project"
-                          : separate
-                            ? "Offline edits kept separate"
-                            : sync.status}
-                      </text>
-                    </div>
-                    {separate &&
-                      btn(
-                        "offline",
-                        "Review",
-                        () => review(separate),
-                        "accent",
-                      )}
-                  </div>
-                );
-              })}
-              <div style={rule} />
-              <text style={meta}>
-                This preview keeps the iPad and iPhone copies on this Mac.
-              </text>
-              {btn(
-                "devices-web",
-                "Try an edit from another device",
-                () => web("/owner#devices"),
-                "accent",
-              )}
-            </>
-          ) : tab === "Share" ? (
-            expanded === "page" && draftPage ? (
-              pageEditor(draftPage)
-            ) : expanded === "invite" || expanded === "access" ? (
-              <>
-                {title(expanded === "access" ? "Link access" : "People")}
-                {expanded === "invite" &&
-                  input("Name or email", message, writeMessage)}
-                {(expanded === "access"
-                  ? (["Restricted", ...roles] as const)
-                  : roles
-                ).map((r) =>
-                  btn(
-                    "role-" + r,
-                    r,
-                    () =>
-                      expanded === "access"
-                        ? run({ type: "access", role: r })
-                        : r !== "Restricted" && setRole(r),
-                    r === (expanded === "access" ? demo.access : role)
-                      ? "primary"
-                      : "subtle",
-                  ),
-                )}
-                {expanded === "invite" && (
-                  <div style={line}>
-                    {btn(
-                      "invite",
-                      "Save access",
-                      () => run({ type: "invite", role, name: message }),
-                      "primary",
-                      !message.trim(),
-                    )}
-                    {demo.people.some((p) => p.name === message) &&
-                      btn(
-                        "remove",
-                        "Remove",
-                        () =>
-                          run({
-                            type: "invite",
-                            role: "Remove",
-                            name: message,
-                          }),
-                        "plain",
-                      )}
-                  </div>
-                )}
-                <text style={meta}>
-                  Preview permissions only. No invitations are sent.
-                </text>
-              </>
-            ) : expanded === "extension" ? (
-              <>
-                {title(tool)}
-                <text style={text}>
-                  {tool === "Beat Markers"
-                    ? "Mark the beats in an audio layer."
-                    : "Give a title a reflective chrome finish."}
-                </text>
-                {heading("Private access")}
-                {demo.shared
-                  .filter((x) => x.tool === tool)
-                  .map((x) => (
-                    <text key={x.name} style={text}>
-                      {x.name}
-                    </text>
-                  ))}
-                {input("Name or email", message, writeMessage)}
-                {btn(
-                  "share",
-                  "Share privately",
-                  () => run({ type: "share", tool, name: message }),
-                  "primary",
-                  !message.trim(),
-                )}
-                {btn(
-                  "preview",
-                  "Preview extension page",
-                  () =>
-                    web(
-                      "/x/" +
-                        (tool === "Beat Markers"
-                          ? "beat-markers"
-                          : "liquid-chrome"),
-                    ),
-                  "accent",
-                )}
-                <text style={meta}>
-                  This demo saves access locally. No invitation is sent.
-                </text>
-              </>
-            ) : (
-              <>
-                {heading("Share Launch Film")}
-                {still(latest.cut, 160)}
-                <div style={line}>
-                  {btn(
-                    "open-link",
-                    "Open review",
-                    () => web("/launch-film"),
-                    "primary",
-                  )}
-                  {btn("copy-link", "Copy link", () =>
-                    perform(async () => {
-                      await env.clipboard?.writeText(baseURL + "/launch-film");
-                      warn("Local link copied.");
-                    }),
-                  )}
-                </div>
-                <div style={line}>
-                  <text style={{ ...text, ...fill }}>Link access</text>
-                  {btn("access", demo.access, () => expand("access"))}
-                </div>
-                {btn(
-                  "customize",
-                  "Customize review page",
-                  () => {
-                    setPage({ ...demo.page });
-                    expand("page");
-                  },
-                  "accent",
-                )}
-                <div style={rule} />
-                <div style={line}>
-                  <text style={{ ...strong, ...fill }}>People</text>
-                  {btn(
-                    "add",
-                    "Add person",
-                    () => {
-                      writeMessage("");
-                      setRole("Can comment");
-                      expand("invite");
-                    },
-                    "accent",
-                  )}
-                </div>
-                {demo.people.map((person) => (
-                  <div key={person.name} style={line}>
-                    <text style={{ ...text, ...fill }}>{person.name}</text>
-                    {btn("person-" + person.name, person.role, () => {
-                      writeMessage(person.name);
-                      setRole(person.role);
-                      expand("invite");
-                    })}
-                  </div>
-                ))}
-                <div style={rule} />
-                {heading("Private extensions")}
-                {["Beat Markers", "Liquid Chrome"].map((name) => (
-                  <div key={name} style={line}>
-                    <text style={{ ...text, ...fill }}>{name}</text>
-                    {btn(
-                      "extension-" + name,
-                      "Share…",
-                      () => {
-                        setTool(name);
-                        writeMessage("");
-                        expand("extension");
-                      },
-                      "accent",
-                    )}
-                  </div>
-                ))}
-                <text style={meta}>
-                  Links and permissions stay on this Mac.
-                </text>
-              </>
-            )
-          ) : (
-            <>
-              <div style={line}>
-                <text style={{ ...strong, ...fill }}>Launch Film · Main</text>
-                {btn(
-                  "save-version",
-                  "Save version…",
-                  () => {
-                    writeMessage("");
-                    expand("save");
-                  },
-                  "accent",
-                )}
-              </div>
-              {expanded === "save" && (
-                <>
-                  {input("Version name", message, writeMessage)}
-                  {btn(
-                    "save",
-                    "Save title edits",
-                    () =>
-                      perform(async () => {
-                        const cut = await localCut(env, main);
-                        await send({
-                          type: "save",
-                          name: message,
-                          cut,
-                          author: "You · Mac",
-                        });
-                        back();
-                      }),
-                    "primary",
-                    !message.trim(),
-                  )}
-                </>
-              )}
-              {getLatest}
-              {still(onMac.cut, 148)}
-              {heading("Branches")}
-              {demo.branches
-                .filter((b) => b.status !== "Merged")
-                .map((b) => (
-                  <div key={b.id} style={{ ...column, gap: 4 }}>
-                    <div style={line}>
-                      <div style={{ ...column, ...fill, gap: 3 }}>
-                        <text style={strong}>{b.name}</text>
-                        <text style={meta}>{b.status}</text>
-                      </div>
-                      {b.status === "In review"
-                        ? btn(
-                            "review-" + b.id,
-                            "Review",
-                            () => review(b),
-                            "accent",
-                          )
-                        : btn(
-                            "edit-" + b.id,
-                            "Edit branch",
-                            () => edit(b),
-                            "accent",
-                          )}
-                    </div>
-                    {!!b.feedback && <text style={meta}>{b.feedback}</text>}
-                  </div>
-                ))}
-              <div style={rule} />
-              {heading("Versions")}
-              {demo.history.map((v) => (
-                <div key={v.id} style={{ ...column, gap: 5 }}>
-                  <button
-                    label={v.name}
-                    id={"version-" + v.id}
-                    onClick={() => {
-                      expand(expanded === v.id ? "" : v.id);
-                      writeMessage("");
-                    }}
+            </div>
+            <text style={meta}>
+              This Mac keeps local preview copies for iPad and iPhone.
+            </text>
+            {btn(
+              "device",
+              "Try an edit from another device",
+              () => web("/owner#devices"),
+              "accent",
+            )}
+          </>
+        )}
+        {!!remote.length && getLatest}
+        {!!error && <text style={meta}>{error}</text>}
+      </div>
+    ) : null;
+  const made =
+    shared && demo ? (
+      <div style={{ ...column, gap: 12, paddingBottom: 20 }}>
+        <text style={strong}>Private extensions</text>
+        <div style={{ ...row, gap: 16 }}>
+          {["Beat Markers", "Liquid Chrome"].map((name, i) => (
+            <div key={name} style={{ ...column, width: 228, gap: 7 }}>
+              <button
+                id={"sample-" + i}
+                label={"Preview " + name}
+                onClick={() => web(i ? "/x/liquid-chrome" : "/x/beat-markers")}
+                style={{
+                  ...row,
+                  justifyContent: "center",
+                  height: 112,
+                  gap: 3,
+                  background: i ? "#282343" : "#102727",
+                  borderRadius: 11,
+                  overflow: "hidden",
+                }}
+              >
+                {i ? (
+                  <text
                     style={{
-                      ...column,
-                      gap: 3,
-                      paddingTop: 4,
-                      paddingBottom: 4,
+                      fontSize: 34,
+                      lineHeight: 48,
+                      color: "#D0CBFA",
+                      fontWeight: 700,
                     }}
                   >
-                    <text style={strong}>{v.name}</text>
-                    <text
+                    Chrome
+                  </text>
+                ) : (
+                  Array.from({ length: 36 }, (_, n) => (
+                    <div
+                      key={n}
                       style={{
-                        ...meta,
-                        color: v.remote ? accent : meta.color,
+                        width: 2,
+                        height:
+                          8 +
+                          Math.round(
+                            55 *
+                              Math.abs(Math.sin(n * 0.63) * Math.cos(n * 0.17)),
+                          ),
+                        background: n % 9 === 2 ? "#FF994E" : "#49DEBA",
+                        borderRadius: 1,
                       }}
-                    >
-                      {v.author + (v.remote ? "  ·  Not on this Mac" : "")}
-                    </text>
-                  </button>
-                  {expanded === v.id && (
-                    <>
-                      <div style={line}>
-                        {btn(
-                          "compare",
-                          "Compare",
-                          () => expand("diff-" + v.id),
-                          "accent",
-                        )}
-                        {btn("start", "Branch from here", () =>
-                          expand("from" + v.id),
-                        )}
-                        {btn(
-                          "restore",
-                          "Restore…",
-                          () => expand("restore" + v.id),
-                          "plain",
-                        )}
-                      </div>
-                    </>
-                  )}
-                  {expanded === "restore" + v.id && (
-                    <>
-                      <text style={meta}>
-                        Restore these title settings as a new version?
-                      </text>
-                      {btn(
-                        "confirm",
-                        "Restore version",
-                        () =>
-                          applyVersion({ type: "restore", id: v.id }, v.cut),
-                        "primary",
-                      )}
-                    </>
-                  )}
-                  {expanded === "from" + v.id && (
-                    <>
-                      {input("Branch name", message, writeMessage)}
-                      {btn(
-                        "create",
-                        "Create private branch",
-                        () =>
-                          run({
-                            type: "branch",
-                            name: message,
-                            id: "b" + Date.now(),
-                            cut: v.cut,
-                          }),
-                        "primary",
-                        !message.trim(),
-                      )}
-                    </>
-                  )}
-                </div>
-              ))}
-            </>
-          )}
+                    />
+                  ))
+                )}
+              </button>
+              <div style={line}>
+                <text style={{ ...text, ...fill }}>{name}</text>
+                {btn("share-" + i, "Share…", () => {
+                  setTool(name);
+                  recipientName("");
+                })}
+              </div>
+            </div>
+          ))}
         </div>
-        {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
+        {!!tool && (
+          <div
+            style={{
+              ...column,
+              gap: 10,
+              maxWidth: 420,
+              padding: 14,
+              background: surface,
+              borderRadius: 14,
+            }}
+          >
+            <div style={line}>
+              <text style={{ ...strong, ...fill }}>{"Share " + tool}</text>
+              {btn("dismiss-private", "Done", () => setTool(""), "plain")}
+            </div>
+            <div style={{ ...row, height: 30, gap: 8 }}>
+              <Field
+                id="private-recipient"
+                placeholder="Name or email"
+                value={recipient}
+                update={recipientName}
+              />
+              {btn(
+                "invite-private",
+                "Invite",
+                () =>
+                  perform(async () => {
+                    await send({ type: "share", tool, name: recipient });
+                    recipientName("");
+                  }),
+                "primary",
+                !recipient.trim(),
+              )}
+            </div>
+            {demo.shared
+              .filter((item) => item.tool === tool)
+              .map((item) => (
+                <text style={text} key={item.name}>
+                  {item.name + "  ·  Invited"}
+                </text>
+              ))}
+            <text style={meta}>
+              Preview only. Invitations stay on this Mac.
+            </text>
+            <div style={line}>
+              {btn(
+                "preview-private",
+                "Preview",
+                () =>
+                  web(
+                    tool === "Beat Markers"
+                      ? "/x/beat-markers"
+                      : "/x/liquid-chrome",
+                  ),
+                "accent",
+              )}
+              {btn("copy-private", "Copy link", () =>
+                perform(async () => {
+                  await env.clipboard?.writeText(
+                    baseURL +
+                      (tool === "Beat Markers"
+                        ? "/x/beat-markers"
+                        : "/x/liquid-chrome"),
+                  );
+                  await env.workspace?.notify("Local preview link copied.");
+                }),
+              )}
+            </div>
+            {!!error && <text style={meta}>{error}</text>}
+          </div>
+        )}
       </div>
-    );
-  }
+    ) : null;
+  useSurface(env, "home.recents", recents);
+  useSurface(env, "store.madeByYou", made);
+  useSurface(env, "toolbar.popover", popoverOpen ? auxiliary : null);
+  useSurface(env, "viewer.comparison", comparisonView);
+  useSurface(env, "timeline.top", timeline);
+  if (inspecting) return auxiliary;
   return (
     <div style={{ ...column, ...fill, background: t("colors.panel") }}>
-      {tabs}
       <div style={{ ...row, gap: 10, padding: 12, flexShrink: 0 }}>
         <div
           style={{

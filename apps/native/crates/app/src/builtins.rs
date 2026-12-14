@@ -2821,13 +2821,7 @@ impl Controller {
         }
         if id == "viewer" {
             if self.extensions.panel_replacements.contains_key("viewer") {
-                self.builtins.viewer_place = None;
-                self.builtins.frame_outline.show(
-                    &self.host.borrow(),
-                    false,
-                    t.colors.separator,
-                    t.metrics.border,
-                );
+                self.hide_viewer_chrome(&t);
             } else {
                 let place_changed = self.builtins.gizmo_place.replace(bounds) != Some(bounds);
                 self.builtins.viewer_place = Some(bounds);
@@ -3161,6 +3155,21 @@ impl Controller {
         (leading, trailing)
     }
 
+    pub(crate) fn hide_viewer_chrome(&mut self, t: &pm_design::Tokens) {
+        self.builtins.viewer_place = None;
+        self.builtins.gizmo_place = None;
+        self.builtins.frame_outline.show(
+            &self.host.borrow(), false, t.colors.separator, t.metrics.border,
+        );
+    }
+
+    pub(crate) fn comparing_in_viewer(&self) -> bool {
+        self.builtins.slots.keys().chain(self.builtins.pending_slots.keys()).any(|key| {
+            key.split_once(pm_builtins::SLOT_PREFIX)
+                .is_some_and(|(_, slot)| slot == "viewer.comparison")
+        })
+    }
+
     /// Lists all active and pending registered UI extension slots.
     pub fn active_slots(&self) -> Vec<Value> {
         let mut out = Vec::new();
@@ -3240,6 +3249,7 @@ impl Controller {
         {
             return vec![];
         }
+        let bounded = matches!(slot_id, "toolbar.popover" | "viewer.comparison");
         let horizontal = slot_id.starts_with("toolbar.")
             || slot_id.starts_with("statusBar.")
             || slot_id.starts_with("viewer.controls.");
@@ -3265,7 +3275,7 @@ impl Controller {
                     let view = cx.new(|cx| {
                         SurfaceView::new_with_controls(rt, publication, t, c, natives, window, cx)
                     });
-                    view.update(cx, |v, _| v.grows = true);
+                    view.update(cx, |v, _| v.grows = !bounded);
                     self.builtins.slots.insert(key, view);
                 }
             }
@@ -3287,8 +3297,9 @@ impl Controller {
                     }
                 });
                 div()
-                    .when(horizontal, |d| d.min_w(px(0.)).overflow_hidden())
-                    .when(!horizontal, |d| d.w_full().flex_none())
+                    .when(bounded, |d| d.size_full().overflow_hidden())
+                    .when(!bounded && horizontal, |d| d.min_w(px(0.)).overflow_hidden())
+                    .when(!bounded && !horizontal, |d| d.w_full().flex_none())
                     .child(view)
                     .into_any_element()
             })

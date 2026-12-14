@@ -3143,18 +3143,10 @@ impl Builtins {
         }
         if let Some((owner, slot)) = panel.split_once(SLOT_PREFIX) {
             let entry = self.broker.entry(owner).ok_or(Error::Closed)?;
-            let mut entry = entry.shared();
-            let current_gen = entry.generation;
-            let (surface, interaction) = entry.slots.get_mut(slot).ok_or(Error::Closed)?;
-            let ev = interaction
-                .drive(surface, generation, current_gen, revision, target, event, detail)
-                .map_err(Error::Host)?;
-            let wire = serde_json::to_string(&ev).map_err(|e| Error::Host(e.to_string()))?;
-            let realm = self.realm_of(owner)?;
-            return realm.eval_discrete(format!(
-                "__pmBuiltin.slotEvent({},{wire})",
-                json!(slot)
-            ));
+            let source = Self::slot_event_source(
+                &mut entry.shared(), slot, generation, Some(revision), target, event, detail,
+            )?;
+            return self.realm_of(owner)?.eval_discrete(source);
         }
         let entry = self.broker.entry(panel).ok_or(Error::Closed)?;
         let (channel, sample) = Self::event_channel(panel, target, event, &detail);
@@ -3175,6 +3167,24 @@ impl Builtins {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn slot_event_source(
+        entry: &mut Entry,
+        slot: &str,
+        generation: u64,
+        revision: Option<u64>,
+        target: u64,
+        event: &str,
+        detail: EventDetail,
+    ) -> Result<String> {
+        let (surface, interaction) = entry.slots.get_mut(slot).ok_or(Error::Closed)?;
+        let revision = revision.unwrap_or_else(|| surface.revision());
+        let ev = interaction
+            .drive(surface, generation, entry.generation, revision, target, event, detail)
+            .map_err(Error::Host)?;
+        let wire = serde_json::to_string(&ev).map_err(|e| Error::Host(e.to_string()))?;
+        Ok(format!("__pmBuiltin.slotEvent({},{wire})", json!(slot)))
+    }
     #[allow(clippy::too_many_arguments)]
     fn event_source(
         entry: &mut Entry,
@@ -3323,13 +3333,22 @@ impl Builtins {
         sample: bool,
     ) -> Result<Ticket<Evaluation>> {
         let (channel, observation) = Self::event_channel(panel, target, event, &detail);
-        let realm = self.realm_of(panel)?;
+        // A contributed view has its own tree and revision but runs inside
+        // its owner's realm. Never resolve its node ids against the main panel.
+        let owner = panel.split_once(SLOT_PREFIX).map_or(panel, |(owner, _)| owner);
+        let realm = self.realm_of(owner)?;
         let broker = Arc::downgrade(&self.broker);
         let panel = panel.to_owned();
         let event = event.to_owned();
         realm.eval_input(channel, sample || observation, move || {
             trace(json!({"panel": panel, "dispatch": event}));
             let broker = broker.upgrade().ok_or(Error::Closed)?;
+            if let Some((owner, slot)) = panel.split_once(SLOT_PREFIX) {
+                let entry = broker.entry(owner).ok_or(Error::Closed)?;
+                return Self::slot_event_source(
+                    &mut entry.shared(), slot, generation, revision, target, &event, detail,
+                );
+            }
             let entry = broker.entry(&panel).ok_or(Error::Closed)?;
             let mut entry = entry.shared();
             let semantic = semantic.filter(|id| {

@@ -2,8 +2,8 @@
 from pathlib import Path
 import json, subprocess, sys
 
-profile = Path.home() / "Library/Application Support/Powermove Aero Preview"
-app = "/Applications/Powermove.app/Contents/MacOS/Powermove"
+profile = Path.home() / "Library/Application Support/Powermove Aero Studio"
+app = str(profile / "Editor/Powermove.app/Contents/MacOS/Powermove")
 sequence = 0
 
 

@@ -1,5 +1,5 @@
 import { initialNotes, type Note } from "./review";
-export const baseURL = "http://127.0.0.1:47831";
+export const baseURL = "http://127.0.0.1:47833";
 export const sample = "Pbgbvovy";
 export const main = "Camhnuvy";
 export const props = ["title", "position", "size", "kicker"] as const;

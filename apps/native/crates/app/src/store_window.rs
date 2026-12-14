@@ -4489,7 +4489,12 @@ impl Render for StoreWindow {
             } else {
                 self.list(window, cx)
             };
-            self.settling(kind, loading, div().children(list), window)
+            let content = div().when(self.page == Page::MadeByYou, |column| {
+                column.children(crate::builtins::window_slot(
+                    self.slot_owner.as_ref(), "store.madeByYou", &t, window, cx,
+                ))
+            }).children(list);
+            self.settling(kind, loading, content, window)
         };
         let (x, opacity) = self.transitions.page();
         let content = content
