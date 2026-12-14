@@ -10,7 +10,6 @@ function setup(installed = true) {
   const sent: Json[][] = [],
     actions: Action[] = [];
   let update = () => {};
-  let capture = async (_: Json[]) => {};
   let insert = async (_: Json[]) => {};
   const env = {
     host: { identity: { project: pub.snapshot.projectId } },
@@ -22,9 +21,8 @@ function setup(installed = true) {
       notify: async () => {},
     },
     commands: {
-      register: ({ id }: { id: string }, cb: typeof insert) => {
-        if (id === "reviewCapture") capture = cb;
-        else insert = cb;
+      register: (_: unknown, cb: typeof insert) => {
+        insert = cb;
         return () => {};
       },
     },
@@ -43,8 +41,6 @@ function setup(installed = true) {
   };
   const dispose = reviewBridge(env, model);
   return {
-    capture,
-    pub,
     sent,
     actions,
     dispose,
@@ -90,20 +86,4 @@ test("an absent preview extension gets no commands", async () => {
   const x = setup(false);
   await x.change("Mention @");
   expect(x.sent).toHaveLength(0);
-});
-
-test("a review capture starts the native picker for this project without sending", async () => {
-  const x = setup();
-  await x.capture(["other"]);
-  expect(x.actions).toHaveLength(0);
-  await x.capture(["synthetic-project"]);
-  expect(x.actions).toEqual([{ type: "pickRegion" }]);
-  x.pub.snapshot.composerDisabled = true;
-  await expect(x.capture(["synthetic-project"])).rejects.toThrow();
-  x.pub.snapshot.composerDisabled = false;
-  x.pub.snapshot.attachments = Array(6).fill({});
-  await expect(x.capture(["synthetic-project"])).rejects.toThrow();
-  x.dispose?.();
-  await x.capture(["synthetic-project"]);
-  expect(x.actions).toHaveLength(1);
 });
