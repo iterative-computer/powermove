@@ -19,6 +19,8 @@ import { TextField, token as t } from "powermove/components";
 import type { BuiltinEnv } from "powermove/builtin";
 import {
   initialNotes,
+  checkAttachments,
+  attachmentLimit,
   matches,
   mentionQuery,
   prompt,
@@ -205,13 +207,14 @@ function Review({ env, p, initial, storageKey }: Props) {
   const [active, select] = useState(initial[0]?.id),
     [editor, compose] = useState<{
       frame: number;
-      layer?: string;
-      reply?: string;
+      reply: string;
     }>(),
     [body, write] = useState("");
   const [refs, tag] = useState<Reference[]>([]),
     [draft, type] = useState(""),
-    [open, pick] = useState(false);
+    [files, attach] = useState<{ path: string; size: number; name: string }[]>(
+      [],
+    );
   const [agentQuery, forAgent] = useState<string>();
   useEffect(
     () =>
@@ -285,46 +288,87 @@ function Review({ env, p, initial, storageKey }: Props) {
       return false;
     }
   };
-  async function add() {
-    const raw = body.trim();
-    if (!editor || !raw) return;
-    const id = editor.reply ?? "local-" + Date.now();
-    const next = editor.reply
-      ? notes.map((n) =>
-          n.id === id ? { ...n, replies: [...(n.replies ?? []), raw] } : n,
-        )
-      : [
-          {
-            id,
-            frame: editor.frame,
-            ...(editor.layer ? { layer: editor.layer } : {}),
-            source: "In app" as const,
-            author: "You",
-            text: raw,
-          },
-          ...notes,
-        ];
+  async function reply() {
+    if (!editor?.reply || !body.trim()) return;
+    const id = editor.reply;
+    const next = notes.map((n) =>
+      n.id === id ? { ...n, replies: [...(n.replies ?? []), body.trim()] } : n,
+    );
     if (await save(next)) {
       select(id);
       compose(undefined);
-      showResolved(false);
       write("");
-      searchFor("");
     }
   }
-  async function begin() {
-    try {
-      const project = (await env.host.query("project")).value as Project;
-      const selection = (await env.host.query("selection")).value as {
-        primary?: string;
-      };
-      const layer = project.layers.find((l) => l.id === selection?.primary)?.id;
-      compose({ frame: Math.round(project.time * fps), layer });
-      write("");
-      warn("");
-    } catch {
-      warn("Could not read the current frame.");
+  async function pickFiles() {
+    if (!env.dialogs || !env.fs) throw Error("File picker unavailable.");
+    const paths = await env.dialogs.openFiles({
+      title: "Attach files",
+      multiple: true,
+      showHidden: false,
+    });
+    if (!paths?.length) return;
+    const next = [...files];
+    for (const path of paths) {
+      if (next.some((f) => f.path === path)) continue;
+      const stat = await env.fs.stat(path);
+      if (!stat?.isFile) throw Error("Choose a file.");
+      next.push({ path, size: stat.size, name: stat.name });
     }
+    checkAttachments(next);
+    attach(next);
+  }
+  async function postComment(message: string) {
+    if (choosing || (!message.trim() && !refs.length && !files.length)) return;
+    const project = (await env.host.query("project")).value as Project;
+    if (
+      project.project !== p.project ||
+      project.composition.id !== p.composition.id
+    )
+      throw Error("Reopen the original composition.");
+    const selection = (await env.host.query("selection")).value as {
+      primary?: string;
+    };
+    const layer =
+      refs.find((r) => r.kind === "layer")?.id ??
+      project.layers.find((l) => l.id === selection?.primary)?.id;
+    const tags = refs.map((r) => {
+      const label = referenceLabel(r, p, notes);
+      if (!label) throw Error("Remove unavailable tags to post this comment.");
+      return "@" + label;
+    });
+    const note: Note = {
+      id: "local-" + Date.now(),
+      frame: Math.round(project.time * fps),
+      ...(layer ? { layer } : {}),
+      author: "You",
+      source: "In app",
+      text:
+        [...tags, message.trim()].filter(Boolean).join(" ") ||
+        "See attached files.",
+    };
+    if (shared) {
+      const uploads = [];
+      for (const file of files) {
+        if (!env.fs) throw Error("File unavailable.");
+        const data = await env.fs.readBytes(file.path, {
+          maxBytes: attachmentLimit,
+        });
+        uploads.push({ name: file.name, data });
+      }
+      await send({ type: "comment", note }, uploads);
+    } else {
+      // Private comments only reference the selected local files.
+      if (files.length)
+        note.files = files.map((f) => ({ id: f.path, name: f.name }));
+      if (!(await save([note, ...notes]))) return;
+    }
+    select(note.id);
+    showResolved(false);
+    searchFor("");
+    type("");
+    tag([]);
+    attach([]);
   }
   async function jump(n: Note) {
     select(n.id);
@@ -340,8 +384,11 @@ function Review({ env, p, initial, storageKey }: Props) {
     }
   }
   const query = agentQuery ?? mentionQuery(draft);
-  const choosing = open || query !== undefined;
-  const canTransfer = !choosing && (refs.length > 0 || draft.trim().length > 0);
+  const choosing = query !== undefined;
+  const canPost =
+    !pending &&
+    !choosing &&
+    (files.length > 0 || refs.length > 0 || draft.trim().length > 0);
   const results: Reference[] = [
     ...p.layers.map((l) => ({ kind: "layer" as const, id: l.id })),
     ...notes.map((n) => ({ kind: "comment" as const, id: n.id })),
@@ -373,7 +420,7 @@ function Review({ env, p, initial, storageKey }: Props) {
         : [...refs, r],
     );
     if (query !== undefined) type(draft.slice(0, -query.length - 1));
-    pick(false);
+
     warn("");
   }
   async function capture() {
@@ -388,10 +435,9 @@ function Review({ env, p, initial, storageKey }: Props) {
       warn("Couldn’t capture. Check Agent and its attachment limit.");
     }
   }
-  async function transfer(message = draft) {
-    if (choosing) return;
+  async function transfer(ref: Reference) {
     try {
-      const value = prompt(message, refs, p, notes);
+      const value = prompt("", [ref], p, notes);
       if (!value) return;
       if (!env.workspace) throw Error("Agent unavailable");
       warn("");
@@ -1355,13 +1401,6 @@ function Review({ env, p, initial, storageKey }: Props) {
             }}
           />
         </button>
-        <Button
-          id="new"
-          label="+ New"
-          kind="subtle"
-          click={begin}
-          disabled={!!editor}
-        />
       </div>
       {editor && (
         <div
@@ -1378,21 +1417,15 @@ function Review({ env, p, initial, storageKey }: Props) {
         >
           <div style={row}>
             <text style={{ ...meta, ...fill, color: accent }}>
-              {[
-                editor.reply
-                  ? "Reply to " +
-                    notes.find((n) => n.id === editor.reply)?.author
-                  : "New comment",
-                timecode(editor.frame, fps),
-                p.layers.find((l) => l.id === editor.layer)?.name,
-              ]
-                .filter(Boolean)
-                .join("   ·   ")}
+              {"Reply to " +
+                notes.find((n) => n.id === editor.reply)?.author +
+                "  ·  " +
+                timecode(editor.frame, fps)}
             </text>
           </div>
           <Field
             id="body"
-            placeholder={editor.reply ? "Write a reply…" : "Leave a comment…"}
+            placeholder="Write a reply…"
             value={body}
             update={write}
             lines
@@ -1405,8 +1438,8 @@ function Review({ env, p, initial, storageKey }: Props) {
             />
             <Button
               id="post"
-              label={editor.reply ? "Reply" : "Post comment"}
-              click={add}
+              label="Reply"
+              click={reply}
               kind="primary"
               disabled={!body.trim()}
             />
@@ -1425,7 +1458,6 @@ function Review({ env, p, initial, storageKey }: Props) {
         )}
         {filtered.map((n) => {
           const ref: Reference = { kind: "comment", id: n.id },
-            tagged = refs.some((r) => matches(ref, r)),
             selected = active === n.id;
           return (
             <div key={n.id} style={{ ...column, flexShrink: 0 }}>
@@ -1494,6 +1526,41 @@ function Review({ env, p, initial, storageKey }: Props) {
                       () => web("/image/" + encodeURIComponent(n.image!)),
                       "accent",
                     )}
+                  {n.files?.map((file, i) => (
+                    <button
+                      key={file.id}
+                      id={"file-" + n.id + "-" + i}
+                      label={file.name}
+                      metadata={{ userGestureOnly: true }}
+                      onClick={() =>
+                        shared
+                          ? web("/file/" + encodeURIComponent(file.id))
+                          : void env.shell?.revealInFinder(file.id)
+                      }
+                      style={{ ...row, gap: 5 }}
+                    >
+                      <div
+                        metadata={{ symbol: "paperclip" }}
+                        style={{
+                          width: 14,
+                          height: 14,
+                          symbolSize: 12,
+                          color: accent,
+                        }}
+                      />
+                      <text
+                        style={{
+                          ...meta,
+                          ...fill,
+                          whiteSpace: "nowrap",
+                          textOverflow: "ellipsis",
+                          color: accent,
+                        }}
+                      >
+                        {file.name}
+                      </text>
+                    </button>
+                  ))}
                   {n.replies?.map((reply, i) => (
                     <text key={i} style={{ ...meta, paddingTop: 3 }}>
                       You · {reply}
@@ -1526,11 +1593,11 @@ function Review({ env, p, initial, storageKey }: Props) {
                     />
                     <Button
                       id={"tag-" + n.id}
-                      label={tagged ? "✓ In prompt" : "@ Add to prompt"}
+                      label="@ Add to prompt"
                       kind="accent"
                       click={() => {
                         select(n.id);
-                        toggle(ref);
+                        void transfer(ref);
                       }}
                     />
                   </div>
@@ -1621,6 +1688,52 @@ function Review({ env, p, initial, storageKey }: Props) {
                 borderRadius: t("metrics.composer_radius"),
               }}
             >
+              {files.map((f, i) => (
+                <div
+                  key={f.path}
+                  style={{
+                    ...row,
+                    gap: 6,
+                    paddingLeft: 10,
+                    paddingRight: 8,
+                    paddingTop: 4,
+                  }}
+                >
+                  <div
+                    metadata={{ symbol: "paperclip" }}
+                    style={{
+                      width: 14,
+                      height: 14,
+                      symbolSize: 12,
+                      color: meta.color,
+                    }}
+                  />
+                  <text
+                    style={{
+                      ...meta,
+                      ...fill,
+                      whiteSpace: "nowrap",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {f.name}
+                  </text>
+                  <button
+                    id={"remove-file-" + i}
+                    label={"Remove " + f.name}
+                    disabled={pending}
+                    onClick={() =>
+                      attach(files.filter((a) => a.path !== f.path))
+                    }
+                    metadata={{ symbol: "xmark.circle.fill" }}
+                    style={{
+                      ...composerHit,
+                      symbolSize: 13,
+                      color: meta.color,
+                    }}
+                  />
+                </div>
+              ))}
               {!!refs.length && (
                 <div
                   style={{
@@ -1651,10 +1764,11 @@ function Review({ env, p, initial, storageKey }: Props) {
               )}
               <PromptField
                 id="draft"
-                label="Ask your agent…"
+                disabled={pending}
+                label="leave a comment"
                 multiline
                 metadata={{
-                  placeholder: "Ask your agent…",
+                  placeholder: "leave a comment",
                   submitOnReturn: true,
                 }}
                 value={draft}
@@ -1668,10 +1782,12 @@ function Review({ env, p, initial, storageKey }: Props) {
                     !e.shiftKey &&
                     !e.composing &&
                     !e.repeat &&
-                    canTransfer
+                    canPost
                   )
-                    void transfer(
-                      typeof e.value === "string" ? e.value : draft,
+                    void perform(() =>
+                      postComment(
+                        typeof e.value === "string" ? e.value : draft,
+                      ),
                     );
                 }}
                 style={{
@@ -1693,26 +1809,23 @@ function Review({ env, p, initial, storageKey }: Props) {
                 }}
               >
                 <button
-                  id="mention"
+                  id="attach"
                   role="button"
                   tabIndex={0}
-                  label={choosing ? "Close" : "Add a layer or comment"}
-                  title={choosing ? "Close" : "Add a layer or comment"}
-                  open={choosing}
-                  aria-expanded={choosing}
-                  metadata={{ symbol: "composer.add" }}
+                  label="Attach files"
+                  title="Attach files"
+                  disabled={pending}
+                  metadata={{ symbol: "composer.add", userGestureOnly: true }}
                   style={{
                     ...composerHit,
-                    ...(choosing
-                      ? { background: t("colors.selected_fill") }
-                      : {}),
                     color: t("colors.secondary"),
                     symbolSize: t("metrics.composer_add_symbol"),
                   }}
-                  onClick={() => {
-                    if (query !== undefined)
-                      type(draft.slice(0, -query.length - 1));
-                    pick(!choosing);
+                  preventDefault={{ keydown: ["Enter", " "] }}
+                  onClick={() => void perform(pickFiles)}
+                  onKeyDown={(e) => {
+                    if (!e.repeat && (e.key === "Enter" || e.key === " "))
+                      void perform(pickFiles);
                   }}
                 />
                 <button
@@ -1745,13 +1858,13 @@ function Review({ env, p, initial, storageKey }: Props) {
                 />
                 <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
                 <button
-                  id="transfer"
+                  id="post-comment"
                   role="button"
                   tabIndex={0}
-                  label="Open in Agent"
-                  title="Open in Agent"
-                  disabled={!canTransfer}
-                  onClick={() => void transfer()}
+                  label="Post comment"
+                  title="Post comment"
+                  disabled={!canPost}
+                  onClick={() => void perform(() => postComment(draft))}
                   style={composerHit}
                 >
                   <div
@@ -1763,11 +1876,9 @@ function Review({ env, p, initial, storageKey }: Props) {
                       height: t("metrics.hit"),
                       borderRadius: t("metrics.inner_radius"),
                       background: t(
-                        canTransfer
-                          ? "colors.text"
-                          : "colors.composer_send_idle",
+                        canPost ? "colors.text" : "colors.composer_send_idle",
                       ),
-                      color: canTransfer ? composerSurface : t("colors.muted"),
+                      color: canPost ? composerSurface : t("colors.muted"),
                       symbolSize: t("metrics.composer_symbol"),
                     }}
                   />

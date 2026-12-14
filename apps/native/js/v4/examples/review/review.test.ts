@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   initialNotes,
+  attachmentLimit,
+  checkAttachments,
   mentionQuery,
   prompt,
   timecode,
@@ -47,4 +49,12 @@ test("picker trigger and subsecond time labels", () => {
   expect(mentionQuery("email@site.com")).toBeUndefined();
   expect(mentionQuery("open @Head")).toBe("Head");
   expect(timecode(1925, 30)).toBe("1:04:05");
+});
+
+test("attachment limits apply to the whole draft", () => {
+  expect(() => checkAttachments([{ size: attachmentLimit }])).not.toThrow();
+  expect(() =>
+    checkAttachments([{ size: attachmentLimit }, { size: 1 }]),
+  ).toThrow("6 MB");
+  expect(() => checkAttachments(Array(7).fill({ size: 1 }))).toThrow("6 files");
 });

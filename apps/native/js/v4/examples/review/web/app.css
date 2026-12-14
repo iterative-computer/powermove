@@ -565,3 +565,12 @@ hr {
     border-radius: 8px;
   }
 }
+.attachment {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-block: 4px;
+  color: var(--orange);
+}

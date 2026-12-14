@@ -13,6 +13,7 @@ export type Note = {
   frame: number;
   layer?: string;
   image?: string;
+  files?: { id: string; name: string }[];
   resolved?: boolean;
   replies?: string[];
 };
@@ -90,4 +91,14 @@ export function prompt(
     );
   });
   return [text.trim(), ...context].filter(Boolean).join("\n");
+}
+
+export const attachmentLimit = 6 * 1024 * 1024;
+export type FileUpload = { name: string; data: string };
+export function checkAttachments(items: { size: number }[]) {
+  if (
+    items.length > 6 ||
+    items.reduce((n, file) => n + file.size, 0) > attachmentLimit
+  )
+    throw Error("Choose up to 6 files, 6 MB total.");
 }

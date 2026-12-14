@@ -61,7 +61,33 @@ try {
     await page.mouse.click(200, 200);
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("#capture").count(), 0);
-    await click("plus");
+    assert.equal(
+      await page.locator("#draft").getAttribute("placeholder"),
+      "leave a comment",
+    );
+    await fill("draft", "Keep the beat");
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      click("plus"),
+    ]);
+    await chooser.setFiles(
+      ["beat.txt", "remove.txt"].map((name) => ({
+        name,
+        mimeType: "text/plain",
+        buffer: Buffer.from(name),
+      })),
+    );
+    await click("remove-file:1");
+    assert.equal(await page.locator("#draft").inputValue(), "Keep the beat");
+    await click("post");
+    const link = page.locator("article a.attachment").first();
+    assert.equal(await link.innerText(), "beat.txt");
+    const download = await page.request.get(
+      origin + (await link.getAttribute("href")),
+    );
+    assert.equal(await download.text(), "beat.txt");
+    assert.match(download.headers()["content-disposition"], /^attachment/);
+    await fill("draft", "@He");
     await click("tag:Headline");
     await fill("draft", "move this higher");
     await click("assist");

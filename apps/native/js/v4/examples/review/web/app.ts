@@ -10,7 +10,7 @@ import {
   type Page,
   type Role,
 } from "../aero";
-import { timecode } from "../review";
+import { timecode, checkAttachments, type FileUpload } from "../review";
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) =>
   document.querySelector<T>(sel)!;
 const app = $("#app");
@@ -33,7 +33,7 @@ let state: Demo,
   draft = "",
   reply = "",
   filter = false,
-  picking = false,
+  files: File[] = [],
   busy = false;
 let tags: string[] = [],
   image = "",
@@ -154,10 +154,11 @@ async function post(path: string, data: unknown) {
   }
   return result;
 }
-async function send(action: Action) {
+async function send(action: Action, uploads?: FileUpload[]) {
   state = await post("/state", {
     revision: state.revision,
     action: { ...action, fromWeb: true },
+    files: uploads,
   });
 }
 function film(c: Cut) {
@@ -211,8 +212,7 @@ function setFrame(n: number) {
     slider.value = String(n);
     $("#clock").textContent = time(n);
   }
-  const area = $<HTMLTextAreaElement>("#draft");
-  if (area) area.placeholder = "Comment at " + time(n) + "…";
+
   const scene = $(".viewer .film");
   if (scene) scene.style.backgroundSize = 100 + n / 45 + "% auto";
 }
@@ -279,6 +279,16 @@ function notes() {
               encodeURIComponent(n.image) +
               '"></a>'
             : "") +
+          (n.files ?? [])
+            .map(
+              (f) =>
+                '<a class="attachment" download href="/file/' +
+                encodeURIComponent(f.id) +
+                '">' +
+                esc(f.name) +
+                "</a>",
+            )
+            .join("") +
           (n.replies ?? []).map((r) => sub(r)).join("") +
           (readOnly
             ? ""
@@ -314,7 +324,7 @@ function items() {
 }
 function picker() {
   const q = draft.match(/(?:^|\s)@([^\s@]*)$/)?.[1];
-  if (!picking && q === undefined) return "";
+  if (q === undefined) return "";
   return (
     '<div class="picker">' +
     (items()
@@ -326,6 +336,23 @@ function picker() {
       .map((i) => btn(i.label, "tag:" + i.id))
       .join("") || sub("No matches")) +
     "</div>"
+  );
+}
+async function uploads() {
+  return Promise.all(
+    files.map(
+      (file) =>
+        new Promise<FileUpload>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () =>
+            resolve({
+              name: file.name,
+              data: String(reader.result).split(",")[1],
+            });
+          reader.onerror = () => reject(Error("Couldn’t read " + file.name));
+          reader.readAsDataURL(file);
+        }),
+    ),
   );
 }
 function composer() {
@@ -361,13 +388,16 @@ function composer() {
         ),
       )
       .join("") +
-    '<textarea id="draft" aria-label="Comment" rows="1" placeholder="Comment at ' +
-    time(frame) +
-    '…">' +
+    files
+      .map((f, i) => btn(f.name + " ×", "remove-file:" + i, "chip attachment"))
+      .join("") +
+    '<textarea id="draft" aria-label="Comment" rows="1" placeholder="' +
+    (reply ? "Write a reply…" : "leave a comment") +
+    '">' +
     esc(draft) +
     "</textarea>" +
     row(
-      icon("plus", "Add a layer or comment", "plus") +
+      (!reply ? icon("plus", "Attach files", "plus") : "") +
         (!reply ? icon("capture", "Capture Window", "capture") : "") +
         '<div class="grow"></div>' +
         icon("send", reply ? "Post reply" : "Post comment", "post", "send"),
@@ -889,12 +919,30 @@ async function action(command: string) {
     case "expand":
       expanded = expanded === key ? "" : key;
       break;
-    case "plus":
-      picking = !picking;
-      if (!picking) draft = draft.replace(/@[^\s@]*$/, "");
+    case "plus": {
+      const picker = document.createElement("input");
+      picker.type = "file";
+      picker.multiple = true;
+      picker.onchange = () => {
+        try {
+          const next = [...files, ...Array.from(picker.files ?? [])];
+          checkAttachments(next);
+          files = next;
+          render();
+          $("#draft")?.focus();
+        } catch (e) {
+          toast((e as Error).message);
+        }
+      };
+      picker.click();
+      return;
+    }
+    case "remove-file":
+      files.splice(Number(key), 1);
       break;
     case "reply":
-      if (image) throw Error("Post or remove your capture first.");
+      if (image || files.length)
+        throw Error("Post or remove the attachments first.");
       reply = key;
       break;
     case "filter":
@@ -905,7 +953,7 @@ async function action(command: string) {
         ? tags.filter((t) => t !== key)
         : [...tags, key];
       draft = draft.replace(/@[^\s@]*$/, "");
-      picking = false;
+
       break;
     case "discard":
       image = "";
@@ -930,29 +978,35 @@ async function action(command: string) {
       ]
         .filter(Boolean)
         .join(" ");
-      if (!text && !image) throw Error("Add a comment or a capture.");
+      if (!text && !image && !files.length)
+        throw Error("Add a comment or an attachment.");
       if (reply) await send({ type: "reply", id: reply, text });
       else {
         const attachment = image
           ? (await post("/image", { image })).id
           : undefined;
-        await send({
-          type: "comment",
-          note: {
-            id: crypto.randomUUID(),
-            text: text || "See marked frame.",
-            image: attachment,
-            frame,
-            source: "Web review",
-            author: "You",
+        await send(
+          {
+            type: "comment",
+            note: {
+              id: crypto.randomUUID(),
+              text:
+                text || (image ? "See marked frame." : "See attached files."),
+              image: attachment,
+              frame,
+              source: "Web review",
+              author: "You",
+            },
           },
-        });
+          await uploads(),
+        );
+        files = [];
       }
       reply = "";
       draft = "";
       image = "";
       tags = [];
-      picking = false;
+
       filter = false;
       break;
     }

@@ -1,5 +1,6 @@
 // A single-project, local preview. Never accepts a filesystem path, shell
 // command or Powermove operation from the browser.
+import { checkAttachments, type FileUpload } from "../review";
 import { mirrorProject } from "./project";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -85,6 +86,23 @@ Bun.serve({
         return asset(join(import.meta.dir, "app.css"), "text/css");
       if (path === "/film.jpg")
         return asset(join(profile, "Atmosphere.jpg"), "image/jpeg");
+      if (/^\/file\/[0-9a-f-]{36}$/.test(path)) {
+        const id = path.slice(6);
+        const info = state.notes
+          .flatMap((n) => n.files ?? [])
+          .find((f) => f.id === id);
+        if (!info) return new Response(null, { status: 404 });
+        return new Response(Bun.file(join(root, id + ".bin")), {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Content-Disposition":
+              "attachment; filename*=UTF-8''" +
+              encodeURIComponent(info.name).replace(/'/g, "%27"),
+          },
+        });
+      }
       if (/^\/image\/[a-f0-9-]{36}$/.test(path))
         return asset(join(root, path.slice(7) + ".png"), "image/png");
       if (
@@ -117,9 +135,10 @@ Bun.serve({
           return answer({ id });
         }
         if (path === "/state") {
-          const { revision, action } = (await req.json()) as {
+          const { revision, action, files } = (await req.json()) as {
             revision: number;
             action: Action;
+            files?: FileUpload[];
           };
           if (revision !== state.revision)
             return answer(
@@ -130,6 +149,38 @@ Bun.serve({
               409,
             );
           const next = update(state, action);
+          if (action.type === "comment" && files?.length) {
+            if (!Array.isArray(files) || files.length > 6)
+              throw Error("Invalid attachments.");
+            const parts = files.map(({ name, data }) => {
+              if (
+                typeof name !== "string" ||
+                !name.trim() ||
+                name.length > 255 ||
+                /[\x00-\x1f/\\]/.test(name) ||
+                typeof data !== "string" ||
+                !/^([A-Za-z0-9+/]*={0,2})$/.test(data)
+              )
+                throw Error("Invalid attachment.");
+              const bytes = Buffer.from(data, "base64");
+              if (bytes.toString("base64") !== data)
+                throw Error("Invalid attachment.");
+              return {
+                id: crypto.randomUUID(),
+                name,
+                bytes,
+                size: bytes.length,
+              };
+            });
+            checkAttachments(parts);
+            next.notes[0].files = parts.map(({ id, name, bytes }) => {
+              writeFileSync(join(root, id + ".bin"), bytes, {
+                mode: 0o600,
+                flag: "wx",
+              });
+              return { id, name };
+            });
+          }
           persist(next);
           if (action.type === "projectSync") syncProject();
           return answer(state);

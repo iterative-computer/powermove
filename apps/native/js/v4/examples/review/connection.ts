@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "preact/hooks";
 import type { BuiltinEnv } from "powermove/builtin";
+import type { FileUpload } from "./review";
 import { baseURL, type Demo, type Action, type Cut } from "./aero";
 
 export function useDemo(env: BuiltinEnv, active: boolean) {
@@ -40,14 +41,14 @@ export function useDemo(env: BuiltinEnv, active: boolean) {
       clearTimeout(timer);
     };
   }, [active, env]);
-  async function send(action: Action) {
+  async function send(action: Action, files?: FileUpload[]) {
     if (!env.net || !current.current || !online)
       throw Error("Open the local Aero demo to reconnect.");
     const res = await env.net.fetch(baseURL + "/state", {
       method: "POST",
       timeoutMs: 3000,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ revision: demo?.revision, action }),
+      body: JSON.stringify({ revision: demo?.revision, action, files }),
     });
     const data = JSON.parse(res.text);
     if (!res.ok) throw Error(data.error || "Save failed.");
