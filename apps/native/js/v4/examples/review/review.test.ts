@@ -1,0 +1,50 @@
+import { expect, test } from "bun:test";
+import {
+  initialNotes,
+  mentionQuery,
+  prompt,
+  timecode,
+  type Project,
+} from "./review";
+const sample: Project = {
+  project: "Pbgbvovy",
+  time: 4,
+  composition: { id: "Camhnuvy", name: "Main", fps: 30, duration: 15 },
+  layers: [{ id: "headline", name: "Headline", type: "text" }],
+};
+test("sample threads remain confined to Launch Film / Main", () => {
+  expect(initialNotes(sample)).toHaveLength(3);
+  expect(initialNotes({ ...sample, project: "another" })).toEqual([]);
+  expect(
+    initialNotes({
+      ...sample,
+      composition: { ...sample.composition, id: "sky-title" },
+    }),
+  ).toEqual([]);
+});
+test("references resolve to stable layer IDs and time-coded feedback", () => {
+  const notes = initialNotes(sample);
+  const text = prompt(
+    "Move it",
+    [
+      { kind: "layer", id: "headline" },
+      { kind: "comment", id: "title" },
+    ],
+    sample,
+    notes,
+  );
+  expect(text).toContain("Layer @Headline (ID headline)");
+  expect(text).toContain(
+    "Review comment @Rui · 0:09 (frame 270, layer ID headline)",
+  );
+  expect(text).toContain(notes[1]!.text);
+  expect(() =>
+    prompt("", [{ kind: "layer", id: "missing" }], sample, notes),
+  ).toThrow("unavailable");
+});
+test("picker trigger and subsecond time labels", () => {
+  expect(mentionQuery("open @")).toBe("");
+  expect(mentionQuery("email@site.com")).toBeUndefined();
+  expect(mentionQuery("open @Head")).toBe("Head");
+  expect(timecode(1925, 30)).toBe("1:04:05");
+});

@@ -1,3 +1,4 @@
+import { reviewBridge } from "./review";
 import { AgentPanel, HostAgentModel } from "./index";
 import type { Menu } from "./view";
 import type { BuiltinEnv, Mounted } from "../../src/builtin";
@@ -33,8 +34,10 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     (p) => agentPublish?.(p),
     ["agent"],
   );
+  const stopReview = reviewBridge(env, model);
   const dispose = mounted.dispose.bind(mounted);
   mounted.dispose = async () => {
+    stopReview?.();
     await stop();
     await dispose();
   };

@@ -1,0 +1,7 @@
+{
+  "id": "aero-review",
+  "name": "Comments",
+  "version": "0.1.0",
+  "apiVersion": 4,
+  "entry": "index.tsx"
+}
