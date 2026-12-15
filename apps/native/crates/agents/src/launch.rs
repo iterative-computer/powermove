@@ -531,7 +531,7 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     let (request_run, provider) = (request.run.clone(), request.provider);
     let handle = match request.provider {
         Provider::Claude => claude(environment, request, authority, &token, &loaded),
-        Provider::Opencode => opencode(environment, request, authority, &token),
+        Provider::Opencode => opencode(environment, request, authority, &token, &loaded),
         Provider::Chatgpt if request.access == Access::Editor => {
             codex_app(environment, request, &token, &loaded)
         }
@@ -610,6 +610,7 @@ fn opencode(
     request: Request,
     authority: Authority,
     token: &str,
+    user_mcp: &crate::user_mcp::Loaded,
 ) -> Result<Handle, String> {
     let executable = env.opencode_binary().ok_or_else(|| {
         "Install OpenCode and sign in with `opencode auth login` to chat with it here.".to_owned()
@@ -620,6 +621,15 @@ fn opencode(
         run_instructions(&request),
         request.prompt
     );
+    crate::skills::materialize_opencode(&env.profile, &request.workspace)
+        .map_err(|e| format!("OpenCode skills could not be prepared: {e}"))?;
+    let mut mcp_servers = vec![json!({
+        "name": "powermove",
+        "command": command,
+        "args": args,
+        "env": []
+    })];
+    mcp_servers.extend(user_mcp.opencode_servers(&env.vars));
     let options = opencode::Options {
         run: request.run.clone(),
         cwd: request.workspace.to_string_lossy().into_owned(),
@@ -627,12 +637,7 @@ fn opencode(
         model: request.model.clone(),
         effort: request.effort.clone(),
         images: request.images.clone(),
-        mcp_servers: vec![json!({
-            "name": "powermove",
-            "command": command,
-            "args": args,
-            "env": []
-        })],
+        mcp_servers,
     };
     let mut client = opencode::Client::new(options, authority)?;
     let initial = client.start();
@@ -667,7 +672,8 @@ fn opencode_permissions(access: Access) -> Value {
         // In-app Editor runs only edit through Powermove's own tools.
         Access::Editor => json!([
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "powermove_*", "resource": "*", "effect": "allow"}
+            {"action": "powermove_*", "resource": "*", "effect": "allow"},
+            {"action": "skill", "resource": "*", "effect": "allow"}
         ]),
         // No OS sandbox exists here: keep external paths out and let the
         // person approve each shell command.

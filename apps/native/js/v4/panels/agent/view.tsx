@@ -940,10 +940,16 @@ export function chooserName(models: [string, string][], id: string, label: strin
   return context && shared ? `${base} (${context})` : base;
 }
 /** The account heading a harness's model is listed under in the chooser. */
-export function accountHeading(harness: string, model: string, n?: NativeFacts): string {
+export function accountHeading(
+  harness: string,
+  model: string,
+  n?: NativeFacts,
+  sections?: [string, string][],
+): string {
   if (harness === "chatgpt") return n?.accounts?.chatgpt ?? "ChatGPT";
   if (harness === "claude") return n?.accounts?.claude ?? "Claude";
-  if (harness === "opencode") return n?.accounts?.opencode ?? "OpenCode";
+  if (harness === "opencode")
+    return sections?.find(([id]) => id === model)?.[1] ?? n?.accounts?.opencode ?? "OpenCode";
   return model === FAKE_MODEL ? "Development" : "Powermove";
 }
 /** A chooser heading's small mark: its provider's. */
@@ -4002,7 +4008,7 @@ function Composer({
   const shownModel = harnessModel(s, n);
   // The model's reasoning effort is its own menu beside the model's; a
   // model with no effort levels lists none, and the pill has no effort part.
-  const efforts = s.catalog.efforts.filter((e) => e && e !== "default");
+  const efforts = s.catalog.efforts.filter((e) => e);
   // A level just picked from this model's own list shows in the pill at
   // once, before the kernel's next publication carries it (nothing flickers
   // back). Only a level: a picked model's levels and default come with the
@@ -4086,7 +4092,7 @@ function Composer({
     const shown = harnessModel(s, n);
     const groups = new Map<string, MenuOption[]>();
     for (const { v, label } of listed) {
-      const heading = accountHeading(harness, v, n);
+      const heading = accountHeading(harness, v, n, s.catalog.modelSections);
       const rows = groups.get(heading) ?? [];
       rows.push({
         kind: "model",
@@ -4100,7 +4106,15 @@ function Composer({
     const order = ["Powermove", "ChatGPT", "OpenAI API key", "Claude", "Anthropic API key", "OpenCode", "Development"];
     const rank = (heading: string) => order.indexOf(heading) >>> 0;
     for (const heading of [...groups.keys()].sort((a, b) => rank(a) - rank(b)))
-      options.push({ kind: "heading", label: heading, value: "", icon: headingIcon(heading) }, ...groups.get(heading)!);
+      options.push(
+        {
+          kind: "heading",
+          label: heading,
+          value: "",
+          icon: harness === "opencode" ? "provider.opencode" : headingIcon(heading),
+        },
+        ...groups.get(heading)!,
+      );
     // Out of credits: until when, extra usage and the bigger plan (Settings › Account).
     const spent = harness === "aero" ? n.aero?.outOfCredits : null;
     if (spent) {
@@ -4125,6 +4139,10 @@ function Composer({
       const category = provider === "compatible"
         ? (native.current.connectedModelName ?? providerName)
         : providerName;
+      const section = (v: string) =>
+        provider === "opencode"
+          ? (s.catalog.modelSections?.find(([id]) => id === v)?.[1] ?? category)
+          : category;
       const models = active
         ? pairs(s.catalog.models, s.settings.model)
         : (group ?? []).map(([v, label]) => ({ v, label }));
@@ -4135,7 +4153,7 @@ function Composer({
         value: active ? `model:${v}` : `other:${provider}:${v}`,
         checked: active && v === s.settings.model,
         default: defaults.has(v) || undefined,
-        category,
+        category: section(v),
         provider,
       }));
       if (!rows.length && !active)

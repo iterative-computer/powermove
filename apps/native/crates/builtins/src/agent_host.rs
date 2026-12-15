@@ -330,6 +330,7 @@ impl AgentLink {
                 .map(|(at, id)| pm_agents::account::Model {
                     efforts: pm_agents::compatible::efforts(&id),
                     label: id.clone(),
+                    group: None,
                     // The configured model (listed first) runs by default.
                     default: at == 0,
                     aliases: vec![],
@@ -369,6 +370,7 @@ impl AgentLink {
             out.push(pm_agents::account::Model {
                 id: pm_agents::inference::FAKE_MODEL.into(),
                 label: "Fake model".into(),
+                group: None,
                 default: out.is_empty(),
                 efforts: vec![],
                 aliases: vec![],
@@ -457,6 +459,7 @@ impl AgentLink {
         let mut default_efforts = vec![];
         let mut efforts = vec![String::new()];
         let mut model_efforts = vec![];
+        let mut model_sections = vec![];
         for model in listed {
             if model.default {
                 resolves.push((String::new(), model.id.clone()));
@@ -472,6 +475,9 @@ impl AgentLink {
                     efforts.push(effort.clone());
                 }
             }
+            if let Some(group) = &model.group {
+                model_sections.push((model.id.clone(), group.clone()));
+            }
             model_efforts.push((model.id.clone(), model.efforts));
             models.push((model.id, model.label));
         }
@@ -480,6 +486,7 @@ impl AgentLink {
             providers,
             efforts,
             model_efforts,
+            model_sections,
             claude: provider == Provider::Claude,
             resolves,
             default_efforts,

@@ -120,6 +120,7 @@ pub fn anthropic_models(net: &dyn Net, key: &str) -> Result<Vec<Model>, String> 
                 label: m["display_name"]
                     .as_str()
                     .map_or_else(|| crate::account::codex_model_label(id), str::to_owned),
+                group: None,
                 // Claude's own default is lower on some models (medium on
                 // Opus 5.5); agent work runs at high.
                 default_effort: efforts

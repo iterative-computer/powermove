@@ -435,6 +435,7 @@ fn restored_computer_intent_is_not_a_live_authority() {
             Catalog {
                 models: vec![("m".into(), "Model".into())],
                 efforts: vec!["high".into()],
+                model_sections: vec![],
                 model_efforts: vec![],
                 ..Default::default()
             },
@@ -455,6 +456,7 @@ fn provider_cannot_switch_during_run_and_model_uses_catalog_ids() {
         providers: vec![("claude".into(), "Claude".into())],
         models: vec![("sonnet".into(), "Sonnet".into())],
         efforts: vec!["high".into()],
+        model_sections: vec![],
         model_efforts: vec![],
         claude: true,
         resolves: vec![],
@@ -1261,6 +1263,7 @@ fn new_ui_thread_preserves_provider_model_effort_and_requires_its_own_computer_g
             providers: vec![("claude".into(), "Claude".into())],
             models: vec![("sonnet".into(), "Sonnet".into())],
             efforts: vec!["high".into()],
+            model_sections: vec![],
             model_efforts: vec![],
             claude: true,
             resolves: vec![],
@@ -1316,6 +1319,7 @@ fn switching_models_keeps_only_an_effort_the_new_model_takes() {
             ("deep".into(), "Deep".into()),
         ],
         efforts: vec!["".into(), "low".into(), "xhigh".into()],
+        model_sections: vec![],
         model_efforts: vec![
             ("fast".into(), vec!["low".into()]),
             ("deep".into(), vec!["low".into(), "xhigh".into()]),
@@ -1395,6 +1399,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
             ("sonnet".into(), "Sonnet".into()),
         ],
         efforts: vec!["".into(), "low".into(), "max".into()],
+        model_sections: vec![],
         model_efforts: vec![
             ("opus".into(), vec!["low".into(), "max".into()]),
             ("sonnet".into(), vec!["low".into()]),
@@ -1465,6 +1470,7 @@ fn effort_catalog() -> Catalog {
             ("plain".into(), "Plain".into()),
         ],
         efforts: vec!["".into(), "low".into(), "medium".into(), "xhigh".into()],
+        model_sections: vec![],
         model_efforts: vec![
             (
                 "sol".into(),

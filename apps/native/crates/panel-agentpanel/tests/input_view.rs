@@ -123,6 +123,7 @@ fn slash_choices_follow_phase_and_provider_catalog_without_new_copy() {
         models: vec![("sol".into(), "Sol 6.1".into())],
         providers: vec![("claude".into(), "Claude".into())],
         efforts: vec!["high".into()],
+        model_sections: vec![],
         model_efforts: vec![],
         claude: true,
         resolves: vec![],
@@ -322,6 +323,7 @@ fn each_model_offers_its_own_efforts() {
         ],
         providers: vec![],
         efforts: vec!["".into(), "low".into(), "xhigh".into()],
+        model_sections: vec![],
         model_efforts: vec![
             ("fast".into(), vec!["low".into()]),
             ("deep".into(), vec!["low".into(), "xhigh".into()]),

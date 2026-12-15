@@ -119,6 +119,9 @@ impl DownloadFailure {
 pub struct Model {
     pub id: String,
     pub label: String,
+    /// The heading a picker groups this model under when one provider serves
+    /// several upstream providers (OpenCode's integrations).
+    pub group: Option<String>,
     pub efforts: Vec<String>,
     /// The model the provider runs when none is chosen.
     pub default: bool,
@@ -867,6 +870,40 @@ fn acp_request(
         return Ok(message["result"].clone());
     }
 }
+fn opencode_effort_options(config: &Value) -> Vec<String> {
+    let mut efforts = Vec::new();
+    for option in config["configOptions"].as_array().into_iter().flatten() {
+        if option["id"] != "effort" && option["category"] != "thought_level" {
+            continue;
+        }
+        for entry in option["options"].as_array().into_iter().flatten() {
+            if let Some(value) = text(&entry["value"], 40)
+                && !efforts.contains(&value)
+            {
+                efforts.push(value);
+            }
+        }
+        break;
+    }
+    efforts
+}
+fn opencode_model_heading(id: &str, name: &str) -> (Option<String>, String) {
+    if let Some((provider, model)) = name.split_once(" / ") {
+        let provider = provider.trim();
+        let model = model.trim();
+        if !provider.is_empty() && !model.is_empty() {
+            return (Some(provider.to_owned()), model.to_owned());
+        }
+    }
+    if let Some((provider, model)) = id.split_once('/') {
+        let label = if name == id { model } else { name };
+        return (
+            Some(provider.to_owned()),
+            if label.is_empty() { id.to_owned() } else { label.to_owned() },
+        );
+    }
+    (None, name.to_owned())
+}
 fn opencode_models(
     binary: &PathBuf,
     vars: BTreeMap<String, String>,
@@ -900,6 +937,11 @@ fn opencode_models(
         deadline,
         cancel,
     )?;
+    let session_id = session["sessionId"]
+        .as_str()
+        .filter(|id| crate::valid_id(id, 200))
+        .map(str::to_owned)
+        .ok_or("OpenCode returned no session.")?;
     let options = session["configOptions"]
         .as_array()
         .and_then(|list| {
@@ -908,47 +950,71 @@ fn opencode_models(
         })
         .ok_or("OpenCode returned no model options.")?;
     let current = text(&options["currentValue"], 128);
-    let mut models = Vec::<Model>::new();
-    for entry in options["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    let mut entries = Vec::<(String, Option<String>, String, bool)>::new();
+    for entry in options["options"].as_array().into_iter().flatten() {
         let Some(id) = entry["value"].as_str().filter(|id| opencode_model_id(id)) else {
             continue;
         };
-        if models.iter().any(|model| model.id == id) {
+        if entries.iter().any(|(existing, ..)| existing == id) {
             continue;
         }
-        let label = text(&entry["name"], 120).unwrap_or_else(|| id.to_owned());
-        models.push(Model {
-            id: id.to_owned(),
-            label,
-            efforts: vec![],
-            default: current.as_deref() == Some(id),
-            aliases: vec![],
-            default_effort: None,
-        });
+        let name = text(&entry["name"], 120).unwrap_or_else(|| id.to_owned());
+        let (group, label) = opencode_model_heading(id, &name);
+        entries.push((id.to_owned(), group, label, current.as_deref() == Some(id)));
     }
-    if models.is_empty() {
+    if entries.is_empty() {
         return Err("OpenCode returned no usable models.".into());
     }
-    if !models.iter().any(|model| model.default) {
-        models[0].default = true;
+    if !entries.iter().any(|(_, _, _, default)| *default) {
+        entries[0].3 = true;
     }
-    if let Some(session_id) = session["sessionId"]
-        .as_str()
-        .filter(|id| crate::valid_id(id, 200))
-    {
-        let _ = acp_request(
-            &mut peer,
-            3,
-            "session/delete",
-            json!({"sessionId": session_id}),
-            Instant::now() + Duration::from_secs(2),
-            cancel,
-        );
+    let session_config = session.clone();
+    let mut models = Vec::with_capacity(entries.len());
+    let mut next_id = 3u64;
+    for (id, group, label, is_default) in entries {
+        let config = if is_default {
+            session_config.clone()
+        } else {
+            let result = acp_request(
+                &mut peer,
+                next_id,
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": "model", "value": id}),
+                deadline,
+                cancel,
+            );
+            next_id += 1;
+            match result {
+                Ok(result) => result,
+                Err(error) if cancel.load(Ordering::Acquire) || error.contains("timed out") || error.contains("exited") => {
+                    return Err(error);
+                }
+                Err(_) => Value::Null,
+            }
+        };
+        let efforts = opencode_effort_options(&config);
+        let default_effort = efforts
+            .iter()
+            .any(|effort| effort == "default")
+            .then(|| "default".to_owned());
+        models.push(Model {
+            id,
+            label,
+            group,
+            efforts,
+            default: is_default,
+            aliases: vec![],
+            default_effort,
+        });
     }
+    let _ = acp_request(
+        &mut peer,
+        next_id,
+        "session/delete",
+        json!({"sessionId": session_id}),
+        Instant::now() + Duration::from_secs(2),
+        cancel,
+    );
     Ok(models)
 }
 fn text(value: &Value, limit: usize) -> Option<String> {
@@ -1026,6 +1092,7 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             models.push(Model {
                 id: id.into(),
                 label: codex_model_label(name.as_deref().unwrap_or(id)),
+                group: None,
                 efforts: entry["supportedReasoningEfforts"]
                     .as_array()
                     .into_iter()
@@ -1326,6 +1393,7 @@ fn claude_listing<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<Model> {
         models.push(Model {
             label,
             id,
+            group: None,
             efforts,
             default: is_default,
             aliases: resolved.into_iter().collect(),
@@ -1349,6 +1417,7 @@ fn claude_listing<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<Model> {
                         format!("{family} {version}")
                     },
                 ),
+                group: None,
                 efforts,
                 default: true,
                 aliases: vec![],

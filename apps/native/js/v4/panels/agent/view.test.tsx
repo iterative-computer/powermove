@@ -2638,6 +2638,59 @@ test("with the Codex and Claude Code harnesses the chooser heads their models wi
     root.dispose();
   }
 });
+test("the OpenCode harness groups models under their connected provider and offers its Default effort", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.catalog = {
+    ...harnessCatalog(
+      [
+        ["opencode-go/fast", "Fast"],
+        ["claude-agent/opus", "Opus 5.5"],
+        ["opencode-go/max", "Max"],
+      ],
+      ["low", "high", "default"],
+    ),
+    providers: [
+      ["aero", "Aero"],
+      ["claude", "Claude Code"],
+      ["chatgpt", "Codex"],
+      ["opencode", "OpenCode"],
+    ],
+    modelSections: [
+      ["opencode-go/fast", "OpenCode Go"],
+      ["claude-agent/opus", "Claude Agent"],
+      ["opencode-go/max", "OpenCode Go"],
+    ],
+    defaultEffort: "default",
+  };
+  p.snapshot.settings.provider = "opencode";
+  p.snapshot.settings.model = "opencode-go/max";
+  p.snapshot.settings.effort = "default";
+  const asked: Parameters<Menu>[0][] = [];
+  await root.render(
+    <AgentView
+      publication={p}
+      menu={async (r) => {
+        asked.push(r);
+        return null;
+      }}
+      send={() => {}}
+    />,
+  );
+  expect(byId(root, "agent-model").props.label).toBe("Model, Max");
+  expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, Default");
+  await root.drive(byId(root, "agent-model").id, "click");
+  expect(
+    chooserRows(asked[0]!).filter(([kind]) => kind !== "harness" && kind !== "add"),
+  ).toEqual([
+    ["heading", "OpenCode Go", null, "provider.opencode", false, false],
+    ["model", "Fast", false, "provider.opencode", false, false],
+    ["model", "Max", true, "provider.opencode", false, false],
+    ["heading", "Claude Agent", null, "provider.opencode", false, false],
+    ["model", "Opus 5.5", false, "provider.opencode", false, false],
+  ]);
+  root.dispose();
+});
 test("a harness with no models offers one action and no card; one that couldn't start offers Try Again", async () => {
   for (const [connection, rows, action] of [
     ["connected", [["status", "Sign in to Claude in Settings › Providers"], ["action", "Connect a provider…"]], "providers:"],
