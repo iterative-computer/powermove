@@ -9112,7 +9112,8 @@ mod tests {
         test_window.update(|_, window, _| {
             assert_eq!(window.rendered_primitive_counts(), (0, 2, 0, 4));
             let scene = &window.rendered_frame.scene;
-            let expected_color = hsla(0.6, 0.7, 0.4, 0.8).into();
+            // The glyphs are apart, so each carries the group's opacity (P-FLAT-OPACITY).
+            let expected_color = hsla(0.6, 0.7, 0.4, 0.4).into();
 
             assert_eq!(scene.monochrome_sprites[0].color, expected_color);
             assert_eq!(scene.monochrome_sprites[1].color, expected_color);
@@ -9120,7 +9121,7 @@ mod tests {
                 scene
                     .polychrome_sprites
                     .iter()
-                    .all(|sprite| sprite.opacity == 1.0)
+                    .all(|sprite| sprite.opacity == 0.5)
             );
             assert_eq!(
                 scene.monochrome_sprites[0].bounds.origin,

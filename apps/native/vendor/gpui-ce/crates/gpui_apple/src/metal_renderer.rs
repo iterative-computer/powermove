@@ -3051,6 +3051,84 @@ mod tests {
         );
     }
 
+    /// P-FLAT-OPACITY: a group drawn in place has the pixels its target gave.
+    #[test]
+    fn an_opacity_group_drawn_in_place_matches_its_isolated_pixels() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let tile_size = size(DevicePixels(8), DevicePixels(8));
+        let key = AtlasKey::Svg(RenderSvgParams { path: "flat-opacity-test".into(), size: tile_size });
+        let coverage = (0..64u8).map(|i| i * 4).collect::<Vec<_>>();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(&key, &mut || Ok(Some((tile_size, Cow::Owned(coverage.clone())))))
+            .unwrap()
+            .unwrap();
+        let area = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let window = area(0., 0., 48., 48.);
+        let mask = ContentMask { bounds: window, ..Default::default() };
+        let quad = |bounds, background: gpui::Background| Quad {
+            bounds,
+            content_mask: mask,
+            background: background.into(),
+            corner_radii: Corners::all(ScaledPixels(3.)),
+            ..Default::default()
+        };
+        let mut draw = |isolated: bool| {
+            let marker = |is_start| gpui::FilterBoundary {
+                order: 0,
+                bounds: window,
+                content_mask: mask,
+                corner_radii: Corners::default(),
+                corner_smoothing: 0.,
+                filters: Default::default(),
+                opacity: 0.45,
+                is_start,
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(window, solid_background(hsla(0.6, 0.5, 0.3, 1.))));
+            scene.insert_primitive(marker(true));
+            scene.insert_primitive(quad(area(2., 2., 12., 12.), solid_background(hsla(0.1, 0.9, 0.6, 0.8))));
+            scene.insert_primitive(quad(
+                area(18., 2., 12., 12.),
+                linear_gradient(
+                    45.,
+                    linear_color_stop(hsla(0.8, 0.9, 0.4, 1.), 0.),
+                    linear_color_stop(hsla(0.1, 0.8, 0.6, 0.3), 1.),
+                ),
+            ));
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                padding: 0,
+                bounds: area(2., 18., 16., 16.),
+                content_mask: mask,
+                color: white().into(),
+                tile,
+                transformation: TransformationMatrix::unit(),
+            });
+            if isolated {
+                // Two clear quads, one over the other, keep the target.
+                for _ in 0..2 {
+                    scene.insert_primitive(quad(area(40., 40., 4., 4.), solid_background(hsla(0., 0., 0., 0.))));
+                }
+            }
+            scene.insert_primitive(marker(false));
+            scene.finish();
+            assert_eq!(scene.requires_offscreen_rendering(), isolated);
+            renderer.render_scene_to_image(&scene, size(DevicePixels(48), DevicePixels(48))).unwrap()
+        };
+        let (flat, isolated) = (draw(false), draw(true));
+        for (x, y, expected) in isolated.enumerate_pixels() {
+            for (a, b) in flat.get_pixel(x, y).0.iter().zip(expected.0) {
+                assert!(a.abs_diff(b) <= 2, "({x}, {y}): {:?} in place, {expected:?} isolated", flat.get_pixel(x, y));
+            }
+        }
+        assert_ne!(flat.get_pixel(8, 8), flat.get_pixel(46, 24), "the group is drawn");
+    }
+
     /// Pixel spot-check helpers for the generated-shader contract tests below.
     ///
     /// Headless Metal runs on whichever Apple GPU the host provides, and the

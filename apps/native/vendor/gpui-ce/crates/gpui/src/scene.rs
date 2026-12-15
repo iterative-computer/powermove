@@ -17,6 +17,7 @@ use std::{
     slice,
 };
 
+mod flatten;
 mod plan;
 pub use plan::*;
 mod abi;
@@ -76,6 +77,8 @@ pub struct Scene {
     surface_opacities: Vec<f32>,
     pub backdrop_filters: Vec<BackdropFilter>,
     pub filter_boundaries: Vec<FilterBoundary>,
+    /// Which of `filter_boundaries` mark a group drawn in place (P-FLAT-OPACITY).
+    flat_boundaries: Vec<bool>,
     render_plan: ScenePlan,
     is_finished: bool,
 }
@@ -98,6 +101,7 @@ impl Scene {
         self.surface_opacities.clear();
         self.backdrop_filters.clear();
         self.filter_boundaries.clear();
+        self.flat_boundaries.clear();
         self.render_plan.clear();
         self.is_finished = false;
     }
@@ -320,6 +324,7 @@ impl Scene {
         // the start (false = 0) ahead of the end (true = 1) so the pair stays well-formed.
         self.filter_boundaries
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
+        self.flatten_opacity_groups();
         let commands = std::mem::take(&mut self.render_plan.commands);
         self.render_plan = ScenePlan::build(self, commands);
         self.is_finished = true;
@@ -1685,6 +1690,139 @@ mod tests {
         assert!(!scene.requires_offscreen_rendering());
     }
 
+    fn opacity_group(scene: &mut Scene, opacity: f32, content: impl FnOnce(&mut Scene)) {
+        // As `Window::with_element_opacity` marks it: the whole window.
+        let window = Bounds::new(Point::default(), Size::new(scaled(900.0), scaled(900.0)));
+        let marker = |is_start| FilterBoundary {
+            bounds: window,
+            content_mask: ContentMask { bounds: window, ..Default::default() },
+            filters: Default::default(),
+            opacity,
+            ..boundary(is_start)
+        };
+        scene.insert_primitive(marker(true));
+        content(scene);
+        scene.insert_primitive(marker(false));
+    }
+
+    fn red(quad: Quad) -> Quad {
+        Quad {
+            background: crate::hsla(0., 1., 0.5, 0.8).into(),
+            ..quad
+        }
+    }
+
+    fn alphas(scene: &Scene) -> Vec<f32> {
+        scene.quads.iter().map(|q| q.background.colors[0].color.a).collect()
+    }
+
+    #[test]
+    fn an_opacity_group_of_separate_primitives_needs_no_target() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(red(quad()));
+        opacity_group(&mut scene, 0.5, |scene| {
+            scene.insert_primitive(red(quad()));
+            opacity_group(scene, 0.5, |scene| scene.insert_primitive(red(detached_quad())));
+        });
+        scene.insert_primitive(red(quad()));
+        scene.finish();
+        assert!(!scene.requires_offscreen_rendering());
+        assert!(
+            scene
+                .render_commands()
+                .iter()
+                .all(|command| matches!(command, RenderCommand::Batch(PrimitiveBatch::Quads { .. })))
+        );
+        assert_eq!(alphas(&scene), [0.8, 0.4, 0.2, 0.8]);
+
+        // Finished again, or replayed into the next frame, it looks the same.
+        scene.finish();
+        assert_eq!(alphas(&scene), [0.8, 0.4, 0.2, 0.8]);
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        replay.finish();
+        assert_eq!(alphas(&replay), [0.8, 0.4, 0.2, 0.8]);
+        assert!(!replay.requires_offscreen_rendering());
+    }
+
+    #[test]
+    fn an_opacity_group_at_zero_is_not_drawn() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(red(quad()));
+        opacity_group(&mut scene, 0., |scene| {
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(red(quad()));
+        });
+        scene.insert_primitive(red(quad()));
+        scene.finish();
+        assert!(!scene.requires_offscreen_rendering());
+        assert_eq!(scene.quads.len(), 2);
+        // Shown in the next frame, it is there to replay.
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        assert_eq!(replay.quads.len(), 4);
+    }
+
+    #[test]
+    fn a_group_clipped_by_its_scroller_is_drawn_in_place_only_inside_the_clip() {
+        for (clip, isolated) in [(100., 0), (50., 1)] {
+            let mut scene = Scene::default();
+            let marker = |is_start| FilterBoundary {
+                filters: Default::default(),
+                opacity: 0.5,
+                bounds: Bounds::new(Point::default(), Size::new(scaled(900.), scaled(900.))),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(Point::default(), Size::new(scaled(clip), scaled(clip))),
+                    ..Default::default()
+                },
+                ..boundary(is_start)
+            };
+            scene.insert_primitive(marker(true));
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(marker(false));
+            scene.finish();
+            assert_eq!(scene.render_plan().requirements().isolated_filter_count, isolated);
+        }
+    }
+
+    #[test]
+    fn an_opacity_group_keeps_its_target_when_fading_each_primitive_would_show() {
+        let bordered = Quad {
+            border_color: crate::hsla(0., 0., 1., 1.).into(),
+            border_widths: Edges::all(scaled(1.)),
+            ..red(quad())
+        };
+        let contents: [&dyn Fn(&mut Scene); 4] = [
+            // One over the other: the lower would show through.
+            &|scene| {
+                scene.insert_primitive(red(quad()));
+                scene.insert_primitive(red(quad()));
+            },
+            // A border is drawn over the background.
+            &|scene| scene.insert_primitive(bordered),
+            // Video takes no opacity of its own.
+            &|scene| scene.insert_primitive(surface()),
+            &|scene| scene.insert_primitive(backdrop()),
+        ];
+        for content in contents {
+            let mut scene = Scene::default();
+            opacity_group(&mut scene, 0.5, content);
+            scene.finish();
+            assert_eq!(scene.render_plan().requirements().isolated_filter_count, 1);
+            assert!(alphas(&scene).iter().all(|alpha| *alpha == 0.8));
+        }
+        // Nor does a group fade what a target inside it composites.
+        let mut scene = Scene::default();
+        opacity_group(&mut scene, 0.5, |scene| {
+            scene.insert_primitive(red(detached_quad()));
+            scene.insert_primitive(boundary(true));
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(boundary(false));
+        });
+        scene.finish();
+        assert_eq!(scene.render_plan().requirements().isolated_filter_count, 2);
+    }
+
     #[test]
     fn finish_rebuilds_the_plan_after_direct_primitive_mutation() {
         let mut scene = Scene::default();
@@ -1756,6 +1894,8 @@ mod tests {
                 scene.insert_primitive(backdrop());
             }
 
+            // Two quads, one over the other: a group of them keeps its target.
+            scene.insert_primitive(quad());
             scene.insert_primitive(quad());
 
             if group {
