@@ -23,8 +23,6 @@
         src="data:image/svg+xml;base64,@@BRAND@@"
       /><span class="spacer"></span>
       <h1>Launch Film</h1>
-      <span id="version">v14</span
-      ><span class="divider" aria-hidden="true"></span>
       <button
         class="btn wide"
         id="share"
@@ -64,7 +62,6 @@
               src="data:video/mp4;base64,@@VIDEO@@"
               aria-label="Launch Film, version 14"
             ></video>
-            <div id="reflection"></div>
             <canvas id="ink" width="1440" height="810"></canvas>
             <div id="pencilBar" hidden>
               <button id="undoPen">Undo</button
@@ -119,15 +116,23 @@
                 aria-pressed="false"
               >
                 @@pen@@</button
+              ><button type="button" id="model" aria-haspopup="menu">
+                <img alt="" src="data:image/svg+xml;base64,@@ICON@@" /><span
+                ></span
+                >@@chevron@@</button
+              ><button type="button" id="access" aria-haspopup="menu">
+                <span></span>@@chevron@@</button
               ><span id="agentTime"></span>
             </div>
+            <div id="runMenu" role="menu" hidden></div>
             <textarea
               id="draft"
               rows="1"
               aria-label="Describe a revision to your agent"
-              placeholder="Ask Powermove for a change at 0:06…"
+              placeholder="Ask for a change or leave a comment…"
               maxlength="320"
             ></textarea>
+            <button type="button" id="route" aria-live="polite" hidden></button>
             <button
               class="send"
               id="send"
@@ -144,8 +149,6 @@
         <div class="panelTitle">
           <h2>Review</h2>
           <span id="count">2</span><span class="spacer"></span
-          ><button id="addPlain" type="button" title="Comment at playhead (C)">
-            @@plus@@ Comment</button
           ><label class="filter"
             ><select id="filter" aria-label="Filter review">
               <option value="open">Open</option>
@@ -157,36 +160,10 @@
             >@@chevron@@</label
           >
         </div>
-        <form id="plainForm" hidden>
-          <div class="plainTop">
-            <strong>New comment</strong><time id="plainAt"></time
-            ><span class="spacer"></span
-            ><button id="closePlain" type="button" aria-label="Cancel comment">
-              @@x@@
-            </button>
-          </div>
-          <div class="plainRow">
-            <textarea
-              id="plainText"
-              aria-label="Add a comment at this frame"
-              rows="1"
-              maxlength="1500"
-              placeholder="Leave a comment…"
-            ></textarea
-            ><button
-              id="plainPost"
-              aria-label="Post comment"
-              title="Post comment"
-              disabled
-            >
-              @@send@@
-            </button>
-          </div>
-        </form>
         <div id="thread" aria-live="polite"></div>
         <div id="keys" aria-label="Keyboard shortcuts">
           <span><kbd>↑</kbd><kbd>↓</kbd> Browse</span
-          ><span><kbd>D</kbd> Deny</span><span><kbd>R</kbd> Resolve</span>
+          ><span class="hintComment"><kbd>C</kbd> Comment</span><span><kbd>D</kbd> Deny</span><span><kbd>R</kbd> Resolve</span>
         </div>
         <section id="session" aria-label="Revision draft" hidden>
           <div class="draftHead">
@@ -252,7 +229,12 @@
       <div class="popHead">
         <span id="popNum"></span><span class="headLine"></span>
         <h2 id="popTitle"></h2>
-        <span class="spacer"></span
+        <span class="spacer"></span>
+        <div class="clipModes" role="group" aria-label="Compare">
+          <button id="popBase" aria-pressed="false">Original</button
+          ><button id="popNew" aria-pressed="true">Revised</button>
+        </div>
+        <span class="headGap" aria-hidden="true"></span
         ><button
           id="popPrev"
           title="Previous revision"
@@ -275,10 +257,6 @@
               height="810"
               aria-label="Revision playback"
             ></canvas>
-            <div class="clipModes">
-              <button id="popBase" aria-pressed="false">Original</button
-              ><button id="popNew" aria-pressed="true">Revised</button>
-            </div>
           </div>
           <div class="popControls">
             <button id="clipPlay" title="Pause" aria-label="Pause">
@@ -303,10 +281,18 @@
           </div>
         </div>
         <div class="popRight">
-          <div id="popScroll">
-            <div id="popRequest"></div>
+          <section id="popProposal" aria-label="Proposed change">
+            <div class="eyebrow">Proposed change</div>
             <div id="popChanges"></div>
+            <div id="popButtons">
+              <button id="popDeny">@@x@@ Deny</button
+              ><button id="popResolve">@@check@@ Resolve</button
+              ><button id="popReopen" hidden>@@back@@ Reopen</button>
+            </div>
+          </section>
+          <div id="popScroll">
             <h3 id="popCount">Comments</h3>
+            <div id="popRequest"></div>
             <div id="popReplies" aria-live="polite"></div>
           </div>
           <form id="popForm">
@@ -326,11 +312,6 @@
               @@send@@
             </button>
           </form>
-          <div id="popButtons">
-            <button id="popDeny">@@x@@ Deny</button
-            ><button id="popResolve">@@check@@ Resolve</button
-            ><button id="popReopen" hidden>@@back@@ Reopen</button>
-          </div>
         </div>
       </div>
       <div id="popToast" role="status" hidden>
@@ -341,7 +322,7 @@
       <div class="row">
         <h2>Share review</h2>
         <span class="spacer"></span
-        ><button id="close" class="btn" aria-label="Close">@@x@@</button>
+        ><button id="close" class="iconBtn" aria-label="Close">@@x@@</button>
       </div>
       <p>
         Save the film, suggested revisions, decisions and comments in one review

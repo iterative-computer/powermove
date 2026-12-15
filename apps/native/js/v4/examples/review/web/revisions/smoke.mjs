@@ -73,8 +73,13 @@ try {
   await click("#popUndo");
   await click("#popDeny");
   await click("#popClose");
-  await click("#addPlain");
-  await send("#plainText", "Keep this shot <please>");
+  await page.keyboard.press("c");
+  assert(
+    await page
+      .locator("#draft")
+      .evaluate((el) => el === document.activeElement),
+  );
+  await send("#draft", "Keep this shot <please>");
   await click(".plainNote .jump");
   await send(".plainNote textarea", "Agreed");
   await page.getByText("Agreed", { exact: true }).waitFor();

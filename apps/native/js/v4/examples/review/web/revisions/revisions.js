@@ -211,13 +211,17 @@ function overview(n) {
   return { ...primary, more: Math.max(0, all.length - 1), all };
 }
 const thumbs = new WeakMap();
+// Comments and revisions share one card: who and when, what they said, an
+// optional proposed change, then replies and a decision. A revision is a
+// comment that carries a change.
 function card(n, active = false, expanded = false, unsent = "") {
-  const previews = thumbs.get(n),
+  const previews = n.plain ? null : thumbs.get(n),
     id = clean(n.id);
   const status = n.status || "open",
     number = String(n.number).padStart(2, "0");
   const replies = n.comments || [],
     name = clean(n.name);
+  const subject = n.plain ? " at " + stamp(n.frame) : " on revision " + number;
   const btn = (action, label, title, icon, atts = "") =>
     '<button type="button" data-id="' +
     id +
@@ -227,7 +231,7 @@ function card(n, active = false, expanded = false, unsent = "") {
     title +
     '" aria-label="' +
     title +
-    (n.plain ? " at " + stamp(n.frame) : " on revision " + number) +
+    subject +
     '" ' +
     atts +
     ">" +
@@ -254,31 +258,62 @@ function card(n, active = false, expanded = false, unsent = "") {
         .join("") +
       '<form class="say" data-note="' +
       id +
-      '"><textarea rows="1" maxlength="1500" placeholder="' +
-      (replies.length ? "Reply…" : "Add a comment…") +
-      '" aria-label="' +
+      '"><textarea rows="1" maxlength="1500" placeholder="Reply…" aria-label="' +
       (n.plain ? "Reply to comment" : "Comment on revision " + number) +
       '" id="reply-' +
       id +
       '">' +
       clean(unsent) +
-      '</textarea><button type="submit" title="Post comment" aria-label="Post comment" ' +
+      '</textarea><button type="submit" title="Post reply" aria-label="Post reply" ' +
       (!unsent.trim() ? "disabled" : "") +
       ">" +
       icons.send +
       "</button></form></section>"
     : "";
+  const state =
+    status === "open"
+      ? ""
+      : '<span class="state ' +
+        status +
+        '">' +
+        (status === "resolved" ? "Resolved" : "Denied") +
+        "</span>";
+  const head =
+    '<div class="itemHead"><span class="avatar">' +
+    name[0] +
+    '</span><span class="author">' +
+    name +
+    "</span><time>" +
+    stamp(n.frame) +
+    "</time>" +
+    (n.plain ? "" : '<span class="kind">Revision ' + number + "</span>") +
+    '<span class="spacer"></span>' +
+    state +
+    "</div>";
+  const talk = btn(
+    "discuss",
+    replies.length
+      ? String(replies.length) + (replies.length === 1 ? " reply" : " replies")
+      : "Reply",
+    expanded ? "Hide replies" : "Reply",
+    "comment",
+    'aria-expanded="' + expanded + '"',
+  );
   if (n.plain) {
     const act =
       status === "open"
         ? btn("resolved", "Resolve", "Resolve comment", "check")
         : btn("open", "Reopen", "Reopen comment", "back");
     return (
-      '<article class="revision plainNote" data-card="' +
+      '<article class="revision plainNote' +
+      (status === "open" ? "" : " settled") +
+      '" data-card="' +
       id +
       '" style="' +
       tone(n) +
-      '"><button type="button" class="jump" data-id="' +
+      '">' +
+      head +
+      '<button type="button" class="jump" data-id="' +
       id +
       '" aria-label="' +
       clean(
@@ -289,27 +324,10 @@ function card(n, active = false, expanded = false, unsent = "") {
           ". " +
           n.request,
       ) +
-      '"><span class="plainTitle"><span class="avatar">' +
-      name[0] +
-      "</span><strong>" +
-      name +
-      "</strong>" +
-      icons.comment +
-      '<span class="spacer"></span><time>' +
-      stamp(n.frame) +
-      '</time></span><span class="bodyText">' +
+      '"><span class="bodyText">' +
       clean(n.request) +
       '</span></button><div class="actions">' +
-      btn(
-        "discuss",
-        replies.length
-          ? String(replies.length) +
-              (replies.length === 1 ? " reply" : " replies")
-          : "Reply",
-        expanded ? "Hide replies" : "Reply",
-        "comment",
-        'aria-expanded="' + expanded + '"',
-      ) +
+      talk +
       '<span class="spacer"></span>' +
       act +
       "</div>" +
@@ -338,14 +356,6 @@ function card(n, active = false, expanded = false, unsent = "") {
       ? btn("denied", "Deny", "Deny revision", "x") +
         btn("resolved", "Resolve", "Mark resolved", "check")
       : btn("open", "Reopen", "Reopen", "back");
-  const state =
-    status === "open"
-      ? ""
-      : '<span class="state ' +
-        status +
-        '">' +
-        (status === "resolved" ? "Resolved" : "Denied") +
-        "</span>";
   const text = info.all
     .map((d) => d.title + " " + d.from + " → " + d.to)
     .join(", ");
@@ -358,10 +368,6 @@ function card(n, active = false, expanded = false, unsent = "") {
     stamp(n.frame) +
     ". " +
     text;
-  const more =
-    active || expanded
-      ? '<span class="ask">' + clean(n.request) + "</span>"
-      : "";
   return (
     '<article data-card="' +
     id +
@@ -369,50 +375,43 @@ function card(n, active = false, expanded = false, unsent = "") {
     tone(n) +
     '" class="revision' +
     (active ? " selected" : "") +
-    '"><button type="button" class="open" aria-haspopup="dialog" data-id="' +
+    (status === "open" ? "" : " settled") +
+    '">' +
+    head +
+    '<button type="button" class="open" aria-haspopup="dialog" data-id="' +
     id +
     '" title="' +
     clean(label) +
     '" aria-label="' +
-    clean("Play " + label) +
+    clean("Review " + label) +
     '" aria-pressed="' +
     active +
-    '">' +
-    '<span class="scan"><span class="art" aria-hidden="true"><img alt="" src="' +
+    '"><span class="bodyText">' +
+    clean(n.request) +
+    '</span><span class="change"><span class="art" aria-hidden="true"><img alt="" src="' +
     previews.after +
     '"><img class="prior" alt="" src="' +
     previews.before +
-    '"><span class="swapLabel">Original</span><time>' +
+    '"><span class="swapLabel">Original</span><span class="play">' +
     glyph +
-    stamp(n.frame) +
-    "</time></span>" +
-    '<span class="changeTitle">' +
+    '</span></span><span class="changeText"><span class="changeTitle">' +
     clean(info.title) +
     "</span>" +
     delta +
-    "</span></button>" +
-    '<div class="actions"><span class="avatar">' +
-    name[0] +
-    '</span><span class="author">' +
-    name +
-    "</span>" +
-    btn(
-      "discuss",
-      replies.length ? String(replies.length) : "",
-      (expanded ? "Hide comments" : "Show or add comments") +
-        " (" +
-        replies.length +
-        ")",
-      "comment",
-      'aria-expanded="' + expanded + '"',
-    ) +
-    (n.sketch ? icons.pen : "") +
-    (n.reference ? icons.photo : "") +
+    "</span></span></button>" +
+    '<div class="actions">' +
+    talk +
+    (n.sketch
+      ? '<span class="attached" title="Has a drawing">' + icons.pen + "</span>"
+      : "") +
+    (n.reference
+      ? '<span class="attached" title="Has a reference image">' +
+        icons.photo +
+        "</span>"
+      : "") +
     '<span class="spacer"></span>' +
-    state +
     decision +
     "</div>" +
-    more +
     discussion +
     "</article>"
   );

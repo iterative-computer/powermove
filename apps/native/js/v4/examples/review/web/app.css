@@ -1,3 +1,10 @@
+/* Same typeface as powermove.app. */
+@font-face {
+  font-family: Geist;
+  src: url("/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
 * {
   box-sizing: border-box;
 }
@@ -6,11 +13,15 @@ body {
   background: #110f0e;
   color: #f5f5f4;
   font:
-    14px/1.45 Inter,
+    14px/1.45 Geist,
     -apple-system,
     BlinkMacSystemFont,
-    system-ui,
     sans-serif;
+  letter-spacing: -0.005em;
+  font-kerning: normal;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   --sub: #aaa8a7;
   --line: #ffffff17;
   --field: #ffffff0d;
@@ -34,6 +45,14 @@ a {
   color: inherit;
   text-decoration: none;
 }
+strong,
+b {
+  font-weight: 500;
+}
+code {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
 button,
 a.btn,
 select {
@@ -56,7 +75,7 @@ button:disabled {
 button.primary {
   background: #ea530d;
   color: white;
-  font-weight: 600;
+  font-weight: 500;
 }
 button.primary:hover {
   background: #ff6923;
@@ -111,11 +130,11 @@ p {
 }
 h1 {
   font-size: 18px;
-  letter-spacing: -0.4px;
+  letter-spacing: -0.01em;
 }
 h2 {
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 500;
 }
 small,
 .sub {
@@ -159,8 +178,8 @@ article,
   flex-wrap: wrap;
 }
 header strong {
-  font-weight: 600;
-  letter-spacing: -0.4px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 header .logo {
   height: 24px;
@@ -215,8 +234,11 @@ main {
   transform: translate(-50%, -50%);
   left: 50%;
   color: #fff5ea;
+  font-family: Inter, -apple-system, system-ui, sans-serif;
   font-weight: 600;
+  letter-spacing: normal;
   line-height: 1;
+  -webkit-font-smoothing: auto;
 }
 .film .kicker {
   font-size: 1.18cqw;
@@ -244,7 +266,7 @@ main {
   transform: translateX(-50%);
   background: #21795d;
   font-size: 10px;
-  font-weight: bold;
+  font-weight: 500;
   border-radius: 50%;
   height: 18px;
   width: 18px;
@@ -285,7 +307,7 @@ article .avatar {
   height: 24px;
   width: 24px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 article .body {
   margin-left: 34px;
@@ -418,7 +440,7 @@ nav [role="tab"]:hover {
 nav [role="tab"][aria-selected="true"] {
   background: linear-gradient(transparent, #ff641e12);
   color: inherit;
-  font-weight: 650;
+  font-weight: 500;
 }
 nav [role="tab"][aria-selected="true"]::after {
   content: "";
@@ -646,7 +668,7 @@ hr {
 .ext-cta {
   background: #fa6310;
   color: white;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   border-radius: 7px;
   height: 28px;
@@ -801,9 +823,9 @@ hr {
 }
 .ext-fields input,
 .ext-fields output {
-  font:
-    12px ui-monospace,
-    monospace;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   border: 0;
   background: none;
   width: 5ch;
@@ -915,6 +937,7 @@ hr {
   max-width: 96%;
   line-height: 1.2;
   overflow: hidden;
+  font-family: Inter, -apple-system, system-ui, sans-serif;
   font-size: 16.5cqw;
   font-weight: 800;
   letter-spacing: -0.06em;
@@ -1004,7 +1027,7 @@ hr {
 }
 .public-review header h1 {
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1095,16 +1118,16 @@ hr {
   margin: 0;
 }
 .public-review article strong {
-  font-weight: 550;
+  font-weight: 500;
   font-size: 13px;
 }
 .public-review article .action {
   padding: 3px 7px;
   background: #ff680e16;
   border-radius: 6px;
-  font:
-    12px ui-monospace,
-    monospace;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 .public-review article:nth-child(even) .avatar {
   background: #228463;

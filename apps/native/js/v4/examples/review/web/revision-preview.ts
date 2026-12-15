@@ -9,6 +9,11 @@ export const wordmark = join(
   import.meta.dir,
   "../../../../../../../assets/brand/powermove-wordmark-dark.svg",
 );
+// The website's own copy of Geist (SIL Open Font License 1.1).
+export const geist = join(
+  import.meta.dir,
+  "../../../../../../www/static/fonts/geist-latin-variable.woff2",
+);
 const agentLogo = join(
   import.meta.dir,
   "../../../../../crates/shell/assets/brand/app-icon-dark.svg",
@@ -29,16 +34,22 @@ async function assemble() {
     "<\\/script",
   );
   const license = await Bun.file(join(inter, "LICENSE")).text();
-  const css = (await Bun.file(join(app, "style.css")).text()).replace(
-    "@@FONT@@",
-    await base64(join(inter, "files/inter-latin-wght-normal.woff2")),
-  );
+  const css = (await Bun.file(join(app, "style.css")).text())
+    .replace(
+      "@@FONT@@",
+      await base64(join(inter, "files/inter-latin-wght-normal.woff2")),
+    )
+    .replace("@@GEIST@@", await base64(geist));
   const values: Record<string, string> = {
     ...icons,
     BRAND: await base64(wordmark),
     ICON: await base64(agentLogo),
     VIDEO: await base64(join(app, "launch-film.mp4")),
-    STYLE: "/* " + license.replaceAll("*/", "* /") + " */\n" + css,
+    STYLE:
+      "/* Geist: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font), under the same license as Inter.\n" +
+      license.replaceAll("*/", "* /") +
+      " */\n" +
+      css,
     LOGIC: js,
   };
   const html = (await Bun.file(join(app, "index.html")).text())

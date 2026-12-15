@@ -14,6 +14,10 @@ import {
   renderThumbnail,
   marker,
 } from "./revisions.js";
+import { intent } from "./intent.js";
+import { filmLight } from "./light.js";
+import { runPickers } from "./run-options.js";
+import { ease, still, grow, ghost, rise, slidePanel } from "./motion.js";
 const $ = (k) => document.getElementById(k),
   film = $("film"),
   draft = $("draft"),
@@ -21,6 +25,7 @@ const $ = (k) => document.getElementById(k),
   ctx = canvas.getContext("2d"),
   logo = new Image();
 const pristine = document.documentElement.cloneNode(true);
+const light = filmLight(canvas, $("composer"));
 const notes = JSON.parse($("data").textContent).notes ?? initialNotes;
 let current = null,
   trial = null,
@@ -39,6 +44,22 @@ const title = (el, value) => {
   el.title = value;
   el.setAttribute("aria-label", value);
 };
+// One composer, two destinations: a change for Powermove or a review comment.
+// The words decide; `chosen` is the reviewer's own say for this message.
+const closeRun = runPickers({
+  menu: $("runMenu"),
+  buttons: { model: $("model"), access: $("access") },
+  icons,
+  opened() {
+    film.pause();
+    endPen(true);
+    closeMenu();
+  },
+  picked: () => draft.focus(),
+});
+let commenting = false,
+  chosen = null,
+  noteFrame = null;
 let marking = false,
   sketch = null,
   working = null,
@@ -218,11 +239,55 @@ function resetTurns() {
   minimized = false;
   problem = null;
 }
+function syncSend() {
+  const text = draft.value.trim(),
+    // Attachments and a running draft are always for the agent.
+    agentOnly = !!(marking || sketch || reference || trial || problem);
+  if (!draft.value) noteFrame = null;
+  // The comment's time follows the playhead until the first character pins it.
+  else noteFrame ??= frame;
+  commenting =
+    !agentOnly &&
+    (chosen
+      ? chosen === "comment"
+      : !!text && intent(text, [...new Set(notes.map((n) => n.name))]) === "comment");
+  // Wait for a whole word before guessing aloud.
+  $("route").hidden = agentOnly || !(chosen || /\S\s|\S{5}/.test(draft.value));
+  $("route").textContent = commenting
+    ? "Comment at " + stamp(noteFrame ?? frame)
+    : "Ask Powermove";
+  $("route").title = commenting
+    ? "Ask Powermove instead"
+    : "Leave it as a comment instead";
+  title(
+    $("send"),
+    commenting
+      ? "Post comment"
+      : (trial || problem) && !minimized
+        ? "Send message"
+        : "Preview revision",
+  );
+  draft.maxLength = commenting ? 1500 : 320;
+  $("composer").classList.toggle("commenting", commenting);
+}
+$("route").onclick = () => {
+  chosen = commenting ? "ask" : "comment";
+  resize();
+  draw();
+  draft.focus();
+};
+function startComment() {
+  chosen = "comment";
+  closeMenu();
+  resize();
+  draw();
+  draft.focus();
+}
 function syncChat() {
   const active = !!(trial || problem),
     open = active && !minimized,
     form = $("composer");
-  title($("send"), open ? "Send message" : "Preview revision");
+  syncSend();
   document.body.classList.toggle("chat", open);
   $("session").hidden = !open;
   if (open) sidebar(true);
@@ -324,17 +389,22 @@ function paintTools() {
   $("scrub").disabled = $("play").disabled = marking;
   $("extras").innerHTML =
     (sketch
-      ? '<span><button type="button" data-tool="draw">' +
+      ? '<span class="chip"><button type="button" data-tool="draw" title="Edit drawing">' +
         icons.pen +
-        " " +
+        "<span>Drawing</span><time>" +
         stamp(sketch.frame) +
-        '</button><button type="button" data-tool="erase" aria-label="Remove annotation">×</button></span>'
+        '</time></button><button type="button" class="drop" data-tool="erase" aria-label="Remove drawing">' +
+        icons.x +
+        "</button></span>"
       : "") +
     (reference
-      ? '<span><button type="button" data-tool="reference"><img alt="" src="' +
+      ? '<span class="chip"><button type="button" data-tool="reference"><img alt="" src="' +
         reference +
-        '">Reference</button><button type="button" data-tool="remove" aria-label="Remove reference">×</button></span>'
+        '"><span>Reference</span></button><button type="button" class="drop" data-tool="remove" aria-label="Remove reference">' +
+        icons.x +
+        "</button></span>"
       : "");
+  syncSend();
   const n = selected();
   $("viewInk").hidden = !n?.sketch;
   $("viewInk").textContent = showSketch ? "Hide annotation" : "Annotation";
@@ -451,6 +521,7 @@ $("referenceFile").onchange = (e) => {
   reader.readAsDataURL(file);
 };
 function closeMenu() {
+  closeRun();
   $("suggestions").hidden = true;
   $("examples").setAttribute("aria-expanded", "false");
 }
@@ -458,6 +529,7 @@ function closeMenu() {
 function draw() {
   let item = selected();
   paint(ctx, frame / 30, item && !showBase ? item.scene : base, logo);
+  light();
   const marks = marking
     ? working
     : sketch || (showSketch ? item?.sketch : null);
@@ -475,9 +547,11 @@ function draw() {
         ? "Message Powermove…"
         : showBase
           ? "Describe a change to the original…"
-          : current
-            ? "Build on this revision…"
-            : "Ask Powermove for a change at " + stamp(frame) + "…";
+          : commenting
+            ? "Comment at " + stamp(frame) + "…"
+            : current
+              ? "Build on this revision or comment…"
+              : "Ask for a change or leave a comment…";
 }
 function seek(n) {
   frame = Math.max(0, Math.min(450, n));
@@ -564,14 +638,20 @@ document.onfullscreenchange = () => {
     document.fullscreenElement ? "Exit full screen" : "Full screen",
   );
 };
+// The layout class lags behind while the panel slides; this is the truth.
+let panelOpen = !document.body.classList.contains("hiddenComments");
 function sidebar(open) {
-  document.body.classList.toggle("hiddenComments", !open);
   $("commentsBtn").setAttribute("aria-pressed", String(open));
   title($("commentsBtn"), open ? "Hide review" : "Show review");
+  if (open === panelOpen) return;
+  panelOpen = open;
+  slidePanel(document.querySelector("main"), document.querySelector("aside"), open, (shown) =>
+    document.body.classList.toggle("hiddenComments", !shown),
+  );
 }
 $("commentsBtn").onclick = () => {
   if ((trial || problem) && !minimized) leaveChat();
-  else sidebar(document.body.classList.contains("hiddenComments"));
+  else sidebar(!panelOpen);
 };
 $("hideChat").onclick = leaveChat;
 $("resume").onclick = () => {
@@ -664,8 +744,7 @@ let reviewing = null,
   clipFrame = 0,
   token = 0,
   clipPlaying = false,
-  notice = 0,
-  plainFrame = 0;
+  notice = 0;
 const reviewQueue = () => visibleNotes().filter((n) => !n.plain);
 const popCounter = (f) =>
   stamp(f) + "." + String(Math.floor(((f % 30) * 100) / 30)).padStart(2, "0");
@@ -680,42 +759,25 @@ function enterSends(e) {
     if (e.target.value.trim()) e.target.form.requestSubmit();
   }
 }
-$("plainText").onkeydown = $("popText").onkeydown = enterSends;
-$("plainText").oninput = () => fitField($("plainText"), $("plainPost"));
-$("addPlain").onclick = () => {
-  film.pause();
-  stopAt = null;
-  closeMenu();
-  sidebar(true);
-  if ($("plainForm").hidden) {
-    plainFrame = frame;
-    $("plainAt").textContent = popCounter(frame);
-    $("plainForm").hidden = false;
-  }
-  $("plainText").focus();
-};
-$("closePlain").onclick = () => {
-  $("plainForm").hidden = true;
-  $("plainText").value = "";
-  $("plainText").oninput();
-};
-$("plainForm").onsubmit = (e) => {
-  e.preventDefault();
-  const request = $("plainText").value.trim();
-  if (!request) return;
+$("popText").onkeydown = enterSends;
+function postComment() {
   const n = {
     plain: true,
     name: "You",
     id: "c" + Date.now() + "-" + copyIndex++,
-    frame: plainFrame,
-    request,
+    frame: noteFrame ?? frame,
+    request: draft.value.trim(),
     comments: [],
   };
   notes.unshift(n);
-  $("closePlain").onclick();
+  chosen = null;
+  draft.value = "";
+  resize();
+  draft.blur();
+  sidebar(true);
   switchFilter("open");
   tell("Comment added at " + popCounter(n.frame));
-};
+}
 function jumpComment(n) {
   if (marking) return;
   film.pause();
@@ -854,7 +916,8 @@ function byline(n, at = "") {
 }
 function drawDiscussion() {
   const replies = reviewing.comments || [];
-  $("popCount").innerHTML = "Comments <span>" + replies.length + "</span>";
+  // The request opens the thread, so it counts as a comment too.
+  $("popCount").innerHTML = "Comments <span>" + (replies.length + 1) + "</span>";
   $("popReplies").innerHTML = replies
     .map(
       (r) =>
@@ -881,6 +944,8 @@ $("popForm").onsubmit = (e) => {
   unsent.delete(reviewing.id);
   drawDiscussion();
   renderList();
+  const posted = $("popReplies").lastElementChild;
+  if (posted) grow(posted, { duration: 200 });
   $("popScroll").scrollTop = $("popScroll").scrollHeight;
   $("popText").focus();
 };
@@ -890,6 +955,7 @@ function openPop(n) {
   stopAt = null;
   closeMenu();
   pausePop();
+  const prior = pop.open && reviewing !== n ? reviewing : null;
   reviewing = n;
   const queue = reviewQueue(),
     i = queue.indexOf(n);
@@ -903,10 +969,11 @@ function openPop(n) {
   $("popChanges").innerHTML = info.all
     .map(
       (d) =>
-        "<div>" +
-        (info.more ? clean(d.title) + " · " : "") +
+        '<div class="delta"><span class="what">' +
+        clean(d.title) +
+        "</span><span>" +
         clean(d.from) +
-        " → <b>" +
+        '</span><span class="arrow">→</span><b>' +
         clean(d.to) +
         "</b></div>",
     )
@@ -924,6 +991,19 @@ function openPop(n) {
   $("clipScrub").max = sectionEnd - 1;
   $("clipEnd").textContent = popCounter(sectionEnd);
   if (!pop.open) pop.showModal();
+  else if (prior) {
+    // Moving through the queue slides the next revision in from its side.
+    const d = Math.sign(i - queue.indexOf(prior)) || 1;
+    for (const el of pop.querySelectorAll(".popBody, #popTitle, #popNum"))
+      if (!still())
+        el.animate(
+          [
+            { opacity: 0, transform: `translateX(${d * 14}px)` },
+            { opacity: 1, transform: "none" },
+          ],
+          { duration: 220, easing: ease },
+        );
+  }
   $("popScroll").scrollTop = 0;
   fitField($("popText"), $("popSend"));
   clipFrame = sectionStart;
@@ -1033,10 +1113,77 @@ function popupKey(e) {
   }
 }
 
+// What the last render showed, so the next one can animate the difference.
+let shown = null;
+// Parts of a card that open and close with it.
+const folds = ".ask, .conversation";
+function snapshot() {
+  const cards = [...list.querySelectorAll("article[data-card]")];
+  const tall = new Map();
+  for (const c of cards) {
+    tall.set(c, c.getBoundingClientRect().height);
+    for (const t of c.querySelectorAll(folds))
+      tall.set(t, t.getBoundingClientRect().height);
+  }
+  return {
+    tall,
+    filter,
+    order: cards.map((c) => c.dataset.card),
+    cards: new Map(cards.map((c) => [c.dataset.card, c])),
+    talks: new Map(
+      cards.map((c) => [c.dataset.card, c.querySelector(".conversation")]),
+    ),
+    parts: new Map(
+      cards.map((c) => [
+        c.dataset.card,
+        new Map([...c.querySelectorAll(folds)].map((el) => [el.className, el])),
+      ]),
+    ),
+    replies: new Map(
+      cards.map((c) => [c.dataset.card, c.querySelectorAll(".response").length]),
+    ),
+  };
+}
+function animateList(before) {
+  const after = snapshot();
+  const fresh = after.order.filter((id) => !before.cards.has(id));
+  const swapped = before.filter !== after.filter;
+  // Cards that left this view fold away where they were.
+  if (!swapped)
+    before.order.forEach((id, i) => {
+      if (after.cards.has(id)) return;
+      const next = before.order.slice(i + 1).find((v) => after.cards.has(v));
+      const old = before.cards.get(id);
+      ghost(old, list, next ? after.cards.get(next) : list.querySelector(".nothing"), before.tall.get(old));
+    });
+  fresh.forEach((id, i) => rise(after.cards.get(id), Math.min(i, 6) * 28));
+  for (const id of after.order) {
+    if (!before.cards.has(id)) continue;
+    const card = after.cards.get(id),
+      talk = after.talks.get(id),
+      now = after.parts.get(id),
+      then = before.parts.get(id);
+    for (const [kind, el] of now) if (!then.has(kind)) grow(el);
+    for (const [kind, el] of then)
+      if (!now.has(kind)) {
+        // Put a closing part back in its old place among the card's children.
+        const index = [...before.cards.get(id).children].indexOf(el);
+        ghost(el, card, card.children[index] ?? null, before.tall.get(el));
+      }
+    if (talk && then.has(talk.className)) {
+      const added = after.replies.get(id) - before.replies.get(id);
+      if (added > 0)
+        [...talk.querySelectorAll(".response")]
+          .slice(-added)
+          .forEach((r, i) => grow(r, { duration: 200, delay: i * 30 }));
+    }
+  }
+}
 function renderList() {
   const visible = visibleNotes();
   $("count").textContent = String(visible.length);
   $("keys").hidden = !visible.some((n) => !n.plain) || filter !== "open";
+  const before = shown && snapshot();
   list.innerHTML =
     visible
       .map((n) =>
@@ -1049,6 +1196,8 @@ function renderList() {
       (["comments", "revisions"].includes(filter) ? "" : "items") +
       '<button type="button" id="viewAll">View all</button></div>';
   $("markers").innerHTML = visible.map(marker).join("");
+  if (before) animateList(before);
+  shown = true;
 }
 function clearHiddenPreview() {
   if (
@@ -1151,7 +1300,11 @@ function focusReply(id) {
   if (!field) return;
   field.focus({ preventScroll: true });
   field.setSelectionRange(field.value.length, field.value.length);
-  field.scrollIntoView({ block: "nearest" });
+  // Wait for the thread to finish opening so the field is fully in view.
+  const opening = field.closest(".conversation")?.getAnimations() ?? [];
+  Promise.all(opening.map((a) => a.finished))
+    .catch(() => {})
+    .then(() => field.isConnected && field.scrollIntoView({ block: "nearest", behavior: opening.length ? "smooth" : "auto" }));
 }
 list.oninput = (e) => {
   const field = e.target,
@@ -1279,7 +1432,10 @@ function resize() {
   $("send").disabled = !draft.value.trim();
   paintTools();
 }
-draft.oninput = resize;
+draft.oninput = () => {
+  if (!draft.value) chosen = null;
+  resize();
+};
 draft.onfocus = () => {
   film.pause();
   endPen(true);
@@ -1295,6 +1451,11 @@ $("composer").onsubmit = (e) => {
   e.preventDefault();
   endPen(true);
   if (!draft.value.trim()) return;
+  if (commenting) {
+    postComment();
+    return;
+  }
+  chosen = null;
   try {
     if (/^undo( that| last change)?[.!]?$/i.test(draft.value.trim()) && trial) {
       draft.value = "";
@@ -1386,6 +1547,7 @@ $("post").onclick = () => {
 $("examples").onclick = () => {
   film.pause();
   endPen(true);
+  closeRun();
   $("suggestions").hidden = !$("suggestions").hidden;
   $("examples").setAttribute("aria-expanded", String(!$("suggestions").hidden));
 };
@@ -1419,15 +1581,19 @@ $("suggestions").onclick = (e) => {
   }
 };
 document.addEventListener("click", (e) => {
-  if (!e.target.closest("#examples,#suggestions")) closeMenu();
+  if (!e.target.closest("#examples,#suggestions,#model,#access,#runMenu"))
+    closeMenu();
 });
 document.onkeydown = (e) => {
   if (pop.open) {
     popupKey(e);
     return;
   }
-  if (e.key === "Escape" && !$("plainForm").hidden) {
-    $("closePlain").onclick();
+  if (e.key === "Escape" && chosen && e.target === draft) {
+    if (!draft.value) chosen = null;
+    draft.blur();
+    resize();
+    draw();
     return;
   }
   if (
@@ -1439,12 +1605,14 @@ document.onkeydown = (e) => {
     !trial &&
     !problem &&
     !marking &&
+    !sketch &&
+    !reference &&
     !$("sharing").open &&
     !$("refDialog").open &&
-    !e.target.closest("textarea,input,select,button,[contenteditable]")
+    !e.target.closest("textarea,input,select,[contenteditable]")
   ) {
     e.preventDefault();
-    $("addPlain").onclick();
+    startComment();
     return;
   }
   if (e.target.closest(".say")) return;

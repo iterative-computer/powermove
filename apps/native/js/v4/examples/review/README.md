@@ -13,11 +13,13 @@ Launch Film in the separate **Powermove Aero Studio** profile is connected to a 
 Choose **Revision preview** on the local owner page or visit [Launch Film revisions](http://127.0.0.1:47833/launch-film/revisions). **View link** still opens the Mac-connected review at `/launch-film`.
 
 - Select a revision to loop the affected section, compare the original with the proposed change, reply, deny or resolve. In the open list, use ↑ and ↓ to browse, R to resolve and D to deny.
-- Use **+ Comment** or press C to leave a timestamped note without suggesting a change.
+- The box under the film takes both comments and requests. It reads the sentence and shows where it will go, **Comment at 0:06** or **Ask Powermove**. Select that label to switch, or press C to start a comment. A comment keeps the time at which you began typing. The choice follows wording rules in `revisions/intent.js`, not a model, and anything uncertain is a comment.
+- The model and permission menus list the app’s choices and remember yours. Permissions start on Auto. The sample replies do not use them.
+- The film lights the page around it (`revisions/light.js`). The interface uses the website’s copy of Geist. Inter is only for titles in the film.
 - Try “Make the title blue” and then “A little bigger”. The local demo interprets a limited set of edits to the sample film. It does not contact an agent or edit a PMV file.
 - **Suggest revision** posts the resulting changes to this page. **Share → Save review copy** downloads a standalone HTML file with the sample film, posted revisions, attachments, comments and decisions. Unsubmitted prompts stay out of the copy. Save before closing or reloading. Changes made in one copy do not sync to another copy or to the Mac.
 
-Run `node revisions/smoke.mjs` against the test server on port 47832 for the revision and offline-copy checks. Restart the server after editing the preview sources.
+Run `node revisions/smoke.mjs` against the test server on port 47832 for the revision and offline-copy checks. Its sound checks need a Chromium build with AAC. Run `bun test revisions/intent.test.js` for the wording rules. Restart the server after editing the preview sources.
 
 ## Running locally
 
