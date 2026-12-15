@@ -3,7 +3,7 @@
 use crate::{
     Access, ApprovalMode, Provider,
     approvals::Authority,
-    claude_launch, codex, codex_exec, compatible,
+    claude_launch, codex, codex_exec, compatible, opencode,
     runtime::{self, Runtime},
     transport::{self, Action, Handle, Machine, ProcessSpec},
 };
@@ -243,6 +243,37 @@ impl Environment {
         .flatten()
         .find(|path| executable(path))
     }
+    /// OpenCode is installed by the person (or named by `OPENCODE_BINARY`);
+    /// its own sign-ins and config stay in its normal environment.
+    pub fn opencode_binary(&self) -> Option<PathBuf> {
+        if let Some(configured) = self.vars.get("OPENCODE_BINARY") {
+            let binary = PathBuf::from(configured);
+            return executable(&binary).then_some(binary);
+        }
+        if let Some(path) = self.vars.get("PATH") {
+            for directory in path.split(':').filter(|d| !d.is_empty()) {
+                let candidate = Path::new(directory).join("opencode");
+                if executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(home) = self.vars.get("HOME") {
+            let candidate = PathBuf::from(home).join(".opencode/bin/opencode");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    /// OpenCode runs with the person's own config and credentials; autoupdate
+    /// is held off so a run's binary does not change underneath it.
+    pub fn opencode_vars(&self) -> BTreeMap<String, String> {
+        let mut vars = self.vars.clone();
+        vars.entry("OPENCODE_DISABLE_AUTOUPDATE".into())
+            .or_insert_with(|| "1".into());
+        vars
+    }
     /// Whether a run can start. Being signed in is the runtime's own answer,
     /// which a run reports in its conversation.
     pub fn available(&self, provider: Provider) -> bool {
@@ -250,6 +281,7 @@ impl Environment {
             Provider::Aero => self.aero.is_some(),
             Provider::Claude => self.binary(Runtime::Claude).is_some(),
             Provider::Chatgpt => self.binary(Runtime::Codex).is_some(),
+            Provider::Opencode => self.opencode_binary().is_some(),
             Provider::Compatible => self
                 .compatible
                 .as_ref()
@@ -499,6 +531,7 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     let (request_run, provider) = (request.run.clone(), request.provider);
     let handle = match request.provider {
         Provider::Claude => claude(environment, request, authority, &token, &loaded),
+        Provider::Opencode => opencode(environment, request, authority, &token),
         Provider::Chatgpt if request.access == Access::Editor => {
             codex_app(environment, request, &token, &loaded)
         }
@@ -569,6 +602,81 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
 }
 fn missing(name: &str) -> String {
     format!("Sign in to {name} in Settings to download and connect its runtime.")
+}
+/// An OpenCode ACP run: the person's installed CLI, its own config and
+/// sign-ins, and Powermove's tool server attached to the ACP session.
+fn opencode(
+    env: &Environment,
+    request: Request,
+    authority: Authority,
+    token: &str,
+) -> Result<Handle, String> {
+    let executable = env.opencode_binary().ok_or_else(|| {
+        "Install OpenCode and sign in with `opencode auth login` to chat with it here.".to_owned()
+    })?;
+    let (command, args) = env.mcp(token);
+    let prompt = format!(
+        "{}\n\nUSER REQUEST\n{}",
+        run_instructions(&request),
+        request.prompt
+    );
+    let options = opencode::Options {
+        run: request.run.clone(),
+        cwd: request.workspace.to_string_lossy().into_owned(),
+        prompt,
+        model: request.model.clone(),
+        effort: request.effort.clone(),
+        images: request.images.clone(),
+        mcp_servers: vec![json!({
+            "name": "powermove",
+            "command": command,
+            "args": args,
+            "env": []
+        })],
+    };
+    let mut client = opencode::Client::new(options, authority)?;
+    let initial = client.start();
+    let mut vars = env.opencode_vars();
+    let mut config = vars
+        .get("OPENCODE_CONFIG_CONTENT")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let rules = opencode_permissions(request.access);
+    match config.get_mut("permissions").and_then(Value::as_array_mut) {
+        Some(existing) => {
+            if let Value::Array(extra) = rules {
+                existing.extend(extra);
+            }
+        }
+        None => config["permissions"] = rules,
+    }
+    vars.insert("OPENCODE_CONFIG_CONTENT".into(), config.to_string());
+    let spec = ProcessSpec {
+        executable,
+        args: vec!["acp".into()],
+        cwd: request.workspace.clone(),
+        env: vars,
+    };
+    Ok(transport::spawn(spec, Machine::Opencode(client), initial))
+}
+/// OpenCode's permissions for this run's access. Rules append after the
+/// person's own configuration, so these are the ones that decide.
+fn opencode_permissions(access: Access) -> Value {
+    match access {
+        // In-app Editor runs only edit through Powermove's own tools.
+        Access::Editor => json!([
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "powermove_*", "resource": "*", "effect": "allow"}
+        ]),
+        // No OS sandbox exists here: keep external paths out and let the
+        // person approve each shell command.
+        Access::Project => json!([
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+            {"action": "shell", "resource": "*", "effect": "ask"}
+        ]),
+        Access::Computer => json!([]),
+    }
 }
 fn claude(
     env: &Environment,
@@ -1011,6 +1119,22 @@ mod exec_reply_tests {
 #[cfg(test)]
 mod instruction_tests {
     use super::INSTRUCTIONS;
+    #[test]
+    fn opencode_editor_runs_only_powermove_tools_and_project_asks_for_shell() {
+        let editor = super::opencode_permissions(crate::Access::Editor);
+        assert_eq!(editor[0]["action"], "*");
+        assert_eq!(editor[0]["effect"], "deny");
+        assert_eq!(editor[1]["action"], "powermove_*");
+        assert_eq!(editor[1]["effect"], "allow");
+        let project = super::opencode_permissions(crate::Access::Project);
+        assert!(project.as_array().unwrap().iter().any(|rule| {
+            rule["action"] == "external_directory" && rule["effect"] == "deny"
+        }));
+        assert!(project.as_array().unwrap().iter().any(|rule| {
+            rule["action"] == "shell" && rule["effect"] == "ask"
+        }));
+        assert_eq!(super::opencode_permissions(crate::Access::Computer), serde_json::json!([]));
+    }
 
     #[test]
     fn launch_prompt_is_every_agents_instructions() {

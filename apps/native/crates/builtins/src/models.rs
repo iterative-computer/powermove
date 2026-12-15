@@ -933,6 +933,7 @@ impl Backend {
         let model_groups: BTreeMap<_, Vec<_>> = [
             pm_agents::Provider::Chatgpt,
             pm_agents::Provider::Claude,
+            pm_agents::Provider::Opencode,
             pm_agents::Provider::Compatible,
             pm_agents::Provider::Aero,
         ]
@@ -3203,6 +3204,7 @@ impl Backend {
                             let provider = match provider.as_str() {
                                 "chatgpt" => pm_agents::Provider::Chatgpt,
                                 "claude" => pm_agents::Provider::Claude,
+                                "opencode" => pm_agents::Provider::Opencode,
                                 "compatible" => pm_agents::Provider::Compatible,
                                 "aero" => pm_agents::Provider::Aero,
                                 _ => return Err("Unknown provider".into()),

@@ -104,6 +104,7 @@ impl AgentLink {
         *self.accounts.shared() = Some(accounts.clone());
         accounts.refresh(Provider::Chatgpt);
         accounts.refresh(Provider::Claude);
+        accounts.refresh(Provider::Opencode);
         accounts.refresh_anthropic();
         accounts.refresh_aero();
     }
@@ -249,6 +250,7 @@ impl AgentLink {
             Provider::Aero => return self.aero_connection(),
             Provider::Chatgpt => "ChatGPT",
             Provider::Claude => "Claude",
+            Provider::Opencode => "OpenCode",
             Provider::Compatible => {
                 return if self.compatible().is_some() {
                     ("connected", String::new())
@@ -422,12 +424,16 @@ impl AgentLink {
         let has_accounts = self.accounts().is_some();
         let mut providers = vec![];
         let aero = environment.as_ref().is_some_and(|env| env.aero.is_some());
-        for (candidate, label) in [(Provider::Chatgpt, "ChatGPT"), (Provider::Claude, "Claude")] {
-            let runtime = match candidate {
-                Provider::Claude => Runtime::Claude,
-                _ => Runtime::Codex,
-            };
-            let installed = environment.as_ref().and_then(|e| e.binary(runtime));
+        for (candidate, label) in [
+            (Provider::Chatgpt, "ChatGPT"),
+            (Provider::Claude, "Claude"),
+            (Provider::Opencode, "OpenCode"),
+        ] {
+            let installed = environment.as_ref().and_then(|e| match candidate {
+                Provider::Claude => e.binary(Runtime::Claude),
+                Provider::Opencode => e.opencode_binary(),
+                _ => e.binary(Runtime::Codex),
+            });
             if has_accounts || installed.is_some() || candidate == provider {
                 providers.push((candidate.name().to_owned(), label.to_owned()));
             }
@@ -439,6 +445,7 @@ impl AgentLink {
                 ("aero".into(), "Aero".into()),
                 ("claude".into(), "Claude Code".into()),
                 ("chatgpt".into(), "Codex".into()),
+                ("opencode".into(), "OpenCode".into()),
             ];
         } else if let Some(saved) = self.compatible() {
             providers.push(("compatible".into(), saved.model));
@@ -582,6 +589,7 @@ pub fn default_provider(
         Some("aero") if aero => Some(Provider::Aero),
         Some("chatgpt") => Some(Provider::Chatgpt),
         Some("claude") => Some(Provider::Claude),
+        Some("opencode") => Some(Provider::Opencode),
         Some("compatible") => Some(Provider::Compatible),
         _ => None,
     };

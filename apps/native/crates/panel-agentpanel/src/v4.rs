@@ -610,6 +610,7 @@ fn dispatch_composer(
             let provider = match string(action, "provider")? {
                 "chatgpt" => Provider::Chatgpt,
                 "claude" => Provider::Claude,
+                "opencode" => Provider::Opencode,
                 "compatible" => Provider::Compatible,
                 "aero" => Provider::Aero,
                 _ => return Err(Error::Invalid("provider")),

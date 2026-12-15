@@ -26,6 +26,7 @@ pub mod inference;
 pub mod keys;
 pub mod launch;
 pub mod monitor;
+pub mod opencode;
 pub mod stats;
 pub mod orchestration;
 pub mod persistence;
@@ -63,6 +64,7 @@ pub enum ApprovalMode {
 pub enum Provider {
     Chatgpt,
     Claude,
+    Opencode,
     Compatible,
     Aero,
 }
@@ -71,6 +73,7 @@ impl Provider {
         match self {
             Self::Chatgpt => "chatgpt",
             Self::Claude => "claude",
+            Self::Opencode => "opencode",
             Self::Compatible => "compatible",
             Self::Aero => "aero",
         }

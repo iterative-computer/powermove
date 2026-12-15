@@ -119,10 +119,10 @@ impl Backend {
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         rows
     }
-    /// Settings › Providers: three providers, each for its harness (the
-    /// Powermove Account for Aero, OpenAI for Codex, Anthropic for Claude
-    /// Code), each row the method, signed in or out with its name (keys
-    /// masked), and the action.
+    /// Settings › Providers: each provider for its harness (the Powermove
+    /// Account for Aero, OpenAI for Codex, Anthropic for Claude Code,
+    /// OpenCode for the installed OpenCode CLI), each row the method, signed
+    /// in or out with its name (keys masked), and the action.
     fn providers_rows(&self) -> Vec<Value> {
         let row = |id: &str, group: &str, label: &str| {
             json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
@@ -338,6 +338,47 @@ impl Backend {
                     format!("Not added. {used}"),
                 ),
             });
+        }
+        // OpenCode keeps its own config and sign-ins; Powermove reads its
+        // connection and lists its models without copying credentials.
+        if let Some(accounts) = &accounts {
+            const OPENCODE: &str = "OpenCode";
+            let opencode = accounts.status(Provider::Opencode);
+            let r = match opencode.state {
+                State::Connected => {
+                    let mut r = row("opencode", OPENCODE, OPENCODE);
+                    r["value"] = json!("Connected");
+                    r["detail"] = json!(opencode
+                        .detail
+                        .unwrap_or_else(|| "Signed in with OpenCode.".into()));
+                    r
+                }
+                State::Checking => {
+                    let mut r = row("opencode", OPENCODE, OPENCODE);
+                    r["value"] = json!("Checking…");
+                    r
+                }
+                State::Connecting => {
+                    let mut r = row("opencode", OPENCODE, OPENCODE);
+                    r["value"] = json!("Connecting…");
+                    r
+                }
+                State::Disconnected => action(
+                    row("opencode", OPENCODE, OPENCODE),
+                    "providers.opencode.refresh",
+                    "Check Again",
+                    "Not signed in. Run `opencode auth login` in Terminal, then Check Again.".into(),
+                ),
+                State::Unavailable => action(
+                    row("opencode", OPENCODE, OPENCODE),
+                    "providers.opencode.refresh",
+                    "Try Again",
+                    opencode.detail.unwrap_or_else(|| {
+                        "Install OpenCode and run `opencode auth login` in Terminal.".into()
+                    }),
+                ),
+            };
+            rows.push(r);
         }
         rows
     }
@@ -1401,6 +1442,7 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    "providers.opencode.refresh" => accounts.refresh(Provider::Opencode),
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {

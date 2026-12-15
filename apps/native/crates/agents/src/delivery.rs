@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 pub enum Surface {
     Codex,
     Claude,
+    Opencode,
     CodexExec,
     /// A run on an API or local model (`compatible`), with no runtime process.
     Compatible,

@@ -881,6 +881,7 @@ export function harnessMode(s: Snapshot): boolean {
 export function providerGroup(harness: string, model: string): string {
   if (harness === "chatgpt") return "OpenAI";
   if (harness === "claude") return "Anthropic";
+  if (harness === "opencode") return "OpenCode";
   return model === FAKE_MODEL ? "Development" : "Powermove";
 }
 /** The development switch's demo model. */
@@ -917,6 +918,7 @@ const PICK_SETTLE_MS = 2000;
 function providerMark(harness: string, group: string): string {
   if (harness === "claude") return "claude";
   if (harness === "chatgpt") return "chatgpt";
+  if (harness === "opencode") return "opencode";
   return group === "Powermove" ? "powermove" : "compatible";
 }
 /** A model label's context note ("Opus 5.5 (1M context)" → "1M"), when it
@@ -941,17 +943,22 @@ export function chooserName(models: [string, string][], id: string, label: strin
 export function accountHeading(harness: string, model: string, n?: NativeFacts): string {
   if (harness === "chatgpt") return n?.accounts?.chatgpt ?? "ChatGPT";
   if (harness === "claude") return n?.accounts?.claude ?? "Claude";
+  if (harness === "opencode") return n?.accounts?.opencode ?? "OpenCode";
   return model === FAKE_MODEL ? "Development" : "Powermove";
 }
 /** A chooser heading's small mark: its provider's. */
 function headingIcon(heading: string): string {
   if (heading === "ChatGPT" || heading === "OpenAI API key") return "provider.chatgpt";
   if (heading === "Claude" || heading === "Anthropic API key") return "provider.claude";
+  if (heading === "OpenCode") return "provider.opencode";
   return heading === "Powermove" ? "provider.powermove" : "provider.compatible";
 }
 /** Each harness's own mark in the chooser's rail. */
 function harnessMark(harness: string): string {
-  return harness === "aero" ? "powermove" : harness === "chatgpt" ? "chatgpt" : "claude";
+  if (harness === "aero") return "powermove";
+  if (harness === "chatgpt") return "chatgpt";
+  if (harness === "opencode") return "opencode";
+  return "claude";
 }
 /** The chosen harness has no account yet (Aero: the Powermove account): the
  * chooser leads to Settings › Providers. */
@@ -981,6 +988,7 @@ export function aeroLowCreditsCopy(
 export function signInCopy(harness: string): string {
   if (harness === "chatgpt") return "Sign in to ChatGPT in Settings › Providers";
   if (harness === "claude") return "Sign in to Claude in Settings › Providers";
+  if (harness === "opencode") return "Sign in to OpenCode in Settings › Providers";
   return "Sign in to Powermove in Settings › Providers";
 }
 /** One row of the window's field menu (the kit's searchable menu). */
@@ -4089,7 +4097,7 @@ function Composer({
       });
       groups.set(heading, rows);
     }
-    const order = ["Powermove", "ChatGPT", "OpenAI API key", "Claude", "Anthropic API key", "Development"];
+    const order = ["Powermove", "ChatGPT", "OpenAI API key", "Claude", "Anthropic API key", "OpenCode", "Development"];
     const rank = (heading: string) => order.indexOf(heading) >>> 0;
     for (const heading of [...groups.keys()].sort((a, b) => rank(a) - rank(b)))
       options.push({ kind: "heading", label: heading, value: "", icon: headingIcon(heading) }, ...groups.get(heading)!);

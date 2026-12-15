@@ -18,7 +18,10 @@ A panel run is real, from keystroke to durable reply:
    managed update under `<profile>/runtimes`, then `Resources/<name>/bin/<name>`.
    Isolated homes are `codex-runtime` and `claude-runtime` in the profile.
    Editor ChatGPT runs use App Server; Project runs use `codex exec`; Claude uses
-   stream-json. Providers reach tools through `--powermove-mcp`.
+   stream-json. OpenCode runs over its ACP stdio server (`opencode acp`) with
+   the person's installed CLI, environment, config and sign-ins; its sessions
+   list the Powermove tool server in `session/new`. Providers reach tools
+   through `--powermove-mcp`.
 5. The `pm-agent-runs` worker polls events into the panel and publishes. A Backend
    lock is not held while it does. A failed save keeps the event for retry.
    Reply and reasoning fragments (`Event::streamed`) and composer typing are
@@ -43,7 +46,12 @@ account says now; the panel keeps a live run's conversation after sign-out.
 
 The composer has Access, provider, model and effort pop-ups, filled from the same
 workers. Access has no Full choice, because no consent alert exists. Question and
-approval cards answer through their own buttons.
+approval cards answer through their own buttons. OpenCode's status comes from
+`opencode auth list --format json` and its models from an ACP `session/new`
+config option (the temporary session is deleted); OpenCode runs share the
+person's installed environment, while Powermove injects `OPENCODE_CONFIG_CONTENT`
+permissions so Editor runs expose only `powermove_*` tools and Project runs deny
+external directories and ask before shell commands.
 
 Composition-only runs differ from main on purpose. Main returns a structured plan
 that the renderer applies. Here the run edits through its MCP session, limited to
@@ -78,6 +86,9 @@ Open:
 - Attachments refuse with an explanation.
 - `INSTRUCTIONS` in `launch.rs` is a short stand-in for main's generated workspace
   instructions, and user MCP servers and skills aren't shared into the homes.
+- OpenCode uses the person's own installed CLI/config and shows no effort picker
+  yet (its ACP effort levels are not mapped into the model catalogue), and its
+  user MCP servers aren't converted yet.
 - Project access has no OS confinement host for Compatible-only workspace tools.
 
 The sections below are older dated notes.

@@ -1996,7 +1996,9 @@ export function providerName(provider: string) {
     ? "API or local model"
     : provider === "claude"
       ? "Claude"
-      : "ChatGPT";
+      : provider === "opencode"
+        ? "OpenCode"
+        : "ChatGPT";
 }
 
 /** Review Cuts: cuts the agent asked a person to check come first (in time

@@ -211,7 +211,11 @@ impl Accounts {
             environment,
             open,
             changed,
-            slots: Mutex::new(BTreeMap::from([("chatgpt", slot()), ("claude", slot())])),
+            slots: Mutex::new(BTreeMap::from([
+                ("chatgpt", slot()),
+                ("claude", slot()),
+                ("opencode", slot()),
+            ])),
             revision: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             keys: Mutex::default(),
@@ -426,6 +430,7 @@ impl Accounts {
         let result = match provider {
             Provider::Chatgpt => self.chatgpt(job, cancel),
             Provider::Claude => self.claude(job, cancel, MODELS),
+            Provider::Opencode => self.opencode(job, cancel),
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
         result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)))
@@ -720,6 +725,231 @@ impl Accounts {
         }
         Ok(status)
     }
+    fn opencode(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
+        let Some(binary) = self.environment.opencode_binary() else {
+            return Ok(Status::of(
+                State::Unavailable,
+                Some(
+                    "OpenCode isn't installed. Install it and sign in with `opencode auth login`."
+                        .into(),
+                ),
+            ));
+        };
+        if job == Job::Disconnect {
+            return Ok(Status::of(
+                State::Disconnected,
+                Some("Sign out of OpenCode in Terminal with `opencode auth logout`.".into()),
+            ));
+        }
+        let vars = self.environment.opencode_vars();
+        let mut status = opencode_status(&binary, &vars, cancel)?;
+        if job == Job::Connect && status.state == State::Disconnected {
+            status.detail = Some(
+                "Run `opencode auth login` in Terminal, then check again.".into(),
+            );
+        }
+        if status.state == State::Connected {
+            self.slots
+                .lock()
+                .unwrap()
+                .get_mut(Provider::Opencode.name())
+                .unwrap()
+                .finding_models = true;
+            self.bump();
+            let cwd = self.environment.profile.join("opencode-runtime");
+            match opencode_models(&binary, vars, &cwd, MODELS, cancel) {
+                Ok(models) => self.set_models(Provider::Opencode, models),
+                Err(detail) => {
+                    let slots = self.slots.lock().unwrap();
+                    status.detail = Some(if slots[Provider::Opencode.name()].models.is_empty() {
+                        detail
+                    } else {
+                        format!("{detail} Showing the last known models.")
+                    });
+                }
+            }
+        }
+        Ok(status)
+    }
+}
+/// OpenCode keeps its own sign-ins and config; Powermove only asks who is
+/// connected and lists the models its ACP session offers.
+fn opencode_status(
+    binary: &PathBuf,
+    vars: &BTreeMap<String, String>,
+    cancel: &AtomicBool,
+) -> Result<Status, String> {
+    let (code, output) = run(
+        binary,
+        &["auth", "list", "--format", "json", "--standalone"],
+        vars,
+        REQUEST,
+        cancel,
+    )?;
+    if code != Some(0) {
+        let detail = output.trim();
+        return Ok(Status::of(
+            State::Unavailable,
+            Some(if detail.is_empty() {
+                "OpenCode did not return its sign-ins.".into()
+            } else {
+                detail.chars().take(DETAIL_LIMIT).collect()
+            }),
+        ));
+    }
+    let list: Value = serde_json::from_str(output.trim())
+        .map_err(|_| "OpenCode returned an invalid sign-in list.".to_owned())?;
+    let Some(items) = list.as_array() else {
+        return Err("OpenCode returned an invalid sign-in list.".into());
+    };
+    if items.is_empty() {
+        return Ok(Status::of(State::Disconnected, None));
+    }
+    let mut names = Vec::new();
+    for item in items {
+        let name = item
+            .get("name")
+            .or_else(|| item["connections"][0].get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 80);
+        if let Some(name) = name
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    let detail = (!names.is_empty()).then(|| format!("Signed in with OpenCode: {}.", names.join(", ")));
+    Ok(Status::of(State::Connected, detail))
+}
+fn opencode_model_id(id: &str) -> bool {
+    is_valid_model_id(id)
+        || (id.len() <= 128
+            && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/[]-#@".contains(c)))
+}
+fn acp_request(
+    peer: &mut Peer,
+    id: u64,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    peer.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Model discovery was cancelled.".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("OpenCode model discovery timed out.".into());
+        }
+        let line = match peer
+            .lines
+            .recv_timeout(left.min(Duration::from_millis(100)))
+        {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("OpenCode exited before returning models.".into());
+            }
+        };
+        let message = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        if message["id"].as_u64() != Some(id) {
+            continue;
+        }
+        if let Some(error) = message["error"]["message"].as_str() {
+            return Err(error.chars().take(DETAIL_LIMIT).collect());
+        }
+        return Ok(message["result"].clone());
+    }
+}
+fn opencode_models(
+    binary: &PathBuf,
+    vars: BTreeMap<String, String>,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<Model>, String> {
+    std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
+    let mut peer = Peer::start(binary, &["acp"], vars)?;
+    let deadline = Instant::now() + timeout;
+    acp_request(
+        &mut peer,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            },
+            "clientInfo": {"name": "powermove", "title": "Powermove", "version": "1.0.0"}
+        }),
+        deadline,
+        cancel,
+    )?;
+    let session = acp_request(
+        &mut peer,
+        2,
+        "session/new",
+        json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
+        deadline,
+        cancel,
+    )?;
+    let options = session["configOptions"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|option| option["id"] == "model" || option["category"] == "model")
+        })
+        .ok_or("OpenCode returned no model options.")?;
+    let current = text(&options["currentValue"], 128);
+    let mut models = Vec::<Model>::new();
+    for entry in options["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = entry["value"].as_str().filter(|id| opencode_model_id(id)) else {
+            continue;
+        };
+        if models.iter().any(|model| model.id == id) {
+            continue;
+        }
+        let label = text(&entry["name"], 120).unwrap_or_else(|| id.to_owned());
+        models.push(Model {
+            id: id.to_owned(),
+            label,
+            efforts: vec![],
+            default: current.as_deref() == Some(id),
+            aliases: vec![],
+            default_effort: None,
+        });
+    }
+    if models.is_empty() {
+        return Err("OpenCode returned no usable models.".into());
+    }
+    if !models.iter().any(|model| model.default) {
+        models[0].default = true;
+    }
+    if let Some(session_id) = session["sessionId"]
+        .as_str()
+        .filter(|id| crate::valid_id(id, 200))
+    {
+        let _ = acp_request(
+            &mut peer,
+            3,
+            "session/delete",
+            json!({"sessionId": session_id}),
+            Instant::now() + Duration::from_secs(2),
+            cancel,
+        );
+    }
+    Ok(models)
 }
 fn text(value: &Value, limit: usize) -> Option<String> {
     value
