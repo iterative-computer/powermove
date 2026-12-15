@@ -104,6 +104,7 @@ impl AgentLink {
         *self.accounts.shared() = Some(accounts.clone());
         accounts.refresh(Provider::Chatgpt);
         accounts.refresh(Provider::Claude);
+        accounts.refresh(Provider::Antigravity);
         accounts.refresh_anthropic();
         accounts.refresh_aero();
     }
@@ -249,6 +250,7 @@ impl AgentLink {
             Provider::Aero => return self.aero_connection(),
             Provider::Chatgpt => "ChatGPT",
             Provider::Claude => "Claude",
+            Provider::Antigravity => "Antigravity",
             Provider::Compatible => {
                 return if self.compatible().is_some() {
                     ("connected", String::new())
@@ -328,6 +330,7 @@ impl AgentLink {
                 .map(|(at, id)| pm_agents::account::Model {
                     efforts: pm_agents::compatible::efforts(&id),
                     label: id.clone(),
+                    group: None,
                     // The configured model (listed first) runs by default.
                     default: at == 0,
                     aliases: vec![],
@@ -367,6 +370,7 @@ impl AgentLink {
             out.push(pm_agents::account::Model {
                 id: pm_agents::inference::FAKE_MODEL.into(),
                 label: "Fake model".into(),
+                group: None,
                 default: out.is_empty(),
                 efforts: vec![],
                 aliases: vec![],
@@ -422,23 +426,29 @@ impl AgentLink {
         let has_accounts = self.accounts().is_some();
         let mut providers = vec![];
         let aero = environment.as_ref().is_some_and(|env| env.aero.is_some());
-        for (candidate, label) in [(Provider::Chatgpt, "ChatGPT"), (Provider::Claude, "Claude")] {
-            let runtime = match candidate {
-                Provider::Claude => Runtime::Claude,
-                _ => Runtime::Codex,
-            };
-            let installed = environment.as_ref().and_then(|e| e.binary(runtime));
+        for (candidate, label) in [
+            (Provider::Chatgpt, "ChatGPT"),
+            (Provider::Claude, "Claude"),
+            (Provider::Antigravity, "Antigravity"),
+        ] {
+            let installed = environment.as_ref().and_then(|e| match candidate {
+                Provider::Claude => e.binary(Runtime::Claude),
+                Provider::Antigravity => e.antigravity_binary(),
+                _ => e.binary(Runtime::Codex),
+            });
             if has_accounts || installed.is_some() || candidate == provider {
                 providers.push((candidate.name().to_owned(), label.to_owned()));
             }
         }
         drop(environment);
         if aero {
-            // The harnesses: Aero (Powermove inference), Claude Code, Codex.
+            // The harnesses: Aero (Powermove inference), Claude Code, Codex,
+            // and Antigravity when offered.
             providers = vec![
                 ("aero".into(), "Aero".into()),
                 ("claude".into(), "Claude Code".into()),
                 ("chatgpt".into(), "Codex".into()),
+                ("antigravity".into(), "Antigravity".into()),
             ];
         } else if let Some(saved) = self.compatible() {
             providers.push(("compatible".into(), saved.model));
@@ -450,6 +460,7 @@ impl AgentLink {
         let mut default_efforts = vec![];
         let mut efforts = vec![String::new()];
         let mut model_efforts = vec![];
+        let mut model_sections = vec![];
         for model in listed {
             if model.default {
                 resolves.push((String::new(), model.id.clone()));
@@ -465,6 +476,9 @@ impl AgentLink {
                     efforts.push(effort.clone());
                 }
             }
+            if let Some(group) = &model.group {
+                model_sections.push((model.id.clone(), group.clone()));
+            }
             model_efforts.push((model.id.clone(), model.efforts));
             models.push((model.id, model.label));
         }
@@ -473,6 +487,7 @@ impl AgentLink {
             providers,
             efforts,
             model_efforts,
+            model_sections,
             claude: provider == Provider::Claude,
             resolves,
             default_efforts,
@@ -582,6 +597,7 @@ pub fn default_provider(
         Some("aero") if aero => Some(Provider::Aero),
         Some("chatgpt") => Some(Provider::Chatgpt),
         Some("claude") => Some(Provider::Claude),
+        Some("antigravity") => Some(Provider::Antigravity),
         Some("compatible") => Some(Provider::Compatible),
         _ => None,
     };

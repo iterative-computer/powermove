@@ -117,6 +117,14 @@ pub fn glyph(name: &str) -> Option<Glyph> {
             color: Some(0xD97757),
             full_color: false,
         }),
+        "provider.antigravity" => Some(Glyph {
+            svg: include_str!("../../app/assets/settings-agent-icons/antigravity.svg"),
+            turns: 0,
+            mirror: false,
+            size: 1.,
+            color: None,
+            full_color: true,
+        }),
         "provider.compatible" => g(pierre!("Sparkle")),
         // Powermove Aerolite: the app's own icon, drawn in full colour.
         "provider.powermove" => Some(Glyph {
@@ -402,6 +410,7 @@ mod tests {
         "provider.chatgpt",
         "provider.claude",
         "provider.anthropic",
+        "provider.antigravity",
         "provider.compatible",
         "provider.powermove",
         "minus",

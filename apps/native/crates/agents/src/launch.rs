@@ -3,7 +3,7 @@
 use crate::{
     Access, ApprovalMode, Provider,
     approvals::Authority,
-    claude_launch, codex, codex_exec, compatible,
+    antigravity, claude_launch, codex, codex_exec, compatible,
     runtime::{self, Runtime},
     transport::{self, Action, Handle, Machine, ProcessSpec},
 };
@@ -243,6 +243,38 @@ impl Environment {
         .flatten()
         .find(|path| executable(path))
     }
+    /// Antigravity is installed by the person (or named by
+    /// `ANTIGRAVITY_BINARY` / `AGY_BINARY`); its own sign-ins and config stay
+    /// in its normal environment.
+    pub fn antigravity_binary(&self) -> Option<PathBuf> {
+        for key in ["ANTIGRAVITY_BINARY", "AGY_BINARY"] {
+            if let Some(configured) = self.vars.get(key) {
+                let binary = PathBuf::from(configured);
+                return executable(&binary).then_some(binary);
+            }
+        }
+        if let Some(path) = self.vars.get("PATH") {
+            for directory in path.split(':').filter(|d| !d.is_empty()) {
+                let candidate = Path::new(directory).join("agy");
+                if executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")];
+        if let Some(home) = self.vars.get("HOME") {
+            let home = PathBuf::from(home);
+            candidates.insert(0, home.join(".local/bin/agy"));
+            candidates.insert(1, home.join("bin/agy"));
+        }
+        candidates.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"));
+        candidates.into_iter().find(|candidate| executable(candidate))
+    }
+    /// Antigravity runs with the person's own config and credentials; no
+    /// credential is read or copied by Powermove.
+    pub fn antigravity_vars(&self) -> BTreeMap<String, String> {
+        self.vars.clone()
+    }
     /// Whether a run can start. Being signed in is the runtime's own answer,
     /// which a run reports in its conversation.
     pub fn available(&self, provider: Provider) -> bool {
@@ -250,6 +282,7 @@ impl Environment {
             Provider::Aero => self.aero.is_some(),
             Provider::Claude => self.binary(Runtime::Claude).is_some(),
             Provider::Chatgpt => self.binary(Runtime::Codex).is_some(),
+            Provider::Antigravity => self.antigravity_binary().is_some(),
             Provider::Compatible => self
                 .compatible
                 .as_ref()
@@ -499,6 +532,7 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     let (request_run, provider) = (request.run.clone(), request.provider);
     let handle = match request.provider {
         Provider::Claude => claude(environment, request, authority, &token, &loaded),
+        Provider::Antigravity => antigravity(environment, request, authority, &token, &loaded),
         Provider::Chatgpt if request.access == Access::Editor => {
             codex_app(environment, request, &token, &loaded)
         }
@@ -569,6 +603,68 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
 }
 fn missing(name: &str) -> String {
     format!("Sign in to {name} in Settings to download and connect its runtime.")
+}
+/// An Antigravity ACP run: the person's installed CLI, its own config and
+/// sign-ins, and Powermove's tool server attached to the ACP session.
+fn antigravity(
+    env: &Environment,
+    request: Request,
+    authority: Authority,
+    token: &str,
+    user_mcp: &crate::user_mcp::Loaded,
+) -> Result<Handle, String> {
+    let executable = env.antigravity_binary().ok_or_else(|| {
+        "Install the Antigravity CLI (`agy`) and sign in with `agy login` to chat with it here."
+            .to_owned()
+    })?;
+    let (command, args) = env.mcp(token);
+    let prompt = format!(
+        "{}\n\nUSER REQUEST\n{}",
+        run_instructions(&request),
+        request.prompt
+    );
+    crate::skills::materialize_antigravity(&env.profile, &request.workspace)
+        .map_err(|e| format!("Antigravity skills could not be prepared: {e}"))?;
+    let mut mcp_servers = vec![json!({
+        "name": "powermove",
+        "command": command,
+        "args": args,
+        "env": []
+    })];
+    mcp_servers.extend(user_mcp.antigravity_servers(&env.vars));
+    let options = antigravity::Options {
+        run: request.run.clone(),
+        cwd: request.workspace.to_string_lossy().into_owned(),
+        prompt,
+        model: request.model.clone(),
+        effort: request.effort.clone(),
+        mode: Some(antigravity_mode(request.access).into()),
+        images: request.images.clone(),
+        mcp_servers,
+    };
+    let mut client = antigravity::Client::new(options, authority)?;
+    let initial = client.start();
+    let spec = ProcessSpec {
+        executable,
+        args: vec!["acp".into()],
+        cwd: request.workspace.clone(),
+        env: env.antigravity_vars(),
+    };
+    Ok(transport::spawn(
+        spec,
+        Machine::Antigravity(client),
+        initial,
+    ))
+}
+/// Antigravity's session mode for this run's access. Editor stays on Default
+/// and the client refuses provider tools; Project accepts workspace edits and
+/// asks for shell commands; Computer runs without extra prompts.
+fn antigravity_mode(access: Access) -> &'static str {
+    match access {
+        Access::Editor => "default",
+        Access::Project => "accept-edits",
+        Access::Computer => "auto",
+    }
 }
 fn claude(
     env: &Environment,
@@ -1038,5 +1134,35 @@ mod instruction_tests {
                 "Missing guidance: {guidance}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::*;
+    #[test]
+    fn antigravity_modes_match_access_and_binary_override_is_honored() {
+        assert_eq!(super::antigravity_mode(Access::Editor), "default");
+        assert_eq!(super::antigravity_mode(Access::Project), "accept-edits");
+        assert_eq!(super::antigravity_mode(Access::Computer), "auto");
+        let temp = std::env::temp_dir().join(format!("pm-antigravity-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let fake = temp.join("agy");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Environment {
+            vars: BTreeMap::from([
+                ("ANTIGRAVITY_BINARY".into(), fake.display().to_string()),
+                ("PATH".into(), String::new()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(env.antigravity_binary().as_deref(), Some(fake.as_path()));
+        let missing = Environment {
+            vars: BTreeMap::from([("ANTIGRAVITY_BINARY".into(), String::new())]),
+            ..Default::default()
+        };
+        assert!(missing.antigravity_binary().is_none());
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 }

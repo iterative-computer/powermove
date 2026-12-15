@@ -180,6 +180,27 @@ pub fn stock_names() -> impl Iterator<Item = &'static str> {
     STOCK.iter().map(|(n, _)| *n)
 }
 
+/// Writes the profile's editing skills where Antigravity discovers project
+/// skills (`.agents/skills/<name>/SKILL.md`) without touching the person's
+/// own Antigravity config. Unchanged files are left alone.
+pub fn materialize_antigravity(profile: &Path, workspace: &Path) -> io::Result<()> {
+    for skill in library_in(Some(profile)) {
+        if !valid_name(&skill.name) {
+            continue;
+        }
+        let path = workspace
+            .join(".agents")
+            .join("skills")
+            .join(&skill.name)
+            .join("SKILL.md");
+        if fs::read_to_string(&path).is_ok_and(|existing| existing == skill.text) {
+            continue;
+        }
+        crate::runtime::atomic_write(&path, skill.text.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Adds a preference the person OK'd to `name`'s guide in their profile
 /// (copying the shipped text first), under "Your preferences". Returns the
 /// file it wrote.

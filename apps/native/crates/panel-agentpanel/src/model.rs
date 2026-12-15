@@ -57,6 +57,7 @@ impl Settings {
         Self {
             provider: match v["provider"].as_str() {
                 Some("claude") => Provider::Claude,
+                Some("antigravity") => Provider::Antigravity,
                 Some("compatible") => Provider::Compatible,
                 Some("aero") => Provider::Aero,
                 _ => Provider::Chatgpt,
@@ -136,7 +137,7 @@ impl Session {
             !p.is_null()
                 && !matches!(
                     p.as_str(),
-                    Some("chatgpt" | "claude" | "compatible" | "aero")
+                    Some("chatgpt" | "claude" | "antigravity" | "compatible" | "aero")
                 )
         }) {
             return Err(Error::Invalid("unsupported provider record"));

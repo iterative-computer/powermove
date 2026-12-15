@@ -119,10 +119,10 @@ impl Backend {
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         rows
     }
-    /// Settings › Providers: three providers, each for its harness (the
-    /// Powermove Account for Aero, OpenAI for Codex, Anthropic for Claude
-    /// Code), each row the method, signed in or out with its name (keys
-    /// masked), and the action.
+    /// Settings › Providers: each provider for its harness (the Powermove
+    /// Account for Aero, OpenAI for Codex, Anthropic for Claude Code,
+    /// Antigravity for the installed Antigravity CLI), each row the method,
+    /// signed in or out with its name (keys masked), and the action.
     fn providers_rows(&self) -> Vec<Value> {
         let row = |id: &str, group: &str, label: &str| {
             json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
@@ -338,6 +338,48 @@ impl Backend {
                     format!("Not added. {used}"),
                 ),
             });
+        }
+        // Antigravity keeps its own config and sign-ins; Powermove reads its
+        // connection and lists its models without copying credentials.
+        if let Some(accounts) = &accounts {
+            const ANTIGRAVITY: &str = "Antigravity";
+            let antigravity = accounts.status(Provider::Antigravity);
+            let r = match antigravity.state {
+                State::Connected => {
+                    let mut r = row("antigravity", ANTIGRAVITY, ANTIGRAVITY);
+                    r["value"] = json!("Connected");
+                    r["detail"] = json!(antigravity
+                        .detail
+                        .unwrap_or_else(|| "Signed in with Antigravity.".into()));
+                    r
+                }
+                State::Checking => {
+                    let mut r = row("antigravity", ANTIGRAVITY, ANTIGRAVITY);
+                    r["value"] = json!("Checking…");
+                    r
+                }
+                State::Connecting => {
+                    let mut r = row("antigravity", ANTIGRAVITY, ANTIGRAVITY);
+                    r["value"] = json!("Connecting…");
+                    r
+                }
+                State::Disconnected => action(
+                    row("antigravity", ANTIGRAVITY, ANTIGRAVITY),
+                    "providers.antigravity.refresh",
+                    "Check Again",
+                    "Not signed in. Run `agy login` in Terminal, then Check Again.".into(),
+                ),
+                State::Unavailable => action(
+                    row("antigravity", ANTIGRAVITY, ANTIGRAVITY),
+                    "providers.antigravity.refresh",
+                    "Try Again",
+                    antigravity.detail.unwrap_or_else(|| {
+                        "Install the Antigravity CLI (`agy`) and run `agy login` in Terminal."
+                            .into()
+                    }),
+                ),
+            };
+            rows.push(r);
         }
         rows
     }
@@ -1401,6 +1443,7 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    "providers.antigravity.refresh" => accounts.refresh(Provider::Antigravity),
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {

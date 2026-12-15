@@ -1885,6 +1885,7 @@ export const ACCESS = {
   },
 } as const;
 export const EFFORT: Record<string, string> = {
+  default: "Default",
   none: "None",
   minimal: "Minimal",
   low: "Low",
@@ -1996,7 +1997,9 @@ export function providerName(provider: string) {
     ? "API or local model"
     : provider === "claude"
       ? "Claude"
-      : "ChatGPT";
+      : provider === "antigravity"
+        ? "Antigravity"
+        : "ChatGPT";
 }
 
 /** Review Cuts: cuts the agent asked a person to check come first (in time

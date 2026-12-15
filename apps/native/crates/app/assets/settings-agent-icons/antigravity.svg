@@ -1,0 +1,11 @@
+<svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="antigravity-gradient" x1="10" y1="54" x2="54" y2="10" gradientUnits="userSpaceOnUse">
+<stop stop-color="#4285F4"/>
+<stop offset="0.5" stop-color="#A142F4"/>
+<stop offset="1" stop-color="#F4A142"/>
+</linearGradient>
+</defs>
+<path d="M32 7C34.2 21.4 42.6 29.8 57 32C42.6 34.2 34.2 42.6 32 57C29.8 42.6 21.4 34.2 7 32C21.4 29.8 29.8 21.4 32 7Z" fill="url(#antigravity-gradient)"/>
+<circle cx="47" cy="17" r="4" fill="url(#antigravity-gradient)"/>
+</svg>

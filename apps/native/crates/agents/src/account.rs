@@ -119,6 +119,9 @@ impl DownloadFailure {
 pub struct Model {
     pub id: String,
     pub label: String,
+    /// The heading a picker groups this model under when one provider serves
+    /// several upstream providers (Antigravity's Google and Anthropic models).
+    pub group: Option<String>,
     pub efforts: Vec<String>,
     /// The model the provider runs when none is chosen.
     pub default: bool,
@@ -211,7 +214,11 @@ impl Accounts {
             environment,
             open,
             changed,
-            slots: Mutex::new(BTreeMap::from([("chatgpt", slot()), ("claude", slot())])),
+            slots: Mutex::new(BTreeMap::from([
+                ("chatgpt", slot()),
+                ("claude", slot()),
+                ("antigravity", slot()),
+            ])),
             revision: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             keys: Mutex::default(),
@@ -426,6 +433,7 @@ impl Accounts {
         let result = match provider {
             Provider::Chatgpt => self.chatgpt(job, cancel),
             Provider::Claude => self.claude(job, cancel, MODELS),
+            Provider::Antigravity => self.antigravity(job, cancel),
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
         result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)))
@@ -720,6 +728,238 @@ impl Accounts {
         }
         Ok(status)
     }
+    fn antigravity(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
+        let Some(binary) = self.environment.antigravity_binary() else {
+            return Ok(Status::of(
+                State::Unavailable,
+                Some(
+                    "Antigravity isn't installed. Install the Antigravity CLI (`agy`) and sign in with `agy login`."
+                        .into(),
+                ),
+            ));
+        };
+        if job == Job::Disconnect {
+            return Ok(Status::of(
+                State::Disconnected,
+                Some("Sign out of Antigravity in Terminal with `agy logout`.".into()),
+            ));
+        }
+        let vars = self.environment.antigravity_vars();
+        let mut status = antigravity_status(&binary, &vars, cancel)?;
+        if job == Job::Connect && status.state == State::Disconnected {
+            status.detail =
+                Some("Run `agy login` in Terminal, then check again.".into());
+        }
+        if status.state == State::Connected {
+            self.slots
+                .lock()
+                .unwrap()
+                .get_mut(Provider::Antigravity.name())
+                .unwrap()
+                .finding_models = true;
+            self.bump();
+            let cwd = self.environment.profile.join("antigravity-runtime");
+            match antigravity_models(&binary, &vars, &cwd, MODELS, cancel) {
+                Ok(models) => self.set_models(Provider::Antigravity, models),
+                Err(detail) => {
+                    let slots = self.slots.lock().unwrap();
+                    status.detail = Some(if slots[Provider::Antigravity.name()].models.is_empty() {
+                        detail
+                    } else {
+                        format!("{detail} Showing the last known models.")
+                    });
+                }
+            }
+        }
+        Ok(status)
+    }
+}
+/// Antigravity keeps its own sign-ins and config; Powermove only asks who is
+/// connected and lists the models its ACP session offers.
+fn antigravity_status(
+    binary: &PathBuf,
+    vars: &BTreeMap<String, String>,
+    cancel: &AtomicBool,
+) -> Result<Status, String> {
+    let (code, output) = run(
+        binary,
+        &["login", "--status"],
+        vars,
+        REQUEST,
+        cancel,
+    )?;
+    if code == Some(0) {
+        let line = output
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let email = line
+            .strip_prefix("Signed in as ")
+            .and_then(|rest| rest.split(" (").next())
+            .map(str::trim)
+            .filter(|email| !email.is_empty() && email.len() <= 320 && !email.chars().any(char::is_control));
+        let detail = email
+            .map(|email| format!("Signed in with Antigravity: {email}."))
+            .unwrap_or_else(|| "Signed in with Antigravity.".into());
+        return Ok(Status::of(State::Connected, Some(detail)));
+    }
+    if output.to_ascii_lowercase().contains("not signed in") {
+        return Ok(Status::of(State::Disconnected, None));
+    }
+    let detail = output.trim();
+    Ok(Status::of(
+        State::Unavailable,
+        Some(if detail.is_empty() {
+            "Antigravity did not report a sign-in.".into()
+        } else {
+            detail.chars().take(DETAIL_LIMIT).collect()
+        }),
+    ))
+}
+fn antigravity_group(id: &str, name: &str) -> Option<String> {
+    let lower = id.to_ascii_lowercase();
+    let named = name.trim_start();
+    if lower.starts_with("claude") || named.starts_with("Claude") {
+        Some("Anthropic".into())
+    } else {
+        Some("Google".into())
+    }
+}
+fn antigravity_efforts(config: &Value) -> Vec<String> {
+    let mut efforts = Vec::new();
+    for option in config["configOptions"].as_array().into_iter().flatten() {
+        if option["id"] != "thought_level"
+            && option["id"] != "effort"
+            && option["category"] != "thought_level"
+        {
+            continue;
+        }
+        let mut levels = Vec::new();
+        for entry in option["options"].as_array().into_iter().flatten() {
+            if let Some(value) = text(&entry["value"], 40)
+                && !levels.contains(&value)
+            {
+                levels.push(value);
+            }
+        }
+        if !levels.is_empty() {
+            efforts.push("default".into());
+            efforts.extend(levels);
+        }
+        break;
+    }
+    efforts
+}
+fn antigravity_models(
+    binary: &PathBuf,
+    vars: &BTreeMap<String, String>,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<Model>, String> {
+    std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
+    let mut peer = Peer::start(binary, &["acp"], vars.clone())?;
+    let deadline = Instant::now() + timeout;
+    let remaining = |cancel: &AtomicBool| -> Result<Duration, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Model discovery was cancelled.".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("Antigravity model discovery timed out.".into());
+        }
+        Ok(left)
+    };
+    peer.request(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            },
+            "clientInfo": {"name": "powermove", "title": "Powermove", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        remaining(cancel)?,
+    )?;
+    let session = peer.request(
+        "session/new",
+        json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
+        remaining(cancel)?,
+    )?;
+    let session_id = session["sessionId"]
+        .as_str()
+        .filter(|id| crate::valid_id(id, 200))
+        .map(str::to_owned)
+        .ok_or("Antigravity returned no session.")?;
+    let options = session["configOptions"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|option| option["id"] == "model" || option["category"] == "model")
+        })
+        .ok_or("Antigravity returned no model options.")?;
+    let current = text(&options["currentValue"], 128);
+    let mut entries = Vec::<(String, Option<String>, String, bool)>::new();
+    for entry in options["options"].as_array().into_iter().flatten() {
+        let Some(id) = entry["value"].as_str().filter(|id| is_valid_model_id(id)) else {
+            continue;
+        };
+        if entries.iter().any(|(existing, ..)| existing == id) {
+            continue;
+        }
+        let name = text(&entry["name"], 120).unwrap_or_else(|| id.to_owned());
+        let (group, label) = (antigravity_group(id, &name), name);
+        entries.push((id.to_owned(), group, label, current.as_deref() == Some(id)));
+    }
+    if entries.is_empty() {
+        return Err("Antigravity returned no usable models.".into());
+    }
+    if !entries.iter().any(|(_, _, _, default)| *default) {
+        entries[0].3 = true;
+    }
+    let session_config = session.clone();
+    let mut models = Vec::with_capacity(entries.len());
+    for (id, group, label, is_default) in entries {
+        let config = if is_default {
+            session_config.clone()
+        } else {
+            match peer.request(
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": "model", "value": id}),
+                remaining(cancel)?,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    if cancel.load(Ordering::Acquire)
+                        || error.contains("timed out")
+                        || error.contains("stopped responding")
+                    {
+                        return Err(error);
+                    }
+                    Value::Null
+                }
+            }
+        };
+        let efforts = antigravity_efforts(&config);
+        let default_effort = efforts.iter().any(|effort| effort == "default").then(|| "default".to_owned());
+        models.push(Model {
+            id,
+            label,
+            group,
+            efforts,
+            default: is_default,
+            aliases: vec![],
+            default_effort,
+        });
+    }
+    let _ = peer.request(
+        "session/close",
+        json!({"sessionId": session_id}),
+        Duration::from_secs(2),
+    );
+    Ok(models)
 }
 fn text(value: &Value, limit: usize) -> Option<String> {
     value
@@ -796,6 +1036,7 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             models.push(Model {
                 id: id.into(),
                 label: codex_model_label(name.as_deref().unwrap_or(id)),
+                group: None,
                 efforts: entry["supportedReasoningEfforts"]
                     .as_array()
                     .into_iter()
@@ -1096,6 +1337,7 @@ fn claude_listing<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<Model> {
         models.push(Model {
             label,
             id,
+            group: None,
             efforts,
             default: is_default,
             aliases: resolved.into_iter().collect(),
@@ -1119,6 +1361,7 @@ fn claude_listing<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<Model> {
                         format!("{family} {version}")
                     },
                 ),
+                group: None,
                 efforts,
                 default: true,
                 aliases: vec![],

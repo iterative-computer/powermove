@@ -531,6 +531,7 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<Model>, String> {
             Some(Model {
                 id: catalogue_id(id),
                 label,
+                group: None,
                 default_effort: level(&m["defaultEffort"]).filter(|e| efforts.contains(e)),
                 efforts,
                 default: m["default"] == true,

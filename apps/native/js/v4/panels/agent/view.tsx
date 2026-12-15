@@ -878,9 +878,15 @@ export function harnessMode(s: Snapshot): boolean {
 }
 /** The provider (Settings › Providers) a harness's model runs on: Aero's
  * every model is Powermove inference. */
-export function providerGroup(harness: string, model: string): string {
+export function providerGroup(
+  harness: string,
+  model: string,
+  sections?: [string, string][],
+): string {
   if (harness === "chatgpt") return "OpenAI";
   if (harness === "claude") return "Anthropic";
+  if (harness === "antigravity")
+    return sections?.find(([id]) => id === model)?.[1] ?? (model.startsWith("claude") ? "Anthropic" : "Google");
   return model === FAKE_MODEL ? "Development" : "Powermove";
 }
 /** The development switch's demo model. */
@@ -917,6 +923,7 @@ const PICK_SETTLE_MS = 2000;
 function providerMark(harness: string, group: string): string {
   if (harness === "claude") return "claude";
   if (harness === "chatgpt") return "chatgpt";
+  if (harness === "antigravity") return group === "Anthropic" ? "claude" : "antigravity";
   return group === "Powermove" ? "powermove" : "compatible";
 }
 /** A model label's context note ("Opus 5.5 (1M context)" → "1M"), when it
@@ -938,20 +945,36 @@ export function chooserName(models: [string, string][], id: string, label: strin
   return context && shared ? `${base} (${context})` : base;
 }
 /** The account heading a harness's model is listed under in the chooser. */
-export function accountHeading(harness: string, model: string, n?: NativeFacts): string {
+export function accountHeading(
+  harness: string,
+  model: string,
+  n?: NativeFacts,
+  sections?: [string, string][],
+): string {
   if (harness === "chatgpt") return n?.accounts?.chatgpt ?? "ChatGPT";
   if (harness === "claude") return n?.accounts?.claude ?? "Claude";
+  if (harness === "antigravity")
+    return (
+      sections?.find(([id]) => id === model)?.[1] ??
+      n?.accounts?.antigravity ??
+      (model.startsWith("claude") ? "Anthropic" : "Google")
+    );
   return model === FAKE_MODEL ? "Development" : "Powermove";
 }
 /** A chooser heading's small mark: its provider's. */
 function headingIcon(heading: string): string {
   if (heading === "ChatGPT" || heading === "OpenAI API key") return "provider.chatgpt";
-  if (heading === "Claude" || heading === "Anthropic API key") return "provider.claude";
+  if (heading === "Claude" || heading === "Anthropic" || heading === "Anthropic API key")
+    return "provider.claude";
+  if (heading === "Antigravity" || heading === "Google") return "provider.antigravity";
   return heading === "Powermove" ? "provider.powermove" : "provider.compatible";
 }
 /** Each harness's own mark in the chooser's rail. */
 function harnessMark(harness: string): string {
-  return harness === "aero" ? "powermove" : harness === "chatgpt" ? "chatgpt" : "claude";
+  if (harness === "aero") return "powermove";
+  if (harness === "chatgpt") return "chatgpt";
+  if (harness === "antigravity") return "antigravity";
+  return "claude";
 }
 /** The chosen harness has no account yet (Aero: the Powermove account): the
  * chooser leads to Settings › Providers. */
@@ -981,6 +1004,7 @@ export function aeroLowCreditsCopy(
 export function signInCopy(harness: string): string {
   if (harness === "chatgpt") return "Sign in to ChatGPT in Settings › Providers";
   if (harness === "claude") return "Sign in to Claude in Settings › Providers";
+  if (harness === "antigravity") return "Sign in to Antigravity in Settings › Providers";
   return "Sign in to Powermove in Settings › Providers";
 }
 /** One row of the window's field menu (the kit's searchable menu). */
@@ -3994,7 +4018,7 @@ function Composer({
   const shownModel = harnessModel(s, n);
   // The model's reasoning effort is its own menu beside the model's; a
   // model with no effort levels lists none, and the pill has no effort part.
-  const efforts = s.catalog.efforts.filter((e) => e && e !== "default");
+  const efforts = s.catalog.efforts.filter((e) => e);
   // A level just picked from this model's own list shows in the pill at
   // once, before the kernel's next publication carries it (nothing flickers
   // back). Only a level: a picked model's levels and default come with the
@@ -4078,18 +4102,28 @@ function Composer({
     const shown = harnessModel(s, n);
     const groups = new Map<string, MenuOption[]>();
     for (const { v, label } of listed) {
-      const heading = accountHeading(harness, v, n);
+      const heading = accountHeading(harness, v, n, s.catalog.modelSections);
       const rows = groups.get(heading) ?? [];
       rows.push({
         kind: "model",
         label: chooserName(s.catalog.models, v, label),
         value: `model:${v}`,
         checked: v === shown,
-        icon: `provider.${harness === "aero" ? aeroModelMark(v) : providerMark(harness, providerGroup(harness, v))}`,
+        icon: `provider.${harness === "aero" ? aeroModelMark(v) : providerMark(harness, providerGroup(harness, v, s.catalog.modelSections))}`,
       });
       groups.set(heading, rows);
     }
-    const order = ["Powermove", "ChatGPT", "OpenAI API key", "Claude", "Anthropic API key", "Development"];
+    const order = [
+      "Powermove",
+      "ChatGPT",
+      "OpenAI API key",
+      "Claude",
+      "Anthropic API key",
+      "Antigravity",
+      "Google",
+      "Anthropic",
+      "Development",
+    ];
     const rank = (heading: string) => order.indexOf(heading) >>> 0;
     for (const heading of [...groups.keys()].sort((a, b) => rank(a) - rank(b)))
       options.push({ kind: "heading", label: heading, value: "", icon: headingIcon(heading) }, ...groups.get(heading)!);

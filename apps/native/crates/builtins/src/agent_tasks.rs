@@ -149,13 +149,20 @@ fn display(provider: Provider) -> &'static str {
     match provider {
         Provider::Chatgpt => "ChatGPT",
         Provider::Claude => "Claude",
+        Provider::Antigravity => "Antigravity",
         Provider::Compatible => "Connected model",
         Provider::Aero => "Aero",
     }
 }
 /// Main's `orchestrationProviders`, from the composer's own catalog.
 fn providers(link: &AgentLink) -> Vec<Value> {
-    [Provider::Chatgpt, Provider::Claude, Provider::Compatible, Provider::Aero]
+    [
+        Provider::Chatgpt,
+        Provider::Claude,
+        Provider::Antigravity,
+        Provider::Compatible,
+        Provider::Aero,
+    ]
         .into_iter()
         .filter(|&provider| provider != Provider::Aero || link.available(provider))
         .map(|p| {
@@ -1999,6 +2006,7 @@ fn report_run(
     let harness = match run.provider_instance_id {
         pm_agents::Provider::Chatgpt => Harness::Codex,
         pm_agents::Provider::Claude => Harness::ClaudeCode,
+        pm_agents::Provider::Antigravity => Harness::Powermove,
         pm_agents::Provider::Compatible => Harness::Powermove,
         pm_agents::Provider::Aero => Harness::Powermove,
     };

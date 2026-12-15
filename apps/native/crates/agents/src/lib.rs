@@ -7,6 +7,7 @@
 pub const AGENT_INSTRUCTIONS: &str = include_str!("agent/instructions.md");
 pub mod account;
 pub mod agent_surface;
+pub mod antigravity;
 pub mod aero;
 pub mod approvals;
 pub mod citations;
@@ -63,6 +64,7 @@ pub enum ApprovalMode {
 pub enum Provider {
     Chatgpt,
     Claude,
+    Antigravity,
     Compatible,
     Aero,
 }
@@ -71,6 +73,7 @@ impl Provider {
         match self {
             Self::Chatgpt => "chatgpt",
             Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
             Self::Compatible => "compatible",
             Self::Aero => "aero",
         }

@@ -460,6 +460,7 @@ fn provider_cannot_switch_during_run_and_model_uses_catalog_ids() {
         resolves: vec![],
         default_efforts: vec![],
         skills: vec![],
+        model_sections: vec![],
     };
     p.set_provider("t", Provider::Claude, "sonnet".into(), catalog.clone())
         .unwrap();
@@ -1266,6 +1267,7 @@ fn new_ui_thread_preserves_provider_model_effort_and_requires_its_own_computer_g
             resolves: vec![],
             default_efforts: vec![],
             skills: vec![],
+            model_sections: vec![],
         },
     )
     .unwrap();
@@ -1324,6 +1326,7 @@ fn switching_models_keeps_only_an_effort_the_new_model_takes() {
         resolves: vec![],
         default_efforts: vec![],
         skills: vec![],
+        model_sections: vec![],
     };
     p.set_provider("t", Provider::Chatgpt, "deep".into(), catalog)
         .unwrap();
@@ -1406,6 +1409,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
         ],
         default_efforts: vec![],
         skills: vec![],
+        model_sections: vec![],
     };
     assert!(
         !catalog
@@ -1479,6 +1483,7 @@ fn effort_catalog() -> Catalog {
         // The provider names Sol's default; Astra's is left to the usual one.
         default_efforts: vec![("sol".into(), "xhigh".into())],
         skills: vec![],
+        model_sections: vec![],
     }
 }
 #[test]

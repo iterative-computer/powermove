@@ -151,6 +151,9 @@ pub struct Catalog {
     pub efforts: Vec<String>,
     /// Each listed model's own reasoning efforts (main's per-model choices).
     pub model_efforts: Vec<(String, Vec<String>)>,
+    /// The heading a model is grouped under when one provider serves
+    /// several upstream providers (Antigravity's Google and Anthropic models).
+    pub model_sections: Vec<(String, String)>,
     pub claude: bool,
     /// What a saved choice that is not a listed model stands for: `""` is the
     /// model the provider runs when none is chosen; an alias (Claude's
@@ -204,12 +207,13 @@ impl Catalog {
         }
     }
     /// The efforts the effort picker offers for `model`: the ones that model
-    /// takes, never an empty "Default". None: the model has no effort levels
-    /// and the picker is hidden.
+    /// takes, never an empty "Default". A provider's own `"default"` level is
+    /// listed when it has one. None: the model has no effort levels and the
+    /// picker is hidden.
     pub fn effort_choices(&self, model: &str) -> Vec<String> {
         self.efforts_for(model)
             .into_iter()
-            .filter(|e| !e.is_empty() && e != "default")
+            .filter(|e| !e.is_empty())
             .collect()
     }
     /// The effort `model` runs at for a saved choice: the choice when the

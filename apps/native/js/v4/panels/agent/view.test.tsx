@@ -2638,6 +2638,56 @@ test("with the Codex and Claude Code harnesses the chooser heads their models wi
     root.dispose();
   }
 });
+test("the Antigravity harness groups models under Google and Anthropic and offers its Default effort", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.catalog = {
+    ...harnessCatalog(
+      [
+        ["gemini-4-neon", "Gemini 4 Neon"],
+        ["claude-opus-5-5", "Claude Opus 5.5"],
+      ],
+      ["default", "low", "medium", "high", "xhigh"],
+    ),
+    providers: [
+      ["aero", "Aero"],
+      ["claude", "Claude Code"],
+      ["chatgpt", "Codex"],
+      ["antigravity", "Antigravity"],
+    ],
+    modelSections: [
+      ["gemini-4-neon", "Google"],
+      ["claude-opus-5-5", "Anthropic"],
+    ],
+    defaultEffort: "default",
+  };
+  p.snapshot.settings.provider = "antigravity";
+  p.snapshot.settings.model = "claude-opus-5-5";
+  p.snapshot.settings.effort = "default";
+  const asked: Parameters<Menu>[0][] = [];
+  await root.render(
+    <AgentView
+      publication={p}
+      menu={async (r) => {
+        asked.push(r);
+        return null;
+      }}
+      send={() => {}}
+    />,
+  );
+  expect(byId(root, "agent-model").props.label).toBe("Model, Claude Opus 5.5");
+  expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, Default");
+  await root.drive(byId(root, "agent-model").id, "click");
+  expect(
+    chooserRows(asked[0]!).filter(([kind]) => kind !== "harness" && kind !== "add"),
+  ).toEqual([
+    ["heading", "Google", null, "provider.antigravity", false, false],
+    ["model", "Gemini 4 Neon", false, "provider.antigravity", false, false],
+    ["heading", "Anthropic", null, "provider.claude", false, false],
+    ["model", "Claude Opus 5.5", true, "provider.claude", false, false],
+  ]);
+  root.dispose();
+});
 test("a harness with no models offers one action and no card; one that couldn't start offers Try Again", async () => {
   for (const [connection, rows, action] of [
     ["connected", [["status", "Sign in to Claude in Settings › Providers"], ["action", "Connect a provider…"]], "providers:"],

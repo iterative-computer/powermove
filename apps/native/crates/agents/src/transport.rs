@@ -2,7 +2,7 @@
 //! Pipe writes have their own worker so a runtime which stops reading stdin
 //! cannot prevent cancellation, timeouts, or process-group termination.
 use crate::{
-    Effects, Event, claude, codex, codex_exec,
+    Effects, Event, antigravity, claude, codex, codex_exec,
     delivery::{self, Delivery, Surface},
     protocol::Lines,
 };
@@ -51,6 +51,7 @@ impl ProcessSpec {
 pub enum Machine {
     Codex(codex::Client),
     Claude(claude::Client),
+    Antigravity(antigravity::Client),
     CodexExec {
         client: codex_exec::Client,
         output: PathBuf,
@@ -61,6 +62,7 @@ impl Machine {
         match self {
             Self::Codex(_) => Surface::Codex,
             Self::Claude(_) => Surface::Claude,
+            Self::Antigravity(_) => Surface::Antigravity,
             Self::CodexExec { .. } => Surface::CodexExec,
         }
     }
@@ -68,6 +70,7 @@ impl Machine {
         match self {
             Self::Codex(c) => c.receive(v, now),
             Self::Claude(c) => c.receive(v),
+            Self::Antigravity(c) => c.receive(v),
             Self::CodexExec { client, .. } => client.receive(v),
         }
     }
@@ -75,6 +78,7 @@ impl Machine {
         match self {
             Self::Codex(c) => c.tick(now),
             Self::Claude(c) => c.tick(now),
+            Self::Antigravity(c) => c.tick(now),
             Self::CodexExec { client, .. } => client.tick(now),
         }
     }
@@ -82,6 +86,7 @@ impl Machine {
         match self {
             Self::Codex(c) => c.stopped(reason),
             Self::Claude(c) => c.stopped(reason),
+            Self::Antigravity(c) => c.stopped(reason),
             Self::CodexExec { client, .. } => client.stopped(reason),
         }
     }
@@ -127,11 +132,13 @@ impl Machine {
             Action::Answer { run, item, answers } => match self {
                 Self::Codex(c) => optional(c.answer(&run, &item, &answers)),
                 Self::Claude(c) if c.run_id() == run => optional(c.answer(&item, &answers)),
+                Self::Antigravity(c) if c.run_id() == run => optional(c.answer(&item, &answers)),
                 _ => warning("No held question for this run".into()),
             },
             Action::Cancel(run) => match self {
                 Self::Codex(c) => optional(c.cancel(&run, now)),
                 Self::Claude(c) if c.run_id() == run => cancel(c.cancel()),
+                Self::Antigravity(c) if c.run_id() == run => optional(c.cancel(&run)),
                 Self::CodexExec { client, .. } if client.run_id() == run => cancel(client.cancel()),
                 _ => warning("No active run with this id".into()),
             },
@@ -182,7 +189,7 @@ impl Handle {
         true
     }
     pub fn supports_live_steering(&self) -> bool {
-        self.surface != Surface::CodexExec
+        !matches!(self.surface, Surface::CodexExec | Surface::Antigravity)
     }
     /// On saturation, returns the original action for a later retry.
     /// Asks the worker to cancel `run`, from any thread, for as long as the

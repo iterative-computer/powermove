@@ -51,6 +51,8 @@ fn environment(profile: &Path, mode: &str) -> Environment {
             ("PATH".into(), std::env::var("PATH").unwrap()),
             ("PM_FAKE_PROVIDER".into(), mode.into()),
             ("CLAUDE_BINARY".into(), fake.to_string_lossy().into_owned()),
+            // The fake peer tests never discover a real Antigravity CLI.
+            ("ANTIGRAVITY_BINARY".into(), String::new()),
         ]),
         tools: vec!["get_project_state".into()],
         composition_tools: vec!["get_project_state".into()],

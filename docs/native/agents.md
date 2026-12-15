@@ -18,7 +18,14 @@ A panel run is real, from keystroke to durable reply:
    managed update under `<profile>/runtimes`, then `Resources/<name>/bin/<name>`.
    Isolated homes are `codex-runtime` and `claude-runtime` in the profile.
    Editor ChatGPT runs use App Server; Project runs use `codex exec`; Claude uses
-   stream-json. Providers reach tools through `--powermove-mcp`.
+   stream-json. Antigravity runs over its ACP stdio server (`agy acp`) with the
+   person's installed CLI, environment, config and sign-ins; its sessions list
+   the Powermove tool server in `session/new`. User MCP registrations from
+   Claude/Codex settings are converted into ACP servers for Project/Computer
+   runs (SSE servers are skipped with a warning), and the editing skill library
+   is written under the run workspace's `.agents/skills/` so Antigravity
+   discovers it as project skills. Providers reach tools through
+   `--powermove-mcp`.
 5. The `pm-agent-runs` worker polls events into the panel and publishes. A Backend
    lock is not held while it does. A failed save keeps the event for retry.
    Reply and reasoning fragments (`Event::streamed`) and composer typing are
@@ -43,7 +50,17 @@ account says now; the panel keeps a live run's conversation after sign-out.
 
 The composer has Access, provider, model and effort pop-ups, filled from the same
 workers. Access has no Full choice, because no consent alert exists. Question and
-approval cards answer through their own buttons.
+approval cards answer through their own buttons. Antigravity's status comes from
+`agy login --status` and its models from an ACP `session/new` config option; to
+map each model's effort levels it selects each model in that temporary session
+(closed with `session/close`) and reads the returned `thought_level` config
+option. Its picker groups Google and Anthropic models under their upstream
+provider and offers a Default effort plus the model's own levels. Antigravity
+runs share the person's installed environment, while Powermove selects the ACP
+session mode by access: Editor stays on Default and the client allows only
+Powermove's MCP tool while refusing provider shell/edit permissions, Project
+uses Accept edits and asks before shell commands (external paths are refused),
+and Computer has no extra prompts.
 
 Composition-only runs differ from main on purpose. Main returns a structured plan
 that the renderer applies. Here the run edits through its MCP session, limited to
@@ -79,6 +96,11 @@ Open:
 - `INSTRUCTIONS` in `launch.rs` is a short stand-in for main's generated workspace
   instructions, and user MCP servers and skills aren't shared into the homes.
 - Project access has no OS confinement host for Compatible-only workspace tools.
+- Antigravity uses the person's own installed CLI/config (not an isolated profile
+  home), skips SSE user MCP servers, and only shares Powermove's editing skill
+  library under `.agents/skills`, not Claude/Codex user skills. Editor runs gate
+  Antigravity's shell/edit tools through ACP permission requests, but read-only
+  provider tools that never ask permission are not blocked by ACP.
 
 The sections below are older dated notes.
 

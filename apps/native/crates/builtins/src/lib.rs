@@ -720,6 +720,7 @@ impl Builtins {
         let provider_of = |name: &str| match name {
             "chatgpt" => Provider::Chatgpt,
             "claude" => Provider::Claude,
+            "antigravity" => Provider::Antigravity,
             "aero" => Provider::Aero,
             _ => Provider::Compatible,
         };
@@ -741,6 +742,7 @@ impl Builtins {
                 let name = match provider {
                     Provider::Chatgpt => "ChatGPT",
                     Provider::Claude => "Claude",
+                    Provider::Antigravity => "Antigravity",
                     Provider::Compatible => "your compatible provider",
                     Provider::Aero => "Aero",
                 };
@@ -990,6 +992,7 @@ impl Builtins {
         let provider = match provider {
             "chatgpt" => Provider::Chatgpt,
             "claude" => Provider::Claude,
+            "antigravity" => Provider::Antigravity,
             "compatible" => Provider::Compatible,
             _ => Provider::Aero,
         };

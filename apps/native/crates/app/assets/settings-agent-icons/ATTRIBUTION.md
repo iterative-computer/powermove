@@ -6,3 +6,4 @@
 - Gemini CLI shows the installed Gemini app icon when available. The fallback is Apple’s `terminal` SF Symbol because Google requires approval to use its product icons. [Google product icon guidelines](https://partnermarketinghub.withgoogle.com/brands/google/branding-guidelines/how-to-show-googles-brand/#product-icons)
 - Installed app icons come from macOS through `NSWorkspace`. Any Other Agent uses Apple’s `puzzlepiece.extension` SF Symbol.
 - In the Agent panel's chooser, the OpenAI blossom and the Claude logo also mark the OpenAI and Anthropic models in Aero's Powermove catalogue (which model a row names); other providers' rows show Pierre's neutral sparkle.
+- `antigravity.svg` is a fallback mark drawn for Powermove (not an official Google asset); it identifies Antigravity in Settings › Agents and in the Agent panel’s chooser. Antigravity and its logo belong to Google.

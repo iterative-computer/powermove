@@ -219,6 +219,7 @@ fn frozen_slash_oracle_matches_78_source_executions() {
         resolves: vec![],
         default_efforts: vec![],
         skills: vec![],
+        model_sections: vec![],
     };
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 78);

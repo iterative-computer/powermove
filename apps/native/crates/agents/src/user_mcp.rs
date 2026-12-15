@@ -14,6 +14,46 @@ pub struct Loaded {
 /// An absent explicit HOME means no discovery (fixture environments default shut).
 pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>) -> Loaded {
     let mut out = Loaded::default();
+    // Antigravity's own config is loaded by Antigravity itself; the
+    // registrations Powermove shares with Claude/Codex are converted into ACP
+    // servers for Project/Computer runs (Editor runs stay inside Powermove's tools).
+    if provider == Provider::Antigravity {
+        if access == Access::Editor {
+            return out;
+        }
+        let claude = load(Provider::Claude, access, vars);
+        let codex = load(Provider::Chatgpt, access, vars);
+        for warning in claude.warnings.into_iter().chain(codex.warnings) {
+            if !out.warnings.contains(&warning) {
+                out.warnings.push(warning);
+            }
+        }
+        out.servers = claude.servers;
+        for (name, server) in codex.servers {
+            if out.servers.contains_key(&name) {
+                out.warnings.push(format!(
+                    "User MCP server {} is defined in both Claude and Codex settings; using Claude's.",
+                    safe_name(&name)
+                ));
+            } else {
+                out.servers.insert(name, server);
+            }
+        }
+        let unsupported: Vec<String> = out
+            .servers
+            .iter()
+            .filter(|(_, server)| server["type"] == "sse")
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in unsupported {
+            out.servers.remove(&name);
+            out.warnings.push(format!(
+                "User MCP server {} uses SSE, which Antigravity does not support; skipped.",
+                safe_name(&name)
+            ));
+        }
+        return out;
+    }
     // v1 allowed these integrations for all three Claude/Codex access levels.
     // Launch checks fresh Computer consent before loading; compatible runs
     // have no corresponding v1 integration and must not discover registrations.
@@ -48,7 +88,7 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
                     .or_else(|| nonempty("HOME").map(|p| p.join(".codex")))
                     .map(|p| p.join("config.toml"))
             }),
-        Provider::Compatible => None,
+        Provider::Compatible | Provider::Antigravity => None,
     };
     let Some(path) = path else {
         return out;
@@ -238,6 +278,92 @@ fn parse(provider: Provider, source: &str) -> Option<Value> {
     Some(item(document.as_item()))
 }
 impl Loaded {
+    /// Convert validated Claude/Codex user servers to ACP `mcpServers`
+    /// entries. Stdio entries omit `type`; HTTP entries use ACP's header list.
+    pub fn antigravity_servers(&self, vars: &BTreeMap<String, String>) -> Vec<Value> {
+        let mut out = Vec::new();
+        for (name, server) in &self.servers {
+            let Some(settings) = server.as_object() else {
+                continue;
+            };
+            if let Some(command) = settings
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let args = settings
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let mut env = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some(values) = settings.get("env").and_then(Value::as_object) {
+                    for (key, value) in values {
+                        if let Some(value) = value.as_str()
+                            && seen.insert(key.clone())
+                        {
+                            env.push(json!({"name": key, "value": value}));
+                        }
+                    }
+                }
+                if let Some(names) = settings.get("env_vars").and_then(Value::as_array) {
+                    for key in names.iter().filter_map(Value::as_str) {
+                        if seen.insert(key.to_owned())
+                            && let Some(value) = vars.get(key)
+                        {
+                            env.push(json!({"name": key, "value": value}));
+                        }
+                    }
+                }
+                out.push(json!({
+                    "name": name,
+                    "command": command,
+                    "args": args,
+                    "env": env
+                }));
+                continue;
+            }
+            let Some(url) = settings
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let mut headers = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for field in ["headers", "http_headers"] {
+                if let Some(values) = settings.get(field).and_then(Value::as_object) {
+                    for (key, value) in values {
+                        if let Some(value) = value.as_str()
+                            && seen.insert(key.clone())
+                        {
+                            headers.push(json!({"name": key, "value": value}));
+                        }
+                    }
+                }
+            }
+            if let Some(key) = settings.get("bearer_token_env_var").and_then(Value::as_str)
+                && let Some(token) = vars.get(key)
+                && seen.insert("Authorization".into())
+            {
+                headers.push(json!({"name": "Authorization", "value": format!("Bearer {token}")}));
+            }
+            out.push(json!({
+                "name": name,
+                "type": "http",
+                "url": url,
+                "headers": headers
+            }));
+        }
+        out
+    }
     pub fn codex_argv(&self) -> Vec<String> {
         fn inline(v: &Value) -> String {
             match v {

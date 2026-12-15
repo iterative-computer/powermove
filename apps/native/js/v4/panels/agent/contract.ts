@@ -113,6 +113,9 @@ export interface Snapshot {
     efforts: string[];
     /** The effort the current model runs at when none is chosen. */
     defaultEffort?: string;
+    /** The heading a model is grouped under when one provider serves
+     *  several upstream providers (Antigravity's Google and Anthropic models). */
+    modelSections?: [string, string][];
     /** The editing skills: name and one-line description. */
     skills?: [string, string][];
   };
