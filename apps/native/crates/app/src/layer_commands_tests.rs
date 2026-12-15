@@ -548,6 +548,45 @@ fn a_nudge_moves_a_3d_layer_in_scene_units() {
     assert_eq!(value(&kernel, "position.y"), Some(1.));
 }
 
+/// The menu a click on a timeline link opens lists the layers to follow. It
+/// was looked up by the layer menu's old "Parent" label and came up empty
+/// once that submenu read "Link Layers".
+#[test]
+fn the_link_menu_lists_what_the_clicked_layer_can_follow() {
+    let (_actor, kernel) = open(&[
+        layer("rig", "null", 0., 0., 0., "#ffffff", ""),
+        layer("a", "solid", 0., 0., 0., "#ffffff", "")
+            .replace(r#""parent":null"#, r#""parent":"rig""#),
+        layer("b", "solid", 0., 0., 0., "#ffffff", ""),
+        layer("d", "audio", 0., 0., 0., "#ffffff", ""),
+    ]);
+    let menu = |p: &Published, layer: &str, ids: &[&str]| -> Vec<(serde_json::Value, bool)> {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        link_menu(p, layer, &ids)
+            .iter()
+            .map(|row| (row["args"][0].clone(), row["checked"] == true))
+            .collect()
+    };
+    let (none, id) = (serde_json::Value::Null, |v: &str| serde_json::json!(v));
+    let p = select(&kernel, &[]);
+    assert_eq!(
+        menu(&p, "b", &["b"]),
+        [(none.clone(), true), (id("rig"), false), (id("a"), false)]
+    );
+    // The layer it follows is checked.
+    assert_eq!(
+        menu(&p, "a", &["a"]),
+        [(none.clone(), false), (id("rig"), true), (id("b"), false)]
+    );
+    // With everything selected, the null is still there to choose.
+    let p = select(&kernel, &["rig", "a", "b"]);
+    assert_eq!(
+        menu(&p, "b", &["rig", "a", "b"]),
+        [(none, false), (id("rig"), false), (id("a"), false)]
+    );
+    assert!(menu(&p, "gone", &["gone"]).is_empty());
+}
+
 /// Properties' Parent and Track Matte pop-ups list their rows when they
 /// open (`host_rows`), read on the main thread from the publication: the
 /// same layers the kernel's relation questions allow, asked one layer at a
