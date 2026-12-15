@@ -7,6 +7,8 @@
 import { Component, createContext, type ComponentChildren } from "preact";
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReferenceTag, References, useCompletions } from "./completions";
+import { Commenting, useCommentBox } from "./comments";
+import { intent, type Route } from "./intent";
 import { reviewBridge, type ReviewOptions } from "./review";
 import type { BuiltinEnv } from "../../src/builtin";
 import { citationLabel, quoteSelection, isCitation, type Citation } from "./citations";
@@ -529,17 +531,13 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
     });
     setEditing(null);
   };
-  if (!quotes.length) return null;
+  if (!quotes.some((q) => !q.review)) return null;
   return (
     <div
       label="Quoted context"
       style={{ ...row, flexWrap: "wrap", gap: t("metrics.gap") }}
     >
-      {quotes.map((q, i) => q.review ? (
-        <ReferenceTag key={q.messageId} quote={q} remove={() => send({
-          type:"citations",citations:quotes.filter((_,index)=>index!==i)
-        })} />
-      ) : (
+      {quotes.map((q, i) => q.review ? null : (
         <div
           key={i}
           role="group"
@@ -3960,14 +3958,19 @@ function Composer({
   // draft can be written; the chooser and one line under it lead to
   // Settings › Providers.
   const signedOut = harnessSignedOut(s, n);
-  const fieldDisabled = harness ? s.composerDisabled : disabled;
+  // The one box also takes comments, when Comments is there to keep them.
+  const box = useContext(Commenting);
+  const comments = box?.target;
+  const fieldDisabled = harness || comments ? s.composerDisabled : disabled;
   const acceptsFiles = !disabled && s.attachments.length < 6;
   const dropTarget = acceptsFiles && (dragging || n.dropTarget);
   const placeholder = !available && !harness
     ? "Connect an agent to start"
     : working
       ? "Add direction…"
-      : "Ask, edit, build anything.";
+      : comments
+        ? "Ask for a change or leave a comment…"
+        : "Ask, edit, build anything.";
   const hasDraft = s.draft.text.trim().length > 0 || s.attachments.length > 0 || !!s.draft.citations?.length;
   // The composer's one surface: lifted off the panel; in the popover, whose
   // ground is the floating surface, a step more. Drops add only the
@@ -4258,6 +4261,88 @@ function Composer({
         ? "Send direction"
         : "Send";
   const completions = useCompletions(s,n,send);
+  const reviewRefs = (s.draft.citations ?? []).filter((q) => q.review);
+  // Where the words go: a change for the agent, or a note for the team. The
+  // sentence decides; the person can switch it beside Send. What only the
+  // agent can take (files, quotes, commands, an answer) always goes to it.
+  const commentFiles = comments?.files ?? [];
+  const agentOnly =
+    !comments ||
+    s.attachments.length > 0 ||
+    n.needsAnswer ||
+    (s.draft.citations ?? []).some((q) => !q.review) ||
+    s.queue?.some((q) => q.editing) === true;
+  const [chosen, choose] = useState<Route | null>(null);
+  const routeOf = (text: string): Route =>
+    agentOnly || text.startsWith("/")
+      ? "ask"
+      : commentFiles.length
+        ? "comment"
+        : (chosen ??
+          (working || !text.trim() ? "ask" : intent(text, comments!.people)));
+  const route = routeOf(s.draft.text);
+  const commenting = route === "comment";
+  const begun = s.draft.text.trim().length > 0 || reviewRefs.length > 0 || commentFiles.length > 0;
+  const routeShown = !agentOnly && !s.draft.text.startsWith("/") && (begun || chosen !== null);
+  // A comment keeps the frame it was started on.
+  const here = comments ? comments.project + comments.composition : "";
+  const at = box?.start ? " at " + box.start.time : "";
+  useLayoutEffect(() => {
+    if (here && begun && !box?.start) box?.begin();
+  }, [here, begun, !box?.start]);
+  const hadDraft = useRef(begun);
+  useLayoutEffect(() => {
+    if (hadDraft.current && !begun) {
+      choose(null);
+      box?.forget();
+    }
+    hadDraft.current = begun;
+  }, [begun]);
+  const asked = useRef(box?.asked ?? 0);
+  useLayoutEffect(() => {
+    if (!box || asked.current === box.asked) return;
+    asked.current = box.asked;
+    choose("comment");
+    box.begin();
+  }, [box?.asked]);
+  const [posting, setPosting] = useState(false);
+  const [postFault, setPostFault] = useState("");
+  // The posted words, so the field can let go of exactly those.
+  const [posted, setPosted] = useState<string>();
+  const postComment = async (text: string) => {
+    if (!box || posting) return;
+    if (!text.trim() && !reviewRefs.length && !commentFiles.length) return;
+    setPosting(true);
+    setPostFault("");
+    try {
+      await box.post(
+        text.trim(),
+        reviewRefs.map((q) => ({ kind: q.review!.kind, id: q.review!.id })),
+      );
+      const now = latest.current;
+      const words = now.draft.text;
+      // Anything typed since stays.
+      if (words === text) {
+        setPosted(text);
+        if (text)
+          send({
+            type: "draft",
+            text: "",
+            selection: [0, 0],
+            base: text,
+            ...(now.draft.sent === undefined ? {} : { composerEpoch: now.draft.sent }),
+          });
+        if (now.draft.citations?.length)
+          send({ type: "citations", citations: now.draft.citations.filter((q) => !q.review) });
+      }
+      choose(null);
+      box.forget();
+    } catch (error) {
+      setPostFault(String(error).replace(/^Error: /, ""));
+    } finally {
+      setPosting(false);
+    }
+  };
   const edit = (event: SurfaceEvent) => {
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
@@ -4275,6 +4360,9 @@ function Composer({
   // The "+" menu: what can go with the draft (files or a screen region).
   const full = s.attachments.length >= 6;
   const canAttach = !disabled;
+  const noCapture = commenting ? commentFiles.length >= 6 : !canAttach || full;
+  const capture = () =>
+    commenting ? box?.file("capture") : send({ type: "pickRegion" });
   const canApprove = !!menu && !working && !s.composerDisabled;
   const openAdd = (anchor: number) => {
     awaiting.current = null;
@@ -4341,7 +4429,9 @@ function Composer({
       send({ type: "setModel", model: latest.current.settings.model, effort: choice });
     });
   };
-  const ready = !disabled && !submitting && s.sendable;
+  const ready = commenting
+    ? begun && !posting
+    : !disabled && !submitting && s.sendable;
   // Send and Stop are one circle at the row's end: a dim disc while there
   // is nothing to send, the text ink once there is (or while a run can be
   // stopped). With a draft during a run, Stop steps back beside Send.
@@ -4408,7 +4498,7 @@ function Composer({
         marginBottom: t("metrics.text_padding"),
       }}
     >
-      {(s.attachments.length > 0 || dropTarget || (s.draft.citations?.length ?? 0) > 0) && (
+      {(s.attachments.length > 0 || dropTarget || (s.draft.citations ?? []).some((q) => !q.review)) && (
         <div
           style={{
             ...column,
@@ -4445,6 +4535,97 @@ function Composer({
           )}
         </div>
       )}
+      {/* Tagged layers and comments sit in the prompt's own line, ahead of
+          the text, and the text wraps after them. */}
+      <div
+        style={{
+          ...row,
+          flexWrap: "wrap",
+          alignItems: "start",
+        }}
+      >
+      {commenting && commentFiles.map((f) => (
+        <div
+          key={f.path}
+          role="group"
+          label={f.name}
+          title={f.name}
+          style={{
+            ...row,
+            ...shrink,
+            maxWidth: t("metrics.toolbar_title_width"),
+            height: t("metrics.hit"),
+            marginLeft: t("space.sm"),
+            marginTop: t("space.xs"),
+            gap: t("space.xs"),
+            paddingLeft: t("space.sm"),
+            paddingRight: t("space.hair"),
+            borderRadius: t("metrics.group_radius"),
+            background: t("colors.fill"),
+          }}
+        >
+          <div
+            metadata={{ symbol: "paperclip" }}
+            style={{
+              width: t("metrics.symbol_inline"),
+              height: t("metrics.symbol_inline"),
+              symbolSize: t("metrics.symbol_inline"),
+              flexShrink: 0,
+              color: t("colors.secondary"),
+            }}
+          />
+          <text
+            style={{
+              ...shrink,
+              fontSize: t("typography.minimum"),
+              color: t("colors.text"),
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {f.name}
+          </text>
+          <button
+            label={"Remove " + f.name}
+            title="Remove file"
+            tabIndex={0}
+            onClick={() => box?.file("remove", f.path)}
+            metadata={{ symbol: "xmark", hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+            style={{
+              ...row,
+              justifyContent: "center",
+              ...target,
+              flexShrink: 0,
+              borderRadius: t("metrics.group_radius"),
+              symbolSize: t("metrics.symbol_inline"),
+              color: t("colors.secondary"),
+            }}
+          />
+        </div>
+      ))}
+      {reviewRefs.map((q) => (
+        // The field insets its text 8 pt; these margins put a tag's mark on
+        // that edge and its middle on the first line's.
+        <div
+          key={q.messageId}
+          style={{ ...row, ...shrink, marginLeft: t("space.sm"), marginTop: t("space.xs") }}
+        >
+        <ReferenceTag
+          quote={q}
+          remove={() =>
+            send({
+              type: "citations",
+              citations: (s.draft.citations ?? []).filter(
+                (c) => c.messageId !== q.messageId,
+              ),
+            })
+          }
+        />
+        </div>
+      ))}
+      {/* The native field gives up its own width, so this box holds it: text
+          sits beside short references, else takes the next line whole. */}
+      <div style={{ ...column, flexGrow: 1, minWidth: t("metrics.value_column") }}>
       <Field
         // Keep the same editor throughout a send. A thread change or a
         // new showing starts with that thread’s own draft.
@@ -4458,6 +4639,7 @@ function Composer({
         metadata={{
           placeholder,
           ...completions.metadata,
+          ...(posted ? { completionBase: posted } : {}),
           submitOnReturn: true,
           ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
           ...(optimistic === undefined ? {} : { composerSending: optimistic }),
@@ -4469,6 +4651,8 @@ function Composer({
         onInput={(event) => {
           edit(event);
           completions.onEdit();
+          if (posted !== undefined) setPosted(undefined);
+          if (postFault) setPostFault("");
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });
@@ -4480,7 +4664,10 @@ function Composer({
           if (completions.keyboard(event)) return;
           const action = composerKey(event, s.draft.sent);
           if (event.key === "Enter" && !event.shiftKey && !event.composing) {
-            if (!event.repeat && !disabled) submit(action);
+            if (event.repeat) return;
+            const text = typeof event.value === "string" ? event.value : s.draft.text;
+            if (routeOf(text) === "comment") void postComment(text);
+            else if (!disabled) submit(action);
           } else {
             send(action);
           }
@@ -4489,9 +4676,25 @@ function Composer({
           fontSize: t("typography.body"),
           color: t("colors.text"),
           background: surface,
+          flexGrow: 1,
           minWidth: t("metrics.hit"),
         }}
       />
+      </div>
+      </div>
+      {!!postFault && (
+        <text
+          role="alert"
+          style={{
+            fontSize: t("typography.minimum"),
+            color: t("colors.warning"),
+            paddingLeft: t("space.md"),
+            paddingRight: t("space.md"),
+          }}
+        >
+          {postFault}
+        </text>
+      )}
       <div
         id="agent-options"
         // The row stands `space.xl` under the field (about 24 pt under the
@@ -4513,17 +4716,19 @@ function Composer({
           role="button"
           tabIndex={0}
           label="Add"
-          title="Add files"
-          disabled={!menu || !canAttach}
+          title={commenting ? "Add files to this comment" : "Add files"}
+          disabled={commenting ? commentFiles.length >= 6 : !menu || !canAttach}
           open={openPicker === "add"}
           aria-haspopup="menu"
           aria-expanded={openPicker === "add"}
           metadata={{ menuAnchor: true, symbol: "composer.add" }}
           preventDefault={{ keydown: ["Enter", " "] }}
-          onClick={(e) => openAdd(Number(e.currentTarget))}
+          onClick={(e) => (commenting ? box?.file("add") : openAdd(Number(e.currentTarget)))}
           onKeyDown={(e) => {
             if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") openAdd(Number(e.currentTarget));
+            if (e.key !== "Enter" && e.key !== " ") return;
+            if (commenting) box?.file("add");
+            else openAdd(Number(e.currentTarget));
           }}
           style={{
             ...hitBox,
@@ -4532,101 +4737,107 @@ function Composer({
             symbolSize: t("metrics.composer_add_symbol"),
           }}
         />
-        <ModelChooser
-          mark={
-            signedOut
-              ? s.settings.provider === "aero"
-                ? "powermove"
-                : null
-              : harness
-                ? providerMark(s.settings.provider, providerGroup(s.settings.provider, shownModel))
-                : s.settings.provider
-          }
-          model={
-            signedOut
-              ? s.settings.provider === "aero"
-                ? "Sign in to Powermove"
-                : "Connect a provider"
-              : harness
-                ? chooserName(
-                    s.catalog.models,
-                    shownModel,
-                    modelNamed(s.catalog.models, shownModel, named(s.catalog.providers, s.settings.provider)),
-                  )
-                : modelName
-          }
-          effort={!signedOut && efforts.length > 0 ? effortName : null}
-          disabled={!menu || choicesLocked}
-          opened={openPicker}
-          openModels={openModels}
-          openEffort={openEffort}
-          signedOut={signedOut}
-        />
-        <button
-          id="agent-access"
-          role="button"
-          tabIndex={0}
-          label={`Approvals, ${ACCESS[s.settings.access].label}`}
-          title="Approvals"
-          disabled={!canApprove}
-          open={openPicker === "access"}
-          aria-haspopup="menu"
-          aria-expanded={openPicker === "access"}
-          metadata={{ menuAnchor: true }}
-          preventDefault={{ keydown: ["Enter", " "] }}
-          onClick={(e) => {
-            if (canApprove) openAccess(Number(e.currentTarget));
-          }}
-          onKeyDown={(e) => {
-            if (!canApprove || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") openAccess(Number(e.currentTarget));
-          }}
-          style={{
-            ...target,
-            ...row,
-            ...shrink,
-            height: t("metrics.hit"),
-            paddingLeft: t("space.sm"),
-            paddingRight: t("space.sm"),
-            borderRadius: t("metrics.inner_radius"),
-            ...(openPicker === "access" ? { background: t("colors.selected_fill") } : {}),
-          }}
-        >
-          <text
+        {/* A comment has no model or approvals, and its frame needs the room. */}
+        {!commenting && (
+          <ModelChooser
+            mark={
+              signedOut
+                ? s.settings.provider === "aero"
+                  ? "powermove"
+                  : null
+                : harness
+                  ? providerMark(s.settings.provider, providerGroup(s.settings.provider, shownModel))
+                  : s.settings.provider
+            }
+            model={
+              signedOut
+                ? s.settings.provider === "aero"
+                  ? "Sign in to Powermove"
+                  : "Connect a provider"
+                : harness
+                  ? chooserName(
+                      s.catalog.models,
+                      shownModel,
+                      modelNamed(s.catalog.models, shownModel, named(s.catalog.providers, s.settings.provider)),
+                    )
+                  : modelName
+            }
+            effort={!signedOut && efforts.length > 0 ? effortName : null}
+            disabled={!menu || choicesLocked}
+            opened={openPicker}
+            openModels={openModels}
+            openEffort={openEffort}
+            signedOut={signedOut}
+          />
+        )}
+        {!commenting && (
+          <button
+            id="agent-access"
+            role="button"
+            tabIndex={0}
+            label={`Approvals, ${ACCESS[s.settings.access].label}`}
+            title="Approvals"
+            disabled={!canApprove}
+            open={openPicker === "access"}
+            aria-haspopup="menu"
+            aria-expanded={openPicker === "access"}
+            metadata={{ menuAnchor: true }}
+            preventDefault={{ keydown: ["Enter", " "] }}
+            onClick={(e) => {
+              if (canApprove) openAccess(Number(e.currentTarget));
+            }}
+            onKeyDown={(e) => {
+              if (!canApprove || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+              if (e.key === "Enter" || e.key === " ") openAccess(Number(e.currentTarget));
+            }}
             style={{
-              ...shrink,
-              fontSize: t("typography.body"),
-              color: t(
-                !canApprove
-                  ? "colors.faint"
-                  : s.settings.access === "full"
-                    ? "colors.warning"
-                    : "colors.muted",
-              ),
-              whiteSpace: "nowrap",
-              textOverflow: "ellipsis",
+              ...target,
+              ...row,
+              // The model gives way first; its name is the longer one.
+              flexShrink: 0,
+              height: t("metrics.hit"),
+              paddingLeft: t("space.sm"),
+              paddingRight: t("space.sm"),
+              borderRadius: t("metrics.inner_radius"),
+              ...(openPicker === "access" ? { background: t("colors.selected_fill") } : {}),
             }}
           >
-            {ACCESS[s.settings.access].label}
-          </text>
-          <div
-            metadata={{ symbol: "composer.chevron", turn: openPicker === "access" }}
-            style={{
-              flexShrink: 0,
-              width: t("metrics.composer_symbol"),
-              height: t("metrics.composer_symbol"),
-              symbolSize: t("metrics.composer_symbol"),
-              marginLeft: t("space.xs"),
-              color: t(
-                !canApprove
-                  ? "colors.faint"
-                  : s.settings.access === "full"
-                    ? "colors.warning"
-                    : "colors.muted",
-              ),
-            }}
-          />
-        </button>
+            <text
+              style={{
+                ...shrink,
+                fontSize: t("typography.body"),
+                color: t(
+                  !canApprove
+                    ? "colors.faint"
+                    : s.settings.access === "full"
+                      ? "colors.warning"
+                      : "colors.muted",
+                ),
+                whiteSpace: "nowrap",
+                textOverflow: "ellipsis",
+              }}
+            >
+              {ACCESS[s.settings.access].label}
+            </text>
+            <div
+              metadata={{ symbol: "composer.chevron", turn: openPicker === "access" }}
+              style={{
+                flexShrink: 0,
+                width: t("metrics.composer_symbol"),
+                height: t("metrics.composer_symbol"),
+                symbolSize: t("metrics.composer_symbol"),
+                marginLeft: t("space.xs"),
+                color: t(
+                  !canApprove
+                    ? "colors.faint"
+                    : s.settings.access === "full"
+                      ? "colors.warning"
+                      : "colors.muted",
+                ),
+              }}
+            />
+          </button>
+        )}
         {/* v1's Select Part of the Screen: click for the whole window or
             drag a box; then draw on it to mark it up before it's attached. */}
         <button
@@ -4635,21 +4846,21 @@ function Composer({
           tabIndex={0}
           label="Capture Window"
           title="Capture the window or drag over part of it, then mark it up"
-          disabled={!canAttach || full}
+          disabled={noCapture}
           preventDefault={{ keydown: ["Enter", " "] }}
           onClick={() => {
-            if (canAttach && !full) send({ type: "pickRegion" });
+            if (!noCapture) capture();
           }}
           onKeyDown={(e) => {
-            if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
+            if (noCapture || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "Enter" || e.key === " ") capture();
           }}
           // The agent can't press it: it captures the person's screen.
           metadata={{ symbol: "composer.capture", userGestureOnly: true }}
           style={{
             ...hitBox,
             flexShrink: 0,
-            color: t(!canAttach || full ? "colors.faint" : "colors.muted"),
+            color: t(noCapture ? "colors.faint" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
@@ -4693,16 +4904,57 @@ function Composer({
             <div metadata={{ symbol: "composer.stop" }} style={sendFace(!hasDraft && !s.stopping)} />
           </button>
         )}
-        {(!working || hasDraft) && (
+        {routeShown && (
+          <button
+            id="agent-route"
+            role="button"
+            tabIndex={0}
+            label={commenting ? `Comment${at}, switch to Ask Powermove` : "Ask Powermove, switch to a comment"}
+            title={
+              commentFiles.length
+                ? "Remove the files to ask Powermove instead"
+                : commenting
+                  ? `Comment${box?.start ? " on " + box.start.place : ""}. Click to ask Powermove instead`
+                  : "Click to leave this as a comment instead"
+            }
+            disabled={commentFiles.length > 0 || posting}
+            onClick={() => choose(commenting ? "ask" : "comment")}
+            metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+            style={{
+              ...target,
+              ...row,
+              flexShrink: 0,
+              height: t("metrics.hit"),
+              paddingLeft: t("space.sm"),
+              paddingRight: t("space.sm"),
+              borderRadius: t("metrics.inner_radius"),
+            }}
+          >
+            <text
+              style={{
+                fontSize: t("typography.body"),
+                color: t(commenting ? "colors.viewer_guide" : "colors.accent_text"),
+                whiteSpace: "nowrap",
+              }}
+            >
+              {commenting ? "Comment" + at : "Ask"}
+            </text>
+          </button>
+        )}
+        {(!working || hasDraft || (commenting && begun)) && (
           <button
             id="agent-send"
             role="button"
-            label={sendLabel}
-            title={sendLabel}
+            label={commenting ? "Post comment" : sendLabel}
+            title={commenting ? "Post comment" : sendLabel}
             tabIndex={0}
-            disabled={disabled || submitting || !s.sendable}
+            disabled={!ready}
             onClick={(event) => {
               const text = event.value;
+              if (commenting) {
+                void postComment(typeof text === "string" ? text : s.draft.text);
+                return;
+              }
               const composerEpoch = event.composerEpoch ?? s.draft.sent;
               if (!event.composing && !disabled && s.sendable)
                 submit({
@@ -5225,6 +5477,7 @@ export function AgentPanel({
   const [references,setReferences] = useState<ReviewOptions>();
   useLayoutEffect(()=>env ? reviewBridge(env,model,setReferences) : undefined,[env,model]);
   const [publication, setPublication] = useState(() => model.inspect());
+  const commentBox = useCommentBox(env, publication.snapshot.threadId);
   useLayoutEffect(() => {
     const update = () => {
       try {
@@ -5238,7 +5491,7 @@ export function AgentPanel({
     return stop;
   }, [model, onError]);
   return (
-    <References.Provider value={references}><AgentView
+    <References.Provider value={references}><Commenting.Provider value={commentBox}><AgentView
       publication={publication}
       menu={menu}
       send={(action) => {
@@ -5246,7 +5499,7 @@ export function AgentPanel({
         void dispatch.catch(onError);
         return dispatch;
       }}
-    /></References.Provider>
+    /></Commenting.Provider></References.Provider>
   );
 }
 const namedKeys: Record<string, string> = {

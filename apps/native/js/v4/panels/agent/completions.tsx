@@ -17,6 +17,8 @@ const ellipsis = {
 };
 const teal = t("colors.viewer_guide");
 
+// A tagged layer or comment, sized as a token in the prompt's own line:
+// who (or which layer), when, then as much of the comment as fits.
 export function ReferenceTag({
   quote,
   remove,
@@ -27,23 +29,38 @@ export function ReferenceTag({
 }) {
   const ref = quote.review!;
   const layer = ref.kind === "layer";
+  const words = quote.text.replace(/\s+/g, " ").trim();
   const label = layer
-    ? "Layer · " + quote.text
-    : ref.author + " · " + ref.time + " · " + quote.text;
+    ? "Layer " + words
+    : ref.author + " at " + ref.time + ": " + words;
+  const tone = layer ? t("colors.channel_blue") : teal;
+  const size = t("typography.minimum");
   return (
     <div
+      role="group"
       label={label}
       title={label}
-      style={{ ...row, gap: t("space.sm"), minHeight: t("metrics.hit") }}
+      style={{
+        ...row,
+        flexShrink: 1,
+        minWidth: 0,
+        maxWidth: t("metrics.popover_width"),
+        height: t("metrics.hit"),
+        gap: t("space.xs"),
+        paddingLeft: t("space.hair"),
+        paddingRight: t(remove ? "space.hair" : "space.md"),
+        borderRadius: t("metrics.group_radius"),
+        background: t("colors.fill"),
+      }}
     >
       <div
         style={{
           ...row,
           justifyContent: "center",
-          width: t("space.xl"),
-          height: t("space.xl"),
-          borderRadius: t("space.sm"),
-          background: t("colors.labels.gray"),
+          width: t("metrics.chooser_mark"),
+          height: t("metrics.chooser_mark"),
+          borderRadius: t("metrics.control_radius"),
+          background: tone,
           flexShrink: 0,
         }}
       >
@@ -54,15 +71,15 @@ export function ReferenceTag({
               width: t("metrics.symbol_inline"),
               height: t("metrics.symbol_inline"),
               symbolSize: t("metrics.symbol_inline"),
-              color: t("colors.text"),
+              color: t("colors.white"),
             }}
           />
         ) : (
           <text
             style={{
-              fontSize: t("typography.minimum"),
+              fontSize: size,
               fontWeight: t("typography.display_weight"),
-              color: t("colors.text"),
+              color: t("colors.white"),
             }}
           >
             {Array.from(ref.author || "?")[0]}
@@ -72,13 +89,32 @@ export function ReferenceTag({
       <text
         style={{
           ...ellipsis,
-          fontSize: t("typography.body"),
-          color: teal,
-          flexShrink: 1,
+          flexShrink: layer ? 1 : 0,
+          ...(layer ? {} : { maxWidth: t("metrics.panel_least") }),
+          fontSize: size,
+          fontWeight: t("typography.medium_weight"),
+          color: t("colors.text"),
         }}
       >
-        {quote.text.replace(/\s+/g, " ")}
+        {layer ? words : ref.author}
       </text>
+      {!layer && (
+        <text style={{ fontSize: size, color: tone, flexShrink: 0 }}>
+          {ref.time}
+        </text>
+      )}
+      {!layer && (
+        <text
+          style={{
+            ...ellipsis,
+            flexShrink: 1,
+            fontSize: size,
+            color: t("colors.secondary"),
+          }}
+        >
+          {words}
+        </text>
+      )}
       {remove && (
         <button
           title="Remove reference"
@@ -88,13 +124,15 @@ export function ReferenceTag({
           metadata={{
             symbol: "xmark",
             hoverGroup: true,
-            hoverStyle: { background: "#464341" },
+            hoverStyle: { background: t("colors.hover") },
           }}
           style={{
+            ...row,
+            justifyContent: "center",
             minWidth: t("metrics.hit"),
             minHeight: t("metrics.hit"),
             flexShrink: 0,
-            borderRadius: t("metrics.control_radius"),
+            borderRadius: t("metrics.group_radius"),
             symbolSize: t("metrics.symbol_inline"),
             color: t("colors.secondary"),
           }}
@@ -201,86 +239,99 @@ export function useCompletions(
   };
   // A page of results follows keyboard navigation. Mouse users can also scroll the full list.
   const first = Math.floor(Math.max(0, active) / 7) * 7;
+  // A scroller grows into any spare height, so the surface is a box around it
+  // that takes its rows' height: few matches leave no empty band below them.
   const list = open ? (
     <div
-      key={"options-" + first}
-      role="listbox"
-      label={s.slash.visible ? "Commands" : "Layers and comments"}
       style={{
         display: "flex",
         flexDirection: "column",
         flexShrink: 1,
         minHeight: t("metrics.control"),
-        overflow: "scroll",
-        maxHeight: t("metrics.column_least"),
         marginLeft: t("space.xl"),
         marginRight: t("space.xl"),
-        padding: t("space.sm"),
+        // Clear of the prompt by the prompt's own inset from the panel edge.
+        marginBottom: t("space.md"),
         borderRadius: t("metrics.panel_radius"),
         background: t("colors.floating"),
       }}
     >
-      {choices.slice(first).map((c, i) => (
-        <button
-          key={c.id}
-          id={"completion-" + c.id}
-          role="option"
-          aria-selected={first + i === active}
-          label={c.label}
-          title={c.detail}
-          onClick={() => pick(c)}
-          metadata={{ hoverGroup: true, hoverStyle: { background: "#483024" } }}
-          style={{
-            ...row,
-            flexShrink: 0,
-            paddingLeft: t("space.md"),
-            paddingRight: t("space.md"),
-            height: t("metrics.control"),
-            minHeight: t("metrics.hit"),
-            minWidth: t("metrics.hit"),
-            gap: t("space.md"),
-            borderRadius: t("metrics.inner_radius"),
-            ...(first + i === active
-              ? { background: t("colors.selected_fill") }
-              : {}),
-          }}
-        >
-          {c.icon && (
-            <div
-              metadata={{ symbol: c.icon }}
+      <div
+        key={"options-" + first}
+        role="listbox"
+        label={s.slash.visible ? "Commands" : "Layers and comments"}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          flexShrink: 1,
+          minHeight: t("metrics.control"),
+          overflow: "scroll",
+          maxHeight: t("metrics.column_least"),
+          padding: t("space.sm"),
+        }}
+      >
+        {choices.slice(first).map((c, i) => (
+          <button
+            key={c.id}
+            id={"completion-" + c.id}
+            role="option"
+            aria-selected={first + i === active}
+            label={c.label}
+            title={c.detail}
+            onClick={() => pick(c)}
+            metadata={{ hoverGroup: true, hoverStyle: { background: "#483024" } }}
+            style={{
+              ...row,
+              flexShrink: 0,
+              paddingLeft: t("space.md"),
+              paddingRight: t("space.md"),
+              height: t("metrics.control"),
+              minHeight: t("metrics.hit"),
+              minWidth: t("metrics.hit"),
+              gap: t("space.md"),
+              borderRadius: t("metrics.inner_radius"),
+              ...(first + i === active
+                ? { background: t("colors.selected_fill") }
+                : {}),
+            }}
+          >
+            {c.icon && (
+              <div
+                metadata={{ symbol: c.icon }}
+                style={{
+                  width: t("space.xl"),
+                  height: t("space.xl"),
+                  symbolSize: t("metrics.symbol_panel"),
+                  color: c.color!,
+                  flexShrink: 0,
+                }}
+              />
+            )}
+            <text
               style={{
-                width: t("space.xl"),
-                height: t("space.xl"),
-                symbolSize: t("metrics.symbol_panel"),
-                color: c.color!,
-                flexShrink: 0,
+                ...ellipsis,
+                maxWidth: t("metrics.value_column"),
+                fontSize: t("typography.body"),
+                color: t("colors.text"),
+                fontWeight: t("typography.medium_weight"),
               }}
-            />
-          )}
-          <text
-            style={{
-              ...ellipsis,
-              maxWidth: t("metrics.value_column"),
-              fontSize: t("typography.body"),
-              color: t("colors.text"),
-              fontWeight: t("typography.medium_weight"),
-            }}
-          >
-            {c.label}
-          </text>
-          <text
-            style={{
-              ...ellipsis,
-              flexGrow: 1,
-              flexShrink: 1,
-              fontSize: t("typography.body"),
-              color: t("colors.secondary"),
-            }}
-          >
-            {c.detail.replace(/\s+/g, " ")}
-          </text>
-        </button>
-      ))}
+            >
+              {c.label}
+            </text>
+            <text
+              style={{
+                ...ellipsis,
+                flexGrow: 1,
+                flexShrink: 1,
+                fontSize: t("typography.body"),
+                color: t("colors.secondary"),
+              }}
+            >
+              {c.detail.replace(/\s+/g, " ")}
+            </text>
+          </button>
+        ))}
+      </div>
     </div>
   ) : null;
   return {

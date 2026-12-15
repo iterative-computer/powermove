@@ -28,19 +28,24 @@ function setup(installed = true) {
   const env = {
     host: {
       identity: { project: pub.snapshot.projectId },
-      query: async () => ({
-        value: {
-          project: pub.snapshot.projectId,
-          composition: { id: "one" },
-          layers: [{ name: "Title", id: "title", type: "text" }],
-        },
+      // A built-in panel's plain project query has no composition or layers.
+      query: async (_: string, channels?: string[]) => ({
+        value:
+          channels?.[0] === "composition"
+            ? { id: "one" }
+            : channels?.[0] === "layers"
+              ? [{ name: "Title", id: "title", type: "text" }]
+              : { project: pub.snapshot.projectId },
       }),
     },
-    workspace: {
-      getLayout: async () => ({
-        contributedPanels: installed ? [{ id: "aero-review" }] : [],
-      }),
-      runCommand: async (_: string, args: Json[]) => sent.push(args),
+    messages: {
+      send: async (_: string, data: Json[]) => {
+        if (installed) sent.push(data);
+      },
+      on: (channel: string, cb: () => void) => {
+        callbacks.set(channel, cb);
+        return () => callbacks.delete(channel);
+      },
     },
     commands: {
       register: ({ id }: { id: string }, cb: (args: Json[]) => void) => {
@@ -77,8 +82,7 @@ function setup(installed = true) {
     async change(text: string) {
       pub.snapshot.draft.text = text;
       update();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((done) => setTimeout(done));
     },
   };
 }
@@ -124,4 +128,17 @@ test("layers are available with no Aero extension", async () => {
   await x.change("@");
   expect(x.sent).toHaveLength(0);
   expect(x.options()?.items[0]?.kind).toBe("layer");
+});
+test("a saved @ draft asks again once Comments has loaded", async () => {
+  const x = setup();
+  x.callbacks.get("aero-review:ready")!([]);
+  expect(x.sent).toHaveLength(0);
+  await x.change("@");
+  x.callbacks.get("aero-review:ready")!([]);
+  expect(x.sent).toEqual([
+    ["synthetic-project", "one", "1"],
+    ["synthetic-project", "one", "1"],
+  ]);
+  x.dispose?.();
+  expect(x.callbacks.size).toBe(0);
 });

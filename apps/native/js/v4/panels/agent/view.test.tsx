@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { Commenting, type CommentBox } from "./comments";
 import { References } from "./completions";
 import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
@@ -218,7 +219,13 @@ test("the composer is one surface: the draft sits on it with no inset field, its
     // The draft is written on the surface: its field takes the surface's own
     // fill (never the kit's well).
     const text = byId(root, "agent-composer-text");
-    expect(composer.children).toContain(text.id);
+    // Review tags share its line, so it may sit in plain boxes of its own.
+    const nodes = root.inspect().nodes;
+    let at = text;
+    while (!composer.children.includes(at.id)) {
+      at = nodes.find((n) => n.children.includes(at.id))!;
+      expect(at.props.style).not.toHaveProperty("background");
+    }
     expect(text.props.style.background).toEqual(composer.props.style.background);
     // Pickers are quiet on the surface until their menu is open.
     for (const id of ["agent-model", "agent-effort", "agent-access", "agent-add"])
@@ -3176,11 +3183,100 @@ test("Agent keeps review tags apart from text and removes just the selected tag"
   p.snapshot.draft.citations=[{messageId:"review:demo",text,start:0,end:text.length,comment:"",review:{kind:"comment",id:"demo",composition:"main",author:"Dana",frame:120,time:"0:04"}}];
   await root.render(<AgentView publication={p} send={a=>actions.push(a)}/>);
   expect(byId(root,"agent-composer-text").props.value).toBe("Try this");
-  const label="Dana · 0:04 · "+text;
+  const label="Dana at 0:04: "+text;
   expect(has(root,label)).toBe(true);
   await root.drive(byLabel(root,"Remove "+label).id,"click",{});
   expect(actions.at(-1)).toEqual({type:"citations",citations:[]});
   assertWire(commits);
+  root.dispose();
+});
+/** Words on screen, wherever they are. */
+const says = (root: ReturnType<typeof mount>["root"], words: string) =>
+  JSON.stringify(root.inspect()).includes(JSON.stringify(words));
+test("the one box sends a request to the agent and a comment to Comments", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const posts: string[] = [];
+  const box: CommentBox = {
+    target: { project: "film", composition: "main", place: "Main", people: ["Dana"], files: [] },
+    start: { id: "local-1", project: "film", composition: "main", place: "Main", time: "0:06" },
+    asked: 0,
+    begin: () => {},
+    forget: () => {},
+    file: () => {},
+    post: async (text) => void posts.push(text),
+  };
+  const shows = (id: string) => root.inspect().nodes.some((n) => n.props.id === id);
+  const render = async (text: string, change: object = {}, with_ = box) => {
+    const p = state({ draft: { text, selection: [text.length, text.length], armed: null }, sendable: text.length > 0, ...change });
+    await root.render(
+      <Commenting.Provider value={with_}>
+        <AgentView publication={p} send={(a) => actions.push(a)} />
+      </Commenting.Provider>,
+    );
+  };
+  await render("");
+  expect(shows("agent-route")).toBe(false);
+  await render("Make the title bigger");
+  expect(says(root, "Ask")).toBe(true);
+  expect(shows("agent-model")).toBe(true);
+  await root.drive(byId(root, "agent-send").id, "click");
+  expect(actions.at(-1)?.type).toBe("submit");
+  expect(posts).toEqual([]);
+
+  await render("");
+  await render("Dana, the title feels late");
+  expect(says(root, "Comment at 0:06")).toBe(true);
+  // A comment has no model or approvals.
+  expect(shows("agent-model")).toBe(false);
+  expect(shows("agent-access")).toBe(false);
+  actions.length = 0;
+  await root.drive(byId(root, "agent-composer-text").id, "keydown", { key: "Enter", value: "Dana, the title feels late" });
+  await Bun.sleep(1);
+  expect(posts).toEqual(["Dana, the title feels late"]);
+  expect(actions.some((a) => a.type === "submit" || a.type === "key")).toBe(false);
+  expect(actions).toContainEqual(expect.objectContaining({ type: "draft", text: "" }));
+
+  // The person can always switch it, until the draft is empty again.
+  await render("");
+  await render("The title feels late");
+  await root.drive(byId(root, "agent-route").id, "click");
+  expect(says(root, "Ask")).toBe(true);
+  await render("");
+  await render("The title feels late");
+  expect(says(root, "Comment at 0:06")).toBe(true);
+  // What only the agent can take goes to it.
+  await render("/new");
+  expect(shows("agent-route")).toBe(false);
+  // A direction during a run is for the agent unless switched.
+  await render("The title feels late", { runId: "run" });
+  expect(says(root, "Ask")).toBe(true);
+  assertWire(commits);
+  root.dispose();
+});
+test("a comment that could not be posted says why and keeps its words", async () => {
+  const { root } = mount();
+  const actions: Action[] = [];
+  const box: CommentBox = {
+    target: { project: "film", composition: "main", place: "Main", people: [], files: [] },
+    asked: 0,
+    begin: () => {},
+    forget: () => {},
+    file: () => {},
+    post: async () => {
+      throw Error("Open the local Aero demo to reconnect.");
+    },
+  };
+  const p = state({ draft: { text: "Too slow", selection: [8, 8], armed: null } });
+  await root.render(
+    <Commenting.Provider value={box}>
+      <AgentView publication={p} send={(a) => actions.push(a)} />
+    </Commenting.Provider>,
+  );
+  await root.drive(byId(root, "agent-send").id, "click");
+  await Bun.sleep(1);
+  expect(says(root, "Open the local Aero demo to reconnect.")).toBe(true);
+  expect(actions.some((a) => a.type === "draft")).toBe(false);
   root.dispose();
 });
 test("slash suggestions navigate without sending a message", async()=>{

@@ -30,7 +30,13 @@ test("review layers, reply and capture without leaving the comparison", async ()
       accepted: true,
       revision: commit.baseRevision + 1,
     }));
-  const root = makeRoot(),
+  // The app checks every change to the panel and drops the panel if one fails,
+  // so the same checker reads everything this test drew.
+  const commits: string[] = [];
+  const root = createRoot(async (commit) => {
+      commits.push(JSON.stringify(commit));
+      return { accepted: true, revision: commit.baseRevision + 1 };
+    }),
     recents = makeRoot();
   const captures: string[] = [];
   const bar = new Map<string, () => void>();
@@ -118,12 +124,24 @@ test("review layers, reply and capture without leaving the comparison", async ()
       expect(byId("pick-comment-" + n.id)).toBeUndefined();
     await root.drive(byId("draft")!.id, "input", { value: "" });
     await press("capture");
-    expect(captures).toEqual(["ext.workspace.pickCommentRegion"]);
+    // Opening a reply puts the cursor in it; capture asks for one region.
+    expect(captures).toEqual(["focus", "ext.workspace.pickCommentRegion"]);
     expect(byId("remove-file-0")).toBeDefined();
     await press("inspect-0");
     await press("take-title-sizefalse");
     expect(byId("merge")).toBeDefined();
     expect(state.branches[0]!.status).toBe("In review");
+    const checked = Bun.spawnSync([process.env.PM_SURFACE_WIRE!], {
+      stdin: Buffer.from(commits.join("\n") + "\n"),
+    });
+    const refused = checked.stdout
+      .toString()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((r) => !r.accepted)
+      .map((r) => r.error);
+    expect(refused).toEqual([]);
   } finally {
     await panel.dispose();
     await recents.dispose();

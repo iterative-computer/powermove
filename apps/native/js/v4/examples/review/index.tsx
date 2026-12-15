@@ -559,6 +559,117 @@ function CompareViewer({
     </div>
   );
 }
+// Each person has one colour, the same as on the review site.
+function person(author: string) {
+  if (author === "Dana") return { color: "#1187ED", ink: accent };
+  if (author === "Rui") return { color: "#24B688", ink: t("colors.success") };
+  return { color: "#DB5918", ink: accent };
+}
+// A faint tint behind a label. Fills here are solid, so the tint is its own
+// layer, and it follows the theme's colour.
+function Wash({ color, radius }: { color: typeof accent; radius: number }) {
+  return (
+    <div
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        borderRadius: radius,
+        background: color,
+        opacity: 0.13,
+      }}
+    />
+  );
+}
+function Avatar({ name, size }: { name: string; size: number }) {
+  return (
+    <div
+      style={{
+        ...row,
+        justifyContent: "center",
+        flexShrink: 0,
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        background: person(name).color,
+      }}
+    >
+      <text
+        style={{
+          ...strong,
+          fontSize: size / 2,
+          lineHeight: size,
+          color: "#FFFFFF",
+        }}
+      >
+        {name[0]}
+      </text>
+    </div>
+  );
+}
+// The quiet buttons along the bottom of a comment card.
+function Act({
+  id,
+  label,
+  title = label,
+  symbol: name,
+  click,
+  tone = "plain",
+  open = false,
+  disabled = false,
+}: {
+  id: string;
+  label: string;
+  title?: string;
+  symbol?: string;
+  click: () => void;
+  tone?: "plain" | "good";
+  open?: boolean;
+  disabled?: boolean;
+}) {
+  const good = tone === "good",
+    color = good ? t("colors.success") : t("colors.secondary");
+  return (
+    <button
+      id={id}
+      label={title}
+      title={title}
+      tabIndex={0}
+      disabled={disabled}
+      onClick={click}
+      metadata={{
+        hoverGroup: true,
+        hoverStyle: { background: t("colors.hover") },
+      }}
+      style={{
+        ...row,
+        position: "relative",
+        justifyContent: "center",
+        flexShrink: 0,
+        gap: 5,
+        height: 28,
+        paddingLeft: 8,
+        paddingRight: 8,
+        borderRadius: 7,
+        background: open ? t("colors.hover") : "transparent",
+        opacity: disabled ? 0.45 : 1,
+      }}
+    >
+      {good && <Wash color={color} radius={7} />}
+      {name && (
+        <div
+          metadata={{ symbol: name }}
+          style={{ width: 14, height: 14, symbolSize: 12, color }}
+        />
+      )}
+      <text style={{ ...meta, fontSize: 12, color, whiteSpace: "nowrap" }}>
+        {label}
+      </text>
+    </button>
+  );
+}
 const keyNames = {
   title: "Title",
   kicker: "Text above title",
@@ -772,6 +883,7 @@ function Review({ env, p, initial, storageKey }: Props) {
   }, [shared, env]);
   const [local, setNotes] = useState(initial),
     [resolved, showResolved] = useState(false),
+    [filtering, setFiltering] = useState(false),
     [search, searchFor] = useState(""),
     [error, warn] = useState("");
   const notes = inPrivate
@@ -788,10 +900,9 @@ function Review({ env, p, initial, storageKey }: Props) {
     [steps, setSteps] = useState<Record<string, number>>({}),
     [opened, setOpened] = useState<Record<string, boolean>>({}),
     [requesting, setRequesting] = useState(false);
-  const [branchReply, setBranchReply] = useState<{
-    id: string;
-    text: string;
-  }>();
+  // The comment whose replies are open, and the reply typed for each one.
+  const [thread, openThread] = useState<string>();
+  const [unsent, setUnsent] = useState<Record<string, string>>({});
   const [queued, setQueued] = useState<Note[]>([]);
   const privateKey = storageKey + "-branch-comments";
   useEffect(() => {
@@ -803,15 +914,29 @@ function Review({ env, p, initial, storageKey }: Props) {
     await env.storage?.set(privateKey, n);
     setQueued(n);
   }
-  function postReply() {
-    if (!branchReply?.text.trim()) return;
+  function discuss(n: Note) {
+    select(n.id);
+    openThread(thread === n.id ? undefined : n.id);
+    if (thread !== n.id)
+      setTimeout(
+        () => void env.platform?.("focus", "branch-reply").catch(() => {}),
+        60,
+      );
+  }
+  function postReply(n: Note, inComparison: boolean, typed?: string) {
+    const text = (typed ?? unsent[n.id] ?? "").trim();
+    if (!text) return;
     void perform(async () => {
-      await send({
-        type: "reply",
-        id: branchReply.id,
-        text: branchReply.text.trim(),
-      });
-      setBranchReply(undefined);
+      if (inComparison) await send({ type: "reply", id: n.id, text });
+      else if (
+        !(await save(
+          notes.map((c) =>
+            c.id === n.id ? { ...c, replies: [...(c.replies ?? []), text] } : c,
+          ),
+        ))
+      )
+        throw Error("Could not save your reply. Try again.");
+      setUnsent((all) => ({ ...all, [n.id]: "" }));
     });
   }
   const [forkCut, setForkCut] = useState<Cut>();
@@ -827,7 +952,7 @@ function Review({ env, p, initial, storageKey }: Props) {
 
     setOpened({});
     setSteps({});
-    setBranchReply(undefined);
+    openThread(undefined);
     setRequesting(false);
   }
 
@@ -837,12 +962,8 @@ function Review({ env, p, initial, storageKey }: Props) {
   const [choices, choose] = useState<Partial<Record<Key, boolean>>>({});
   const [pending, busy] = useState(false);
   const [message, writeMessage] = useState("");
-  const [active, select] = useState(initial[0]?.id),
-    [editor, compose] = useState<{
-      frame: number;
-      reply: string;
-    }>(),
-    [body, write] = useState("");
+  // No comment is chosen until the person picks one; rows light on hover.
+  const [active, select] = useState<string>();
   // Moving between a branch and Main must never retarget an unsent comment.
   type Draft = {
     text: string;
@@ -867,34 +988,34 @@ function Review({ env, p, initial, storageKey }: Props) {
   const reviews = demo?.branches.filter((b) => b.status === "In review") ?? [];
   const latestNotes = useRef(notes);
 
-  useEffect(
-    () =>
-      env.commands?.register(
-        { id: "mention", title: "List comment references" },
-        ([project, composition, request]) => {
-          if (
-            project !== p.project ||
-            composition !== p.composition.id ||
-            typeof request !== "string"
-          )
-            return;
-          return env.workspace?.runCommand("extension.v4:agent:reviewItems", [
-            p.project,
-            request,
-            latestNotes.current
-              .filter((n) => !n.resolved)
-              .map((n) =>
-                agentReference(
-                  { kind: "comment", id: n.id },
-                  p,
-                  latestNotes.current,
-                ),
-              ),
-          ]);
-        },
-      ),
-    [env, p.project, p.composition.id],
-  );
+  // Agent asks for the open comments when its prompt ends in "@". Saying
+  // "ready" lets it ask again if it asked before this panel had loaded.
+  useEffect(() => {
+    const stop = env.messages?.on("aero-review:mention", (data) => {
+      const [project, composition, request] = Array.isArray(data) ? data : [];
+      if (
+        project !== p.project ||
+        composition !== p.composition.id ||
+        typeof request !== "string"
+      )
+        return;
+      return env.workspace?.runCommand("extension.v4:agent:reviewItems", [
+        p.project,
+        request,
+        latestNotes.current
+          .filter((n) => !n.resolved)
+          .map((n) =>
+            agentReference(
+              { kind: "comment", id: n.id },
+              p,
+              latestNotes.current,
+            ),
+          ),
+      ]);
+    });
+    void env.messages?.send("aero-review:ready");
+    return stop;
+  }, [env, p.project, p.composition.id]);
   useEffect(() => {
     if (!shared) return;
     const remove = env.toolbar?.contribute({
@@ -965,18 +1086,6 @@ function Review({ env, p, initial, storageKey }: Props) {
       return false;
     }
   };
-  async function reply() {
-    if (!editor?.reply || !body.trim()) return;
-    const id = editor.reply;
-    const next = notes.map((n) =>
-      n.id === id ? { ...n, replies: [...(n.replies ?? []), body.trim()] } : n,
-    );
-    if (await save(next)) {
-      select(id);
-      compose(undefined);
-      write("");
-    }
-  }
   async function pickFiles() {
     if (!env.dialogs || !env.fs) throw Error("File picker unavailable.");
     const paths = await env.dialogs.openFiles({
@@ -995,39 +1104,83 @@ function Review({ env, p, initial, storageKey }: Props) {
     checkAttachments(next);
     attach(next);
   }
-  async function postComment(message: string) {
-    if (choosing || (!message.trim() && !refs.length && !files.length)) return;
+  // A comment's place, set when it is started: scrubbing on or opening a
+  // branch afterwards never moves it.
+  type Start = {
+    id: string;
+    project: string;
+    composition: string;
+    place: string;
+    time: string;
+    frame: number;
+    scope: string;
+    branchId?: string;
+    author: string;
+  };
+  async function startComment(): Promise<Start> {
     const project = (await env.host.query("project")).value as Project;
     if (
       project.project !== p.project ||
       project.composition.id !== p.composition.id
     )
       throw Error("Reopen the original composition.");
+    const frame = Math.round(project.time * fps);
+    return {
+      id: "local-" + Date.now(),
+      project: p.project,
+      composition: p.composition.id,
+      place,
+      time: timecode(Math.floor(frame / fps) * fps, fps),
+      frame,
+      scope,
+      ...(inDiscussion && activeBranch ? { branchId: activeBranch.id } : {}),
+      author: inDiscussion && comparing ? "Owner" : "You",
+    };
+  }
+  async function postComment(
+    message: string,
+    from?: Start,
+    tagged: Reference[] = refs,
+  ) {
+    let start = from ?? (await startComment());
+    if (start.project !== p.project || start.composition !== p.composition.id)
+      throw Error(
+        `This comment was started on ${start.place}. Go back there to post it.`,
+      );
+    const attached = drafts[start.scope]?.files ?? [];
+    if (!message.trim() && !tagged.length && !attached.length) return;
+    // A retry after a slow answer finds the comment already there.
+    const before = [...(demo?.notes ?? []), ...local].find(
+      (n) => n.id === start.id,
+    );
+    if (before) start = { ...start, id: "local-" + Date.now() };
     const selection = (await env.host.query("selection")).value as {
       primary?: string;
     };
     const layer =
-      refs.find((r) => r.kind === "layer")?.id ??
-      project.layers.find((l) => l.id === selection?.primary)?.id;
-    const tags = refs.map((r) => {
+      tagged.find((r) => r.kind === "layer")?.id ??
+      p.layers.find((l) => l.id === selection?.primary)?.id;
+    const tags = tagged.map((r) => {
       const label = referenceLabel(r, p, visibleNotes);
       if (!label) throw Error("Remove unavailable tags to post this comment.");
       return "@" + label;
     });
+    const text =
+      [...tags, message.trim()].filter(Boolean).join(" ") ||
+      "See attached files.";
+    if (before?.text === text) return;
     const note: Note = {
-      id: "local-" + Date.now(),
-      ...(inDiscussion && activeBranch ? { branchId: activeBranch.id } : {}),
-      frame: Math.round(project.time * fps),
+      id: start.id,
+      ...(start.branchId ? { branchId: start.branchId } : {}),
+      frame: start.frame,
       ...(layer ? { layer } : {}),
-      author: inDiscussion && comparing ? "Owner" : "You",
+      author: start.author,
       source: "In app",
-      text:
-        [...tags, message.trim()].filter(Boolean).join(" ") ||
-        "See attached files.",
+      text,
     };
     if (shared && !inPrivate) {
       const uploads = [];
-      for (const file of files) {
+      for (const file of attached) {
         if (!env.fs) throw Error("File unavailable.");
         const data = await env.fs.readBytes(file.path, {
           maxBytes: attachmentLimit,
@@ -1037,14 +1190,16 @@ function Review({ env, p, initial, storageKey }: Props) {
       await send({ type: "comment", note }, uploads);
     } else {
       // Private comments only reference the selected local files.
-      if (files.length)
-        note.files = files.map((f) => ({ id: f.path, name: f.name }));
-      if (!(await save([note, ...notes]))) return;
+      if (attached.length)
+        note.files = attached.map((f) => ({ id: f.path, name: f.name }));
+      if (!(await save([note, ...notes])))
+        throw Error("Could not save your comment. Try again.");
     }
     select(note.id);
     showResolved(false);
     searchFor("");
-    updateDraft(empty);
+    const used = start.scope;
+    setDrafts((previous) => ({ ...previous, [used]: empty }));
   }
   async function jump(n: Note) {
     select(n.id);
@@ -1297,17 +1452,43 @@ function Review({ env, p, initial, storageKey }: Props) {
         onClick: () => currentRoute.current("submit"),
       });
   }, [env, shared, activePrivate?.id]);
+  // Comments is a glass button on the right. Its dot marks comments from
+  // others that arrived since Comments was last opened.
+  const readKey = storageKey + "-read";
+  const [read, setRead] = useState<string[] | null>(null);
+  useEffect(() => {
+    void env.storage
+      ?.get<string[]>(readKey)
+      .then((ids) => setRead(ids ?? []))
+      .catch(() => setRead([]));
+  }, [env, readKey]);
+  const unread =
+    read !== null &&
+    notes.some(
+      (n) => !n.resolved && n.author !== "You" && !read.includes(n.id),
+    );
+  const markRead = useRef(() => {});
+  markRead.current = () => {
+    if (!unread) return;
+    const ids = notes.map((n) => n.id);
+    setRead(ids);
+    void env.storage?.set(readKey, ids);
+  };
   useEffect(
     () =>
       env.toolbar?.contribute({
         id: "aero-comments",
-        label: "Comments",
         icon: "bubble.left",
         zone: "trailing",
-        tooltip: "Comments",
-        onClick: () => currentRoute.current("comments"),
+        group: "aero-comments",
+        badge: unread ? "new" : undefined,
+        tooltip: unread ? "Comments · New comments" : "Comments",
+        onClick: () => {
+          markRead.current();
+          currentRoute.current("comments");
+        },
       }),
-    [env],
+    [env, unread],
   );
   function handleVersions(value: unknown) {
     if (typeof value !== "string" || !demo || !latest) return;
@@ -1453,10 +1634,6 @@ function Review({ env, p, initial, storageKey }: Props) {
     activeBranch && demo
       ? demo.notes.filter((n) => n.branchId === activeBranch.id && !n.resolved)
       : [];
-  useEffect(() => {
-    if (branchReply && !discussion.some((n) => n.id === branchReply.id))
-      setBranchReply(undefined);
-  }, [demo, activeBranch?.id, branchReply?.id]);
   const detailsFor = (k: Key) => {
     if (!base || !other) return "";
     if (k === "position")
@@ -1494,6 +1671,128 @@ function Review({ env, p, initial, storageKey }: Props) {
   latestNotes.current = visibleNotes;
   const query = mentionQuery(draft);
   const choosing = query !== undefined;
+  // While the Agent's prompt is on screen it is the one box, for comments and
+  // requests alike. Without it, Comments shows its own.
+  const place = activeBranch?.name ?? (inPrivate ? "My edits" : "Main");
+  const people = [
+    ...new Set(
+      [
+        ...(demo?.people.map((x) => x.name) ?? []),
+        ...visibleNotes.map((n) => n.author),
+      ]
+        .map((name) => name.split(" ")[0]!)
+        .filter((name) => name && name !== "You" && name !== "Owner"),
+    ),
+  ];
+  const target = JSON.stringify({
+    project: p.project,
+    composition: p.composition.id,
+    place,
+    people,
+    files: files.map(({ name, path }) => ({ name, path })),
+  });
+  const box = useRef({
+    target,
+    start: startComment,
+    post: postComment,
+    file: async (_action: string, _path: string) => {},
+  });
+  box.current = {
+    target,
+    start: startComment,
+    post: postComment,
+    file: async (action, path) => {
+      if (action === "remove") attach(files.filter((f) => f.path !== path));
+      else await (action === "capture" ? capture() : pickFiles());
+    },
+  };
+  const [agentBox, setAgentBox] = useState(false);
+  const wanted = useRef(0);
+  useEffect(() => {
+    if (agentBox)
+      void env.messages?.send("aero-review:target", JSON.parse(target));
+  }, [env, agentBox, target]);
+  useEffect(() => {
+    const m = env.messages;
+    if (!m) return;
+    const failed = (e: unknown) => warn(String(e).replace(/^Error: /, ""));
+    const stops = [
+      m.on("agent:comment-box", (project) => {
+        if (project !== p.project) return;
+        setAgentBox(true);
+        void m.send("aero-review:target", JSON.parse(box.current.target));
+        if (Date.now() - wanted.current < 8000) {
+          wanted.current = 0;
+          void m.send("aero-review:compose", p.project);
+        }
+      }),
+      m.on("agent:comment-start", (project) => {
+        if (project === p.project)
+          void box.current
+            .start()
+            .then((start) => m.send("aero-review:started", start))
+            .catch(failed);
+      }),
+      m.on("agent:comment-file", (data) => {
+        const d = data as { project: string; action: string; path: string };
+        if (d?.project === p.project)
+          void box.current.file(d.action, d.path).catch(failed);
+      }),
+      m.on("agent:comment", (data) => {
+        const d = data as {
+          key: string;
+          project: string;
+          text: string;
+          refs: Reference[];
+          start: Start | null;
+        };
+        if (d?.project !== p.project) return;
+        void box.current
+          .post(d.text, d.start ?? undefined, d.refs)
+          .then(async () => {
+            await m.send("aero-review:posted", { key: d.key });
+            // Show where it went, even if Comments was closed.
+            await env.workspace?.openPanel("aero-review");
+          })
+          .catch((e) =>
+            m.send("aero-review:posted", {
+              key: d.key,
+              error: String(e).replace(/^Error: /, ""),
+            }),
+          );
+      }),
+    ];
+    return () => {
+      stops.forEach((stop) => stop());
+      void m.send("aero-review:target", null);
+    };
+  }, [env, p.project, p.composition.id]);
+  // Which panels are on screen decides whose box shows.
+  const [agentShown, setAgentShown] = useState(false);
+  useEffect(() => {
+    const look = () =>
+      void env.workspace
+        ?.getLayout?.()
+        .then((l) => setAgentShown(l.shownPanels.includes("agent")))
+        .catch(() => setAgentShown(false));
+    look();
+    const stop = env.events?.on("layout", look);
+    return () => stop?.();
+  }, [env]);
+  const boxInAgent = agentBox && agentShown;
+  useEffect(
+    () =>
+      env.commands?.register(
+        { id: "comment", title: "Add a comment at the playhead", key: "c" },
+        async () => {
+          // A closed Agent hears this only once it has loaded.
+          wanted.current = Date.now();
+          await env.workspace?.openPanel("agent");
+          await env.messages?.send("aero-review:compose", p.project);
+        },
+      ),
+    [env, p.project],
+  );
   const canPost =
     !pending &&
     !choosing &&
@@ -1525,9 +1824,16 @@ function Review({ env, p, initial, storageKey }: Props) {
     warn("");
   }
   const openCount = visibleNotes.filter((n) => !n.resolved).length;
-  const filterLabel = resolved
-    ? `Resolved (${visibleNotes.length - openCount}) · Show open comments`
-    : `Open (${openCount}) · Show resolved comments`;
+  const states = [
+    { id: "open", label: "Open", on: false, count: openCount },
+    {
+      id: "resolved",
+      label: "Resolved",
+      on: true,
+      count: visibleNotes.length - openCount,
+    },
+  ];
+  const shown = states[resolved ? 1 : 0]!;
   const filtered = visibleNotes.filter(
     (n) =>
       !!n.resolved === resolved &&
@@ -1565,226 +1871,308 @@ function Review({ env, p, initial, storageKey }: Props) {
       </button>
     );
   }
-  function commentRow(n: Note, inComparison = false) {
-    const ref: Reference = { kind: "comment", id: n.id },
-      selected = active === n.id;
-    const isPrivate = inComparison && privateNotes.includes(n);
-    const replying = inComparison ? !!branchReply : !!editor;
-    const showingReply = inComparison && branchReply?.id === n.id;
-    const inset = inComparison && !inDiscussion ? 0 : panelInset;
+  function writeReply(id: string, text: string) {
+    setUnsent((all) => ({ ...all, [id]: text }));
+  }
+  // Files sit in a recessed tile, as a proposed change does on the site.
+  function attachment(
+    id: string,
+    icon: string,
+    label: string,
+    click: () => void,
+    key = id,
+  ) {
     return (
-      <div key={n.id} style={{ ...column, flexShrink: 0 }}>
-        <div style={rule} />
+      <button
+        key={key}
+        id={id}
+        label={label}
+        metadata={{ userGestureOnly: true }}
+        onClick={click}
+        style={{
+          ...row,
+          gap: 8,
+          height: 30,
+          paddingLeft: 10,
+          paddingRight: 10,
+          borderRadius: t("metrics.inner_radius"),
+          background: t("colors.panel"),
+        }}
+      >
         <div
+          metadata={{ symbol: icon }}
           style={{
-            ...row,
-            alignItems: "start",
-            background: selected && !inComparison ? surface : "transparent",
+            width: 14,
+            height: 14,
+            symbolSize: 12,
+            color: t("colors.secondary"),
+          }}
+        />
+        <text
+          style={{
+            ...meta,
+            ...fill,
+            fontSize: 12,
+            color: t("colors.text"),
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
           }}
         >
-          <div
+          {label}
+        </text>
+      </button>
+    );
+  }
+  function commentCard(n: Note, inComparison = false) {
+    const ref: Reference = { kind: "comment", id: n.id },
+      selected = active === n.id,
+      who = person(n.author),
+      replies = n.replies ?? [],
+      open = thread === n.id,
+      typed = unsent[n.id] ?? "",
+      canReply = !!typed.trim() && !pending;
+    const isPrivate = inComparison && privateNotes.includes(n);
+    return (
+      <div
+        key={n.id}
+        id={"card-" + n.id}
+        metadata={
+          selected
+            ? undefined
+            : {
+                hoverGroup: true,
+                hoverStyle: { background: t("colors.hover") },
+              }
+        }
+        style={{
+          ...column,
+          flexShrink: 0,
+          padding: panelInset,
+          paddingBottom: 8,
+          borderRadius: t("metrics.composer_radius"),
+          background: selected ? t("colors.selected_fill") : surface,
+        }}
+      >
+        <div style={{ ...row, gap: 7, minHeight: 20 }}>
+          <Avatar name={n.author} size={20} />
+          <text style={{ ...strong, whiteSpace: "nowrap" }}>{n.author}</text>
+          <button
+            id={"jump-" + n.id}
+            label={"Go to " + timecode(n.frame, fps)}
+            onClick={() => jump(n)}
             style={{
-              width: inComparison ? 0 : 2,
-              alignSelf: "stretch",
-              background: selected ? t("colors.accent") : "transparent",
+              ...row,
+              flexShrink: 0,
+              height: 19,
+              paddingLeft: 6,
+              paddingRight: 6,
+              borderRadius: 6,
+              position: "relative",
             }}
-          />
+          >
+            <Wash color={who.ink} radius={6} />
+            <text style={{ ...meta, color: who.ink }}>
+              {timecode(n.frame, fps)}
+            </text>
+          </button>
+          <text
+            style={{
+              ...meta,
+              ...fill,
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {isPrivate
+              ? "Private"
+              : (demo?.branches.find((b) => b.id === n.branchId)?.name ??
+                n.source)}
+          </text>
+          {n.resolved && (
+            <text style={{ ...meta, color: t("colors.success") }}>
+              Resolved
+            </text>
+          )}
+        </div>
+        <button
+          id={"go-" + n.id}
+          label={"Go to comment by " + n.author + ": " + n.text}
+          onClick={() => jump(n)}
+          style={{ ...column, alignItems: "stretch", marginTop: 7 }}
+        >
+          <text
+            style={{ ...text, lineHeight: 19, opacity: n.resolved ? 0.62 : 1 }}
+          >
+            {n.text}
+          </text>
+        </button>
+        {(n.image || !!n.files?.length) && (
+          <div style={{ ...column, gap: 4, marginTop: 8 }}>
+            {n.image &&
+              attachment("capture-" + n.id, "photo", "View capture", () =>
+                web("/image/" + encodeURIComponent(n.image!)),
+              )}
+            {n.files?.map((file, i) =>
+              attachment(
+                "file-" + n.id + "-" + i,
+                "paperclip",
+                file.name,
+                () =>
+                  shared && !isPrivate && (!inPrivate || inComparison)
+                    ? web("/file/" + encodeURIComponent(file.id))
+                    : void env.shell?.revealInFinder(file.id),
+                file.id,
+              ),
+            )}
+          </div>
+        )}
+        {isPrivate ? (
+          <div style={{ ...row, justifyContent: "end", marginTop: 8 }}>
+            <Act
+              id={"remove-" + n.id}
+              label="Remove"
+              disabled={pending}
+              click={() =>
+                void perform(() =>
+                  local.includes(n)
+                    ? save(local.filter((d) => d.id !== n.id))
+                    : saveQueued(queued.filter((d) => d.id !== n.id)),
+                )
+              }
+            />
+          </div>
+        ) : (
           <div
             style={{
               ...row,
-              justifyContent: "center",
-              width: 24,
-              height: 24,
-              borderRadius: 12,
-              marginTop: panelInset,
-              marginLeft: Math.max(0, inset - 2),
-              background:
-                n.author === "Dana"
-                  ? "#087CD9"
-                  : n.author === "Rui"
-                    ? "#218A68"
-                    : "#4E6473",
-            }}
-          >
-            <text style={{ ...strong, fontSize: 11, color: "#FFFFFF" }}>
-              {n.author[0]}
-            </text>
-          </div>
-          <div
-            style={{
-              ...column,
-              ...fill,
-              paddingLeft: 8,
-              paddingRight: inset,
-              paddingTop: panelInset,
-              paddingBottom: panelInset,
               gap: 4,
+              marginTop: 8,
+              marginLeft: -6,
+              marginRight: -4,
             }}
           >
-            <div style={{ ...row, gap: 8 }}>
-              <text style={strong}>{n.author}</text>
-              <text style={{ ...meta, ...fill }}>
-                {isPrivate
-                  ? "Private"
-                  : (demo?.branches.find((b) => b.id === n.branchId)?.name ??
-                    n.source)}
-              </text>
-              <Button
-                id={"jump-" + n.id}
-                label={timecode(n.frame, fps)}
-                kind="chip"
-                click={() => jump(n)}
-              />
-            </div>
-            <text style={{ ...text, lineHeight: 19 }}>{n.text}</text>
-            {n.image &&
-              btn(
-                "capture-" + n.id,
-                "View capture",
-                () => web("/image/" + encodeURIComponent(n.image!)),
-                "accent",
-              )}
-            {n.files?.map((file, i) => (
-              <button
-                key={file.id}
-                id={"file-" + n.id + "-" + i}
-                label={file.name}
-                metadata={{ userGestureOnly: true }}
-                onClick={() =>
-                  shared && !isPrivate && (!inPrivate || inComparison)
-                    ? web("/file/" + encodeURIComponent(file.id))
-                    : void env.shell?.revealInFinder(file.id)
-                }
-                style={{ ...row, gap: 5 }}
-              >
-                <div
-                  metadata={{ symbol: "paperclip" }}
-                  style={{
-                    width: 14,
-                    height: 14,
-                    symbolSize: 12,
-                    color: accent,
-                  }}
-                />
-                <text
-                  style={{
-                    ...meta,
-                    ...fill,
-                    whiteSpace: "nowrap",
-                    textOverflow: "ellipsis",
-                    color: accent,
-                  }}
-                >
-                  {file.name}
-                </text>
-              </button>
-            ))}
-            {n.replies?.map((reply, i) => (
-              <text key={i} style={{ ...meta, paddingTop: 3 }}>
-                You · {reply}
-              </text>
-            ))}
-            {isPrivate ? (
-              <div style={row}>
-                {btn(
-                  "remove-" + n.id,
-                  "Remove",
-                  () =>
-                    perform(() =>
-                      local.includes(n)
-                        ? save(local.filter((d) => d.id !== n.id))
-                        : saveQueued(queued.filter((d) => d.id !== n.id)),
-                    ),
-                  "plain",
-                )}
-              </div>
-            ) : showingReply && branchReply ? (
-              <div style={{ ...column, gap: 6, paddingTop: 4 }}>
-                <Field
-                  id="branch-reply"
-                  lines
-                  placeholder="Write a reply…"
-                  value={branchReply.text}
-                  update={(text) => setBranchReply({ id: n.id, text })}
-                />
-                <div style={{ ...row, justifyContent: "end", gap: 12 }}>
-                  {btn(
-                    "cancel-reply",
-                    "Cancel",
-                    () => setBranchReply(undefined),
-                    "plain",
-                  )}
-                  {btn(
-                    "post-reply",
-                    "Reply",
-                    postReply,
-                    "primary",
-                    !branchReply.text.trim(),
-                  )}
+            <Act
+              id={"reply-" + n.id}
+              symbol="bubble.left"
+              label={
+                replies.length
+                  ? replies.length +
+                    (replies.length === 1 ? " reply" : " replies")
+                  : "Reply"
+              }
+              title={open ? "Hide replies" : "Reply"}
+              open={open}
+              click={() => discuss(n)}
+            />
+            <div style={fill} />
+            <Act
+              id={"tag-" + n.id}
+              label="@ Add to prompt"
+              title="Add to the Agent prompt"
+              click={() => {
+                select(n.id);
+                void transfer(ref, [n]);
+              }}
+            />
+            <Act
+              id={"resolve-" + n.id}
+              label={n.resolved ? "Reopen" : "Resolve"}
+              tone={n.resolved ? "plain" : "good"}
+              disabled={pending}
+              click={() =>
+                void (inComparison
+                  ? perform(() =>
+                      send({
+                        type: "resolve",
+                        id: n.id,
+                        resolved: !n.resolved,
+                      }),
+                    )
+                  : save(
+                      notes.map((c) =>
+                        c.id === n.id ? { ...n, resolved: !n.resolved } : c,
+                      ),
+                    ))
+              }
+            />
+          </div>
+        )}
+        {open && !isPrivate && (
+          <div style={{ ...column, gap: 10, paddingTop: 10, paddingBottom: 4 }}>
+            {replies.map((reply, i) => (
+              <div key={i} style={{ ...row, alignItems: "start", gap: 8 }}>
+                <Avatar name="You" size={18} />
+                <div style={{ ...column, ...fill, gap: 1 }}>
+                  <text style={{ ...strong, fontSize: 12 }}>You</text>
+                  <text style={text}>{reply}</text>
                 </div>
               </div>
-            ) : (
-              <div style={{ ...row, gap: 12 }}>
-                {!n.resolved && (
-                  <Button
-                    id={"reply-" + n.id}
-                    label="Reply"
-                    click={() => {
-                      select(n.id);
-                      if (inComparison) {
-                        setBranchReply({ id: n.id, text: "" });
-                        return;
-                      }
-                      compose({ reply: n.id, frame: n.frame });
-                      write("");
-                    }}
-                    disabled={replying || pending}
-                  />
-                )}
-                <Button
-                  id={"tag-" + n.id}
-                  label="@ Add to prompt"
-                  kind={selected ? "accent" : "plain"}
-                  click={() => {
-                    select(n.id);
-                    void transfer(ref, [n]);
-                  }}
-                />
-                <div style={fill} />
-                <button
-                  id={"resolve-" + n.id}
-                  label={n.resolved ? "Reopen" : "Resolve"}
-                  title={n.resolved ? "Reopen" : "Resolve"}
-                  tabIndex={0}
-                  onClick={() =>
-                    inComparison
-                      ? perform(() =>
-                          send({
-                            type: "resolve",
-                            id: n.id,
-                            resolved: !n.resolved,
-                          }),
-                        )
-                      : save(
-                          notes.map((c) =>
-                            c.id === n.id ? { ...n, resolved: !n.resolved } : c,
-                          ),
-                        )
-                  }
-                  disabled={replying || pending}
-                  style={{ ...composerHit, opacity: replying ? 0.45 : 1 }}
-                >
-                  {symbol(
-                    n.resolved
-                      ? "arrow.uturn.backward.circle"
-                      : "checkmark.circle",
-                    16,
-                  )}
-                </button>
-              </div>
-            )}
+            ))}
+            <div
+              style={{
+                ...row,
+                alignItems: "center",
+                gap: 6,
+                padding: 4,
+                borderRadius: t("metrics.inner_radius"),
+                background: t("colors.panel"),
+              }}
+            >
+              <PromptField
+                key={n.id}
+                id="branch-reply"
+                label={"Reply to " + n.author}
+                multiline
+                metadata={{
+                  placeholder: "Reply…",
+                  submitOnReturn: true,
+                  bare: true,
+                }}
+                disabled={pending}
+                value={typed}
+                tabIndex={0}
+                onInput={(e) => writeReply(n.id, String(e.value ?? ""))}
+                onChange={(e) => writeReply(n.id, String(e.value ?? ""))}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape") openThread(undefined);
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.composing &&
+                    !e.repeat
+                  )
+                    postReply(
+                      n,
+                      inComparison,
+                      typeof e.value === "string" ? e.value : undefined,
+                    );
+                }}
+                style={{ ...text, ...fill, background: t("colors.panel") }}
+              />
+              <button
+                id="post-reply"
+                label="Post reply"
+                title="Post reply"
+                tabIndex={0}
+                disabled={!canReply}
+                onClick={() => postReply(n, inComparison)}
+                metadata={{ symbol: "composer.send" }}
+                style={{
+                  ...row,
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  width: 26,
+                  height: 26,
+                  borderRadius: 13,
+                  symbolSize: 13,
+                  background: canReply ? t("colors.accent") : surface,
+                  color: canReply ? "#FFFFFF" : t("colors.muted"),
+                }}
+              />
+            </div>
           </div>
-        </div>
+        )}
       </div>
     );
   }
@@ -2116,9 +2504,8 @@ function Review({ env, p, initial, storageKey }: Props) {
               })}
               {activeBranch && discussion.length > 0 && (
                 <div style={{ ...column, flexShrink: 0 }}>
-                  {commentRow(
-                    discussion.find((n) => n.id === branchReply?.id) ??
-                      discussion[0],
+                  {commentCard(
+                    discussion.find((n) => n.id === thread) ?? discussion[0],
                     true,
                   )}
                   {discussion.length > 1 &&
@@ -2161,7 +2548,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                         draft.trim() ||
                         files.length ||
                         refs.length ||
-                        branchReply
+                        discussion.some((n) => unsent[n.id]?.trim())
                       ) {
                         setSection(tabOptions.indexOf("Comments"));
                         throw Error("Post or clear your draft comment first.");
@@ -2320,23 +2707,21 @@ function Review({ env, p, initial, storageKey }: Props) {
         branch={() => startFrom(other)}
       />
     ) : null;
-  const timeline =
-    shared && inspecting && changes.length > 0 ? (
-      <div
-        style={{
-          ...row,
-          gap: 6,
-          paddingRight: panelInset,
-          height: 24,
-          justifyContent: "flex-end",
-        }}
-      >
-        <div
-          style={{ width: 8, height: 8, borderRadius: 2, background: mark }}
-        />
-        <text style={shareMuted}>Changed layers</text>
-      </div>
-    ) : null;
+  // In comparison, the timeline names what the orange outlines mean where
+  // its composition tab sits; leaving comparison puts the tab back.
+  const changedNote = !!(
+    shared &&
+    inspecting &&
+    base &&
+    other &&
+    changes.length
+  );
+  useEffect(() => {
+    if (!env.timeline) return;
+    env.timeline.chrome({
+      tabsNote: changedNote ? { text: "Changed layers", color: mark } : null,
+    });
+  }, [env, changedNote]);
   const affected = changes
     .map(
       (c) =>
@@ -2819,10 +3204,16 @@ function Review({ env, p, initial, storageKey }: Props) {
   useSurface(env, "store.shared", shelf("shared"));
   useSurface(env, "toolbar.popover", popoverOpen ? auxiliary : null);
   useSurface(env, "viewer.comparison", comparisonView);
-  useSurface(env, "timeline.top", timeline);
   if (revisionPanel) return revisionPanel;
   return (
-    <div style={{ ...column, ...fill, background: t("colors.panel") }}>
+    <div
+      style={{
+        ...column,
+        ...fill,
+        position: "relative",
+        background: t("colors.panel"),
+      }}
+    >
       {inDiscussion && comparisonTabs}
       <div
         style={{
@@ -2860,77 +3251,49 @@ function Review({ env, p, initial, storageKey }: Props) {
         </div>
         <button
           id="filter-state"
-          label={filterLabel}
-          title={filterLabel}
+          label={`Showing ${shown.label.toLowerCase()} comments, ${shown.count}`}
+          title="Choose which comments to show"
+          aria-haspopup="menu"
+          aria-expanded={filtering}
           tabIndex={0}
-          onClick={() => showResolved(!resolved)}
+          onClick={() => setFiltering(!filtering)}
+          metadata={{
+            hoverGroup: true,
+            hoverStyle: { background: t("colors.hover") },
+          }}
           style={{
-            ...composerHit,
-            borderRadius: t("metrics.inner_radius"),
-            background: resolved ? t("colors.selected_fill") : "transparent",
+            ...row,
+            flexShrink: 0,
+            gap: 6,
+            height: 30,
+            paddingLeft: 10,
+            paddingRight: 8,
+            borderRadius: 8,
+            background: filtering ? t("colors.selected_fill") : surface,
           }}
         >
+          <text style={{ ...meta, fontSize: 12, color: t("colors.text") }}>
+            {shown.label}
+          </text>
+          <text style={{ ...meta, fontSize: 12 }}>{String(shown.count)}</text>
           <div
-            metadata={{
-              symbol: resolved
-                ? "checkmark.circle.fill"
-                : "line.3.horizontal.decrease.circle",
-            }}
-            style={{
-              width: t("metrics.composer_symbol"),
-              height: t("metrics.composer_symbol"),
-              symbolSize: t("metrics.composer_symbol"),
-              color: resolved ? accent : meta.color,
-            }}
+            metadata={{ symbol: "composer.chevron", turn: filtering }}
+            style={{ width: 12, height: 12, symbolSize: 12, color: meta.color }}
           />
         </button>
       </div>
-      {editor && !inDiscussion && (
-        <div
-          style={{
-            ...column,
-            padding: panelInset,
-            marginLeft: panelInset,
-            marginRight: panelInset,
-            marginBottom: panelInset,
-            background: surface,
-            borderRadius: 12,
-            gap: 8,
-            flexShrink: 0,
-          }}
-        >
-          <div style={row}>
-            <text style={{ ...meta, ...fill, color: accent }}>
-              {"Reply to " +
-                notes.find((n) => n.id === editor.reply)?.author +
-                "  ·  " +
-                timecode(editor.frame, fps)}
-            </text>
-          </div>
-          <Field
-            id="body"
-            placeholder="Write a reply…"
-            value={body}
-            update={write}
-            lines
-          />
-          <div style={{ ...row, justifyContent: "end", gap: 14 }}>
-            <Button
-              id="cancel"
-              label="Cancel"
-              click={() => compose(undefined)}
-            />
-            <Button
-              id="post"
-              label="Reply"
-              click={reply}
-              kind="primary"
-              disabled={!body.trim()}
-            />
-          </div>
-        </div>
-      )}
-      <div style={{ ...column, ...fill, overflow: "scroll", flexBasis: 0 }}>
+      <div
+        style={{
+          ...column,
+          ...fill,
+          overflow: "scroll",
+          flexBasis: 0,
+          gap: 8,
+          paddingLeft: t("metrics.text_padding"),
+          paddingRight: t("metrics.text_padding"),
+          paddingBottom: t("metrics.text_padding"),
+        }}
+      >
         {!filtered.length && (
           <text style={{ ...meta, padding: 14 }}>
             {search
@@ -2942,23 +3305,102 @@ function Review({ env, p, initial, storageKey }: Props) {
                   : "No open comments"}
           </text>
         )}
-        {filtered.map((n) => commentRow(n, inDiscussion))}
+        {filtered.map((n) => commentCard(n, inDiscussion))}
+        {/* Space under the last card, inside the scrolling area. */}
+        <div style={{ height: 1, flexShrink: 0 }} />
       </div>
-      {!(inDiscussion ? branchReply : editor) && (
+      {filtering && (
+        <>
+          {/* A click anywhere else in the panel closes the menu. */}
+          <button
+            id="filter-close"
+            label="Close menu"
+            onClick={() => setFiltering(false)}
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: 0,
+              bottom: 0,
+            }}
+          />
+          <div
+            style={{
+              ...column,
+              position: "absolute",
+              top: (inDiscussion ? 48 : 0) + 37,
+              right: panelInset,
+              width: 168,
+              padding: 5,
+              borderRadius: 12,
+              background: t("colors.floating"),
+              borderWidth: t("metrics.border"),
+              borderColor: hairline,
+            }}
+          >
+            {states.map((state) => (
+              <button
+                key={state.id}
+                id={"filter-" + state.id}
+                label={state.label + ", " + state.count}
+                tabIndex={0}
+                onClick={() => {
+                  showResolved(state.on);
+                  setFiltering(false);
+                }}
+                metadata={{
+                  hoverGroup: true,
+                  hoverStyle: { background: t("colors.hover") },
+                }}
+                style={{
+                  ...row,
+                  height: 28,
+                  gap: 7,
+                  paddingLeft: 7,
+                  paddingRight: 8,
+                  borderRadius: 7,
+                }}
+              >
+                <div
+                  metadata={
+                    state.on === resolved ? { symbol: "checkmark" } : undefined
+                  }
+                  style={{
+                    width: 14,
+                    height: 14,
+                    symbolSize: 11,
+                    color: text.color,
+                  }}
+                />
+                <text style={{ ...text, ...fill }}>{state.label}</text>
+                <text style={meta}>{String(state.count)}</text>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {!boxInAgent && (
         <div
           key={scope}
           style={{
             ...column,
+            position: "relative",
             padding: t("metrics.text_padding"),
             gap: t("space.md"),
             flexShrink: 0,
           }}
         >
+          {/* The menu floats over the comments above the composer, so typing
+              @ never moves the composer or the panels below it. */}
           {choosing && (
             <div
               style={{
                 ...column,
-                background: surface,
+                position: "absolute",
+                left: t("metrics.text_padding"),
+                right: t("metrics.text_padding"),
+                bottom: "100%",
+                background: t("colors.floating"),
                 borderRadius: 10,
                 maxHeight: 204,
                 overflow: "scroll",

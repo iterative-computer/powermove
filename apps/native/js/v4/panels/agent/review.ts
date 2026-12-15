@@ -92,8 +92,8 @@ export function reviewBridge(
   model: AgentModel,
   publish: (options: ReviewOptions) => void,
 ) {
-  const { workspace, host, report } = env;
-  if (!env.commands || !workspace) return;
+  const { host, report } = env;
+  if (!env.commands) return;
   let request = 0;
   let thread: string | undefined;
   let layers: ReviewItem[] = [];
@@ -122,22 +122,32 @@ export function reviewBridge(
     thread = next;
     const current = ++request;
     layers = [];
+    composition = "";
     show([]);
     if (next === undefined) return;
     void (async () => {
-      const p = (await host.query("project")).value as {
-        project: string;
-        composition: { id: string };
-        layers: { name: string; type: string; id: string }[];
-      };
+      // Agent mounts as a built-in panel, so its plain project query omits the
+      // composition and layer lists; ask for those two channels directly.
+      const [p, comp, list] = await Promise.all([
+        host.query("project").then((r) => r.value as { project: string }),
+        host
+          .query("project", ["composition"])
+          .then((r) => r.value as { id?: string } | null),
+        host
+          .query("project", ["layers"])
+          .then(
+            (r) => r.value as { name: string; type: string; id: string }[],
+          ),
+      ]);
       if (
         !mounted ||
         current !== request ||
-        p.project !== host.identity.project
+        p.project !== host.identity.project ||
+        !comp?.id
       )
         return;
-      composition = p.composition.id;
-      layers = p.layers
+      composition = comp.id;
+      layers = (Array.isArray(list) ? list : [])
         .map((l) => ({
           kind: "layer" as const,
           id: l.id,
@@ -147,19 +157,22 @@ export function reviewBridge(
         }))
         .filter(valid);
       show(layers);
-      const layout = await workspace!.getLayout();
-      if (
-        mounted &&
-        current === request &&
-        layout.contributedPanels.some((p) => p.id === "aero-review")
-      )
-        await workspace!.runCommand("extension.v4:aero-review:mention", [
-          p.project,
-          composition,
-          String(current),
-        ]);
+      await askComments();
     })().catch(report);
   };
+  // A message, not a command: Comments may be missing, or still loading when
+  // a saved draft already ends in "@", and neither is an error.
+  const askComments = async () => {
+    if (mounted && thread !== undefined && composition)
+      await env.messages?.send("aero-review:mention", [
+        host.identity.project,
+        composition,
+        String(request),
+      ]);
+  };
+  const stopReady = env.messages?.on("aero-review:ready", () => {
+    void askComments().catch(report);
+  });
   const stopList = env.commands.register(
     { id: "reviewItems", title: "Show comment references" },
     ([project, key, items]) => {
@@ -198,6 +211,7 @@ export function reviewBridge(
   return () => {
     mounted = false;
     stop();
+    stopReady?.();
     stopList();
     stopAdd();
   };
