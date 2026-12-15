@@ -22,6 +22,7 @@ const shapes = {
   download: "M12 3V16M7 11L12 16L17 11M4 20H20",
   send: "M12 19V5M6 11L12 5L18 11",
   spark: "M10 4Q10 13 2 13Q10 13 10 22Q10 13 18 13Q10 13 10 4ZM18 2V8M15 5H21",
+  erase: "M4 6H20M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17",
   x: "M6 6L18 18M6 18L18 6",
 };
 export const icons = Object.fromEntries(

@@ -1,0 +1,100 @@
+/* Shared by every page of the review site: the Comments extension's pages
+   (app.css) and the revision preview (revisions/style.css). */
+:root {
+  color-scheme: dark;
+  --bg: #090807;
+  --panel: #12110f;
+  --recess: #0d0c0b;
+  --card: #171513;
+  --card-hover: #1d1b19;
+  --field: #1d1b19;
+  --control: #282624;
+  --fg: #f5f5f4;
+  --secondary: #b4b3b2;
+  --sub: #9c9b99;
+  --faint: #6a6867;
+  --line: #ffffff12;
+  --fill: #ffffff0f;
+  --hover: #ffffff1a;
+  --orange: #fa6310;
+  --accent-text: #ff8b4d;
+  --played: #f7f5f3;
+  --unplayed: #ffffff24;
+  --ok: #40cf8e;
+  --bad: #f36357;
+}
+/* The page's main action is an orange pill. Everything else is a quiet fill. */
+.pill {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #fff;
+  background: var(--orange);
+}
+.pill:hover:not(:disabled) {
+  background: #ff7a33;
+  filter: none;
+}
+/* A thin light line up to an orange playhead, like the film's own bar. The
+   page keeps --at (0 to 1) in step with the value. */
+input[type="range"].slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  --at: 0;
+  --track: 3px;
+}
+.slider:hover,
+.slider:active,
+.slider:focus-visible {
+  --track: 5px;
+}
+.slider:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -3px;
+  border-radius: 8px;
+}
+.slider::-webkit-slider-runnable-track {
+  height: var(--track);
+  border-radius: 3px;
+  background: linear-gradient(
+    to right,
+    var(--played) calc(var(--at) * 100%),
+    var(--unplayed) 0
+  );
+  transition: height 0.12s;
+}
+.slider::-moz-range-track {
+  height: var(--track);
+  border-radius: 3px;
+  background: var(--unplayed);
+}
+.slider::-moz-range-progress {
+  height: var(--track);
+  border-radius: 3px;
+  background: var(--played);
+}
+.slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 3px;
+  height: 16px;
+  margin-top: calc((var(--track) - 16px) / 2);
+  border-radius: 2px;
+  background: #ff680e;
+  box-shadow: 0 0 0 2px var(--bg);
+  transition: margin 0.12s;
+}
+.slider::-moz-range-thumb {
+  width: 3px;
+  height: 16px;
+  border: 0;
+  border-radius: 2px;
+  background: #ff680e;
+  box-shadow: 0 0 0 2px var(--bg);
+}

@@ -12,6 +12,7 @@ import {
   type Page,
   type Role,
 } from "../aero";
+import { releaseClicks } from "./focus";
 import { timecode, checkAttachments, type FileUpload } from "../review";
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) =>
   document.querySelector<T>(sel)!;
@@ -66,10 +67,21 @@ function svg(name: string) {
     '"/></svg>'
   );
 }
+// Each person keeps one color, as in the revision preview.
+const whoTone = (name: string) =>
+  ({ Dana: "#1688ee", Rui: "#25b384", Mara: "#a56de2" })[name] ?? "#4e6473";
+const at = (value: number, min: number, max: number) =>
+  ' class="slider" style="--at:' + (value - min) / (max - min) + '"';
+function fillSlider(el: HTMLInputElement) {
+  el.style.setProperty(
+    "--at",
+    String((+el.value - +el.min) / (+el.max - +el.min)),
+  );
+}
 function btn(label: string, act: string, cls = "", off = false) {
   return (
     '<button class="' +
-    cls +
+    (cls === "primary" ? "pill" : cls) +
     '" data-act="' +
     esc(act) +
     '" ' +
@@ -197,7 +209,9 @@ function viewer(c: Cut) {
     time(frame) +
     '</span><input aria-label="Frame" type="range" id="frame" min="0" max="450" value="' +
     frame +
-    '"><span>0:15</span></div><div class="markers">' +
+    '"' +
+    at(frame, 0, 450) +
+    '><span>0:15</span></div><div class="markers">' +
     state.notes
       .filter(
         (n) =>
@@ -210,7 +224,9 @@ function viewer(c: Cut) {
         (n) =>
           '<button style="left:' +
           n.frame / 4.5 +
-          '%" data-act="seek:' +
+          "%;--who:" +
+          whoTone(n.author) +
+          '" data-act="seek:' +
           n.frame +
           '" aria-label="' +
           esc(n.author + " " + time(n.frame)) +
@@ -227,6 +243,7 @@ function setFrame(n: number) {
   const slider = $<HTMLInputElement>("#frame");
   if (slider) {
     slider.value = String(n);
+    fillSlider(slider);
     $("#clock").textContent = time(n);
   }
 
@@ -277,7 +294,9 @@ function notes() {
         (n) =>
           "<article>" +
           row(
-            '<span class="avatar">' +
+            '<span class="avatar" style="--who:' +
+              whoTone(n.author) +
+              '">' +
               esc(n.author[0]) +
               "</span><strong>" +
               esc(n.author) +
@@ -469,7 +488,9 @@ function controls() {
             (k === "size" ? 180 : 1010) +
             '" value="' +
             editor[k] +
-            '">'
+            '"' +
+            at(+editor[k], k === "size" ? 32 : 90, k === "size" ? 180 : 1010) +
+            ">"
           : input("cut-" + k, labels[k], String(editor[k]))) +
         "</label>",
     )
@@ -910,9 +931,7 @@ function render() {
   const reviewHeader = () =>
     '<header><img src="/wordmark.svg" class="review-wordmark" alt="Powermove"><div class="grow"></div><h1>' +
     esc(page.heading) +
-    "</h1><code>v" +
-    esc(state.history[0].id) +
-    "</code>" +
+    "</h1>" +
     (canSuggest() ? btn("Make edits", "branch:") : "") +
     btn("Copy link", "copy") +
     icon(
@@ -924,8 +943,9 @@ function render() {
     (page.download ? icon("download", "Download frame", "download") : "");
   const header = reviewPage
     ? reviewHeader()
-    : '<header><svg class="logo" viewBox="0 0 24 24" fill="#ff621e"><path d="M2 5h8v14H2zM12 5h10l-5 7 5 7H12z"/></svg><strong class="hide-small">Powermove</strong><h1 class="grow name">Launch Film</h1>' +
+    : '<header><img src="/wordmark.svg" class="review-wordmark" alt="Powermove"><span class="hide-small">' +
       sub("Local demo") +
+      '</span><div class="grow"></div><h1>Launch Film</h1>' +
       (owner
         ? '<a class="btn" href="/launch-film/revisions" target="_blank" rel="noopener">Revision preview</a>' +
           '<a class="btn" href="/launch-film" target="_blank">View link</a>'
@@ -1344,6 +1364,7 @@ app.oninput = (e) => {
       [prop]: el.type === "range" ? +el.value : el.value,
     });
     if ($("#out-" + prop)) $("#out-" + prop).textContent = el.value;
+    if (el.type === "range") fillSlider(el);
     const scenes = document.querySelectorAll(".viewer .film");
     scenes[0].outerHTML = film(editor);
     if (scenes.length > 1) scenes[scenes.length - 1].outerHTML = film(editor);
@@ -1377,6 +1398,13 @@ app.onchange = (e) => {
       render();
     });
 };
+// Space is for the player, unless the keyboard reached something else.
+releaseClicks();
+document.addEventListener("keydown", (e) => {
+  if (e.code !== "Space" || e.target !== document.body || !$("#frame")) return;
+  e.preventDefault();
+  void perform(() => action("play"));
+});
 app.onkeydown = (e) => {
   if ((e.target as HTMLElement).matches('[role="tab"]')) {
     const tabs = Array.from(

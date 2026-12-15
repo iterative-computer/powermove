@@ -14,7 +14,8 @@ import {
   renderThumbnail,
   marker,
 } from "./revisions.js";
-import { intent } from "./intent.js";
+import { releaseClicks } from "../focus";
+import { intent } from "../../../../panels/agent/intent";
 import { filmLight } from "./light.js";
 import { runPickers } from "./run-options.js";
 import { ease, still, grow, ghost, rise, slidePanel } from "./motion.js";
@@ -826,6 +827,10 @@ function paintPop(f) {
     drawMarks(clipCtx, reviewing.sketch);
   $("clipTime").textContent = popCounter(clipFrame);
   $("clipScrub").value = clipFrame;
+  $("clipScrub").style.setProperty(
+    "--at",
+    (clipFrame - sectionStart) / Math.max(1, sectionEnd - 1 - sectionStart),
+  );
 }
 function setPlay(flag) {
   clipPlaying = flag;
@@ -960,7 +965,7 @@ function openPop(n) {
   const queue = reviewQueue(),
     i = queue.indexOf(n);
   const info = overview(n);
-  $("popTitle").textContent = info.title;
+  $("popTitle").textContent = $("popTitle").title = info.title;
   $("popNum").textContent = "Revision " + String(n.number).padStart(2, "0");
   $("popPrev").disabled = i <= 0;
   $("popNext").disabled = i === queue.length - 1;
@@ -1584,6 +1589,7 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest("#examples,#suggestions,#model,#access,#runMenu"))
     closeMenu();
 });
+releaseClicks();
 document.onkeydown = (e) => {
   if (pop.open) {
     popupKey(e);

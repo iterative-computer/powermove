@@ -17,8 +17,9 @@ export function extensionPage(app: HTMLElement, effect: boolean, name: string) {
   document.title = name + " · Powermove";
   document.body.className = "extension-page";
   app.innerHTML = `<div class="ext-head">
+    <img src="/wordmark.svg" class="review-wordmark" alt="Powermove"><span class="grow"></span>
     <strong>${name}</strong><code>${effect ? "Effect · v2.1" : "Panel · v1.3"}</code>
-    <button class="ext-cta" data-act="install">Open in Powermove</button>
+    <button class="pill" data-act="install">Open in Powermove</button>
     </div>
     <div class="ext-body">
     <section class="ext-demo ${effect ? "" : "panel-demo"}">${
@@ -36,7 +37,7 @@ export function extensionPage(app: HTMLElement, effect: boolean, name: string) {
         <div class="row spread"><strong>Drops</strong><code>2</code></div>
         <div class="drop"><i></i>Chorus hits<code>0:04:12</code></div>
         <div class="drop"><i></i>Final drop<code>0:11:00</code></div>
-        <button class="ext-cta" data-act="markers">Drop 29 markers</button>
+        <button class="pill" data-act="markers">Drop 29 markers</button>
       </div>`
     }</section>
     <section class="ext-info">

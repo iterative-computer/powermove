@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { intent } from "./intent.js";
-import { presets } from "./revisions.js";
+import { intent } from "./intent";
+// @ts-expect-error The web preview is plain JavaScript.
+import { presets } from "../../examples/review/web/revisions/revisions.js";
 
 test("instructions go to Powermove", () => {
   for (const s of [

@@ -9,6 +9,8 @@ export const wordmark = join(
   import.meta.dir,
   "../../../../../../../assets/brand/powermove-wordmark-dark.svg",
 );
+// Colors, the main button and the slider, shared with the extension's pages.
+export const theme = join(import.meta.dir, "theme.css");
 // The website's own copy of Geist (SIL Open Font License 1.1).
 export const geist = join(
   import.meta.dir,
@@ -34,7 +36,10 @@ async function assemble() {
     "<\\/script",
   );
   const license = await Bun.file(join(inter, "LICENSE")).text();
-  const css = (await Bun.file(join(app, "style.css")).text())
+  const css = (
+    (await Bun.file(theme).text()) +
+    (await Bun.file(join(app, "style.css")).text())
+  )
     .replace(
       "@@FONT@@",
       await base64(join(inter, "files/inter-latin-wght-normal.woff2")),

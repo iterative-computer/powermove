@@ -1,7 +1,7 @@
 // A single-project, local preview. Never accepts a filesystem path, shell
 // command or Powermove operation from the browser.
 import { checkAttachments, type FileUpload } from "../review";
-import { geist, revisionPreview, wordmark } from "./revision-preview";
+import { geist, revisionPreview, theme, wordmark } from "./revision-preview";
 import { mirrorProject } from "./project";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -109,6 +109,8 @@ Bun.serve({
     if (req.method === "GET") {
       if (path === "/launch-film/revisions") return revisionPreview();
       if (path === "/wordmark.svg") return asset(wordmark, "image/svg+xml");
+      if (path === "/wordmark-light.svg")
+        return asset(wordmark.replace("-dark", "-light"), "image/svg+xml");
       if (path === "/geist.woff2") return asset(geist, "font/woff2");
       if (path === "/state") return answer(state);
       if (path === "/app.js")
@@ -117,6 +119,7 @@ Bun.serve({
         });
       if (path === "/app.css")
         return asset(join(import.meta.dir, "app.css"), "text/css");
+      if (path === "/theme.css") return asset(theme, "text/css");
       if (path === "/film.jpg")
         return asset(join(profile, "Atmosphere.jpg"), "image/jpeg");
       if (/^\/file\/[0-9a-f-]{36}$/.test(path)) {

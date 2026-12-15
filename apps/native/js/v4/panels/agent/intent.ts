@@ -1,6 +1,7 @@
-// Decides where the words in the composer go: "ask" starts a change with
-// Powermove, "comment" leaves a note for the team. The preview works offline,
-// so this reads the sentence shape. Anything uncertain is a comment.
+// Decides where the words in the prompt go: "ask" starts a change with
+// Powermove, "comment" leaves a note for the team. It reads the sentence shape,
+// so it is instant and works offline. Anything uncertain is a comment. The
+// editor's Agent panel and the web revision preview share these rules.
 const verbs =
   "make|change|move|shift|set|turn|shrink|enlarge|grow|increase|decrease|reduce|add|remove|delete|hide|show|swap|replace|try|use|align|center|centre|sync|land|slow|speed|fade|delay|start|end|extend|shorten|trim|cut|bring|put|push|pull|lower|raise|brighten|darken|lighten|scale|resize|recolor|recolour|animate|undo|redo|revert|give|tighten|loosen|rename|rewrite|drop|flip|rotate|crop|blur|match|fix|nudge|zoom|pan|hold|split|insert|apply|create|generate";
 const polite =
@@ -15,7 +16,8 @@ const describes = new RegExp(
 const fragment =
   /^(?:(?:a )?(?:little|bit|touch|lot)|slightly|much|way)?\s*(?:bigger|larger|smaller|brighter|darker|lighter|faster|slower|earlier|later|higher|lower|bolder)\b(?:[.!]|\s+(?:title|headline|date|orb|background|logo|text)\b|$)/;
 
-export function intent(text, people = []) {
+export type Route = "ask" | "comment";
+export function intent(text: string, people: string[] = []): Route {
   const all = text.trim().toLowerCase();
   if (!all) return "comment";
   if (/^(?:hey\s+|@)?powermove\b/.test(all)) return "ask";

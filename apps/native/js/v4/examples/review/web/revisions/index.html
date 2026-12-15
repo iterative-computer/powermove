@@ -63,12 +63,6 @@
               aria-label="Launch Film, version 14"
             ></video>
             <canvas id="ink" width="1440" height="810"></canvas>
-            <div id="pencilBar" hidden>
-              <button id="undoPen">Undo</button
-              ><button id="clearPen">Clear</button
-              ><button id="cancelPen">Cancel</button
-              ><button id="finishPen">Done</button>
-            </div>
           </div>
 
           <div id="draftState" hidden>
@@ -116,6 +110,11 @@
                 aria-pressed="false"
               >
                 @@pen@@</button
+              ><span id="pencilBar" role="group" aria-label="Drawing" hidden
+                ><button type="button" id="undoPen" title="Undo" aria-label="Undo">@@back@@</button
+                ><button type="button" id="clearPen" title="Clear drawing" aria-label="Clear drawing">@@erase@@</button
+                ><button type="button" id="cancelPen" title="Cancel" aria-label="Cancel drawing">@@x@@</button
+                ><button type="button" id="finishPen">Done</button></span
               ><button type="button" id="model" aria-haspopup="menu">
                 <img alt="" src="data:image/svg+xml;base64,@@ICON@@" /><span
                 ></span
@@ -264,6 +263,7 @@
             ><span id="clipTime"></span
             ><input
               id="clipScrub"
+              class="slider"
               type="range"
               min="0"
               max="450"
@@ -328,7 +328,7 @@
         Save the film, suggested revisions, decisions and comments in one review
         file. Send the file to share this version. Changes stay in each copy.
       </p>
-      <button class="btn" id="save">Save review copy</button>
+      <button class="pill" id="save">Save review copy</button>
     </dialog>
     <dialog id="refDialog">
       <img id="refImage" alt="Reference" /><button class="btn" id="closeRef">
