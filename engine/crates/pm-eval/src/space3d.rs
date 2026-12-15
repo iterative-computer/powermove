@@ -18,7 +18,7 @@ use pm_model::Node;
 use crate::js_sem::{JsResult, JsThrow};
 use crate::math;
 use crate::node;
-use crate::parenting::{Role3d, transform_aim};
+use crate::parenting::{ParentSpace, Role3d, transform_aim};
 use crate::scope::{Scope, flag, js_hypot, js_max, same};
 use crate::transform::Mat2d;
 
@@ -63,6 +63,29 @@ pub fn pixel_to_scene(width: f64, height: f64) -> Mat4 {
         0.0,
         -width * u / 2.0,
         3.0,
+        0.0,
+        1.0,
+    ]
+}
+
+/// The inverse of [`pixel_to_scene`].
+pub fn scene_to_pixel(width: f64, height: f64) -> Mat4 {
+    let u = scene_units_per_pixel(height);
+    [
+        1.0 / u,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0 / u,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0 / u,
+        0.0,
+        width / 2.0,
+        3.0 / u,
         0.0,
         1.0,
     ]
@@ -596,8 +619,8 @@ impl<'d> Scope<'_, 'd> {
             groups: Vec::new(),
             matrix: IDENTITY4,
         };
-        walk.append_groups(self, layer, time)?;
-        walk.append_parents(self, layer, parent, time)?;
+        walk.append_groups(self, layer, time, None)?;
+        walk.append_parents(self, layer, parent, time, None)?;
         if let (Some(k), Some(memo)) = (key, self.local_memo.as_mut()) {
             memo.parent3d.insert(k, walk.matrix);
         }
@@ -1265,6 +1288,39 @@ impl Pose3d {
     }
 }
 
+/// Rewrites a transform given in one layer's units into those of a layer
+/// below it in the hierarchy. Parent links that cross between pixels and scene
+/// units ([`ParentSpace`]) add to it.
+#[derive(Clone, Copy)]
+struct Units3d {
+    to: Mat4,
+    from: Mat4,
+}
+
+impl Units3d {
+    /// The units above `child`'s parent link, given those at `child`.
+    fn across(units: Option<Self>, child: &Node, (w, h): (f64, f64)) -> Option<Self> {
+        let Some(space) = ParentSpace::of(child) else {
+            return units;
+        };
+        let (to, from) = match space {
+            ParentSpace::Pixels => (pixel_to_scene(w, h), scene_to_pixel(w, h)),
+            ParentSpace::Scene => (scene_to_pixel(w, h), pixel_to_scene(w, h)),
+        };
+        Some(match units {
+            Some(below) => Self {
+                to: multiply(&below.to, &to),
+                from: multiply(&from, &below.from),
+            },
+            None => Self { to, from },
+        })
+    }
+
+    fn rewrite(units: Option<Self>, m: Mat4) -> Mat4 {
+        units.map_or(m, |u| multiply(&multiply(&u.to, &m), &u.from))
+    }
+}
+
 /// `parent3D`'s walk.
 struct Walk3d {
     groups: Vec<Option<crate::comp::IdKey>>,
@@ -1278,21 +1334,25 @@ impl Walk3d {
         layer: &'d Node,
         first: Option<&'d Node>,
         time: f64,
+        mut units: Option<Units3d>,
     ) -> JsResult<()> {
-        let mut chain: Vec<&'d Node> = Vec::new();
+        let mut chain: Vec<(&'d Node, Option<Units3d>)> = Vec::new();
         let mut seen: Vec<&'d Node> = vec![layer];
+        let mut child = layer;
         let mut cur = first;
         while let Some(c) = cur {
             if seen.iter().any(|l| same(l, c)) || chain.len() >= 256 {
                 break;
             }
+            units = Units3d::across(units, child, scope.comp_size());
             seen.push(c);
-            chain.push(c);
-            self.append_groups(scope, c, time)?;
+            chain.push((c, units));
+            self.append_groups(scope, c, time, units)?;
+            child = c;
             cur = scope.parent_by_id(c);
         }
-        for item in chain.iter().rev() {
-            let local = scope.local3d(item, time)?;
+        for (item, units) in chain.into_iter().rev() {
+            let local = Units3d::rewrite(units, scope.local3d(item, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())
@@ -1303,6 +1363,7 @@ impl Walk3d {
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
         time: f64,
+        units: Option<Units3d>,
     ) -> JsResult<()> {
         let groups = scope.group_ancestors(layer)?;
         for group in groups.iter().rev() {
@@ -1312,8 +1373,8 @@ impl Walk3d {
             }
             self.groups.push(id);
             let first = scope.parent_by_id(group);
-            self.append_parents(scope, group, first, time)?;
-            let local = scope.local3d(group, time)?;
+            self.append_parents(scope, group, first, time, units)?;
+            let local = Units3d::rewrite(units, scope.local3d(group, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())

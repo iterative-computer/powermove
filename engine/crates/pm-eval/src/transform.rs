@@ -21,7 +21,9 @@ use crate::comp::IdKey;
 use crate::js_sem::JsResult;
 use crate::math;
 use crate::node;
+use crate::parenting::ParentSpace;
 use crate::scope::{Scope, clamp, flag, is_type, same};
+use crate::space3d::{Mat4, pixel_to_scene, scene_to_pixel};
 
 /// Every channel `localMatrix` reads.
 const LOCAL_CHANNELS: [&str; 8] = [
@@ -151,8 +153,8 @@ impl<'d> Scope<'_, 'd> {
             groups: Vec::new(),
             matrix: IDENTITY,
         };
-        walk.append_groups(self, layer, time)?;
-        walk.append_parents(self, layer, parent, time)?;
+        walk.append_groups(self, layer, time, None)?;
+        walk.append_parents(self, layer, parent, time, None)?;
         Ok(walk.matrix)
     }
 
@@ -173,7 +175,10 @@ impl<'d> Scope<'_, 'd> {
             chain.push(c);
             cur = self.parent_of(c)?;
         }
-        if chain.iter().any(|l| flag(l, "group")) {
+        if chain
+            .iter()
+            .any(|l| flag(l, "group") || ParentSpace::of(l).is_some())
+        {
             let parent = self.transform_parent_matrix(layer, time, None)?;
             let local = self.local_matrix(layer, time)?;
             return Ok(mul(&parent, &local));
@@ -237,6 +242,39 @@ impl<'d> Scope<'_, 'd> {
     }
 }
 
+/// The flat form of `space3d`'s `Units3d`.
+#[derive(Clone, Copy)]
+struct Units2d {
+    to: Mat2d,
+    from: Mat2d,
+}
+
+impl Units2d {
+    /// The units above `child`'s parent link, given those at `child`.
+    fn across(units: Option<Self>, child: &Node, (w, h): (f64, f64)) -> Option<Self> {
+        let Some(space) = ParentSpace::of(child) else {
+            return units;
+        };
+        let flat = |m: Mat4| [m[0], m[1], m[4], m[5], m[12], m[13]];
+        let (pixels, scene) = (flat(scene_to_pixel(w, h)), flat(pixel_to_scene(w, h)));
+        let (to, from) = match space {
+            ParentSpace::Pixels => (scene, pixels),
+            ParentSpace::Scene => (pixels, scene),
+        };
+        Some(match units {
+            Some(below) => Self {
+                to: mul(&below.to, &to),
+                from: mul(&from, &below.from),
+            },
+            None => Self { to, from },
+        })
+    }
+
+    fn rewrite(units: Option<Self>, m: Mat2d) -> Mat2d {
+        units.map_or(m, |u| mul(&mul(&u.to, &m), &u.from))
+    }
+}
+
 /// The shared walk of `transformParentMatrix` (`appendGroups` and
 /// `appendParents`).
 struct ParentWalk {
@@ -252,21 +290,25 @@ impl ParentWalk {
         layer: &'d Node,
         first: Option<&'d Node>,
         time: f64,
+        mut units: Option<Units2d>,
     ) -> JsResult<()> {
-        let mut chain: Vec<&'d Node> = Vec::new();
+        let mut chain: Vec<(&'d Node, Option<Units2d>)> = Vec::new();
         let mut seen: Vec<&'d Node> = vec![layer];
+        let mut child = layer;
         let mut cur = first;
         while let Some(c) = cur {
             if seen.iter().any(|l| same(l, c)) || chain.len() >= 256 {
                 break;
             }
+            units = Units2d::across(units, child, scope.comp_size());
             seen.push(c);
-            chain.push(c);
-            self.append_groups(scope, c, time)?;
+            chain.push((c, units));
+            self.append_groups(scope, c, time, units)?;
+            child = c;
             cur = scope.parent_of(c)?;
         }
-        for item in chain.iter().rev() {
-            let local = scope.local_matrix(item, time)?;
+        for (item, units) in chain.into_iter().rev() {
+            let local = Units2d::rewrite(units, scope.local_matrix(item, time)?);
             self.matrix = mul(&self.matrix, &local);
         }
         Ok(())
@@ -277,6 +319,7 @@ impl ParentWalk {
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
         time: f64,
+        units: Option<Units2d>,
     ) -> JsResult<()> {
         let groups = scope.group_ancestors(layer)?;
         for group in groups.iter().rev() {
@@ -287,8 +330,8 @@ impl ParentWalk {
             }
             self.groups.push(id);
             let first = scope.parent_of(group)?;
-            self.append_parents(scope, group, first, time)?;
-            let local = scope.local_matrix(group, time)?;
+            self.append_parents(scope, group, first, time, units)?;
+            let local = Units2d::rewrite(units, scope.local_matrix(group, time)?);
             self.matrix = mul(&self.matrix, &local);
         }
         Ok(())

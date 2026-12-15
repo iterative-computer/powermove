@@ -15,7 +15,7 @@ use pm_model::Node;
 use crate::js_sem::{JsResult, JsThrow, JsValue};
 use crate::math;
 use crate::node;
-use crate::scope::{Scope, js_hypot};
+use crate::scope::{Scope, flag, js_hypot};
 use crate::space3d::{Mat4, inverse3d};
 use crate::transform::{Mat2d, mul};
 
@@ -55,6 +55,70 @@ impl Role3d {
             Role3d::Camera => "camera",
         }
     }
+}
+
+/// The units a layer's parent is placed in when they are not the layer's own
+/// (`layer.parentSpace`). Flat layers, and nulls among them, are placed in
+/// composition pixels; Studio objects, lights, cameras and 3D nulls in scene
+/// units. [`crate::space3d::pixel_to_scene`] relates the two.
+///
+/// The link records this when it is made. A link without it (made before it
+/// existed) reads the parent's numbers in the child's units, as it always
+/// has, so saved projects keep their look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentSpace {
+    Pixels,
+    Scene,
+}
+
+impl ParentSpace {
+    pub const KEY: &'static str = "parentSpace";
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pixels => "pixels",
+            Self::Scene => "scene",
+        }
+    }
+
+    /// The recorded units of `layer`'s parent link.
+    pub fn of(layer: &Node) -> Option<Self> {
+        let space = layer.get(Self::KEY);
+        [Self::Pixels, Self::Scene]
+            .into_iter()
+            .find(|s| node::is_str(space, s.name()))
+    }
+
+    /// What a new link from `child` to `parent` records.
+    pub fn between(child: &Node, parent: &Node) -> Option<Self> {
+        match (in_scene_units(child), in_scene_units(parent)) {
+            (true, false) => Some(Self::Pixels),
+            (false, true) => Some(Self::Scene),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a layer's transform is in scene units.
+pub fn in_scene_units(layer: &Node) -> bool {
+    Role3d::of(layer).is_some()
+        || (node::is_str(layer.get("type"), "null")
+            && flag(layer, "threeD")
+            && layer.get("d").is_some_and(|d| flag(d, "studio3d"))
+            && !has_pixel_anchor(layer))
+}
+
+/// A null is made in pixels with its anchor at (50, 50). Linking a 3D object
+/// to one that had been moved used to mark it `studio3d` and leave its numbers
+/// in pixels; the anchor tells those from nulls made in the scene.
+fn has_pixel_anchor(layer: &Node) -> bool {
+    ["anchor.x", "anchor.y"].iter().all(|key| {
+        let value = layer
+            .get("p")
+            .and_then(|p| p.get(key))
+            .and_then(|c| c.get("v"));
+        node::number(value) == Some(50.0)
+    })
 }
 
 /// A camera's or light's role and its three aim channels.

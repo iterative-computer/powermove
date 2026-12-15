@@ -1068,6 +1068,7 @@ fn release_precomp(cx: &mut Cx<'_>, layer_id: &str) -> Result<(), CommandError> 
         "blend",
         "mblur",
         "parent",
+        "parentSpace",
         "group",
         "p",
         "fx",
