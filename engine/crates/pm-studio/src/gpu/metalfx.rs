@@ -1285,6 +1285,7 @@ impl Renderer {
             self.history_valid = false;
         }
         let sync = std::env::var_os("STUDIO_SYNC_METALFX").is_some();
+        self.begin_caustic_watch(reset_history);
         for pass in 0..passes {
             let is_last = pass + 1 == passes;
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -1303,11 +1304,13 @@ impl Renderer {
                 self.finish_reservoir_step(mode_opt, di_on, gi_on);
             }
             if let Err(e) = res {
+                self.end_caustic_watch();
                 self.live = prev_live;
                 self.instant_neural = prev_instant;
                 return Err(e);
             }
         }
+        self.finish_caustic_watch();
         self.live = prev_live;
         self.instant_neural = prev_instant;
         let fx = self.metalfx.as_ref().unwrap();

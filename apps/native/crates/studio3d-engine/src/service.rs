@@ -1446,6 +1446,12 @@ impl StudioService {
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.lean_paths = lean;
+            // The Final preset always draws its whole map.
+            r.watch_caustics = (heavy && (interactive || !q.unhurried())).then_some(if interactive {
+                pm_studio::gpu::Cadence::Playback
+            } else {
+                pm_studio::gpu::Cadence::Export
+            });
             r.sampling_policy = q.sampling;
             r.caustics_enabled = q.caustics;
             r.set_precomputed_caustics(q.caustics);

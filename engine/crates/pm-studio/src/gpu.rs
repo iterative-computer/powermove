@@ -10,6 +10,9 @@ mod convergence;
 mod compact;
 mod emitters;
 mod photon_replay;
+#[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
+mod caustic_watch;
+pub use caustic_watch::Cadence;
 
 fn photon_replay_setting() -> Option<std::ffi::OsString> {
     std::env::var_os("STUDIO_PHOTON_REPLAY")
@@ -1834,6 +1837,10 @@ pub struct Renderer {
     pub caustics: bool,
     /// Per-render switch; capability detection stays attached to the scene.
     pub caustics_enabled: bool,
+    /// Let a long moving shot drop its caustic map while nobody can see it.
+    /// See caustic_watch.rs.
+    pub watch_caustics: Option<Cadence>,
+    caustic_watch: caustic_watch::Watch,
     /// Build a fixed photon estimate before camera sampling, so error stopping
     /// cannot freeze pixels at different stages of a filling map.
     pub precompute_caustics: bool,
@@ -2144,6 +2151,8 @@ impl Renderer {
             quality_temporal: false,
             caustics: false,
             caustics_enabled: true,
+            watch_caustics: None,
+            caustic_watch: Default::default(),
             precompute_caustics: false,
             guide_samples: 64,
             adaptive_enabled: false,
@@ -4652,7 +4661,9 @@ impl Renderer {
         // may be read by the same encoder that produces the motion guides.
         let receiver = (self.base.ground[3], self.has_shadow_catcher());
         let changed = self.photon_bounces != bounces || self.photon_receiver != Some(receiver);
-        if photons && (changed || !self.precompute_caustics || self.photons_emitted == 0.) {
+        // A muted map keeps its pipelines and only skips photons and lookups.
+        let mapped = photons && !self.caustic_watch.muted();
+        if mapped && (changed || !self.precompute_caustics || self.photons_emitted == 0.) {
             return None;
         }
         let use_rt = self.uses_hardware_rt();
@@ -4715,8 +4726,8 @@ impl Renderer {
         let mut p = self.base;
         p.dims = [w, h, self.frame, spp];
         p.ambient[3] = 0.;
-        if photons {
-            p.caustic = [self.bounds[3] / 160., self.photons_emitted, 2., 0.];
+        if mapped {
+            p.caustic = [self.bounds[3] / 160., self.photons_emitted, 2., self.caustic_watch.probe_flag()];
         }
         p.counts = [self.light_count, bounces, 1, clamp];
         p.opts = [mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
@@ -4738,7 +4749,7 @@ impl Renderer {
         let reservoirs = use_reservoirs.then(|| {
             self.reservoir_group(
                 mode_opt, use_di_reservoirs, use_gi_reservoirs,
-                resampling::IndirectTransport { bounces, clamp, photons },
+                resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
         if let Some(mask) = aniso_split_mask {
@@ -4791,6 +4802,7 @@ impl Renderer {
             self.photon_receiver = Some(receiver);
         }
         let photons = self.uses_photons(self.live);
+        let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
         if photons {
@@ -4872,7 +4884,7 @@ impl Renderer {
             if !first && budget_ms > 0 && start.elapsed().as_millis() >= budget_ms as u128 { break; }
 
             // Handle photon map emission before this chunk if needed.
-            if photons && (!self.precompute_caustics || self.photons_emitted == 0.) {
+            if mapped && (!self.precompute_caustics || self.photons_emitted == 0.) {
                 let photon_start=Instant::now();
                 let mut photon_count = if self.precompute_caustics { PHOTONS_PER_PASS * 64 } else if reset && first { PHOTONS_PER_PASS * 4 } else { PHOTONS_PER_PASS };
                 let mut p = self.base;
@@ -4960,8 +4972,8 @@ impl Renderer {
                 if self.lean_paths {
                     p.opts[1] |= LEAN_PATHS;
                 }
-                if photons {
-                    p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, 0.];
+                if mapped {
+                    p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
                 }
                 let off = slot * PARAMS_STRIDE as usize;
                 staged[off..off + params_size as usize].copy_from_slice(bytemuck::bytes_of(&p));
@@ -4987,7 +4999,7 @@ impl Renderer {
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
                     mode_opt, use_di_reservoirs, use_gi_reservoirs,
-                    resampling::IndirectTransport { bounces, clamp, photons },
+                    resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
             let mut enc = self.device.create_command_encoder(&Default::default());

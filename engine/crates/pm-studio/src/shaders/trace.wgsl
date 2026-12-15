@@ -201,6 +201,10 @@ var<private> receiver_normal: vec3f;
 var<private> indirect_light_sampling: bool = false;
 // The last vertex weighed every lamp in a medium rig. See sample_rig().
 var<private> rig_lighting: bool = false;
+// What the photon map added to this path, for caustic-watch.wgsl.
+var<private> caustic_light: vec3f = vec3f(0.);
+// Nothing but glass and mirrors lies between this vertex and the camera.
+var<private> plain_sight: bool = true;
 // How much of this vertex's light still reaches the camera, for roulette.
 var<private> path_share: f32 = 1.;
 var<private> hit_aniso: bool = false;
@@ -3618,6 +3622,8 @@ fn path_core(px: vec2f)->Sample {
   hard_pixel_spp=1u;
   indirect_light_sampling=false;
   rig_lighting=false;
+  caustic_light=vec3f(0.);
+  plain_sight=true;
   sample_albedo=vec3f(0.);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
@@ -3797,7 +3803,11 @@ fn path_core(px: vec2f)->Sample {
       let direct = sample_lights(origin, n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0, 0.0), true);
       s.radiance += limit_indirect(tp * (direct + floor_environment(origin)), indirect);
       ambient_response = 1.;
-      if (photons_on) { s.radiance += limit_indirect(tp * P.env_horizon.w / PI * floor_caustic(p),true); }
+      if (photons_on) {
+        let focus = limit_indirect(tp * P.env_horizon.w / PI * floor_caustic(p),true);
+        s.radiance += focus;
+        caustic_light += focus;
+      }
       tp *= P.env_horizon.w;
       ro = origin;
       rd = cosine_dir(n, rnd2());
@@ -3918,6 +3928,7 @@ fn path_core(px: vec2f)->Sample {
     }
     if ((u32(m.policy.y) & 8u) != 0u) { break; }
     let was_primary = primary;
+    plain_sight = plain_sight && last_pdf == 0.;
     let p = sf.p + ng * ray_epsilon();
     // In opaque_native, follow pure-black display cover glass reflections
     // through the main path loop (multi-bounce, zero mirror_radiance code).
@@ -4013,10 +4024,13 @@ fn path_core(px: vec2f)->Sample {
       primary_lighting = false;
     }
     // Caustics: light focused onto this surface by glass or mirrors.
-    // Neural frames look the map up once per path: the gather costs as much as
-    // a ray, and a second-hand focus is far below the noise of one sample.
-    if ((was_primary || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
-      s.radiance += limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
+    // Neural frames look the map up where the camera can see it, directly or
+    // through glass and mirrors. Each gather costs as much as a ray, and a
+    // second-hand focus is far below the noise of one sample.
+    if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
+      let focus = limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
+      s.radiance += focus;
+      caustic_light += focus;
     }
     // Russian roulette after the third bounce, the second in fast opaque
     // native and GI candidate paths, or the first in neural frames.
@@ -4331,6 +4345,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var object = 0u;
   cur_pixel_idx = idx;
   var total_samples = select(P.dims.w, 1u, mode() == 3u);
+  var caustic_sum = 0.;
   var albedo_sum = vec3f(0.0);
   var normal_sum = vec3f(0.0);
   var receiver = vec2f(0.);
@@ -4428,6 +4443,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       normal_sum += sample_normal;
     }
     specular_pixel=max(specular_pixel,specular_observation);
+    caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722));
     // A non-finite sample would spread through the denoiser; drop it.
     if (any(smp.radiance != smp.radiance) || any(abs(smp.radiance) > vec3f(1e20))) { smp.radiance = vec3f(0.0); }
     if(any(smp.emit!=smp.emit) || any(abs(smp.emit)>vec3f(1e20))){smp.emit=vec3f(0.);}
@@ -4529,6 +4545,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), 0.0);
     gbuf[idx] = vec4f(safe_normalize(normal_sum), 0.0);
     return;
+  }
+  // See caustic_watch.rs. The second plane of ebuf is free in this mode.
+  if (mode() == 2u && P.caustic.w > 0.) {
+    let seen = dot(rad + em, vec3f(0.2126, 0.7152, 0.0722));
+    ebuf[w*h+idx] = vec4f(caustic_sum, seen, 0., 0.) * (P.env_zenith.w / n);
   }
   if (P.counts.z == 1u) {
     // Negative variance is a marker only for one-pass temporal guides.
