@@ -250,6 +250,32 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The geometry host for bounds that can meet 3D objects. Commands hold no
+    /// model assets, so imported models stand in as their recorded boxes.
+    pub fn model_boxes(&self) -> pm_eval::query3d::ModelBoxes {
+        let mut host = pm_eval::query3d::ModelBoxes::default();
+        let Some(assets) = self.root().get("assets") else {
+            return host;
+        };
+        for (id, _) in pm_eval::node::entries(assets) {
+            let id = id.to_string_lossy();
+            if let Some(corners) = crate::queries::model_box(self.root(), &id) {
+                host.boxes.insert(id, corners);
+            }
+        }
+        host
+    }
+
+    /// What measures `layer` in its own space: a 3D object's bounds are where
+    /// it shows in the frame, so only a group can enclose one.
+    pub fn bounds_host(&self, layer: &Node) -> Box<dyn pm_eval::bounds::LayerHost> {
+        if layer.get("type").and_then(model::str_of) == Some("group") {
+            Box::new(self.model_boxes())
+        } else {
+            Box::new(pm_eval::bounds::NoHost)
+        }
+    }
+
     /// Refuses a plan whose measurements met a failed font registry.
     pub fn check_fonts(&self) -> Result<(), CommandError> {
         match self.text.and_then(|host| host.0.take_failure()) {

@@ -1289,18 +1289,23 @@ impl Pose3d {
 }
 
 /// Rewrites a transform given in one layer's units into those of a layer
-/// below it in the hierarchy. Parent links that cross between pixels and scene
-/// units ([`ParentSpace`]) add to it.
+/// below it in the hierarchy. Parent and group links that cross between pixels
+/// and scene units ([`ParentSpace`]) add to it.
 #[derive(Clone, Copy)]
-struct Units3d {
+pub(crate) struct Units3d {
     to: Mat4,
-    from: Mat4,
+    /// The lower layer's units in the upper one's.
+    pub(crate) from: Mat4,
 }
 
 impl Units3d {
-    /// The units above `child`'s parent link, given those at `child`.
-    fn across(units: Option<Self>, child: &Node, (w, h): (f64, f64)) -> Option<Self> {
-        let Some(space) = ParentSpace::of(child) else {
+    /// The units above a link that records `space`, given those below it.
+    pub(crate) fn across(
+        units: Option<Self>,
+        space: Option<ParentSpace>,
+        (w, h): (f64, f64),
+    ) -> Option<Self> {
+        let Some(space) = space else {
             return units;
         };
         let (to, from) = match space {
@@ -1316,8 +1321,14 @@ impl Units3d {
         })
     }
 
-    fn rewrite(units: Option<Self>, m: Mat4) -> Mat4 {
-        units.map_or(m, |u| multiply(&multiply(&u.to, &m), &u.from))
+    /// `item`'s local transform `m` in the lower layer's units. A flat item
+    /// scales what it carries across in depth too, so a model keeps its shape.
+    fn rewrite(units: Option<Self>, item: &Node, mut m: Mat4) -> Mat4 {
+        let Some(u) = units else { return m };
+        if !flag(item, "threeD") {
+            m[10] = (m[0] * m[5] - m[1] * m[4]).abs().sqrt();
+        }
+        multiply(&multiply(&u.to, &m), &u.from)
     }
 }
 
@@ -1344,7 +1355,7 @@ impl Walk3d {
             if seen.iter().any(|l| same(l, c)) || chain.len() >= 256 {
                 break;
             }
-            units = Units3d::across(units, child, scope.comp_size());
+            units = Units3d::across(units, ParentSpace::of(child), scope.comp_size());
             seen.push(c);
             chain.push((c, units));
             self.append_groups(scope, c, time, units)?;
@@ -1352,7 +1363,7 @@ impl Walk3d {
             cur = scope.parent_by_id(c);
         }
         for (item, units) in chain.into_iter().rev() {
-            let local = Units3d::rewrite(units, scope.local3d(item, time)?);
+            let local = Units3d::rewrite(units, item, scope.local3d(item, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())
@@ -1363,10 +1374,16 @@ impl Walk3d {
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
         time: f64,
-        units: Option<Units3d>,
+        mut units: Option<Units3d>,
     ) -> JsResult<()> {
-        let groups = scope.group_ancestors(layer)?;
-        for group in groups.iter().rev() {
+        let mut groups = Vec::new();
+        let mut child = layer;
+        for group in scope.group_ancestors(layer)? {
+            units = Units3d::across(units, ParentSpace::of_group(child), scope.comp_size());
+            groups.push((group, units));
+            child = group;
+        }
+        for (group, units) in groups.into_iter().rev() {
             let id = crate::comp::IdKey::of(&node::get(group, b"id"));
             if self.groups.contains(&id) {
                 continue;
@@ -1374,7 +1391,7 @@ impl Walk3d {
             self.groups.push(id);
             let first = scope.parent_by_id(group);
             self.append_parents(scope, group, first, time, units)?;
-            let local = Units3d::rewrite(units, scope.local3d(group, time)?);
+            let local = Units3d::rewrite(units, group, scope.local3d(group, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())

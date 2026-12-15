@@ -12,7 +12,7 @@ use pm_eval::bounds::{Bounds, LayerHost};
 use pm_eval::comp::IdKey;
 use pm_eval::js_sem::{self, JsResult, JsThrow, JsValue, math_round};
 use pm_eval::node::{self, Got};
-use pm_eval::parenting::{AIM_KEYS, WorldPose, aim_properties3d};
+use pm_eval::parenting::{AIM_KEYS, ParentSpace, WorldPose, aim_properties3d};
 use pm_eval::space3d::IDENTITY4;
 use pm_eval::text_geom::TextMeasure;
 use pm_eval::transform::IDENTITY;
@@ -92,6 +92,58 @@ fn visit(
     Ok(())
 }
 
+/// The units of the group at `group`, for [`record_units`]. Read it before
+/// the membership changes, which can be all there is to tell them by.
+pub fn group_units(edit: &mut Edit<'_>, group: Option<usize>) -> JsResult<Option<ParentSpace>> {
+    edit.read(|s| {
+        let layers = s.layers();
+        let group = group.and_then(|g| layers.get(g));
+        Ok(group.map(|g| ParentSpace::placing(layers, g)))
+    })
+}
+
+/// Records the units of the group `members` are in when they are not their
+/// own ([`ParentSpace`]), so a group moves its 3D objects as far on screen as
+/// its flat layers. Runs once the old world poses are read and before the new
+/// ones are solved.
+pub fn record_units(
+    edit: &mut Edit<'_>,
+    members: &[usize],
+    group: Option<ParentSpace>,
+) -> JsResult<()> {
+    for &m in members {
+        let (was, own) = edit.read(|s| {
+            let layers = s.layers();
+            let l = &layers[m];
+            Ok((
+                l.get(ParentSpace::GROUP_KEY).is_some(),
+                ParentSpace::placing(layers, l),
+            ))
+        })?;
+        if is_type(layer(edit, m)?, "audio") {
+            continue;
+        }
+        let path = join(&edit.layer_path(m), &[key(ParentSpace::GROUP_KEY)]);
+        match group.filter(|space| *space != own) {
+            Some(space) => edit.set(path, Some(Value::String(space.name().into())))?,
+            None if was => edit.delete(path)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Puts `members` in the group at `group`, one with an identity transform, as
+/// they are.
+pub fn enclose(edit: &mut Edit<'_>, members: &[usize], group: usize) -> JsResult<()> {
+    let units = group_units(edit, Some(group))?;
+    let id = channel::to_value(&id_of(layer(edit, group)?));
+    for &m in members {
+        edit.set(join(&edit.layer_path(m), &[key("group")]), id.clone())?;
+    }
+    record_units(edit, members, units)
+}
+
 /// `PM.moveToGroup(ids, target)` after its checks: `roots` (the selected
 /// layers not inside another selected group) move into the group at
 /// `target` (or out of every group), keeping their world poses, aims, and
@@ -132,6 +184,7 @@ pub fn move_to_group(
         }
         None => Some(Value::Null),
     };
+    let units = group_units(edit, target)?;
     let patches: Vec<Patch> = roots
         .iter()
         .map(|&r| Patch {
@@ -141,6 +194,7 @@ pub fn move_to_group(
         })
         .collect();
     edit.write(patches)?;
+    record_units(edit, roots, units)?;
     rebase(edit, roots, &poses, time)?;
     for &r in roots {
         let aim = aims.get(&key_of(layer(edit, r)?)).copied().flatten();
@@ -475,6 +529,14 @@ fn ungroup_each(
                 Some(Value::Null)
             }
         };
+        let parent_units = {
+            let at = edit.read(|s| {
+                let layers = s.layers();
+                let parent = s.group_ancestors(&layers[g])?.first().copied();
+                Ok(parent.and_then(|p| pose::index_of(layers, p)))
+            })?;
+            group_units(edit, at)?
+        };
         // A group that is always hidden leaves its members hidden.
         let invisible = always_off(node::member(Some(layer(edit, g)?), "on"));
         for &m in &members {
@@ -505,6 +567,7 @@ fn ungroup_each(
             })?;
             fade(edit, m, factor)?;
         }
+        record_units(edit, &members, parent_units)?;
         if animated {
             bake(edit, &members, &poses, &samples, &clock, placed)?;
         } else {

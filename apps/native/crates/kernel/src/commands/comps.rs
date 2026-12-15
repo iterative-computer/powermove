@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 
+use pm_eval::parenting::ParentSpace;
 use pm_model::{Map, Value};
 
 use super::{Cx, layers, track, values};
@@ -1070,6 +1071,7 @@ fn release_precomp(cx: &mut Cx<'_>, layer_id: &str) -> Result<(), CommandError> 
         "parent",
         "parentSpace",
         "group",
+        "groupSpace",
         "p",
         "fx",
         "masks",
@@ -1086,9 +1088,32 @@ fn release_precomp(cx: &mut Cx<'_>, layer_id: &str) -> Result<(), CommandError> 
     values::obj(&mut group).insert("collapsed", Value::Bool(false));
     let offset = start - source_start;
     let mut copies = clone_layers(&children);
+    // The pre-comp's transform, which the group takes over, is in pixels.
+    let nodes: Vec<_> = copies
+        .iter()
+        .map(|l| pm_model::Node::from_value(l.clone(), 0))
+        .collect();
+    let in_scene: HashSet<String> = nodes
+        .iter()
+        .filter(|l| ParentSpace::placing(&nodes, l) == ParentSpace::Scene)
+        .filter_map(|l| {
+            l.get("id")
+                .and_then(crate::model::str_of)
+                .map(str::to_owned)
+        })
+        .collect();
+    let in_scene = |l: &Value| values::text(l, "id").is_some_and(|id| in_scene.contains(id));
     for copy in &mut copies {
         if !copy.get("group").is_some_and(Value::is_truthy) {
-            values::obj(copy).insert("group", values::s(layer_id));
+            let scene = in_scene(copy);
+            let m = values::obj(copy);
+            m.insert("group", values::s(layer_id));
+            if scene {
+                m.insert(
+                    ParentSpace::GROUP_KEY,
+                    values::s(ParentSpace::Pixels.name()),
+                );
+            }
         }
         let old_from = values::num(copy, "from").unwrap_or(0.) + offset;
         values::obj(copy).insert("from", n(old_from));

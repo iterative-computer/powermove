@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use pm_eval::bounds::NoHost;
+use pm_eval::parenting::ParentSpace;
 use pm_model::{Map, Value};
 
 use super::{Cx, layers, values};
@@ -222,13 +222,42 @@ pub(super) fn group(
     let at = index_of(&layers, &roots[0]).unwrap_or(0);
     let mut next = layers.clone();
     next.insert(at, g.clone());
+    // The new group is placed in pixels. Its own group may not be.
+    let time = values::finite(time, "time")?;
+    let outer = parent.as_deref().and_then(|p| index_of(&next, p));
+    let indices: Vec<usize> = next
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| values::text(l, "id").is_some_and(|i| roots.iter().any(|r| r == i)))
+        .map(|(index, _)| index)
+        .collect();
     cx.insert_layer(comp.as_deref(), at, g)?;
-    for (index, l) in next.iter_mut().enumerate() {
-        if values::text(l, "id").is_some_and(|i| roots.iter().any(|r| r == i)) {
-            values::obj(l).insert("group", values::s(group_id));
-            let path = layers::layer_field(cx, comp.as_deref(), index, "group");
-            cx.set(path, values::s(group_id))?;
+    cx.kernel(comp.as_deref(), |edit| {
+        let units = pm_edit::groups::group_units(edit, outer)?;
+        // 3D objects whose group was made before its units were recorded move
+        // by pose: the units they read it in change.
+        let mut moved = Vec::new();
+        if units == Some(ParentSpace::Pixels) {
+            moved = edit.read(|s| {
+                let layers = s.layers();
+                let unrecorded = |i: &usize| {
+                    ParentSpace::of_group(&layers[*i]).is_none()
+                        && ParentSpace::placing(layers, &layers[*i]) == ParentSpace::Scene
+                };
+                Ok(indices.iter().copied().filter(unrecorded).collect())
+            })?;
         }
+        pm_edit::groups::record_units(edit, &[at], units)?;
+        let rest: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|i| !moved.contains(i))
+            .collect();
+        pm_edit::groups::enclose(edit, &rest, at)?;
+        pm_edit::groups::move_to_group(edit, &moved, Some(at), time)
+    })?;
+    for &index in &indices {
+        values::obj(&mut next[index]).insert("group", values::s(group_id));
     }
     let next = layers::normalize_group_stack(next);
     layers::write_order(cx, comp.as_deref(), &next)?;
@@ -244,10 +273,10 @@ pub(super) fn group(
     if (!has_text || cx.text.is_some())
         && let Some(index) = index_of(&now, group_id)
     {
-        let time = values::finite(time, "time")?;
         let mut measure = cx.measure(false)?;
+        let mut host = cx.model_boxes();
         cx.kernel(comp.as_deref(), |edit| {
-            pm_edit::groups::group_placement(edit, index, time, &mut *measure, &mut NoHost)
+            pm_edit::groups::group_placement(edit, index, time, &mut *measure, &mut host)
                 .map(|_| ())
         })?;
         cx.check_fonts()?;

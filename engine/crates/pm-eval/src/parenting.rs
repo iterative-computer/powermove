@@ -12,7 +12,7 @@
 
 use pm_model::Node;
 
-use crate::js_sem::{JsResult, JsThrow, JsValue};
+use crate::js_sem::{self, JsResult, JsThrow, JsValue};
 use crate::math;
 use crate::node;
 use crate::scope::{Scope, flag, js_hypot};
@@ -57,15 +57,16 @@ impl Role3d {
     }
 }
 
-/// The units a layer's parent is placed in when they are not the layer's own
-/// (`layer.parentSpace`). Flat layers, and nulls among them, are placed in
-/// composition pixels; Studio objects, lights, cameras and 3D nulls in scene
-/// units. [`crate::space3d::pixel_to_scene`] relates the two.
+/// The units a layer's parent (`layer.parentSpace`) or group
+/// (`layer.groupSpace`) is placed in when they are not the layer's own. Flat
+/// layers, groups and nulls among them, are placed in composition pixels;
+/// Studio objects, lights, cameras and 3D nulls in scene units.
+/// [`crate::space3d::pixel_to_scene`] relates the two.
 ///
 /// The link records this when it is made. A link without it (made before it
-/// existed) reads the parent's numbers in the child's units, as it always
-/// has, so saved projects keep their look.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// existed) reads the parent's or group's numbers in the layer's units, as it
+/// always has, so saved projects keep their look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParentSpace {
     Pixels,
     Scene,
@@ -73,6 +74,7 @@ pub enum ParentSpace {
 
 impl ParentSpace {
     pub const KEY: &'static str = "parentSpace";
+    pub const GROUP_KEY: &'static str = "groupSpace";
 
     pub fn name(self) -> &'static str {
         match self {
@@ -83,23 +85,81 @@ impl ParentSpace {
 
     /// The recorded units of `layer`'s parent link.
     pub fn of(layer: &Node) -> Option<Self> {
-        let space = layer.get(Self::KEY);
+        Self::read(layer, Self::KEY)
+    }
+
+    /// The recorded units of the group `layer` is in.
+    pub fn of_group(layer: &Node) -> Option<Self> {
+        Self::read(layer, Self::GROUP_KEY)
+    }
+
+    fn read(layer: &Node, key: &str) -> Option<Self> {
+        let space = layer.get(key);
         [Self::Pixels, Self::Scene]
             .into_iter()
             .find(|s| node::is_str(space, s.name()))
     }
 
-    /// What a new link from `child` to `parent` records.
-    pub fn between(child: &Node, parent: &Node) -> Option<Self> {
-        match (in_scene_units(child), in_scene_units(parent)) {
-            (true, false) => Some(Self::Pixels),
-            (false, true) => Some(Self::Scene),
-            _ => None,
+    /// The units `layer`, one of `layers`, is placed in.
+    pub fn placing(layers: &[Node], layer: &Node) -> Self {
+        if node::is_str(layer.get("type"), "group") {
+            group_space(layers, layer, &mut Vec::new()).unwrap_or(Self::Pixels)
+        } else if in_scene_units(layer) {
+            Self::Scene
+        } else {
+            Self::Pixels
         }
+    }
+
+    /// What a new link from `child` to `parent` records.
+    pub fn between(layers: &[Node], child: &Node, parent: &Node) -> Option<Self> {
+        let space = Self::placing(layers, parent);
+        (Self::placing(layers, child) != space).then_some(space)
     }
 }
 
-/// Whether a layer's transform is in scene units.
+/// The units a group is placed in: what its members recorded when they joined.
+/// Groups are placed in pixels, except those made before that was recorded
+/// that hold only layers in scene units. `None` without members to tell.
+fn group_space<'a>(
+    layers: &'a [Node],
+    group: &'a Node,
+    seen: &mut Vec<&'a Node>,
+) -> Option<ParentSpace> {
+    if seen.iter().any(|g| std::ptr::eq(*g, group)) {
+        return None;
+    }
+    seen.push(group);
+    let id = node::get(group, b"id").to_js();
+    let members = || {
+        layers.iter().filter(|l| {
+            !node::is_str(l.get("type"), "audio")
+                && node::truthy(l.get("group"))
+                && js_sem::strict_eq(&node::get(l, b"group").to_js(), &id)
+        })
+    };
+    if let Some(space) = members().find_map(ParentSpace::of_group) {
+        return Some(space);
+    }
+    let mut found = None;
+    for member in members() {
+        let space = if node::is_str(member.get("type"), "group") {
+            group_space(layers, member, seen)
+        } else if in_scene_units(member) {
+            Some(ParentSpace::Scene)
+        } else {
+            Some(ParentSpace::Pixels)
+        };
+        match space {
+            Some(ParentSpace::Pixels) => return space,
+            Some(ParentSpace::Scene) => found = space,
+            None => {}
+        }
+    }
+    found
+}
+
+/// Whether the transform of a layer that is not a group is in scene units.
 pub fn in_scene_units(layer: &Node) -> bool {
     Role3d::of(layer).is_some()
         || (node::is_str(layer.get("type"), "null")

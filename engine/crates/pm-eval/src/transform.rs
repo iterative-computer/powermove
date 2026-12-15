@@ -250,9 +250,9 @@ struct Units2d {
 }
 
 impl Units2d {
-    /// The units above `child`'s parent link, given those at `child`.
-    fn across(units: Option<Self>, child: &Node, (w, h): (f64, f64)) -> Option<Self> {
-        let Some(space) = ParentSpace::of(child) else {
+    /// The units above a link that records `space`, given those below it.
+    fn across(units: Option<Self>, space: Option<ParentSpace>, (w, h): (f64, f64)) -> Option<Self> {
+        let Some(space) = space else {
             return units;
         };
         let flat = |m: Mat4| [m[0], m[1], m[4], m[5], m[12], m[13]];
@@ -300,7 +300,7 @@ impl ParentWalk {
             if seen.iter().any(|l| same(l, c)) || chain.len() >= 256 {
                 break;
             }
-            units = Units2d::across(units, child, scope.comp_size());
+            units = Units2d::across(units, ParentSpace::of(child), scope.comp_size());
             seen.push(c);
             chain.push((c, units));
             self.append_groups(scope, c, time, units)?;
@@ -319,10 +319,16 @@ impl ParentWalk {
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
         time: f64,
-        units: Option<Units2d>,
+        mut units: Option<Units2d>,
     ) -> JsResult<()> {
-        let groups = scope.group_ancestors(layer)?;
-        for group in groups.iter().rev() {
+        let mut groups = Vec::new();
+        let mut child = layer;
+        for group in scope.group_ancestors(layer)? {
+            units = Units2d::across(units, ParentSpace::of_group(child), scope.comp_size());
+            groups.push((group, units));
+            child = group;
+        }
+        for (group, units) in groups.into_iter().rev() {
             let id = IdKey::of(&node::get(group, b"id"));
             // `Set.has` by SameValueZero; `undefined` ids are one value too.
             if self.groups.contains(&id) {

@@ -100,7 +100,7 @@ pub fn link(edit: &mut Edit<'_>, layer: usize, parent: Option<usize>, time: f64)
             let p = parent.and_then(|i| s.layers().get(i));
             Ok((
                 l.get(ParentSpace::KEY).is_some(),
-                p.and_then(|p| ParentSpace::between(l, p)),
+                p.and_then(|p| ParentSpace::between(s.layers(), l, p)),
             ))
         })?;
         let path = join(&edit.layer_path(layer), &[key(ParentSpace::KEY)]);

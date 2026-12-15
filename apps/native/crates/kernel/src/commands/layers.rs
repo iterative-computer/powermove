@@ -1176,17 +1176,13 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                 {
                     let index = loc_now.index;
                     let mut measure = cx.measure(false)?;
+                    let mut host = cx.model_boxes();
                     let z_center = cx.kernel(comp.as_deref(), |edit| {
                         edit.read(|s| {
                             let Some(g) = s.layers().get(index) else {
                                 return Ok(None);
                             };
-                            let b = s.group_bounds(
-                                g,
-                                0.0,
-                                &mut *measure,
-                                &mut pm_eval::bounds::NoHost,
-                            )?;
+                            let b = s.group_bounds(g, 0.0, &mut *measure, &mut host)?;
                             Ok(b.and_then(|b| b.z).map(|(z0, z1)| (z0 + z1) / 2.0))
                         })
                     })?;
@@ -1441,6 +1437,10 @@ fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
         }
         let parent = cx.find(pid)?;
         let space = pm_eval::parenting::ParentSpace::between(
+            cx.comp_node(c.comp.as_deref())?
+                .get("layers")
+                .and_then(|l| pm_eval::node::array(Some(l)))
+                .unwrap_or_default(),
             &pm_model::Node::from_value(layer.clone(), 0),
             cx.layer_node(&parent)?,
         );
