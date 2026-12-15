@@ -78,6 +78,10 @@ impl Contributions {
         state.revision += u64::from(changed);
         changed
     }
+    /// Moves whenever a contribution changes what shows.
+    pub(crate) fn revision(&self) -> u64 {
+        self.state().revision
+    }
     /// Owners of live timeline chrome, including contributions underneath
     /// another owner (these can become visible when that owner unloads).
     pub(crate) fn owners(&self) -> std::collections::BTreeSet<String> {

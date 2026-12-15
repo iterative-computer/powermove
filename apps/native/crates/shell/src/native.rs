@@ -7084,6 +7084,13 @@ impl Host {
                         control.setAction(Some(sel!(extGroupAct:)));
                     }
                     control.sizeToFit();
+                    // An icon-only segment has no room for a count: its badge
+                    // reads as an unread dot on the cluster's corner.
+                    if members.iter().any(|m| {
+                        m.label.is_empty() && m.badge.as_deref().is_some_and(|b| !b.is_empty())
+                    }) {
+                        add_unread_dot(mtm, &control, t);
+                    }
                     // A flat bar draws the cluster in its own flat style, at
                     // its buttons' height, so it sits level with them.
                     if ext_flat {
@@ -8324,6 +8331,38 @@ fn toolbar_order(mods: &[ExtensionToolbarMod]) -> Vec<&'static str> {
         .map(|(_, id)| *id)
         .chain(["settings"])
         .collect()
+}
+
+/// An accent dot at `host`'s top-right corner: the unread mark of an
+/// icon-only toolbar control. It keeps that corner as the control resizes.
+fn add_unread_dot(mtm: MainThreadMarker, host: &NSView, tokens: &Tokens) {
+    const SIZE: f64 = 7.;
+    const INSET: f64 = 6.;
+    let bounds = host.bounds();
+    let flipped = host.isFlipped();
+    let y = if flipped { INSET } else { bounds.size.height - INSET - SIZE };
+    let dot = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(bounds.size.width - INSET - SIZE, y),
+            NSSize::new(SIZE, SIZE),
+        ),
+    );
+    dot.setWantsLayer(true);
+    if let Some(layer) = dot.layer() {
+        layer.setBackgroundColor(Some(&native_color(tokens.colors.accent).CGColor()));
+        layer.setCornerRadius(SIZE / 2.);
+    }
+    dot.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMinXMargin
+            | if flipped {
+                NSAutoresizingMaskOptions::ViewMaxYMargin
+            } else {
+                NSAutoresizingMaskOptions::ViewMinYMargin
+            },
+    );
+    dot.setIdentifier(Some(objc2_foundation::ns_string!("pm.toolbar.unread")));
+    host.addSubview(&dot);
 }
 
 fn extension_toolbar_image(icon: &str, label: &str, tokens: &Tokens) -> Option<Retained<NSImage>> {

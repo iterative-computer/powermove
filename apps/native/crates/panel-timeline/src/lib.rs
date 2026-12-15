@@ -154,6 +154,9 @@ pub struct TimelineChrome {
     pub beats: Vec<u64>,
     pub downbeats: Vec<u64>,
     pub label_color_mode: bool,
+    /// `tabsNote: {text, color}`: a note an extension shows in place of the
+    /// composition tabs (text, then an optional `#rrggbb` swatch).
+    pub tabs_note: Option<(String, Option<String>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,6 +210,13 @@ impl TimelineChrome {
             columns,
             show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
             label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
+            tabs_note: field("tabsNote").and_then(|note| {
+                let text = note.get("text")?.as_str()?.trim();
+                (!text.is_empty()).then(|| {
+                    let color = note.get("color").and_then(|c| c.as_str()).map(str::to_owned);
+                    (text.to_owned(), color)
+                })
+            }),
         }
     }
 }

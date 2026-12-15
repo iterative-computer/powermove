@@ -306,6 +306,43 @@ function toolbarGap(frame: TimelineFrame) {
   );
 }
 
+/** An extension's note in the tabs' place (review's "Changed layers"): a
+ * chip as tall as a tab, its swatch matching the marks the extension paints. */
+function TabsNote({ note }: { note: NonNullable<TimelineFrame["tabsNote"]> }) {
+  return (
+    <div
+      id="timeline:tabs-note"
+      label={note.text}
+      style={{
+        ...line,
+        flexShrink: 0,
+        height: t("metrics.comp_tab_height"),
+        minHeight: t("metrics.comp_tab_height"),
+        paddingLeft: t("metrics.comp_tab_leading"),
+        paddingRight: t("metrics.comp_tab_trailing"),
+        gap: t("metrics.comp_tab_content_gap"),
+        borderRadius: t("metrics.control_radius"),
+        background: t("colors.selected_fill"),
+        color: t("colors.text"),
+        fontSize: t("typography.reading"),
+      }}
+    >
+      {note.color ? (
+        <div
+          role="presentation"
+          style={{
+            width: 8,
+            height: 8,
+            flexShrink: 0,
+            borderRadius: 2,
+            background: note.color,
+          }}
+        />
+      ) : null}
+      <text>{note.text}</text>
+    </div>
+  );
+}
 /** v1's tab row: one tab per open composition (the active one in the text
  * ink on the kit's selected ground, a raised neutral cell: the accent marks
  * the playhead alone), and the Layers / Tracks switch at its end. */
@@ -336,7 +373,9 @@ function Header({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
           gap: t(f.toolbarDensity === "comfortable" ? "space.xs" : "metrics.comp_tab_gap"),
         }}
       >
-        {f.hasComposition &&
+        {f.hasComposition && f.tabsNote ? (
+          <TabsNote note={f.tabsNote} />
+        ) : f.hasComposition &&
           f.tabs.map((tab) => (
             <CompositionTab
               key={tab.id}

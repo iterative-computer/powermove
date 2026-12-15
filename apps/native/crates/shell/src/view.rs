@@ -6835,7 +6835,17 @@ impl Editor {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .children(top_slot)
+                        // A body that paints its own ground (the timeline, the
+                        // native viewer) leaves the slot row under the header
+                        // bare; give it the header's material so the two read
+                        // as one surface.
+                        .children(top_slot.map(|slot| {
+                            if own_ground || (is_viewer && native) {
+                                slot.bg(tint(c.panel, t.translucency.panel))
+                            } else {
+                                slot
+                            }
+                        }))
                         .child(
                             div()
                                 .w_full()

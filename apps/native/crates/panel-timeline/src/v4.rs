@@ -1145,6 +1145,9 @@ fn frame_facts(
     if model.chrome.detailed_track_headers {
         frame["trackHeaders"] = json!("detailed");
     }
+    if let Some((text, color)) = &model.chrome.tabs_note {
+        frame["tabsNote"] = json!({"text": text, "color": color});
+    }
     match model.chrome.toolbar_density {
         crate::ToolbarDensity::Normal => {}
         crate::ToolbarDensity::Compact => frame["toolbarDensity"] = json!("compact"),

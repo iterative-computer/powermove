@@ -177,6 +177,8 @@ export interface TimelineFrame {
   trackHeaders?: "detailed";
   columns?: string[];
   showColumnHeaders?: boolean;
+  /** An extension's note shown in place of the composition tabs. */
+  tabsNote?: { text: string; color?: string | null };
   toolbarDensity?: "compact" | "comfortable";
   view: View;
   playing: boolean;

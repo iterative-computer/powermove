@@ -1002,6 +1002,8 @@ export interface Timeline {
     showTypeBadges?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
+    /** Shown in place of the composition tabs; null puts the tabs back. */
+    tabsNote?: { text: string; color?: string } | null;
   }): void;
   paint(painter: (clips: Json[]) => Record<string, unknown[]>): () => void;
 }

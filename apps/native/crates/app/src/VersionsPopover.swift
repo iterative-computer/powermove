@@ -252,7 +252,7 @@ private struct VersionsView: View {
                 Label(data.access == "Restricted" ? "Only invited people" : "Anyone with the link " + data.access.lowercased(), systemImage: "globe")
             }.buttonSizing(.flexible)
             Button { model.send("copy") } label: { Text("Copy Link").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent).tint(.orange).controlSize(.large)
+                .buttonStyle(.borderedProminent).tint(Color(nsColor: .controlAccentColor)).controlSize(.large)
             Text("Local preview · Invitations aren’t sent").foregroundStyle(.secondary).font(.caption)
         }
     }

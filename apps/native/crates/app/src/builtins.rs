@@ -404,6 +404,8 @@ pub struct Host {
     memory_recovery: BTreeMap<String, MemoryRecovery>,
     /// The clip painters' revision the timeline last asked for.
     painters: u64,
+    /// The extensions' `timeline.chrome` revision the panels last read.
+    chrome_seen: u64,
     /// v4 extensions' viewer overlays (`overlays.viewer`).
     pub overlays: Option<Entity<crate::viewer_overlays::ViewerOverlays>>,
     clock: crate::playback::PanelClock,
@@ -2441,7 +2443,14 @@ impl Controller {
             && let Some(timeline) = self.builtins.timeline.clone()
         {
             self.builtins.painters = painters;
-            timeline.update(cx, |t, cx| t.repaint_decorations(cx));
+            timeline.update(cx, |t, cx| t.repaint_decorations(painters != 0, cx));
+        }
+        // `timeline.chrome` moves no document revision, so nothing else asks
+        // the timeline panel to read it again.
+        let chrome = runtime.timeline_chrome_revision();
+        if chrome != self.builtins.chrome_seen {
+            self.builtins.chrome_seen = chrome;
+            self.update_builtins(cx);
         }
         self.sync_v4_themes(&runtime, cx);
         self.sync_v4_chrome(&runtime, cx);

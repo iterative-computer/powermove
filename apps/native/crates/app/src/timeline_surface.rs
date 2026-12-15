@@ -3043,8 +3043,15 @@ impl TimelineSurface {
         self.shown
     }
     /// A clip painter arrived or left: ask again on the next frame.
-    pub fn repaint_decorations(&mut self, cx: &mut Context<Self>) {
+    /// `any`: a painter is still there. The caller says so, as it holds the
+    /// window the delegate would read it from.
+    pub fn repaint_decorations(&mut self, any: bool, cx: &mut Context<Self>) {
         self.painted = None;
+        // With no painter left nothing answers later: the next frame must
+        // already be built without the last one's shapes.
+        if !any {
+            self.decorations = Default::default();
+        }
         self.frame = None;
         cx.notify();
     }

@@ -2675,6 +2675,10 @@ impl Builtins {
     pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
         self.broker.chrome.published(p)
     }
+    /// Moves whenever an extension's `timeline.chrome` changes what shows.
+    pub fn timeline_chrome_revision(&self) -> u64 {
+        self.broker.chrome.revision()
+    }
     /// The window's own timeline columns and column headers (an interface
     /// mod's, Settings' or an agent's `chrome.timeline`), shown over the
     /// stored workspace as an extension's `timeline.chrome` shows: the panel
@@ -4803,6 +4807,21 @@ fn timeline_patch(input: &Value) -> Value {
     }
     if input["trackHeaders"] == json!("detailed") {
         out.insert("trackHeaders".into(), json!("detailed"));
+    }
+    // A short note shown in place of the composition tabs (a review mode's
+    // "Changed layers"); null puts the tabs back.
+    if input.get("tabsNote").is_some_and(Value::is_null) {
+        out.insert("tabsNote".into(), Value::Null);
+    } else if let Some(text) = input["tabsNote"]["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let text: String = text.chars().take(40).collect();
+        let color = input["tabsNote"]["color"].as_str().filter(|c| {
+            c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|d| d.is_ascii_hexdigit())
+        });
+        out.insert("tabsNote".into(), json!({"text": text, "color": color}));
     }
     // Beat and bar lines (seconds), at most 4000 of each.
     if input["beatGrid"].is_object() {
