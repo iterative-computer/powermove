@@ -16,6 +16,8 @@ these docs are relative to the repository root unless they are links.
   [native engine boundary](gpui/engine-boundary.md).
 - [Project file guard](native/file-guard.md) and
   [first launch from Powermove 1](native/first-launch.md).
+- [Project sync](native/project-sync.md): the design for shared, always-saved
+  projects; not built yet.
 - [Telemetry](telemetry.md): what the app collects.
 
 ## Engine
