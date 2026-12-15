@@ -180,3 +180,29 @@ fn startup_failure_queues_directions_for_the_next_turn_of_the_same_run() {
     assert_blue_reply(&handle, Access::Project);
     assert!(temp.0.join("exec-called").exists());
 }
+
+#[test]
+fn fallback_forwards_stop_while_the_panel_is_behind() {
+    let temp = Temp::new();
+    let handle = start(&temp, "fallback-burst", Access::Project);
+    fs::write(temp.0.join("startup-release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !temp.0.join("burst-sent").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Give the bridge a chance to fill its outer mailbox.
+    thread::sleep(Duration::from_millis(100));
+    let reply = handle
+        .send_checked(Action::Cancel("run".into()))
+        .ok()
+        .unwrap();
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert!(matches!(
+        completed(&handle),
+        RunResult::Failure {
+            cancelled: true,
+            ..
+        }
+    ));
+}

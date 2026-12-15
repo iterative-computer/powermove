@@ -26,6 +26,11 @@ def wait_for(name):
 
 if sys.argv[1] != "app-server":
     Path("exec-called").touch()
+    if scenario == "fallback-burst":
+        for i in range(400):
+            emit({"type": "item.started", "item": {"type": "web_search"}})
+        Path("burst-sent").touch()
+        wait_for("never")
     assert scenario == "startup-failure"
     args = sys.argv[1:]
     assert "exec" in args
@@ -51,7 +56,7 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     if method == "initialize":
-        if scenario == "startup-failure":
+        if scenario in ("startup-failure", "fallback-burst"):
             wait_for("startup-release")
             emit({"id": request["id"], "error": {"code": -32603, "message": "Synthetic startup failure"}})
         else:

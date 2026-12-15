@@ -202,6 +202,10 @@ pub struct Client {
     approvals: Approvals,
 }
 impl Client {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.ready && self.turns.is_empty()
+    }
+
     pub fn start(&mut self, now: u64) -> Effects {
         let mut e = Effects::default();
         if !self.started {

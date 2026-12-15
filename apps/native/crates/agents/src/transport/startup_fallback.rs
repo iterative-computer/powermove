@@ -1,8 +1,8 @@
 //! Legacy Codex transport used only if the App Server never initializes.
-use super::{Action, Handle, Machine, ProcessSpec, QueuedAction, spawn_process};
+use super::{Action, Handle, Machine, Outbox, ProcessSpec, QueuedAction, spawn_process};
 use crate::{Effects, Event, RunResult, codex};
 use std::{
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::Duration,
 };
 
@@ -56,12 +56,7 @@ pub(super) fn startup_error<'a>(
 }
 
 impl StartupFallback {
-    pub(super) fn run(
-        mut self,
-        actions: Receiver<QueuedAction>,
-        events: SyncSender<Event>,
-        reason: &str,
-    ) {
+    pub(super) fn run(mut self, actions: Receiver<QueuedAction>, mut events: Outbox, reason: &str) {
         // A cancelled startup or a closed panel should never open another worker.
         loop {
             match actions.try_recv() {
@@ -72,7 +67,8 @@ impl StartupFallback {
                     if let Some(reply) = reply {
                         let _ = reply.try_send(true);
                     }
-                    let _ = events.send(Event::Completed {
+                    drop(actions);
+                    let _ = events.finish().send(Event::Completed {
                         run,
                         result: RunResult::failure("The Codex run was cancelled.", true),
                     });
@@ -91,15 +87,18 @@ impl StartupFallback {
             "Codex App Server failed to initialize, using the CLI: {}",
             crate::trace::truncate(reason, 600)
         );
-        if let Err(error) = self.drive(&actions, &events) {
-            let _ = events.send(Event::Stopped(error));
+        let result = self.drive(&actions, &mut events);
+        drop(actions);
+        let tx = events.finish();
+        if let Err(error) = result {
+            let _ = tx.send(Event::Stopped(error));
         }
     }
 
     fn drive(
         &mut self,
         actions: &Receiver<QueuedAction>,
-        events: &SyncSender<Event>,
+        events: &mut Outbox,
     ) -> Result<(), String> {
         let mut handle = (self.launch_turn)(None, Vec::new())?;
         let mut session = None;
@@ -125,7 +124,12 @@ impl StartupFallback {
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            loop {
+            // Keep forwarding Stop even when the panel is waiting for its
+            // acknowledgement before reading another event.
+            if events.flush().is_err() {
+                return Ok(());
+            }
+            while !events.waiting() {
                 let event = match handle.try_event() {
                     Ok(event) => event,
                     Err(TryRecvError::Empty) => break,
@@ -141,17 +145,13 @@ impl StartupFallback {
                         handle = (self.launch_turn)(session.clone(), directions)?;
                         break;
                     }
-                    Event::Completed { .. } => {
-                        let _ = events.send(event);
-                        return Ok(());
-                    }
-                    Event::Stopped(_) => {
-                        let _ = events.send(event);
+                    Event::Completed { .. } | Event::Stopped(_) => {
+                        let _ = events.push(event);
                         return Ok(());
                     }
                     _ => {}
                 }
-                if events.send(event).is_err() {
+                if events.push(event).is_err() {
                     return Ok(());
                 }
             }

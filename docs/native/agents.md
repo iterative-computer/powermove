@@ -95,7 +95,10 @@ No Electron code is pruned: its consumers still exist.
   `try_send`, returning a saturated action intact; `try_event` never waits. Queue
   limits are 128 actions, 256 events, 32 reader chunks and 32 outbound messages.
   A separate stdin writer keeps a stalled runtime from blocking cancellation.
-  A saturated runtime/subscriber terminates explicitly rather than growing memory.
+  A full event queue pauses reads from the runtime until the panel catches up.
+  The worker keeps pending events in order, accepts Stop and enforces provider
+  deadlines throughout the pause. It releases pending action receipts before
+  waiting to deliver final events after the process exits.
 - `codex::Client` is a deterministic App Server state machine. It initializes with
   the shipped experimental question capability, sends `initialized`, starts an
   ephemeral read-only editor thread, starts/steers/interrupts turns, multiplexes
