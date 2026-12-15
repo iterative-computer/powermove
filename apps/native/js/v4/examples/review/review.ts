@@ -1,3 +1,5 @@
+import type { Change, Cut } from "./aero";
+
 export type Layer = { id: string; name: string; type: string };
 export type Project = {
   project: string;
@@ -15,7 +17,13 @@ export type Note = {
   layer?: string;
   image?: string;
   files?: { id: string; name: string }[];
+  /** Closed. `denied` says it was turned down rather than settled. */
   resolved?: boolean;
+  denied?: boolean;
+  /** A revision is a comment that carries a proposed change. */
+  change?: Change;
+  /** What Main held before this change was applied, to put it back. */
+  applied?: Partial<Cut>;
   replies?: string[];
 };
 export type Reference = { kind: "layer" | "comment"; id: string };
@@ -47,6 +55,7 @@ export function initialNotes(p: Project): Note[] {
       frame: 270,
       text: "Could we move the title up to give the runner more room?",
       layer: "headline",
+      change: { from: { position: 948 }, to: { position: 820 } },
     },
     {
       id: "kicker",
@@ -69,7 +78,11 @@ export function referenceLabel(ref: Reference, p: Project, notes: Note[]) {
   const n = notes.find((n) => n.id === ref.id);
   return n && n.author + " · " + timecode(n.frame, p.composition.fps);
 }
-export function agentReference(ref: Reference, p: Project, notes: Note[]): Record<string, string | number> {
+export function agentReference(
+  ref: Reference,
+  p: Project,
+  notes: Note[],
+): Record<string, string | number> {
   const n = notes.find((n) => n.id === ref.id);
   const layer = p.layers.find((l) => l.id === ref.id);
   if (ref.kind === "layer" && layer)

@@ -6577,7 +6577,10 @@ impl Editor {
                 }
                 header = header.children(viewer_right);
             }
-            if !ext_actions.is_empty() {
+            // A panel's own actions already push to the trailing edge; the
+            // options button then sits beside them, not across a second gap.
+            let pushed = !ext_actions.is_empty();
+            if pushed {
                 let mut strip = div()
                     .flex()
                     .flex_none()
@@ -6657,7 +6660,7 @@ impl Editor {
                             this.tab_menu(&options_id, e.position(), cx)
                         }))
                         .when(!dragging, |d| d.tooltip(tooltip(&t, &options_title)))
-                        .ml_auto()
+                        .when(!pushed, |d| d.ml_auto())
                         .relative()
                         .size(px(m.hit))
                         .flex()

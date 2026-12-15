@@ -36,6 +36,15 @@ if (sampleNote) {
     persist({ ...state, revision: state.revision + 1 });
   }
 }
+// The sample title comment now carries the change it asks for.
+const sampleTitle = state.notes.find(
+  (n) => n.id === "title" && !n.change && !n.resolved,
+);
+const proposed = initial().notes.find((n) => n.id === "title");
+if (sampleTitle && sampleTitle.text === proposed?.text) {
+  sampleTitle.change = proposed.change;
+  persist({ ...state, revision: state.revision + 1 });
+}
 // Preserve messages from the first demo as comments on their submitted branches.
 for (const b of state.branches) {
   if ("message" in b) {

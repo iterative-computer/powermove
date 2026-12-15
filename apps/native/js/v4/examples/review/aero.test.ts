@@ -1,5 +1,13 @@
 import { test, expect } from "bun:test";
-import { initial, update, original, conflicts } from "./aero";
+import {
+  branchChange,
+  conflicts,
+  initial,
+  original,
+  overview,
+  statusOf,
+  update,
+} from "./aero";
 import { bounds } from "./web/capture";
 
 test("offline edits are separate, and the owner has to choose the conflicting title size", () => {
@@ -112,4 +120,74 @@ test("submitting a branch needs no message and rejects invalid comments atomical
       note: { ...s.notes[0], id: "leak", branchId: "placement" },
     }),
   ).toThrow();
+});
+
+test("accepting a comment's change edits Main, and reopening it puts Main back", () => {
+  const note = (s: ReturnType<typeof initial>) =>
+    s.notes.find((n) => n.id === "title")!;
+  const s = initial();
+  expect(overview(note(s).change!)).toEqual([
+    { key: "position", title: "Move title up", from: "948 px", to: "820 px" },
+  ]);
+  // The title moved on this Mac since the comment was written.
+  const backup = { ...original, position: 900 };
+  const yes = update(s, {
+    type: "decide",
+    id: "title",
+    status: "resolved",
+    cut: { ...backup, position: 820 },
+    backup,
+  });
+  expect(statusOf(note(yes))).toBe("resolved");
+  expect(note(yes).applied).toEqual({ position: 900 });
+  expect(yes.history[0]).toMatchObject({
+    name: "Move title up",
+    cut: { position: 820 },
+  });
+  expect(yes.history[1].cut).toEqual(backup);
+  const back = update(yes, {
+    type: "decide",
+    id: "title",
+    status: "open",
+    cut: backup,
+  });
+  expect(statusOf(note(back))).toBe("open");
+  expect(back.history[0].cut.position).toBe(900);
+});
+test("denying leaves Main alone, and the website cannot apply a change", () => {
+  const s = initial();
+  const no = update(s, { type: "decide", id: "title", status: "denied" });
+  expect(statusOf(no.notes.find((n) => n.id === "title")!)).toBe("denied");
+  expect(no.history).toEqual(s.history);
+  expect(() =>
+    update(s, { type: "resolve", id: "title", resolved: true }),
+  ).toThrow("Review this change");
+  expect(() =>
+    update(s, { type: "decide", id: "title", status: "resolved" }),
+  ).toThrow("Review this change");
+});
+test("a submitted branch is a revision that can be denied, reopened and merged", () => {
+  let s = initial();
+  const ipad = () => s.branches.find((b) => b.id === "ipad")!;
+  expect(overview(branchChange(ipad(), original)).map((d) => d.title)).toEqual([
+    "Move title up",
+    "Shrink title",
+  ]);
+  const decide = (status: "open" | "denied") =>
+    update(s, { type: "decide", branch: true, id: "ipad", status });
+  s = decide("denied");
+  expect(statusOf(ipad())).toBe("denied");
+  s = decide("open");
+  s = update(s, { type: "merge", id: "ipad", choices: { size: true } });
+  expect(statusOf(ipad())).toBe("resolved");
+  expect(ipad().applied).toEqual({ position: 948, size: 108 });
+  s = update(s, {
+    type: "decide",
+    branch: true,
+    id: "ipad",
+    status: "open",
+    cut: original,
+  });
+  expect(statusOf(ipad())).toBe("open");
+  expect(s.history[0].cut).toEqual(original);
 });

@@ -4,6 +4,7 @@ import {
   conflicts,
   props,
   roles,
+  overview,
   type Cut,
   type BranchComment,
   type Key,
@@ -311,6 +312,18 @@ function notes() {
           '<div class="body"><p>' +
           esc(n.text) +
           "</p>" +
+          (n.change
+            ? sub(
+                overview(n.change)
+                  .map((d) => d.title + " " + d.from + " → " + d.to)
+                  .join(" · ") +
+                  (n.denied
+                    ? " · Denied"
+                    : n.resolved
+                      ? " · Applied"
+                      : " · Waiting for review in Powermove"),
+              )
+            : "") +
           (n.image
             ? '<a href="/image/' +
               encodeURIComponent(n.image) +
@@ -338,12 +351,15 @@ function notes() {
                     "tag:" + n.id,
                     "quiet",
                   ) +
-                  icon(
-                    n.resolved ? "reopen" : "resolve",
-                    n.resolved ? "Reopen" : "Resolve",
-                    "resolve:" + n.id,
-                    "resolve",
-                  ),
+                  // A proposed change edits the project, so the app decides it.
+                  (n.change
+                    ? ""
+                    : icon(
+                        n.resolved ? "reopen" : "resolve",
+                        n.resolved ? "Reopen" : "Resolve",
+                        "resolve:" + n.id,
+                        "resolve",
+                      )),
                 "note-actions",
               )) +
           "</div></article>",

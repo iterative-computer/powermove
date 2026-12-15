@@ -62,7 +62,7 @@ def run():
         original = dict(title=title["content"]["text"], position=y,
                         size=title["content"]["size"], kicker=kicker["content"]["text"])
         if "apply" in job:
-            cut = job["apply"]
+            cut = {**original, **job["apply"]}
             if not (90 <= cut["position"] <= 1010 and 32 <= cut["size"] <= 180
                     and all(isinstance(cut[k], str) and 0 < len(cut[k]) <= 70 for k in ("title", "kicker"))):
                 raise ValueError("Invalid title settings.")

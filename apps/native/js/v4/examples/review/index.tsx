@@ -3,9 +3,16 @@ import {
   baseURL,
   sample,
   main,
+  original,
   props,
+  branchChange,
+  changedKeys,
   combined,
   conflicts,
+  overview,
+  statusOf,
+  type Change,
+  type Status,
   type Action,
   type Key,
   type Cut,
@@ -198,7 +205,12 @@ function Artwork({ chrome }: { chrome: boolean }) {
     />
   );
 }
-type ViewMode = "Side by Side" | "Swipe" | "Difference";
+type ViewMode =
+  | "Original"
+  | "Revised"
+  | "Side by Side"
+  | "Swipe"
+  | "Difference";
 type CompareProps = {
   key?: string;
   base: Cut;
@@ -206,6 +218,8 @@ type CompareProps = {
   poster: string;
   left: string;
   right: string;
+  /** A revision opens on its result, and switches like the site. */
+  review?: boolean;
   close: () => void;
   branch: () => void;
 };
@@ -215,10 +229,13 @@ function CompareViewer({
   poster,
   left,
   right,
+  review = false,
   close,
   branch,
 }: CompareProps) {
-  const [mode, setMode] = useState<ViewMode>("Side by Side");
+  const [mode, setMode] = useState<ViewMode>(
+    review ? "Revised" : "Side by Side",
+  );
   const [wipe, setWipe] = useState(0.5);
   const [zoom, zoomIn] = useState(false);
   const [area, measure] = useState({ width: 826, height: 468 });
@@ -308,6 +325,10 @@ function CompareViewer({
       frame(start, [image, ...titles(base)]),
       frame(start + frameW + 16, [image, ...titles(other)]),
     );
+  } else if (mode === "Original" || mode === "Revised") {
+    ops.push(
+      frame(start, [image, ...titles(mode === "Revised" ? other : base)]),
+    );
   } else if (mode === "Swipe") {
     ops.push(
       frame(start, [
@@ -390,8 +411,12 @@ function CompareViewer({
     });
   };
   const labelW = both ? frameW : (frameW - 16) / 2;
-  caption(start, labelW, left, false);
-  caption(start + labelW + 16, labelW, right, true);
+  if (mode === "Original") caption(start, frameW, left, false);
+  else if (mode === "Revised") caption(start, frameW, right, true);
+  else {
+    caption(start, labelW, left, false);
+    caption(start + labelW + 16, labelW, right, true);
+  }
   function move(e: { value?: unknown }) {
     const point = e.value as { x: number };
     if (mode === "Swipe" && Number.isFinite(point?.x))
@@ -428,29 +453,31 @@ function CompareViewer({
         }}
       >
         <div style={{ ...row, ...fill }}>
-          <button
-            label="Branch from here"
-            title="Branch from here"
-            id="branch-menu"
-            metadata={pillHover}
-            onClick={branch}
-            style={{
-              ...row,
-              gap: 7,
-              background: "#363332",
-              height: 28,
-              paddingLeft: 10,
-              paddingRight: 10,
-              borderRadius: 8,
-            }}
-          >
-            {symbol("point.3.connected.trianglepath.dotted", 15, "#F5F5F4")}
-            {area.width >= 590 && (
-              <text style={{ ...shareText, fontWeight: 500 }}>
-                Branch from here
-              </text>
-            )}
-          </button>
+          {!review && (
+            <button
+              label="Branch from here"
+              title="Branch from here"
+              id="branch-menu"
+              metadata={pillHover}
+              onClick={branch}
+              style={{
+                ...row,
+                gap: 7,
+                background: "#363332",
+                height: 28,
+                paddingLeft: 10,
+                paddingRight: 10,
+                borderRadius: 8,
+              }}
+            >
+              {symbol("point.3.connected.trianglepath.dotted", 15, "#F5F5F4")}
+              {area.width >= 590 && (
+                <text style={{ ...shareText, fontWeight: 500 }}>
+                  Branch from here
+                </text>
+              )}
+            </button>
+          )}
         </div>
         <div
           style={{
@@ -460,7 +487,14 @@ function CompareViewer({
             borderRadius: 15,
           }}
         >
-          {(["Side by Side", "Swipe", "Difference"] as const).map((m) => (
+          {(
+            [
+              ...(review ? (["Original", "Revised"] as const) : []),
+              "Side by Side",
+              "Swipe",
+              "Difference",
+            ] as const
+          ).map((m) => (
             <button
               label={m}
               title={m}
@@ -478,7 +512,7 @@ function CompareViewer({
                 background: mode === m ? "#464441" : "transparent",
               }}
             >
-              {narrow ? (
+              {m !== "Original" && m !== "Revised" && (narrow || review) ? (
                 symbol(
                   m === "Side by Side"
                     ? "rectangle.split.2x1"
@@ -609,11 +643,35 @@ function Avatar({ name, size }: { name: string; size: number }) {
     </div>
   );
 }
+// One message in a conversation.
+function Entry({
+  name,
+  text: said,
+  at,
+}: {
+  key?: string | number;
+  name: string;
+  text: string;
+  at?: string;
+}) {
+  return (
+    <div style={{ ...row, alignItems: "start", gap: 8, flexShrink: 0 }}>
+      <Avatar name={name} size={18} />
+      <div style={{ ...column, ...fill, gap: 1 }}>
+        <div style={{ ...row, gap: 6 }}>
+          <text style={{ ...strong, fontSize: 12 }}>{name}</text>
+          {at && <text style={meta}>{at}</text>}
+        </div>
+        <text style={text}>{said}</text>
+      </div>
+    </div>
+  );
+}
 // The quiet buttons along the bottom of a comment card.
 function Act({
   id,
   label,
-  title = label,
+  title,
   symbol: name,
   click,
   tone = "plain",
@@ -621,7 +679,7 @@ function Act({
   disabled = false,
 }: {
   id: string;
-  label: string;
+  label?: string;
   title?: string;
   symbol?: string;
   click: () => void;
@@ -634,8 +692,8 @@ function Act({
   return (
     <button
       id={id}
-      label={title}
-      title={title}
+      label={title ?? label}
+      title={title ?? label}
       tabIndex={0}
       disabled={disabled}
       onClick={click}
@@ -664,9 +722,11 @@ function Act({
           style={{ width: 14, height: 14, symbolSize: 12, color }}
         />
       )}
-      <text style={{ ...meta, fontSize: 12, color, whiteSpace: "nowrap" }}>
-        {label}
-      </text>
+      {label && (
+        <text style={{ ...meta, fontSize: 12, color, whiteSpace: "nowrap" }}>
+          {label}
+        </text>
+      )}
     </button>
   );
 }
@@ -818,6 +878,26 @@ function Field({
     />
   );
 }
+// Comments and revisions are one list. A revision is a comment that carries a
+// change, or a branch someone submitted.
+type Item = Note & { branch?: Branch; number?: number };
+const filters = [
+  ["open", "Open"],
+  ["resolved", "Resolved"],
+  ["denied", "Denied"],
+  ["all", "All"],
+  ["comments", "Comments"],
+  ["revisions", "Revisions"],
+] as const;
+type Filter = (typeof filters)[number][0];
+const itemStatus = (n: Item) => statusOf(n.branch ?? n);
+const inFilter = (n: Item, f: Filter) =>
+  f === "all" ||
+  (f === "comments"
+    ? !n.change
+    : f === "revisions"
+      ? !!n.change
+      : itemStatus(n) === f);
 type Props = {
   key?: string;
   env: BuiltinEnv;
@@ -882,10 +962,28 @@ function Review({ env, p, initial, storageKey }: Props) {
       .catch(() => {});
   }, [shared, env]);
   const [local, setNotes] = useState(initial),
-    [resolved, showResolved] = useState(false),
+    [filter, setFilter] = useState<Filter>("open"),
+    [searching, setSearching] = useState(false),
     [filtering, setFiltering] = useState(false),
+    // Too narrow for a card's preview and button names beside its values.
+    [narrow, setNarrow] = useState(false),
     [search, searchFor] = useState(""),
     [error, warn] = useState("");
+  // Only a canvas is told its size, so an empty one measures the panel.
+  const widthEvents = {
+    onResize: (e: { value?: unknown }) => {
+      const width = (e.value as { width?: number } | undefined)?.width ?? 0;
+      if (width > 0) setNarrow(width < 264);
+    },
+  };
+  const measure = (
+    <canvas
+      id="panel-width"
+      {...widthEvents}
+      ops={[]}
+      style={{ position: "absolute", left: 0, right: 0, top: 0, height: 1 }}
+    />
+  );
   const notes = inPrivate
     ? local
     : (demo?.notes ?? local).filter((n) => !n.branchId);
@@ -897,9 +995,7 @@ function Review({ env, p, initial, storageKey }: Props) {
   const [recipient, recipientName] = useState("");
   const [syncAnchor, showDetails] = useState<number | null>(null);
   const [section, setSection] = useState(0),
-    [steps, setSteps] = useState<Record<string, number>>({}),
-    [opened, setOpened] = useState<Record<string, boolean>>({}),
-    [requesting, setRequesting] = useState(false);
+    [opened, setOpened] = useState<Record<string, boolean>>({});
   // The comment whose replies are open, and the reply typed for each one.
   const [thread, openThread] = useState<string>();
   const [unsent, setUnsent] = useState<Record<string, string>>({});
@@ -948,12 +1044,9 @@ function Review({ env, p, initial, storageKey }: Props) {
   function resetInspector() {
     setSection(0);
     searchFor("");
-    showResolved(false);
 
     setOpened({});
-    setSteps({});
     openThread(undefined);
-    setRequesting(false);
   }
 
   const currentRoute = useRef((action: string) => {});
@@ -1134,7 +1227,7 @@ function Review({ env, p, initial, storageKey }: Props) {
       frame,
       scope,
       ...(inDiscussion && activeBranch ? { branchId: activeBranch.id } : {}),
-      author: inDiscussion && comparing ? "Owner" : "You",
+      author: "You",
     };
   }
   async function postComment(
@@ -1196,7 +1289,7 @@ function Review({ env, p, initial, storageKey }: Props) {
         throw Error("Could not save your comment. Try again.");
     }
     select(note.id);
-    showResolved(false);
+    setFilter("open");
     searchFor("");
     const used = start.scope;
     setDrafts((previous) => ({ ...previous, [used]: empty }));
@@ -1289,16 +1382,23 @@ function Review({ env, p, initial, storageKey }: Props) {
       update={writeMessage}
     />
   );
+  // Change Main, then record it. The Mac's own unsaved edits are kept as a
+  // version first, and a failed save puts Main back.
+  async function applyCut(
+    patch: Partial<Cut>,
+    record: (before: Cut) => Action,
+  ) {
+    const previous = await localCut(env, main, patch);
+    try {
+      return await send({ ...record(previous), backup: previous } as Action);
+    } catch (e) {
+      await localCut(env, main, previous);
+      throw e;
+    }
+  }
   function applyVersion(a: Action, cut: Cut) {
     void perform(async () => {
-      // Preserve changes made since the last save as a recoverable version.
-      const previous = await localCut(env, main, cut);
-      try {
-        await send({ ...a, backup: previous } as Action);
-      } catch (e) {
-        await localCut(env, main, previous);
-        throw e;
-      }
+      await applyCut(cut, () => a);
       expand("");
       choose({});
       navigate("Comments");
@@ -1394,7 +1494,10 @@ function Review({ env, p, initial, storageKey }: Props) {
     expand("edit-" + branch.id);
   }
   const comparing = demo?.branches.find(
-    (b) => expanded === "compare-" + b.id && b.status === "In review",
+    (b) => expanded === "compare-" + b.id && b.submitted,
+  );
+  const reviewedNote = demo?.notes.find(
+    (n) => expanded === "note-" + n.id && n.change,
   );
   const editing = demo?.branches.find(
     (b) => expanded === "edit-" + b.id && b.status !== "Merged",
@@ -1411,16 +1514,12 @@ function Review({ env, p, initial, storageKey }: Props) {
     navigate("History");
     expand("compare-" + b.id);
   };
-  const inspecting = !!(comparing || editing || version || previewBranch);
+  const reviewing = !!(comparing || reviewedNote);
+  const inspecting = reviewing || !!(editing || version || previewBranch);
   useEffect(() => {
     if (!inspecting || !env.panelHeader) return;
     void env.workspace?.openPanel("aero-review");
-    const show = env.panelHeader.modify("viewer", { hidden: true });
-    const side = env.panelHeader.modify("aero-review", { hidden: true });
-    return () => {
-      show();
-      side();
-    };
+    return env.panelHeader.modify("viewer", { hidden: true });
   }, [env, inspecting]);
   const popoverOpen = shared && tab !== "Comments" && !inspecting;
 
@@ -1429,7 +1528,8 @@ function Review({ env, p, initial, storageKey }: Props) {
       void perform(() => inspectPrivate(activePrivate));
     else if (action === "main") void switchComposition(main);
     else if (action === "comments") {
-      if (inspecting && activeBranch)
+      if (inDiscussion || reviewing) navigate("Comments");
+      else if (inspecting && activeBranch)
         setSection(tabOptions.indexOf("Comments"));
       else if (inspecting) navigate("Comments");
       else {
@@ -1609,21 +1709,34 @@ function Review({ env, p, initial, storageKey }: Props) {
     ) : (
       <text style={meta}>Connecting to the local Aero preview…</text>
     );
+  const proposal: Change | undefined =
+    reviewedNote?.change ??
+    (comparing && latest ? branchChange(comparing, latest.cut) : undefined);
+  const settled = reviewedNote?.applied ?? comparing?.applied;
   const base = editing
     ? (editing.submitted ?? latest?.cut)
-    : comparing
-      ? latest?.cut
+    : proposal && latest
+      ? { ...latest.cut, ...(settled ?? proposal.from) }
       : onMac?.cut;
   const other =
     version?.cut ??
     previewBranch?.cut ??
-    (editing ? draftCut : (comparing?.submitted ?? comparing?.cut));
+    (editing
+      ? draftCut
+      : proposal && base
+        ? { ...base, ...proposal.to }
+        : undefined);
   const activeBranch = editing ?? comparing;
   const otherLabel =
-    version?.name ?? previewBranch?.name ?? activeBranch?.name ?? "Edit";
+    version?.name ??
+    previewBranch?.name ??
+    activeBranch?.name ??
+    (proposal ? overview(proposal)[0]!.title : "Edit");
   const changed = props.filter((k) => base && other && base[k] !== other[k]);
-  const conflictsHere = comparing && base ? conflicts(comparing, base) : [];
-  const unresolved = conflictsHere.filter((k) => choices[k] === undefined);
+  const conflictsHere =
+    comparing?.status === "In review" && latest
+      ? conflicts(comparing, latest.cut)
+      : [];
   const privateNotes = editing
     ? [
         ...queued.filter((n) => n.branchId === editing.id),
@@ -1658,9 +1771,7 @@ function Review({ env, p, initial, storageKey }: Props) {
   const sectionText = { ...shareMuted, color: "#B4B3B2" };
   const tabOptions = editing
     ? ["Submit branch", "Comments"]
-    : comparing
-      ? ["Changes", "Properties", "Comments"]
-      : ["Changes", "Properties"];
+    : ["Changes", "Properties"];
   const inDiscussion = !!activeBranch && tabOptions[section] === "Comments";
   const visibleNotes = activeBranch
     ? [
@@ -1778,8 +1889,20 @@ function Review({ env, p, initial, storageKey }: Props) {
     look();
     const stop = env.events?.on("layout", look);
     return () => stop?.();
-  }, [env]);
+  }, [env, agentBox]);
   const boxInAgent = agentBox && agentShown;
+  // Both panels load at once when the app opens, so the Agent can miss the
+  // first hello. Say it again until it answers.
+  useEffect(() => {
+    if (agentBox || !env.messages) return;
+    const m = env.messages;
+    let left = 30;
+    const again = setInterval(() => {
+      if (left-- > 0) void m.send("aero-review:ready").catch(() => {});
+      else clearInterval(again);
+    }, 500);
+    return () => clearInterval(again);
+  }, [env, agentShown, agentBox]);
   useEffect(
     () =>
       env.commands?.register(
@@ -1823,25 +1946,143 @@ function Review({ env, p, initial, storageKey }: Props) {
 
     warn("");
   }
-  const openCount = visibleNotes.filter((n) => !n.resolved).length;
-  const states = [
-    { id: "open", label: "Open", on: false, count: openCount },
-    {
-      id: "resolved",
-      label: "Resolved",
-      on: true,
-      count: visibleNotes.length - openCount,
-    },
+  const submitted =
+    (!inPrivate && demo?.branches.filter((b) => b.submitted)) || [];
+  // Oldest first, so a revision keeps its number as more arrive.
+  const numbered = [
+    ...notes.filter((n) => n.change).reverse(),
+    ...submitted.slice().reverse(),
   ];
-  const shown = states[resolved ? 1 : 0]!;
-  const filtered = visibleNotes.filter(
+  const numberOf = (n: Note | Branch) => numbered.indexOf(n) + 1;
+  const branchItem = (b: Branch): Item => ({
+    id: "branch:" + b.id,
+    branch: b,
+    author: "You",
+    source: "In app",
+    frame: 0,
+    text: b.name,
+    change: branchChange(b, latest!.cut),
+    number: numberOf(b),
+  });
+  const items: Item[] =
+    activeBranch && !reviewing
+      ? visibleNotes
+      : [
+          ...submitted.map(branchItem),
+          ...notes.map((n) => (n.change ? { ...n, number: numberOf(n) } : n)),
+        ];
+  const filtered = items.filter(
     (n) =>
-      !!n.resolved === resolved &&
+      inFilter(n, filter) &&
       [n.author, n.text, ...(n.replies ?? []), timecode(n.frame, fps)]
         .join(" ")
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
+  const reviewed = items.find(
+    (n) =>
+      (reviewedNote && n.id === reviewedNote.id) ||
+      (comparing && n.branch?.id === comparing.id),
+  );
+  // Previous and next stay in the filter the review was opened from.
+  const queue = items.filter(
+    (n) => n.change && (n === reviewed || inFilter(n, filter)),
+  );
+  const step = (n: Item | undefined, by: number) =>
+    queue[queue.findIndex((x) => x.id === n?.id) + by];
+  function openRevision(n: Item) {
+    navigate("Comments");
+    expand(n.branch ? "compare-" + n.branch.id : "note-" + n.id);
+    select(n.id);
+    void jump(n);
+  }
+  const [toast, setToast] = useState<{ text: string; undo?: () => void }>();
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(undefined), 6000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+  // Resolving a revision makes its change in Main; denying leaves Main alone.
+  // Reopening a resolved one puts Main back.
+  function decide(n: Item, status: Status) {
+    const was = itemStatus(n);
+    if (
+      n.branch &&
+      status === "resolved" &&
+      conflicts(n.branch, latest!.cut).some((k) => choices[k] === undefined)
+    ) {
+      if (reviewed?.id !== n.id) openRevision(n);
+      setToast({ text: "Both versions changed this. Choose one first." });
+      return;
+    }
+    const following =
+      reviewed && status !== "open" && filter === "open"
+        ? (step(n, 1) ?? step(n, -1))
+        : undefined;
+    void perform(async () => {
+      const record = {
+        type: "decide" as const,
+        id: n.branch?.id ?? n.id,
+        branch: !!n.branch,
+        status,
+      };
+      if (!shared || inPrivate) {
+        const saved = await save(
+          notes.map((c) =>
+            c.id === n.id
+              ? {
+                  ...c,
+                  resolved: status !== "open",
+                  denied: status === "denied",
+                }
+              : c,
+          ),
+        );
+        if (!saved) return;
+      } else if (n.branch && status === "resolved") {
+        const next = combined(n.branch, latest!.cut, choices);
+        const patch = Object.fromEntries(
+          props
+            .filter((k) => next[k] !== latest!.cut[k])
+            .map((k) => [k, next[k]]),
+        );
+        await applyCut(patch, () => ({
+          type: "merge",
+          id: n.branch!.id,
+          choices,
+        }));
+      } else if (n.change && (status === "resolved" || was === "resolved")) {
+        const patch =
+          status === "resolved"
+            ? n.change.to
+            : (n.applied ?? n.branch?.applied ?? n.change.from);
+        await applyCut(patch, (before) => ({
+          ...record,
+          cut: { ...before, ...patch },
+        }));
+      } else await send(record);
+      setToast({
+        text:
+          (n.change ? overview(n.change)[0]!.title : "Comment") +
+          " · " +
+          (status === "open"
+            ? "Reopened"
+            : status === "denied"
+              ? "Denied"
+              : "Resolved"),
+        undo: status === "open" ? undefined : () => undo.current(n.id),
+      });
+      if (following) openRevision(following);
+      else if (reviewed && status !== "open") navigate("Comments");
+    });
+  }
+  // Undo reads the item as it is now, after the decision was saved.
+  const undo = useRef((_id: string) => {});
+  undo.current = (id) => {
+    setToast(undefined);
+    const n = items.find((x) => x.id === id);
+    if (n) decide(n, "open");
+  };
   const origin = editing?.submitted ? "Last submitted" : "Main";
   function primary(
     id: string,
@@ -1923,14 +2164,148 @@ function Review({ env, p, initial, storageKey }: Props) {
       </button>
     );
   }
-  function commentCard(n: Note, inComparison = false) {
+  function values(d: ReturnType<typeof overview>[number], more = 0) {
+    const quiet = {
+      ...meta,
+      flexShrink: 0,
+      fontSize: 12,
+      whiteSpace: "nowrap",
+    };
+    // A title can be longer than the card, so either value may shorten.
+    const value = {
+      ...quiet,
+      flexShrink: 1,
+      minWidth: 0,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+    };
+    return (
+      <div style={{ ...row, gap: 6, minWidth: 0 }}>
+        <text style={value}>{d.from}</text>
+        <text style={{ ...quiet, color: t("colors.faint") }}>→</text>
+        <text style={{ ...value, color: accent }}>{d.to}</text>
+        {more > 0 && <text style={quiet}>{"+" + more}</text>}
+      </div>
+    );
+  }
+  // Every card, and the open review, is decided the same way.
+  function decisions(n: Item) {
+    const closed = itemStatus(n) !== "open";
+    if (closed)
+      return (
+        <Act
+          id={"reopen-" + n.id}
+          label="Reopen"
+          title={
+            n.change && itemStatus(n) === "resolved"
+              ? "Reopen and put Main back"
+              : "Reopen"
+          }
+          disabled={pending}
+          click={() => decide(n, "open")}
+        />
+      );
+    return (
+      <>
+        {n.change && (
+          <Act
+            id={"deny-" + n.id}
+            label="Deny"
+            title="Deny this change"
+            disabled={pending}
+            click={() => decide(n, "denied")}
+          />
+        )}
+        <Act
+          id={"resolve-" + n.id}
+          label="Resolve"
+          title={n.change ? "Make this change in Main" : "Resolve"}
+          tone="good"
+          disabled={pending}
+          click={() => decide(n, "resolved")}
+        />
+      </>
+    );
+  }
+  function replyBox(
+    id: string,
+    placeholder: string,
+    post: (text: string) => void,
+  ) {
+    const typed = unsent[id] ?? "",
+      ready = !!typed.trim() && !pending;
+    return (
+      <div
+        style={{
+          ...row,
+          flexShrink: 0,
+          gap: 6,
+          padding: 4,
+          borderRadius: t("metrics.inner_radius"),
+          background: reviewing ? surface : t("colors.panel"),
+        }}
+      >
+        <PromptField
+          key={id}
+          id="branch-reply"
+          label={placeholder}
+          multiline
+          metadata={{ placeholder, submitOnReturn: true, bare: true }}
+          disabled={pending}
+          value={typed}
+          tabIndex={0}
+          onInput={(e) => writeReply(id, String(e.value ?? ""))}
+          onChange={(e) => writeReply(id, String(e.value ?? ""))}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape") {
+              if (reviewing) navigate("Comments");
+              else openThread(undefined);
+            }
+            if (e.key === "Enter" && !e.shiftKey && !e.composing && !e.repeat)
+              post(typeof e.value === "string" ? e.value : typed);
+          }}
+          style={{
+            ...text,
+            ...fill,
+            background: reviewing ? surface : t("colors.panel"),
+          }}
+        />
+        <button
+          id="post-reply"
+          label="Post reply"
+          title="Post reply"
+          tabIndex={0}
+          disabled={!ready}
+          onClick={() => post(typed)}
+          metadata={{ symbol: "composer.send" }}
+          style={{
+            ...row,
+            justifyContent: "center",
+            flexShrink: 0,
+            width: 26,
+            height: 26,
+            borderRadius: 13,
+            symbolSize: 13,
+            background: ready ? t("colors.accent") : t("colors.hover"),
+            color: ready ? "#FFFFFF" : t("colors.muted"),
+          }}
+        />
+      </div>
+    );
+  }
+  function commentCard(n: Item, inComparison = false) {
     const ref: Reference = { kind: "comment", id: n.id },
       selected = active === n.id,
       who = person(n.author),
       replies = n.replies ?? [],
-      open = thread === n.id,
-      typed = unsent[n.id] ?? "",
-      canReply = !!typed.trim() && !pending;
+      status = itemStatus(n),
+      change = n.change && overview(n.change),
+      // A branch's discussion is in its review, not in the card.
+      count = n.branch
+        ? (demo?.notes.filter((c) => c.branchId === n.branch!.id).length ?? 0)
+        : replies.length,
+      open = !n.branch && thread === n.id;
     const isPrivate = inComparison && privateNotes.includes(n);
     return (
       <div
@@ -1983,28 +2358,89 @@ function Review({ env, p, initial, storageKey }: Props) {
               textOverflow: "ellipsis",
             }}
           >
-            {isPrivate
-              ? "Private"
-              : (demo?.branches.find((b) => b.id === n.branchId)?.name ??
-                n.source)}
+            {n.number && !(narrow && status !== "open")
+              ? "Revision " + String(n.number).padStart(2, "0")
+              : isPrivate
+                ? "Private"
+                : inComparison
+                  ? n.source
+                  : ""}
           </text>
-          {n.resolved && (
-            <text style={{ ...meta, color: t("colors.success") }}>
-              Resolved
+          {status !== "open" && (
+            <text
+              style={{
+                ...meta,
+                flexShrink: 0,
+                color: t(
+                  status === "denied" ? "colors.danger" : "colors.success",
+                ),
+              }}
+            >
+              {status === "denied" ? "Denied" : "Resolved"}
             </text>
           )}
         </div>
         <button
           id={"go-" + n.id}
-          label={"Go to comment by " + n.author + ": " + n.text}
-          onClick={() => jump(n)}
+          label={
+            (n.change ? "Review revision by " : "Go to comment by ") +
+            n.author +
+            ": " +
+            n.text
+          }
+          onClick={() => (n.change ? openRevision(n) : void jump(n))}
           style={{ ...column, alignItems: "stretch", marginTop: 7 }}
         >
           <text
-            style={{ ...text, lineHeight: 19, opacity: n.resolved ? 0.62 : 1 }}
+            style={{
+              ...text,
+              lineHeight: 19,
+              opacity: status === "open" ? 1 : 0.62,
+            }}
           >
             {n.text}
           </text>
+          {change && n.change && (
+            <div
+              style={{
+                ...row,
+                gap: 10,
+                marginTop: 8,
+                padding: 5,
+                paddingLeft: narrow ? 8 : 5,
+                borderRadius: t("metrics.inner_radius"),
+                background: t("colors.panel"),
+                opacity: status === "open" ? 1 : 0.62,
+              }}
+            >
+              {!narrow && (
+                <div
+                  style={{
+                    width: 64,
+                    height: 36,
+                    flexShrink: 0,
+                    borderRadius: 5,
+                    overflow: "hidden",
+                  }}
+                >
+                  {still({ ...(latest?.cut ?? original), ...n.change.to }, 36)}
+                </div>
+              )}
+              <div style={{ ...column, ...fill, gap: 1 }}>
+                <text
+                  style={{
+                    ...strong,
+                    overflow: "hidden",
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {change[0]!.title}
+                </text>
+                {values(change[0]!, change.length - 1)}
+              </div>
+            </div>
+          )}
         </button>
         {(n.image || !!n.files?.length) && (
           <div style={{ ...column, gap: 4, marginTop: 8 }}>
@@ -2045,7 +2481,7 @@ function Review({ env, p, initial, storageKey }: Props) {
           <div
             style={{
               ...row,
-              gap: 4,
+              gap: narrow ? 0 : 4,
               marginTop: 8,
               marginLeft: -6,
               marginRight: -4,
@@ -2055,122 +2491,41 @@ function Review({ env, p, initial, storageKey }: Props) {
               id={"reply-" + n.id}
               symbol="bubble.left"
               label={
-                replies.length
-                  ? replies.length +
-                    (replies.length === 1 ? " reply" : " replies")
-                  : "Reply"
+                narrow
+                  ? count
+                    ? String(count)
+                    : undefined
+                  : count
+                    ? count + (count === 1 ? " reply" : " replies")
+                    : "Reply"
               }
               title={open ? "Hide replies" : "Reply"}
               open={open}
-              click={() => discuss(n)}
+              click={() => (n.branch ? openRevision(n) : discuss(n))}
             />
+            {!n.branch && (
+              <Act
+                id={"tag-" + n.id}
+                symbol="at"
+                title="Add to the Agent prompt"
+                click={() => {
+                  select(n.id);
+                  void transfer(ref, [n]);
+                }}
+              />
+            )}
             <div style={fill} />
-            <Act
-              id={"tag-" + n.id}
-              label="@ Add to prompt"
-              title="Add to the Agent prompt"
-              click={() => {
-                select(n.id);
-                void transfer(ref, [n]);
-              }}
-            />
-            <Act
-              id={"resolve-" + n.id}
-              label={n.resolved ? "Reopen" : "Resolve"}
-              tone={n.resolved ? "plain" : "good"}
-              disabled={pending}
-              click={() =>
-                void (inComparison
-                  ? perform(() =>
-                      send({
-                        type: "resolve",
-                        id: n.id,
-                        resolved: !n.resolved,
-                      }),
-                    )
-                  : save(
-                      notes.map((c) =>
-                        c.id === n.id ? { ...n, resolved: !n.resolved } : c,
-                      ),
-                    ))
-              }
-            />
+            {decisions(n)}
           </div>
         )}
         {open && !isPrivate && (
           <div style={{ ...column, gap: 10, paddingTop: 10, paddingBottom: 4 }}>
-            {replies.map((reply, i) => (
-              <div key={i} style={{ ...row, alignItems: "start", gap: 8 }}>
-                <Avatar name="You" size={18} />
-                <div style={{ ...column, ...fill, gap: 1 }}>
-                  <text style={{ ...strong, fontSize: 12 }}>You</text>
-                  <text style={text}>{reply}</text>
-                </div>
-              </div>
+            {replies.map((text, i) => (
+              <Entry key={i} name="You" text={text} />
             ))}
-            <div
-              style={{
-                ...row,
-                alignItems: "center",
-                gap: 6,
-                padding: 4,
-                borderRadius: t("metrics.inner_radius"),
-                background: t("colors.panel"),
-              }}
-            >
-              <PromptField
-                key={n.id}
-                id="branch-reply"
-                label={"Reply to " + n.author}
-                multiline
-                metadata={{
-                  placeholder: "Reply…",
-                  submitOnReturn: true,
-                  bare: true,
-                }}
-                disabled={pending}
-                value={typed}
-                tabIndex={0}
-                onInput={(e) => writeReply(n.id, String(e.value ?? ""))}
-                onChange={(e) => writeReply(n.id, String(e.value ?? ""))}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Escape") openThread(undefined);
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.composing &&
-                    !e.repeat
-                  )
-                    postReply(
-                      n,
-                      inComparison,
-                      typeof e.value === "string" ? e.value : undefined,
-                    );
-                }}
-                style={{ ...text, ...fill, background: t("colors.panel") }}
-              />
-              <button
-                id="post-reply"
-                label="Post reply"
-                title="Post reply"
-                tabIndex={0}
-                disabled={!canReply}
-                onClick={() => postReply(n, inComparison)}
-                metadata={{ symbol: "composer.send" }}
-                style={{
-                  ...row,
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  width: 26,
-                  height: 26,
-                  borderRadius: 13,
-                  symbolSize: 13,
-                  background: canReply ? t("colors.accent") : surface,
-                  color: canReply ? "#FFFFFF" : t("colors.muted"),
-                }}
-              />
-            </div>
+            {replyBox(n.id, "Reply…", (text) =>
+              postReply(n, inComparison, text),
+            )}
           </div>
         )}
       </div>
@@ -2221,457 +2576,526 @@ function Review({ env, p, initial, storageKey }: Props) {
       ))}
     </div>
   );
-  const revisionPanel =
-    !inDiscussion && inspecting && base && other && demo ? (
-      <div style={{ ...column, ...fill, background: "#191815" }}>
-        {comparisonTabs}
+  const changesHere = proposal ? overview(proposal) : [];
+  // The review window from the site: the change, the decision, then the talk.
+  // The editor's viewer takes the place of the site's player.
+  function reviewPanel(n: Item) {
+    const said = n.branch
+      ? (demo?.notes ?? [])
+          .filter((c) => c.branchId === n.branch!.id)
+          .reverse()
+          .flatMap((c) => [
+            c,
+            ...(c.replies ?? []).map((text) => ({ ...c, author: "You", text })),
+          ])
+      : (n.replies ?? []).map((text) => ({ ...n, author: "You", text }));
+    const open = itemStatus(n) === "open";
+    function say(typed: string) {
+      const text = typed.trim();
+      if (!text) return;
+      if (!n.branch) return postReply(n, true, text);
+      void perform(async () => {
+        await send({
+          type: "comment",
+          note: {
+            id: "local-" + Date.now(),
+            branchId: n.branch!.id,
+            frame: Math.round(p.time * fps),
+            author: "You",
+            source: "In app",
+            text,
+          },
+        });
+        writeReply(n.id, "");
+      });
+    }
+    const arrow = (id: string, icon: string, title: string, by: number) => (
+      <button
+        id={id}
+        label={title}
+        title={title}
+        tabIndex={0}
+        metadata={{ symbol: icon }}
+        disabled={!step(n, by)}
+        onClick={() => openRevision(step(n, by)!)}
+        style={{
+          ...composerHit,
+          symbolSize: 11,
+          color: t("colors.secondary"),
+          opacity: step(n, by) ? 1 : 0.35,
+        }}
+      />
+    );
+    return (
+      <div
+        id="revision"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat)
+            return;
+          const key = e.key?.toLowerCase();
+          const go =
+            key === "arrowdown"
+              ? step(n, 1)
+              : key === "arrowup"
+                ? step(n, -1)
+                : undefined;
+          if (go) openRevision(go);
+          else if (key === "escape") navigate("Comments");
+          else if (open && !pending && (key === "r" || key === "d"))
+            decide(n, key === "r" ? "resolved" : "denied");
+          else return;
+          e.stopPropagation();
+        }}
+        style={{
+          ...column,
+          ...fill,
+          position: "relative",
+          background: t("colors.panel"),
+        }}
+      >
+        {measure}
         <div
+          style={{
+            ...row,
+            flexShrink: 0,
+            gap: 4,
+            paddingLeft: panelInset,
+            paddingRight: 6,
+            paddingTop: 8,
+          }}
+        >
+          <text style={{ ...meta, ...fill, fontSize: 12 }}>
+            {"Revision " + String(n.number).padStart(2, "0")}
+          </text>
+          {arrow("previous-revision", "chevron.up", "Previous revision", -1)}
+          {arrow("next-revision", "chevron.down", "Next revision", 1)}
+          <button
+            id="close-revision"
+            label="Close"
+            title="Close"
+            tabIndex={0}
+            metadata={{ symbol: "xmark" }}
+            onClick={() => navigate("Comments")}
+            style={{
+              ...composerHit,
+              symbolSize: 11,
+              color: t("colors.secondary"),
+            }}
+          />
+        </div>
+        <text
+          style={{
+            ...strong,
+            flexShrink: 0,
+            fontSize: 15,
+            lineHeight: 22,
+            paddingLeft: panelInset,
+            paddingRight: panelInset,
+            paddingBottom: 10,
+          }}
+        >
+          {changesHere[0]?.title ?? n.text}
+        </text>
+        <div
+          key={n.id}
           style={{
             ...column,
             ...fill,
             overflow: "scroll",
-            padding: panelInset,
-            paddingTop: 8,
+            flexBasis: 0,
             gap: 12,
+            paddingLeft: panelInset,
+            paddingRight: panelInset,
           }}
-          key={expanded + section}
         >
-          {section === 1 && !editing ? (
-            <>
-              <text style={strong}>Title properties</text>
-              {props.map((k) => (
-                <div style={{ ...column, gap: 5 }} key={k}>
-                  <text style={sectionText}>{keyNames[k]}</text>
-                  <text style={text}>
-                    {String(base[k]) +
-                      (base[k] !== other[k] ? "  →  " + other[k] : "")}
+          <div
+            style={{
+              ...column,
+              flexShrink: 0,
+              gap: 8,
+              padding: panelInset,
+              borderRadius: t("metrics.composer_radius"),
+              background: surface,
+            }}
+          >
+            <text style={{ ...meta, fontSize: 12 }}>Proposed change</text>
+            {changesHere.map((d) => {
+              const clash = conflictsHere.includes(d.key);
+              return (
+                <div key={d.key} style={{ ...column, gap: 6 }}>
+                  <div
+                    style={narrow ? { ...column, gap: 2 } : { ...row, gap: 8 }}
+                  >
+                    <text style={narrow ? text : { ...text, ...fill }}>
+                      {d.title}
+                    </text>
+                    {!clash && values(d)}
+                  </div>
+                  {clash && (
+                    <>
+                      <text style={{ ...meta, color: t("colors.warning") }}>
+                        Main changed this too. Choose one.
+                      </text>
+                      <div style={{ ...row, gap: 6 }}>
+                        {[false, true].map((use) => {
+                          const on = choices[d.key] === use;
+                          return (
+                            <button
+                              key={String(use)}
+                              id={"take-" + d.key + "-" + use}
+                              label={
+                                (use ? "Revised " : "Main ") +
+                                (use ? d.to : d.from)
+                              }
+                              aria-pressed={on}
+                              tabIndex={0}
+                              onClick={() =>
+                                choose({ ...choices, [d.key]: use })
+                              }
+                              metadata={{
+                                hoverGroup: true,
+                                hoverStyle: {
+                                  background: t("colors.selected_fill"),
+                                },
+                              }}
+                              style={{
+                                ...column,
+                                ...fill,
+                                flexBasis: 0,
+                                padding: 8,
+                                borderRadius: t("metrics.inner_radius"),
+                                background: on
+                                  ? t("colors.selected_fill")
+                                  : t("colors.panel"),
+                              }}
+                            >
+                              <text style={meta}>
+                                {(on ? "✓ " : "") + (use ? "Revised" : "Main")}
+                              </text>
+                              <text
+                                style={{
+                                  ...text,
+                                  color: on ? accent : text.color,
+                                }}
+                              >
+                                {use ? d.to : d.from}
+                              </text>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+            <div
+              style={{
+                ...row,
+                gap: 4,
+                justifyContent: "flex-end",
+                marginRight: -4,
+              }}
+            >
+              {!open && (
+                <text style={{ ...meta, ...fill, fontSize: 12 }}>
+                  {itemStatus(n) === "denied" ? "Denied" : "Resolved"}
+                </text>
+              )}
+              {decisions(n)}
+            </div>
+          </div>
+          <div style={{ ...row, gap: 6, flexShrink: 0 }}>
+            <text style={strong}>Comments</text>
+            <text style={meta}>{String(said.length + 1)}</text>
+          </div>
+          <Entry name={n.author} text={n.text} at={timecode(n.frame, fps)} />
+          {said.map((c, i) => (
+            <Entry key={i} name={c.author} text={c.text} />
+          ))}
+          <div style={{ height: 1, flexShrink: 0 }} />
+        </div>
+        {!!error && (
+          <text style={{ ...meta, padding: panelInset }}>{error}</text>
+        )}
+        {notice}
+        <div
+          style={{
+            ...column,
+            flexShrink: 0,
+            padding: t("metrics.text_padding"),
+          }}
+        >
+          {replyBox(n.id, "Add a comment…", say)}
+        </div>
+      </div>
+    );
+  }
+  const notice = toast && (
+    <div
+      style={{
+        ...row,
+        flexShrink: 0,
+        gap: 8,
+        marginLeft: t("metrics.text_padding"),
+        marginRight: t("metrics.text_padding"),
+        marginTop: 8,
+        marginBottom: 4,
+        paddingLeft: panelInset,
+        paddingRight: 4,
+        paddingTop: 3,
+        paddingBottom: 3,
+        minHeight: 34,
+        borderRadius: t("metrics.composer_radius"),
+        background: t("colors.floating"),
+      }}
+    >
+      <text style={{ ...text, ...fill }}>{toast.text}</text>
+      {toast.undo && (
+        <Act
+          id="undo-decision"
+          label="Undo"
+          click={toast.undo}
+          disabled={pending}
+        />
+      )}
+    </div>
+  );
+  const revisionPanel = reviewed ? (
+    reviewPanel(reviewed)
+  ) : !inDiscussion && inspecting && base && other && demo ? (
+    <div style={{ ...column, ...fill, background: "#191815" }}>
+      {comparisonTabs}
+      <div
+        style={{
+          ...column,
+          ...fill,
+          overflow: "scroll",
+          padding: panelInset,
+          paddingTop: 8,
+          gap: 12,
+        }}
+        key={expanded + section}
+      >
+        {section === 1 && !editing ? (
+          <>
+            <text style={strong}>Title properties</text>
+            {props.map((k) => (
+              <div style={{ ...column, gap: 5 }} key={k}>
+                <text style={sectionText}>{keyNames[k]}</text>
+                <text style={text}>
+                  {String(base[k]) +
+                    (base[k] !== other[k] ? "  →  " + other[k] : "")}
+                </text>
+              </div>
+            ))}
+          </>
+        ) : (
+          <>
+            <div style={{ ...column, gap: 10 }}>
+              {[otherLabel, origin].map((label, i) => (
+                <div key={i} style={{ ...row, gap: 7 }}>
+                  <text style={{ ...shareMuted, width: 38 }}>
+                    {i ? "Into" : "From"}
+                  </text>
+                  {symbol(
+                    i || version
+                      ? "square.3.layers.3d"
+                      : "point.3.connected.trianglepath.dotted",
+                    15,
+                    "#F5F5F4",
+                  )}
+                  <text style={{ ...shareText, ...fill, fontWeight: 500 }}>
+                    {i ? "Main" : label}
+                  </text>
+                  <text style={shareMuted}>
+                    {i
+                      ? version
+                        ? "This Mac"
+                        : latest?.author
+                      : editing
+                        ? "Private"
+                        : version?.author}
                   </text>
                 </div>
               ))}
-            </>
-          ) : (
-            <>
-              <div style={{ ...column, gap: 10 }}>
-                {[otherLabel, origin].map((label, i) => (
-                  <div key={i} style={{ ...row, gap: 7 }}>
-                    <text style={{ ...shareMuted, width: 38 }}>
-                      {i ? "Into" : "From"}
-                    </text>
-                    {symbol(
-                      i || version
-                        ? "square.3.layers.3d"
-                        : "point.3.connected.trianglepath.dotted",
-                      15,
-                      "#F5F5F4",
-                    )}
-                    <text style={{ ...shareText, ...fill, fontWeight: 500 }}>
-                      {i ? "Main" : label}
-                    </text>
-                    <text style={shareMuted}>
-                      {i
-                        ? version
-                          ? "This Mac"
-                          : latest?.author
-                        : editing
-                          ? "Private"
-                          : comparing
-                            ? "In review"
-                            : version?.author}
-                    </text>
-                  </div>
-                ))}
-              </div>
-              <div style={rule} />
-              <text style={sectionText}>
-                {changes.length === 1
-                  ? "1 layer changed"
-                  : changes.length + " layers changed"}
-              </text>
-              {changes.map(({ id, name, keys }) => {
-                const conflict = keys.some((k) => unresolved.includes(k));
-                const open = !!opened[id];
-                const step = Math.min(steps[id] ?? 0, keys.length - 1);
-                const goStep = (next: number) =>
-                  setSteps((prev) => ({ ...prev, [id]: next }));
-                const guided = !!comparing && keys.length > 1;
-                const summary = keys.map(detailsFor).join(" · ");
-                const selected = keys.some(
-                  (k) =>
-                    choices[k] ??
-                    (comparing ? other[k] !== comparing.base[k] : true),
-                );
-                return (
-                  <div key={id} style={{ ...column, flexShrink: 0 }}>
-                    <button
-                      label={name}
-                      id={"layer-" + name}
-                      aria-expanded={open}
-                      metadata={{
-                        hoverGroup: true,
-                        hoverStyle: { background: "#282522" },
-                      }}
-                      onClick={() =>
-                        setOpened((prev) => ({ ...prev, [id]: !prev[id] }))
-                      }
+            </div>
+            <div style={rule} />
+            <text style={sectionText}>
+              {changes.length === 1
+                ? "1 layer changed"
+                : changes.length + " layers changed"}
+            </text>
+            {changes.map(({ id, name, keys }) => {
+              const open = !!opened[id];
+              return (
+                <div key={id} style={{ ...column, flexShrink: 0 }}>
+                  <button
+                    label={name}
+                    id={"layer-" + name}
+                    aria-expanded={open}
+                    metadata={{
+                      hoverGroup: true,
+                      hoverStyle: { background: "#282522" },
+                    }}
+                    onClick={() =>
+                      setOpened((prev) => ({ ...prev, [id]: !prev[id] }))
+                    }
+                    style={{
+                      ...row,
+                      gap: 8,
+                      paddingTop: 5,
+                      paddingBottom: 5,
+                      borderRadius: 6,
+                    }}
+                  >
+                    <div
                       style={{
-                        ...row,
-                        gap: 8,
-                        paddingTop: 5,
-                        paddingBottom: 5,
-                        borderRadius: 6,
+                        width: 3,
+                        height: 26,
+                        background: mark,
+                        borderRadius: 2,
                       }}
-                    >
-                      {conflict ? (
-                        symbol("exclamationmark.triangle", 15, mark)
-                      ) : comparing ? (
-                        <div
-                          style={{
-                            ...row,
-                            justifyContent: "center",
-                            width: 14,
-                            height: 14,
-                            borderRadius: 4,
-                            background: selected ? "#FA6310" : "#514E4A",
-                          }}
-                        >
-                          {selected && symbol("checkmark", 10, "#FFFFFF")}
-                        </div>
-                      ) : (
-                        <div
-                          style={{
-                            width: 3,
-                            height: 26,
-                            background: mark,
-                            borderRadius: 2,
-                          }}
-                        />
-                      )}
-                      <div style={{ ...column, ...fill, gap: 2 }}>
-                        <text
-                          style={{
-                            ...shareText,
-                            color: conflict ? mark : "#F5F5F4",
-                          }}
-                        >
-                          {name + (conflict ? " · Conflict" : "")}
-                        </text>
-                        <text
-                          style={{
-                            ...sectionText,
-                            fontSize: 11,
-                            lineHeight: 14,
-                          }}
-                        >
-                          {summary}
+                    />
+                    <div style={{ ...column, ...fill, gap: 2 }}>
+                      <text style={shareText}>{name}</text>
+                      <text
+                        style={{
+                          ...sectionText,
+                          fontSize: 11,
+                          lineHeight: 14,
+                        }}
+                      >
+                        {keys.map(detailsFor).join(" · ")}
+                      </text>
+                    </div>
+                    <div
+                      metadata={{ symbol: "chevron.right", disclose: open }}
+                      style={{
+                        width: 12,
+                        height: 12,
+                        symbolSize: 10,
+                        color: meta.color,
+                      }}
+                    />
+                  </button>
+                  <LayerDetails open={open} height={keys.length * 51}>
+                    {keys.map((k) => (
+                      <div key={k} style={{ ...column, gap: 5 }}>
+                        <text style={sectionText}>{keyNames[k]}</text>
+                        <text style={shareText}>
+                          {base[k] + " → " + other[k]}
                         </text>
                       </div>
-                      <div
-                        metadata={{ symbol: "chevron.right", disclose: open }}
-                        style={{
-                          width: 12,
-                          height: 12,
-                          symbolSize: 10,
-                          color: meta.color,
-                        }}
-                      />
-                    </button>
-                    <LayerDetails
-                      open={open}
-                      height={
-                        guided ? 125 : keys.length * (comparing ? 85 : 51)
-                      }
-                    >
-                      {(guided ? keys.slice(step, step + 1) : keys).map((k) => (
-                        <div key={k} style={{ ...column, gap: 5 }}>
-                          <text
-                            style={
-                              unresolved.includes(k)
-                                ? { ...sectionText, color: mark }
-                                : sectionText
-                            }
-                          >
-                            {keyNames[k] +
-                              (unresolved.includes(k) ? " · Choose one" : "")}
-                          </text>
-                          {comparing ? (
-                            <div style={{ ...row, gap: 6 }}>
-                              {[false, true].map((use) => {
-                                const chosen =
-                                  choices[k] ??
-                                  (conflictsHere.includes(k)
-                                    ? undefined
-                                    : other[k] !== comparing.base[k]);
-                                const value =
-                                  String(
-                                    k === "position" && id === "subtitle"
-                                      ? (use ? other.position : base.position) -
-                                          96
-                                      : use
-                                        ? other[k]
-                                        : base[k],
-                                  ) +
-                                  (k === "size"
-                                    ? " pt"
-                                    : k === "position"
-                                      ? " px"
-                                      : "");
-                                return (
-                                  <button
-                                    key={String(use)}
-                                    id={"take-" + id + "-" + k + use}
-                                    aria-pressed={chosen === use}
-                                    metadata={{
-                                      hoverGroup: true,
-                                      hoverStyle: {
-                                        background:
-                                          chosen === use
-                                            ? "#713819"
-                                            : "#423D39",
-                                      },
-                                    }}
-                                    label={
-                                      (use ? otherLabel : "Main") + " " + value
-                                    }
-                                    onClick={() => {
-                                      choose({ ...choices, [k]: use });
-                                      if (guided && step + 1 < keys.length)
-                                        goStep(step + 1);
-                                    }}
-                                    style={{
-                                      ...column,
-                                      ...fill,
-                                      flexBasis: 0,
-                                      padding: 8,
-                                      gap: 4,
-                                      borderRadius: 8,
-                                      background:
-                                        chosen === use ? "#522C19" : "#302D2A",
-                                    }}
-                                  >
-                                    <text
-                                      style={{
-                                        ...shareMuted,
-                                        color:
-                                          chosen === use ? accent : "#B4B3B2",
-                                      }}
-                                    >
-                                      {(chosen === use ? "✓  " : "") +
-                                        (use ? otherLabel : "Main")}
-                                    </text>
-                                    <text style={shareText}>{value}</text>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <text style={shareText}>
-                              {base[k] + " → " + other[k]}
-                            </text>
-                          )}
-                        </div>
-                      ))}
-                      {guided && (
-                        <div style={{ ...row, gap: 10 }}>
-                          {btn(
-                            "previous-" + id,
-                            "Back",
-                            () => goStep(step - 1),
-                            "subtle",
-                            step === 0,
-                          )}
-                          <text
-                            style={{ ...meta, ...fill, textAlign: "center" }}
-                          >
-                            {step + 1 + " of " + keys.length}
-                          </text>
-                          {btn(
-                            "next-" + id,
-                            step === keys.length - 1 ? "Done" : "Next",
-                            () => {
-                              if (step === keys.length - 1) {
-                                setOpened((prev) => ({ ...prev, [id]: false }));
-                                goStep(0);
-                              } else goStep(step + 1);
-                            },
-                            "subtle",
-                            unresolved.includes(keys[step]),
-                          )}
-                        </div>
-                      )}
-                    </LayerDetails>
-                  </div>
-                );
-              })}
-              {activeBranch && discussion.length > 0 && (
-                <div style={{ ...column, flexShrink: 0 }}>
-                  {commentCard(
-                    discussion.find((n) => n.id === thread) ?? discussion[0],
-                    true,
+                    ))}
+                  </LayerDetails>
+                </div>
+              );
+            })}
+            {activeBranch && discussion.length > 0 && (
+              <div style={{ ...column, flexShrink: 0 }}>
+                {commentCard(
+                  discussion.find((n) => n.id === thread) ?? discussion[0],
+                  true,
+                )}
+                {discussion.length > 1 &&
+                  btn(
+                    "view-discussion",
+                    "View all " + discussion.length + " comments",
+                    () => setSection(tabOptions.indexOf("Comments")),
+                    "plain",
                   )}
-                  {discussion.length > 1 &&
-                    btn(
-                      "view-discussion",
-                      "View all " + discussion.length + " comments",
-                      () => setSection(tabOptions.indexOf("Comments")),
-                      "plain",
-                    )}
-                </div>
-              )}
-              {!!privateNotes.length && (
-                <text style={sectionText}>
-                  {privateNotes.length === 1
-                    ? "Includes 1 frame comment"
-                    : "Includes " + privateNotes.length + " frame comments"}
-                </text>
-              )}
-            </>
-          )}
-        </div>
-        {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
-        <div style={{ ...column, padding: panelInset, flexShrink: 0, gap: 12 }}>
-          {editing && draftCut ? (
-            <>
+              </div>
+            )}
+            {!!privateNotes.length && (
               <text style={sectionText}>
-                The owner can review this branch and merge it into Main.
+                {privateNotes.length === 1
+                  ? "Includes 1 frame comment"
+                  : "Includes " + privateNotes.length + " frame comments"}
               </text>
-              <div style={{ ...row, gap: 10 }}>
-                {btn("keep-editing", "Keep editing", () => {
-                  navigate("Comments");
-                  void env.workspace?.openPanel("inspector");
-                })}
-                {primary(
-                  "submit-branch",
-                  editing.submitted ? "Submit update" : "Submit branch",
-                  () =>
-                    perform(async () => {
-                      if (
-                        draft.trim() ||
-                        files.length ||
-                        refs.length ||
-                        discussion.some((n) => unsent[n.id]?.trim())
-                      ) {
-                        setSection(tabOptions.indexOf("Comments"));
-                        throw Error("Post or clear your draft comment first.");
-                      }
-                      const uploads = [];
-                      for (const n of privateNotes)
-                        for (const f of n.files ?? []) {
-                          if (!env.fs) throw Error("File unavailable.");
-                          const data = await env.fs.readBytes(f.id, {
-                            maxBytes: attachmentLimit,
-                          });
-                          uploads.push({ name: f.name, data, commentId: n.id });
-                        }
-                      await send(
-                        {
-                          type: "suggest",
-                          id: editing.id,
-                          cut: draftCut,
-                          comments: privateNotes.map(({ id, text, frame }) => ({
-                            id,
-                            text,
-                            frame,
-                          })),
-                        },
-                        uploads,
-                      );
-                      await saveQueued(
-                        queued.filter((n) => n.branchId !== editing.id),
-                      );
-                      if (local.length)
-                        await save(
-                          local.filter((n) => !privateNotes.includes(n)),
-                        );
-                      navigate("Comments");
-                      await switchComposition(main);
-                    }),
-                  !changed.length ||
-                    !props.some(
-                      (k) =>
-                        draftCut[k] !== (editing.submitted ?? editing.base)[k],
-                    ),
-                )}
-              </div>
-            </>
-          ) : comparing ? (
-            <>
-              {requesting && (
-                <div style={{ ...row, height: 30 }}>
-                  {field("What needs to change?")}
-                </div>
-              )}
-              <div style={{ ...row, gap: 12 }}>
-                {btn(
-                  "back",
-                  "Keep separate",
-                  () => navigate("Comments"),
-                  "subtle",
-                )}
-                {btn(
-                  "request",
-                  requesting ? "Send request" : "Request changes",
-                  () =>
-                    requesting
-                      ? run({
-                          type: "request",
-                          id: comparing.id,
-                          message,
-                          frame: Math.round(p.time * fps),
-                        })
-                      : setRequesting(true),
-                  "subtle",
-                  requesting && !message.trim(),
-                )}
-              </div>
-              <div style={row}>
-                {unresolved.length
-                  ? primary(
-                      "review-conflict",
-                      "Review " +
-                        unresolved.length +
-                        (unresolved.length === 1 ? " conflict" : " conflicts"),
-                      () => {
-                        setSection(0);
-                        const layer = changes.find((c) =>
-                          c.keys.includes(unresolved[0]),
-                        );
-                        if (layer)
-                          setSteps((prev) => ({
-                            ...prev,
-                            [layer.id]: layer.keys.indexOf(unresolved[0]),
-                          }));
-                        setOpened((prev) => ({
-                          ...prev,
-                          ...Object.fromEntries(
-                            changes
-                              .filter((layer) =>
-                                layer.keys.some((k) => unresolved.includes(k)),
-                              )
-                              .map((layer) => [layer.id, true]),
-                          ),
-                        }));
-                      },
-                    )
-                  : primary("merge", "Merge into Main", () =>
-                      applyVersion(
-                        { type: "merge", id: comparing.id, choices },
-                        combined(comparing, base, choices),
-                      ),
-                    )}
-              </div>
-            </>
-          ) : (
-            version && (
-              <div style={row}>
-                {btn("version-restore", "Show version history", () => {
-                  navigate("History");
-                })}
-              </div>
-            )
-          )}
-        </div>
+            )}
+          </>
+        )}
       </div>
-    ) : null;
+      {!!error && <text style={{ ...meta, padding: 10 }}>{error}</text>}
+      <div style={{ ...column, padding: panelInset, flexShrink: 0, gap: 12 }}>
+        {editing && draftCut ? (
+          <>
+            <text style={sectionText}>
+              The owner can review this branch and merge it into Main.
+            </text>
+            <div style={{ ...row, gap: 10 }}>
+              {btn("keep-editing", "Keep editing", () => {
+                navigate("Comments");
+                void env.workspace?.openPanel("inspector");
+              })}
+              {primary(
+                "submit-branch",
+                editing.submitted ? "Submit update" : "Submit branch",
+                () =>
+                  perform(async () => {
+                    if (
+                      draft.trim() ||
+                      files.length ||
+                      refs.length ||
+                      discussion.some((n) => unsent[n.id]?.trim())
+                    ) {
+                      setSection(tabOptions.indexOf("Comments"));
+                      throw Error("Post or clear your draft comment first.");
+                    }
+                    const uploads = [];
+                    for (const n of privateNotes)
+                      for (const f of n.files ?? []) {
+                        if (!env.fs) throw Error("File unavailable.");
+                        const data = await env.fs.readBytes(f.id, {
+                          maxBytes: attachmentLimit,
+                        });
+                        uploads.push({ name: f.name, data, commentId: n.id });
+                      }
+                    await send(
+                      {
+                        type: "suggest",
+                        id: editing.id,
+                        cut: draftCut,
+                        comments: privateNotes.map(({ id, text, frame }) => ({
+                          id,
+                          text,
+                          frame,
+                        })),
+                      },
+                      uploads,
+                    );
+                    await saveQueued(
+                      queued.filter((n) => n.branchId !== editing.id),
+                    );
+                    if (local.length)
+                      await save(
+                        local.filter((n) => !privateNotes.includes(n)),
+                      );
+                    navigate("Comments");
+                    await switchComposition(main);
+                  }),
+                !changed.length ||
+                  !props.some(
+                    (k) =>
+                      draftCut[k] !== (editing.submitted ?? editing.base)[k],
+                  ),
+              )}
+            </div>
+          </>
+        ) : (
+          version && (
+            <div style={row}>
+              {btn("version-restore", "Show version history", () => {
+                navigate("History");
+              })}
+            </div>
+          )
+        )}
+      </div>
+    </div>
+  ) : null;
 
   const duration = Math.round(p.composition.duration) + " s";
   const comparisonView =
@@ -2699,10 +3123,9 @@ function Review({ env, p, initial, storageKey }: Props) {
           " · " +
           (editing || previewBranch
             ? "Private"
-            : comparing
-              ? "For review"
-              : version?.author)
+            : (version?.author ?? reviewedNote?.author ?? "You"))
         }
+        review={reviewing}
         close={() => navigate("Comments")}
         branch={() => startFrom(other)}
       />
@@ -3198,6 +3621,47 @@ function Review({ env, p, initial, storageKey }: Props) {
       </div>
     );
   }
+  const filterName = filters.find(([id]) => id === filter)![1];
+  useEffect(
+    () =>
+      env.panelHeader?.modify("aero-review", {
+        title: "Review",
+        badge: String(filtered.length),
+        // An open revision has its own title, arrows and close button.
+        hidden: inspecting,
+      }),
+    [env, filtered.length, inspecting],
+  );
+  useEffect(() => {
+    if (inspecting) return;
+    const stops = [
+      env.panelHeader?.contribute("aero-review", {
+        id: "search",
+        icon: "magnifyingglass",
+        tooltip: "Search comments and revisions",
+        active: searching,
+        onClick: () => {
+          searchFor("");
+          setSearching(!searching);
+          if (!searching)
+            setTimeout(
+              () => void env.platform?.("focus", "filter").catch(() => {}),
+              60,
+            );
+        },
+      }),
+      env.panelHeader?.contribute("aero-review", {
+        id: "state",
+        label: narrow ? undefined : filterName,
+        icon: "line.3.horizontal.decrease",
+        tooltip: "Showing " + filterName.toLowerCase(),
+        // Without its name, the button still says the list is filtered.
+        active: filtering || (narrow && filter !== "open"),
+        onClick: () => setFiltering(!filtering),
+      }),
+    ];
+    return () => stops.forEach((stop) => stop?.());
+  }, [env, searching, filtering, filterName, inspecting, narrow]);
   useSurface(env, "home.recents", statusButton);
   useSurface(env, "store.madeByYou", shelf("made"));
   useSurface(env, "store.featured", shelf("featured"));
@@ -3214,25 +3678,19 @@ function Review({ env, p, initial, storageKey }: Props) {
         background: t("colors.panel"),
       }}
     >
+      {measure}
       {inDiscussion && comparisonTabs}
-      <div
-        style={{
-          ...row,
-          gap: 8,
-          padding: panelInset,
-          paddingTop: 3,
-          paddingBottom: 8,
-          flexShrink: 0,
-        }}
-      >
+      {searching && (
         <div
           style={{
             ...row,
-            ...fill,
+            flexShrink: 0,
             height: 30,
-            minHeight: 30,
             gap: 6,
-            borderRadius: 8,
+            marginLeft: t("metrics.text_padding"),
+            marginRight: t("metrics.text_padding"),
+            marginBottom: 8,
+            borderRadius: t("metrics.inner_radius"),
             paddingLeft: 10,
             paddingRight: 8,
             background: surface,
@@ -3244,44 +3702,12 @@ function Review({ env, p, initial, storageKey }: Props) {
           />
           <Field
             id="filter"
-            placeholder="Search comments"
+            placeholder="Search"
             value={search}
             update={searchFor}
           />
         </div>
-        <button
-          id="filter-state"
-          label={`Showing ${shown.label.toLowerCase()} comments, ${shown.count}`}
-          title="Choose which comments to show"
-          aria-haspopup="menu"
-          aria-expanded={filtering}
-          tabIndex={0}
-          onClick={() => setFiltering(!filtering)}
-          metadata={{
-            hoverGroup: true,
-            hoverStyle: { background: t("colors.hover") },
-          }}
-          style={{
-            ...row,
-            flexShrink: 0,
-            gap: 6,
-            height: 30,
-            paddingLeft: 10,
-            paddingRight: 8,
-            borderRadius: 8,
-            background: filtering ? t("colors.selected_fill") : surface,
-          }}
-        >
-          <text style={{ ...meta, fontSize: 12, color: t("colors.text") }}>
-            {shown.label}
-          </text>
-          <text style={{ ...meta, fontSize: 12 }}>{String(shown.count)}</text>
-          <div
-            metadata={{ symbol: "composer.chevron", turn: filtering }}
-            style={{ width: 12, height: 12, symbolSize: 12, color: meta.color }}
-          />
-        </button>
-      </div>
+      )}
       <div
         style={{
           ...column,
@@ -3297,12 +3723,13 @@ function Review({ env, p, initial, storageKey }: Props) {
         {!filtered.length && (
           <text style={{ ...meta, padding: 14 }}>
             {search
-              ? "No matching comments"
-              : resolved
-                ? "No resolved comments"
-                : inDiscussion
-                  ? "No comments on this branch yet"
-                  : "No open comments"}
+              ? "Nothing matches"
+              : "No " +
+                (filter === "all"
+                  ? "comments yet"
+                  : filter === "comments" || filter === "revisions"
+                    ? filter
+                    : filter + " comments or revisions")}
           </text>
         )}
         {filtered.map((n) => commentCard(n, inDiscussion))}
@@ -3328,24 +3755,26 @@ function Review({ env, p, initial, storageKey }: Props) {
             style={{
               ...column,
               position: "absolute",
-              top: (inDiscussion ? 48 : 0) + 37,
+              top: 0,
               right: panelInset,
               width: 168,
               padding: 5,
               borderRadius: 12,
               background: t("colors.floating"),
               borderWidth: t("metrics.border"),
-              borderColor: hairline,
+              // Cards behind the menu are nearly its colour.
+              borderColor: "#4A4643",
             }}
           >
-            {states.map((state) => (
+            {filters.map(([id, label]) => (
               <button
-                key={state.id}
-                id={"filter-" + state.id}
-                label={state.label + ", " + state.count}
+                key={id}
+                id={"filter-" + id}
+                label={label}
+                aria-pressed={filter === id}
                 tabIndex={0}
                 onClick={() => {
-                  showResolved(state.on);
+                  setFilter(id);
                   setFiltering(false);
                 }}
                 metadata={{
@@ -3362,9 +3791,7 @@ function Review({ env, p, initial, storageKey }: Props) {
                 }}
               >
                 <div
-                  metadata={
-                    state.on === resolved ? { symbol: "checkmark" } : undefined
-                  }
+                  metadata={filter === id ? { symbol: "checkmark" } : undefined}
                   style={{
                     width: 14,
                     height: 14,
@@ -3372,8 +3799,10 @@ function Review({ env, p, initial, storageKey }: Props) {
                     color: text.color,
                   }}
                 />
-                <text style={{ ...text, ...fill }}>{state.label}</text>
-                <text style={meta}>{String(state.count)}</text>
+                <text style={{ ...text, ...fill }}>{label}</text>
+                <text style={meta}>
+                  {String(items.filter((n) => inFilter(n, id)).length)}
+                </text>
               </button>
             ))}
           </div>
@@ -3653,6 +4082,7 @@ function Review({ env, p, initial, storageKey }: Props) {
           </div>
         </div>
       )}
+      {notice}
       {!!error && <text style={{ ...meta, padding: 8 }}>{error}</text>}
     </div>
   );

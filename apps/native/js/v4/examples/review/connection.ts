@@ -63,7 +63,7 @@ export function useDemo(env: BuiltinEnv, active: boolean) {
 export async function localCut(
   env: BuiltinEnv,
   composition: string,
-  apply?: Cut,
+  apply?: Partial<Cut>,
   createBranch?: string,
 ): Promise<Cut> {
   if (!env.shell || !env.fs) throw Error("Open the desktop preview.");

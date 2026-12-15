@@ -10,6 +10,8 @@ export type Cut = {
   size: number;
   kicker: string;
 };
+export type Change = { from: Partial<Cut>; to: Partial<Cut> };
+export type Status = "open" | "resolved" | "denied";
 export const original: Cut = {
   title: "A F T E R I M A G E",
   position: 948,
@@ -29,10 +31,11 @@ export type Branch = {
   name: string;
   cut: Cut;
   base: Cut;
-  status: "Private" | "In review" | "Changes requested" | "Merged";
+  status: "Private" | "In review" | "Changes requested" | "Denied" | "Merged";
   feedback: string;
   previous?: Cut;
   submitted?: Cut;
+  applied?: Partial<Cut>;
 };
 export type Page = {
   heading: string;
@@ -150,6 +153,13 @@ export type Action = { backup?: Cut; fromWeb?: boolean } & (
   | { type: "comment"; note: Note }
   | { type: "reply"; id: string; text: string }
   | { type: "resolve"; id: string; resolved: boolean }
+  | {
+      type: "decide";
+      id: string;
+      branch?: boolean;
+      status: Status;
+      cut?: Cut;
+    }
   | { type: "save"; name: string; cut: Cut; author: string; remote?: boolean }
   | { type: "sync" }
   | { type: "projectSync"; enabled: boolean }
@@ -189,6 +199,55 @@ export function combined(
     if (choices[k] ?? proposed[k] !== b.base[k])
       Object.assign(result, { [k]: proposed[k] });
   return result;
+}
+function pick(c: Cut, keys: readonly Key[]): Partial<Cut> {
+  return Object.fromEntries(keys.map((k) => [k, c[k]]));
+}
+export const changedKeys = (c: Change) => props.filter((k) => k in c.to);
+
+// A branch proposes only what it changed, shown against Main as it is now.
+export function branchChange(b: Branch, current: Cut): Change {
+  const proposed = b.submitted ?? b.cut;
+  const keys = props.filter((k) => proposed[k] !== b.base[k]);
+  return {
+    from: b.applied ?? pick(current, keys),
+    to: pick(proposed, keys),
+  };
+}
+export function statusOf(item: Note | Branch): Status {
+  if ("status" in item)
+    return item.status === "Merged"
+      ? "resolved"
+      : item.status === "In review"
+        ? "open"
+        : "denied";
+  return item.denied ? "denied" : item.resolved ? "resolved" : "open";
+}
+// Each change in words, as the review site puts it.
+export function overview(c: Change) {
+  return changedKeys(c).map((key) => {
+    const from = c.from[key] ?? "",
+      to = c.to[key] ?? "",
+      less = Number(to) < Number(from);
+    const unit = key === "size" ? " pt" : key === "position" ? " px" : "";
+    return {
+      key,
+      title:
+        key === "title"
+          ? "Rewrite title"
+          : key === "kicker"
+            ? "Rewrite text above title"
+            : key === "size"
+              ? less
+                ? "Shrink title"
+                : "Enlarge title"
+              : less
+                ? "Move title up"
+                : "Move title down",
+      from: from + unit,
+      to: to + unit,
+    };
+  });
 }
 function clean(value: string, max = 600) {
   if (typeof value !== "string" || !value.trim() || value.length > max)
@@ -267,7 +326,43 @@ export function update(prev: Demo, a: Action): Demo {
       const n = s.notes.find((n) => n.id === a.id);
       if (!n) throw Error("Comment not found.");
       if (a.type === "reply") (n.replies ??= []).push(clean(a.text, 4000));
-      else n.resolved = !!a.resolved;
+      else if (n.change) throw Error("Review this change in Powermove.");
+      else {
+        n.resolved = !!a.resolved;
+        delete n.denied;
+      }
+      break;
+    }
+    case "decide": {
+      if (!["open", "resolved", "denied"].includes(a.status))
+        throw Error("Unknown decision.");
+      const n = a.branch ? undefined : s.notes.find((n) => n.id === a.id);
+      const b = a.branch ? s.branches.find((b) => b.id === a.id) : undefined;
+      const item = n ?? b;
+      if (!item || (b && !b.submitted)) throw Error("Revision not found.");
+      const was = statusOf(item);
+      if (was === a.status) throw Error("This was already decided.");
+      const change = n?.change ?? (b && branchChange(b, head));
+      // Accepting a change edits Main, and reopening it puts Main back.
+      if (change && (a.status === "resolved" || was === "resolved")) {
+        if (b && a.status === "resolved")
+          throw Error("Merge this branch instead.");
+        if (!a.cut) throw Error("Review this change in Powermove.");
+        const name = overview(change)[0]!.title;
+        if (a.status === "resolved")
+          item.applied = pick(
+            a.backup ? cut(a.backup) : head,
+            changedKeys(change),
+          );
+        else delete item.applied;
+        version(a.status === "resolved" ? name : "Undid: " + name, a.cut);
+      }
+      if (b) b.status = a.status === "open" ? "In review" : "Denied";
+      else if (n) {
+        n.resolved = a.status !== "open";
+        if (a.status === "denied") n.denied = true;
+        else delete n.denied;
+      }
       break;
     }
     case "projectSync":
@@ -348,7 +443,12 @@ export function update(prev: Demo, a: Action): Demo {
       const b = branch(a.id);
       if (b.status !== "In review" || !b.submitted)
         throw Error("Only submitted changes can merge.");
-      version("Merged " + b.name, combined(b, head, a.choices));
+      const next = combined(b, head, a.choices);
+      b.applied = pick(
+        head,
+        props.filter((k) => next[k] !== head[k]),
+      );
+      version("Merged " + b.name, next);
       b.status = "Merged";
       break;
     }
@@ -399,7 +499,11 @@ export function update(prev: Demo, a: Action): Demo {
     s.history[0].remote = true;
     s.history[0].author = "You · Web";
   }
-  if (a.backup && ["merge", "restore", "sync"].includes(a.type)) {
+  if (
+    a.backup &&
+    (["merge", "restore", "sync"].includes(a.type) ||
+      (a.type === "decide" && a.cut))
+  ) {
     const before = cut(a.backup);
     if (!s.history.some((v) => props.every((k) => before[k] === v.cut[k])))
       s.history.splice(1, 0, {
