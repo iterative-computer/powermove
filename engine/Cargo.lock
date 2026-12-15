@@ -2352,6 +2352,8 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "objc2",
+ "objc2-metal",
  "png",
  "pollster",
  "serde",

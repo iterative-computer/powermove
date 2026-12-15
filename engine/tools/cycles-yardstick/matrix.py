@@ -3,6 +3,7 @@
 import argparse
 import filecmp
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import textwrap
 import time
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -75,6 +77,34 @@ def adaptive_detail(before, after, target, counts):
                 **{key: float(value/count) if count else None for key, value in zip(fields, sums)})
 
 
+def highlight_error(reference_y, error_y):
+    """Signed error in display luma above 60% white, including newly lit pixels."""
+    return np.maximum(reference_y + error_y - .6, 0.) - np.maximum(reference_y - .6, 0.)
+
+
+def worst_patch(error):
+    """Locate small, concentrated errors even when they straddle a tile edge."""
+    height, width = error.shape
+    h, w = min(32, height), min(32, width)
+    # Roll the vertical sum one row at a time. Only the width of one scan
+    # line is needed for prefix sums, even on high-resolution sequences.
+    columns = np.abs(error[:h]).sum(axis=0, dtype=np.float64)
+    prefix = np.zeros(width + 1, dtype=np.float64)
+    best = 0.
+    location = None
+    for y in range(height - h + 1):
+        if y:
+            columns -= np.abs(error[y - 1])
+            columns += np.abs(error[y + h - 1])
+        np.cumsum(columns, out=prefix[1:])
+        sums = prefix[w:] - prefix[:-w]
+        x = int(sums.argmax())
+        if sums[x] > best:
+            best = float(sums[x])
+            location = [x, y, w, h]
+    return dict(mae=best / (w * h), xywh=location)
+
+
 def metrics(a, b, previous=None, previous_reference=None):
     if a.shape != b.shape or not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError('invalid or mismatched images')
@@ -82,25 +112,46 @@ def metrics(a, b, previous=None, previous_reference=None):
     mse = float(np.mean(error**2))
     # Use reference gradients only so a blurred candidate cannot shrink its mask.
     reference_y = np.sum(b * LUMA, axis=-1)
+    error_y = np.sum(error * LUMA, axis=-1)
+    highlights = highlight_error(reference_y, error_y)
+    luma_delta_patch = None
+    highlight_delta = None
+    highlight_delta_patch = None
     dy, dx = np.gradient(reference_y)
     edges = np.hypot(dx, dy) > 0.06
     changes = dict(stroke_delta_count=0, stroke_delta_mae=None)
     if previous is not None and (previous.shape != a.shape or not np.isfinite(previous).all()):
         raise ValueError('invalid previous frame error')
+    if previous is not None:
+        # Compare signed residuals before taking magnitudes. Two equally
+        # dark frames may hide a moving shadow or a patch that changes sign.
+        old_error_y = np.sum(previous * LUMA, axis=-1)
+        delta_y = error_y - old_error_y
+        luma_delta_patch = worst_patch(delta_y)
     if previous_reference is not None:
         if (previous is None or previous_reference.shape != b.shape
                 or not np.isfinite(previous_reference).all()):
             raise ValueError('expected matching previous error and reference')
-        detail = thin_detail(reference_y, np.sum((error - previous) * LUMA, axis=-1),
-                             np.sum(previous_reference * LUMA, axis=-1))
+        old_reference_y = np.sum(previous_reference * LUMA, axis=-1)
+        old_highlights = highlight_error(old_reference_y, old_error_y)
+        delta = highlights - old_highlights
+        highlight_delta = float(np.abs(delta).mean())
+        highlight_delta_patch = worst_patch(delta)
+        detail = thin_detail(reference_y, delta_y, old_reference_y)
         changes = dict(stroke_delta_count=detail['stroke_count'],
                        stroke_delta_mae=detail['stroke_contrast_mae'])
     return dict(ssim=float(ssim_map(a, b).mean()),
                 psnr_db=-10*math.log10(mse) if mse else None,
                 mae=float(np.abs(error).mean()),
+                luma_patch=worst_patch(error_y),
+                luma_delta_patch=luma_delta_patch,
                 edge_mae=float(np.abs(error[edges]).mean()) if edges.any() else None,
                 frame_delta_mae=float(np.abs(error-previous).mean()) if previous is not None else None,
-                **changes, **thin_detail(reference_y, np.sum(error * LUMA, axis=-1)))
+                highlight_loss=float(np.maximum(-highlights, 0.).mean()),
+                highlight_excess=float(np.maximum(highlights, 0.).mean()),
+                highlight_delta_mae=highlight_delta,
+                highlight_delta_patch=highlight_delta_patch,
+                **changes, **thin_detail(reference_y, error_y))
 
 
 def check_candidate(candidate, reference_rgb):
@@ -150,6 +201,36 @@ def reference_index(root, *, by_sequence=False):
     return index
 
 
+def screen_identity(path):
+    """Ignore only lossless recompression of the renderer's RGBA8 sRGB PNG."""
+    data = path.read_bytes()
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('invalid screen.png signature')
+    chunks = []
+    pos = 8
+    while pos < len(data):
+        size = int.from_bytes(data[pos:pos+4], 'big')
+        end = pos + 12 + size
+        body = data[pos+4:end-4]
+        if end > len(data) or zlib.crc32(body) != int.from_bytes(data[end-4:end], 'big'):
+            raise ValueError('invalid screen.png chunk')
+        # Retain all metadata in order, collapsing only consecutive IDATs.
+        if body[:4] == b'IDAT':
+            if not chunks or chunks[-1] != b'IDAT':
+                chunks.append(b'IDAT')
+        else:
+            chunks.append(body)
+        pos = end
+    if ([chunk[:4] for chunk in chunks] != [b'IHDR', b'sRGB', b'IDAT', b'IEND']
+            or chunks[0][12:] != bytes([8, 6, 0, 0, 0]) or chunks[-1] != b'IEND'):
+        raise ValueError('unexpected screen.png format')
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return chunks, image.tobytes()
+    except (OSError, SyntaxError, zlib.error) as exc:
+        raise ValueError('invalid screen.png') from exc
+
+
 def verify_reference(old, new, manifest, script):
     parent = old if (old/'render_cycles.py').is_file() else old.parent
     if (parent/'render_cycles.py').read_bytes() != script.read_bytes():
@@ -162,8 +243,11 @@ def verify_reference(old, new, manifest, script):
         if previous[key] != manifest[key]:
             raise ValueError(f'reference mismatch in {key}')
     for name in ('scene.json', 'placements.json', 'screen.png', 'world.exr'):
-        if not filecmp.cmp(old/name, new/name, shallow=False):
-            raise ValueError(f'reference mismatch in {name}')
+        if filecmp.cmp(old/name, new/name, shallow=False):
+            continue
+        if name == 'screen.png' and screen_identity(old/name) == screen_identity(new/name):
+            continue
+        raise ValueError(f'reference mismatch in {name}')
 
 
 def wet_exporter(script):
@@ -373,6 +457,9 @@ def main():
         from regression import compare_files
         comparison = compare_files(args.baseline, args.out/'results.jsonl')
         (args.out/'comparison.json').write_text(json.dumps(comparison, indent=2, allow_nan=False))
+        if comparison['path_changed_frames']:
+            print(f"Render path or history differs on {comparison['path_changed_frames']} "
+                  "frames. See path_changed_indices in comparison.json.")
         if comparison['regressions']:
             raise SystemExit('regression detected, see comparison.json')
 

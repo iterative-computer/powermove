@@ -684,6 +684,22 @@ function Property({
         trailing={
           row.pathNavigation || row.keyTrailing ? (
             mark
+          ) : row.id === "camera.focusDistance" ? (
+            <Action
+              id="pick-focus"
+              symbol="scope"
+              label="Pick Focus Distance"
+              tooltip="Click a surface in the viewer to focus there (Esc to cancel)"
+              disabled={disabled}
+              style={{ symbolSize: token("metrics.symbol_inline") }}
+              onActivate={() =>
+                session.send({
+                  type: "row-action",
+                  row: row.id,
+                  action: "pick-focus",
+                })
+              }
+            />
           ) : row.linked !== undefined ? (
             <Action
               id={`link:${row.id}`}

@@ -145,13 +145,16 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
   // Imported physical maps use the inline path and never enter this pass.
   if (m.maps.w >= 0.) {
     let v = t.tangent.xyz;
-    let tangent = vec3f(dot(sdata[offset+6u].xyz, v), dot(sdata[offset+7u].xyz, v),
-                        dot(sdata[offset+8u].xyz, v));
+    let x = sdata[offset+6u].xyz;
+    let y = sdata[offset+7u].xyz;
+    let z = sdata[offset+8u].xyz;
+    let tangent = vec3f(dot(x, v), dot(y, v), dot(z, v));
     if (dot(tangent, tangent) > 0.) {
       let tex = textureSampleLevel(maps, map_samp, fract(map_uv), i32(m.maps.w), 0.).xyz * 2. - 1.;
       let tn = vec3f(tex.xy * m.maps2.w, tex.z);
       let tg = safe_normalize(tangent - n * dot(n, tangent));
-      let bt = cross(n, tg) * t.tangent.w;
+      let handed = select(t.tangent.w, -t.tangent.w, dot(x, cross(y, z)) < 0.);
+      let bt = cross(n, tg) * handed;
       let mapped = safe_normalize(tg * tn.x + bt * tn.y + n * tn.z);
       if (dot(mapped, ng) > 0.) { n = mapped; }
     }

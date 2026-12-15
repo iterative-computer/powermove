@@ -4945,6 +4945,11 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     );
     assert!(row(&p, "3d.dof.focusTarget").is_none());
     assert!(row(&p, "3d.dof.irisShape").is_none());
+    let pick = |row: &str| json!({"type":"row-action", "row":row, "action":"pick-focus"});
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.blur"), 0.).is_err());
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.focusDistance"), 0.)
+        .unwrap().is_none());
+    assert_eq!(presenter.commands.pop(), Some(("properties.pickFocus".into(), vec![json!("cam")])));
     for id in ["camera.focusDistance", "camera.blur", "environment.exposure"] {
         let request = presenter
             .intent(&mut model, Caller::native(), &json!({"type":"key","row":id}), 0.)

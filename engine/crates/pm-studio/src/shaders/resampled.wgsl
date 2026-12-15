@@ -554,15 +554,17 @@ fn gi_finalize(rad: ptr<function, vec3f>) {
 
 // ── Native Live / many-light direct-light reservoirs (ReSTIR DI) ────────────
 struct DirectCandidate { sample: LightSample, f: vec3f, importance: f32 }
-fn direct_candidate(li: u32, sample_seed: u32, p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> DirectCandidate {
+fn direct_candidate(li: u32, pmf: f32, sample_seed: u32, p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> DirectCandidate {
   let saved_seed = seed; seed = sample_seed;
-  let s = sample_light(light_at(li), p); seed = saved_seed;
+  let light = light_at(li);
+  let s = sample_light(light, p); seed = saved_seed;
   var f = vec3f(0.0); var pb = 0.0;
   if (s.pdf > 0.0) {
     if (floor_hit) { let nl = max(dot(n, s.dir), 0.0); f = vec3f(P.env_horizon.w * nl / PI); pb = nl / PI; }
     else { f = eval_reflect(m, n, v, s.dir); pb = pdf_reflect(m, w, n, v, s.dir); }
-    let pl = s.pdf * light_selection_pdf(li, p);
-    f *= s.radiance * (pl * pl / max(pl * pl + pb * pb, 1e-20)) / max(s.pdf, 1e-20);
+    let pl = s.pdf * pmf;
+    let mis = select(1., pl * pl / max(pl * pl + pb * pb, 1e-20), !shadowless(light));
+    f *= s.radiance * mis / max(s.pdf, 1e-20);
   }
   let importance = max(dot(f, vec3f(0.2126, 0.7152, 0.0722)), 0.0);
   return DirectCandidate(s, f, importance);
@@ -574,10 +576,13 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
   var total_weight = 0.0; var candidates = 0u;
   let fresh = select(2u, 4u, P.counts.x > 8u);
   for (var j = 0u; j < fresh; j++) {
-    let li = choose_light(p);
+    // Reuse the probability for both MIS and the fresh reservoir weight.
+    // Reprojected samples still need a new density at the current point.
+    let pick = pick_light(p, false);
+    let li = pick.index;
     let rs = pcg(seed); seed = pcg(rs);
-    let c = direct_candidate(li, rs, p, n, v, m, w, floor_hit);
-    let weight = c.importance / max(light_selection_pdf(li, p), 1e-20);
+    let c = direct_candidate(li, pick.pmf, rs, p, n, v, m, w, floor_hit);
+    let weight = c.importance / max(pick.pmf, 1e-20);
     total_weight += weight; candidates++;
     if (weight > 0.0 && rnd() * total_weight < weight) { chosen_light = li; chosen_seed = rs; chosen_target = c.importance; }
   }
@@ -595,7 +600,7 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
         if (any(pixel < vec2i(0)) || any(pixel >= vec2i(R.dims.xy))) { continue; }
         let h = reservoirs_in[u32(pixel.y) * R.dims.x + u32(pixel.x)];
         if (h.key.w == 0u || h.key.x >= P.counts.x || dot(h.normal.xyz, n) < 0.95 || distance(h.surface.xyz, p) > max(0.02 * length(p - P.cam_pos.xyz), ray_epsilon() * 4.0)) { continue; }
-        let c = direct_candidate(h.key.x, h.key.y, p, n, v, m, w, floor_hit);
+        let c = direct_candidate(h.key.x, light_selection_pdf(h.key.x, p), h.key.y, p, n, v, m, w, floor_hit);
         let count = min(h.key.z, 16u); let weight = c.importance * h.weights.x * f32(count);
         total_weight += weight; candidates += count;
         if (weight > 0.0 && rnd() * total_weight < weight) { chosen_light = h.key.x; chosen_seed = h.key.y; chosen_target = c.importance; }
@@ -606,9 +611,11 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
   let valid = u32(chosen_target > 0.0 && normalization > 0.0 && normalization < 1e15);
   reservoirs_out[reservoir_pixel] = Reservoir(vec4u(chosen_light, chosen_seed, candidates, valid), vec4f(normalization, chosen_target, 0.0, 0.0), vec4f(p, 1.0), vec4f(n, 0.0));
   if (valid == 0u) { return vec3f(0.0); }
-  let c = direct_candidate(chosen_light, chosen_seed, p, n, v, m, w, floor_hit);
+  let c = direct_candidate(chosen_light, light_selection_pdf(chosen_light, p), chosen_seed, p, n, v, m, w, floor_hit);
   var visibility = vec3f(1.0); let light = light_at(chosen_light);
-  if ((P.opts.y & 1u) == 0u && light.u.w >= 0.0 && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
+  if (shadowless(light)) {
+    visibility = vec3f(medium_transmittance(p, c.sample.dir, c.sample.dist));
+  } else if ((P.opts.y & 1u) == 0u && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
     visibility = transmittance(p - select(vec3f(0.0), n * ray_epsilon() * 2.0, thin_leaf(m) && dot(n, c.sample.dir) < 0.0), c.sample.dir, c.sample.dist);
   }
   return c.f * visibility * normalization;

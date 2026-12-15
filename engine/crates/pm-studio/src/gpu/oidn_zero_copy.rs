@@ -1,5 +1,5 @@
 //! Zero-copy Metal GPU Open Image Denoise sharing wgpu's exact MTLCommandQueue
-//! via GPU-only Metal blits and private MTLBuffers. Zero CPU readback/upload.
+//! and the path tracer’s private Metal buffers. No per-frame copies or blits.
 use super::{Renderer, storage, uniform};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -37,23 +37,67 @@ unsafe extern "C" {
     fn oidnExecuteFilterAsync(filter: Filter);
     fn oidnSyncDevice(device: Device);
     fn oidnReleaseFilter(filter: Filter);
+    fn oidnUnsetFilterImage(filter: Filter, name: *const c_char);
+}
 
-    fn studio_oidn_metal_alloc_buffer(raw_device: *mut c_void, bytes: usize) -> *mut c_void;
-    fn studio_oidn_metal_free_buffer(raw_buffer: *mut c_void);
-    fn studio_oidn_metal_blit_in_one(
-        raw_queue: *mut c_void,
-        t: *mut c_void,
-        b: *mut c_void,
-        width: u32,
-        height: u32,
-    ) -> bool;
-    fn studio_oidn_metal_blit_out(
-        raw_queue: *mut c_void,
-        b_out: *mut c_void,
-        t_out: *mut c_void,
-        width: u32,
-        height: u32,
-    ) -> bool;
+/// Retained Metal private buffer shared between wgpu (`accum`/`bgsum`/`gbuf`)
+/// and OIDN (`oidnNewSharedBufferFromMetal`) on the same `MTLCommandQueue`.
+#[derive(Clone)]
+pub(super) struct SharedMetalBuffer(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
+);
+
+// SAFETY: Exclusive access through &mut Renderer; ObjC retain/release is atomic.
+unsafe impl Send for SharedMetalBuffer {}
+
+impl SharedMetalBuffer {
+    fn as_raw(&self) -> *mut c_void {
+        objc2::rc::Retained::as_ptr(&self.0) as *mut c_void
+    }
+}
+
+pub(super) fn create_shared_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> (wgpu::Buffer, Option<SharedMetalBuffer>) {
+    use objc2_metal::{
+        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+        MTLDevice, MTLResourceOptions,
+    };
+    let desc = wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    };
+    // SAFETY: Import only private, non-mappable planes on this same Metal
+    // device. Submit a full initialization before the buffer is visible to
+    // either consumer. Metal tracks all access on the same ordered queue.
+    let mtl = objc2::rc::autoreleasepool(|_| {
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+        let raw = hal.raw_device().newBufferWithLength_options(
+            size as usize, MTLResourceOptions::StorageModePrivate,
+        )?;
+        drop(hal);
+        let q = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }?;
+        let cmd = q.as_raw().commandBuffer()?;
+        let blit = cmd.blitCommandEncoder()?;
+        blit.fillBuffer_range_value(&raw, (0..size as usize).into(), 0);
+        blit.endEncoding();
+        cmd.commit();
+        Some(raw)
+    });
+    if let Some(raw) = mtl {
+        let shared = SharedMetalBuffer(raw.clone());
+        let hal_buf = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, size) };
+        let wgpu_buf =
+            unsafe { device.create_buffer_from_hal::<wgpu::hal::api::Metal>(hal_buf, &desc) };
+        return (wgpu_buf, Some(shared));
+    }
+    (device.create_buffer(&desc), None)
 }
 
 #[repr(C)]
@@ -71,23 +115,17 @@ fn cname(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
-fn raw_texture(t: &wgpu::Texture) -> Result<*mut c_void, String> {
-    let hal = unsafe { t.as_hal::<wgpu::hal::api::Metal>() }.ok_or("not a Metal texture")?;
-    Ok((hal.raw_handle() as *const _ as *mut c_void).cast())
-}
-
 const OIDN_FRAME_RING: usize = 3;
 
 pub(super) struct ZeroCopyOidn {
     device: Device,
     filter: Filter,
-    // 0: color (in-place output), 1: albedo, 2: normal — saves 1 full-frame
-    // private MTLBuffer (~33 MB at 1080p) vs separate output buffer.
-    mtl_buffers: [*mut c_void; 3],
-    oidn_buffers: [Buffer; 3],
-    // Single reused RGBA32F staging texture across all 3 input blits and the
-    // denoised output blit (~100 MB GPU RAM saved at 1080p vs 4 textures).
-    staging_tex: Option<wgpu::Texture>,
+    // Hold all four Metal planes, including the distinct output, so they stay
+    // alive until after oidnSyncDevice + oidnReleaseBuffer on drop/resize.
+    mtl_buffers: [Option<SharedMetalBuffer>; 4],
+    oidn_buffers: [Buffer; 4],
+    output: Option<wgpu::Buffer>,
+    bound_ptrs: [*mut c_void; 3],
     bound_size: (u32, u32),
     bound_quality: i32,
     horizontal: wgpu::ComputePipeline,
@@ -95,12 +133,8 @@ pub(super) struct ZeroCopyOidn {
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
     pack_groups: [Option<wgpu::BindGroup>; OIDN_FRAME_RING],
-    stage: Option<wgpu::ComputePipeline>,
-    stage_layout: Option<wgpu::BindGroupLayout>,
-    stage_groups: Option<[wgpu::BindGroup; 3]>,
     frame_images: [Option<wgpu::Texture>; OIDN_FRAME_RING],
     frame_slot: usize,
-    frame_size: (u32, u32),
 }
 
 // SAFETY: Exclusive access through &mut Renderer.
@@ -115,16 +149,13 @@ impl Drop for ZeroCopyOidn {
             if !self.filter.is_null() {
                 oidnReleaseFilter(self.filter);
             }
-            for &b in &self.oidn_buffers {
+            for b in &mut self.oidn_buffers {
                 if !b.is_null() {
-                    oidnReleaseBuffer(b);
+                    oidnReleaseBuffer(*b);
+                    *b = std::ptr::null_mut();
                 }
             }
-            for &m in &self.mtl_buffers {
-                if !m.is_null() {
-                    studio_oidn_metal_free_buffer(m);
-                }
-            }
+            self.mtl_buffers = std::array::from_fn(|_| None);
             if !self.device.is_null() {
                 oidnReleaseDevice(self.device);
             }
@@ -178,16 +209,7 @@ impl ZeroCopyOidn {
             label: Some("oidn zero-copy pack layout"),
             entries: &[
                 uniform(0),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                storage(1, true),
                 storage(2, true),
                 storage(3, false),
                 wgpu::BindGroupLayoutEntry {
@@ -237,9 +259,10 @@ impl ZeroCopyOidn {
         Ok(Self {
             device,
             filter,
-            mtl_buffers: [std::ptr::null_mut(); 3],
-            oidn_buffers: [std::ptr::null_mut(); 3],
-            staging_tex: None,
+            mtl_buffers: std::array::from_fn(|_| None),
+            oidn_buffers: [std::ptr::null_mut(); 4],
+            output: None,
+            bound_ptrs: [std::ptr::null_mut(); 3],
             bound_size: (0, 0),
             bound_quality: -1,
             horizontal,
@@ -247,12 +270,8 @@ impl ZeroCopyOidn {
             pack_layout,
             pack_params,
             pack_groups: std::array::from_fn(|_| None),
-            stage: None,
-            stage_layout: None,
-            stage_groups: None,
             frame_images: std::array::from_fn(|_| None),
             frame_slot: OIDN_FRAME_RING - 1,
-            frame_size: (r.width, r.height),
         })
     }
 
@@ -275,92 +294,80 @@ impl ZeroCopyOidn {
         })
     }
 
-    fn make_rgba32f_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage,
-            view_formats: &[],
-        })
+    pub(super) fn unbind_shared_buffers(&mut self) {
+        let has_any = self.oidn_buffers.iter().any(|b| !b.is_null())
+            || self.mtl_buffers.iter().any(Option::is_some);
+        if has_any && !self.device.is_null() {
+            unsafe {
+                oidnSyncDevice(self.device);
+                for name in [c"color", c"albedo", c"normal", c"output"] {
+                    oidnUnsetFilterImage(self.filter, name.as_ptr());
+                }
+            }
+        }
+        for b in &mut self.oidn_buffers {
+            if !b.is_null() {
+                unsafe { oidnReleaseBuffer(*b) };
+                *b = std::ptr::null_mut();
+            }
+        }
+        self.mtl_buffers = std::array::from_fn(|_| None);
+        self.bound_ptrs = [std::ptr::null_mut(); 3];
+        self.output = None;
+        self.bound_size = (0, 0);
+        self.release_transient();
+    }
+
+    pub(super) fn invalidate_pack_groups(&mut self) {
+        self.pack_groups = std::array::from_fn(|_| None);
     }
 
     fn ensure_bound(
         &mut self,
-        device: &wgpu::Device,
         w: u32,
         h: u32,
         quality: i32,
-        emission: &wgpu::Buffer,
-        packed: &wgpu::Buffer,
-        scratch: &wgpu::Buffer,
-    ) -> Result<bool, String> {
-        let size_changed = self.bound_size != (w, h);
-        if self.frame_size != (w, h) {
-            self.frame_images = std::array::from_fn(|_| None);
-            self.frame_size = (w, h);
-            self.pack_groups = std::array::from_fn(|_| None);
-        }
-        if size_changed || self.staging_tex.is_none() {
-            if size_changed {
-                unsafe { oidnSyncDevice(self.device) };
-                let bytes = (w as usize) * (h as usize) * 16;
-                let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
-                    .ok_or("Zero-copy OIDN requires Metal device")?;
-                let raw_dev: *mut c_void = (&**hal.raw_device() as *const _ as *mut c_void).cast();
-                for i in 0..3 {
-                    if !self.oidn_buffers[i].is_null() {
-                        unsafe { oidnReleaseBuffer(self.oidn_buffers[i]) };
-                        self.oidn_buffers[i] = std::ptr::null_mut();
-                    }
-                    if !self.mtl_buffers[i].is_null() {
-                        unsafe { studio_oidn_metal_free_buffer(self.mtl_buffers[i]) };
-                        self.mtl_buffers[i] = std::ptr::null_mut();
-                    }
-                    let mtl = unsafe { studio_oidn_metal_alloc_buffer(raw_dev, bytes) };
-                    if mtl.is_null() {
-                        return Err("Failed to allocate Metal buffer for OIDN".into());
-                    }
-                    let obuf = unsafe { oidnNewSharedBufferFromMetal(self.device, mtl) };
-                    if obuf.is_null() {
-                        unsafe { studio_oidn_metal_free_buffer(mtl) };
-                        Self::check_device(self.device)?;
-                        return Err("oidnNewSharedBufferFromMetal returned null".into());
-                    }
-                    self.mtl_buffers[i] = mtl;
-                    self.oidn_buffers[i] = obuf;
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &[Option<SharedMetalBuffer>; 3],
+    ) -> Result<(), String> {
+        let bufs = [
+            shared[0].as_ref().ok_or("Missing shared Metal accum buffer")?,
+            shared[1].as_ref().ok_or("Missing shared Metal bgsum buffer")?,
+            shared[2].as_ref().ok_or("Missing shared Metal gbuf buffer")?,
+        ];
+        let ptrs = [bufs[0].as_raw(), bufs[1].as_raw(), bufs[2].as_raw()];
+        let bufs_changed = self.bound_size != (w, h) || self.bound_ptrs != ptrs;
+        if bufs_changed {
+            self.unbind_shared_buffers();
+            // Keep the path tracer's unfiltered accumulation available for
+            // diagnostics and progressive rendering after this frame.
+            let (output, handle) = create_shared_buffer(
+                device, queue, "OIDN result", u64::from(w) * u64::from(h) * 16,
+                wgpu::BufferUsages::STORAGE,
+            );
+            let handle = handle.ok_or("Missing shared Metal output buffer")?;
+            self.output = Some(output);
+            for (i, buf) in bufs.into_iter().chain([&handle]).enumerate() {
+                let obuf = unsafe { oidnNewSharedBufferFromMetal(self.device, buf.as_raw()) };
+                if obuf.is_null() {
+                    self.unbind_shared_buffers();
+                    Self::check_device(self.device)?;
+                    return Err("oidnNewSharedBufferFromMetal returned null".into());
                 }
-                drop(hal);
+                self.mtl_buffers[i] = Some(buf.clone());
+                self.oidn_buffers[i] = obuf;
             }
-            self.staging_tex = Some(Self::make_rgba32f_tex(
-                device,
-                "oidn staging",
-                w,
-                h,
-                wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::STORAGE_BINDING,
-            ));
-            self.pack_groups = std::array::from_fn(|_| None);
-            self.stage_groups = None;
+            self.bound_ptrs = ptrs;
         }
-        if size_changed || self.bound_quality != quality {
+        if bufs_changed || self.bound_quality != quality {
             let stride = 16usize;
             let row = (w as usize) * stride;
-            // In-place OIDN filtering: output shares buffer 0 with color.
             let bindings = [
                 ("color", self.oidn_buffers[0]),
                 ("albedo", self.oidn_buffers[1]),
                 ("normal", self.oidn_buffers[2]),
-                ("output", self.oidn_buffers[0]),
+                ("output", self.oidn_buffers[3]),
             ];
             for (name, buf) in bindings {
                 unsafe {
@@ -383,26 +390,26 @@ impl ZeroCopyOidn {
                 oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
                 oidnCommitFilter(self.filter);
             }
-            Self::check_device(self.device)?;
+            if let Err(error) = Self::check_device(self.device) {
+                // A failed quality switch leaves the filter uncommitted even
+                // if the next request asks for the previous quality again.
+                self.unbind_shared_buffers();
+                return Err(error);
+            }
             self.bound_size = (w, h);
             self.bound_quality = quality;
         }
-        let _ = (emission, packed, scratch);
-        Ok(size_changed)
+        Ok(())
     }
 
     pub(super) fn release_transient(&mut self) {
-        if self.staging_tex.is_none()
-            && self.frame_images.iter().all(Option::is_none)
+        if self.frame_images.iter().all(Option::is_none)
             && self.pack_groups.iter().all(Option::is_none)
-            && self.stage_groups.is_none()
         {
             return;
         }
-        self.staging_tex = None;
         self.frame_images = std::array::from_fn(|_| None);
         self.pack_groups = std::array::from_fn(|_| None);
-        self.stage_groups = None;
     }
 
     fn ensure_pack_slot(
@@ -415,12 +422,11 @@ impl ZeroCopyOidn {
         packed: &wgpu::Buffer,
         scratch: &wgpu::Buffer,
     ) {
-        if self.frame_images[slot].is_none() {
+        if self.frame_images[slot].as_ref().is_none_or(|t| t.width() < w || t.height() < h) {
             self.frame_images[slot] = Some(Self::make_frame_image(device, w, h));
             self.pack_groups[slot] = None;
         }
         if self.pack_groups[slot].is_none() {
-            let out_view = self.staging_tex.as_ref().unwrap().create_view(&Default::default());
             let frame_view = self.frame_images[slot]
                 .as_ref()
                 .unwrap()
@@ -435,7 +441,7 @@ impl ZeroCopyOidn {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&out_view),
+                        resource: self.output.as_ref().unwrap().as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -457,82 +463,14 @@ impl ZeroCopyOidn {
             }));
         }
     }
-
-    fn ensure_stage(
-        &mut self,
-        device: &wgpu::Device,
-        accum: &wgpu::Buffer,
-        bgsum: &wgpu::Buffer,
-        gbuf: &wgpu::Buffer,
-    ) {
-        if self.stage.is_none() {
-            let rw_tex = |binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            };
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("oidn stage layout"),
-                entries: &[storage(0, true), rw_tex(1)],
-            });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("oidn stage"),
-                source: wgpu::ShaderSource::Wgsl(
-                    r#"
-@group(0) @binding(0) var<storage, read> src: array<vec4f>;
-@group(0) @binding(1) var dst: texture_storage_2d<rgba32float, write>;
-@compute @workgroup_size(8, 8)
-fn stage_one(@builtin(global_invocation_id) g: vec3u) {
-  let d = textureDimensions(dst);
-  if (g.x >= d.x || g.y >= d.y) { return; }
-  textureStore(dst, vec2i(g.xy), src[g.y * d.x + g.x]);
-}
-"#
-                    .into(),
-                ),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("oidn stage pl"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("oidn stage"),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some("stage_one"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            self.stage_layout = Some(layout);
-            self.stage = Some(pipe);
-        }
-        if self.stage_groups.is_none() {
-            let view = self.staging_tex.as_ref().unwrap().create_view(&Default::default());
-            let layout = self.stage_layout.as_ref().unwrap();
-            let bufs = [accum, bgsum, gbuf];
-            self.stage_groups = Some(std::array::from_fn(|i| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("oidn stage group"),
-                    layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: bufs[i].as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                    ],
-                })
-            }));
-        }
-    }
 }
 
 impl Renderer {
     /// Returns true if native zero-copy Metal GPU OIDN is available on this Mac.
     pub fn has_zero_copy_oidn(&mut self) -> bool {
+        if self.oidn_mtl.iter().any(Option::is_none) {
+            return false;
+        }
         if self.oidn_zc.is_some() {
             return true;
         }
@@ -600,7 +538,7 @@ impl Renderer {
         self.instant_neural = prev_instant;
         self.instant_cycles = prev_cycles;
 
-        // 2. Bind and GPU-blit accum/bgsum/gbuf -> Metal OIDN private buffers.
+        // 2. Bind shared accum/bgsum/gbuf MTLBuffers directly (zero copies/blits).
         let oidn_start = Instant::now();
         // Spend the saved shadow traversal time on the higher-quality
         // denoiser for simple opaque scenes with the native RT pipeline.
@@ -614,32 +552,16 @@ impl Renderer {
         };
         let (w, h) = (self.width, self.height);
         if !texture_only {
-            let packed_resized = self.ensure_packed_buffer();
+            self.ensure_packed_buffer();
             self.ensure_readback_buffer();
-            if packed_resized {
-                self.oidn_zc.as_mut().unwrap().pack_groups = std::array::from_fn(|_| None);
-            }
         }
         let directional_film = opaque_native
             && !use_guides
             && self.pixel_filter == crate::film::PixelFilter::default();
-        let _size_changed = {
-            let zc = self.oidn_zc.as_mut().unwrap();
-            zc.ensure_bound(&self.device, w, h, q_int, &self.ebuf, &self.packed, &self.bgsum)?
-        };
+        self.oidn_zc.as_mut().unwrap().ensure_bound(
+            w, h, q_int, &self.device, &self.queue, &self.oidn_mtl,
+        )?;
 
-        // wgpu copy_buffer_to_texture requires bytes_per_row % 256 == 0 (w % 16 == 0).
-        // Reuse a single RGBA32F staging texture across color, albedo, normal,
-        // and denoised output so 1080p OIDN avoids allocating 100 MB of extra
-        // staging textures.
-        let bpr = w * 16;
-        let aligned = bpr % 256 == 0;
-        if !aligned {
-            self.oidn_zc
-                .as_mut()
-                .unwrap()
-                .ensure_stage(&self.device, &self.accum, &self.bgsum, &self.gbuf);
-        }
         let t_guides = Instant::now();
         if use_guides {
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -648,59 +570,17 @@ impl Renderer {
             self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
             self.queue.submit([enc.finish()]);
         }
-        let queue_hal = unsafe { self.queue.as_hal::<wgpu::hal::api::Metal>() }
-            .ok_or("Zero-copy OIDN requires Metal queue")?;
-        let raw_queue: *mut c_void = (queue_hal.as_raw() as *const _ as *mut c_void).cast();
-        let zc = self.oidn_zc.as_ref().unwrap();
-        let staging_tex = zc.staging_tex.as_ref().unwrap();
-        let raw_stage = raw_texture(staging_tex)?;
-        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let layout = wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bpr),
-            rows_per_image: Some(h),
-        };
-        let src_bufs = [&self.accum, &self.bgsum, &self.gbuf];
-        for (i, buf) in src_bufs.iter().enumerate() {
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            if aligned {
-                enc.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo { buffer: buf, layout },
-                    wgpu::TexelCopyTextureInfo { texture: staging_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    extent,
-                );
-            } else {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(zc.stage.as_ref().unwrap());
-                pass.set_bind_group(0, &zc.stage_groups.as_ref().unwrap()[i], &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-            }
-            self.queue.submit([enc.finish()]);
-            let ok = unsafe {
-                studio_oidn_metal_blit_in_one(raw_queue, raw_stage, zc.mtl_buffers[i], w, h)
-            };
-            if !ok {
-                drop(queue_hal);
-                return Err("OIDN Metal blit_in failed".into());
-            }
-        }
         if ic_timings { self.wait(); }
         let guides_gpu_ms = t_guides.elapsed().as_secs_f64() * 1000.0;
         let t_oidn = Instant::now();
 
-        // 3. Execute Intel OIDN in-place directly on wgpu's Metal command queue (zero CPU stall).
+        // 3. Execute Intel OIDN directly on wgpu's Metal command queue.
+        let zc = self.oidn_zc.as_ref().unwrap();
         unsafe { oidnExecuteFilterAsync(zc.filter) };
         ZeroCopyOidn::check_device(zc.device)?;
 
-        let ok_out = unsafe {
-            studio_oidn_metal_blit_out(raw_queue, zc.mtl_buffers[0], raw_stage, w, h)
-        };
         if ic_timings { unsafe { oidnSyncDevice(zc.device) }; }
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
-        drop(queue_hal);
-        if !ok_out {
-            return Err("OIDN Metal blit_out failed".into());
-        }
         let t_pack = Instant::now();
 
         // 4. GPU tone-map + pack into rgba8unorm texture & packed buffer.
@@ -731,9 +611,15 @@ impl Renderer {
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
-            zc_mut.frame_slot = (zc_mut.frame_slot + 1) % OIDN_FRAME_RING;
-            let s = zc_mut.frame_slot;
-            zc_mut.ensure_pack_slot(&self.device, s, w, h, &self.ebuf, &self.packed, &self.bgsum);
+            // CPU readback only needs an unused texture binding. A 1×1
+            // placeholder keeps the full-sized ring lazy until GPU output.
+            let (s, tw, th) = if texture_only {
+                zc_mut.frame_slot = (zc_mut.frame_slot + 1) % OIDN_FRAME_RING;
+                (zc_mut.frame_slot, w, h)
+            } else {
+                (0, 1, 1)
+            };
+            zc_mut.ensure_pack_slot(&self.device, s, tw, th, &self.ebuf, &self.packed, &self.bgsum);
             s
         };
         let zc = self.oidn_zc.as_ref().unwrap();
@@ -838,4 +724,146 @@ fn native_guides_match_mapped_normals_and_instance_tint() {
             "guide {actual:?} vs {expected:?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reflected_instances_preserve_normal_map_axes() {
+    use crate::{
+        math::{Vec3, v3},
+        mesh::Mesh,
+        scatter::Instance,
+        scene::{self, Camera, GpuTextureMap, Material, Object},
+    };
+    let mut r = Renderer::new(32, 32).expect("GPU");
+    if !r.has_hardware_rt() {
+        return;
+    }
+    r.hardware_rt = true;
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.camera = Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 48., 4.);
+    scene.shadow_catcher = false;
+    scene.lights.clear();
+    scene.materials = vec![Material::dielectric(Vec3::splat(0.8), 0.8)];
+    scene.objects = vec![Object {
+        material: 0,
+        mesh: Mesh {
+            positions: vec![v3(-50., -50., 0.), v3(50., -50., 0.), v3(0., 50., 0.)],
+            normals: vec![v3(0., 0., 1.); 3],
+            uvs: vec![[0., 0.], [1., 0.], [0.5, 1.]],
+            indices: vec![[0, 1, 2]],
+            ..Default::default()
+        },
+    }];
+    scene.instances = vec![Instance::default()];
+    let center = (16 * 32 + 16) * 4;
+    r.set_maps(&[255, 255, 255, 255], 1, 1, 1);
+    for (imported, uv_y) in [(false, 1.), (true, 1.), (true, -1.)] {
+        for (x, y) in [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)] {
+            // Native transforms can include reflections, even though the
+            // scatter tool only generates positive scale factors.
+            let mut p = scene.prepare();
+            let offset = 4 * p.lights.len();
+            for row in [0, 3, 6] {
+                p.sdata[offset + row][0] = x;
+                p.sdata[offset + row + 1][1] = y;
+            }
+            let m = &mut p.instancing.as_mut().unwrap().placements[0].transform;
+            m[0] = x;
+            m[5] = y;
+            let mat = &mut p.materials[0];
+            mat.maps2[3] = 1.;
+            if imported {
+                mat.imported[5] = [1., 0., 0., 1.];
+                mat.physical_maps[4] = GpuTextureMap {
+                    info: [0.; 4],
+                    u: [1., 0., 0., 0.],
+                    v: [0., uv_y, 0., 0.],
+                };
+            } else {
+                mat.maps[3] = 0.;
+            }
+            r.set_scene(&scene, &p);
+            r.trace(1, 1, true, 64);
+            let normal = r.read_f32(&r.gbuf, 32 * 32 * 16);
+            let n = &normal[center..center + 2];
+            assert!(
+                (n[0] - x / 3.).abs() < 0.005 && (n[1] - uv_y * y / 3.).abs() < 0.005,
+                "trace {x} {y} imported={imported}: {n:?}"
+            );
+            if !imported {
+                assert!(r.use_native_guides());
+                let mut enc = r.device.create_command_encoder(&Default::default());
+                r.encode_guides_native(&mut enc, 64);
+                r.queue.submit([enc.finish()]);
+                let guide = r.read_f32(&r.gbuf, 32 * 32 * 16);
+                let n = &guide[center..center + 3];
+                assert!(
+                    n.iter()
+                        .zip([x, y, 1.])
+                        .all(|(a, b)| (a - b / 3f32.sqrt()).abs() < 0.005),
+                    "guide {x} {y}: {n:?}"
+                );
+            }
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn native_planes_survive_resize_and_texture_output_without_changing_raw_samples() {
+    use crate::{oidn::Quality, scene};
+    let (w, h) = (130, 74);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let scene = scene::preset("hero", "blue", 0.).unwrap();
+    r.set_scene(&scene, &scene.prepare());
+    r.resampled_gi = false;
+    r.resampled_lighting = false;
+    r.caustics_enabled = false;
+    let render = |r: &mut Renderer| r.render_instant_cycles(1, 4, Quality::High).unwrap().0;
+    r.instant_cycles = true;
+    r.trace(1, 4, true, 64);
+    r.instant_cycles = false;
+    let raw = r.read_f32(&r.accum, u64::from(w * h) * 16);
+    // A texture uses the initial tiny packed buffer. An intervening
+    // conventional resolve grows it outside of the native path.
+    let _texture = r.render_instant_cycles_texture(1, 4, Quality::High, false).unwrap();
+    r.trace(1, 4, true, 64);
+    let _ = r.finish(0);
+    let mixed = render(&mut r);
+    r.resize(128, 72).unwrap();
+    r.resize(w, h).unwrap();
+    let original = render(&mut r);
+    assert!(mixed == original, "stale packed buffer after conventional resolve");
+    assert!(original.chunks_exact(4).any(|p| p[0] > 0 && p[0] != p[2]));
+    assert!(
+        raw == r.read_f32(&r.accum, u64::from(w * h) * 16),
+        "OIDN changed raw samples"
+    );
+    let zc = r.oidn_zc.as_ref().unwrap();
+    assert!(zc.frame_images.iter().flatten().all(|t| t.width() == 1));
+    for i in 0..5 {
+        let (tex, _) = r
+            .render_instant_cycles_texture(1, 4, Quality::High, i % 2 == 1)
+            .unwrap();
+        assert_eq!((tex.width(), tex.height()), (w, h));
+        // Exercise both pack paths while frames remain queued, wrapping the ring.
+        if i == 1 {
+            assert!(render(&mut r) == original);
+        }
+    }
+    // Revisit the old size without rendering at the intermediate size.
+    // Cached groups must not keep pointing at the old planes.
+    r.resize(160, 90).unwrap();
+    r.resize(w, h).unwrap();
+    assert!(
+        render(&mut r) == original,
+        "stale bindings after A→B→A resize"
+    );
+    r.resize(128, 72).unwrap();
+    assert_eq!(render(&mut r).len(), 128 * 72 * 4);
+    r.resize(w, h).unwrap();
+    assert!(render(&mut r) == original, "resize changed the image");
 }

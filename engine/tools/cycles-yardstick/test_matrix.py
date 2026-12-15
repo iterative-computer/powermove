@@ -7,6 +7,60 @@ from matrix import BASES, cases, metrics
 
 
 class MatrixTests(unittest.TestCase):
+    def test_local_shadow_change_below_highlight_threshold(self):
+        reference = np.full((72, 80, 3), .25)
+        frame = reference.copy()
+        frame[19:51, 33:65] -= .125
+        first = metrics(frame, reference)
+        self.assertIsNone(first['luma_delta_patch'])
+        self.assertEqual(first['luma_patch']['xywh'], [33, 19, 32, 32])
+        self.assertAlmostEqual(first['luma_patch']['mae'], .125)
+        old_error = reference - frame
+        changed = metrics(frame, reference, old_error, reference)
+        self.assertEqual(changed['highlight_delta_patch']['mae'], 0.)
+        self.assertEqual(changed['luma_delta_patch']['xywh'], [33, 19, 32, 32])
+        self.assertAlmostEqual(changed['luma_delta_patch']['mae'], .25)
+        same = metrics(frame, reference, frame - reference)
+        self.assertEqual(same['luma_delta_patch'], {'mae': 0., 'xywh': None})
+
+    def test_shifted_lights_cannot_cancel_each_other(self):
+        reference = np.full((8, 12, 3), .2)
+        reference[:, 1] = .9
+        shifted = np.roll(reference, 1, axis=1)
+        score = metrics(shifted, reference)
+        self.assertAlmostEqual(score['highlight_loss'], .3 / 12)
+        self.assertAlmostEqual(score['highlight_excess'], .3 / 12)
+        self.assertIsNone(score['highlight_delta_mae'])
+        self.assertEqual(metrics(reference, reference)['highlight_loss'], 0.)
+
+    def test_fading_and_lingering_highlights(self):
+        dark = np.full((8, 12, 3), .1)
+        old = dark.copy()
+        old[:, 5] = 1.
+        # Light persisted for one extra frame. The following frame clears it.
+        self.assertAlmostEqual(metrics(old, dark, old-old, old)['highlight_delta_mae'], .4 / 12)
+        self.assertAlmostEqual(metrics(dark, dark, old-dark, dark)['highlight_delta_mae'], .4 / 12)
+        self.assertEqual(metrics(old, dark, old-dark, dark)['highlight_delta_mae'], 0.)
+        self.assertEqual(metrics(dark+.2, dark)['highlight_excess'], 0.)
+
+    def test_highlight_change_localizes_an_error_across_tile_boundaries(self):
+        ref = np.zeros((68, 77, 3))
+        frame = ref.copy()
+        frame[15:47, 19:51] = 1.
+        self.assertIsNone(metrics(frame, ref)['highlight_delta_patch'])
+        change = metrics(frame, ref, ref, ref)['highlight_delta_patch']
+        self.assertEqual(change['xywh'], [19, 15, 32, 32])
+        self.assertAlmostEqual(change['mae'], .4)
+        # An error that persists unchanged has no temporal residual.
+        static = metrics(frame, ref, frame, ref)['highlight_delta_patch']
+        self.assertEqual(static, {'xywh': None, 'mae': 0.})
+
+    def test_patch_at_last_pixel_in_a_short_frame(self):
+        from matrix import worst_patch
+        delta = np.zeros((11, 51))
+        delta[-1, -1] = -.25
+        self.assertEqual(worst_patch(delta), {'xywh': [19, 0, 32, 11], 'mae': .25 / (11 * 32)})
+
     def test_adaptive_detail_keeps_polarity_orientation_and_center_samples(self):
         from matrix import adaptive_detail
         for horizontal in (False, True):
@@ -59,6 +113,118 @@ class MatrixTests(unittest.TestCase):
         self.assertAlmostEqual(scores['cycles_variance_255'], 2.)
         self.assertAlmostEqual(scores['residual_mse_255'], -1.)
         self.assertAlmostEqual(compare_seeds(mid + 3/255, a, b)['residual_mse_255'], 8.)
+
+    def test_paired_motion_keeps_signed_changes_and_cancels_static_bias(self):
+        from repeatability import motion_scores
+        flat = np.full((3, 6, 3), 0.5)
+        start = (flat + .1, flat, flat)
+        self.assertEqual(motion_scores(start, start)['residual_mse_255'], 0.)
+        a, b = flat.copy(), flat.copy()
+        a[:, 2] -= 5/255
+        b[:, 2] -= 7/255
+        end = (flat + .1, a, b)
+        scores = motion_scores(start, end, (2, 0, 1, 3))
+        self.assertAlmostEqual(scores['mean_bias_255'], 1.)
+        self.assertAlmostEqual(scores['region']['residual_mse_255'], 35.)
+        self.assertAlmostEqual(scores['region']['cycles_variance_255'], 2.)
+        self.assertAlmostEqual(motion_scores(end, start)['mean_bias_255'], -1.)
+        with self.assertRaisesRegex(ValueError, 'dimensions'):
+            motion_scores(start, (flat[:1], a, b))
+
+    def test_rgb_change_response_is_signed_and_local_to_the_crop(self):
+        from repeatability import motion_scores
+        flat = np.full((4, 5, 3), .5)
+        delta = np.zeros_like(flat)
+        delta[:, 1] = [.25, 0., -.25]
+        # Exact movement elsewhere must not hide an attenuated color change.
+        delta[:, 3] = .25
+        for scale in (-1., 0., .25, 1., 1.5):
+            candidate = flat + delta
+            candidate[:, 1] = flat[:, 1] + scale*delta[:, 1]
+            scores = motion_scores((flat, flat, flat), (candidate, flat+delta, flat+delta),
+                                   (1, 0, 1, 4))
+            crop = scores['region']
+            self.assertAlmostEqual(crop['change_response'], scale)
+            self.assertAlmostEqual(crop['change_power_255'], 2*(255*.25)**2/3)
+            self.assertAlmostEqual(crop['aligned_change_255'], scale*crop['change_power_255'])
+            self.assertAlmostEqual(scores['change_response'], (2*scale+3)/5)
+
+    def test_change_response_omitted_on_static_and_noise_dominated_frames(self):
+        from repeatability import motion_scores
+        flat = np.full((4, 5, 3), .5)
+        for a, b in [(0., 0.), (.1, -.1), (.01, .1)]:
+            scores = motion_scores((flat, flat, flat), (flat+.1, flat+a, flat+b))
+            self.assertIsNone(scores['change_response'])
+            self.assertAlmostEqual(scores['change_power_255'], a*b*255**2)
+
+    def test_motion_summary_pools_energy_and_separates_unrelated_changes(self):
+        from repeatability import motion_error, pooled_motion
+        # Reference moves by 3 then 4 levels. Changes orthogonal to (3, 4)
+        # contribute to residual error even at a perfect fitted response.
+        def change(observed, expected):
+            c, r = (np.full((2, 2, 3), v/255.) for v in (observed, expected))
+            return motion_error(c, r, r)
+
+        for gain in (0., .5, 1., -1.):
+            scores = pooled_motion([change(3*gain-4, 3), change(4*gain+3, 4)])
+            self.assertAlmostEqual(scores['change_response'], gain)
+            self.assertAlmostEqual(scores['response_mse_255'], 12.5*(gain-1)**2)
+            self.assertAlmostEqual(scores['remaining_mse_255'], 12.5)
+        static = pooled_motion([change(2., 0.)])
+        self.assertAlmostEqual(static['residual_mse_255'], 4.)
+        for k in ('change_response', 'response_mse_255', 'remaining_mse_255'):
+            self.assertIsNone(static[k])
+
+    def test_motion_summary_measures_crops_and_keeps_noisy_transitions(self):
+        from repeatability import motion_scores, pooled_motion
+        flat = np.full((2, 2, 3), .5)
+        def change(c, a, b):
+            frames = [flat.copy() for _ in range(3)]
+            for img, value in zip(frames, (c, a, b)):
+                img[0, 0] += value / 255.
+            return motion_scores((flat,)*3, frames, (0, 0, 1, 1))
+        noisy = change(5, 0, 2)
+        self.assertIsNone(noisy['change_response'])
+        scores = pooled_motion([noisy, change(4, 4, 4)])
+        self.assertEqual(scores['region']['xywh'], [0, 0, 1, 1])
+        self.assertAlmostEqual(scores['region']['change_response'], 21/16)
+        self.assertAlmostEqual(scores['region']['residual_mse_255'], 7.5)
+        self.assertAlmostEqual(scores['residual_mse_255'], 7.5/4)
+
+    def test_paired_motion_keeps_overlapping_runs_separate_and_skips_gaps(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from PIL import Image
+        from repeatability import evaluate, motion_summary
+        meta = dict(samples=128, device=['CPU'], blender='5.2', denoised=False,
+                    channel_renders=1, filter_glossy=0, reflective_caustics=True,
+                    refractive_caustics=True, mnee_configured=False)
+        with TemporaryDirectory() as tmp, patch('repeatability.verify_reference'), \
+                patch('repeatability.reference', return_value=np.full((16, 16, 3), .5)):
+            roots = [Path(tmp)/name for name in ('candidate', 'a', 'b')]
+            for root, seed in zip(roots, (0, 17, 823)):
+                for start, poses in [(0, [0, 1, 3]), (1, [1, 2])]:
+                    for index, pose in enumerate(poses):
+                        folder = root/str(start)/f'{index:03}'
+                        folder.mkdir(parents=True)
+                        manifest = dict(scene='hero', variant=0, orbit_frame=pose, size=[16, 16])
+                        (folder/'manifest.json').write_text(json.dumps(manifest))
+                        if seed:
+                            (folder/'cycles-meta.json').write_text(json.dumps(dict(meta, seed=seed)))
+                        else:
+                            Image.new('RGB', (16, 16), (128, 128, 128)).save(folder/'candidate.png')
+            rows = list(evaluate(*roots, motion=True))
+            self.assertEqual([(r['start'], r['pose']) for r in rows if r['motion'] is not None],
+                             [(0, 1), (1, 2)])
+            runs = list(motion_summary(rows))
+            self.assertEqual([(r['start'], r['first_pose'], r['last_pose'], r['transitions'])
+                              for r in runs], [(0, 0, 1, 1), (0, 3, 3, 0), (1, 1, 2, 1)])
+            self.assertIsNone(runs[1]['motion'])
+            (roots[2]/'1/001/cycles-meta.json').write_text(json.dumps(dict(meta, seed=42)))
+            with self.assertRaisesRegex(ValueError, 'seed changed'):
+                list(evaluate(*roots, motion=True))
 
     def test_paired_contrast_separates_missing_lines_from_reference_noise(self):
         from repeatability import paired_error
@@ -314,3 +480,28 @@ class MatrixTests(unittest.TestCase):
                 (new/name).write_bytes(b'abc')
             with self.assertRaises(ValueError):
                 verify_reference(old, new, dict(manifest, sun=True), new/'render_cycles.py')
+
+            # Different PNG encoders can represent the very same display map.
+            from PIL import Image, PngImagePlugin
+            def save(folder, level, alpha=255, intent=0, extra=False):
+                image = Image.new('RGBA', (32, 32), (17, 32, 49, alpha))
+                metadata = PngImagePlugin.PngInfo()
+                metadata.add(b'sRGB', bytes([intent]))
+                if extra:
+                    metadata.add_text('description', 'new metadata')
+                image.save(folder/'screen.png', compress_level=level, pnginfo=metadata)
+
+            save(old, 0)
+            save(new, 9)
+            self.assertNotEqual((old/'screen.png').read_bytes(), (new/'screen.png').read_bytes())
+            verify_reference(old, new, manifest, new/'render_cycles.py')
+            for change in (dict(alpha=254), dict(intent=1), dict(extra=True)):
+                save(new, 9, **change)
+                with self.assertRaisesRegex(ValueError, 'screen.png'):
+                    verify_reference(old, new, manifest, new/'render_cycles.py')
+            save(new, 9)
+            broken = bytearray((new/'screen.png').read_bytes())
+            broken[-13] ^= 1  # IDAT CRC, leaving the compressed pixels intact.
+            (new/'screen.png').write_bytes(broken)
+            with self.assertRaisesRegex(ValueError, 'screen.png'):
+                verify_reference(old, new, manifest, new/'render_cycles.py')

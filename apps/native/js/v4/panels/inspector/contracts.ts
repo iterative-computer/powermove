@@ -254,6 +254,7 @@ export type Alignment =
   | "vcenter"
   | "bottom";
 export type RowAction =
+  | "pick-focus"
   | "save-preset"
   | "add-key"
   | "remove-animation"

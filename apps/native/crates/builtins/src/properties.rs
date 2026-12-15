@@ -82,6 +82,23 @@ const PART_TRANSFORMS: &[(&str, &str, &[&str], &str, f64)] = &[
     ("rotation", "Rotation", &["rx", "ry", "rz"], "°", 1.),
     ("scale", "Scale", &["scale"], "%", 1.),
 ];
+// Part offsets are normalized to the imported model. A landscape layer can
+// magnify a single scrub step enough to send a small prop out of the viewer.
+fn part_position_step(step: f64, scale_percent: f64) -> (f64, u32) {
+    let magnification = (scale_percent.abs() / 100.).clamp(1., 10000.);
+    (step / magnification, 2 + magnification.log10().ceil() as u32)
+}
+
+#[test]
+fn part_scrub_compensates_for_large_and_mirrored_models() {
+    assert_eq!(part_position_step(0.01, 100.), (0.01, 2));
+    assert_eq!(part_position_step(0.01, 0.), (0.01, 2));
+    for scale in [3400., -3400.] {
+        let (step, precision) = part_position_step(0.01, scale);
+        assert!((step * 34. - 0.01).abs() < 1e-12);
+        assert_eq!(precision, 4);
+    }
+}
 const PART_MATERIAL_FIELDS: &[(&str, &str, Option<(f64, f64, f64)>, &str)] = &[
     ("color", "Color", None, ""),
     ("metallic", "Metalness", Some((0., 1., 0.01)), ""),
@@ -1779,9 +1796,17 @@ impl Properties {
                     .and_then(|s| s.value.as_f64())
                     .or_else(|| channel["v"].as_f64())
                     .unwrap_or_else(|| defaults[field]["v"].as_f64().unwrap_or(0.));
+                let (step, precision) = if group == "position" {
+                    let scale = Binding::Property(PropertyId::new(layer, format!("scale.{field}")));
+                    let percent = model.binding_state(&scale, time).ok()
+                        .and_then(|state| state.value.as_f64()).unwrap_or(100.);
+                    part_position_step(step, percent)
+                } else {
+                    (step, 2)
+                };
                 let mut axis = json!({
                     "binding":self.control_lease(&id), "value":value, "unit":unit,
-                    "step":step, "precision":2,
+                    "step":step, "precision":precision,
                 });
                 if fields.len() > 1 {
                     axis["axis"] = json!(["X", "Y", "Z"][index]);
@@ -2615,7 +2640,14 @@ impl Properties {
                 }
                 ("number", Value::Number(_)) => {
                     let fine = field.max.is_some_and(|max| max <= 2.);
-                    let step = if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
+                    let step = if field.id == "camera.focusDistance" {
+                        // Keep nearby subjects adjustable with the same gesture as a wide shot.
+                        match value.as_f64().unwrap_or_default() {
+                            d if d > 0. && d < 1. => 0.001,
+                            d if d > 0. && d < 10. => 0.01,
+                            _ => 0.1,
+                        }
+                    } else if field.id == "camera.fStop" {
                         0.1
                     } else if field.id == "camera.irisAspect" {
                         0.05
@@ -2632,7 +2664,7 @@ impl Properties {
                     } else {
                         0
                     };
-                    let floor = if field.min.is_some_and(|m| m > 0. && m < 0.01) {
+                    let floor = if step < 0.01 || field.min.is_some_and(|m| m > 0. && m < 0.01) {
                         3
                     } else {
                         2
@@ -4578,6 +4610,19 @@ impl Properties {
                     .map(|(surf, prop)| format!("ms.{surf}.{prop}"))
             });
         let handle = self.handles.get(path).ok_or("Unknown property row")?;
+        if intent["type"] == "row-action" && intent["action"] == "pick-focus" {
+            let targets = self.adapter.targets(model, handle).map_err(|e| e.to_string())?;
+            let [target] = targets.as_slice() else {
+                return Err("Select one unlocked camera to pick focus.".into());
+            };
+            if row != "camera.focusDistance" || target.path != row
+                || model.selected_layers().len() != 1 || model.primary() != Some(target.layer.as_str())
+            {
+                return Err("Select one camera to pick focus.".into());
+            }
+            self.commands.push(("properties.pickFocus".into(), vec![json!(target.layer)]));
+            return Ok(None);
+        }
         if intent["type"] == "set-value" {
             let value =
                 pm_model::json::parse(&intent["value"].to_string()).map_err(|e| e.to_string())?;

@@ -26,28 +26,6 @@ fn main() {
         return;
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        println!("cargo:rerun-if-changed=native/oidn_bridge.mm");
-        assert!(
-            std::process::Command::new("xcrun")
-                .args(["clang++", "-std=c++17", "-fobjc-arc", "-mmacosx-version-min=13.0", "-O2", "-c", "native/oidn_bridge.mm", "-o"])
-                .arg(out.join("oidn_bridge.o"))
-                .status()
-                .unwrap()
-                .success(),
-            "OIDN Metal bridge compile failed"
-        );
-        assert!(
-            std::process::Command::new("ar")
-                .arg("rcs")
-                .arg(out.join("libstudio_oidn_bridge.a"))
-                .arg(out.join("oidn_bridge.o"))
-                .status()
-                .unwrap()
-                .success()
-        );
-        println!("cargo:rustc-link-search=native={}", out.display());
-        println!("cargo:rustc-link-lib=static=studio_oidn_bridge");
         for framework in ["Foundation", "Metal"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

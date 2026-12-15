@@ -27,7 +27,7 @@ struct Params {
   caustic: vec4f,      // x: grid cell size, y: photons emitted so far, z: caustics on (1), w: photons this pass
   bounds: vec4f,       // scene centre (xyz) and radius, for sun photons
   iris: vec4f,        // blades (0: circle), rotation radians, roundness, aspect
-  ambient: vec4f,     // dedicated AE Ambient layers: uniform diffuse illumination
+  ambient: vec4f,     // xyz: ambient light, w: offline policy or prior neural jitter weight
 }
 
 // Per-triangle shading data in BVH order (positions live in `pos`).
@@ -131,9 +131,15 @@ fn normal_to_world(i: u32, n: vec3f) -> vec3f {
   let o = inst_base(i) + 3u;
   return safe_normalize(vec3f(dot(sdata[o].xyz, n), dot(sdata[o + 1u].xyz, n), dot(sdata[o + 2u].xyz, n)));
 }
-fn vector_to_world(i: u32, v: vec3f) -> vec3f {
+// Reflecting the instance reverses the tangent frame independently of
+// mirrored UVs. Preserve both signs when reconstructing the bitangent.
+fn world_tangent(i: u32, local: vec4f) -> vec4f {
   let o = inst_base(i) + 6u;
-  return vec3f(dot(sdata[o].xyz, v), dot(sdata[o + 1u].xyz, v), dot(sdata[o + 2u].xyz, v));
+  let x = sdata[o].xyz;
+  let y = sdata[o + 1u].xyz;
+  let z = sdata[o + 2u].xyz;
+  let handed = select(local.w, -local.w, dot(x, cross(y, z)) < 0.);
+  return vec4f(dot(x, local.xyz), dot(y, local.xyz), dot(z, local.xyz), handed);
 }
 @group(0) @binding(5) var maps: texture_2d_array<f32>;
 @group(0) @binding(6) var map_samp: sampler;
@@ -153,6 +159,10 @@ fn vector_to_world(i: u32, v: vec3f) -> vec3f {
 // Caustics: a hashed photon grid at two cell sizes, 8 words per slot: flux
 // (rgb, f32 bits), cell key, photon count, local position sums (xyz).
 @group(0) @binding(12) var<storage, read_write> grid: array<atomic<u32>>;
+// Photon emission and tracing are separate passes. Each entry point
+// sees one layout at binding 12. Read the completed grid a slot at a time.
+struct PhotonCell { power_key: vec4u, count_moment: vec4u }
+@group(0) @binding(12) var<storage, read_write> cells: array<PhotonCell>;
 @group(0) @binding(13) var env_tex: texture_2d<f32>;
 @group(0) @binding(14) var env_samp: sampler;
 const GRID_CELLS: u32 = 524288u;
@@ -189,6 +199,10 @@ var<private> primary_lighting: bool = false;
 // has evaluated the same selection probability at the next light hit.
 var<private> receiver_normal: vec3f;
 var<private> indirect_light_sampling: bool = false;
+// The last vertex weighed every lamp in a medium rig. See sample_rig().
+var<private> rig_lighting: bool = false;
+// How much of this vertex's light still reaches the camera, for roulette.
+var<private> path_share: f32 = 1.;
 var<private> hit_aniso: bool = false;
 var<private> sample_mip_lod: f32 = 0.0;
 var<private> cur_sample_idx:u32=0u;
@@ -415,6 +429,7 @@ fn coverage_minimum(point: vec3f, distance: f32) -> f32 {
 
 fn tri_material(tri: i32) -> Material { return materials[u32(tris[u32(tri)].uv2m.z)].base; }
 
+fn shadowless(l: Light) -> bool { return spec_on(1073741824u) && l.u.w < 0.; }
 fn shadows_on() -> bool { return (P.opts.y & 1u) == 0u; }
 fn cap_on(bit: u32) -> bool {
   if ((cap_mask & bit) == 0u) { return false; }
@@ -476,6 +491,52 @@ fn opaque_coverage(h:Hit)->bool {
   if(materials[mi].imported.physical3.w>0.5){return materials[mi].physical_maps[0u].info.x<0.;}
   return m.maps.x<0. || !cap_on(512u);
 }
+
+// Match surface().m.extra.z for shadows and emission without loading
+// vertex positions, normals, tangents, emissive/ORM/normal maps or running
+// sRGB decodes or procedural shading.
+fn hit_coverage(h: Hit, mi: u32, m: Material) -> f32 {
+  var alpha = m.extra.z;
+  if (alpha <= 0.0) { return 0.0; }
+  let i = u32(h.tri);
+  let w = 1.0 - h.b.x - h.b.y;
+  var is_imported = false;
+  if (cap_on(16u)) {
+    let p3 = materials[mi].imported.physical3;
+    if (p3.w > 0.5) {
+      is_imported = true;
+      let map_mask = u32(p3.z);
+      if (cap_on(512u) && (map_mask & 1u) != 0u) {
+        let uv01 = tris[i].uv01;
+        let uv2m = tris[i].uv2m;
+        let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+        var uv_secondary = uv;
+        if (spec_on(2097152u) && (map_mask & 1048576u) != 0u && materials[mi].physical_maps[0u].info.y > 0.5) {
+          let uv01_s = tris[i].uv01_secondary;
+          let uv2_s = tris[i].uv2_secondary;
+          uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
+        }
+        alpha *= imported_texel(mi, 0u, uv, uv_secondary).a;
+      }
+    }
+  }
+  if (!is_imported && spec_on(524288u) && cap_on(512u) && m.maps.x >= 0.0) {
+    let uv01 = tris[i].uv01;
+    let uv2m = tris[i].uv2m;
+    let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+    let map_uv = select(uv, vec2f(uv.x, 1. - uv.y), (u32(m.policy.y) & 128u) != 0u);
+    alpha *= map_texel(m.maps.x, map_uv).a;
+  }
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
+    let a = unpack4x8unorm(bitcast<u32>(tris[i].n0.w)).a * w
+          + unpack4x8unorm(bitcast<u32>(tris[i].n1.w)).a * h.b.x
+          + unpack4x8unorm(bitcast<u32>(tris[i].n2.w)).a * h.b.y;
+    alpha *= a;
+  }
+  if (spec_on(67108864u) && alpha < m.policy.z) { alpha = 0.0; }
+  return alpha;
+}
+
 // A double-sided thin sheet has no interior. Both sides face the
 // incident medium, even when the geometric winding is reversed.
 fn thin_glass(m: Material) -> bool { return (u32(m.policy.y) & 64u) != 0u; }
@@ -522,35 +583,45 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
       h = intersect(o, rd, left, false);
       if (h.tri < 0) { return t; }
     }
-    let sf = surface(o, rd, h);
-    let m = sf.m;
-    if ((u32(m.policy.y) & 1u) != 0u) {
-      // The uncovered area passes white light, independently of the
-      // covered area's tint, Fresnel loss and transmission weight.
-      let tr = shadow_transmission(m);
-      var covered = vec3f(0.);
-      if (tr > 0.) {
-        let eta = select(1. / m.extra.x, m.extra.x, dot(rd, sf.ng) < 0. || thin_glass(m));
-        let F = fresnel_dielectric(abs(dot(rd, sf.n)), eta);
-        covered = m.base.xyz * (tr * (1. - F));
+    if (!spec_on(131072u)) {
+      // No transmitted component. A blocker only needs its alpha and cast flag.
+      let mi = u32(tris[u32(h.tri)].uv2m.z);
+      let blocker = materials[mi].base;
+      if ((u32(blocker.policy.y) & 1u) != 0u) {
+        t *= 1. - clamp(hit_coverage(h, mi, blocker), 0., 1.);
+        if (all(t <= vec3f(0.))) { return vec3f(0.); }
       }
-      let coverage = clamp(m.extra.z, 0., 1.);
-      let through = mix(vec3f(1.), covered, coverage);
-      if (volumes && shading.volume.w > 0.) {
-        let incident = t + inside;
-        if (dot(rd, sf.ng) < 0. && tr > 0.) {
-          sigma = glass_absorption(shading.volume);
-          inside = incident * covered * coverage;
-          t = incident * (1. - coverage);
-        } else {
-          inside = vec3f(0.);
-          t = incident * through;
+    } else {
+      let sf = surface(o, rd, h);
+      let m = sf.m;
+      if ((u32(m.policy.y) & 1u) != 0u) {
+        // The uncovered area passes white light, independently of the
+        // covered area's tint, Fresnel loss and transmission weight.
+        let tr = shadow_transmission(m);
+        var covered = vec3f(0.);
+        if (tr > 0.) {
+          let eta = select(1. / m.extra.x, m.extra.x, dot(rd, sf.ng) < 0. || thin_glass(m));
+          let F = fresnel_dielectric(abs(dot(rd, sf.n)), eta);
+          covered = m.base.xyz * (tr * (1. - F));
         }
-      } else {
-        t *= through;
-        if (volumes) { inside *= through; }
+        let coverage = clamp(m.extra.z, 0., 1.);
+        let through = mix(vec3f(1.), covered, coverage);
+        if (volumes && shading.volume.w > 0.) {
+          let incident = t + inside;
+          if (dot(rd, sf.ng) < 0. && tr > 0.) {
+            sigma = glass_absorption(shading.volume);
+            inside = incident * covered * coverage;
+            t = incident * (1. - coverage);
+          } else {
+            inside = vec3f(0.);
+            t = incident * through;
+          }
+        } else {
+          t *= through;
+          if (volumes) { inside *= through; }
+        }
+        if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
       }
-      if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
     }
     o += rd * (h.t + ray_epsilon());
     left -= h.t + ray_epsilon();
@@ -681,6 +752,11 @@ fn medium_transmittance(ro:vec3f,rd:vec3f,dist:f32)->f32 {
 fn transmittance(ro:vec3f,rd:vec3f,dist:f32)->vec3f {
   return surface_transmittance(ro,rd,dist)*medium_transmittance(ro,rd,dist);
 }
+fn lamp_visibility(light: Light, p: vec3f, dir: vec3f, dist: f32) -> vec3f {
+  // Disabling a light's shadows removes blockers, but not fog.
+  if (shadowless(light)) { return vec3f(medium_transmittance(p, dir, dist)); }
+  return transmittance(p, dir, dist);
+}
 fn phase_hg(mu:f32,g:f32)->f32 {let q=max(1.+g*g-2.*g*mu,1e-8);return (1.-g*g)/(4.*PI*q*sqrt(q));}
 fn sample_hg(axis:vec3f,g:f32)->vec3f {
   let u=rnd();var mu=1.-2.*u;
@@ -692,16 +768,15 @@ fn medium_direct(p:vec3f,rd:vec3f,g:f32,first:bool)->vec3f {
   let has_env = map_count() > 0u;
   let samples=light_sample_count();
   for(var i=0u;i<samples;i++){
-    var li=i;
-    if (samples == 1u) {
-      if (first) { li = choose_camera_light(p); } else { li = choose_light(p); }
-    }
-    let l=sample_light(light_at(li),p);
+    var pick = LightPick(i, 1.);
+    if (samples == 1u) { pick = pick_light(p, first); }
+    let lamp=light_at(pick.index);
+    let l=sample_light(lamp,p);
     if(l.pdf>0.){
       let pp=phase_hg(dot(rd,l.dir),g);
-      let pl=l.pdf*light_selection_pdf(li,p);
-      let mis=select(1.,pl*pl/max(pl*pl+pp*pp,1e-20),has_env);
-      e+=l.radiance*transmittance(p,l.dir,l.dist)*pp*mis/pl;
+      let pl=l.pdf*pick.pmf;
+      let mis=select(1.,pl*pl/max(pl*pl+pp*pp,1e-20),has_env && !shadowless(lamp));
+      e+=l.radiance*lamp_visibility(lamp,p,l.dir,l.dist)*pp*mis/pl;
     }
   }
   if(has_env){let d=sample_environment_direction();let pdf=environment_pdf(d);
@@ -728,8 +803,8 @@ fn medium_direct_live(p:vec3f,rd:vec3f,g:f32,albedo:vec3f)->vec3f {
   let tr_rd=exp(-live_optical_depth(p,rd,BIG)*absorb);
   let tr_up=exp(-live_optical_depth(p,up,BIG)*absorb);
   var e=(environment(rd)*tr_rd+environment(up)*tr_up)*0.5;
-  if(P.counts.x>0u){let li=choose_light(p);let l=sample_light(light_at(li),p);
-    if(l.pdf>0.){e+=l.radiance*transmittance(p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*light_selection_pdf(li,p));}}
+  if(P.counts.x>0u){let pick=pick_light(p,false);let lamp=light_at(pick.index);let l=sample_light(lamp,p);
+    if(l.pdf>0.){e+=l.radiance*lamp_visibility(lamp,p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*pick.pmf);}}
   return e;
 }
 
@@ -906,6 +981,16 @@ fn cdf_search(base:u32,count:u32,u:f32)->u32 {
 }
 fn light_tree_importance(index:u32,p:vec3f)->f32 {
   let base=u32(world_row(4u).w)+3u*index;let a=world_row(base);let b=world_row(base+1u);let power=world_row(base+2u);
+  // At a leaf the panel plane determines sidedness for its entire
+  // rectangle. Retain the probability floor at each fork for grazing hits.
+  if (b.w < 0.) {
+    let l = light_at(u32(a.w));
+    if (light_kind(l) == 0u) {
+      let delta = p - l.pos.xyz;
+      let facing = dot(delta, rect_normal(l));
+      if (facing <= 0.) { return 1e-20; }
+    }
+  }
   let d=max(max(a.xyz-p,p-b.xyz),vec3f(0.));let extent=b.xyz-a.xyz;
   return max(1e-20,power.x/max(dot(d,d)+0.25*dot(extent,extent),1e-6)+power.y);
 }
@@ -1000,6 +1085,7 @@ fn light_sample_count()->u32 {
   return min(P.counts.x,1u);
 }
 fn light_selection_pdf(i:u32,p:vec3f)->f32 {
+  if(rig_lighting){return 1.;}
   if(indirect_light_sampling){return indirect_light_pmf(i,p);}
   if(light_sample_count()>1u){return 1.;}
   if(!world_on()){return 1./max(f32(P.counts.x),1.);}
@@ -1013,40 +1099,53 @@ fn light_selection_pdf(i:u32,p:vec3f)->f32 {
 fn stratify_camera() -> bool {
   return mode() == 0u && world_on() && world_row(5u).x > 1.5;
 }
-// One stratified coordinate selects an entire root-to-leaf path.
-// Remapping it into each chosen interval preserves the same per-light
-// probabilities as independent coin flips at each fork.
-fn choose_camera_light(p:vec3f) -> u32 {
-  if (!stratify_camera() || P.counts.x <= 8u) { return choose_light(p); }
+struct LightPick { index: u32, pmf: f32 }
+
+// Accumulate the selection probability on the way down. Only reverse MIS
+// (e.g. a BSDF ray hitting a lamp) needs to climb from a leaf to the root.
+fn pick_light(p: vec3f, camera: bool) -> LightPick {
+  if (!world_on()) {
+    let i = min(u32(rnd() * f32(P.counts.x)), P.counts.x - 1u);
+    return LightPick(i, 1. / f32(P.counts.x));
+  }
   let c = world_row(4u);
-  var u = light_uv_stratum(0xf2a573cdu).x;
-  if (!spec_on(65536u) || c.w <= 0.) { return cdf_search(u32(c.z), P.counts.x, u); }
+  let stratified = camera && P.counts.x > 8u && mode() != 1u;
+  var u = 0.;
+  if (stratified) {
+    if (mode() == 2u) {
+      // The motion path counter restarts each frame. Advance the
+      // light coordinate with the same frame stride as the emitter UVs.
+      u = qmc_rnd1(0xf2a573cdu);
+    } else {
+      u = light_uv_stratum(0xf2a573cdu).x;
+    }
+  }
+  if (!spec_on(65536u) || c.w <= 0.) {
+    if (!stratified) { u = rnd(); }
+    let i = cdf_search(u32(c.z), P.counts.x, u);
+    return LightPick(i, world_row(u32(c.z) + i).y);
+  }
+
   var node = 0u;
+  var pmf = 1.;
   loop {
     let base = u32(c.w) + 3u * node;
     let a = world_row(base);
-    let b = world_row(base+1u);
-    if (b.w < 0.) { return u32(a.w); }
+    let b = world_row(base + 1u);
+    if (b.w < 0.) { return LightPick(u32(a.w), pmf); }
     let left = light_tree_left_probability(node, p);
-    if (u < left) {
-      u /= left;
-      node = u32(a.w);
-    } else {
-      u = (u - left) / (1. - left);
-      node = u32(b.w);
-    }
+    if (!stratified) { u = rnd(); }
+    let take_left = u < left;
+    let prob = select(1. - left, left, take_left);
+    // One stratified coordinate selects the whole path by remapping
+    // into each chosen interval. Unstratified draws keep one RNG call per fork.
+    if (stratified) { u = select(u - left, u, take_left) / prob; }
+    pmf *= prob;
+    node = select(u32(b.w), u32(a.w), take_left);
   }
-  return 0u;
+  return LightPick(0u, 0.);
 }
-fn choose_light(p:vec3f)->u32 {
-  if(!world_on()){return min(u32(rnd()*f32(P.counts.x)),P.counts.x-1u);}
-  let c=world_row(4u);if(!spec_on(65536u) || c.w<=0.){return cdf_search(u32(c.z),P.counts.x,rnd());}
-  var node=0u;
-  loop {let base=u32(c.w)+3u*node;let a=world_row(base);let b=world_row(base+1u);
-    if(b.w<0.){return u32(a.w);}
-    node=select(u32(b.w),u32(a.w),rnd()<light_tree_left_probability(node,p));}
-  return 0u;
-}
+fn choose_light(p: vec3f) -> u32 { return pick_light(p, false).index; }
 struct EnvSample { d: vec3f, pdf: f32 }
 fn sample_environment_with_pdf()->EnvSample {
   let wh=vec2u(world_row(0u).zw);let count=wh.x*wh.y;
@@ -1353,6 +1452,17 @@ fn sphere_cone(radius: f32, distance_squared: f32) -> f32 {
   return one_minus_cos(min(r2 / max(distance_squared, 1e-20), 1.));
 }
 
+// As in Cycles' spherical spotlight sampler, the lit directions lie in
+// both the apparent disk and the beam. Sample the narrower of the two.
+// Use the same solid angle for a BSDF hit. The spot axis points towards
+// the source and light_emit tests its original (possibly non-unit) length.
+fn bulb_cone(l: Light, disk: f32) -> f32 {
+  if (light_kind(l) != 2u || disk > 1. || l.v.w <= 0.) { return disk; }
+  let edge = l.v.w * inverseSqrt(max(dot(l.v.xyz, l.v.xyz), 1e-20));
+  // Include the rim even when a dot product rounds up by a few ulps.
+  return min(disk, max(0., 1. - edge) + 1e-6);
+}
+
 fn light_pdf(l: Light, ro: vec3f, rd: vec3f, t: f32) -> f32 {
   let kind = light_kind(l);
   if (kind == 0u) {
@@ -1373,7 +1483,7 @@ fn light_pdf(l: Light, ro: vec3f, rd: vec3f, t: f32) -> f32 {
   }
   if (kind == 3u) { return 1.0 / (2.0 * PI * one_minus_cos(1.0 - l.u.x * l.u.x)); }
   let d = l.pos.xyz - ro;
-  return 1.0 / (2.0 * PI * sphere_cone(l.u.x, dot(d, d)));
+  return 1.0 / (2.0 * PI * bulb_cone(l, sphere_cone(l.u.x, dot(d, d))));
 }
 
 struct LightSample { dir: vec3f, dist: f32, radiance: vec3f, pdf: f32 }
@@ -1415,11 +1525,16 @@ fn sample_light_uv(l: Light, p: vec3f, u: vec2f) -> LightSample {
   }
   let d = l.pos.xyz - p;
   let dist2 = dot(d, d);
-  let omc = sphere_cone(l.u.x, dist2);
+  let disk = sphere_cone(l.u.x, dist2);
+  let omc = bulb_cone(l, disk);
   var axis = vec3f(0., 1., 0.);
-  if (omc < 2.) { axis = d * inverseSqrt(max(dist2, 1e-20)); }
+  if (omc < disk) { axis = normalize(l.v.xyz); }
+  else if (disk < 2.) { axis = d * inverseSqrt(max(dist2, 1e-20)); }
   let dir = cone_dir(axis, omc, u);
   let t = sphere_t(p, dir, l.pos.xyz, l.u.x);
+  // A beam sample can miss the actual bulb. Such a direction carries no
+  // energy, even if it lies completely inside the spotlight's spread.
+  if (omc < disk && t >= BIG) { return LightSample(dir, BIG, vec3f(0.), 0.); }
   let dist = select(sqrt(dist2), t, t < BIG);
   return LightSample(dir, dist, incident_light(l, p, dir, dist), 1.0 / (2.0 * PI * omc));
 }
@@ -1537,6 +1652,19 @@ fn lobe_probs(m: Material, nv: f32, coat_nv:f32) -> Lobes {
   var w = Lobes(coat_sample, under * (1.0 - tr) * spec,
                 under * (1.0 - metallic) * (1.0 - m.spec.w) * dot(m.base.xyz, vec3f(0.333)) * (1.0 - fs.x),
                 under * tr, 0.);
+  // A rough dielectric lobe is almost as wide as the hemisphere, yet many of
+  // its visible-normal samples reflect into the surface and return black.
+  // Cosine samples cover the same light without that loss. Both evaluation
+  // and the mixture PDF stay exact. Keep the glossy samples near grazing,
+  // where the lobe narrows, and wherever the diffuse branch does not
+  // evaluate the whole surface.
+  if (m.spec.x > 0.4 && m.spec.w <= 0. && m.emit.w <= 0. && m.extra.w == 0. &&
+      sampling_lobes.x > 0. && !gi_active()) {
+    let moved = w.spec * smoothstep(0.4, 0.7, m.spec.x) * smoothstep(0.1, 0.35, nv) *
+                saturate(1. - 4. * metallic);
+    w.spec -= moved;
+    w.diff += moved;
+  }
   let fit = fabric_fit(m);
   // Sample even on a black base, where the diffuse probability is zero.
   if (fit.z > 0.) {
@@ -2480,15 +2608,59 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
     if (indirect_light_sampling) {
       li = ind_li;
       sel_pmf = ind_pmf;
-    } else {
-      if (samples == 1u) {
-        if (primary_lighting) { li = choose_camera_light(p); } else { li = choose_light(p); }
-      }
-      sel_pmf = light_selection_pdf(li, p);
+    } else if (samples == 1u) {
+      let pick = pick_light(p, primary_lighting);
+      li = pick.index;
+      sel_pmf = pick.pmf;
     }
     result += sample_one_light_pmf(li, sel_pmf, p, n, v, m, w, floor_hit);
   }
   return result;
+}
+// A wet road at night mirrors whichever lamp lies along its highlight. Picking
+// one by power alone finds that lamp once in many frames. A medium rig is
+// cheap to weigh in full: score one unshadowed sample of every lamp, then
+// trace a single shadow ray toward one picked in proportion to its light.
+// Each lamp has its own sampling domain, so its MIS partner sees a PMF of 1.
+const RIG_LIGHTS: u32 = 32u;
+fn medium_rig() -> bool {
+  return mode() == 2u && P.counts.x > 8u && P.counts.x <= RIG_LIGHTS;
+}
+fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
+  receiver_normal = n;
+  var total = 0.;
+  var pick = rnd();
+  var value = vec3f(0.);
+  var score = 0.;
+  var toward = vec4f(0.);
+  var lamp = 0u;
+  for (var i = 0u; i < P.counts.x; i++) {
+    let l = light_at(i);
+    let s = sample_light_uv(l, p, qmc_rnd2(5u + i));
+    if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && !thin_leaf(m))) { continue; }
+    let rp = eval_reflect_pdf(m, w, n, v, s.dir);
+    let f = select(rp.total, rp.residual, photon_lighting);
+    let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
+    let c = f * s.radiance * (mis / s.pdf);
+    let weight = max(dot(c, vec3f(.2126, .7152, .0722)), 0.);
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    // Remap one stratified number instead of drawing another per lamp.
+    let chance = weight / total;
+    if (pick < chance) {
+      pick /= chance;
+      value = c; score = weight; toward = vec4f(s.dir, s.dist); lamp = i;
+    } else {
+      pick = (pick - chance) / (1. - chance);
+    }
+  }
+  if (score <= 0.) { return vec3f(0.); }
+  value *= total / score;
+  if (shadowless(light_at(lamp))) { return value * medium_transmittance(p, toward.xyz, toward.w); }
+  if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
+    value *= transmittance(p - select(vec3f(0.), n * ray_epsilon() * 2., thin_leaf(m) && dot(n, toward.xyz) < 0.), toward.xyz, toward.w);
+  }
+  return value;
 }
 fn sample_one_light(li:u32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
   return sample_one_light_pmf(li, light_selection_pdf(li, p), p, n, v, m, w, floor_hit);
@@ -2521,11 +2693,21 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
     pb = rp.pdf;
   }
   if (all(f <= vec3f(0.0))) { return vec3f(0.0); }
-  // With shadows off (the environment's switch), every light reaches every surface.
+  // A BSDF ray cannot reach a lamp through a blocker. For a shadowless
+  // lamp give its direct sample all the weight, paired with lamp_radiance.
   let pl = s.pdf * sel_pmf;
-  let mis = pl * pl / (pl * pl + pb * pb);
+  let mis = select(1., pl * pl / (pl * pl + pb * pb), !shadowless(l));
   var contrib = f * s.radiance * mis / pl;
-  if (shadows_on() && l.u.w >= 0.0 && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
+  if (shadowless(l)) { return contrib * medium_transmittance(p, s.dir, s.dist); }
+  if (mode() == 2u && !primary_lighting) {
+    // Skip most shadow rays whose light would change the picture by less
+    // than one part in fifty. The survivors carry the energy of the rest.
+    let seen = dot(contrib, vec3f(.2126, .7152, .0722)) * P.env_zenith.w * path_share;
+    let keep = clamp(seen * 50., .05, 1.);
+    if (rnd() > keep) { return vec3f(0.); }
+    contrib /= keep;
+  }
+  if (shadows_on() && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
     if (opaque_native && mode() == 3u) {
       let u_lum = dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
       if (u_lum < 0.02) {
@@ -2598,6 +2780,38 @@ fn light_uv_stratum(stream: u32) -> vec2f {
   return film_sample(pcg(key ^ 0x7491a52bu), permuted);
 }
 
+// One lamp's light on the studio floor, with and without the objects. The
+// temporal resolve works on the inverse of a steep display curve, where a
+// single shadow ray turns a penumbra into bright and dark specks and pulls
+// its average toward white. Average here, before that curve. Four spread
+// rays settle lit and fully shadowed floor. Only a mixed result, a real
+// penumbra, pays for the rest.
+fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
+  let n = vec3f(0., 1., 0.);
+  let luma = vec3f(0.2126, 0.7152, 0.0722);
+  let casts = shadows_on() && !shadowless(light);
+  let first = (P.dims.z * max(P.dims.w, 1u) + cur_sample_idx) * 16u;
+  var sum = vec2f(0.);
+  var low = 1.;
+  var high = 0.;
+  var count = 4u;
+  var k = 0u;
+  while (k < count) {
+    let s = sample_light_uv(light, p, qmc_point(cur_pixel_idx, 5u + index, first + k));
+    k++;
+    if (s.pdf > 0.) {
+      let e = max(dot(n, s.dir), 0.) * dot(s.radiance, luma) / s.pdf;
+      var seen = 1.;
+      if (e > 0. && casts) { seen = dot(transmittance(p, s.dir, s.dist), luma); }
+      low = min(low, seen);
+      high = max(high, seen);
+      sum += e * vec2f(seen, 1.);
+    }
+    if (k == 4u && high - low > 0.02) { count = 16u; }
+  }
+  return sum / f32(count);
+}
+
 // Shadow catcher: how much of the floor's light at `p` the objects leave.
 fn catcher_ratio(p: vec3f) -> f32 {
   var free = 0.0;
@@ -2611,6 +2825,12 @@ fn catcher_ratio(p: vec3f) -> f32 {
   if (live && P.counts.x > 0u) { first = min(u32(rnd() * f32(P.counts.x)), P.counts.x - 1u); last = first + 1u; }
   for (var i = first; i < last; i++) {
     let light = light_at(i);
+    if (mode() == 2u && P.counts.x <= 8u) {
+      let e = catcher_light(p, light, i);
+      free += e.y;
+      lit += e.x;
+      continue;
+    }
     var uv = rnd2();
     if (bounce_receiver() && mode() == 3u) { uv = qmc_rnd2(5u + i); }
     if (mode() == 0u && bounce_receiver()) { uv = light_uv_stratum(2u + i); }
@@ -2618,7 +2838,7 @@ fn catcher_ratio(p: vec3f) -> f32 {
     if (s.pdf <= 0.0) { continue; }
     let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.2126, 0.7152, 0.0722)) / s.pdf;
     free += e;
-    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && light.u.w >= 0.0); }
+    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && !shadowless(light)); }
   }
   if (live) { free *= f32(P.counts.x); lit *= f32(P.counts.x); }
   // Cosine-weighted dome samples: soft contact occlusion.
@@ -2682,8 +2902,7 @@ fn wrap_imported(value:f32,mode:f32,dimension:f32)->f32 {
   if(mode<1.5){return clamp(value,half_pixel,1.-half_pixel);}
   return clamp(1.-abs(2.*fract(value*0.5)-1.),half_pixel,1.-half_pixel);
 }
-fn imported_texel(material:u32,slot:u32,uv0:vec2f,uv1:vec2f)->vec4f {
-  let map=materials[material].physical_maps[slot];
+fn sample_imported_map(map:TextureMap,uv0:vec2f,uv1:vec2f)->vec4f {
   if(map.info.x<0.){return vec4f(1.);}
   let uv=vec3f(select(uv0,uv1,map.info.y>0.5),1.);
   let transformed=vec2f(dot(map.u.xyz,uv),dot(map.v.xyz,uv));
@@ -2694,17 +2913,23 @@ fn imported_texel(material:u32,slot:u32,uv0:vec2f,uv1:vec2f)->vec4f {
   }
   return textureSampleLevel(maps,map_samp,at,i32(map.info.x),0.);
 }
-fn imported_normal(material:u32,slot:u32,uv0:vec2f,uv1:vec2f,n:vec3f,ng:vec3f,instance:u32,t:Tri,scale:vec2f)->vec3f {
+fn imported_texel(material:u32,slot:u32,uv0:vec2f,uv1:vec2f)->vec4f {
+  return sample_imported_map(materials[material].physical_maps[slot],uv0,uv1);
+}
+fn imported_normal(material:u32,slot:u32,uv0:vec2f,uv1:vec2f,n:vec3f,ng:vec3f,instance:u32,tri_idx:u32,scale:vec2f)->vec3f {
   let map=materials[material].physical_maps[slot];
-  let raw=select(t.tangent,t.tangent_secondary,map.info.y>0.5);
-  let tangent=vector_to_world(instance,raw.xyz);
+  var local_tangent:vec4f;
+  if(map.info.y>0.5){local_tangent=tris[tri_idx].tangent_secondary;}
+  else{local_tangent=tris[tri_idx].tangent;}
+  let raw=world_tangent(instance,local_tangent);
+  let tangent=raw.xyz;
   if(dot(tangent,tangent)<1e-10){return n;}
   let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*raw.w;
   let determinant=map.u.x*map.v.y-map.u.y*map.v.x;
   if(abs(determinant)<1e-10){return n;}
   let transformed=safe_normalize(tg*map.v.y-bt*map.v.x)*sign(determinant);
   let bitangent=cross(n,transformed)*raw.w*sign(determinant);
-  let pixel=imported_texel(material,slot,uv0,uv1).xyz*2.-1.;
+  let pixel=sample_imported_map(map,uv0,uv1).xyz*2.-1.;
   let normal=transformed*pixel.x*scale.x+bitangent*pixel.y*scale.y+n*pixel.z;
   if(dot(normal,normal)<1e-10){return n;}
   let mapped=safe_normalize(normal);return select(n,mapped,dot(mapped,ng)>0.);
@@ -2743,7 +2968,11 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   if (dot(n, ng) < 0.0) { n = -n; } // normals and winding may disagree
   let mi = u32(uv2m.z);
   var m=materials[mi].base;
-  var imported: Imported;
+  var spec_color = vec4f(1., 1., 1., m.spec.x);
+  var sheen_color = vec4f(1.);
+  var thickness = 0.;
+  var aniso_rot = 0.;
+  var normal_scale_y = 1.;
   var uv = vec2f(0.0);
   var uv_secondary = vec2f(0.0);
   var map_mask = 0u;
@@ -2753,17 +2982,16 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     if (p3.w > 0.5) {
       is_imported = true;
       map_mask = u32(p3.z);
-      if (spec_on(2097152u) || spec_on(131072u) || cap_on(2048u) || cap_on(64u) || spec_on(4194304u) || spec_on(262144u)) {
-        imported = materials[mi].imported;
-      } else {
-        imported = Imported(
-          materials[mi].imported.specular_color,
-          vec4f(1.),
-          vec4f(1., 1., 1., 0.),
-          vec4f(0., 0., 1.38, 100.),
-          vec4f(400., 1., 1., 1.),
-          p3,
-        );
+      normal_scale_y = p3.x;
+      spec_color = materials[mi].imported.specular_color;
+      if (cap_on(2048u) || cap_on(64u)) {
+        sheen_color = materials[mi].imported.sheen_color;
+      }
+      if (spec_on(131072u)) {
+        thickness = materials[mi].imported.physical.x;
+      }
+      if (spec_on(262144u)) {
+        aniso_rot = materials[mi].imported.physical.y;
       }
       if (map_mask != 0u) {
         let uv01 = tris[i].uv01;
@@ -2775,11 +3003,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
           uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
         }
       }
-    } else {
-      imported = Imported(vec4f(1.,1.,1.,m.spec.x), vec4f(1.), vec4f(1.,1.,1.,0.), vec4f(0.,0.,1.38,100.), vec4f(400.,1.,1.,1.), vec4f(1.,0.,0.,0.));
     }
-  } else {
-    imported = Imported(vec4f(1.,1.,1.,m.spec.x), vec4f(1.), vec4f(1.,1.,1.,0.), vec4f(0.,0.,1.38,100.), vec4f(400.,1.,1.,1.), vec4f(1.,0.,0.,0.));
   }
   if (!is_imported && (spec_on(524288u) || cap_on(32u) || cap_on(4096u))) {
     let uv01 = tris[i].uv01;
@@ -2814,37 +3038,39 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
         if ((map_mask & 32u) != 0u) {
           var ao_r = orm_tex.r;
           if ((map_mask & 524288u) == 0u) { ao_r = imported_texel(mi,5u,uv,uv_secondary).r; }
-          m.policy.x*=mix(1.,ao_r,imported.physical2.w);
+          m.policy.x*=mix(1.,ao_r,materials[mi].imported.physical2.w);
         }
-        if ((map_mask & 64u) != 0u) { m.spec.y*=imported_texel(mi,6u,uv,uv_secondary).r; }
-        if ((map_mask & 128u) != 0u) { m.spec.z*=imported_texel(mi,7u,uv,uv_secondary).g; }
-        if ((map_mask & 512u) != 0u) { m.spec.w*=imported_texel(mi,9u,uv,uv_secondary).r; }
-        if ((map_mask & 1024u) != 0u) { imported.physical.x*=imported_texel(mi,10u,uv,uv_secondary).g; }
+        if (spec_on(134217728u) && (map_mask & 64u) != 0u) { m.spec.y*=imported_texel(mi,6u,uv,uv_secondary).r; }
+        if (spec_on(134217728u) && (map_mask & 128u) != 0u) { m.spec.z*=imported_texel(mi,7u,uv,uv_secondary).g; }
+        if (spec_on(131072u) && (map_mask & 512u) != 0u) { m.spec.w*=imported_texel(mi,9u,uv,uv_secondary).r; }
+        if (spec_on(131072u) && (map_mask & 1024u) != 0u) { thickness*=imported_texel(mi,10u,uv,uv_secondary).g; }
         if ((map_mask & 2048u) != 0u) { m.extra.y*=imported_texel(mi,11u,uv,uv_secondary).a; }
         if ((map_mask & 4096u) != 0u) {
-          imported.specular_color=vec4f(imported.specular_color.rgb*decode_srgb(imported_texel(mi,12u,uv,uv_secondary).rgb),imported.specular_color.w);
+          spec_color=vec4f(spec_color.rgb*decode_srgb(imported_texel(mi,12u,uv,uv_secondary).rgb),spec_color.w);
         }
-        if ((map_mask & 16384u) != 0u) {
-          imported.specular_color.w*=imported_texel(mi,14u,uv,uv_secondary).a;
+        if (cap_on(2048u) && (map_mask & 16384u) != 0u) {
+          spec_color.w*=imported_texel(mi,14u,uv,uv_secondary).a;
         }
-        if ((map_mask & 8192u) != 0u) {
-          imported.sheen_color=vec4f(imported.sheen_color.rgb*decode_srgb(imported_texel(mi,13u,uv,uv_secondary).rgb),imported.sheen_color.w);
+        if (cap_on(2048u) && (map_mask & 8192u) != 0u) {
+          sheen_color=vec4f(sheen_color.rgb*decode_srgb(imported_texel(mi,13u,uv,uv_secondary).rgb),sheen_color.w);
         }
-        if ((map_mask & 32768u) != 0u) {
-          imported.sheen_color.w*=imported_texel(mi,15u,uv,uv_secondary).r;
+        if (cap_on(64u) && (map_mask & 32768u) != 0u) {
+          sheen_color.w*=imported_texel(mi,15u,uv,uv_secondary).r;
         }
-        if ((map_mask & 131072u) != 0u) {
+        if (spec_on(262144u) && (map_mask & 131072u) != 0u) {
           let a=imported_texel(mi,17u,uv,uv_secondary);m.extra.w*=a.b;
-          let direction=a.rg*2.-1.;if(dot(direction,direction)>1e-8){imported.physical.y+=atan2(direction.y,direction.x);}
+          let direction=a.rg*2.-1.;if(dot(direction,direction)>1e-8){aniso_rot+=atan2(direction.y,direction.x);}
         }
       }
     }
-    if (spec_on(2097152u) && imported.sheen_color.w > 0.) {
-      var irid_g = 1.0;
-      if ((map_mask & 65536u) != 0u) { irid_g = imported_texel(mi,16u,uv,uv_secondary).g; }
-      m.layers.y = mix(imported.physical.w, imported.physical2.x, irid_g);
-    } else {
-      m.layers.y = 0.;
+    if (cap_on(64u)) {
+      if (spec_on(2097152u) && sheen_color.w > 0.) {
+        var irid_g = 1.0;
+        if ((map_mask & 65536u) != 0u) { irid_g = imported_texel(mi,16u,uv,uv_secondary).g; }
+        m.layers.y = mix(materials[mi].imported.physical.w, materials[mi].imported.physical2.x, irid_g);
+      } else {
+        m.layers.y = 0.;
+      }
     }
   }else if(spec_on(524288u)){
   if (m.maps.x >= 0.0) {
@@ -2879,33 +3105,34 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   var coat_normal=n;
   var tangent=vec3f(0.);
   if (spec_on(4194304u) || spec_on(262144u) || spec_on(524288u)) {
-    if(cap_on(16u) && imported.physical3.w>0.5){
-      if (spec_on(4194304u) && (map_mask & 272u) != 0u) {
-        let t_full = tris[i];
-        tangent=vector_to_world(h.inst,t_full.tangent.xyz);
+    if(cap_on(16u) && is_imported){
+      if (spec_on(4194304u)) {
         if ((map_mask & 16u) != 0u) {
-          n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,t_full,vec2f(m.maps2.w,imported.physical3.x));
+          n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,i,vec2f(m.maps2.w,normal_scale_y));
         }
-        if ((map_mask & 256u) != 0u && m.spec.y>0.) {
-          coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,t_full,imported.physical2.yz);
+        if (spec_on(134217728u) && (map_mask & 256u) != 0u && m.spec.y>0.) {
+          coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,i,materials[mi].imported.physical2.yz);
         }
       }
       if (spec_on(262144u) && m.extra.w != 0.) {
         let anisotropy=materials[mi].physical_maps[17u];
-        let raw=select(tris[i].tangent,tris[i].tangent_secondary,anisotropy.info.y>0.5);
-        tangent=vector_to_world(h.inst,raw.xyz);
+        var aniso_tangent:vec4f;
+        if(anisotropy.info.y>0.5){aniso_tangent=tris[i].tangent_secondary;}
+        else{aniso_tangent=tris[i].tangent;}
+        let raw=world_tangent(h.inst,aniso_tangent);
+        tangent=raw.xyz;
         if(dot(tangent,tangent)>1e-10){
           tangent=safe_normalize(tangent-n*dot(n,tangent));var handed=raw.w;
           if(spec_on(2097152u) && (map_mask & 131072u) != 0u){
             let determinant=anisotropy.u.x*anisotropy.v.y-anisotropy.u.y*anisotropy.v.x;
             if(abs(determinant)>1e-10){tangent=safe_normalize(tangent*anisotropy.v.y-cross(n,tangent)*raw.w*anisotropy.v.x)*sign(determinant);handed*=sign(determinant);}
           }
-          tangent=tangent*cos(imported.physical.y)+cross(n,tangent)*handed*sin(imported.physical.y);
+          tangent=tangent*cos(aniso_rot)+cross(n,tangent)*handed*sin(aniso_rot);
         }
       }
     }else if((spec_on(524288u) && m.maps.w>=0.) || (spec_on(262144u) && m.extra.w != 0.)){
-      let tri_tangent = tris[i].tangent;
-      tangent=vector_to_world(h.inst,tri_tangent.xyz);
+      let tri_tangent = world_tangent(h.inst,tris[i].tangent);
+      tangent=tri_tangent.xyz;
       if(spec_on(524288u) && m.maps.w>=0. && dot(tangent,tangent)>0.){
         let texnormal=map_texel(m.maps.w,map_uv).xyz*2.-1.;let tn=vec3f(texnormal.xy*m.maps2.w,texnormal.z);
         let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*tri_tangent.w;
@@ -2941,8 +3168,11 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     // Procedural tint must remain a bounded surface reflectance (including snow).
     m.base=vec4f(clamp(m.base.xyz,vec3f(0.),vec3f(1.)),m.base.w);
   }
-  if (cap_on(4096u) && m.layers.w > 0.0) { n = droplets(n, uv, m.layers.w);coat_normal=droplets(coat_normal,uv,m.layers.w); }
-  if(!is_imported){coat_normal=n;}
+  if (cap_on(4096u) && m.layers.w > 0.0) {
+    n = droplets(n, uv, m.layers.w);
+    if (spec_on(134217728u)) { coat_normal=droplets(coat_normal,uv,m.layers.w); }
+  }
+  if (spec_on(134217728u) && !is_imported) { coat_normal=n; }
   // Interpolated or mapped normals may face behind this ray on an otherwise
   // visible polygon (notably coarse terrain ridges). Such a shading frame
   // makes every reflective BSDF return zero. Fall back to the real face normal
@@ -2951,28 +3181,32 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   if(dot(n,-rd)*facing<=0.){n=ng;}
   if(spec_on(134217728u) && dot(coat_normal,-rd)*facing<=0.){coat_normal=ng;}
   m.spec.x = max(m.spec.x, 0.002);
-  if(!is_imported){imported.specular_color.w=m.spec.x;}
-  m.maps=imported.specular_color;
+  if(!is_imported){spec_color.w=m.spec.x;}
+  m.maps=spec_color;
   if (cap_on(2048u) || cap_on(64u)) {
-    shading.sampled_sheen = imported.sheen_color;
+    shading.sampled_sheen = sheen_color;
     // Native sheen is white. Reuse its tint slots for the LTC transform,
     // keeping the film weight in w. Imported materials retain their tint.
     if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
       let fraction = (1. - m.base.w) * (1. - m.spec.w);
       if (fraction > 0.) {
         let f = microfiber(abs(dot(n,rd)), m.maps.w, fraction * m.layers.x);
-        shading.sampled_sheen = vec4f(f, imported.sheen_color.w);
+        shading.sampled_sheen = vec4f(f, sheen_color.w);
         m.policy.y = f32(u32(m.policy.y) | NATIVE_FIBER);
       }
     }
   }
-  if (cap_on(64u)) { m.policy.z = imported.physical.z; }
-  if (spec_on(131072u)) {
-    let volume = select(vec4f(1.,1.,1.,0.), imported.volume, is_imported && imported.physical.x > 0.);
-    shading.volume = volume;
-    if (is_imported && imported.physical.x <= 0.) { m.policy.y = f32(u32(m.policy.y) | 64u); }
+  if (cap_on(64u)) {
+    if (is_imported) { m.policy.z = materials[mi].imported.physical.z; }
+    else { m.policy.z = 1.38; }
   }
-  if (spec_on(262144u) || spec_on(4194304u) || spec_on(524288u)) { shading.sampled_tangent = tangent; }
+  if (spec_on(131072u)) {
+    var volume = vec4f(1.,1.,1.,0.);
+    if (is_imported && thickness > 0.) { volume = materials[mi].imported.volume; }
+    shading.volume = volume;
+    if (is_imported && thickness <= 0.) { m.policy.y = f32(u32(m.policy.y) | 64u); }
+  }
+  if (spec_on(262144u)) { shading.sampled_tangent = tangent; }
   if (spec_on(134217728u)) { shading.sampled_coat_normal = coat_normal; }
   return Surface(p,n,ng,uv,m,hit_object(h));
 }
@@ -2992,8 +3226,8 @@ fn mirror_floor(q: vec3f) -> vec3f {
     let ls = sample_light(light, origin);
     if (ls.pdf <= 0. || ls.dir.y <= 0.) { continue; }
     var value = ls.radiance * (ls.dir.y / (ls.pdf * light_selection_pdf(li, origin)));
-    if (shadows_on() && light.u.w >= 0.) {
-      value *= transmittance(origin, ls.dir, ls.dist);
+    if (shadows_on() || shadowless(light)) {
+      value *= lamp_visibility(light, origin, ls.dir, ls.dist);
     }
     irradiance += value;
   }
@@ -3138,6 +3372,8 @@ fn lamp_radiance(hit: EmittingHit, ro: vec3f, rd: vec3f, pdf: f32, weight: vec3f
   let light = light_at(hit.light);
   var mis = 1.;
   if (pdf > 0.) {
+    // Delta reflections and BSDF-only paths have no direct-light sample.
+    if (shadowless(light)) { return vec3f(0.); }
     let pl = light_pdf(light, ro, rd, hit.t) * light_selection_pdf(hit.light, ro);
     mis = pdf * pdf / (pdf * pdf + pl * pl);
   }
@@ -3227,6 +3463,22 @@ fn motion_iris_sample(u: vec2f) -> vec3f {
   return vec3f(polar.x * vec2f(cos(a), sin(a)), 1.);
 }
 
+// Rotate the disk pattern per frame with a separate shift per pixel. Opposite
+// angles straddle a silhouette, and the first four paths cover one point
+// in each quadrant and each equal-area annulus. A final pair for dispersion
+// sits halfway between the first two axes. Keep the bounce RNG independent.
+fn motion_disk_sample() -> vec2f {
+  let key = cur_pixel_idx ^ pcg(12301u);
+  // This stride keeps successive frames about an eighth-turn apart
+  // instead of nearly swapping the two sides of the same diameter.
+  let offset = qmc_point(key, 37u, P.dims.z * 9u);
+  let pair = cur_sample_idx / 2u;
+  let turn = select(0.25 * f32(pair), 0.125, pair == 2u);
+  let point = fract(offset + vec2f(turn + 0.5 * f32(cur_sample_idx & 1u)));
+  let angle = 2. * PI * point.y;
+  return sqrt(point.x) * vec2f(cos(angle), sin(angle));
+}
+
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
   // Live uses a pinhole. The temporal path keeps its original random
   // sequence while native and progressive paths share the lens lattice.
@@ -3236,6 +3488,8 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
     var u = rnd2();
     if (mode() == 3u || mode() == 0u) {
       aperture = lens_aperture(cur_pixel_idx, path_sample);
+    } else if (round(P.iris.x) < 3. || P.iris.z >= 1.) {
+      aperture = motion_disk_sample();
     } else {
       for (var attempt = 0u; attempt < 64u; attempt++) {
         let point = motion_iris_sample(u);
@@ -3317,11 +3571,53 @@ fn glass_branch(random: f32, band: i32, bounce: u32, pick: f32, area: f32) -> f3
   return f32((index * step + pcg(salt)) >> 8u) * (1. / 16777216.);
 }
 
+fn motion_sample_budget(m: Material) -> u32 {
+  let tr = m.spec.w * (1. - m.base.w);
+  if (tr > 0.5 && m.layers.z > 0.) { return 6u; }
+  if (tr > 0.5 || m.base.w > 0.5 || m.emit.w > 0.) { return 4u; }
+  if (m.layers.y > 0. || m.spec.y > 0.05 || (m.spec.x < 0.55 && !gi_covers_rough(m.spec.x))) { return 2u; }
+  return 1u;
+}
+
+// A first lens ray that hits metal would get 1/4 weight while the same
+// ray missing it could get full weight. Choose work from a pinhole ray at
+// the same film position, independent of every sampled aperture position.
+fn motion_lens_budget(px: vec2f) -> u32 {
+  let ray = project_camera(px, vec2f(0.), false);
+  var ro = ray[0];
+  let rd = ray[1];
+  var remaining = min(camera_limit(ro, rd), floor_t(ro, rd));
+  var minimum = ray_epsilon();
+  for (var i = 0u; i < 16u; i++) {
+    let h = primary_intersect_from(ro, rd, minimum, remaining);
+    if (h.tri < 0 || h.t >= remaining) {
+      // A thin defocused object can fall entirely outside the pinhole.
+      // Resolve all four pupil strata on an exposed, broad silhouette.
+      if (P.backdrop.w <= 0. && (map_count() == 0u || world_row(1u).z <= 0.5)) {
+        let z = dot(P.bounds.xyz - P.cam_pos.xyz, P.cam_fwd.xyz);
+        let coc = max(blur_radius_pixels(z), blur_radius_pixels(z + P.bounds.w));
+        if (coc * max(1., P.iris.w) > 1.) { return 4u; }
+      }
+      return 1u;
+    }
+    let sf = surface(ro, rd, h);
+    if (sf.m.extra.z >= 0.5 && (dot(rd, sf.ng) < 0. || (u32(sf.m.policy.y) & 4u) != 0u)) {
+      return motion_sample_budget(sf.m);
+    }
+    minimum = coverage_minimum(sf.p, h.t);
+    ro = sf.p;
+    remaining -= h.t;
+    if (remaining <= minimum) { return 1u; }
+  }
+  return 1u;
+}
+
 fn path_core(px: vec2f)->Sample {
   sampling_lobes=vec2f(1.);
   specular_observation=0.;
   hard_pixel_spp=1u;
   indirect_light_sampling=false;
+  rig_lighting=false;
   sample_albedo=vec3f(0.);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
@@ -3345,9 +3641,9 @@ fn path_core(px: vec2f)->Sample {
   var lamp_share = vec3f(1.);
   let photons_on = spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u;
   let max_b = P.counts.y;
-  // Both neural dispatch paths upload zero here. Fold away the offline
-  // lobe counters while preserving the shared bounce limit in P.counts.y.
-  let policy = select(u32(P.ambient.w), 0u, trace_mode == 2u);
+  // Neural exposures reuse ambient.w for jitter weights. Native dispatches
+  // set it to zero. Both keep the shared bounce limit in P.counts.y.
+  let policy = select(u32(P.ambient.w), 0u, mode() == 2u || trace_mode == 3u);
   let limits=vec3u((policy>>4u)&63u,(policy>>10u)&63u,(policy>>16u)&63u);
   var used=vec3u(0u);
   var minimum = ray_epsilon();
@@ -3457,7 +3753,9 @@ fn path_core(px: vec2f)->Sample {
       }
       break;
     }
-    if (tf < h.t) {
+    // Keep the explicit specialization here. Even with floor_t folded to
+    // BIG, the GPU compiler cannot bound the hardware intersection distance.
+    if (spec_on(16384u) && tf < h.t) {
       lamp_share = vec3f(1.);
       let p = ro + rd * tf;
       if (primary) {
@@ -3492,7 +3790,9 @@ fn path_core(px: vec2f)->Sample {
       // A matte floor in reflections: one diffuse bounce, lit by the lights.
       let n = vec3f(0.0, 1.0, 0.0);
       let dummy = floor_material();
+      rig_lighting = false;
       indirect_light_sampling = indirect_single_light();
+      path_share = max(tp.x, max(tp.y, tp.z));
       let origin = p + n * ray_epsilon();
       let direct = sample_lights(origin, n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0, 0.0), true);
       s.radiance += limit_indirect(tp * (direct + floor_environment(origin)), indirect);
@@ -3544,14 +3844,9 @@ fn path_core(px: vec2f)->Sample {
       if(m.base.w>.5 && m.spec.x<.1){specular_observation=32.;}
       if(m.spec.w*(1.-m.base.w)>.5 && m.spec.x<.2 && !thin_leaf(m)){specular_observation=128.;}
       if (mode() == 2u) {
-        let tr_primary = m.spec.w * (1.0 - m.base.w);
-        if (tr_primary > 0.5 && m.layers.z > 0.0) {
-          hard_pixel_spp = 6u;
-        } else if (tr_primary > 0.5 || m.base.w > 0.5 || m.emit.w > 0.0) {
-          hard_pixel_spp = 4u;
-        } else if (m.layers.y > 0.0 || m.spec.y > 0.05 || (m.spec.x < 0.55 && !gi_covers_rough(m.spec.x))) {
-          hard_pixel_spp = 2u;
-        }
+        hard_pixel_spp = motion_sample_budget(m);
+        // Motion through a heavy scene. See Renderer::lean_paths.
+        if ((P.opts.y & 32768u) != 0u) { hard_pixel_spp = 1u; }
       } else if (mode() == 3u) {
         let tr_primary = m.spec.w * (1.0 - m.base.w);
         let sc = max(P.dims.w, 1u);
@@ -3702,25 +3997,32 @@ fn path_core(px: vec2f)->Sample {
     // The same flag controls the selection PDF on the subsequent BSDF hit.
     let stratified_rig = mode() == 2u && P.dims.w > 2u && P.counts.x <= 8u;
     let single_primary = mode() == 2u && !stratified_rig && P.counts.x > 4u && P.counts.x <= 8u;
+    rig_lighting = was_primary && medium_rig();
+    path_share = max(tp.x, max(tp.y, tp.z));
     indirect_light_sampling = (!was_primary || single_primary) && indirect_single_light();
     if (!direct_bsdf_only && w.trans < 0.999) {
       // Stratify the visible emitter even when the scene needs neither
       // precomputed caustics nor a large light tree.
-      primary_lighting = was_primary && (opaque_native || mode() == 0u || stratified_rig);
+      primary_lighting = was_primary && (opaque_native || mode() == 0u || stratified_rig || (mode() == 2u && P.counts.x > 8u));
       photon_lighting = focused;
-      let lamps = sample_lights(p, n, v, m, w, false);
+      var lamps: vec3f;
+      if (rig_lighting) { lamps = sample_rig(p, n, v, m, w); }
+      else { lamps = sample_lights(p, n, v, m, w, false); }
       photon_lighting = false;
       s.radiance += limit_indirect(tp * (lamps + sample_environment(p,n,v,m,w)), indirect);
       primary_lighting = false;
     }
     // Caustics: light focused onto this surface by glass or mirrors.
-    if (photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
+    // Neural frames look the map up once per path: the gather costs as much as
+    // a ray, and a second-hand focus is far below the noise of one sample.
+    if ((was_primary || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
       s.radiance += limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
     }
-    // Russian roulette after the third bounce (or second bounce in fast opaque native / instant neural / GI candidate mode).
-    let rr_start = select(3u, 2u, mode() == 2u || (opaque_native && mode() == 3u) || gi_fast_rr());
+    // Russian roulette after the third bounce, the second in fast opaque
+    // native and GI candidate paths, or the first in neural frames.
+    let rr_start = select(select(3u, 2u, (opaque_native && mode() == 3u) || gi_fast_rr()), 1u, mode() == 2u);
     if (b >= rr_start) {
-      let q = clamp(max(tp.x, max(tp.y, tp.z)), 0.10, 0.95);
+      let q = clamp(max(tp.x, max(tp.y, tp.z)), select(0.10, 0.05, mode() == 2u), 0.95);
       if (rnd() > q) { break; }
       tp /= q;
     }
@@ -4076,9 +4378,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let sample_index=path_sample;
       jitter=film_jitter(film_sample(idx,sample_index));
     }
+    let independent_budget = mode() == 2u && spec_on(32768u) && P.cam_pos.w > 0. &&
+        (P.dims.w < 4u || spec_on(131072u));
+    if (i == 0u && independent_budget) {
+      total_samples = max(total_samples, motion_lens_budget(vec2f(gid) + jitter));
+    }
     var smp=path(vec2f(f32(gid.x),f32(gid.y))+jitter);
     if (defer_aniso && hit_aniso) { return; }
-    if (i == 0u && mode() == 2u) {
+    if (i == 0u && mode() == 2u && !independent_budget) {
       total_samples = max(total_samples, hard_pixel_spp);
     }
     if (mode() == 3u) {
@@ -4090,6 +4397,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // A miss on the first pair does not rule out a thin foreground
           // feature in the other two quadrants.
           total_samples = max(4u, hard_pixel_spp);
+          // Initial rays can all miss a narrow luminous primitive. The
+          // projected bounds only change the budget, never visibility.
+          if (opaque_native && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) {
+            total_samples = max(total_samples, 16u);
+          }
         }
       } else if (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92)) {
         if (native_guides()) {
@@ -4219,14 +4531,32 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     return;
   }
   if (P.counts.z == 1u) {
+    // Negative variance is a marker only for one-pass temporal guides.
+    // Read the projection before overwriting the scratch plane.
+    if (mode() == 2u && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) { l2 = -accum[idx].x; }
     accum[idx] = vec4f(rad, n);
     bgsum[idx] = vec4f(bg, nbg);
     gbuf[idx] = vec4f(oct_encode(nd.xyz), f32(object), nd.w);
     ebuf[idx] = vec4f(em, l2);
   } else {
-    accum[idx] += vec4f(rad, n);
-    bgsum[idx] += vec4f(bg, nbg);
-    ebuf[idx] += vec4f(em, l2);
+    // MetalFX expects each subpixel position to contribute its share of
+    // exposure_jitter. Extra paths at a single position reduce variance,
+    // but must not move the film footprint toward a glossy silhouette.
+    if (mode() == 2u && P.ambient.w > 0.0) {
+      let prev = accum[idx];
+      let previous_samples = P.ambient.w;
+      let samples = f32(P.dims.w);
+      let scale = (prev.w + n) / (previous_samples + samples);
+      let prior = (previous_samples * scale) / prev.w;
+      let current = (samples * scale) / n;
+      accum[idx] = vec4f(prev.xyz * prior + rad * current, prev.w + n);
+      bgsum[idx] = bgsum[idx] * prior + vec4f(bg, nbg) * current;
+      ebuf[idx] = ebuf[idx] * prior + vec4f(em, l2) * current;
+    } else {
+      accum[idx] += vec4f(rad, n);
+      bgsum[idx] += vec4f(bg, nbg);
+      ebuf[idx] += vec4f(em, l2);
+    }
     if (object != 0u && (gbuf[idx].z == 0.0 || nd.w < gbuf[idx].w)) { gbuf[idx] = vec4f(oct_encode(nd.xyz), f32(object), nd.w); }
   }
   // A pure catcher has no surface normal. Retain both irradiance sums
@@ -4268,19 +4598,58 @@ fn cell_of(p: vec3f, level: i32) -> vec3i { return vec3i(floor(p / cell_size(lev
 fn cell_hash(c: vec3i, level: i32) -> u32 {
   return pcg((bitcast<u32>(c.x) * 73856093u) ^ pcg((bitcast<u32>(c.y) * 19349663u) ^ pcg(bitcast<u32>(c.z) * 83492791u + u32(level))));
 }
-// The cell's slot: cells that hash to the same slot probe onward instead of
-// sharing light. `claim` takes a free slot.
-fn cell_slot(c: vec3i, level: i32, claim: bool) -> i32 {
+// Use the low bits for the first slot and the upper bits for the
+// stride. Odd strides cannot revisit a slot in a power-of-two table.
+// Readers and writers stop early at empty slots, with a finite bound
+// on work even if the grid is saturated.
+const PHOTON_PROBES = 64u;
+const_assert ((GRID_CELLS & (GRID_CELLS - 1u)) == 0u);
+fn photon_slot(h: u32, k: u32) -> u32 {
+  let stride = (h / GRID_CELLS) | 1u;
+  return (h + k * stride) % GRID_CELLS;
+}
+// The hash chooses the starting slot, not the identity. Two distinct
+// cells can have the same 32-bit hash. Pack coordinates independently.
+// Mesh levels span up to 640 cells across the scene diameter. Ten
+// bits per axis keep even the fine level and its halo distinct. Floor
+// levels use only XZ, leaving 14 bits per axis on the unbounded plane.
+// Outside those spans the full coordinate hash still selects the probe
+// sequence. The high bits separate the levels and reserve zero for empty.
+fn photon_key(c: vec3i, level: i32) -> u32 {
+  let u = bitcast<vec3u>(c);
+  if (level < 2) {
+    return ((u32(level) + 1u) << 30u) | (u.x & 1023u)
+      | ((u.y & 1023u) << 10u) | ((u.z & 1023u) << 20u);
+  }
+  return 0xc0000000u | ((u32(level) - 2u) << 28u)
+    | (u.x & 16383u) | ((u.z & 16383u) << 14u);
+}
+fn find_cell(c: vec3i, level: i32) -> i32 {
   let h = cell_hash(c, level);
-  let key = pcg(h ^ 0x9e3779b9u) | 1u;
-  for (var k = 0u; k < 12u; k++) {
-    let i = ((h + k * k) % GRID_CELLS) * 8u;
+  let key = photon_key(c, level);
+  for (var k = 0u; k < PHOTON_PROBES; k++) {
+    let slot = photon_slot(h, k);
+    let cur = cells[slot].power_key.w;
+    if (cur == key) { return i32(slot); }
+    if (cur == 0u) { return -1; }
+  }
+  return -1;
+}
+fn claim_cell(c: vec3i, level: i32) -> i32 {
+  let h = cell_hash(c, level);
+  let key = photon_key(c, level);
+  for (var k = 0u; k < PHOTON_PROBES; k++) {
+    let i = photon_slot(h, k) * 8u;
     let cur = atomicLoad(&grid[i + 3u]);
     if (cur == key) { return i32(i); }
     if (cur == 0u) {
-      if (!claim) { return -1; }
-      let r = atomicCompareExchangeWeak(&grid[i + 3u], 0u, key);
-      if (r.exchanged || r.old_value == key) { return i32(i); }
+      // A weak exchange can fail on an empty slot. Skipping it would
+      // hide later deposits because find_cell stops at the first hole.
+      loop {
+        let r = atomicCompareExchangeWeak(&grid[i + 3u], 0u, key);
+        if (r.exchanged || r.old_value == key) { return i32(i); }
+        if (r.old_value != 0u) { break; }
+      }
     }
   }
   return -1;
@@ -4316,7 +4685,7 @@ fn photon_moment(local: vec3f, flux: vec3f, n: vec3f) -> vec3f {
 }
 fn deposit(p: vec3f, flux: vec3f, n: vec3f) {
   for (var level = 0; level < 2; level++) {
-    let s = cell_slot(cell_of(p, level), level, true);
+    let s = claim_cell(cell_of(p, level), level);
     if (s < 0) { continue; }
     let i = u32(s);
     add_f32(i, flux.x); add_f32(i + 1u, flux.y); add_f32(i + 2u, flux.z);
@@ -4361,17 +4730,14 @@ fn gather(p: vec3f, n: vec3f, level: i32) -> vec4f {
       let cell = vec3i(vec2i(col), i32(depth) + z);
       let cc = select(select(cell, cell.xzy, axis == 1u), cell.zyx, axis == 0u);
       let centre = vec3f(cc) + 0.5;
-      let slot = cell_slot(cc,level,false);
+      let slot = find_cell(cc,level);
       if (slot < 0) { continue; }
       let i = u32(slot);
-      let photons = f32(atomicLoad(&grid[i+4u]));
+      let data = cells[i].count_moment;
+      let photons = f32(data.x);
       if (photons <= 0.) { continue; }
-      let local = vec3f(bitcast<f32>(atomicLoad(&grid[i+5u])),
-                        bitcast<f32>(atomicLoad(&grid[i+6u])),
-                        bitcast<f32>(atomicLoad(&grid[i+7u])));
-      let flux = vec3f(bitcast<f32>(atomicLoad(&grid[i])),
-                       bitcast<f32>(atomicLoad(&grid[i+1u])),
-                       bitcast<f32>(atomicLoad(&grid[i+2u])));
+      let local = bitcast<vec3f>(data.yzw);
+      let flux = bitcast<vec3f>(cells[i].power_key.xyz);
       let mass = select(photons, dot(flux, vec3f(1.)), locate);
       if (mass <= 0. || abs(dot((centre + local / mass) * size - p, n)) > 0.5 * size) { continue; }
       if (!locate) {
@@ -4431,14 +4797,11 @@ fn caustic_at(p: vec3f, n: vec3f) -> vec3f {
 fn floor_spacing(level: i32) -> f32 {
   return P.caustic.x * select(select(0.5, 1.5, level == 1), 4.5, level == 2);
 }
-fn floor_slot(cell: vec2i, level: i32, claim: bool) -> i32 {
-  return cell_slot(vec3i(cell.x, 0, cell.y), level + 2, claim);
-}
 fn deposit_floor(p: vec3f, flux: vec3f) {
   if (P.caustic.z < 1.5) { deposit(p, flux, vec3f(0.,1.,0.)); return; }
   for (var level = 0; level < 3; level++) {
     let cell = vec2i(floor(p.xz / floor_spacing(level)));
-    let slot = floor_slot(cell, level, true);
+    let slot = claim_cell(vec3i(cell.x, 0, cell.y), level + 2);
     if (slot < 0) { continue; }
     let i = u32(slot);
     add_f32(i, flux.x);
@@ -4458,13 +4821,12 @@ fn floor_gather(p: vec3f, level: i32) -> vec4f {
   var sum = vec4f(0.);
   for (var y = 0; y < 3; y++) {
     for (var x = 0; x < 3; x++) {
-      let slot = floor_slot(cell + vec2i(x-1, y-1), level, false);
+      let pos = cell + vec2i(x-1, y-1);
+      let slot = find_cell(vec3i(pos.x, 0, pos.y), level + 2);
       if (slot < 0) { continue; }
-      let i = u32(slot);
-      let energy = vec3f(bitcast<f32>(atomicLoad(&grid[i])),
-                         bitcast<f32>(atomicLoad(&grid[i+1u])),
-                         bitcast<f32>(atomicLoad(&grid[i+2u])));
-      sum += weights[x].x * weights[y].y * vec4f(energy, f32(atomicLoad(&grid[i+4u])));
+      let data = cells[u32(slot)];
+      let energy = bitcast<vec3f>(data.power_key.xyz);
+      sum += weights[x].x * weights[y].y * vec4f(energy, f32(data.count_moment.x));
     }
   }
   return vec4f(sum.xyz / (P.caustic.y * spacing * spacing), sum.w);
@@ -4497,13 +4859,73 @@ fn floor_caustic(p: vec3f) -> vec3f {
 // One photon per invocation. Only paths that pass through glass or bounce off
 // polished metal and then land on a matte surface (or the studio floor) are
 // kept: those are the caustics a camera path rarely finds.
+// Only the specialized, precomputed photon pass uses the extra grid tail.
+// The lens lanes then hold node count, action (1 capture, 2 replay, 3 moving
+// lights), list length and the number of moving lights. Action 3 reuses the
+// first lane for its weight. Each node holds two corners, a skip offset and
+// a leaf flag. The light table is a bitmask followed by compact indices.
+override photon_replay: bool = false;
+const REPLAY_BASE: u32 = GRID_CELLS * 8u;
+const REPLAY_LIGHTS: u32 = REPLAY_BASE + 4096u;
+const REPLAY_LIST: u32 = REPLAY_LIGHTS + 1088u;
+
+fn replay_corner(i: u32) -> vec3f {
+  return vec3f(bitcast<f32>(atomicLoad(&grid[i])),
+               bitcast<f32>(atomicLoad(&grid[i + 1u])),
+               bitcast<f32>(atomicLoad(&grid[i + 2u])));
+}
+
+fn swept_hit(ro: vec3f, rd: vec3f, stop: f32) -> bool {
+  // Ignoring the parallel slab can only enqueue extra paths. Never rely on
+  // the NaN result of multiplying a zero distance by an infinite reciprocal.
+  let parallel = abs(rd) < vec3f(1e-20);
+  let inv = 1. / select(rd, vec3f(1.), parallel);
+  var node = 0u;
+  while (node < u32(P.iris.x)) {
+    let i = REPLAY_BASE + 8u * node;
+    let a = (replay_corner(i) - ro) * inv;
+    let b = (replay_corner(i + 4u) - ro) * inv;
+    let lo = select(min(a, b), vec3f(-BIG), parallel);
+    let hi = select(max(a, b), vec3f(BIG), parallel);
+    // With a distant origin, subtracting ro and multiplying by the
+    // reciprocal can round two touching slabs apart by several ULPs.
+    // A near miss only queues an extra path. A false negative bakes
+    // light from a moving object into the stationary grid.
+    let enter = max(max(lo.x, lo.y), max(0., lo.z));
+    let leave = min(min(hi.x, hi.y), min(stop, hi.z));
+    if (enter <= leave + 1e-6 * max(enter, 1.)) {
+      if (atomicLoad(&grid[i + 7u]) != 0u) { return true; }
+      node++;
+    } else {
+      node = u32(bitcast<f32>(atomicLoad(&grid[i + 3u])));
+    }
+  }
+  return false;
+}
+
 @compute @workgroup_size(64)
 fn photons(@builtin(global_invocation_id) gid: vec3u) {
-  let photon_id=gid.x+gid.y*262144u;
+  var photon_id=gid.x+gid.y*262144u;
+  if (photon_replay && P.iris.y == 2.) {
+    if (photon_id >= u32(P.iris.z)) { return; }
+    photon_id = atomicLoad(&grid[REPLAY_LIST + 1u + photon_id]);
+  }
+  if (photon_replay && P.iris.y == 3.) {
+    if (photon_id >= u32(P.iris.z)) { return; }
+    let movers = u32(P.iris.w);
+    photon_id = (photon_id / movers) * P.counts.x
+              + atomicLoad(&grid[REPLAY_LIGHTS + 32u + photon_id % movers]);
+  }
   if (photon_id >= u32(P.caustic.w) || P.counts.x == 0u) { return; }
   seed = pcg(photon_id ^ pcg(u32(P.caustic.y) * 7919u + P.dims.z * 104729u + 17u));
   let count = P.counts.x;
-  let li = min(u32(rnd() * f32(count)), count - 1u);
+  // Give every light an equal, interleaved share. Each receives one complete
+  // lattice and a subset can be traced without visiting the other launches.
+  let unused_pick = rnd();
+  let li = photon_id % count;
+  let launch = photon_id / count;
+  if (photon_replay && P.iris.y == 1. && P.iris.w > 0.
+      && (atomicLoad(&grid[REPLAY_LIGHTS + (li >> 5u)]) & (1u << (li & 31u))) != 0u) { return; }
   let l = light_at(li);
   let kind = light_kind(l);
   var ro = vec3f(0.0);
@@ -4513,7 +4935,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
   // outgoing sphere with a shifted 2D lattice. Keep the other random
   // dimensions independent, including finite angular and bulb extent.
   var u = rnd2();
-  if (kind != 0u) { u = qmc_point(P.dims.z, li, photon_id); }
+  if (kind != 0u) { u = qmc_point(P.dims.z, li, launch); }
   if (kind == 0u) {
     let uv = box_sample(u);
     ro = l.pos.xyz + l.u.xyz * uv.x + l.v.xyz * uv.y;
@@ -4534,7 +4956,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
       // Amortize the extra specular paths over a fixed photon budget.
       // Share only the roulette decision across a workgroup, not directions.
       let keep = clamp(4. * sin2, 0.0625, 1.);
-      let roulette = f32(pcg((photon_id >> 6u) ^ 0xb8ff32a1u) >> 8u) / 16777216.;
+      let roulette = f32(pcg((launch / max(1u, 64u / count)) ^ 0xb8ff32a1u) >> 8u) / 16777216.;
       if (roulette >= keep) { return; }
       let cone = rnd() < cone_fraction;
       if (cone) {
@@ -4577,6 +4999,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
     flux = light_emit(l, ro, -rd) * (4.0 * PI * PI * l.u.x * l.u.x);
   }
   flux *= f32(count);
+  if (photon_replay && P.iris.y == 3.) { flux *= P.iris.x; }
   var absorption = vec3f(0.);
   var specular = 0;
   var band = -1;
@@ -4584,7 +5007,24 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
     let h = intersect(ro, rd, BIG, false);
     let tf = floor_t(ro, rd);
     let segment = min(h.t, tf);
+    // Check misses too. A moving occluder or mirror can enter a path
+    // which currently escapes. The host re-traces the whole list by ID.
+    if (photon_replay && P.iris.y == 1. && swept_hit(ro, rd, segment)) {
+      let at = atomicAdd(&grid[REPLAY_LIST], 1u);
+      if (at < arrayLength(&grid) - REPLAY_LIST - 1u) {
+        atomicStore(&grid[REPLAY_LIST + 1u + at], photon_id);
+      }
+      return;
+    }
     if (segment >= BIG || (specular == 0 && tf < h.t)) { return; }
+    // At an opaque double-sided diffuse blocker, the first hit terminates
+    // a photon without depositing light. Maps can only lower metallic and
+    // transmission. Keep the full path for coverage, procedural, and wet hits.
+    if (trace_mode == 2u && specular == 0 && !cap_on(32u) && !cap_on(4096u)) {
+      let raw = tri_material(h.tri);
+      if (raw.base.w <= 0.5 && raw.spec.w <= 0.5 && (u32(raw.policy.y) & 4u) != 0u
+          && raw.policy.z <= 1. && opaque_coverage(h)) { return; }
+    }
     if (any(absorption > vec3f(0.))) { flux *= exp(-absorption * segment); }
     if (cap_on(8u) && world_on()) {
       // The sun's launch disc is a sampling aid. Its first segment

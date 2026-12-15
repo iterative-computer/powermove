@@ -71,6 +71,8 @@ pub struct Scene {
     pub shot: Pose,
     /// An active authored camera can store camera navigation.
     pub has_camera: bool,
+    /// Editable shot camera with depth of field enabled and its evaluated distance.
+    pub focus: Option<(String, f64)>,
     pub lens: Lens,
     /// Independent editor lens used for framing, picking and drag distances.
     pub editor_lens: Lens,
@@ -645,7 +647,12 @@ fn build_scene(
         lens = editor_lens;
     }
     // A composition with no engine address can still show the editor camera.
-    let items = ViewportQueries::with_open(&p.snapshot.document, time, |q| {
+    let (items, focus) = ViewportQueries::with_open(&p.snapshot.document, time, |q| {
+        let focus = r.camera_id.as_ref().filter(|id| {
+            !q.locked(id)
+                && matches!(lens, Lens::Perspective { .. })
+                && (n("blur", 0.) > 0. || n("fStop", 0.) > 0.)
+        }).map(|id| (id.clone(), n("focusDistance", 0.)));
         scene_items(
             p,
             time,
@@ -654,14 +661,15 @@ fn build_scene(
             pixel_to_scene(width, height),
             q,
             bounds_of,
-        )
+        ).map(|items| (items, focus))
     })
-    .unwrap_or_else(|_| Ok(Vec::new()))?;
+    .unwrap_or_else(|_| Ok((Vec::new(), None)))?;
     // Empty scenes still have an editor camera. Layer timing and visibility
     // only affect the items available for selection and framing.
     Ok(Scene {
         shot,
         has_camera: r.camera_id.is_some(),
+        focus,
         lens,
         editor_lens,
         width,
@@ -1642,6 +1650,7 @@ mod tests {
         let scene = Scene {
             shot: e.pose,
             has_camera: true,
+            focus: None,
             lens: e.lens,
             editor_lens: e.lens,
             width: 1920.,
@@ -1691,6 +1700,7 @@ mod tests {
             },
             shot: pose,
             has_camera: true,
+            focus: None,
             lens: Lens::Perspective {
                 fov: 45.,
                 aspect: 1.,
@@ -1788,6 +1798,7 @@ mod tests {
         let scene = Scene {
             shot: e.pose,
             has_camera: true,
+            focus: None,
             lens: e.lens,
             editor_lens: e.lens,
             width: 1920.,

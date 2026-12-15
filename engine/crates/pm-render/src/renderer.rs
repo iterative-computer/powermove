@@ -868,6 +868,12 @@ impl Renderer {
             .as_ref()
             .map_or_else(Default::default, |p| p.counters())
     }
+    pub fn studio_focus_grid(
+        &mut self, request: &crate::scene3d::provider::SceneRequest,
+    ) -> Option<crate::scene3d::provider::FocusGrid> {
+        self.scene3d.provider.as_mut()?.focus_grid(request)
+    }
+
     /// Worker-only query against the attached Studio scene. No frame render,
     /// path-tracing samples or image readback is needed.
     pub fn pick_studio_surface(

@@ -349,21 +349,76 @@ fn light_tree_strata_cover_both_halves_of_an_equal_power_rig() {
         .collect();
     let mut r = Renderer::new(24, 24).expect("GPU");
     r.set_scene(&scene, &scene.prepare());
-    r.set_adaptive_sampling_with_floor(
-        pm_studio::environment::AdaptiveSampling {
-            enabled: true,
-            min_samples: 16,
-            ..Default::default()
-        },
-        true,
-    );
-    r.trace(16, 2, true, 1000000);
     let expected = 0.7 / std::f32::consts::PI;
-    let pixels = r.linear_beauty();
-    for y in 8..16 {
-        for x in 8..16 {
-            let actual = pixels[(y * 24 + x) * 4];
-            assert!((actual - expected).abs() < 0.003, "{actual} vs {expected}");
+    // Choosing emitters should work independently of adaptive convergence.
+    for adaptive in [false, true] {
+        r.set_adaptive_sampling_with_floor(
+            pm_studio::environment::AdaptiveSampling {
+                enabled: adaptive,
+                min_samples: 16,
+                ..Default::default()
+            },
+            adaptive,
+        );
+        r.trace(16, 2, true, 1000000);
+        let pixels = r.linear_beauty();
+        // Report the same center patch as the optional Cycles reference.
+        // Keep the per-pixel check as opposite errors can cancel in a mean.
+        let mut sum = 0.;
+        let mut squared_error = 0.;
+        for y in 8..16 {
+            for x in 8..16 {
+                let actual = pixels[(y * 24 + x) * 4];
+                sum += actual;
+                squared_error += (actual - expected).powi(2);
+                assert!(
+                    (actual - expected).abs() < 0.003,
+                    "adaptive={adaptive}: {actual} vs {expected}"
+                );
+            }
+        }
+        let mean = sum / 64.;
+        let relative_rms = (squared_error / 64.).sqrt() / expected;
+        eprintln!("Studio 16 lights adaptive={adaptive} mean={mean:.7} expected={expected:.7} relative_rms={relative_rms:.7}");
+        assert!(relative_rms < 0.01);
+    }
+}
+
+#[test]
+fn opposing_softboxes_keep_motion_light_stable() {
+    // Each sibling pair has equal power and similar distance, but only one faces
+    // the receiver. A selector blind to sidedness wastes half its draws.
+    let mut s = receiver();
+    s.extra_lights.clear();
+    s.camera = Camera::lens(Vec3::Y * 0.25, Vec3::ZERO, 70., 0.);
+    let distance = 50.;
+    let area = 4. * 0.1 * 0.4 * (0.82 + 0.3 * 0.18 * 0.18);
+    for i in 0..16 {
+        s.lights.push(Softbox {
+            center: v3((i as f32 - 7.5) * 0.25, distance, 0.),
+            u: v3(0.1, 0., 0.),
+            v: v3(0., 0., if i % 2 == 0 { 0.4 } else { -0.4 }),
+            radiance: Vec3::splat(std::f32::consts::PI * distance * distance / (8. * area)),
+        });
+    }
+    let mut r = Renderer::new(32, 32).expect("GPU");
+    r.resampled_gi = false;
+    r.set_scene(&s, &s.prepare());
+    // Accumulate independent motion frames before denoising. Repeating
+    // the same set of four paths every frame would freeze the noise.
+    let mut sum = vec![0.; 32 * 32];
+    for frame in 1..=16 {
+        r.trace_instant_neural(4, 2, 1000000, true);
+        for (value, p) in sum.iter_mut().zip(r.linear_beauty().chunks_exact(4)) {
+            *value += p[0];
+        }
+        if frame == 1 || frame == 16 {
+            let n = frame as f32;
+            let mean = sum.iter().sum::<f32>() / (1024. * n);
+            let rms = (sum.iter().map(|x| (x / n - 0.7).powi(2)).sum::<f32>() / 1024.).sqrt();
+            let limit = if frame == 1 { 0.21 } else { 0.07 };
+            eprintln!("{frame} frames of opposing panels, mean {mean}, RMS {rms}");
+            assert!((mean - 0.7).abs() < 0.025 && rms < limit);
         }
     }
 }
@@ -1667,6 +1722,147 @@ fn caustic_glass_respects_volume_absorption_and_surface_coverage() {
         }
     }
     assert!(worst < 0.04, "worst energy error {worst}");
+}
+
+#[test]
+fn narrow_spot_on_a_large_emitter_preserves_energy_without_speckles() {
+    // From this small patch the entire 4 degree beam fits inside the bulb.
+    // Integrate 2*cos(theta)*smoothstep(outer,inner,cos(theta)) over d(cos).
+    let outer = 4_f32.to_radians().cos();
+    let inner = 3.8_f32.to_radians().cos();
+    let width = inner - outer;
+    let expected = 0.7 * 100. * (1. - inner * inner + width * (outer + 0.7 * width));
+    let mut s = receiver();
+    s.camera = Camera::lens(v3(0., 0.5, 0.), Vec3::ZERO, 45., 0.);
+    let mut r = Renderer::new(24, 24).expect("GPU");
+    for hardware in [false, true] {
+        r.hardware_rt = hardware;
+        for x in [0., 2.5] {
+            s.extra_lights = vec![GpuLight::spot(
+                v3(x, 3., 0.), 1.5, -Vec3::Y, outer, inner, Vec3::splat(100.),
+            )];
+            r.set_scene(&s, &s.prepare());
+            r.trace(16, 2, true, 1000000);
+            let pixels = r.linear_beauty();
+            let target = if x == 0. { expected } else { 0. };
+            let mean = pixels.chunks_exact(4).map(|px| px[0]).sum::<f32>() / (24. * 24.);
+            let rms = (pixels.chunks_exact(4)
+                .map(|px| (px[0] - target).powi(2)).sum::<f32>() / (24. * 24.)).sqrt();
+            eprintln!("spot hardware={hardware}, x={x}, expected={target}, mean={mean}, rms={rms}");
+            // Moving the bulb sideways leaves the beam parallel to the
+            // normal, but none of those directions can hit the emitter.
+            assert!(rms < if x == 0. { 0.03 } else { 1e-5 });
+        }
+    }
+}
+
+#[test]
+fn a_partial_spot_beam_agrees_with_the_visible_solid_angle() {
+    // The lamp centre is (radius, height, 0). A direction at polar angle
+    // theta intersects it iff cos(phi) >= height/radius * tan(theta/2).
+    // Integrate the visible fraction of each ring on a diffuse receiver.
+    let (radius, height) = (2.5, 3.);
+    let outer = 35_f32.to_radians().cos();
+    let inner = 31_f32.to_radians().cos();
+    let step = (1. - outer) / 4096.;
+    let mut expected = 0.;
+    for i in 0..4096 {
+        let c = outer + (i as f32 + 0.5) * step;
+        let edge = height / radius * ((1. - c) / (1. + c)).sqrt();
+        let visible = edge.acos() / std::f32::consts::PI;
+        let t = ((c - outer) / (inner - outer)).min(1.);
+        expected += 2. * 0.7 * c * visible * t * t * (3. - 2. * t) * step;
+    }
+    let mut s = receiver();
+    s.camera = Camera::lens(Vec3::Y * 0.05, Vec3::ZERO, 2400., 0.);
+    s.extra_lights = vec![GpuLight::spot(
+        v3(radius, height, 0.), radius, -Vec3::Y, outer, inner, Vec3::splat(1.),
+    )];
+    let mut r = Renderer::new(24, 24).expect("GPU");
+    r.set_scene(&s, &s.prepare());
+    r.trace(64, 2, true, 1000000);
+    let actual = r.linear_beauty().chunks_exact(4).map(|px| px[0]).sum::<f32>() / (24. * 24.);
+    eprintln!("partial beam {actual}, expected {expected}");
+    assert!((actual - expected).abs() < 0.01 * expected);
+}
+
+#[test]
+fn motion_shadow_switch_only_affects_the_edited_panel() {
+    let mut s = receiver();
+    s.camera = Camera::lens(Vec3::Y * 0.5, Vec3::ZERO, 50., 0.);
+    let mut blocker = s.objects[0].clone();
+    for p in &mut blocker.mesh.positions {
+        p.y = 1.;
+    }
+    blocker.material = 1;
+    s.materials.push(Material::dielectric(Vec3::ZERO, 1.));
+    s.objects.push(blocker);
+    let panel = |x, color| GpuLight::from(&Softbox {
+        center: v3(x, 3., 0.),
+        u: v3(0.5, 0., 0.),
+        v: v3(0., 0., 0.5),
+        radiance: color,
+    });
+    let red = panel(-1., v3(1., 0., 0.));
+    let green = panel(1., Vec3::Y);
+    let mut r = Renderer::new(16, 16).expect("GPU");
+    r.resampled_gi = false;
+    // Keep count, geometry and kind fixed, including when returning to the
+    // cached all-shadow-casting pipeline after a single lamp was edited.
+    for off in [false, true, false] {
+        s.extra_lights = vec![red, if off { green.without_shadows() } else { green }];
+        r.set_scene(&s, &s.prepare());
+        r.trace_instant_neural(4, 2, 1000, true);
+        let mean = r.linear_beauty().chunks_exact(4)
+            .fold(Vec3::ZERO, |sum, p| sum + v3(p[0], p[1], p[2])) / 256.;
+        assert!(mean.x < 1e-5 && mean.z < 1e-5, "{mean:?}");
+        assert!(if off { mean.y > 0.005 } else { mean.y < 1e-5 }, "{mean:?}");
+    }
+}
+
+#[test]
+fn disabling_direct_shadows_keeps_the_unblocked_light_level() {
+    let mut s = receiver();
+    s.camera = Camera::lens(Vec3::Y * 0.5, Vec3::ZERO, 50., 0.);
+    let mut blocker = s.objects[0].clone();
+    for p in &mut blocker.mesh.positions {
+        p.y = 1.;
+    }
+    blocker.material = 1;
+    s.materials.push(Material {
+        specular: 0.,
+        ..Material::dielectric(Vec3::ZERO, 1.)
+    });
+    let mut r = Renderer::new(16, 16).expect("GPU");
+    let mut measure = |scene: &Scene| {
+        r.set_scene(scene, &scene.prepare());
+        r.trace(64, 2, true, 1000000);
+        r.linear_beauty().chunks_exact(4).map(|p| p[0]).sum::<f32>() / 256.
+    };
+    let white = Vec3::splat(1.);
+    for light in [
+        GpuLight {
+            pos: [0., 3., 0., 0.], u: [1., 0., 0., 4.],
+            v: [0., 0., 1., 0.], radiance: [1., 1., 1., 0.],
+        },
+        GpuLight::sphere(Vec3::Y * 3., 0.5, white),
+        GpuLight::sphere(Vec3::Y * 3., 1.9, white),
+        GpuLight::spot(Vec3::Y * 3., 0.5, -Vec3::Y, 0.9, 0.95, white),
+        GpuLight::sun(Vec3::Y, 0.1, white),
+    ] {
+        s.extra_lights = vec![light];
+        s.objects.truncate(1);
+        let clear = measure(&s);
+        s.objects.push(blocker.clone());
+        let blocked = measure(&s);
+        s.extra_lights[0] = light.without_shadows();
+        let unshadowed = measure(&s);
+        s.objects.truncate(1);
+        let clear_off = measure(&s);
+        eprintln!("kind={} clear={clear} blocked={blocked} unshadowed={unshadowed} clear_off={clear_off}", light.pos[3]);
+        assert!(clear > 0.001 && blocked < 1e-5 && (clear - unshadowed).abs() < 0.02 * clear);
+        assert!((clear - clear_off).abs() < 0.02 * clear);
+    }
 }
 
 #[test]

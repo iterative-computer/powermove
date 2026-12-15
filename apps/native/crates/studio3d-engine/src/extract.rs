@@ -18,6 +18,11 @@ pub trait SceneSource: Send + Sync {
     /// False cancels a superseded viewer refinement between GPU submissions.
     fn refine_progress(&self, _request: &SceneRequest, _progress: crate::status::RefineProgress) -> bool { true }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
+    /// Optional layer transforms before rounding for the GPU. They only hint
+    /// which layers to guard when capturing light paths for moving objects.
+    fn layer_motion_hints(&self, _request: &SceneRequest, _layers: &[String]) -> Vec<Option<[f64; 16]>> {
+        Vec::new()
+    }
     /// Failed contributions omitted from this immutable scene, by timeline ID.
     fn layer_failures(&self, _request: &SceneRequest) -> Result<Vec<pm_render::LayerFailure>, String> { Ok(vec![]) }
     /// Optional saved/export policy. Legacy sources retain their authored sample
@@ -53,6 +58,12 @@ pub struct FinalQuality {
     pub half_resolution_guides: bool,
 }
 impl FinalQuality {
+    /// The Final preset. The others may trade extra paths for speed where
+    /// the temporal denoiser already averages many frames.
+    pub fn unhurried(&self) -> bool {
+        !self.half_resolution_guides && !self.fast_denoise
+    }
+
     pub fn validate(self) -> Result<Self, String> {
         if self.min_samples == 0
             || self.min_samples > self.max_samples
@@ -181,13 +192,15 @@ impl VertexAttributes {
                 }
             }
         }
-        cache.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
-        let total: usize = cache.values().map(Vec::len).sum();
-        if total >= 512 {
-            cache.clear();
+        // A large model can have a different color stream for every part.
+        // Dropping a live bucket breaks BLAS identity on the next snapshot.
+        // Sweep expired entries when the table is about to grow, keeping
+        // the exact-byte check above for collisions.
+        if cache.len() == cache.capacity() && cache.len() >= 512 {
+            cache.retain(|_, bucket| {
+                bucket.retain(|w| w.strong_count() > 0);
+                !bucket.is_empty()
+            });
         }
         let value = Arc::new(self);
         cache.entry(key).or_default().push(Arc::downgrade(&value));
@@ -643,12 +656,32 @@ impl RtGeometryStream {
     }
 }
 
+// glTF often splits one rigid object into many primitives by material.
+// The material index already travels with each triangle. Adjacent, unshared
+// primitives with identical instance data can occupy one contiguous BLAS.
+fn same_placement(a: &MeshInstance, b: &MeshInstance) -> bool {
+    a.layer == b.layer && a.primary_visible == b.primary_visible && a.world.0 == b.world.0
+}
+
+fn rigid_joins(parts: &[MeshInstance]) -> Vec<bool> {
+    let mut shared = HashMap::with_capacity(parts.len());
+    for p in parts {
+        shared.entry(Arc::as_ptr(&p.mesh)).and_modify(|v| *v = true).or_insert(false);
+    }
+    parts.windows(2).map(|pair| {
+        pair.iter().all(|p| !p.mesh.indices.is_empty() && !shared[&Arc::as_ptr(&p.mesh)])
+            && same_placement(&pair[0], &pair[1])
+    }).collect()
+}
+
 pub struct Extracted {
+    pub(crate) rt_joins: Vec<bool>,
     pub(crate) world_generation: u64,
     pub(crate) environment_generation: u64,
     // Before per-mesh vertex color flags are applied.
     material_input: Vec<GpuMaterial>,
     pub(crate) tlas_capacity: usize,
+    pub(crate) photon_bounds: Vec<[[f32;3];2]>,
     pub(crate) placement_order: Vec<u32>,
     pub(crate) position_count: usize,
     pub(crate) triangle_count: usize,
@@ -664,6 +697,12 @@ pub struct Extracted {
 }
 
 impl Extracted {
+    pub(crate) fn accepts_placements(&self, parts: &[MeshInstance]) -> bool {
+        self.rt_joins.is_empty() || (parts.len() == self.rt_joins.len() + 1
+            && self.rt_joins.iter().zip(parts.windows(2))
+                .all(|(&join, pair)| !join || same_placement(&pair[0], &pair[1])))
+    }
+
     /// Ensure `geometry_digest` is populated (computing from `rt_stream` if
     /// hardware-RT streaming deferred it).
     pub(crate) fn ensure_rt_digest(&mut self) {
@@ -919,19 +958,8 @@ impl Extractor {
         )
         .into_bytes();
         if let Some(map) = &world.hdri {
-            key.extend_from_slice(
-                format!(
-                    "map:{:?}",
-                    (
-                        map.width,
-                        map.height,
-                        map.rotation,
-                        map.intensity,
-                        map.visible
-                    )
-                )
-                .as_bytes(),
-            );
+            // Keep the dynamic header row out of the pixel data identity.
+            key.extend_from_slice(format!("map:{:?}", (map.width, map.height)).as_bytes());
             if map.pixels.is_empty()
                 && let Some(shared) = &map.shared_pixels
             {
@@ -948,10 +976,19 @@ impl Extractor {
         })
     }
 
-    fn same_world(&self, header: &[u8], shared: Option<&Arc<[Vec3]>>, pixels: &[u8]) -> bool {
+    fn same_map_controls(&self, input: &SceneInput) -> bool {
+        input.scene.world.hdri.as_ref().is_none_or(|map| {
+            self.world_cache.as_ref().is_some_and(|w| {
+                w.header[1].map(f32::to_bits) == map.packed_controls().map(f32::to_bits)
+            })
+        })
+    }
+
+    fn same_world_payload(&self, header: &[u8], shared: Option<&Arc<[Vec3]>>, pixels: &[u8]) -> bool {
         self.world_cache.as_ref().is_some_and(|w| {
             if let (Some(a), Some(b)) = (shared, &w.shared) {
-                return Arc::ptr_eq(a, b) && w.key.as_slice() == header;
+                return w.key.as_slice() == header && (Arc::ptr_eq(a, b)
+                    || pixels == bytemuck::cast_slice::<_, u8>(b.as_ref()));
             }
             if w.shared.is_some() {
                 return false;
@@ -1011,7 +1048,8 @@ impl Extractor {
         old.world_generation == self.world_generation
             && bytemuck::cast_slice::<_,u8>(materials) == bytemuck::cast_slice::<_,u8>(&old.material_input)
             && self.same_lights(&lights)
-            && self.same_world(&key, shared, pixels)
+            && self.same_map_controls(input)
+            && self.same_world_payload(&key, shared, pixels)
     }
 
     pub fn extract(&mut self, input: &SceneInput) -> Result<Extracted, String> {
@@ -1040,7 +1078,9 @@ impl Extractor {
     ) -> Result<Extracted, String> {
         let mut layers = Vec::new();
         let mut ids = BTreeMap::new();
-        let mut used = Vec::new();
+        // Refits preserve every mesh binding. On a fresh extraction, retire
+        // old geometry in one pass, even for thousands of glTF primitives.
+        let mut used = std::collections::HashSet::new();
         let mut boxes = Vec::with_capacity(input.instances.len());
         let mut transforms = Vec::with_capacity(input.instances.len());
         let mut materials = input
@@ -1052,11 +1092,11 @@ impl Extractor {
         let mut node_count = 0usize;
         let mut roots = Vec::with_capacity(input.instances.len());
         let mut uploaded = HashMap::new();
-        let mut geometries = Vec::new();
+        let mut geometries: Vec<crate::gpu::RtGeometry> = Vec::new();
         let mut placement_inputs = Vec::with_capacity(input.instances.len());
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         // TLAS capacity is independent of the SAH tree's shape.
-        let capacity = input.instances.len() * 2 + 1;
+        let capacity = if build_bvh { input.instances.len() * 2 + 1 } else { 1 };
 
         // Pre-validate and build all uncached meshes in parallel across CPU cores.
         let mut pending: Vec<((usize, usize), Arc<Mesh>, Option<Arc<VertexAttributes>>)> = Vec::new();
@@ -1094,8 +1134,17 @@ impl Extractor {
         // The upload includes light sampling data. Track environment changes
         // separately so a moving emitter can keep screen-space history while
         // still rebuilding the light distribution and invalidating GI.
-        let environment_changed = retained.is_none() && !self.same_world(&world_key, world_shared, world_pixels);
-        let need_world_pack = environment_changed || (retained.is_none() && !self.same_lights(&lights));
+        let environment_changed = retained.is_none()
+            && !self.same_world_payload(&world_key, world_shared, world_pixels);
+        let controls_changed = retained.is_none() && !self.same_map_controls(input);
+        let lights_changed = retained.is_none() && !self.same_lights(&lights);
+        // A light edit changes only the CDF/tree suffix, even when the
+        // light count changes. Rebuild on demand if the GPU cannot reuse it.
+        let row_edit = (lights_changed || controls_changed)
+            && !environment_changed
+            && !build_bvh
+            && self.world_cache.as_ref().is_some_and(|cache| cache.header[0][2] > 0.);
+        let need_world_pack = environment_changed || ((lights_changed || controls_changed) && !row_edit);
         let mut prepacked_world: Option<([[f32; 4]; 6], usize, Vec<Vec3>, Vec<[f32; 4]>)> = None;
 
         if pending.len() == 1 && !need_world_pack {
@@ -1158,7 +1207,17 @@ impl Extractor {
         }
         let mut upload_jobs: Vec<UploadJob<'_>> = Vec::new();
 
-        for instance in &input.instances {
+        let rt_joins = if let Some(old) = retained.as_deref() {
+            if !old.accepts_placements(&input.instances) {
+                return Err("Rigid parts moved independently during refit".into());
+            }
+            old.rt_joins.clone()
+        } else if !build_bvh {
+            rigid_joins(&input.instances)
+        } else {
+            Vec::new()
+        };
+        for (index, instance) in input.instances.iter().enumerate() {
             if instance.mesh.indices.is_empty() {
                 continue;
             }
@@ -1212,7 +1271,9 @@ impl Extractor {
             }
             let mut rows = instance.world.rows()?;
             let key = binding.0;
-            used.push(key);
+            if retained.is_none() {
+                used.insert(key);
+            }
             let b = &self.cache[&key];
             debug_assert!(Arc::ptr_eq(&b.mesh, &instance.mesh));
             let next = layers.len() as u32;
@@ -1238,6 +1299,18 @@ impl Extractor {
             }
             lo = lo.min(a);
             hi = hi.max(z);
+            if index > 0 && rt_joins.get(index - 1) == Some(&true) {
+                let bounds: &mut [Vec3; 3] = boxes.last_mut().unwrap();
+                bounds[0] = bounds[0].min(a);
+                bounds[1] = bounds[1].max(z);
+                bounds[2] = bounds[0];
+                geometries.last_mut().unwrap().vertex_count += b.pos_count as u32;
+                if retained.is_none() {
+                    upload_jobs.push(UploadJob { key, instance, tri_offset: triangle_count, node_offset: 0 });
+                }
+                triangle_count += b.tri_count;
+                continue;
+            }
             boxes.push([a, z, a]);
             rows[4][3] = ((id + 1) * 2) as f32;
             rows[5][3] = f32::from(!instance.primary_visible);
@@ -1268,8 +1341,18 @@ impl Extractor {
                 });
             }
         }
-        self.cache.retain(|k, _| used.contains(k));
-        let (top, order) = bvh::build(&boxes);
+        if retained.is_none() {
+            self.cache.retain(|k, _| used.contains(k));
+        }
+        // Hardware builds its own top-level tree. A spatial sort on the host
+        // can assign a moving object the previous pose of a different one.
+        // Keep one root for photon bounds and stable input slots for motion.
+        let (top, order) = if !build_bvh && !boxes.is_empty() {
+            let (root, _) = bvh::build(&[[lo, hi, lo]]);
+            (root, (0..boxes.len() as u32).collect())
+        } else {
+            bvh::build(&boxes)
+        };
         let mut nodes = bvh::widen(&top);
         nodes.resize(capacity, WideNode::default());
         let mut sdata: Vec<_> = lights
@@ -1390,7 +1473,22 @@ impl Extractor {
                     total_tris: triangle_count,
                 });
             }
-            if need_world_pack {
+            if row_edit {
+                self.world_generation = self.world_generation.wrapping_add(1);
+                let cache = self.world_cache.as_mut().unwrap();
+                if let Some(map) = &input.scene.world.hdri {
+                    cache.header[1] = map.packed_controls();
+                }
+                if lights_changed {
+                    use pm_studio::environment::light_distribution_rows;
+                    let start = cache.len - light_distribution_rows(cache.lights.len());
+                    cache.len = start + light_distribution_rows(lights.len());
+                    cache.header[4][3] = if lights.len() > 8 { (start + lights.len()) as f32 } else { 0. };
+                    cache.lights.clone_from(&lights);
+                    // Reconstruct the trailer on demand after a resize or rebuild.
+                    cache.tail = None;
+                }
+            } else if need_world_pack {
                 let (pixels_len, pixels_digest) = if world_shared.is_none() {
                     (
                         world_pixels.len(),
@@ -1441,10 +1539,17 @@ impl Extractor {
             hi = Vec3::ZERO;
         }
         Ok(Extracted {
+            rt_joins,
             world_generation: self.world_generation,
             environment_generation: self.environment_generation,
             material_input,
             tlas_capacity: capacity,
+            photon_bounds: if !build_bvh && pm_studio::gpu::photon_replay_enabled() {
+                order.iter().map(|&i| {
+                    let [lo, hi, _] = boxes[i as usize];
+                    [[lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]]
+                }).collect()
+            } else { Vec::new() },
             placement_order: order,
             position_count,
             triangle_count,

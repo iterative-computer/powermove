@@ -16,6 +16,9 @@ use pm_scene3d::navigation::{
 use pm_scene3d::schema::Role;
 use std::{cell::RefCell, sync::Arc};
 
+#[path = "gizmo_focus.rs"]
+mod focus;
+
 /// The viewer's 3D tool (UI state `studioTool`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -210,6 +213,9 @@ pub struct State {
     /// When `Some(layer_id)`, single-clicking in the 3D viewport picks a part
     /// of that model and hovers highlight parts under the cursor.
     pub(super) part_pick: Option<String>,
+    pub(super) focus_pick: Option<String>,
+    focus_sequence: u64,
+    guide: Option<focus::Guide>,
     pub tool: Tool,
     /// Looking through Free View rather than the shot (UI state `studioLook`).
     pub free_look: bool,
@@ -1145,7 +1151,8 @@ impl GizmoSurface {
                 vec![],
             );
         }
-        let (mut lines, marks) = self.studio_handle_lines(frame);
+        let (mut lines, mut marks) = self.studio_handle_lines(frame);
+        self.focus_marks(&mut marks);
         let (selected, markers, camera) = self.studio_light_lines(frame);
         lines.extend(selected);
         lines.extend(markers);
@@ -1948,7 +1955,7 @@ impl GizmoSurface {
                 (at[0] / frame.size[0]) as f32,
                 (at[1] / frame.size[1]) as f32,
             ];
-            if let Some(rx) = self.host.pick_surface(uv, cx) {
+            if let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Click, cx) {
                 cx.spawn(async move |this, cx| {
                     let reply = rx.recv().await;
                     let _ = this.update(cx, |s, cx| match reply {
@@ -2077,7 +2084,7 @@ impl GizmoSurface {
             (at[0] / frame.size[0]) as f32,
             (at[1] / frame.size[1]) as f32,
         ];
-        if let Some(rx) = self.host.pick_surface(uv, cx) {
+        if let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Click, cx) {
             let fallback = match (null_hit, plane_hit) {
                 (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
                 (a, b) => a.or(b),
@@ -3123,6 +3130,7 @@ impl GizmoSurface {
     }
     /// Toggles Viewport Part Pick Mode for `layer`. Returns `true` when active.
     pub fn toggle_part_pick(&mut self, layer: String, cx: &mut Context<Self>) -> bool {
+        self.studio.focus_pick = None;
         self.studio.hovered_part = None;
         self.studio.hovered_part_seq = self.studio.hovered_part_seq.wrapping_add(1);
         let active = if self.studio.part_pick.as_deref() == Some(layer.as_str()) {

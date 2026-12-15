@@ -9,6 +9,10 @@ pub use pm_render::scene3d::provider::{Counters, Settings};
 use std::sync::Arc;
 
 pub trait Source: SceneSource {
+    /// An offline job can finish initializing the denoiser before its first frame.
+    /// Paused previews may also request final quality and must stay interactive.
+    fn is_offline_export(&self) -> bool { false }
+
     /// Explicit per-export transport scale; preview and the 2D compositor stay full size.
     fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32,String> {Ok(1.)}
 
@@ -40,6 +44,7 @@ struct Pass {
     source: Arc<dyn Source>,
     service: Option<StudioService>,
     cached: Option<(Tier, RenderedScene)>,
+    cached_group: Vec<String>,
     traces: u64,
     splats: Option<crate::splats::Rasterizer>,
     splat_cache: Option<(SceneRequest, Vec<crate::splats::Layer>)>,
@@ -53,6 +58,7 @@ impl Pass {
             source,
             service: None,
             cached: None,
+            cached_group: Vec::new(),
             traces: 0,
             splats: None,
             splat_cache: None,
@@ -197,7 +203,8 @@ impl Pass {
             .is_none_or(|(t, s)| {
                 *t != tier
                     || s.request != *request
-                    || (s.layers.len() == 1 && s.layers[0].layer.is_empty())
+                    || (s.layers.first().is_some_and(|l| l.layer.is_empty())
+                        && !s.layers.iter().any(|l| l.layer == layer))
             })
         {
             let rendered = self.service.as_mut().unwrap().render_bottom_up(
@@ -323,6 +330,10 @@ impl Pass {
                     rendered.timings.oidn_reused
                 );
             }
+            self.cached_group.clear();
+            if rendered.layers.first().is_some_and(|l| l.layer.is_empty()) {
+                self.cached_group.extend(layers.iter().map(|id| (*id).to_owned()));
+            }
             self.cached = Some((tier, rendered));
             self.traces += 1;
         }
@@ -339,13 +350,18 @@ impl Pass {
         if !scene.failures.is_empty() {
             return Ok(None);
         }
-        if scene.layers.len() == 1 && scene.layers[0].layer.is_empty() {
+        if scene.layers.first().is_some_and(|l| l.layer.is_empty())
+            && self.cached_group.iter().map(String::as_str).eq(layers.iter().copied())
+        {
             return Ok(Some(scene.layers[0].texture.clone()));
         }
         Ok(None)
     }
 }
 impl Backend for Pass {
+    fn focus_grid(&mut self, request: &SceneRequest) -> Option<pm_render::scene3d::provider::FocusGrid> {
+        self.service.as_mut()?.focus_grid(request)
+    }
     fn layer_failures(&self) -> &[pm_render::LayerFailure] {
         &self.failures
     }
@@ -435,7 +451,9 @@ impl RenderSource for Adapter {
         height: u32,
     ) -> Result<Box<dyn Backend>, String> {
         let mut pass = Pass::new(self.0.clone());
-        pass.service = Some(StudioService::with_device(device, queue, width, height)?);
+        let mut service = StudioService::with_device(device, queue, width, height)?;
+        service.synchronous_metalfx_init = self.0.is_offline_export();
+        pass.service = Some(service);
         Ok(Box::new(pass))
     }
 }

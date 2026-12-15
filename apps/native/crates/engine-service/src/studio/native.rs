@@ -10,7 +10,7 @@ use pm_studio3d_engine::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 #[path = "environment.rs"]
@@ -160,6 +160,18 @@ impl StudioResourceCache {
     }
 }
 
+// A weak reference pins the address (including across Arc::make_mut) without
+// keeping a retired pose's vertex arrays alive. Sweep on growth, never evict
+// the working set just because a model has more than 512 distinct parts.
+type IdentityCache<K, V> = HashMap<usize, (Weak<K>, V)>;
+
+fn remember_identity<K, V>(cache: &mut IdentityCache<K, V>, key: &Arc<K>, value: V) {
+    if cache.len() >= 512 && cache.len() == cache.capacity() {
+        cache.retain(|_, (key, _)| key.strong_count() != 0);
+    }
+    cache.insert(Arc::as_ptr(key) as usize, (Arc::downgrade(key), value));
+}
+
 pub struct DocumentSource {
     refine_observer: Option<super::RefineObserver>,
     shared_resources: Option<StudioResourceCache>,
@@ -176,14 +188,13 @@ pub struct DocumentSource {
     snapshot: pm_kernel::Snapshot,
     media: pm_export::render::MediaPaths,
     meshes: Mutex<HashMap<String, Arc<Mesh>>>,
-    mesh_bounds: Mutex<HashMap<usize, (Arc<Mesh>, (Vec3, Vec3))>>,
-    // Retaining the source makes identity safe against address reuse and
-    // Arc::make_mut. Deformed geometry has a new identity.
-    imported_meshes: Mutex<HashMap<usize, (Arc<pm_scene3d::render::Geometry>, Arc<Mesh>)>>,
+    mesh_bounds: Mutex<IdentityCache<Mesh, (Vec3, Vec3)>>,
+    imported_meshes: Mutex<IdentityCache<pm_scene3d::render::Geometry, Arc<Mesh>>>,
     resources: Mutex<HashMap<String, Arc<pm_scene3d::render::Resource>>>,
-    resolved: Mutex<Option<(SceneRequest, Arc<pm_scene3d::service::ResolvedScene>)>>,
+    resolved: Mutex<SceneCache>,
     quality_override: Option<(String, Value)>,
-    export_render_scale:f32,
+    // Only frozen export sources set this, including full-size (1.0) jobs.
+    export_render_scale: Option<f32>,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -220,6 +231,12 @@ fn shared_mesh_cache() -> &'static Mutex<HashMap<String, std::sync::Weak<Mesh>>>
     SHARED.get_or_init(Default::default)
 }
 
+#[derive(Default)]
+struct SceneCache {
+    evaluator: Option<pm_eval::Evaluator>,
+    frame: Option<(SceneRequest, Option<String>, Arc<pm_scene3d::service::ResolvedScene>)>,
+}
+
 impl DocumentSource {
     pub(super) fn revision(&self) -> u64 {
         self.snapshot.revision
@@ -254,7 +271,7 @@ impl DocumentSource {
             resources: Mutex::default(),
             resolved: Mutex::default(),
             quality_override: None,
-            export_render_scale:1.,
+            export_render_scale: None,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -268,7 +285,8 @@ impl DocumentSource {
     }
     pub fn with_export_render_scale(mut self, scale:f32)->Result<Self,String> {
         if !scale.is_finite() || scale<=0. || scale>1. {return Err("Studio render scale must be greater than zero and at most one".into());}
-        self.export_render_scale=scale;Ok(self)
+        self.export_render_scale = Some(scale);
+        Ok(self)
     }
     pub fn with_refine_observer(mut self, observer: Option<super::RefineObserver>) -> Self {
         self.refine_observer = observer;
@@ -346,7 +364,7 @@ impl DocumentSource {
                 let mut warmed_images = Vec::new();
                 if let Ok(parts) = resource.parts(0.) {
                     for part in &parts {
-                        if let Ok(mesh) = self.imported_mesh(&part.geometry) {
+                        if let Ok(mesh) = self.imported_mesh(&part.geometry, part.deformed) {
                             warmed_meshes.push(mesh);
                         }
                     }
@@ -446,6 +464,13 @@ impl DocumentSource {
         &self,
         request: &SceneRequest,
     ) -> Result<Arc<pm_scene3d::service::ResolvedScene>, String> {
+        self.resolve_frame(request, true)
+    }
+    fn resolve_frame(
+        &self,
+        request: &SceneRequest,
+        retain: bool,
+    ) -> Result<Arc<pm_scene3d::service::ResolvedScene>, String> {
         if request.revision != self.snapshot.revision {
             return Err("Studio snapshot revision changed".into());
         }
@@ -453,24 +478,33 @@ impl DocumentSource {
             .resolved
             .lock()
             .map_err(|_| "Studio scene cache poisoned")?;
-        if let Some((key, scene)) = cached.as_ref()
-            && key == request
+        let camera = match self.camera_for(request) {
+            super::ViewCamera::Layer { id } => Some(id.as_str()),
+            _ => None,
+        };
+        // Projection is independent of output size. A tier query and its
+        // reduced-size render can share the resolved scene for the same tick.
+        if let Some((key, view, scene)) = &cached.frame
+            && key.composition == request.composition
+            && key.revision == request.revision
+            && key.ticks == request.ticks
+            && view.as_deref() == camera
         {
             return Ok(scene.clone());
         }
         let scene = Arc::new(
-            pm_kernel::commands::scene3d::resolve_scene_with_camera(
+            pm_kernel::commands::scene3d::resolve_scene_with_evaluator(
                 &self.snapshot,
                 Some(&request.composition),
                 request.ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64,
-                match self.camera_for(request) {
-                    super::ViewCamera::Layer { id } => Some(id.as_str()),
-                    _ => None,
-                },
+                camera,
+                cached.evaluator.get_or_insert_with(pm_kernel::commands::scene3d::scene_evaluator),
             )
             .map_err(|e| e.to_string())?,
         );
-        *cached = Some((request.clone(), scene.clone()));
+        if retain {
+            cached.frame = Some((request.clone(), camera.map(str::to_owned), scene.clone()));
+        }
         Ok(scene)
     }
     fn resource(&self, id: &str) -> Result<Arc<pm_scene3d::render::Resource>, String> {
@@ -625,21 +659,27 @@ impl DocumentSource {
         })
     }
     fn prewarm_imported_meshes(&self, parts: &[pm_scene3d::render::Part]) -> Result<(), String> {
-        if parts.len() <= 1 {
+        let animated = parts.iter().any(|part| part.deformed);
+        if parts.len() <= 1 && !animated {
             return Ok(());
         }
-        let missing: Vec<Arc<pm_scene3d::render::Geometry>> = {
-            let cache = self
+        let missing: Vec<_> = {
+            let mut cache = self
                 .imported_meshes
                 .lock()
                 .map_err(|_| "Studio imported mesh cache poisoned")?;
+            // Resource::parts has just replaced any superseded poses. Do
+            // not wait for hundreds of large deformed meshes to accumulate.
+            if animated {
+                cache.retain(|_, (source, _)| source.strong_count() != 0);
+            }
             let mut seen = std::collections::HashSet::new();
             parts
                 .iter()
                 .filter_map(|part| {
                     let ptr = Arc::as_ptr(&part.geometry) as usize;
                     if !cache.contains_key(&ptr) && seen.insert(ptr) {
-                        Some(part.geometry.clone())
+                        Some(part)
                     } else {
                         None
                     }
@@ -652,122 +692,105 @@ impl DocumentSource {
         // Reuse meshes already converted and retained in the shared cache
         // before spending CPU converting and validating them again after edits.
         let mut to_build = Vec::with_capacity(missing.len());
+        // Hash outside the locks. Use the same local → shared lock order as
+        // cached_mesh, and never hold imported_meshes while acquiring either.
+        let keys = pm_model::parallel::map(missing.len(), |i| {
+            format!("asset:{}", pm_scene3d::render::geometry_key(&missing[i].geometry))
+        });
         {
-            let shared = shared_mesh_cache()
-                .lock()
-                .map_err(|_| "Studio shared mesh cache poisoned")?;
             let mut local_meshes = self
                 .meshes
                 .lock()
                 .map_err(|_| "Studio geometry cache poisoned")?;
+            let shared = shared_mesh_cache()
+                .lock()
+                .map_err(|_| "Studio shared mesh cache poisoned")?;
             let mut imported_cache = self
                 .imported_meshes
                 .lock()
                 .map_err(|_| "Studio imported mesh cache poisoned")?;
-            for geom in missing {
-                let key = format!("asset:{}", pm_scene3d::render::geometry_key(&geom));
+            for (part, key) in missing.into_iter().zip(keys) {
                 let existing = local_meshes
                     .get(&key)
                     .cloned()
                     .or_else(|| shared.get(&key).and_then(std::sync::Weak::upgrade));
                 if let Some(arc) = existing {
-                    local_meshes.entry(key).or_insert_with(|| arc.clone());
-                    let ptr = Arc::as_ptr(&geom) as usize;
-                    if imported_cache.len() >= 512 {
-                        imported_cache.clear();
+                    if !part.deformed {
+                        local_meshes.entry(key).or_insert_with(|| arc.clone());
                     }
-                    imported_cache.insert(ptr, (geom, arc));
+                    remember_identity(&mut imported_cache, &part.geometry, arc);
                 } else {
-                    to_build.push((geom, key));
+                    to_build.push((part, key));
                 }
             }
         }
         if to_build.is_empty() {
             return Ok(());
         }
-        let built: Vec<Result<(Arc<pm_scene3d::render::Geometry>, String, Mesh, (Vec3, Vec3)), String>> =
-            pm_model::parallel::map(to_build.len(), |i| {
-                let (geom, key) = &to_build[i];
-                let mesh = convert_mesh(geom);
-                pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
-                let bounds = mesh.bounds();
-                Ok((geom.clone(), key.clone(), mesh, bounds))
-            });
-        for item in built {
-            let (geom, key, mesh, bounds) = item?;
-            let arc = self.cached_mesh_validated(key, mesh)?;
-            let ptr = Arc::as_ptr(&geom) as usize;
+        let built = pm_model::parallel::map(to_build.len(), |i| {
+            let mesh = convert_mesh(&to_build[i].0.geometry);
+            pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
+            let bounds = mesh.bounds();
+            Ok::<_, String>((mesh, bounds))
+        });
+        for ((part, key), item) in to_build.into_iter().zip(built) {
+            let (mesh, bounds) = item?;
+            let arc = self.cached_mesh_validated(key, part.deformed, || Ok(mesh))?;
             {
                 let mut cache = self
                     .imported_meshes
                     .lock()
                     .map_err(|_| "Studio imported mesh cache poisoned")?;
-                if cache.len() >= 512 {
-                    cache.clear();
-                }
-                cache.insert(ptr, (geom, arc.clone()));
+                remember_identity(&mut cache, &part.geometry, arc.clone());
             }
             {
                 let mut bcache = self
                     .mesh_bounds
                     .lock()
                     .map_err(|_| "Studio mesh bounds cache poisoned")?;
-                if bcache.len() >= 1024 {
-                    bcache.clear();
-                }
-                bcache.insert(Arc::as_ptr(&arc) as usize, (arc, bounds));
+                remember_identity(&mut bcache, &arc, bounds);
             }
         }
         Ok(())
     }
-    fn cached_mesh_validated(&self, key: String, mesh: Mesh) -> Result<Arc<Mesh>, String> {
-        let mut meshes = self
-            .meshes
-            .lock()
-            .map_err(|_| "Studio geometry cache poisoned")?;
-        if let Some(existing) = meshes.get(&key) {
-            return Ok(existing.clone());
-        }
-        let shared = shared_mesh_cache();
-        if let Some(existing) = shared
-            .lock()
-            .map_err(|_| "Studio shared mesh cache poisoned")?
-            .get(&key)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            meshes.insert(key, existing.clone());
-            return Ok(existing);
-        }
-        let mesh = Arc::new(mesh);
-        let mut cache = shared
-            .lock()
-            .map_err(|_| "Studio shared mesh cache poisoned")?;
-        cache.retain(|_, m| m.strong_count() > 0);
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key.clone(), Arc::downgrade(&mesh));
-        if let Some(shared_resources) = &self.shared_resources {
-            shared_resources.retain_mesh(mesh.clone());
-        }
-        meshes.insert(key, mesh.clone());
-        Ok(mesh)
-    }
-    fn imported_mesh(&self, geometry: &Arc<pm_scene3d::render::Geometry>) -> Result<Arc<Mesh>, String> {
+    fn imported_mesh(
+        &self,
+        geometry: &Arc<pm_scene3d::render::Geometry>,
+        deformed: bool,
+    ) -> Result<Arc<Mesh>, String> {
         let key = Arc::as_ptr(geometry) as usize;
+        {
+            let cache = self.imported_meshes.lock().map_err(|_| "Studio imported mesh cache poisoned")?;
+            if let Some((_, mesh)) = cache.get(&key) {
+                return Ok(mesh.clone());
+            }
+        }
+        let key = format!("asset:{}", pm_scene3d::render::geometry_key(geometry));
+        let mesh = self.cached_mesh_validated(key, deformed, || {
+            let mesh = convert_mesh(geometry);
+            pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
+            Ok(mesh)
+        })?;
         let mut cache = self.imported_meshes.lock().map_err(|_| "Studio imported mesh cache poisoned")?;
-        if let Some((_, mesh)) = cache.get(&key) { return Ok(mesh.clone()); }
-        let mesh = self.cached_mesh(
-            format!("asset:{}", pm_scene3d::render::geometry_key(geometry)),
-            || Ok(convert_mesh(geometry)),
-        )?;
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, (geometry.clone(), mesh.clone()));
+        remember_identity(&mut cache, geometry, mesh.clone());
         Ok(mesh)
     }
     fn cached_mesh(
         &self,
         key: String,
+        build: impl FnOnce() -> Result<Mesh, String>,
+    ) -> Result<Arc<Mesh>, String> {
+        self.cached_mesh_validated(key, false, || {
+            let mesh = build()?;
+            pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
+            Ok(mesh)
+        })
+    }
+    // The bulk import path already validates meshes on worker threads.
+    fn cached_mesh_validated(
+        &self,
+        key: String,
+        deformed: bool,
         build: impl FnOnce() -> Result<Mesh, String>,
     ) -> Result<Arc<Mesh>, String> {
         let mut meshes = self
@@ -786,29 +809,41 @@ impl DocumentSource {
             .get(&key)
             .and_then(std::sync::Weak::upgrade)
         {
-            meshes.insert(key, mesh.clone());
+            if !deformed { meshes.insert(key, mesh.clone()); }
             return Ok(mesh);
         }
-        let mesh = build()?;
-        pm_studio3d_engine::extract::validate_mesh(&mesh, None)?;
-        let mesh = Arc::new(mesh);
+        let mesh = Arc::new(build()?);
         let mut cache = shared
             .lock()
             .map_err(|_| "Studio shared mesh cache poisoned")?;
-        cache.retain(|_, mesh| mesh.strong_count() > 0);
-        if cache.len() >= 512 {
-            cache.clear();
+        // A concurrent snapshot may have completed the same conversion.
+        if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+            if !deformed { meshes.insert(key, existing.clone()); }
+            return Ok(existing);
+        }
+        if cache.len() >= 512 && cache.len() == cache.capacity() {
+            cache.retain(|_, mesh| mesh.strong_count() != 0);
         }
         cache.insert(key.clone(), Arc::downgrade(&mesh));
-        if let Some(shared_resources) = &self.shared_resources {
-            shared_resources.retain_mesh(mesh.clone());
+        drop(cache);
+        // The identity cache already owns the active pose. Inserting every
+        // time sample here would retain an entire animation in the document.
+        if !deformed {
+            if let Some(shared_resources) = &self.shared_resources {
+                shared_resources.retain_mesh(mesh.clone());
+            }
+            meshes.insert(key, mesh.clone());
         }
-        meshes.insert(key, mesh.clone());
         Ok(mesh)
     }
 }
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
-    fn final_render_scale(&self,_request:&SceneRequest)->Result<f32,String>{Ok(self.export_render_scale)}
+    fn is_offline_export(&self) -> bool {
+        self.export_render_scale.is_some()
+    }
+    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
+        Ok(self.export_render_scale.unwrap_or(1.))
+    }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())
     }
@@ -902,6 +937,13 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
     }
 }
 impl SceneSource for DocumentSource {
+    fn layer_motion_hints(&self, request: &SceneRequest, layers: &[String]) -> Vec<Option<[f64; 16]>> {
+        // Lookahead can reuse tracks and the current pose. A speculative
+        // pose must not evict the scene still needed by the compositor.
+        let Ok(scene) = self.resolve_frame(request, false) else { return Vec::new() };
+        layers.iter().map(|id| scene.model_worlds.get(id).copied()).collect()
+    }
+
     fn refine_progress(&self, request: &SceneRequest, progress: super::RefineProgress) -> bool {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
@@ -1359,7 +1401,7 @@ impl SceneSource for DocumentSource {
                         }
                         scene.materials.push(selected);
                         materials.push(gpu);
-                        let mesh = self.imported_mesh(&part.geometry)?;
+                        let mesh = self.imported_mesh(&part.geometry, part.deformed)?;
                         instances.push(MeshInstance {
                             layer: id.into(),
                             mesh,
@@ -1498,18 +1540,13 @@ impl SceneSource for DocumentSource {
                 .mesh_bounds
                 .lock()
                 .map_err(|_| "Studio mesh bounds cache poisoned")?;
-            if bounds_cache.len() >= 1024 {
-                bounds_cache.clear();
-            }
             for instance in &instances {
                 let ptr = Arc::as_ptr(&instance.mesh) as usize;
-                let (a, z) = if let Some((kept, bounds)) = bounds_cache.get(&ptr)
-                    && Arc::ptr_eq(kept, &instance.mesh)
-                {
+                let (a, z) = if let Some((_, bounds)) = bounds_cache.get(&ptr) {
                     *bounds
                 } else {
                     let bounds = instance.mesh.bounds();
-                    bounds_cache.insert(ptr, (instance.mesh.clone(), bounds));
+                    remember_identity(&mut bounds_cache, &instance.mesh, bounds);
                     bounds
                 };
                 for x in [a.x, z.x] {
@@ -1530,6 +1567,7 @@ impl SceneSource for DocumentSource {
         };
         let radius = (size * 0.004).max(0.001);
         let mut ambient = Vec3::ZERO;
+        let mut shadowless_panels = Vec::new();
         for light in r.scene["lights"]
             .as_array()
             .ok_or("Studio scene has no lights")?
@@ -1573,21 +1611,23 @@ impl SceneSource for DocumentSource {
                             * (1.
                                 / (2. * std::f32::consts::PI * (1. - 1.5_f32.to_radians().cos()))),
                     )),
-                    "point" => scene.extra_lights.push(GpuLight::sphere(
-                        at,
-                        radius,
-                        radiance * (1. / (std::f32::consts::PI * radius * radius)),
-                    )),
-                    "spot" => scene.extra_lights.push(GpuLight::spot(
-                        at,
-                        radius,
-                        direction,
-                        n(p, "angle", 45.).to_radians().cos(),
-                        (n(p, "angle", 45.) * (1. - n(p, "penumbra", 0.4)))
-                            .to_radians()
-                            .cos(),
-                        radiance * (1. / (std::f32::consts::PI * radius * radius)),
-                    )),
+                    kind @ ("point" | "spot") => {
+                        let emission = radiance * (1. / (std::f32::consts::PI * radius * radius));
+                        let mut bulb = if kind == "spot" {
+                            let angle = n(p, "angle", 45.);
+                            let inner = angle * (1. - n(p, "penumbra", 0.4));
+                            GpuLight::spot(
+                                at, radius, direction, angle.to_radians().cos(),
+                                inner.to_radians().cos(), emission,
+                            )
+                        } else {
+                            GpuLight::sphere(at, radius, emission)
+                        };
+                        // Both preview and path tracing use zero range for an unlimited light.
+                        bulb.u[1] = n(p, "distance", 0.);
+                        bulb.u[2] = n(p, "decay", 2.);
+                        scene.extra_lights.push(bulb);
+                    }
                     "ambient" => {
                         ambient = ambient + radiance;
                     }
@@ -1614,7 +1654,25 @@ impl SceneSource for DocumentSource {
                     layer: id.into(),
                     message,
                 });
+            } else if light["castShadow"] == false {
+                if scene.lights.len() > checkpoint.0 {
+                    shadowless_panels.push(checkpoint.0);
+                }
+                for lamp in &mut scene.extra_lights[checkpoint.1..] {
+                    *lamp = lamp.without_shadows();
+                }
             }
+        }
+        // Softbox has no shadow flag. Only prepack panels when necessary,
+        // retaining the same panel-first sampling order as Scene::gpu_lights.
+        if !shadowless_panels.is_empty() {
+            let mut packed: Vec<_> = scene.lights.iter().map(GpuLight::from).collect();
+            for i in shadowless_panels {
+                packed[i] = packed[i].without_shadows();
+            }
+            scene.lights.clear();
+            packed.append(&mut scene.extra_lights);
+            scene.extra_lights = packed;
         }
         let basis = if view.is_some() {
             let (forward, right, up) = scene.camera.basis();
@@ -1779,6 +1837,155 @@ fn imported_material(m: &pm_scene3d::render::gltf::Material) -> Material {
 #[cfg(test)]
 mod immutable_mesh_cache_tests {
     use super::*;
+
+    #[test]
+    fn disabling_light_shadows_preserves_panel_area_and_light_order() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use pm_studio3d_engine::SceneExt;
+        use serde_json::json;
+
+        let lights = |shadows| {
+            let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":1,"layers":[]});
+            let mut layers = vec![new_layer(
+                &comp, "box", "Box", Role::Object,
+                json!({"object":{"source":{"primitive":"box"}}}), json!({}), true, None, 0.,
+            ).unwrap()];
+            for (i, kind) in ["point", "area", "sun", "spot", "area"].iter().enumerate() {
+                let id = format!("lamp{i}");
+                layers.push(new_layer(
+                    &comp, &id, &id, Role::Light,
+                    json!({"light":{"type":kind,"castShadow":shadows || i == 4,
+                        "p":{"width":3,"height":2,"intensity":i + 1}}}),
+                    json!({}), true, None, 0.,
+                ).unwrap());
+            }
+            comp["layers"] = json!(layers);
+            let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+                "id":"project","compId":"test","comps":{"test":comp},"assets":{}
+            }))).snapshot().document;
+            let request = SceneRequest {
+                composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+            };
+            DocumentSource::new(doc, Default::default()).scene(&request).unwrap().scene.gpu_lights()
+        };
+        let (on, off) = (lights(true), lights(false));
+        assert_eq!((on.len(), off.len()), (5, 5));
+        for (a, b) in on.iter().zip(&off) {
+            assert_eq!((a.pos, a.v, a.radiance), (b.pos, b.v, b.radiance));
+            assert_eq!(a.u[..3], b.u[..3]);
+            assert!(a.u[3] >= 0.);
+            if a.pos[3] == 0. {
+                assert!((b.u[3].abs() - 6.).abs() < 1e-5);
+            }
+            let kept = a.pos[3] == 0. && a.radiance[0] == 5.;
+            assert_eq!(b.u[3] >= 0., kept);
+        }
+    }
+
+    #[test]
+    fn document_light_range_and_decay_reach_native_point_and_spot() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+
+        for kind in ["point", "spot"] {
+            let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+            let object = new_layer(
+                &comp, "box", "Box", Role::Object,
+                json!({"object":{"source":{"primitive":"box"}}}), json!({}), true, None, 0.,
+            ).unwrap();
+            let mut lamp = new_layer(
+                &comp, "lamp", "Lamp", Role::Light,
+                json!({"light":{"type":kind}}), json!({}), true, None, 0.,
+            ).unwrap();
+            let p = &mut lamp["d"]["data"]["light"]["p"];
+            p["distance"] = json!({"v":4,"kf":[{"t":0,"v":4},{"t":1,"v":9},{"t":2,"v":0}]});
+            p["decay"] = json!({"v":1,"kf":[{"t":0,"v":1},{"t":1,"v":0},{"t":2,"v":2}]});
+            comp["layers"] = json!([lamp, object]);
+            let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+                "id":"project","compId":"test","comps":{"test":comp},"assets":{}
+            }))).snapshot().document;
+            let mut request = SceneRequest {
+                composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+            };
+            let source = DocumentSource::new(doc, Default::default());
+            for (second, expected) in [(0, [4., 1.]), (1, [9., 0.]), (2, [0., 2.]), (0, [4., 1.])] {
+                request.ticks = second * pm_protocol::common::TICKS_PER_SECOND;
+                let scene = source.scene(&request).unwrap();
+                assert_eq!(scene.scene.extra_lights.len(), 1);
+                assert_eq!(scene.scene.extra_lights[0].u[1..3], expected, "{kind} at {second}s");
+            }
+        }
+    }
+
+    #[test]
+    fn animated_scene_reuses_tracks_across_seeks_and_sizes_but_respects_view() {
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        let mut object = pm_scene3d::service::new_layer(
+            &comp, "object", "Object", pm_scene3d::schema::Role::Object,
+            json!({"object":{"source":{"primitive":"box"}}}), json!({}), true, None, 0.,
+        ).unwrap();
+        object["p"]["position.x"] = json!({"v":0,"kf":[
+            {"t":0,"v":0},{"t":1,"v":144,"ease":"ease-in-out"},{"t":2,"v":-72}
+        ]});
+        comp["layers"] = json!([object]);
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let mut request = SceneRequest {
+            composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+        };
+        let source = DocumentSource::new(doc, Default::default());
+        let first = source.resolve(&request).unwrap();
+        request.width = 320;
+        request.height = 180;
+        assert!(Arc::ptr_eq(&first, &source.resolve(&request).unwrap()));
+        let layers = ["missing".to_string(), "object".to_string()];
+        assert_eq!(source.layer_motion_hints(&request, &layers), [None, Some(first.model_worlds["object"])]);
+        let future = SceneRequest {
+            ticks: 2 * pm_protocol::common::TICKS_PER_SECOND,
+            ..request.clone()
+        };
+        let later = source.layer_motion_hints(&future, &layers);
+        assert_ne!(later[1].unwrap(), first.model_worlds["object"]);
+        assert!(Arc::ptr_eq(&first, &source.resolve(&request).unwrap()),
+            "predicting motion evicted the displayed frame");
+        for quarter in [1, 4, 7, 8, 5, 3, 1, 0] {
+            request.ticks = pm_protocol::common::TICKS_PER_SECOND * quarter / 4;
+            let scene = source.resolve(&request).unwrap();
+            let fresh = pm_kernel::commands::scene3d::resolve_scene(
+                &source.snapshot, Some("test"), quarter as f64 / 4.,
+            ).unwrap();
+            assert_eq!(scene.model_worlds, fresh.model_worlds);
+            assert_eq!(source.layer_motion_hints(&request, &layers), [None, Some(fresh.model_worlds["object"])]);
+            assert_eq!(scene.scene, fresh.scene);
+            if quarter == 4 {
+                assert_ne!(scene.model_worlds["object"], first.model_worlds["object"]);
+            }
+        }
+        let switched = source.with_camera_for("test", super::super::ViewCamera::Layer {
+            id: "missing".into(),
+        });
+        assert!(switched.resolve(&request).is_err());
+    }
+
+    #[test]
+    fn full_size_exports_are_distinct_from_full_size_previews() {
+        use pm_studio3d_engine::compositor::Source;
+        let request = SceneRequest {
+            composition: "test".into(), revision: 0, ticks: 0, width: 1920, height: 1080,
+        };
+        let source = || DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default());
+        let preview = source();
+        assert!(!preview.is_offline_export());
+        assert_eq!(preview.final_render_scale(&request).unwrap(), 1.);
+        for scale in [1., 0.5] {
+            let export = source().with_export_render_scale(scale).unwrap();
+            assert!(export.is_offline_export());
+            assert_eq!(export.final_render_scale(&request).unwrap(), scale);
+        }
+    }
+
     #[test]
     fn unavailable_live_video_keeps_the_receiving_model() {
         use pm_studio3d_engine::compositor::Source;
@@ -1853,10 +2060,81 @@ mod immutable_mesh_cache_tests {
         let from_cache = viewer.resource("alias").unwrap();
         assert!(Arc::ptr_eq(&first, &from_cache));
         let geometry = &from_cache.parts(0.).unwrap()[0].geometry;
-        assert!(Arc::ptr_eq(&mesh, &viewer.imported_mesh(geometry).unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &viewer.imported_mesh(geometry, false).unwrap()));
         std::fs::write(&path, obj.replace("v 1", "v 22")).unwrap();
         let updated = source().resource("a").unwrap();
         assert!(!Arc::ptr_eq(&first, &updated));
+    }
+
+    #[test]
+    fn sampled_skin_releases_old_positions_and_rebuilds_seeks() {
+        use pm_scene3d::{import, render::Resource};
+        let resource = Resource::new(import::load(
+            "skin.fbx",
+            include_bytes!("../../../../../../engine/crates/pm-import-fbx/fixtures/tiny-animated.fbx"),
+        ).unwrap());
+        let source = DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default())
+            .with_resource_cache(StudioResourceCache::default());
+        let sample = |t| {
+            let parts = resource.parts(t).unwrap();
+            assert!(parts[0].deformed);
+            source.prewarm_imported_meshes(&parts).unwrap();
+            let mesh = source.imported_mesh(&parts[0].geometry, parts[0].deformed).unwrap();
+            (parts[0].geometry.clone(), mesh)
+        };
+        let (initial, first) = sample(0.);
+        let (same, again) = sample(0.);
+        assert!(Arc::ptr_eq(&initial, &same));
+        assert!(Arc::ptr_eq(&first, &again));
+        let positions = first.positions.clone();
+        let old_source = Arc::downgrade(&initial);
+        let old_mesh = Arc::downgrade(&first);
+        drop((initial, first, same, again));
+        let (_, halfway) = sample(0.5);
+        assert!(old_source.upgrade().is_none());
+        assert!(old_mesh.upgrade().is_none());
+        let (_, back) = sample(0.);
+        assert_eq!(back.positions, positions);
+        assert_ne!(halfway.positions, back.positions);
+    }
+
+    #[test]
+    fn large_import_preserves_active_meshes_across_snapshot_replacement() {
+        use pm_scene3d::render::{Geometry, Part};
+        let source = || DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default());
+        let parts: Vec<_> = (0..1040)
+            .map(|i| Part {
+                deformed: false,
+                geometry: Arc::new(Geometry {
+                    positions: vec![0., 0., 0., 1., 0., 0., 0., 1., i as f32],
+                    normals: vec![0., 0., 1., 0., 0., 1., 0., 0., 1.],
+                    uvs: vec![],
+                    indices: vec![0, 1, 2],
+                    indexed: true,
+                    groups: vec![],
+                }),
+                world: pm_scene3d::render::gltf::math::IDENTITY,
+                material: None,
+                source_material: None,
+                attributes: Arc::default(),
+            })
+            .collect();
+        let first = source();
+        first.prewarm_imported_meshes(&parts).unwrap();
+        assert_eq!(first.imported_meshes.lock().unwrap().len(), parts.len());
+        assert_eq!(first.mesh_bounds.lock().unwrap().len(), parts.len());
+        let active: Vec<_> = parts.iter().map(|p| first.imported_mesh(&p.geometry, p.deformed).unwrap()).collect();
+        drop(first);
+
+        let edited = source();
+        edited.prewarm_imported_meshes(&parts).unwrap();
+        assert_eq!(edited.imported_meshes.lock().unwrap().len(), parts.len());
+        for (part, old) in parts.iter().zip(&active) {
+            assert!(Arc::ptr_eq(old, &edited.imported_mesh(&part.geometry, part.deformed).unwrap()));
+        }
+        let retired = Arc::downgrade(&parts[0].geometry);
+        drop(parts);
+        assert!(retired.upgrade().is_none(), "aliases must release retired source data");
     }
 
     #[test]
@@ -1868,11 +2146,11 @@ mod immutable_mesh_cache_tests {
             uvs: vec![0., 0., 1., 0., 0., 1.],
             indices: vec![0, 1, 2], indexed: true, groups: vec![],
         });
-        let first = source.imported_mesh(&geometry).unwrap();
-        let again = source.imported_mesh(&geometry).unwrap();
+        let first = source.imported_mesh(&geometry, false).unwrap();
+        let again = source.imported_mesh(&geometry, false).unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         Arc::make_mut(&mut geometry).positions[0] = -1.;
-        let edited = source.imported_mesh(&geometry).unwrap();
+        let edited = source.imported_mesh(&geometry, false).unwrap();
         assert!(!Arc::ptr_eq(&first, &edited));
         assert_eq!(first.positions[0].x, 0.);
         assert_eq!(edited.positions[0].x, -1.);

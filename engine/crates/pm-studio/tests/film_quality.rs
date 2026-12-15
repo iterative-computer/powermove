@@ -43,6 +43,34 @@ fn edge() -> Scene {
         displacements: vec![],
     }
 }
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn replacing_or_removing_a_screen_discards_previous_frame_color() {
+    let mut r = Renderer::new(128, 72).unwrap();
+    if !r.has_hardware_rt() || !r.metalfx_enabled {
+        return;
+    }
+    r.synchronous_metalfx_init = true;
+    let mut scene = edge();
+    scene.materials[0].screen = true;
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(None);
+    r.set_screen(&[0, 255, 0, 255], 1, 1);
+    let render = |r: &mut Renderer, history: bool| {
+        let (image, _) = r.render_instant_metalfx(256, 144, 2, 2, 1, false).unwrap();
+        assert_eq!(r.timings.metalfx_history_available, history);
+        let i = (72 * 256 + 64) * 4;
+        [image[i], image[i + 1], image[i + 2]]
+    };
+    assert!(render(&mut r, false)[1] > 200);
+    assert!(render(&mut r, true)[1] > 200);
+    r.set_screen(&[0, 0, 255, 255], 1, 1);
+    assert!(render(&mut r, false)[2] > 200);
+    assert!(render(&mut r, true)[2] > 200);
+    r.set_maps(&[], 1, 1, 0);
+    assert!(render(&mut r, false).into_iter().all(|v| v < 5));
+}
+
 #[test]
 fn blackman_harris_reconstructs_hdr_coverage_before_tone_mapping() {
     let scene = edge();
@@ -459,4 +487,271 @@ fn check_moving_strokes(reflected: bool, spatial_limit: f32, temporal_limit: f32
     let temporal = (delta / (count - 24) as f32).sqrt();
     eprintln!("Moving strokes reflected={reflected} RMS {rms}, temporal {temporal}");
     assert!(rms < spatial_limit && temporal < temporal_limit);
+}
+
+#[test]
+fn adaptive_motion_lens_preserves_metal_edge_coverage() {
+    // A vertical half-plane through the axis covers half the pupil on
+    // average. Its projected area must be independent of the material.
+    let mut scene = edge();
+    scene.objects[0].mesh.positions[1].x = 0.;
+    scene.objects[0].mesh.positions[2].x = 0.;
+    scene.meters_per_unit = 0.1;
+    scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 35., 2.);
+    scene.camera.focus = Some(v3(0., 0., 4.));
+    scene.materials[0] = Material::metal(Vec3::ZERO, 0.25);
+    let (w, h) = (192u32, 128u32);
+    let mut r = Renderer::new(w, h).unwrap();
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(None);
+    r.instant_neural = true;
+    let radius = scene.camera.aperture_radius(scene.meters_per_unit)
+        * (1. - 1. / 5.) * h as f32 / (2. * (scene.camera.fov.to_radians() * 0.5).tan());
+    for spp in [1, 2, 4] {
+        let mut bias = 0.;
+        let mut squared = 0.;
+        let mut count = 0;
+        // Integrate one full period of pixel jitter. Compare the raw alpha
+        // to the circular segment at each individual film position.
+        for frame in 1..=16u32 {
+            r.trace(spp, 1, true, 64);
+            let image = r.linear_beauty();
+            let jitter = ((frame % 16 + 1).reverse_bits() as f32) / 4294967296.;
+            for row in image.chunks_exact(w as usize * 4) {
+                for x in 80..112 {
+                    let t = ((w as f32 * 0.5 - x as f32 - jitter) / radius).clamp(-1., 1.);
+                    let target = 0.5 + (t.asin() + t * (1. - t * t).sqrt()) / std::f32::consts::PI;
+                    let error = row[4 * x + 3] - target;
+                    bias += error;
+                    squared += error * error;
+                    count += 1;
+                }
+            }
+        }
+        let mean = bias / count as f32;
+        let rms = (squared / count as f32).sqrt();
+        assert!(mean.abs() < 0.01 && rms < 0.14, "spp={spp}, bias={mean}, rms={rms}");
+    }
+}
+
+#[test]
+fn projection_and_clipping_can_be_changed_independently() {
+    let mut r = Renderer::new(64, 48).unwrap();
+    let mut scene = edge();
+    // The luminous panel is five units from the camera. Keep the probe
+    // well inside its left side in both perspective and orthographic views.
+    let check = |r: &mut Renderer, visible: bool| {
+        r.trace(1, 1, true, 64);
+        let pixel = (24 * 64 + 16) * 4;
+        let a = r.linear_beauty()[pixel + 3];
+        assert_eq!(a, if visible { 1. } else { 0. });
+    };
+    for catcher in [false, true] {
+        scene.shadow_catcher = catcher;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(None);
+        r.set_clip_planes(Some(8.), Some(30.));
+        check(&mut r, false);
+        r.set_clip_planes(Some(4.), Some(30.));
+        check(&mut r, true);
+        r.set_clip_planes(Some(0.1), Some(3.));
+        r.set_projection(true);
+        check(&mut r, false);
+        r.set_clip_planes(None, None);
+        check(&mut r, true);
+        assert_eq!(r.has_shadow_catcher(), catcher);
+        r.set_clip_planes(Some(6.), Some(30.));
+        r.set_projection(false);
+        check(&mut r, false);
+        r.set_clip_planes(Some(4.), Some(2.));
+        check(&mut r, true);
+        assert_eq!(r.has_shadow_catcher(), catcher);
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn temporal_pinhole_keeps_visible_stroke_energy_and_respects_occlusion() {
+    let Ok(mut r) = Renderer::new(128, 72) else {
+        return;
+    };
+    if !r.has_hardware_rt() || !r.metalfx_enabled {
+        return;
+    }
+    r.hardware_rt = true;
+    r.synchronous_metalfx_init = true;
+    r.resampled_gi = false;
+    let mut s = edge();
+    s.camera = Camera::lens(v3(0., 0., 10.), Vec3::ZERO, 24., 0.);
+    let pitch = 10. / 72.;
+    let quad = |x: f32, width: f32, height: f32, z: f32, material| {
+        let mut o = edge().objects.remove(0);
+        o.material = material;
+        for (j, p) in o.mesh.positions.iter_mut().enumerate() {
+            p.x = pitch * if j == 1 || j == 2 { x + width } else { x };
+            p.y = pitch * height * p.y.signum();
+            p.z = z;
+        }
+        o
+    };
+    let black = Material {
+        emission: Vec3::ZERO,
+        ..s.materials[0]
+    };
+    s.materials = vec![
+        black,
+        Material {
+            emission: v3(0.5, 0., 0.),
+            ..black
+        },
+        Material {
+            emission: v3(0., 0., 0.5),
+            ..black
+        },
+    ];
+    // A diagonal stroke spans more than 81 bounding-box pixels. Its
+    // horizontal coverage is 1/4 pixel per row, even as the camera moves.
+    let diagonal = |x: f32, material| {
+        let mut o = quad(x, 0.25, 6., 0., material);
+        for p in &mut o.mesh.positions {
+            p.x += 0.625 * p.y;
+        }
+        o
+    };
+    s.objects = vec![
+        quad(-80., 160., 44., -0.1, 0),
+        quad(-36., 0.25, 6., 0., 1),
+        quad(-35.75, 0.25, 6., 0., 2),
+        quad(-12., 0.25, 6., 0., 1),
+        quad(12., 0.75, 6., 0., 2),
+        diagonal(36., 1),
+        diagonal(36.25, 2),
+        diagonal(0., 1),
+        quad(0., 0.5, 6., -0.05, 1),
+        quad(-6., 12., 10., 0.5, 0),
+    ];
+    r.set_scene(&s, &s.prepare());
+    // A quarter-pixel red line and a three-quarter-pixel blue line against
+    // black. Integrate eight input rows, including the filter tails. The middle
+    // lines must remain hidden. Adjacent vertical and diagonal strokes
+    // share pixels for part of the move and must retain both colors.
+    for rows in [8, 9, 12, 16] {
+        let (width, height) = (16 * rows, 9 * rows);
+        let scale = rows as f32 / 8.;
+        for step in 0..12 {
+            let dx = (step as f32 + 0.27) * pitch / 12.;
+            s.camera.position.x = -dx;
+            s.camera.target.x = -dx;
+            r.set_camera(&s);
+            let (pixels, _) = r
+                .render_instant_metalfx(width, height, 2, 4, 2, step == 0)
+                .unwrap();
+            let energy = |x: u32, channel: usize| {
+                let mut sum = 0.;
+                for y in 4 * rows..5 * rows {
+                    for column in (x - 4) * rows / 8..(x + 5) * rows / 8 {
+                        let i = (y * width + column) as usize;
+                        let p = pixels[4 * i + channel] as f32 / 255.;
+                        sum += if p <= 0.04045 {
+                            p / 12.92
+                        } else {
+                            ((p + 0.055) / 1.055).powf(2.4)
+                        };
+                    }
+                }
+                2. * sum / (scale * rows as f32)
+            };
+            for (x, c, expected) in [
+                (28, 0, 0.25),
+                (28, 2, 0.25),
+                (52, 0, 0.25),
+                (76, 2, 0.75),
+                (100, 0, 0.25),
+                (100, 2, 0.25),
+                (64, 0, 0.),
+                (52, 2, 0.),
+            ] {
+                let actual = energy(x, c);
+                assert!(
+                    (actual - expected).abs() < 0.015,
+                    "scale {scale}, step {step}, x {x}, channel {c}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn native_size_preview_retains_reflected_light_on_moving_print() {
+    // Fine markings reflect light as well as emitting it. Check integrated
+    // contrast across several widths, slopes and subpixel phases.
+    let Ok(mut r) = Renderer::new(160, 96) else {
+        return;
+    };
+    if !r.has_hardware_rt() || !r.metalfx_enabled {
+        return;
+    }
+    r.hardware_rt = true;
+    r.synchronous_metalfx_init = true;
+    r.resampled_gi = false;
+    let mut s = edge();
+    s.camera = Camera::lens(v3(0., 0., 10.), Vec3::ZERO, 24., 0.);
+    let pitch = 10. / 96.;
+    let paper = Material {
+        emission: Vec3::ZERO,
+        base: Vec3::splat(0.21),
+        ..s.materials[0]
+    };
+    let ink = Material {
+        base: Vec3::splat(0.48),
+        emission: Vec3::splat(0.08),
+        ..paper
+    };
+    let marking = s.objects[0].clone();
+    s.materials = vec![paper, ink];
+    for point in &mut s.objects[0].mesh.positions {
+        point.x = 10. * point.x.signum();
+        point.z = -0.002;
+    }
+    let widths = [0.2, 0.39, 0.66, 0.91, 1.05, 1.46, 2.01];
+    for (k, width) in widths.iter().enumerate() {
+        let mut stripe = marking.clone();
+        stripe.material = 1;
+        for p in &mut stripe.mesh.positions {
+            p.y = pitch * 5.5 * p.y.signum();
+            p.x = pitch * ((k as f32 - 3.) * 18. + p.x.signum() * width * 0.5)
+                + (k as f32 - 3.) * 0.06 * p.y;
+        }
+        s.objects.push(stripe);
+    }
+    r.set_scene(&s, &s.prepare());
+    let mut total = 0.;
+    for frame in 0..16 {
+        s.camera.position.x = pitch * (0.298 - (frame as f32 - 7.5) * 0.135);
+        s.camera.target.x = s.camera.position.x;
+        r.set_camera(&s);
+        r.set_ambient([0.32; 3]);
+        let (rgba, _) = r
+            .render_instant_metalfx(160, 96, 2, 4, 3, frame == 0)
+            .unwrap();
+        for k in 0..widths.len() {
+            for y in 45..51 {
+                for x in 20 + 18 * k..32 + 18 * k {
+                    // Undo the neutral curve's shadow toe as well as its
+                    // linear region. The paper alone is below the join.
+                    let p = rgba[4 * (160 * y + x)] as f32 / 255.;
+                    let y = ((p + 0.055) / 1.055).powf(2.4);
+                    let light = if y < 0.04 { 0.4 * y.sqrt() } else { y + 0.04 };
+                    total += (light - 0.21 * 0.32) / (0.08 + (0.48 - 0.21) * 0.32);
+                }
+            }
+        }
+    }
+    let ratio = total / (96. * widths.iter().sum::<f32>());
+    eprintln!("mean integrated coverage {ratio}");
+    assert!(
+        (ratio - 1.).abs() < 0.115,
+        "mean integrated coverage {ratio}"
+    );
 }

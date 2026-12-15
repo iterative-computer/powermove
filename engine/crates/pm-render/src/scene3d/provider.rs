@@ -52,7 +52,15 @@ pub trait Source: Send + Sync + std::any::Any {
         height: u32,
     ) -> Result<Box<dyn Backend>, String>;
 }
+/// A sparse viewer overlay, never part of the rendered image.
+#[derive(Clone, Debug)]
+pub struct FocusGrid {
+    pub width: u32,
+    pub height: u32,
+    pub points: Vec<[f32; 4]>,
+}
 pub trait Backend: Send {
+    fn focus_grid(&mut self, _request: &SceneRequest) -> Option<FocusGrid> { None }
     fn layer_failures(&self) -> &[crate::LayerFailure] { &[] }
     fn pick_surface(&mut self, _request: &SceneRequest, _tier: Tier, _x: f32, _y: f32) -> Result<Option<SurfaceHit>, String> {
         Ok(None)
@@ -132,6 +140,9 @@ pub(crate) struct Pass {
     backend: Option<Box<dyn Backend>>,
 }
 impl Pass {
+    pub fn focus_grid(&mut self, request: &SceneRequest) -> Option<FocusGrid> {
+        self.backend.as_mut()?.focus_grid(request)
+    }
     pub fn layer_failures(&self) -> &[crate::LayerFailure] {
         self.backend.as_ref().map_or(&[],|backend|backend.layer_failures())
     }

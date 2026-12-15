@@ -305,6 +305,25 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
   }
 });
 
+test("focus target arms a viewport pick without changing the number", async () => {
+  const s = snapshot();
+  s.sections[0].rows = [numberRow("camera.focusDistance", "Focus Distance")];
+  const f = fixture(s), p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    expect(p.node("pick-focus").props.label).toBe("Pick Focus Distance");
+    await p.drive("pick-focus", "click");
+    await f.session.settled();
+    expect(f.model.intents).toEqual([
+      { type: "row-action", row: "camera.focusDistance", action: "pick-focus" },
+    ]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
 test("camera Transform presents Position, Point of Interest and one editable Rotation", async () => {
   const s = snapshot();
   if (s.target.kind !== "layers") throw new Error("expected layer selection");

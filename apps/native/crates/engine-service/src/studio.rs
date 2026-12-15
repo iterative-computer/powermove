@@ -390,6 +390,10 @@ impl ViewerSource {
 
 #[cfg(feature = "kernel")]
 impl SceneSource for ViewerSource {
+    fn layer_motion_hints(&self, request: &SceneRequest, layers: &[String]) -> Vec<Option<[f64; 16]>> {
+        self.read(|s| Ok(s.layer_motion_hints(request, layers))).unwrap_or_default()
+    }
+
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
         self.read(|s| s.scene(request))
     }

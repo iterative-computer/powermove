@@ -29,6 +29,69 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(stats['warm_p95_ms'], 35)
         self.assertEqual(stats['warm_over_30fps_budget'], 1)
 
+    def test_single_stall_hidden_by_p95_is_locatable(self):
+        frames = [copy.deepcopy(self.old[0 if i == 0 else 1]) for i in range(25)]
+        for i, row in enumerate(frames):
+            row.update(index=i, sequence_length=len(frames))
+        frames[19]['candidate']['seconds'] = .12
+        report = compare(frames, reversed(frames))
+        stats = report['cases'][0]['after']
+        self.assertEqual(stats['warm_p95_ms'], 20)
+        self.assertAlmostEqual(stats['warm_mean_ms'], (23*20+120)/24)
+        self.assertEqual(stats['warm_max_ms'], 120)
+        self.assertEqual(stats['warm_over_budget_indices'], [19])
+        self.assertEqual(stats['warm_longest_over_budget_run'], 1)
+
+    def test_surfaces_strategy_switch_and_history_loss_even_when_timings_pass(self):
+        for run in (self.old, self.new):
+            for i, row in enumerate(run):
+                row['candidate'].update(strategy='Temporal', history=i > 0,
+                                        requested_indirect_reuse=True, gi_history_available=i > 1)
+        self.new[1]['candidate'].update(strategy='Native', history=False)
+        self.new[2]['candidate']['gi_history_available'] = False
+        report = compare(reversed(self.old), self.new)
+        self.assertFalse(report['regressions'])
+        self.assertEqual(report['path_changed_frames'], 2)
+        case = report['cases'][0]
+        self.assertEqual(case['path_changed_indices'], [1, 2])
+        self.assertEqual([r['strategy'] for r in case['after']['path_runs']],
+                         ['Temporal', 'Native', 'Temporal'])
+
+    def test_missing_history_is_unknown_and_repeated_state_is_compact(self):
+        self.new[1]['candidate']['history'] = False
+        self.new[2]['candidate']['history'] = False
+        case = compare(self.old, self.new)['cases'][0]
+        self.assertEqual(case['path_changed_indices'], [1, 2])
+        runs = case['after']['path_runs']
+        self.assertEqual([r['start'] for r in runs], [0, 1])
+        self.assertIsNone(runs[0]['history'])
+        self.assertIs(runs[1]['history'], False)
+
+    def test_startup_can_reuse_lighting_from_its_own_warmup(self):
+        self.new[0]['candidate'].update(strategy='Temporal', history=False,
+                                        requested_indirect_reuse=True, gi_history_available=True)
+        case = compare(self.old, self.new)['cases'][0]
+        self.assertEqual(case['path_changed_indices'], [0])
+
+    def test_invalid_startup_and_non_numeric_timings_rejected(self):
+        for change in (dict(history=True), dict(gi_history_available=1),
+                       dict(history='false'), dict(strategy=False), dict(seconds=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                rows = copy.deepcopy(self.new)
+                rows[0]['candidate'].update(change)
+                compare(self.old, rows)
+
+    def test_over_budget_runs_follow_frame_order_and_exclude_startup(self):
+        frames = [copy.deepcopy(self.old[0 if i == 0 else 1]) for i in range(6)]
+        for i, row in enumerate(frames):
+            row.update(index=i, sequence_length=len(frames))
+            row['candidate']['seconds'] = 1/30 if i in (2, 5) else .04
+        report = compare([frames[i] for i in (3, 0, 1, 4, 2, 5)], frames)
+        case = report['cases'][0]
+        self.assertEqual(case['before'], case['after'])
+        self.assertEqual(case['before']['warm_over_budget_indices'], [1, 3, 4])
+        self.assertEqual(case['before']['warm_longest_over_budget_run'], 2)
+
     def test_flags_individual_quality_speed_and_memory_losses(self):
         self.new[1]['frame_delta_mae'] = .02
         self.new[2]['frame_delta_mae'] = 0.
@@ -60,6 +123,9 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(report['cases']), 3)
         for case in report['cases']:
             self.assertIsNone(case['before']['warm_p95_ms'])
+            self.assertIsNone(case['before']['warm_mean_ms'])
+            self.assertIsNone(case['before']['warm_max_ms'])
+            self.assertEqual(case['before']['warm_over_budget_indices'], [])
             self.assertIsNone(case['before']['max_device_bytes'])
 
     def test_overlapping_orbits_retain_their_own_reference(self):

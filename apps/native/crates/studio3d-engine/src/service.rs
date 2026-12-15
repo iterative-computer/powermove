@@ -1,7 +1,7 @@
 //! Worker-owned rendering facade. The core lane supplies evaluated scenes by
 //! stable ID; a compositor consumes per-layer textures from the shared trace.
 use crate::extract::{Extracted, Extractor, SceneInput, SceneRequest, SceneSource};
-use crate::gpu::{PresentTarget, Renderer};
+use crate::gpu::{PhotonBudget, PresentTarget, Renderer};
 
 // Keep the sampling grid stable through a camera move. On dense scenes
 // reserve frame time for reconstruction and compositing. Small previews
@@ -15,6 +15,9 @@ fn live_size(width: u32, height: u32, limit_rays: bool) -> (u32, u32) {
     let scale = (PIXELS / area).sqrt();
     ((f64::from(width) * scale).ceil() as u32, (f64::from(height) * scale).ceil() as u32)
 }
+
+/// Playback trades resolution and path count for pace from this size up.
+const DENSE_TRIANGLES: usize = 250_000;
 
 // A full 714 x 402 temporal pass fits the lake's 33 ms render budget on M5.
 // Preserve native coverage below that size and use the same reconstruction
@@ -36,12 +39,39 @@ struct GeometryIdentity {
     instances: Vec<crate::extract::MeshInstance>,
 }
 impl GeometryIdentity {
-    fn shape(e: &Extracted) -> [usize; 3] {
-        [e.tlas_capacity, e.sdata_len, e.prepared.materials.len()]
+    fn same_layout(old: &Extracted, new: &Extracted) -> bool {
+        // The streamed path can grow the light/world buffer independently
+        // of mesh acceleration structures. The software path cannot.
+        old.tlas_capacity == new.tlas_capacity
+            && old.rt_joins == new.rt_joins
+            && old.placement_order.len() == new.placement_order.len()
+            && old.prepared.materials.len() == new.prepared.materials.len()
+            && (old.sdata_len == new.sdata_len || new.rt_stream.is_some())
     }
+    // Only used after checking mesh bindings and texture identity.
+    fn only_map_controls_changed(&self, next: &Extracted) -> bool {
+        let old = &self.extracted;
+        if old.world_generation == next.world_generation
+            || old.environment_generation != next.environment_generation
+            || old.prepared.lights.len() != next.prepared.lights.len()
+            || old.placement_order != next.placement_order
+        {
+            return false;
+        }
+        // Lights and all placement rows precede the world header.
+        let end = next.prepared.lights.len() * 4 + next.placement_order.len() * 9;
+        let a = &old.prepared;
+        let b = &next.prepared;
+        bytemuck::cast_slice::<_, u8>(&a.sdata[..end]) == bytemuck::cast_slice::<_, u8>(&b.sdata[..end])
+            && bytemuck::cast_slice::<_, u8>(&a.materials) == bytemuck::cast_slice::<_, u8>(&b.materials)
+            && bytemuck::cast_slice::<_, u8>(&a.nodes[..old.tlas_capacity])
+                == bytemuck::cast_slice::<_, u8>(&b.nodes[..next.tlas_capacity])
+    }
+
     fn matches(&self, input: &SceneInput) -> bool {
         use std::sync::Arc;
         self.instances.len() == input.instances.len()
+            && self.extracted.accepts_placements(&input.instances)
             && self.instances.iter().zip(&input.instances).all(|(a,b)| {
                 Arc::ptr_eq(&a.mesh,&b.mesh)
                     && match (&a.attributes,&b.attributes) {
@@ -59,12 +89,20 @@ impl GeometryIdentity {
 // have been released on the retained snapshot, fall back to the exact 256-bit
 // geometry digest and buffer counts.
 fn same_geometry(a: &Extracted, b: &Extracted) -> bool {
-    if GeometryIdentity::shape(a) != GeometryIdentity::shape(b)
+    if !GeometryIdentity::same_layout(a, b)
         || a.position_count != b.position_count
         || a.triangle_count != b.triangle_count
         || a.blas_node_count != b.blas_node_count
     {
         return false;
+    }
+    // Equal packed triangles can still be partitioned into different BLASes.
+    // Reusing the old ranges would move triangles with the wrong instance.
+    let ranges = |g: &pm_studio::gpu::RtGeometry| (g.first_vertex, g.vertex_count);
+    match (&a.prepared.instancing, &b.prepared.instancing) {
+        (Some(x), Some(y)) if x.geometries.iter().map(ranges).eq(y.geometries.iter().map(ranges)) => {}
+        (None, None) => {}
+        _ => return false,
     }
     if !a.prepared.positions.is_empty() && !b.prepared.positions.is_empty() {
         return bytemuck::cast_slice::<_, u8>(&a.prepared.positions)
@@ -119,15 +157,40 @@ pub struct RenderedScene {
 
 #[derive(Clone, Copy)]
 struct PreviewCamera {
+    illumination: motion::Illumination,
     non_camera_start: usize,
     eye: crate::math::Vec3,
     forward: crate::math::Vec3,
     up: crate::math::Vec3,
     radius: f32,
     tan_half_fov: f32,
+    focus_blur_px: f32,
+}
+
+// For a fixed lens, refocusing moves the marginal ray by the difference
+// of these projected radii at every depth, independent of scene bounds.
+// Retain slow focus pulls and ignore subpixel noise in the focus distance.
+fn focus_follows(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 2.0_f32.max(0.25 * a.abs().max(b.abs()))
+}
+
+// A moving light can invalidate the photon grid on every frame. Forecast
+// only when entering playback. Once underway, normal placement updates
+// can start a new capture as soon as the lighting is stable again.
+#[cfg(any(test, all(feature = "metalfx", target_os = "macos")))]
+fn starts_playback(prev_tier: Option<Tier>, prev: Option<&SceneRequest>, next: &SceneRequest) -> bool {
+    prev_tier != Some(Tier::QualityPlayback)
+        || prev.is_none_or(|p| p.composition != next.composition || p.revision != next.revision)
 }
 
 impl PreviewCamera {
+    fn same_scene(self, last: Self, old: &[u8], key: &[u8]) -> bool {
+        match (old.get(last.non_camera_start..), key.get(self.non_camera_start..)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     // If a slow frame advances the playback clock past the usual history
     // limit, repeated warm-ups can keep us over budget indefinitely. Permit
     // only small forward camera moves over unchanged scene and lens data.
@@ -136,8 +199,9 @@ impl PreviewCamera {
             && self.forward.dot(last.forward) >= 0.9998
             && self.up.dot(last.up) >= 0.9998
             && self.tan_half_fov == last.tan_half_fov
+            && (self.focus_blur_px - last.focus_blur_px).abs() <= 0.5
             && (self.eye - last.eye).length() <= self.radius.min(last.radius) * 0.02
-            && old[last.non_camera_start..] == key[self.non_camera_start..]
+            && self.same_scene(last, old, key)
     }
 
     // A nearby timeline tick can still be a hard cut. Keep the export
@@ -146,7 +210,9 @@ impl PreviewCamera {
         (self.eye - prev.eye).length() <= self.radius.min(prev.radius) * 0.4
             && self.forward.dot(prev.forward) >= 0.94
             && self.up.dot(prev.up) >= 0.94
-            && (0.8..=1.25).contains(&(self.tan_half_fov / prev.tan_half_fov))
+            && focus_follows(self.focus_blur_px, prev.focus_blur_px)
+            && self.illumination.follows(prev.illumination)
+            && motion::zoom_follows(self.tan_half_fov, prev.tan_half_fov)
     }
 }
 
@@ -215,6 +281,7 @@ enum PrepareOutcome {
 }
 
 struct PreparedScene {
+    preview_shading_cut: bool,
     preview_camera: PreviewCamera,
     quality: Option<crate::extract::FinalQuality>,
     live_quality: Option<crate::extract::FinalQuality>,
@@ -227,9 +294,12 @@ struct PreparedScene {
     width: u32,
     height: u32,
     features: Features,
+    /// Expensive to trace: dense geometry or a large light rig.
+    heavy: bool,
     export: Option<motion::Export>,
     outputs: Vec<(String, u32, bool)>,
     combined_all: bool,
+    separate_backdrop: bool,
     key: Vec<u8>,
     resource_start: usize,
     adaptive: crate::environment::AdaptiveSampling,
@@ -261,6 +331,7 @@ pub trait FastRenderer: Send {
 #[derive(Default)]
 pub struct StudioService {
     renderer: Option<Renderer>,
+    pub(crate) synchronous_metalfx_init: bool,
     shared_device: Option<(wgpu::Device, wgpu::Queue)>,
     extractor: Extractor,
     fast: Option<Box<dyn FastRenderer>>,
@@ -270,6 +341,7 @@ pub struct StudioService {
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     geometry_identity: Option<GeometryIdentity>,
+    photon_layer_worlds: Vec<Option<[f64; 16]>>,
     resource_start: usize,
     geometry_uploads: u64,
     scene_updates: u64,
@@ -282,6 +354,12 @@ pub struct StudioService {
 }
 
 impl StudioService {
+    /// Wait for MetalFX initialization when comparing pixels across fresh
+    /// sessions. The interim scaler can round differently on identical input.
+    pub fn for_image_comparison() -> Self {
+        Self { synchronous_metalfx_init: true, ..Self::default() }
+    }
+
     /// A calibration's next cold pass must include a fresh photon bootstrap.
     /// Geometry and pipelines remain retained; ordinary renders reuse the map.
     pub fn reset_caustic_map(&mut self) {
@@ -291,6 +369,21 @@ impl StudioService {
             r.set_precomputed_caustics(true);
         }
     }
+    // Only sample the already presented view. No scene preparation, camera
+    // change, rendering, or invalidation of the temporal history.
+    pub(crate) fn focus_grid(&mut self, request: &SceneRequest) -> Option<pm_render::scene3d::provider::FocusGrid> {
+        let (last, _) = self.previous.as_ref()?;
+        if last.composition != request.composition || last.ticks != request.ticks
+            || last.revision != request.revision || self.previous_tier == Some(Tier::Fast) {
+            return None;
+        }
+        let longest = request.width.max(request.height).max(1) as f32;
+        let side = |n| (96. * n as f32 / longest).round().clamp(1., 96.) as u32;
+        let (width, height) = (side(request.width), side(request.height));
+        let points = self.renderer.as_mut()?.focus_points(width, height);
+        Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
+    }
+
     /// Top-left normalized composition coordinates, pinhole camera, world-space
     /// point/normal. Synchronizes the immutable scene without tracing a frame.
     pub fn pick_surface(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
@@ -336,7 +429,7 @@ impl StudioService {
 
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut Renderer, String> {
         if self.renderer.is_none() {
-            let renderer = if let Some((device, queue)) = &self.shared_device {
+            let mut renderer = if let Some((device, queue)) = &self.shared_device {
                 let rt = device
                     .features()
                     .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
@@ -352,6 +445,7 @@ impl StudioService {
             } else {
                 Renderer::new(width, height)?
             };
+            renderer.synchronous_metalfx_init = self.synchronous_metalfx_init;
             self.renderer = Some(renderer);
         }
         Ok(self.renderer.as_mut().unwrap())
@@ -398,8 +492,9 @@ impl StudioService {
     }
 
     /// Bottom-up render that coalesces all contiguous plain Studio layers into
-    /// one combined output texture (with an empty layer id) when `layers` covers
-    /// every Studio output layer. Falls back to per-layer textures otherwise.
+    /// one texture with an empty layer id. Temporal rendering can also leave
+    /// a separate world output when the group contains every model. Other
+    /// partial groups fall back to individual masks.
     pub fn render_bottom_up_combined(
         &mut self,
         source: &dyn SceneSource,
@@ -489,17 +584,30 @@ impl StudioService {
             std::sync::Arc::new(self.extractor.extract(&input)?)
         };
         validate_frame(&input, &extracted, reused)?;
+        let scene_bound = (extracted.bounds.1 - extracted.bounds.0)
+            .length()
+            .max(0.001)
+            * 0.5;
+        // Lighting and materials can animate within one revision. Compare
+        // the previous upload before replacing it, skipping camera-only moves.
+        let preview_shading_cut = !reused && matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && self.geometry_identity.as_ref().is_some_and(|old| {
+                motion::light_cut(
+                    &old.extracted.prepared.lights,
+                    &extracted.prepared.lights,
+                    scene_bound,
+                ) || motion::reflection_cut(
+                    &old.extracted.prepared.materials,
+                    &extracted.prepared.materials,
+                    input.scene.exposure,
+                )
+            });
         let compile_ms = compile_start.elapsed().as_secs_f64()*1000.;
         let upload_start = std::time::Instant::now();
-        // Orthographic reference views retain full pixel coverage and four
-        // stratified samples; low-albedo procedurally colored terrain keeps
-        // linear guided filtering in half-res Live so exposure stays within 5%.
-        let live_guided = input.view.orthographic_span.is_some()
-            || extracted
-                .prepared
-                .materials
-                .iter()
-                .any(|m| m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0);
+        // Orthographic reference views keep full pixel coverage and spatial
+        // filtering. Everything else, including vertex-colored terrain, shares
+        // the export shader and denoiser, so it keeps its exposure at rest.
+        let live_guided = input.view.orthographic_span.is_some();
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && denoise == Denoise::Oidn
@@ -533,7 +641,7 @@ impl StudioService {
         }
         let geometry_changed = self.geometry_identity.as_ref().is_none_or(|old| {
             if same_meshes {
-                GeometryIdentity::shape(&old.extracted) != GeometryIdentity::shape(&extracted)
+                !GeometryIdentity::same_layout(&old.extracted, &extracted)
             } else {
                 !same_geometry(&old.extracted, &extracted)
             }
@@ -550,6 +658,20 @@ impl StudioService {
         }
         let epoch = self.geometry_uploads + u64::from(geometry_changed);
         let textures_changed = self.texture_uploads == 0 || self.uploaded_maps != input.maps;
+        let (screen_changed, coverage_changed) = if !reused && !textures_changed
+            && matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && let (Some(old), Some(maps), Some(renderer)) =
+                (&self.geometry_identity, &input.maps, &self.renderer)
+        {
+            let before = &old.extracted.prepared.materials;
+            let after = &extracted.prepared.materials;
+            (
+                motion::screen_changed(before, after, maps, input.scene.exposure),
+                renderer.coverage_binding_changed(before, after),
+            )
+        } else {
+            (false, false)
+        };
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
         let (key, resource_start, stable) = content(&input, &extracted, epoch, texture_epoch, &auxiliary);
         let mut outputs: Vec<_> = extracted
@@ -570,12 +692,19 @@ impl StudioService {
         }
         if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
         let combined_all = combined_layers.is_some_and(|l| covers_all_outputs(l, &outputs));
+        // Adjustment layers may sit between a contiguous stack of models and
+        // the world. Only combine the models when the remaining output has
+        // no geometry. Keep the authored owner of the background.
+        let separate_backdrop = failures.is_empty() && combined_layers.is_some_and(|layers| {
+            can_group_geometry(layers, &outputs, extracted.layers.len())
+        });
         if let Some(flip_y) = hold_flip_y
             && failures.is_empty()
             && !geometry_changed
             && !textures_changed
             && let Some(r) = self.renderer.as_ref()
             && let Some(held) = self.held_frame.as_mut()
+            && has_separate_backdrop(&held.layers) == separate_backdrop
             && held.try_reuse(&request, tier, flip_y, combined_all, effective_quality, &key)
         {
             let layers = held.layers.clone();
@@ -648,7 +777,7 @@ impl StudioService {
         let _ = path;
         let (mut width, mut height) = match tier {
             Tier::QualityLive | Tier::QualityPlayback if input.view.orthographic_span.is_none() => {
-                let dense = extracted.triangle_count >= 250_000;
+                let dense = extracted.triangle_count >= DENSE_TRIANGLES;
                 let reconstruct = !live_guided && cfg!(all(feature = "metalfx", target_os = "macos"));
                 if tier == Tier::QualityPlayback && reconstruct {
                     playback_size(request.width, request.height, dense)
@@ -706,9 +835,10 @@ impl StudioService {
         // An editor drag can move an object arbitrarily far at a fixed playhead.
         // The water, shadows and newly exposed surfaces have no motion vectors
         // for the removed reflection. Keep camera-only and animation history.
-        if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && (changed || geometry_changed || textures_changed)
-            && self.previous.as_ref().is_some_and(|(prev, _)| prev.ticks == request.ticks)
-        {
+        let edited_at_playhead = matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && (changed || geometry_changed || textures_changed)
+            && self.previous.as_ref().is_some_and(|(prev, _)| prev.ticks == request.ticks);
+        if edited_at_playhead || screen_changed {
             r.invalidate_history();
         }
         let texture_start = std::time::Instant::now();
@@ -734,11 +864,55 @@ impl StudioService {
         }
         let texture_ms = texture_start.elapsed().as_secs_f64() * 1000.;
         let mut streamed_digest: Option<[u64; 4]> = None;
-        if changed || geometry_changed {
+        // Leave acceleration structures and analytic caustics alone when
+        // only the map controls change. Camera and view are set below.
+        let map_updated = changed && !geometry_changed && !textures_changed && same_meshes
+            && extracted.rt_stream.is_some()
+            && input.scene.world.hdri.as_ref().zip(self.geometry_identity.as_ref())
+                .is_some_and(|(map, old)| {
+                    old.only_map_controls_changed(&extracted)
+                        && r.refresh_streamed_map_controls(
+                            map.packed_controls(),
+                            old.extracted.world_generation,
+                            extracted.world_generation,
+                        )
+                });
+        if (changed || geometry_changed) && !map_updated {
+            // Compare against the previous upload, even across a run of frames
+            // in which motion was too small to change a GPU transform.
+            r.reuse_photon_paths = matches!(tier, Tier::Final { .. })
+                || crate::gpu::photon_replay_in_previews();
+            let worlds = if hw_rt && crate::gpu::photon_replay_enabled() && r.reuse_photon_paths {
+                source.layer_motion_hints(&request, &extracted.layers)
+            } else {
+                Vec::new()
+            };
+            let prior = std::mem::replace(&mut self.photon_layer_worlds, worlds);
+            let moving: Vec<_> = self.photon_layer_worlds.iter().zip(&prior)
+                .map(|(a, b)| matches!((a, b), (Some(x), Some(y)) if x != y))
+                .collect();
             if reused && !geometry_changed {
-                r.update_instance_placements(&input.scene, &extracted.prepared);
+                r.update_placements_with_motion_hints(
+                    &input.scene, &extracted.prepared, &extracted.photon_bounds, &moving,
+                );
             } else if let Some(stream) = &extracted.rt_stream {
                 let instancing = extracted.prepared.instancing.as_ref().unwrap();
+                let resident = r.uploaded_world_generation();
+                if !geometry_changed
+                    && resident != Some(extracted.world_generation)
+                    && let Some(old) = self.geometry_identity.as_ref().map(|g| &g.extracted)
+                    && old.environment_generation == extracted.environment_generation
+                    && old.prepared.instancing.as_ref().is_some_and(|i| {
+                        i.placements.len() == instancing.placements.len()
+                    })
+                {
+                    r.refresh_streamed_light_table(
+                        &extracted.prepared,
+                        extracted.sdata_len,
+                        old.world_generation,
+                        extracted.world_generation,
+                    );
+                }
                 let need_world = geometry_changed
                     || r.uploaded_world_generation() != Some(extracted.world_generation);
                 let world_upload = if need_world {
@@ -766,10 +940,28 @@ impl StudioService {
                 } else {
                     None
                 };
+                let world_start = extracted.prepared.lights.len() * 4 + instancing.placements.len() * 9;
+                // Moving lamps leave the light paths of every other lamp intact.
+                // The fog and map header must match too. It follows the light
+                // and placement rows, which have already kept their counts.
+                if !geometry_changed
+                    && !textures_changed
+                    && let Some(old) = self.geometry_identity.as_ref().map(|g| &g.extracted)
+                    && bytemuck::cast_slice::<_, u8>(&old.prepared.materials)
+                        == bytemuck::cast_slice::<_, u8>(&extracted.prepared.materials)
+                    && old.environment_generation == extracted.environment_generation
+                    && old.prepared.lights.len() == extracted.prepared.lights.len()
+                    && old.prepared.sdata.get(world_start..) == extracted.prepared.sdata.get(world_start..)
+                {
+                    let lights = motion::changed_lights(&old.prepared.lights, &extracted.prepared.lights);
+                    r.expect_light_motion(&extracted.photon_bounds, moving, lights);
+                }
                 let compute_digest = !extracted.digest_ready;
                 let mut acc = [0u64; 4];
                 let mut streamed_any = false;
                 let mat_counts = stream.material_tri_counts(extracted.prepared.materials.len());
+                // Select the same caustic variant during upload as the pending trace.
+                r.caustics_enabled = effective_quality.is_none_or(|q| q.caustics);
                 r.set_instanced_scene_streamed(
                     &input.scene,
                     &extracted.prepared,
@@ -811,8 +1003,8 @@ impl StudioService {
                 );
             }
             self.geometry_uploads += u64::from(geometry_changed);
-            self.scene_updates += 1;
         }
+        self.scene_updates += u64::from(changed || geometry_changed);
         if !reused {
             // Release immutable CPU copies of positions, tris, BLAS nodes, and
             // world trailer now that they are resident on the GPU; retain TLAS
@@ -833,14 +1025,22 @@ impl StudioService {
             eprintln!("STUDIO_PREPARE_TIMING ticks={} geometry_ms={geometry_ms:.3} scene_compile_ms={compile_ms:.3} resource_upload_ms={:.3} texture_upload_ms={texture_ms:.3} positions={} triangles={} geometry_changed={geometry_changed} textures_changed={textures_changed}", request.ticks, upload_start.elapsed().as_secs_f64()*1000., extracted.position_count, extracted.triangle_count);
         }
         let c = input.scene.camera;
-        let (f_cam, _, up_cam) = input
+        let (f_cam, right_cam, up_cam) = input
             .view
             .basis
             .map_or_else(|| c.basis(), |b| (b[0], b[1], b[2]));
-        let scene_bound = (extracted.bounds.1 - extracted.bounds.0)
-            .length()
-            .max(0.001)
-            * 0.5;
+        let radius = c.aperture_radius(input.scene.meters_per_unit);
+        let focus = c.focus.map_or_else(
+            || (c.target - c.position).length(),
+            |p| (p - c.position).dot(f_cam),
+        );
+        let tan_half_fov = (0.5 * c.fov.to_radians()).tan();
+        let focus_blur_px = if radius > 0. && input.view.orthographic_span.is_none() {
+            radius * request.height as f32 * input.view.iris[3].max(1.)
+                / (2. * tan_half_fov * focus.max(1e-6))
+        } else {
+            0.
+        };
         if reset {
             r.set_camera(&input.scene);
             // Ordinary native layers leave uncovered/alpha-tested samples for
@@ -849,27 +1049,16 @@ impl StudioService {
                 input.view.backdrop_opaque.unwrap_or(input.scene.shadow_catcher)
                     .then(||input.scene.backdrop.to_array()),
             );
-            let (f, right, up) = input
-                .view
-                .basis
-                .map_or_else(|| c.basis(), |b| (b[0], b[1], b[2]));
-            let radius = c.aperture_radius(input.scene.meters_per_unit);
-            let focus = c.focus.map_or((c.target - c.position).length(), |p| {
-                (p - c.position).dot(f)
-            });
-            let tan = input
-                .view
-                .orthographic_span
-                .unwrap_or_else(|| (c.fov.to_radians() * 0.5).tan());
+            let tan = input.view.orthographic_span.unwrap_or(tan_half_fov);
             let center = (extracted.bounds.0 + extracted.bounds.1) * 0.5;
             let bound = scene_bound;
             let ground = input.view.ground.unwrap_or(input.scene.environment.1);
             r.set_view(
                 [
                     c.position.to4(radius),
-                    f.to4(focus),
-                    right.to4(tan * width as f32 / height as f32),
-                    up.to4(tan),
+                    f_cam.to4(focus),
+                    right_cam.to4(tan * width as f32 / height as f32),
+                    up_cam.to4(tan),
                 ],
                 ground.to4(input.view.floor_y),
                 input.view.shadows,
@@ -889,13 +1078,16 @@ impl StudioService {
             }
         }
         Ok(PrepareOutcome::Ready(Box::new(PreparedScene {
+            preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
             preview_camera: PreviewCamera {
+                illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
                 non_camera_start: stable.start,
                 eye: c.position,
                 forward: f_cam,
                 up: up_cam,
                 radius: scene_bound,
-                tan_half_fov: (0.5 * c.fov.to_radians()).tan(),
+                tan_half_fov,
+                focus_blur_px,
             },
             quality,
             live_quality,
@@ -907,6 +1099,7 @@ impl StudioService {
             width,
             height,
             features,
+            heavy: features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES,
             export: match (quality, tier) {
                 (Some(q), Tier::Final { samples, .. }) if instant_export || instant_cycles => {
                     Some(motion::Export {
@@ -917,12 +1110,9 @@ impl StudioService {
                             forward: f_cam,
                             up: up_cam,
                             radius: scene_bound,
-                            focus: (c.f_stop > 0.).then(|| {
-                                c.focus.map_or_else(
-                                    || (c.target - c.position).length(),
-                                    |p| (p - c.position).dot(f_cam),
-                                )
-                            }),
+                            focus: (c.f_stop > 0.).then_some(focus),
+                            focus_blur_px,
+                            tan_half_fov,
                             transforms: extracted
                                 .prepared
                                 .instancing
@@ -946,6 +1136,7 @@ impl StudioService {
             },
             outputs,
             combined_all,
+            separate_backdrop,
             key,
             resource_start,
             orthographic: input.view.orthographic_span.is_some(),
@@ -1001,6 +1192,7 @@ impl StudioService {
         let prior_preview = self.last_preview_camera.take();
         let prior_trace_size = self.last_trace_size.take();
         let PreparedScene {
+            preview_shading_cut,
             preview_camera,
             quality,
             live_quality,
@@ -1013,9 +1205,11 @@ impl StudioService {
             mut width,
             mut height,
             features,
+            heavy,
             mut export,
             outputs,
             combined_all,
+            separate_backdrop,
             key,
             resource_start,
             adaptive,
@@ -1024,6 +1218,8 @@ impl StudioService {
         } = prepared;
         let r = self.renderer.as_mut().unwrap();
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
+        r.lean_paths = false;
+        r.preserve_highlights = tier != Tier::QualityPlayback;
         r.resampled_gi = live
             && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
         let mut reuse = false;
@@ -1045,6 +1241,7 @@ impl StudioService {
                     && failures.is_empty()
                     && let Some((layers, samples)) = &old.held
                     && (layers.len() == 1 && layers[0].layer.is_empty()) == combined_all
+                    && has_separate_backdrop(layers) == separate_backdrop
                 {
                     next.temporal = old.temporal;
                     next.held = old.held.clone();
@@ -1081,6 +1278,16 @@ impl StudioService {
             }
         }
         drop(prior_export);
+        // Lamps or objects that move retrace the caustic map on every frame of an
+        // export. History averages an eighth of the photons to the same picture.
+        // A map that can be kept is refined to the full count once.
+        let lean_map = moving && heavy
+            && quality.is_some_and(|q| !q.unhurried());
+        self.renderer.as_mut().unwrap().set_photon_budget(match tier {
+            Tier::QualityPlayback if heavy => PhotonBudget::Lean,
+            _ if live || lean_map => PhotonBudget::Preview,
+            _ => PhotonBudget::Complete,
+        });
         // Begin a sequence at full native quality. Only move to temporal
         // reconstruction on verified motion; the first temporal frame warms
         // its own history. Thin detail and refractive single layers stay native.
@@ -1187,21 +1394,20 @@ impl StudioService {
                         .previous_tier
                         .is_some_and(|prev| matches!(prev, Tier::QualityLive | Tier::QualityPlayback))
                         && prior_trace_size == Some((width, height)));
-                compatible_tier
+                compatible_tier && !preview_shading_cut
                     && prior_trace_size == Some((width, height))
                     && prior_preview.is_some_and(|last| preview_camera.follows(last))
                     && self.previous.as_ref().is_some_and(|(prev, old)| {
-                        let same_non_camera = prior_preview.is_some_and(|last| {
-                            old.get(last.non_camera_start..)
-                                == Some(&key[preview_camera.non_camera_start..])
-                        });
                         prev.composition == request.composition
+                            // A large scene key includes every material and placement.
+                            // Compare it only for same-tick edits or bridging a gap.
                             && (prev.revision == request.revision
-                                || (prev.ticks == request.ticks && same_non_camera))
+                                || (prev.ticks == request.ticks
+                                    && prior_preview.is_some_and(|last| {
+                                        preview_camera.same_scene(last, old, &key)
+                                    })))
                             && prev.width == request.width
                             && prev.height == request.height
-                            && (prev.ticks != request.ticks
-                                || old.get(self.resource_start..) == Some(&key[resource_start..]))
                             && (prev.ticks.abs_diff(request.ticks)
                                 <= (pm_protocol::common::TICKS_PER_SECOND / 8) as u64
                                 || (tier == Tier::QualityPlayback
@@ -1229,15 +1435,56 @@ impl StudioService {
             } else {
                 (2u32, 4u32)
             };
-            let instant_spp = export.as_ref().map_or(instant_spp, |state| {
-                state.lighting_samples(instant_spp)
-            });
+            // In a heavy scene, accumulated history does more than extra paths in
+            // a frame that is about to be replaced. Cuts, stills and the Final
+            // preset keep the complete per-material budget.
+            let lean = consecutive && heavy
+                && (tier == Tier::QualityPlayback || export.is_some() && !q.unhurried());
+            let instant_spp = if lean { 1 } else {
+                export.as_ref().map_or(instant_spp, |state| state.lighting_samples(instant_spp))
+            };
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
+            r.lean_paths = lean;
             r.sampling_policy = q.sampling;
             r.caustics_enabled = q.caustics;
             r.set_precomputed_caustics(q.caustics);
             r.set_time_seed(salt);
+            // Use the cold frame's photon pass to initialize the optional
+            // playback cache. A future pose supplies only a guard extent.
+            // Reversals, edits and seeks still have to pass containment.
+            if tier == Tier::QualityPlayback
+                && r.needs_photon_forecast()
+                && starts_playback(self.previous_tier, self.previous.as_ref().map(|(p, _)| p), &request)
+                && let Some(scene) = &self.geometry_identity
+                && !scene.extracted.photon_bounds.is_empty()
+                && self.photon_layer_worlds.iter().any(Option::is_some)
+                && let Some(ticks) = request
+                    .ticks
+                    .checked_add(2 * pm_protocol::common::TICKS_PER_SECOND)
+            {
+                let future = SceneRequest {
+                    ticks,
+                    ..request.clone()
+                };
+                let forecast = source.layer_motion_hints(&future, &scene.extracted.layers);
+                let travel: Vec<_> = self
+                    .photon_layer_worlds
+                    .iter()
+                    .zip(forecast)
+                    .map(|(now, next)| match (now, next) {
+                        (Some(a), Some(b)) if *a != b => {
+                            Some(std::array::from_fn(|i| (b[12 + i] - a[12 + i]) as f32))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                r.forecast_photon_paths(
+                    &scene.extracted.prepared,
+                    &scene.extracted.photon_bounds,
+                    &travel,
+                );
+            }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let mut layers = Vec::with_capacity(if combined_all { 1 } else { outputs.len() });
             let mut metalfx_ok = true;
@@ -1268,9 +1515,21 @@ impl StudioService {
                     }
                 }
             } else {
+                let grouped;
+                let outputs = if separate_backdrop {
+                    let (backdrop, geometry) = outputs.split_last().unwrap();
+                    grouped = [(String::new(), 0, geometry.iter().any(|l| l.2)), backdrop.clone()];
+                    grouped.as_slice()
+                } else {
+                    outputs.as_slice()
+                };
                 let direct_ring = outputs.len() <= 2;
                 for (index, (layer, mask, include_void)) in outputs.iter().enumerate() {
-                    r.set_output_mask(Some(*mask), *include_void);
+                    if separate_backdrop && index == 0 {
+                        r.set_temporal_geometry_mask(*include_void);
+                    } else {
+                        r.set_temporal_layer_mask(*mask, *include_void, outputs.len());
+                    }
                     match r.render_instant_metalfx_texture(
                         request.width,
                         request.height,
@@ -1333,7 +1592,10 @@ impl StudioService {
                 timings.export_path = Some(Path::Temporal);
                 self.last_preview_camera = interactive.then_some(preview_camera);
                 self.last_trace_size = Some((width, height));
-                timings.reused_history = consecutive;
+                // A texture upload or clip change can invalidate the scaler
+                // even during a continuous move. Warmup passes within this
+                // frame don't constitute history from the previous frame.
+                timings.reused_history = consecutive && timings.pipeline.metalfx_history_available;
                 if let Some(state) = &mut export {
                     state.temporal = true;
                     if failures.is_empty() {
@@ -1382,7 +1644,7 @@ impl StudioService {
             self.last_instant_export = None;
         }
         #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
-        let _ = (instant_export, temporal_motion, instant_cycles, features, prior_preview, prior_trace_size, preview_camera, live_quality);
+        let _ = (instant_export, temporal_motion, instant_cycles, features, heavy, prior_preview, prior_trace_size, preview_camera, preview_shading_cut, live_quality);
         let r = self.renderer.as_mut().unwrap();
         r.live = live;
         r.sampling_policy=quality.map_or(Default::default(),|q|q.sampling);
@@ -1682,6 +1944,15 @@ impl StudioService {
     }
 }
 
+fn has_separate_backdrop(layers: &[LayerTexture]) -> bool {
+    layers.len() == 2 && layers[0].layer.is_empty()
+}
+
+fn can_group_geometry(layers: &[&str], outputs: &[(String, u32, bool)], objects: usize) -> bool {
+    outputs.len() == objects + 1
+        && covers_all_outputs(layers, &outputs[..objects])
+}
+
 fn covers_all_outputs(layers: &[&str], outputs: &[(String, u32, bool)]) -> bool {
     layers.len() == outputs.len()
         && outputs.len() >= 2
@@ -1718,20 +1989,22 @@ fn content(
         )
         .as_bytes(),
     );
+    // The lens angle is part of the camera above. Motion vectors follow a
+    // gradual zoom, so it must not read as a change of scene.
     for value in [
-        c.fov,
         c.f_stop,
-        c.focal_mm,
         input.scene.exposure,
         input.scene.meters_per_unit,
     ] {
         key.extend_from_slice(&value.to_le_bytes());
     }
+    // Texture uploads have their own path. Keep the epoch in the hold and
+    // export keys, but don't rebuild the scene when only screen pixels change.
+    key.extend_from_slice(&texture_epoch.to_le_bytes());
     let resource_start = key.len();
     // Camera, softbox and instance poses are checked separately. Other transport
     // inputs must match byte-for-byte, including visibility and TLAS slot order.
     key.extend_from_slice(&geometry_epoch.to_le_bytes());
-    key.extend_from_slice(&texture_epoch.to_le_bytes());
     let light_end = p.lights.len() * 4;
     let world_start = light_end + e.placement_order.len() * 9;
     for data in [
@@ -1746,6 +2019,11 @@ fn content(
         for i in [3, 4, 5] {
             key.extend_from_slice(&rows[i][3].to_le_bytes());
         }
+    }
+    // Map edits can now reuse the environment data. Export still needs
+    // to reject old lighting even when only rotation or intensity changes.
+    if let Some(map) = &input.scene.world.hdri {
+        key.extend_from_slice(bytemuck::bytes_of(&map.packed_controls()));
     }
     let stable_end = key.len();
     // Exact holds and GPU uploads must still see every change in light pose.
@@ -1882,20 +2160,42 @@ mod tests {
         scene::Material,
     };
     #[test]
+    fn photon_forecast_is_only_seeded_at_playback_start() {
+        let prev = SceneRequest {
+            composition: "street".into(), revision: 3, ticks: 0, width: 714, height: 402,
+        };
+        let next = SceneRequest { ticks: 23_520_000, ..prev.clone() };
+        let playing = Some(Tier::QualityPlayback);
+        assert!(starts_playback(None, None, &next));
+        assert!(starts_playback(Some(Tier::QualityLive), Some(&prev), &next));
+        assert!(!starts_playback(playing, Some(&prev), &next));
+        assert!(!starts_playback(playing, Some(&next), &prev));
+        assert!(starts_playback(playing, Some(&prev), &SceneRequest { revision: 4, ..next.clone() }));
+        assert!(starts_playback(playing, Some(&prev), &SceneRequest { composition: "other".into(), ..next }));
+    }
+
+    #[test]
     fn preview_camera_detects_cuts_and_lens_jumps() {
         let base = PreviewCamera {
+            illumination: Default::default(),
             non_camera_start: 0,
             eye: v3(0., 0., 5.),
             forward: v3(0., 0., -1.),
             up: Vec3::Y,
             radius: 2.,
             tan_half_fov: (20f32.to_radians()).tan(),
+            focus_blur_px: 0.,
         };
         let smooth = PreviewCamera {
             eye: v3(0.2, 0., 5.),
             ..base
         };
         assert!(smooth.follows(base));
+        let blurred = PreviewCamera { focus_blur_px: 12., ..base };
+        let pull = PreviewCamera { focus_blur_px: 12.2, ..base };
+        assert!(pull.follows(blurred));
+        assert!(!blurred.follows(base));
+        assert!(!base.follows(blurred));
         let cut = PreviewCamera {
             eye: v3(3.0, 0., 5.),
             ..base
@@ -1913,6 +2213,10 @@ mod tests {
         assert!(!flip.follows(base));
         let slow = pm_protocol::common::TICKS_PER_SECOND / 4;
         let small = PreviewCamera { eye: v3(0.01, 0., 5.), non_camera_start: 1, ..base };
+        assert!(small.same_scene(base, &[1, 2], &[0, 1, 2]));
+        assert!(!small.same_scene(base, &[1, 2], &[0, 1, 3]));
+        assert!(!small.same_scene(small, &[], &[]));
+        assert!(!small.can_bridge(base, slow, &[], &[]));
         assert!(small.can_bridge(base, slow, &[1, 2], &[0, 1, 2]));
         assert!(!small.can_bridge(base, slow, &[1, 2], &[0, 1, 3]));
         assert!(!small.can_bridge(base, -slow, &[1, 2], &[0, 1, 2]));
@@ -2001,6 +2305,181 @@ mod tests {
     }
 
     #[test]
+    fn animated_map_controls_reuse_pixels_but_invalidate_export_history() {
+        use crate::extract::MeshInstance;
+        let mut scene = crate::swatch::scene(Material::metal(Vec3::splat(0.5), 0.2));
+        let mesh = std::sync::Arc::new(scene.objects.remove(0).mesh);
+        let map = crate::environment::EnvironmentMap {
+            width: 2, height: 1, pixels: vec![Vec3::splat(0.4); 2], ..Default::default()
+        };
+        scene.world.hdri = Some(map.clone().into_shared().unwrap());
+        let instances = vec![MeshInstance {
+            layer: "surface".into(), mesh, world: Default::default(),
+            attributes: None, material: 0, material_palette: None, primary_visible: true,
+        }];
+        let mut input = SceneInput { scene, instances, materials: None, maps: None, view: View::default() };
+        let mut cache = Extractor::default();
+        let mut old = cache.extract_for_rt(&input).unwrap();
+        let (key, _, range) = content(&input, &old, 1, 1, &[]);
+        let mut stable = key[range].to_vec();
+        cache.release_world_pack();
+        for step in 0..3 {
+            let hdr = input.scene.world.hdri.as_mut().unwrap();
+            match step {
+                0 => hdr.rotation = 35.,
+                1 => hdr.intensity *= 2.,
+                _ => hdr.visible = !hdr.visible,
+            }
+            assert!(!cache.same_shading(&input, &old));
+            let next = cache.extract_for_rt(&input).unwrap();
+            assert_ne!(old.world_generation, next.world_generation);
+            assert_eq!(old.environment_generation, next.environment_generation);
+            let (key, _, range) = content(&input, &next, 1, 1, &[]);
+            assert_ne!(stable, key[range.clone()]);
+            stable = key[range].to_vec();
+            let fresh = Extractor::default().extract_for_rt(&input).unwrap();
+            assert_eq!(next.prepared.sdata, fresh.prepared.sdata);
+            assert!(cache.same_shading(&input, &next));
+            old = next;
+        }
+        let mut replacement = map;
+        replacement.pixels[0].x += 1.;
+        input.scene.world.hdri = Some(replacement.into_shared().unwrap());
+        let next = cache.extract_for_rt(&input).unwrap();
+        assert_ne!(old.environment_generation, next.environment_generation);
+    }
+
+    #[test]
+    fn rigid_rt_parts_keep_materials_and_split_on_independent_edits() {
+        use crate::extract::{MeshInstance, Transform};
+        use crate::mesh::Mesh;
+        use std::sync::Arc;
+
+        let mut scene = crate::swatch::scene(Material::dielectric(Vec3::splat(0.5), 0.5));
+        scene.objects.clear();
+        scene.materials = vec![
+            Material::dielectric(Vec3::splat(0.5), 0.5),
+            Material::dielectric(Vec3::splat(0.3), 0.2),
+        ];
+        let part = |x, material| MeshInstance {
+            layer: "body".into(),
+            mesh: Arc::new(Mesh {
+                positions: vec![v3(x, 0., 0.), v3(x + 1., 0., 0.), v3(x, 1., 0.)],
+                indices: vec![[0, 1, 2]],
+                ..Default::default()
+            }),
+            world: Transform::default(),
+            attributes: None,
+            material_palette: None,
+            material,
+            primary_visible: true,
+        };
+        let wheel = part(6., 0);
+        let mut other = wheel.clone();
+        other.world.0[12] = 2.;
+        let mut input = SceneInput {
+            scene,
+            instances: vec![part(0., 0), part(2., 1), part(4., 0), wheel, other],
+            materials: None,
+            maps: None,
+            view: View::default(),
+        };
+        let mut cache = Extractor::default();
+        let mut rt = cache.extract_for_rt(&input).unwrap();
+        assert_eq!(rt.rt_joins, [true, true, false, false]);
+        let layout = rt.prepared.instancing.as_ref().unwrap();
+        assert_eq!(layout.geometries.len(), 2);
+        assert_eq!(layout.geometries[0].vertex_count, 9);
+        assert_eq!(layout.geometries[1].first_vertex, 9);
+        assert_eq!(layout.placements.len(), 3);
+        assert_eq!(layout.placements[2].triangle_offset, 3);
+        assert_eq!(rt.triangle_count, 4);
+        let stream = rt.rt_stream.as_ref().unwrap();
+        assert_eq!(stream.material_tri_counts(2), [3, 1]);
+        let mut pos = [[0.; 4]; 12];
+        let mut tris = [<crate::scene::GpuTri as bytemuck::Zeroable>::zeroed(); 4];
+        assert_eq!(stream.fill_range(0, &mut pos, &mut tris, None).0, 4);
+        assert_eq!(tris.map(|t| t.uv2m[2]), [0., 1., 0., 0.]);
+        assert_eq!([pos[0][0], pos[3][0], pos[6][0], pos[9][0]], [0., 2., 4., 6.]);
+
+        let mut repartitioned = cache.extract_for_rt(&input).unwrap();
+        rt.ensure_rt_digest();
+        repartitioned.ensure_rt_digest();
+        assert!(same_geometry(&rt, &repartitioned));
+        let ranges = &mut repartitioned.prepared.instancing.as_mut().unwrap().geometries;
+        ranges[0].vertex_count -= 3;
+        ranges[1].first_vertex -= 3;
+        ranges[1].vertex_count += 3;
+        assert!(!same_geometry(&rt, &repartitioned));
+
+        for p in &mut input.instances[..3] {
+            p.world.0[12] = 10.;
+        }
+        cache.refit(&input, &mut rt).unwrap();
+        assert_eq!(rt.prepared.nodes[0].lmax[0], 15.);
+        assert_eq!(rt.prepared.nodes[0].lmin[0], 6.);
+        let identity = GeometryIdentity { extracted: Arc::new(rt), instances: input.instances.clone() };
+        assert!(identity.matches(&input));
+        let mut changed = input.instances[1].clone();
+        changed.primary_visible = false;
+        std::mem::swap(&mut changed, &mut input.instances[1]);
+        assert!(!identity.matches(&input));
+        let split = cache.extract_for_rt(&input).unwrap();
+        assert_eq!(split.prepared.instancing.as_ref().unwrap().geometries.len(), 4);
+        assert!(!GeometryIdentity::same_layout(&identity.extracted, &split));
+        input.instances[1] = changed;
+        input.instances[1].layer.push_str(" detail");
+        assert!(!identity.matches(&input));
+        input.instances[1].layer = "body".into();
+        input.instances[1].world.0[13] = 1.;
+        assert!(!identity.matches(&input));
+    }
+
+    #[test]
+    fn hardware_motion_slots_survive_crossing_instances() {
+        use crate::extract::MeshInstance;
+        use std::sync::Arc;
+
+        let mut scene = crate::swatch::scene(Material::dielectric(Vec3::splat(0.6), 0.5));
+        let mesh = Arc::new(scene.objects.remove(0).mesh);
+        let mut input = SceneInput {
+            scene,
+            instances: (0..16).map(|index| {
+                let mut p = MeshInstance {
+                    layer: format!("moving-{index}"),
+                    mesh: mesh.clone(),
+                    world: Default::default(),
+                    attributes: None,
+                    material_palette: None,
+                    material: 0,
+                    primary_visible: true,
+                };
+                p.world.0[12] = (index as f32 - 7.5) * 8.;
+                p
+            }).collect(),
+            materials: None,
+            maps: None,
+            view: View::default(),
+        };
+        let mut cache = Extractor::default();
+        let mut rt = cache.extract_for_rt(&input).unwrap();
+        let slots = |e: &Extracted| {
+            e.prepared.instancing.as_ref().unwrap().placements.iter()
+                .map(|p| p.transform[3]).collect::<Vec<_>>()
+        };
+        let before = slots(&rt);
+        for p in &mut input.instances {
+            p.world.0[12] *= -1.;
+        }
+        cache.refit(&input, &mut rt).unwrap();
+        for (old, current) in before.into_iter().zip(slots(&rt)) {
+            assert_eq!(-old, current, "motion must use the same object on both frames");
+        }
+        assert_eq!(rt.placement_order, (0..16).collect::<Vec<_>>());
+        assert_eq!(rt.prepared.instancing.as_ref().unwrap().geometries.len(), 1);
+    }
+
+    #[test]
     fn retained_placements_match_fresh_extraction_and_detect_shading_edits() {
         use crate::extract::MeshInstance;
         let mut scene = crate::swatch::scene(Material::dielectric(Vec3::splat(0.5), 0.5));
@@ -2048,6 +2527,29 @@ mod tests {
         assert!(cache.same_shading(&input, &moved));
         input.scene.lights[0].radiance.x += 1.;
         assert!(!cache.same_shading(&input, &moved));
+    }
+
+    #[test]
+    fn active_vertex_attributes_survive_large_model_edits() {
+        use crate::extract::VertexAttributes;
+        use std::sync::Arc;
+
+        let stream = |i: usize| VertexAttributes {
+            colors: Arc::new(vec![[i as f32 / 1024., 0.25, 0.75, 1.]; 3]),
+            secondary_uvs: Arc::new(vec![[0.5, 0.5]; 3]),
+            flat_shading: false,
+        };
+        let active: Vec<_> = (0..600).map(|i| stream(i).shared().unwrap()).collect();
+        for (i, old) in active.iter().enumerate() {
+            assert!(Arc::ptr_eq(old, &stream(i).shared().unwrap()));
+        }
+        let mut edited = stream(0);
+        Arc::make_mut(&mut edited.colors)[0][0] = 0.5;
+        assert!(!Arc::ptr_eq(&active[0], &edited.shared().unwrap()));
+        assert_eq!(active[0].colors[0][0], 0.);
+        let mut moved_uv = stream(1);
+        Arc::make_mut(&mut moved_uv.secondary_uvs)[1][0] = 0.75;
+        assert!(!Arc::ptr_eq(&active[1], &moved_uv.shared().unwrap()));
     }
 
     #[test]

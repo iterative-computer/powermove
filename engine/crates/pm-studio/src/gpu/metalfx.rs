@@ -11,6 +11,7 @@ unsafe extern "C" {
         ih: u32,
         ow: u32,
         oh: u32,
+        synchronous: bool,
     ) -> *mut c_void;
     fn studio_metalfx_encode(
         context: *mut c_void,
@@ -19,6 +20,7 @@ unsafe extern "C" {
         projection: *const f32,
         jitter_x: f32,
         jitter_y: f32,
+        pre_exposure: f32,
         reset: bool,
         wait: bool,
     ) -> bool;
@@ -35,13 +37,51 @@ struct Guides {
     previous: [[f32; 4]; 4],
     misc: [f32; 4],
     flags: [u32; 4],
+    backdrop: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Pack {
+    mask_offset: [f32; 4],
     dims: [u32; 4],
     mask: [u32; 4],
     backdrop: [f32; 4],
+}
+
+// The packed camera word contains the projection flag and an optional
+// near plane. The sign of the far limit indicates the shadow catcher.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Projection {
+    orthographic: bool,
+    catcher: bool,
+    near: f32,
+    far: f32,
+}
+
+impl Projection {
+    fn from_camera(p: &super::Params) -> Self {
+        let word = p.opts[3];
+        let clipped = word & 0x8000_0000 != 0;
+        Self {
+            orthographic: word & 1 != 0,
+            catcher: p.backdrop[3] > 0.,
+            near: f32::from_bits(word & 0x7fff_fffe),
+            far: if clipped { p.backdrop[3].abs() } else { f32::INFINITY },
+        }
+    }
+
+    fn is_cut_from(self, old: Self, p: &super::Params, bounds: [f32; 4]) -> bool {
+        if self == old { return false; }
+        if self.orthographic != old.orthographic || self.catcher != old.catcher { return true; }
+        // Orthographic zoom may move the far plane every frame. A sweep
+        // wholly outside the scene sphere cannot uncover any geometry.
+        let depth: f32 = (0..3).map(|i| (bounds[i] - p.cam_pos[i]) * p.cam_fwd[i]).sum();
+        let radius = bounds[3];
+        let crosses = |a: f32, b: f32| {
+            a != b && a.min(b) <= depth + radius && a.max(b) >= depth - radius
+        };
+        crosses(self.near, old.near) || crosses(self.far, old.far)
+    }
 }
 
 const FRAME_RING_SLOTS: usize = 4;
@@ -53,7 +93,7 @@ const INPUT_FORMATS: [wgpu::TextureFormat; 11] = [
     wgpu::TextureFormat::Rgba16Float, // 4: specular albedo (+ denoise_ignore in w)
     wgpu::TextureFormat::Rgba16Float, // 5: normal (+ specular_distance in w)
     wgpu::TextureFormat::R32Float,    // 6: roughness
-    wgpu::TextureFormat::Rgba32Float, // 7: mask (coverage, 1-cov, object_id, shade)
+    wgpu::TextureFormat::Rgba32Float, // 7: coverage, packed emission RG, object ID, packed B + coverage counts
     wgpu::TextureFormat::R32Float,    // 8: specular hit distance
     wgpu::TextureFormat::R32Float,    // 9: reactive mask
     wgpu::TextureFormat::R32Float,    // 10: denoise strength mask
@@ -63,6 +103,7 @@ pub(super) struct MetalFX {
     context: *mut c_void,
     queue: wgpu::Queue,
     pub(super) output_size: (u32, u32),
+    synchronous_init: bool,
     input_size: (u32, u32),
     guide_module: wgpu::ShaderModule,
     guide_pl: wgpu::PipelineLayout,
@@ -72,8 +113,8 @@ pub(super) struct MetalFX {
     distance_group: Option<wgpu::BindGroup>,
     guide_layout: wgpu::BindGroupLayout,
     guide_params: wgpu::Buffer,
-    prev_worlds: wgpu::Buffer,
-    prev_worlds_cap: usize,
+    motion_deltas: wgpu::Buffer,
+    motion_deltas_cap: usize,
     inputs: Vec<wgpu::Texture>,
     output: Option<wgpu::Texture>,
     needs_output_clear: bool,
@@ -89,6 +130,10 @@ pub(super) struct MetalFX {
     pub(super) ray_queries: bool,
     empty_group: wgpu::BindGroup,
     valid: bool,
+    resolved_backdrop: [f32; 4],
+    resolved_stroke_softness: f32,
+    resolved_env_rotation: f32,
+    resolved_projection: Projection,
 }
 // SAFETY: the retained Metal device/queue/scaler may move between threads.
 // Encoding remains exclusive through &mut Renderer; no concurrent scaler use.
@@ -106,6 +151,18 @@ fn raw_texture(t: &wgpu::Texture) -> Result<*mut c_void, String> {
     let hal = unsafe { t.as_hal::<wgpu::hal::api::Metal>() }.ok_or("not a Metal texture")?;
     Ok((hal.raw_handle() as *const _ as *mut c_void).cast())
 }
+/// Depth saturates in front of this plane. Seen from outside, half a percent
+/// of the radius keeps millimetre product shots well conditioned. Inside the
+/// scene, anything could be close. A fixed plane there once flattened a whole
+/// street to one depth, so signs left trails over the buildings behind them.
+/// The distance to the bounds joins the two ranges without a jump.
+fn guide_near_plane(eye: [f32; 4], bounds: [f32; 4]) -> f32 {
+    let radius = bounds[3].max(0.);
+    let d: [f32; 3] = std::array::from_fn(|i| eye[i] - bounds[i]);
+    let outside = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - radius;
+    (radius * 0.005).clamp(0.01, 5.).min(outside.max((radius * 1e-5).max(1e-4)))
+}
+
 fn halton(mut index: u32, base: u32) -> f32 {
     let mut f = 1.0f32;
     let mut r = 0.0f32;
@@ -156,6 +213,7 @@ impl MetalFX {
             ow,
             oh,
             None,
+            r.synchronous_metalfx_init,
         )
     }
 
@@ -170,6 +228,7 @@ impl MetalFX {
         ow: u32,
         oh: u32,
         precompile_guides: Option<(u32, u32)>,
+        synchronous_init: bool,
     ) -> Result<Self, String> {
         let t_fx_new = Instant::now();
         // SAFETY: the ObjC device is borrowed only for construction. The scaler
@@ -181,7 +240,7 @@ impl MetalFX {
         // tracked resources, as the native viewer presentation path does.
         let queue=unsafe { queue_handle.as_hal::<wgpu::hal::api::Metal>() }.ok_or("MetalFX needs a Metal queue")?;
         let raw_queue=(queue.as_raw() as *const _ as *mut c_void).cast();
-        let context = unsafe { studio_metalfx_create(raw, raw_queue, iw, ih, ow, oh) };
+        let context = unsafe { studio_metalfx_create(raw, raw_queue, iw, ih, ow, oh, synchronous_init) };
         drop(queue);
         drop(hal);
         if context.is_null() {
@@ -399,10 +458,10 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 mapped_at_creation: false,
             })
         };
-        let prev_worlds_cap = 64usize;
-        let prev_worlds = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("MetalFX prev worlds"),
-            size: (prev_worlds_cap * 48) as u64,
+        let motion_deltas_cap = 64usize;
+        let motion_deltas = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MetalFX instance motion deltas"),
+            size: (motion_deltas_cap * 48) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -417,6 +476,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             context,
             queue: queue_handle.clone(),
             output_size: (ow, oh),
+            synchronous_init,
             input_size: (iw, ih),
             guide_module,
             guide_pl,
@@ -426,8 +486,8 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             distance_group: Some(distance_group),
             guide_layout,
             guide_params: uniform_buf(std::mem::size_of::<Guides>() as u64),
-            prev_worlds,
-            prev_worlds_cap,
+            motion_deltas,
+            motion_deltas_cap,
             inputs,
             output: Some(output),
             needs_output_clear: true,
@@ -448,6 +508,10 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             ray_queries,
             empty_group,
             valid: false,
+            resolved_backdrop: [0.; 4],
+            resolved_stroke_softness: 1.,
+            resolved_env_rotation: 0.,
+            resolved_projection: Projection::default(),
         };
         if let Some((cap_mask, mode_opt)) = precompile_guides {
             fx.ensure_guide_pipeline(device, cap_mask, mode_opt);
@@ -551,7 +615,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         });
         entries.push(wgpu::BindGroupEntry {
             binding: 9,
-            resource: self.prev_worlds.as_entire_binding(),
+            resource: self.motion_deltas.as_entire_binding(),
         });
         self.guide_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MetalFX guides"),
@@ -675,7 +739,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         let raw=(&**hal.raw_device() as *const _ as *mut c_void).cast();
         let queue=unsafe{self.queue.as_hal::<wgpu::hal::api::Metal>()}.ok_or("MetalFX needs a Metal queue")?;
         let raw_queue=(queue.as_raw() as *const _ as *mut c_void).cast();
-        let context=unsafe{studio_metalfx_create(raw,raw_queue,iw,ih,self.output_size.0,self.output_size.1)};
+        let context=unsafe{studio_metalfx_create(raw,raw_queue,iw,ih,self.output_size.0,self.output_size.1,self.synchronous_init)};
         drop(queue);
         drop(hal);
         if context.is_null(){return Err("MetalFX temporal denoised scaling is unavailable on this Mac".into());}
@@ -715,9 +779,85 @@ impl Renderer {
     }
 }
 
+// For a point at camera-relative position p, its model coordinate is
+// inverse(current.linear) * (p + eye - current.translation). Apply the
+// change of placement in this basis, without ever rounding a world point.
+// Placements are validated as invertible before building the scene.
+fn motion_delta(old: &[f32; 12], current: &[f32; 12], eye: [f32; 4]) -> [f32; 12] {
+    use glam::{DMat3, DVec3};
+    if old == current {
+        return [0.; 12];
+    }
+    let mut delta = std::array::from_fn(|i| old[i] - current[i]);
+    if (0..3).all(|r| old[4*r..4*r+3] == current[4*r..4*r+3]) {
+        return delta;
+    }
+    let linear = |m: &[f32; 12]| {
+        let col = |i: usize| DVec3::new(m[i] as f64, m[4+i] as f64, m[8+i] as f64);
+        DMat3::from_cols(col(0), col(1), col(2))
+    };
+    let now = linear(current);
+    let change = (linear(old) - now) * now.inverse();
+    let origin = DVec3::new(
+        eye[0] as f64 - current[3] as f64,
+        eye[1] as f64 - current[7] as f64,
+        eye[2] as f64 - current[11] as f64,
+    );
+    let offset = change * origin;
+    for r in 0..3 {
+        let row = change.row(r).as_vec3().to_array();
+        delta[4*r..4*r+3].copy_from_slice(&row);
+        delta[4*r+3] = (offset[r] + (old[4*r+3] as f64 - current[4*r+3] as f64)) as f32;
+    }
+    delta
+}
+
 #[cfg(test)]
 mod resize_tests {
     use super::*;
+    #[test]
+    fn guide_depth_resolves_nearby_surfaces_inside_a_large_scene() {
+        let city = [0., 0., 0., 2000.];
+        // At street level, five units of near plane would flatten every sign.
+        assert!(guide_near_plane([10., 1., 10., 0.], city) < 0.05);
+        // Looking at the same city from outside, depth precision comes first.
+        assert_eq!(guide_near_plane([0., 0., 9000., 0.], city), 5.);
+        let near = guide_near_plane([0., 0., 2001., 0.], city);
+        assert!((near - 1.).abs() < 1e-3);
+        for bounds in [[0.; 4], [0., 0., 0., 1e-6], [0., 0., 0., 1.]] {
+            let near = guide_near_plane([0., 0., 0.5, 0.], bounds);
+            assert!(near.is_finite() && near > 0., "{bounds:?} {near}");
+        }
+    }
+
+    #[test]
+    fn projection_cuts_ignore_clipping_changes_outside_the_scene() {
+        let mut p: super::super::Params = bytemuck::Zeroable::zeroed();
+        p.cam_pos = [0., 0., 5., 0.];
+        p.cam_fwd = [0., 0., -1., 5.];
+        let bounds = [0., 0., 0., 1.];
+        let initial = Projection::from_camera(&p);
+        p.opts[3] = 0x8000_0000 | 0.25f32.to_bits();
+        p.backdrop[3] = -1000.;
+        let clipped = Projection::from_camera(&p);
+        assert!(!clipped.is_cut_from(initial, &p, bounds));
+        p.backdrop[3] = -1200.;
+        assert!(!Projection::from_camera(&p).is_cut_from(clipped, &p, bounds));
+        p.backdrop[3] = -5.;
+        let through = Projection::from_camera(&p);
+        assert!(through.is_cut_from(clipped, &p, bounds));
+        assert!(clipped.is_cut_from(through, &p, bounds));
+        assert!(!through.is_cut_from(through, &p, bounds));
+        p.backdrop[3] = -1000.;
+        p.opts[3] |= 1;
+        assert!(Projection::from_camera(&p).is_cut_from(clipped, &p, bounds));
+        p.opts[3] = 0x8000_0000 | 7f32.to_bits();
+        assert!(Projection::from_camera(&p).is_cut_from(clipped, &p, bounds));
+        p.opts[3] = 0;
+        p.backdrop[3] = 1.;
+        assert!(Projection::from_camera(&p).is_cut_from(initial, &p, bounds));
+    }
+
     #[test]
     fn exposure_jitter_tracks_split_samples_across_wrap_and_preserves_single_pass() {
         for last in 0u32..32 {
@@ -741,7 +881,239 @@ mod resize_tests {
         renderer.metalfx_enabled = false;
         assert!(renderer.finish_metalfx(32, 32, false, None).is_err());
         assert!(renderer.finish_metalfx_texture(32, 32, false, false).is_err());
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        renderer.set_scene(&scene, &scene.prepare());
+        renderer.live = true;
+        renderer.instant_neural = false;
+        assert!(renderer.render_instant_metalfx(32, 32, 2, 2, 1, true).is_err());
+        assert!(renderer.live && !renderer.instant_neural);
         assert!(renderer.metalfx.is_none());
+    }
+
+    #[test]
+    fn distant_static_geometry_tracks_camera_motion_without_subpixel_wobble() {
+        use crate::math::v3;
+        let Ok(mut r) = Renderer::new(64, 36) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.objects = vec![crate::scene::Object {
+            mesh: crate::mesh::Mesh {
+                positions: vec![v3(-8., -8., 0.), v3(8., -8., 0.), v3(8., 8., 0.), v3(-8., 8., 0.)],
+                normals: vec![v3(0., 0., 1.); 4],
+                uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+                ..Default::default()
+            },
+            material: 0,
+        }];
+        let center = v3(32768., 16384., 0.);
+        scene.instances = vec![crate::scatter::Instance {
+            position: center,
+            rotation: v3(0., 0., 27.),
+            ..Default::default()
+        }];
+        // A transparent foreground panel exercises the continued ray. Its
+        // first intersection must still count toward the rear panel depth.
+        let mut cutout = scene.objects[0].clone();
+        cutout.material = 1;
+        scene.objects.push(cutout);
+        scene.instances.push(crate::scatter::Instance {
+            object: 1,
+            position: center + v3(0., 0., 2.),
+            ..Default::default()
+        });
+        let dst = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 8, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        });
+        // At 4 m and 72 px focal length, 25 cm projects to 4.5 pixels.
+        // Jitter changes on every step, including when nothing moves.
+        for (i, (eye_x, object_x, expected)) in [
+            (0., 0., 0.), (0., 0., 0.), (0.25, 0., 4.5),
+            (0.25, 0., 0.), (0.25, 0.25, -4.5), (0.25, 0.25, 0.),
+            (0.25, 0.25, 0.),
+        ].into_iter().enumerate() {
+            let eye = center + v3(eye_x, 0., 4.);
+            scene.camera = crate::scene::Camera::lens(eye, eye - v3(0., 0., 1.), 48., 0.);
+            scene.instances[0].position.x = center.x + object_x;
+            if i == 6 {
+                scene.instances[0].rotation.z += 90.;
+            }
+            let mut p = scene.prepare();
+            p.materials[1].extra[2] = 0.;
+            let inst = p.instancing.as_ref().unwrap();
+            r.set_instanced_scene(&scene, &p, &inst.geometries, &inst.placements, inst.top_nodes, i == 0);
+            r.trace_instant_neural(2, 3, 64, false);
+            r.finish_metalfx(128, 72, false, None).unwrap();
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &r.metalfx.as_ref().unwrap().inputs[2], mip_level: 0,
+                    origin: wgpu::Origin3d { x: 32, y: 18, z: 0 }, aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo { buffer: &dst, layout: Default::default() },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            r.queue.submit([encoder.finish()]);
+            let mv = r.read_f32(&dst, 8);
+            let [x, y] = if i == 6 {
+                // A quarter turn around the optical axis maps the sampled
+                // screen offset (x, y) back to (-y, x) in the previous view.
+                let [jx, jy] = exposure_jitter(r.frame, r.samples);
+                let (x, y) = (0.5 - jx, 0.5 - jy);
+                [-y - x, x - y]
+            } else {
+                [expected, 0.]
+            };
+            eprintln!("step {i}: {mv:?} expected {x},{y}");
+            assert!((mv[0] - x).abs() < 0.001 && (mv[1] - y).abs() < 0.001,
+                "step {i}: {mv:?}, expected {x}, {y}");
+        }
+    }
+
+    #[test]
+    fn visible_panorama_motion_wraps_and_ignores_camera_translation() {
+        use crate::math::{Vec3, v3};
+        let Ok(mut r) = Renderer::new(64, 36) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();
+        s.instances = (0..s.objects.len())
+            .map(|object| crate::scatter::Instance { object, ..Default::default() })
+            .collect();
+        s.shadow_catcher = false;
+        s.world.hdri = Some(crate::environment::EnvironmentMap {
+            width: 8, height: 4, visible: true, pixels: vec![Vec3::splat(0.5); 32],
+            ..Default::default()
+        });
+        let dst = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 8, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        });
+        // Look away from the mesh. A 24 mm lens has a focal length of 36
+        // input pixels here. A two degree turn moves the centre by 1.257 px.
+        for (i, (rotation, expected)) in [(359., 0.), (1., 1.257), (1., 0.), (359., -1.257)]
+            .into_iter().enumerate()
+        {
+            let eye = v3(i as f32 * 1000., 0., -1000.);
+            s.camera = crate::scene::Camera::lens(eye, eye - v3(0., 0., 1.), 24., 0.);
+            s.world.hdri.as_mut().unwrap().rotation = rotation;
+            let p = s.prepare();
+            let inst = p.instancing.as_ref().unwrap();
+            r.set_instanced_scene(&s, &p, &inst.geometries, &inst.placements, inst.top_nodes, i == 0);
+            r.trace_instant_neural(2, 3, 64, false);
+            r.finish_metalfx(128, 72, false, None).unwrap();
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &r.metalfx.as_ref().unwrap().inputs[2], mip_level: 0,
+                    origin: wgpu::Origin3d { x: 32, y: 18, z: 0 }, aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo { buffer: &dst, layout: Default::default() },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            r.queue.submit([encoder.finish()]);
+            let mv = r.read_f32(&dst, 8);
+            assert!((mv[0] - expected).abs() < 0.01 && mv[1].abs() < 0.01, "step {i}: {mv:?}");
+        }
+    }
+
+    #[test]
+    fn a_dark_rough_surface_is_clean_and_keeps_its_brightness_in_one_sample() {
+        use crate::math::{Vec3, v3};
+        let Ok(mut r) = Renderer::new(64, 36) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.extra_lights.clear();
+        scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
+        // Dark soil. Its faint sheen carries about as much light as its color.
+        scene.materials = vec![crate::scene::Material::dielectric(v3(0.04, 0.06, 0.02), 0.88)];
+        scene.objects = vec![crate::scene::Object {
+            mesh: crate::mesh::Mesh {
+                positions: vec![v3(-90., 0., -90.), v3(-90., 0., 90.), v3(90., 0., 90.), v3(90., 0., -90.)],
+                normals: vec![v3(0., 1., 0.); 4],
+                uvs: vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+                ..Default::default()
+            },
+            material: 0,
+        }];
+        scene.instances = vec![crate::scatter::Instance::default()];
+        scene.camera = crate::scene::Camera::lens(v3(0., 10., 10.), v3(0., 0., 0.), 48., 0.);
+        let p = scene.prepare();
+        let inst = p.instancing.as_ref().unwrap();
+        r.set_instanced_scene(&scene, &p, &inst.geometries, &inst.placements, inst.top_nodes, true);
+        let mut green = |samples: u32| {
+            r.trace_instant_neural(samples, 3, 64, true);
+            let pixels = r.read_f32(&r.accum, 64 * 36 * 16);
+            let values: Vec<f32> = pixels.chunks_exact(4).map(|p| p[1] / samples as f32).collect();
+            let mean = values.iter().sum::<f32>() / values.len() as f32;
+            let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32;
+            (mean, variance.sqrt() / mean)
+        };
+        let (reference, _) = green(64);
+        let (mean, noise) = green(1);
+        assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}");
+        assert!(noise < 0.25, "relative noise {noise}");
+    }
+
+    #[test]
+    fn merged_motion_trace_reuses_only_a_current_photon_grid() {
+        let mut r = Renderer::new(96, 54).unwrap();
+        let scene = crate::scene::preset("caustics", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        if !r.uses_hardware_rt() || std::env::var_os("STUDIO_TRACE_STEPS").is_some() {
+            return;
+        }
+        r.set_precomputed_caustics(true);
+        r.live = false;
+        r.instant_neural = true;
+        assert!(r.uses_photons(false));
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        assert!(r.encode_single_trace_pass(&mut enc, 2, 4, 64).is_none());
+        r.trace_instant_neural(2, 4, 64, true);
+        let reference = r.read_f32(&r.accum, 96 * 54 * 16);
+        assert!(r.photons_emitted > 0.);
+        assert!(r.encode_single_trace_pass(&mut enc, 2, 5, 64).is_none());
+        let floor = r.base.ground[3];
+        r.base.ground[3] = floor + 1.;
+        assert!(r.encode_single_trace_pass(&mut enc, 2, 4, 64).is_none());
+        r.base.ground[3] = floor;
+        r.frame = r.frame.wrapping_sub(1);
+        assert!(r.encode_single_trace_pass(&mut enc, 2, 4, 64).is_some());
+        r.queue.submit([enc.finish()]);
+        let merged = r.read_f32(&r.accum, 96 * 54 * 16);
+        assert!(reference.iter().zip(merged).all(|(a, b)| *a == b));
+        r.set_precomputed_caustics(false);
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        assert!(r.encode_single_trace_pass(&mut enc, 2, 4, 64).is_none());
+    }
+
+    #[test]
+    fn deferred_neural_frames_advance_once_even_with_extra_layer_readbacks() {
+        let mut renderer = Renderer::new(64, 36).unwrap();
+        if !renderer.metalfx_enabled { return; }
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        renderer.set_scene(&scene, &scene.prepare());
+        renderer.live = false;
+        renderer.instant_neural = false;
+        renderer.quality_temporal = false;
+        for _ in 0..2 {
+            let previous = renderer.history_index;
+            renderer.trace_instant_neural(2, 3, 64, false);
+            assert!(!renderer.instant_neural);
+            renderer.set_output_mask(None, true);
+            renderer.finish_metalfx(128, 72, false, None).unwrap();
+            assert!(renderer.history_valid);
+            assert_eq!(renderer.history_index, 1 - previous);
+            renderer.set_output_all_objects(false);
+            renderer.finish_metalfx(128, 72, true, None).unwrap();
+            renderer.finish_metalfx_texture_waited(128, 72, true, false).unwrap();
+            assert!(renderer.history_valid);
+            assert_eq!(renderer.history_index, 1 - previous);
+        }
     }
     #[test]
     fn resized_specular_distance_reads_the_current_guide_textures() {
@@ -854,7 +1226,7 @@ impl Renderer {
             self.frame = self.seed_salt.wrapping_mul(4099);
             self.history_valid = false;
         }
-        let mut last = (Vec::new(), 0.0);
+        let mut last = Ok((Vec::new(), 0.0));
         for pass in 0..passes {
             let is_last = pass + 1 == passes;
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -866,7 +1238,9 @@ impl Renderer {
                 self.trace_impl(spp.max(1), bounces, true, 64, 0, 0, &|| false, false, None);
                 None
             };
-            last = self.finish_metalfx_impl(ow, oh, false, None, !is_last, false, !is_last, pending_enc, !is_last)?;
+            last = self.finish_metalfx_impl(ow, oh, false, None, !is_last, false, !is_last, pending_enc, !is_last);
+            // Restore the caller's rendering mode even if the scaler failed.
+            if last.is_err() { break; }
             if let Some((mode_opt, di_on, gi_on)) = merged
                 && (di_on || gi_on)
             {
@@ -875,7 +1249,7 @@ impl Renderer {
         }
         self.live = prev_live;
         self.instant_neural = prev_instant;
-        Ok((last.0, start.elapsed().as_secs_f64() * 1000.0))
+        Ok((last?.0, start.elapsed().as_secs_f64() * 1000.0))
     }
 
     /// Zero-copy GPU-texture variant of [`Self::render_instant_metalfx`] for
@@ -939,6 +1313,15 @@ impl Renderer {
         let fx = self.metalfx.as_ref().unwrap();
         Ok((fx.frame_images[fx.frame_slot].as_ref().unwrap().clone(), start.elapsed().as_secs_f64() * 1000.0))
     }
+    // Readbacks, layer masks and shared surfaces can all consume one
+    // resolved image. Only the trace itself advances temporal history.
+    fn complete_metalfx_frame(&mut self, reuse: bool) {
+        self.metalfx.as_mut().unwrap().valid = true;
+        if !reuse {
+            self.update_history(matches!(self.last_trace_mode, 1 | 2) || self.quality_temporal);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_metalfx_impl(&mut self, ow:u32, oh:u32, reuse:bool,
         surface_id:Option<u64>, texture_only:bool, flip_y:bool, queued:bool,
@@ -996,37 +1379,67 @@ impl Renderer {
                 return Err(err);
             }
         }
-        self.metalfx.as_mut().unwrap().ensure_io_textures(&self.device);
-        let j = if self.instant_neural && !self.live && !self.instant_cycles {
+        let fx = self.metalfx.as_mut().unwrap();
+        fx.ensure_io_textures(&self.device);
+        // The scaler sees the composited background. A new void color needs
+        // fresh guides and a new resolve, even when reusing the same trace.
+        // Compare after all view setters. set_camera clears these flags before
+        // callers restore them. The guide shader can only reproject between
+        // matching projections, and clipping can expose a different surface
+        // without any corresponding motion vector.
+        let camera_projection = Projection::from_camera(&self.base);
+        if fx.resolved_backdrop != self.backdrop
+            || camera_projection.is_cut_from(fx.resolved_projection, &self.base, self.bounds)
+        {
+            fx.valid = false;
+        }
+        let mode_opt = self.last_trace_mode;
+        let neural = mode_opt == 2;
+        let j = if neural {
             exposure_jitter(self.frame, self.samples)
         } else {
             jitter(self.frame)
         };
         // Scale near plane to scene bounds so millimetre product scenes do not
         // waste depth precision in the first 10 microns in front of the lens.
-        let near = (self.bounds[3] * 0.005).clamp(0.01, 5.0);
+        let near = guide_near_plane(self.base.cam_pos, self.bounds);
         let far = (self.bounds[3] * 1000. + self.base.cam_fwd[3] * 10.).max(10000.);
         if !reuse || !self.metalfx.as_ref().unwrap().valid {
             let guide_start = Instant::now();
-            let prev_count = if self.history_valid && self.previous_instance_worlds.len() == self.current_instance_worlds.len() {
+            // The guide only needs the change in placement. Avoid both the
+            // upload and an inverse round trip for camera-only animation.
+            let prev_count = if self.history_valid
+                && self.previous_instance_worlds.len() == self.current_instance_worlds.len()
+                && bytemuck::cast_slice::<_, u8>(&self.previous_instance_worlds)
+                    != bytemuck::cast_slice::<_, u8>(&self.current_instance_worlds)
+            {
                 self.previous_instance_worlds.len()
             } else {
                 0
             };
-            if prev_count > self.metalfx.as_ref().unwrap().prev_worlds_cap {
+            if prev_count > self.metalfx.as_ref().unwrap().motion_deltas_cap {
                 let cap = prev_count.next_power_of_two();
                 let fx_mut = self.metalfx.as_mut().unwrap();
-                fx_mut.prev_worlds = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("MetalFX prev worlds"),
+                fx_mut.motion_deltas = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("MetalFX instance motion deltas"),
                     size: (cap * 48) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                fx_mut.prev_worlds_cap = cap;
+                fx_mut.motion_deltas_cap = cap;
                 fx_mut.guide_group = None;
             }
-            let spec_mask = self.specialized_cap_mask(false).unwrap_or(u32::MAX);
-            let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
+            let mask = self.specialized_cap_mask(false).unwrap_or(u32::MAX);
+            let spec_mask = self.guide_cap_mask(mask, mode_opt);
+            // A resolved window already carries four area averages. Keep
+            // one stratum of smoothing across the half-pixel boundaries.
+            let stroke_softness = if spec_mask != u32::MAX && spec_mask & super::SPEC_MAPPED_EMISSION != 0
+                && self.samples <= 4 && self.backdrop[3] >= 0.5
+            {
+                0.25
+            } else {
+                1.
+            };
             {
                 let fx_mut = self.metalfx.as_mut().unwrap();
                 fx_mut.ensure_guide_pipeline(&self.device, spec_mask, mode_opt);
@@ -1035,12 +1448,35 @@ impl Renderer {
             let needs_output_clear = std::mem::take(&mut self.metalfx.as_mut().unwrap().needs_output_clear);
             let fx = self.metalfx.as_ref().unwrap();
             if prev_count > 0 {
-                self.queue.write_buffer(&fx.prev_worlds, 0, bytemuck::cast_slice(&self.previous_instance_worlds));
+                // Subtract translations before adding a fine local offset.
+                // Even if one object moves, every static object gets exactly
+                // zero displacement. Write directly into the upload buffer.
+                let size = wgpu::BufferSize::new((prev_count * 48) as u64).unwrap();
+                let mut upload = self.queue.write_buffer_with(&fx.motion_deltas, 0, size)
+                    .ok_or("MetalFX instance motion upload failed")?;
+                for (index, (old, new)) in self.previous_instance_worlds.iter()
+                    .zip(&self.current_instance_worlds)
+                    .enumerate()
+                {
+                    let delta = motion_delta(old, new, self.base.cam_pos);
+                    upload.slice(index * 48..(index + 1) * 48).copy_from_slice(bytemuck::bytes_of(&delta));
+                }
             }
+            // For a fixed sky texel, longitude - rotation is constant.
+            // Calculate the reverse rotation once per resolve, including
+            // resets, same-frame warm-ups and wraps across 360 degrees.
+            let delta = if self.history_valid && fx.valid {
+                fx.resolved_env_rotation - self.env_rotation
+            } else { 0. };
+            let (sin, cos) = delta.sin_cos();
+            // A native-size input pixel has the same footprint as an output pixel.
+            // When scaling, MetalFX needs the jittered guide for subpixel detail.
+            let guide_mode = if !neural { 0 } else if (ow, oh) == (self.width, self.height) { 2 } else { 1 };
             let params = Guides {
                 previous: if self.history_valid { self.previous_camera } else { [[0.; 4]; 4] },
                 misc: [near, far, j[0], j[1]],
-                flags: [prev_count as u32, u32::from(self.instant_neural), 0, 0],
+                flags: [prev_count as u32, guide_mode, sin.to_bits(), cos.to_bits()],
+                backdrop: self.backdrop,
             };
             self.queue
                 .write_buffer(&fx.guide_params, 0, bytemuck::bytes_of(&params));
@@ -1151,6 +1587,11 @@ impl Renderer {
             // Non-texture callers and diagnostics retain CPU completion waits.
             let fx = self.metalfx.as_ref().unwrap();
             let encode_start = Instant::now();
+            let use_history = self.history_valid && fx.valid;
+            // MetalFX averages compressed color, which darkens rare bright
+            // samples. Declaring the input as pre-exposed only moves where
+            // that compression starts; the output keeps its scale.
+            let pre_exposure = if self.preserve_highlights { 2. } else { 1. };
             let ok = unsafe {
                 studio_metalfx_encode(
                     fx.context,
@@ -1159,7 +1600,8 @@ impl Renderer {
                     projection.as_ptr(),
                     j[0],
                     j[1],
-                    !self.history_valid || !fx.valid,
+                    pre_exposure,
+                    !use_history,
                     !queued,
                 )
             };
@@ -1169,10 +1611,15 @@ impl Renderer {
             if !ok {
                 return Err("MetalFX command buffer failed".into());
             }
+            self.timings.metalfx_history_available = use_history;
+            let fx = self.metalfx.as_mut().unwrap();
+            fx.resolved_backdrop = self.backdrop;
+            fx.resolved_stroke_softness = stroke_softness;
+            fx.resolved_env_rotation = self.env_rotation;
+            fx.resolved_projection = camera_projection;
         }
         if skip_pack {
-            self.metalfx.as_mut().unwrap().valid = true;
-            if !reuse { self.advance_history(); }
+            self.complete_metalfx_frame(reuse);
             return Ok((Vec::new(), start.elapsed().as_secs_f64() * 1000.));
         }
         let packed_bytes = u64::from(ow) * u64::from(oh) * 4;
@@ -1204,14 +1651,22 @@ impl Renderer {
         } else {
             self.output_layer.map_or(0, |l| l + 1)
         };
+        // Only the neural and one-ray Live paths use the Halton camera
+        // displacement. The other paths already center their pixel footprints.
+        let offset = if self.backdrop[3] < 0.5 && (neural || (mode_opt == 1 && self.samples == 1)) {
+            j
+        } else {
+            [0.; 2]
+        };
         let params = Pack {
+            mask_offset: [offset[0], offset[1], fx.resolved_stroke_softness, 0.],
             dims: [ow, oh, self.width, self.height],
             mask: [
                 mask_x,
                 u32::from(self.output_include_void),
                 u32::from(flip_y),
-                u32::from(self.instant_neural) | (u32::from(texture_only) << 1)
-                    | (u32::from(self.instant_neural && self.samples > 2 && self.output_all_objects) << 2),
+                u32::from(neural) | (u32::from(texture_only) << 1)
+                    | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2),
             ],
             backdrop: self.backdrop,
         };
@@ -1226,8 +1681,7 @@ impl Renderer {
         }
         if texture_only {
             self.queue.submit([enc.finish()]);
-            self.metalfx.as_mut().unwrap().valid=true;
-            if !reuse {self.advance_history();}
+            self.complete_metalfx_frame(reuse);
             self.timings.post_ms += pack_start.elapsed().as_secs_f64()*1000.;
             return Ok((Vec::new(),start.elapsed().as_secs_f64()*1000.));
         }
@@ -1238,8 +1692,7 @@ impl Renderer {
             // transfers a Mach right; no process-local pointer leaves Rust.
             if unsafe { studio_metalfx_send(fx.context, raw_texture(fx.frame_images[slot].as_ref().unwrap())?, frame) } {
                 self.last_surface = Some(frame);
-                self.metalfx.as_mut().unwrap().valid = true;
-                self.advance_history();
+                self.complete_metalfx_frame(reuse);
                 self.timings.post_ms += pack_start.elapsed().as_secs_f64()*1000.;
                 return Ok((Vec::new(), start.elapsed().as_secs_f64() * 1000.));
             }
@@ -1271,8 +1724,7 @@ impl Renderer {
             .map_err(|e| e.to_string())?
             .to_vec();
         fx.readback.unmap();
-        self.metalfx.as_mut().unwrap().valid = true;
-        self.advance_history();
+        self.complete_metalfx_frame(reuse);
         self.timings.post_ms += pack_start.elapsed().as_secs_f64()*1000.;
         Ok((bytes, start.elapsed().as_secs_f64() * 1000.))
     }

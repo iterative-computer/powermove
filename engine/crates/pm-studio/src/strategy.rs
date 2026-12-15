@@ -40,7 +40,7 @@ impl Features {
             ..Self::default()
         };
         for m in &p.materials {
-            let transmits = m.spec[3] * (1. - m.base[3]) > 0.;
+            let transmits = m.max_transmission() > 0.;
             f.transmission |= transmits;
             f.dispersion |= transmits && m.layers[2] > 0.;
             f.subsurface |= m.emit[3] > 0.;

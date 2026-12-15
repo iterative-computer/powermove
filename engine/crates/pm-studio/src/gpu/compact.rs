@@ -4,21 +4,19 @@ use super::{Renderer, rt_source, storage, trace_source, uniform};
 const COMPACT_RT_ENTRY: &str = r#"
 @group(2) @binding(0) var<storage, read> compact_pixels: array<u32>;
 @group(2) @binding(1) var<storage, read> compact_indirect: array<u32>;
-@compute @workgroup_size(64)
-fn main_compact(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= compact_indirect[3]) { return; }
-  let idx = compact_pixels[gid.x];
-  trace_pixel(vec2u(idx % P.dims.x, idx / P.dims.x), true);
-}
 "#;
 
 const COMPACT_SW_ENTRY: &str = r#"
 @group(1) @binding(0) var<storage, read> compact_pixels: array<u32>;
 @group(1) @binding(1) var<storage, read> compact_indirect: array<u32>;
+"#;
+
+const COMPACT_MAIN: &str = r#"
 @compute @workgroup_size(64)
-fn main_compact(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= compact_indirect[3]) { return; }
-  let idx = compact_pixels[gid.x];
+fn main_compact(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
+  let slot = gid.x + gid.y * groups.x * 64u;
+  if (slot >= compact_indirect[3]) { return; }
+  let idx = compact_pixels[slot];
   trace_pixel(vec2u(idx % P.dims.x, idx / P.dims.x), true);
 }
 "#;
@@ -58,7 +56,10 @@ impl Compaction {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compact.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/compact.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(
+                include_str!("../shaders/queue-grid.wgsl"),
+                include_str!("../shaders/compact.wgsl"),
+            ).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("studio compact"),
@@ -159,7 +160,7 @@ impl Compaction {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("trace rt compact"),
                 source: wgpu::ShaderSource::Wgsl(
-                    format!("{}\n{COMPACT_RT_ENTRY}", rt_source()).into(),
+                    format!("{}\n{COMPACT_RT_ENTRY}{COMPACT_MAIN}", rt_source()).into(),
                 ),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -202,7 +203,7 @@ impl Compaction {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("trace sw compact"),
                 source: wgpu::ShaderSource::Wgsl(
-                    format!("{}\n{COMPACT_SW_ENTRY}", trace_source()).into(),
+                    format!("{}\n{COMPACT_SW_ENTRY}{COMPACT_MAIN}", trace_source()).into(),
                 ),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -318,6 +319,56 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    // Even a two-triangle material can cover every pixel. Use an odd extent
+    // above 65,535 * 64 so the second dispatch row has inactive lanes.
+    #[test]
+    #[ignore = "requires a hardware RT adapter and large storage buffers"]
+    fn large_anisotropic_and_adaptive_queues_cover_every_pixel() {
+        use crate::math::{Vec3, v3};
+        use crate::scene::{Material, Object};
+
+        let extent = 2049;
+        let mut r = super::Renderer::new(extent, extent).unwrap();
+        let mut scene = crate::scene::preset("hero", "starlight", 0.).unwrap();
+        scene.camera.position = v3(0., 0., 5.);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.f_stop = 0.;
+        scene.camera.fov = 45.;
+        scene.materials = vec![
+            Material { anisotropy: 0.6, ..Material::metal(Vec3::splat(0.6), 0.4) },
+            Material::dielectric(Vec3::splat(0.5), 0.5),
+        ];
+        scene.objects = vec![
+            Object {
+                mesh: crate::mesh::load_obj(
+                    "v -8 -8 0\nv 8 -8 0\nv 8 8 0\nv -8 8 0\nf 1 2 3\nf 1 3 4",
+                    1.,
+                ),
+                material: 0,
+            },
+            Object { mesh: crate::mesh::sphere(v3(20., 0., 0.), 1., 4, 8), material: 1 },
+        ];
+        r.set_scene(&scene, &scene.prepare());
+        assert!(r.uses_hardware_rt());
+        assert!(r.use_aniso_split(r.specialized_cap_mask(false)).is_some());
+        r.set_adaptive_sampling(crate::environment::AdaptiveSampling {
+            enabled: true,
+            min_samples: 4,
+            relative_error: 0.,
+            absolute_error: 0.,
+        });
+        r.trace(4, 1, true, 64);
+        assert!(r.rt.as_ref().unwrap().aniso_split.is_some());
+        assert!(r.sample_counts().iter().all(|&n| n == 4.));
+
+        // Zero error tolerances keep every pixel active after the four-sample floor.
+        r.trace(1, 1, false, 64);
+        let indirect = &r.compaction.as_ref().unwrap().indirect;
+        let args: Vec<_> = r.read_f32(indirect, 16).into_iter().map(f32::to_bits).collect();
+        assert_eq!(args, [32801, 2, 1, extent * extent]);
+        assert!(r.sample_counts().iter().all(|&n| n == 5.));
+    }
+
     #[test]
     fn specialized_compact_matches_unspecialized_pixels() {
         let scene = crate::scene::preset("hero", "starlight", 0.).unwrap();

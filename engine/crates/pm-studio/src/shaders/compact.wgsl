@@ -113,7 +113,8 @@ fn compact_pixels(
 @compute @workgroup_size(1)
 fn compact_finalize() {
   let count = atomicLoad(&indirect[3]);
-  atomicStore(&indirect[0], (count + 63u) / 64u);
-  atomicStore(&indirect[1], 1u);
+  let grid = queue_grid(count);
+  atomicStore(&indirect[0], grid.x);
+  atomicStore(&indirect[1], grid.y);
   atomicStore(&indirect[2], 1u);
 }

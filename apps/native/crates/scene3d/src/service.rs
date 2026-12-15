@@ -146,19 +146,26 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         {
             continue;
         }
+        let normalized;
         let data = if l["d"]
             .get("_pm_normalized")
             .and_then(Value::as_bool)
             == Some(true)
         {
-            l["d"]["data"].clone()
+            &l["d"]["data"]
         } else {
-            schema::layer_data(role, l["d"]["data"].clone())?
+            normalized = schema::layer_data(role, l["d"]["data"].clone())?;
+            &normalized
         };
         let mut trans = json!({});
         for (alias, path) in schema::TRANSFORMS {
-            let fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));
-            let c = l["p"].get(*path).unwrap_or(&fallback);
+            let fallback;
+            let c = if let Some(channel) = l["p"].get(*path) {
+                channel
+            } else {
+                fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));
+                &fallback
+            };
             let mut value = ev
                 .value(l, path, c, time)?
                 .as_f64()
@@ -166,16 +173,16 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             if alias.starts_with('s') {
                 value /= 100.;
             }
-            if ["rx", "ry", "rz"].contains(alias) {
-                let axis = match *alias {
-                    "rx" => "x",
-                    "ry" => "y",
-                    _ => "z",
-                };
-                let p = format!("orientation.{axis}");
-                if let Some(c) = l["p"].get(&p) {
+            let orientation = match *alias {
+                "rx" => Some("orientation.x"),
+                "ry" => Some("orientation.y"),
+                "rz" => Some("orientation.z"),
+                _ => None,
+            };
+            if let Some(p) = orientation {
+                if let Some(c) = l["p"].get(p) {
                     value += ev
-                        .value(l, &p, c, time)?
+                        .value(l, p, c, time)?
                         .as_f64()
                         .ok_or_else(|| Error("Non-numeric orientation".into()))?;
                 }
@@ -192,9 +199,12 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             }
             Ok(out)
         };
+        // Evaluate the stored channels, not the copies that receive results.
+        // An evaluator can then recognize a channel it has already prepared.
         match role {
             Role::Object => {
-                let mut o = data["object"].clone();
+                let stored = &data["object"];
+                let mut o = stored.clone();
                 o["id"] = l["id"].clone();
                 o["name"] = l["name"].clone();
                 o["parent"] = l["parent"].clone();
@@ -202,10 +212,10 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
                 if !visible {
                     o["p"]["visible"] = json!(false);
                 }
-                o["material"]["p"] = eval_p(&o["material"]["p"], "m")?;
+                o["material"]["p"] = eval_p(&stored["material"]["p"], "m")?;
                 for kind in crate::contract::GROUPS {
                     if o.get(*kind).is_some() {
-                        o[*kind]["p"] = eval_p(&o[*kind]["p"], kind)?;
+                        o[*kind]["p"] = eval_p(&stored[*kind]["p"], kind)?;
                     }
                 }
                 if let Some(regions) = o["terrain"]["regions"].as_array().cloned() {
@@ -241,9 +251,9 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
                 let mut light = data["light"].clone();
                 light["id"] = l["id"].clone();
                 light["name"] = l["name"].clone();
-                light["p"] = eval_p(&light["p"], "light")?;
+                light["p"] = eval_p(&data["light"]["p"], "light")?;
                 if light.get("world").is_some() {
-                    light["world"]["p"] = eval_p(&light["world"]["p"], "world")?;
+                    light["world"]["p"] = eval_p(&data["light"]["world"]["p"], "world")?;
                 }
                 for k in ["x", "y", "z"] {
                     light["p"][k] = trans[k].clone();
@@ -252,12 +262,12 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             }
             Role::Camera if !camera_set => {
                 scene["camera"] = data["camera"].clone();
-                scene["camera"]["p"] = eval_p(&scene["camera"]["p"], "camera")?;
+                scene["camera"]["p"] = eval_p(&data["camera"]["p"], "camera")?;
                 for k in ["x", "y", "z"] {
                     scene["camera"]["p"][k] = trans[k].clone();
                 }
                 scene["environment"] = data["environment"].clone();
-                scene["environment"]["p"] = eval_p(&scene["environment"]["p"], "environment")?;
+                scene["environment"]["p"] = eval_p(&data["environment"]["p"], "environment")?;
                 camera_set = true;
             }
             _ => {}
@@ -286,8 +296,8 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         }
         lights.push(json!({"id":id,"type":"sun"}));
     }
-    scene["objects"] = json!(objects);
-    scene["lights"] = json!(lights);
+    scene["objects"] = Value::Array(objects);
+    scene["lights"] = Value::Array(lights);
     let mut resolved = schema::parse_scene(scene)?;
     let mut extrusions=vec![];
     for layer in layers {
@@ -312,7 +322,8 @@ fn pos(l: &Value) -> Vec3 {
     ["position.x", "position.y", "position.z"].map(|p| l["p"][p]["v"].as_f64().unwrap_or(0.))
 }
 // A thin lens focuses on a plane perpendicular to the optical axis.
-fn focus_depth(eye: Vec3, aim: Vec3, point: Vec3) -> Option<f64> {
+/// Signed axial distance to a point in front of the camera.
+pub fn focus_depth(eye: Vec3, aim: Vec3, point: Vec3) -> Option<f64> {
     let depth = dot(sub(point, eye), normalize(sub(aim, eye)));
     (depth.is_finite() && depth > 0.).then_some(depth)
 }

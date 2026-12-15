@@ -5974,6 +5974,17 @@ impl Controller {
                 };
                 timeline.update(cx, |t, cx| t.focus_graph(layer, channel, cx));
             }
+            "properties.pickFocus" => {
+                let (Some(layer), Some(gizmos)) = (
+                    cmd.args.first().and_then(|v| v.as_str()),
+                    self.builtins.gizmos.clone(),
+                ) else { return false };
+                let hint = gizmos.update(cx, |g, cx| g.toggle_focus_pick(layer, cx));
+                if let Some(shell) = self.shell.clone() {
+                    let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+                }
+                self.note(hint.into(), cx);
+            }
             "properties.expression" => {
                 let Some(input) = cmd.args.first() else {
                     return false;

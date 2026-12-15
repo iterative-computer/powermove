@@ -237,6 +237,28 @@ pub struct GpuMaterial {
     pub physical_maps: [GpuTextureMap;18],
 }
 
+impl GpuMaterial {
+    /// Bound transmission across all texels for shader and export selection.
+    /// Even a metallic factor of one can reveal glass when a texture reduces
+    /// it. As in surface(), separate roughness or metalness disables legacy ORM.
+    pub(crate) fn max_transmission(&self) -> f32 {
+        let mapped = if self.imported[5][3] > 0.5 {
+            self.physical_maps[3].info[0] >= 0.
+        } else {
+            self.maps2[1] >= 0. || (self.maps[2] >= 0. && self.maps2[0] < 0.)
+        };
+        if mapped || self.policy[3] as u32 == 1 {
+            self.spec[3]
+        } else {
+            self.spec[3] * (1. - self.base[3])
+        }
+    }
+
+    pub(crate) fn can_cast_caustics(&self) -> bool {
+        self.max_transmission() > 0.5 || (self.base[3] > 0.5 && self.spec[0] < 0.25)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable, serde::Serialize, serde::Deserialize)]
 pub struct GpuLight {
@@ -246,9 +268,27 @@ pub struct GpuLight {
     pub radiance: [f32; 4],
 }
 
+impl From<&Softbox> for GpuLight {
+    fn from(l: &Softbox) -> Self {
+        Self {
+            pos: l.center.to4(0.),
+            u: l.u.to4(4. * l.u.cross(l.v).length()),
+            v: l.v.to4(0.),
+            radiance: l.radiance.to4(0.),
+        }
+    }
+}
+
 /// The other light kinds, encoded as trace.wgsl reads them (and as the app's
 /// `extract.ts` writes them).
 impl GpuLight {
+    /// The sign of u.w controls direct shadows. Panels also store their
+    /// emitting area in its magnitude. Other lights need a nonzero sentinel.
+    pub fn without_shadows(mut self) -> Self {
+        self.u[3] = if self.pos[3] == 0. { -self.u[3].abs() } else { -1. };
+        self
+    }
+
     /// A distant light from `toward` (the direction to the sun), its disc
     /// `angular_radius` radians across.
     pub fn sun(toward: Vec3, angular_radius: f32, radiance: Vec3) -> GpuLight {
@@ -358,7 +398,7 @@ impl Scene {
         let lights: Vec<GpuLight> = self
             .lights
             .iter()
-            .map(|l| GpuLight { pos: l.center.to4(0.0), u: l.u.to4(4.0 * l.u.cross(l.v).length()), v: l.v.to4(0.0), radiance: l.radiance.to4(0.0) })
+            .map(GpuLight::from)
             .chain(self.extra_lights.iter().copied())
             .chain(self.world.sun())
             .collect();

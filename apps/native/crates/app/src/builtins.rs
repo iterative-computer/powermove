@@ -7439,18 +7439,14 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn pick_surface(
         &self,
         at: [f32; 2],
+        kind: pm_engine_service::SurfaceQueryKind,
         cx: &App,
     ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         let c = self.0.upgrade()?;
         let viewer = c.read(cx).viewer.as_ref()?;
         let frame = viewer.status().frame?;
         viewer
-            .pick_surface(
-                frame.stamp,
-                frame.time,
-                at,
-                pm_engine_service::SurfaceQueryKind::Click,
-            )
+            .pick_surface(frame.stamp, frame.time, at, kind)
             .ok()
     }
     fn open_composition(&self, comp: String, cx: &mut App) {

@@ -505,6 +505,8 @@ pub(crate) struct StudioActivity {
     #[cfg(feature = "kernel")]
     models: Vec<(f64, f64, String)>,
     #[cfg(feature = "kernel")]
+    entry_order: [Vec<usize>; 2],
+    #[cfg(feature = "kernel")]
     requested: Vec<String>,
     #[cfg(feature = "kernel")]
     lifetime: std::sync::Arc<()>,
@@ -513,12 +515,33 @@ pub(crate) struct StudioActivity {
 
 impl StudioActivity {
     pub(crate) fn new(doc: &pm_model::Document, composition: &str) -> Self {
+        // Only speculative child walks spend this budget. The root visibility
+        // check always examines its full composition, even on very large cuts.
+        Self::index(doc, composition, &mut Vec::new(), &mut 4096)
+    }
+
+    fn index(
+        doc: &pm_model::Document,
+        composition: &str,
+        parents: &mut Vec<String>,
+        remaining: &mut usize,
+    ) -> Self {
         use pm_eval::node::{is_str, member, number, truthy};
         use pm_eval::parenting::Role3d;
         let Ok(comp) = pm_eval::Comp::resolve(doc, composition) else {
             return Self::default();
         };
         let layers = comp.layers();
+        if !parents.is_empty() {
+            if layers.len() > *remaining
+                || parents.len() > pm_render::plan::PRECOMP_MAX_DEPTH as usize
+                || parents.iter().any(|id| id == composition)
+            {
+                return Self::default();
+            }
+            *remaining -= layers.len();
+        }
+        parents.push(composition.to_owned());
         let matte_ids: BTreeSet<_> = layers
             .iter()
             .filter_map(|layer| pm_eval::node::string(layer.get("matteSource")))
@@ -528,6 +551,22 @@ impl StudioActivity {
             ..Self::default()
         };
         let mut nested = HashMap::new();
+        #[cfg(feature = "kernel")]
+        let peers = std::cell::OnceCell::new();
+        #[cfg(feature = "kernel")]
+        let fit = |layer: &Node, edge: &str, incoming: bool| {
+            let id = pm_eval::node::string(layer.get(edge)?.get("paired"))?;
+            let by_id = peers.get_or_init(|| {
+                let mut by_id = HashMap::new();
+                for peer in layers {
+                    if let Some(id) = pm_eval::node::string(peer.get("id")) {
+                        by_id.entry(id).or_insert(peer);
+                    }
+                }
+                by_id
+            });
+            pm_eval::cut_transition::fitted_pair(comp.root(), layer, by_id.get(id)?, incoming)
+        };
         for layer in layers {
             let d = member(Some(layer), "d");
             let on = layer.get("on");
@@ -536,22 +575,25 @@ impl StudioActivity {
             if !truthy(on) && !matte {
                 continue;
             }
-            let studio_precomp = is_str(layer.get("type"), "precomp")
-                && member(d, "comp").and_then(string).is_some_and(|id| {
-                    *nested.entry(id.clone()).or_insert_with(|| draws_studio(doc, &id))
+            let child = is_str(layer.get("type"), "precomp")
+                .then(|| member(d, "comp").and_then(string))
+                .flatten()
+                .filter(|id| {
+                    // Nested passes only collect models, never decide visibility.
+                    parents.len() > 1 || *nested.entry(id.clone()).or_insert_with(|| draws_studio(doc, id))
                 });
             let extrusion = (is_str(layer.get("type"), "text") || is_str(layer.get("type"), "shape"))
                 && truthy(layer.get("threeD"))
                 && truthy(member(member(d, "extrusion"), "enabled"));
-            if !studio_precomp && Role3d::of(layer) != Some(Role3d::Object) && !extrusion {
+            if child.is_none() && Role3d::of(layer) != Some(Role3d::Object) && !extrusion {
                 continue;
             }
-            if ["transitionIn", "transitionOut"].iter().any(|edge| {
+            let paired = ["transitionIn", "transitionOut"].iter().any(|edge| {
                 layer.get(edge).and_then(|edge| edge.get("paired")).is_some()
-            }) {
-                activity.dynamic = true;
-                continue;
-            }
+            });
+            // A paired cut still needs the render plan for actual visibility.
+            // Its fitted overlap is enough to schedule speculative model I/O.
+            activity.dynamic |= paired;
             let (Some(from), Some(dur)) = (number(layer.get("from")), number(layer.get("dur"))) else {
                 activity.dynamic = true;
                 continue;
@@ -565,16 +607,85 @@ impl StudioActivity {
                 };
                 // Allow the evaluator's endpoint tolerance and all shutter taps.
                 let span = (from - shutter - 1e-6, from + dur + shutter + 2e-6);
-                activity.spans.push(span);
+                if !paired && parents.len() == 1 {
+                    activity.spans.push(span);
+                }
                 #[cfg(feature = "kernel")]
-                if Role3d::of(layer) == Some(Role3d::Object)
-                    && let Some(asset) = model_asset_id(layer)
-                {
-                    activity.models.push((span.0, span.1, asset));
+                if child.is_some() || Role3d::of(layer) == Some(Role3d::Object) {
+                    let mut entry = span;
+                    if let Some(cut) = fit(layer, "transitionIn", true) {
+                        entry.0 += cut.offset;
+                    }
+                    if let Some(cut) = fit(layer, "transitionOut", false) {
+                        entry.1 += cut.offset + cut.duration;
+                    }
+                    let Some(id) = child else {
+                        if let Some(asset) = model_asset_id(layer) {
+                            activity.models.push((entry.0, entry.1, asset));
+                        }
+                        continue;
+                    };
+                    let Some((speed, trim)) = Self::constant_timing(layer) else {
+                        continue;
+                    };
+                    let nested = Self::index(doc, &id, parents, remaining);
+                    for (start, end, asset) in nested.models {
+                        // Invert child_time = (time - from) * speed + trim,
+                        // then clip the result to the visible parent interval.
+                        if speed == 0. {
+                            if (start..=end).contains(&trim) {
+                                activity.models.push((entry.0, entry.1, asset));
+                            }
+                            continue;
+                        }
+                        let t0 = from + (start - trim) / speed;
+                        let t1 = from + (end - trim) / speed;
+                        let a = entry.0.max(t0.min(t1) - shutter);
+                        let b = entry.1.min(t0.max(t1) + shutter);
+                        if a <= b {
+                            activity.models.push((a, b, asset));
+                        }
+                    }
                 }
             }
         }
+        parents.pop();
+        #[cfg(feature = "kernel")]
+        if parents.is_empty() {
+            activity.index_model_entries();
+        }
         activity
+    }
+
+    // Child spans must first be trimmed and mapped to the parent timeline.
+    // Sort once on the root, keeping layer order for simultaneous cuts.
+    #[cfg(feature = "kernel")]
+    fn index_model_entries(&mut self) {
+        let mut forward: Vec<_> = (0..self.models.len()).collect();
+        let mut reverse = forward.clone();
+        forward.sort_by(|&a, &b| self.models[a].0.total_cmp(&self.models[b].0));
+        reverse.sort_by(|&a, &b| self.models[b].1.total_cmp(&self.models[a].1));
+        self.entry_order = [forward, reverse];
+    }
+
+    // Avoid evaluating expressions or approximating a remapped playhead on
+    // the playback thread. These models still load normally when drawn.
+    #[cfg(feature = "kernel")]
+    fn constant_timing(layer: &Node) -> Option<(f64, f64)> {
+        use pm_eval::node::{array, is_property, number, truthy};
+        let d = layer.get("d")?;
+        if pm_eval::cut_transition::needs_signed_retiming(layer) || truthy(d.get("keepFrameRate")) {
+            return None;
+        }
+        let scalar = |key, default| {
+            let Some(prop) = d.get(key) else { return Some(default) };
+            if truthy(prop.get("expr")) || array(prop.get("kf")).is_some_and(|keys| !keys.is_empty()) {
+                return None;
+            }
+            number(if is_property(Some(prop)) { prop.get("v") } else { Some(prop) })
+                .filter(|v| v.is_finite())
+        };
+        Some((scalar("speed", 1.)?, scalar("trim", 0.)?))
     }
 
     fn seconds(&self, ticks: i64) -> f64 {
@@ -596,29 +707,34 @@ impl StudioActivity {
     #[cfg(feature = "kernel")]
     pub(crate) fn upcoming_models(&mut self, now: i64, ahead: i64) -> Option<Vec<String>> {
         let (now, ahead) = (self.seconds(now), self.seconds(ahead));
-        let mut entries = Vec::new();
-        for (start, end, id) in &self.models {
-            if now < *start && *start <= ahead {
-                entries.push((*start - now, id));
-            } else if ahead <= *end && *end < now {
-                entries.push((now - *end, id));
+        let reverse = ahead < now;
+        let order = &self.entry_order[usize::from(reverse)];
+        let first = order.partition_point(|&i| {
+            let (start, end, _) = self.models[i];
+            if reverse { end >= now } else { start <= now }
+        });
+        // Keep half the cache available to the current shot. Borrow names
+        // until the selection changes, so repeated queries don't allocate.
+        let mut ids = [""; 16];
+        let mut count = 0;
+        for &i in &order[first..] {
+            let (start, end, id) = &self.models[i];
+            if (reverse && *end < ahead) || (!reverse && *start > ahead) {
+                break;
             }
-        }
-        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut ids = Vec::new();
-        for (_, id) in entries {
-            if !ids.contains(id) {
-                ids.push(id.clone());
-                // Leave at least half the model cache for the current shot.
-                if ids.len() == 16 {
+            if !ids[..count].contains(&id.as_str()) {
+                ids[count] = id;
+                count += 1;
+                if count == ids.len() {
                     break;
                 }
             }
         }
-        if ids == self.requested {
+        let ids = &ids[..count];
+        if self.requested == ids {
             return None;
         }
-        self.requested = ids;
+        self.requested = ids.iter().map(|id| (*id).to_owned()).collect();
         (!self.requested.is_empty()).then(|| self.requested.clone())
     }
 
@@ -814,6 +930,106 @@ mod tests {
     }
     #[cfg(feature = "kernel")]
     #[test]
+    fn studio_lookahead_maps_nested_models_through_trim_speed_and_clip_limits() {
+        let mut p = project(serde_json::json!([
+            {"id":"F","type":"precomp","on":true,"from":1,"dur":1,
+             "d":{"comp":"Cpre","speed":{"v":2,"kf":[]},"trim":1}},
+            {"id":"R","type":"precomp","on":true,"from":3,"dur":1,
+             "d":{"comp":"Cpre","speed":-2,"trim":3}}
+        ]));
+        let model = |id: &str, from: f64, dur: f64| {
+            serde_json::json!({"id":id,"type":"shape","from":from,"dur":dur,"on":true,
+                "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"assetId":id}}}}})
+        };
+        p["comps"]["Cpre"]["layers"] = serde_json::json!([
+            model("outside",0.,0.25), model("held",0.5,1.),
+            model("short",2.,0.25), model("tail",2.75,1.)
+        ]);
+        let index = |p: &serde_json::Value| {
+            let parsed = pm_model::json::parse(&p.to_string()).unwrap();
+            StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT)
+        };
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let mut a = index(&p);
+        assert_eq!(a.upcoming_models(0, t / 2), None);
+        assert_eq!(a.upcoming_models(0, t), Some(vec!["held".into()]));
+        assert_eq!(a.upcoming_models(t, 3 * t / 2), Some(vec!["short".into()]));
+        assert_eq!(a.upcoming_models(2 * t, 4 * t),
+            Some(vec!["tail".into(), "short".into(), "held".into()]));
+        assert_eq!(a.upcoming_models(5 * t, 3 * t),
+            Some(vec!["held".into(), "short".into(), "tail".into()]));
+        p["layers"][0]["d"]["speed"]["expr"] = "t".into();
+        p["layers"][1]["d"]["timeRemap"] = true.into();
+        let mut dynamic = index(&p);
+        assert_eq!(dynamic.upcoming_models(0, 4 * t), None);
+        assert!(dynamic.may_draw(t));
+
+        // Freezing a nested composition should only request the visible model.
+        p["layers"][0]["d"] = serde_json::json!({"comp":"Cpre","speed":0,"trim":2.125});
+        let mut frozen = index(&p);
+        assert_eq!(frozen.upcoming_models(0, 2 * t), Some(vec!["short".into()]));
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn nested_lookahead_bounds_cycles_and_never_limits_root_visibility() {
+        let reference = serde_json::json!({"id":"L","type":"precomp","on":true,"from":1,
+            "dur":2,"d":{"comp":"Cpre"}});
+        let mut p = project(serde_json::json!([reference]));
+        p["comps"]["Cpre"]["layers"] = serde_json::json!([reference,
+            {"id":"M","type":"shape","on":true,"from":0,"dur":2,
+             "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"assetId":"model"}}}}}
+        ]);
+        let parsed = pm_model::json::parse(&p.to_string()).unwrap();
+        let doc = pm_model::Document::new(Some(parsed), 1);
+        let mut index = StudioActivity::new(&doc, ROOT);
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        assert_eq!(index.models.len(), 1);
+        assert_eq!(index.upcoming_models(0, t), Some(vec!["model".into()]));
+        let mut limited = StudioActivity::index(&doc, ROOT, &mut Vec::new(), &mut 1);
+        assert!(limited.may_draw(t));
+        assert_eq!(limited.upcoming_models(0, 4 * t), None);
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn studio_lookahead_includes_paired_models_at_the_fitted_cut_in_both_directions() {
+        let mut p = project(serde_json::json!([
+            {"id":"A","type":"shape","from":0,"dur":2,"on":true,
+             "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"assetId":"out"}}}},
+             "transitionOut":{"type":"crossDissolve","paired":"B","dur":1,"offset":-0.5}},
+            {"id":"B","type":"shape","from":2,"dur":2,"on":true,
+             "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"assetId":"in"}}}},
+             "transitionIn":{"type":"crossDissolve","paired":"A","dur":1,"offset":-0.5}}
+        ]));
+        let index = |p: &serde_json::Value| {
+            let parsed = pm_model::json::parse(&p.to_string()).unwrap();
+            StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT)
+        };
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let mut activity = index(&p);
+        assert!(activity.may_draw(5 * t)); // Paired cuts still defer visibility to the plan.
+        assert_eq!(activity.upcoming_models(t, 5 * t / 4), None);
+        assert_eq!(activity.upcoming_models(t, 3 * t / 2), Some(vec!["in".into()]));
+        assert_eq!(activity.upcoming_models(3 * t, 5 * t / 2), Some(vec!["out".into()]));
+
+        // A short incoming clip limits both sides of a centred dissolve.
+        p["layers"][1]["dur"] = 0.25.into();
+        let mut short = index(&p);
+        assert_eq!(short.upcoming_models(t, 3 * t / 2), None);
+        assert_eq!(short.upcoming_models(t, 7 * t / 4), Some(vec!["in".into()]));
+        assert_eq!(short.upcoming_models(3 * t, 5 * t / 2), None);
+        assert_eq!(short.upcoming_models(3 * t, 9 * t / 4), Some(vec!["out".into(), "in".into()]));
+
+        // A broken pair must neither extend the cut nor suppress its ordinary layer.
+        p["layers"][0]["transitionOut"]["paired"] = "missing".into();
+        let mut broken = index(&p);
+        assert_eq!(broken.upcoming_models(t, 3 * t / 2), None);
+        assert_eq!(broken.upcoming_models(t, 2 * t), Some(vec!["in".into()]));
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
     fn studio_lookahead_finds_short_layers_in_playback_order_and_rearms_on_loop() {
         let model = |id: &str, asset: &str, from: f64, dur: f64, on: bool| {
             serde_json::json!({"id":id,"type":"shape","from":from,"dur":dur,"on":on,
@@ -841,6 +1057,27 @@ mod tests {
         assert!(lifetime.upgrade().is_some());
         drop(activity);
         assert!(lifetime.upgrade().is_none());
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn lookahead_preserves_simultaneous_cut_order_and_limits_unique_assets() {
+        let mut activity = StudioActivity::default();
+        // Three placements per asset. Starts tie, but endpoints run in reverse
+        // layer order. A backwards seek must pick the latest end first.
+        for i in 0..20 {
+            for _ in 0..3 {
+                activity.models.push((1., 2. + i as f64 / 32., format!("asset{i}")));
+            }
+        }
+        activity.index_model_entries();
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let names = |ids: Vec<usize>| Some(ids.into_iter().map(|i| format!("asset{i}")).collect());
+        assert_eq!(activity.upcoming_models(0, t), names((0..16).collect()));
+        assert_eq!(activity.upcoming_models(1, t), None);
+        assert_eq!(activity.upcoming_models(3*t, 2*t), names((4..20).rev().collect()));
+        assert_eq!(activity.upcoming_models(2*t, t), None);
+        assert_eq!(activity.upcoming_models(0, t), names((0..16).collect()));
     }
 
     fn digests(project: &serde_json::Value, whole: bool) -> Vec<[u8; 32]> {

@@ -1083,6 +1083,7 @@ pub(crate) fn comp_pass<'d>(
         b.precomp_depth == 0,
         b.material.is_none(),
         has_3d,
+        b.options3d.studio.is_some(),
         b.reuse
             .as_deref_mut()
             .filter(|r| r.geometry_active)

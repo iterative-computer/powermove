@@ -10,6 +10,33 @@ The runner now reports every visible material separately, as well as the
 existing broad regions. The whole foreground score still includes every
 material; unsupported features are not hidden from it.
 
+## Spherical spotlights and many-light sampling
+
+Run the optional reference in an empty background Blender process.
+
+```sh
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python engine/tools/cycles-yardstick/spot_check.py
+cargo test --manifest-path engine/Cargo.toml -p pm-studio --release --test transport_quality -- spot_ light_tree_strata opposing_softboxes --nocapture
+```
+
+Both checks compare linear light on a diffuse receiver to the same integrals
+for a full beam, a miss and partial coverage. Cycles uses 256 CPU samples.
+Studio also checks spatial noise at 16 samples and partial coverage at 64.
+The sample counts differ, so these checks measure lighting accuracy only.
+The Blender script uses temporary EXRs and removes them when finished.
+
+The 16-light check alternates upward and downward suns. Eight illuminate
+the plane, giving a linear response of `0.7 / π` at the center. Studio checks
+the same central 8×8 pixels with adaptive sampling both on and off. Compare
+the two renderers' `mean` fields directly. Each `expected` value comes from
+the analytical result. Studio also reports `relative_rms` against that
+result, so bright and dark errors cannot cancel in the average.
+
+The separate Studio motion test measures the error from opposing pairs of
+one-sided panels on the first frame and after averaging 16 frames. It reads
+linear radiance before denoising, so a frozen sample pattern fails even
+when a temporal filter could hide the noise.
+
 ## Material conversions
 
 - **Anisotropy is a mapping difference.** Studio stores GGX widths
@@ -48,7 +75,10 @@ material; unsupported features are not hidden from it.
 
 The replay script embeds the small pure conversions in `mapping.py`, so it can
 be replayed without importing the repository. Reference reuse verifies the
-complete embedded script, scene JSON and dimensions.
+complete embedded script, scene JSON, placements, dimensions and environment.
+For the renderer's RGBA8 sRGB screen texture, a lossless PNG recompression
+is accepted only when the decoded channels and metadata match. This lets
+different encoder versions share a reference without hiding texture edits.
 
 ## Surface photon energy
 
@@ -255,6 +285,25 @@ The score is null at the start of a sequence, for independent poses and
 when neither frame contains qualifying detail. Camera motion and reference
 noise can contribute to the error.
 
+To locate a shadow or reflection that differs from the reference, check
+`luma_patch` for the 32 × 32 window with the largest mean absolute luma
+error. `luma_delta_patch` finds the largest local change in signed error
+between frames. It is null on the first frame. Both include dark areas
+and use display luma on a 0–1 scale. A persistent brightness offset can
+score high in the first measure and zero in the second.
+
+For bright windows and other small lights, `highlight_loss` and
+`highlight_excess` report missing and extra brightness separately. Each
+pixel contributes only its display luma above 0.60 on a 0–1 scale. A light
+shifted by a pixel can contribute to both scores even when average brightness
+is unchanged. Both scores average over the entire image, including dark
+pixels. `highlight_delta_mae` measures how the signed error changes between
+consecutive frames. To find localized flicker, `highlight_delta_patch` reports
+the highest mean absolute change in that error over all 32 × 32 windows.
+Its `xywh` gives the top-left pixel, width and height, clipped for smaller
+images. A zero score has no location. Both motion scores are null without
+a preceding reference and error image. These are display diagnostics.
+
 The sample setting caps adaptive rendering. Native and temporal paths choose
 their own smaller budgets. Candidate seconds include tracing, reconstruction
 and readback. Cycles seconds cover rendering with the selected filter and file
@@ -359,6 +408,42 @@ means Powermove is brighter on average in display RGB. A shadow catcher
 measures a composited shadow, so use the `caustic_motion` integration tests
 for light energy, position and spread on a physical surface.
 
+Add `--motion` to compare how each render changes between adjacent poses.
+Keep frame `000` in each sequence and use a different fixed Cycles seed for
+each reference run. The report groups overlapping orbits by their starting
+pose. The first frame and the first frame after a gap have `motion: null`.
+The remaining frames include paired scores for the signed RGB change and
+its local contrast, including the selected region. A persistent brightness
+offset cancels in this measurement. Read the still and motion scores together.
+
+Use `change_response` to check whether a reflection or a narrow stroke
+changes as strongly as it does in Cycles. A frozen image scores zero.
+Matching changes score one. A negative score indicates reversed changes.
+Blur, lag and differences in the underlying materials can all lower this
+score. A value near one can still hide unrelated flicker, so also check
+`residual_mse_255`.
+
+The calculation uses signed RGB changes. It divides the average product of
+the candidate and the mean reference change (`aligned_change_255`) by the
+average product of the two independent references (`change_power_255`).
+Both products use squared display levels. The ratio is omitted when
+reference noise equals or exceeds the estimated signal. To summarize a
+sequence, sum each product over matching transitions before dividing.
+
+Use `--motion-summary` for a report with both per-frame results in `frames`
+and totals for each contiguous sequence in `runs`. Gaps split a sequence.
+An isolated frame has zero transitions and no motion score. Each run fits
+one response using all its transitions, including the noisy ones. The same
+noise check applies to the pooled signal and separately to a requested crop.
+
+`response_mse_255` estimates how much motion error a single change in
+contrast can explain. It equals the reference change power times the
+squared difference between the fitted response and one. Subtracting it
+from the total motion error gives `remaining_mse_255`. This can include
+position errors, delayed changes and flicker. It cannot distinguish those
+causes by itself. Finite reference noise can make the estimate negative.
+Both fields are null when the pooled response cannot be measured.
+
 ### Wet screen control
 
 The standard wet scene renders procedural water beads only in Powermove.
@@ -430,3 +515,18 @@ or 5% in maximum observed GPU allocation. Repeat speed failures on an idle
 machine. These are engineering thresholds. The renderer timer excludes PNG
 encoding and display presentation. Device allocation samples exclude CPU
 memory and may miss transient peaks. First-frame times are reported separately.
+
+To find a single hitch that p95 can hide, check `warm_max_ms` and
+`warm_over_budget_indices` in each view. The indices are relative to the
+start pose. Frame zero is excluded. `warm_longest_over_budget_run` counts
+consecutive renders exceeding 1/30 second. These fields describe render
+time only. Use a display trace to check whether frames reached the screen
+on time.
+
+Before attributing a speed change to the renderer, check
+`path_changed_frames`. Each view lists the affected `path_changed_indices`.
+Its `path_runs` record the first frame of each strategy or history change.
+Missing information appears as `null`. A different policy can be intentional,
+so the report flags it separately from regressions. Frame zero must start
+without a previous output image. Its final pass can still use lighting from
+an earlier warmup pass within that same frame.

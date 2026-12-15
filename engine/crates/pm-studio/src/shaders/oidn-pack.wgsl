@@ -7,12 +7,12 @@ struct Pack {
   backdrop: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
-@group(0) @binding(1) var denoised: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> denoised: array<vec4f>;
 @group(0) @binding(2) var<storage, read> emission_cov: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> packed: array<u32>;
 @group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
 
-// After the albedo guide has been copied, its plane holds the two pairs
+// After OIDN has consumed the albedo guide, its plane holds the two pairs
 // of horizontal (received, unoccluded) irradiance sums for one dispatch.
 @group(0) @binding(5) var<storage, read_write> horizontal: array<vec4f>;
 
@@ -35,7 +35,7 @@ fn encode(c: vec3f) -> vec3f {
 // already integrate the centre pixel. Only exchange energy between opaque
 // neighbours, keeping coverage and premultiplied silhouettes intact.
 fn film_color(xy: vec2i, idx: u32) -> vec3f {
-  let center = max(textureLoad(denoised, xy, 0).xyz, vec3f(0.0)) + emission_cov[idx].xyz;
+  let center = max(denoised[idx].xyz, vec3f(0.0)) + emission_cov[idx].xyz;
   // Limit residual lens noise to the out-of-focus part of a surface.
   // A symmetric exchange preserves linear energy and cannot carry light
   // across a focused boundary, even on a tiny printed legend.
@@ -47,12 +47,12 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
   var result = center;
   for (var i = 0u; i < 4u; i++) {
     let p = clamp(xy + offsets[i], vec2i(0), vec2i(Q.dims.xy) - 1);
-    let neighbour = emission_cov[u32(p.y) * Q.dims.x + u32(p.x)];
+    let k = u32(p.y) * Q.dims.x + u32(p.x);
+    let neighbour = emission_cov[k];
     if (neighbour.w == 1.0) {
-      let value = max(textureLoad(denoised, p, 0).xyz, vec3f(0.0)) + neighbour.xyz;
+      let value = max(denoised[k].xyz, vec3f(0.0)) + neighbour.xyz;
       var amount = weight;
       if (Q.film_mode == 2u) {
-        let k = u32(p.y) * Q.dims.x + u32(p.x);
         amount = min(weight, 0.075 * emission_cov[plane + k].z);
       } else if (Q.film_mode == 1u) {
         // Both pixels use the brighter emitter's outgoing weight. Opposite
@@ -60,7 +60,6 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
         let delta = dot(neighbour.xyz - emission_cov[idx].xyz, vec3f(.2126, .7152, .0722));
         if (abs(delta) > 1e-8) {
           let size = Q.dims.x * Q.dims.y;
-          let k = u32(p.y) * Q.dims.x + u32(p.x);
           let source = select(idx, k, delta > 0.);
           let side = select(i, i ^ 1u, delta > 0.);
           let transfer = emission_cov[size + source];
@@ -135,8 +134,7 @@ fn receiver_shade(xy: vec2i, idx: u32, color: vec3f) -> Receiver {
         var rgb = vec3f(0.);
         if (sample.w > 0.) {
           let j = k - size;
-          let coord = vec2i(i32(j % Q.dims.x), i32(j / Q.dims.x));
-          rgb = max(textureLoad(denoised, coord, 0).xyz, vec3f(0.)) + emission_cov[j].xyz;
+          rgb = max(denoised[j].xyz, vec3f(0.)) + emission_cov[j].xyz;
         }
         foreground += (amount * kernel / 81.) * (vec4f(rgb, sample.w) - origin);
       }
@@ -178,9 +176,11 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   } else {
     c = vec4f(encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0))), 1.0);
   }
-  let output_pixel = vec2i(i32(g.x), select(i32(g.y), i32(Q.dims.y - 1u - g.y), Q.flip_y > 0u));
-  textureStore(frame_image, output_pixel, clamp(c, vec4f(0.0), vec4f(1.0)));
-  if (Q.texture_only != 0u) { return; }
+  if (Q.texture_only != 0u) {
+    let y = select(g.y, Q.dims.y - 1u - g.y, Q.flip_y > 0u);
+    textureStore(frame_image, vec2u(g.x, y), clamp(c, vec4f(0.0), vec4f(1.0)));
+    return;
+  }
   let q = vec4u(clamp(c, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5);
   packed[idx] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
 }

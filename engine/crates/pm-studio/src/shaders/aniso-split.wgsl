@@ -25,11 +25,12 @@ fn main_aniso_pass1(@builtin(global_invocation_id) g: vec3u, @builtin(local_invo
 }
 
 @compute @workgroup_size(64)
-fn main_aniso_pass2(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_index) lid: u32) {
+fn main_aniso_pass2(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lid: u32) {
   load_wg_lights(lid);
   let count = atomicLoad(&aniso_queue.count);
-  if (g.x >= count) { return; }
-  let idx = aniso_queue.pixels[g.x];
+  let slot = g.x + g.y * groups.x * 64u;
+  if (slot >= count) { return; }
+  let idx = aniso_queue.pixels[slot];
   let w = P.dims.x;
   trace_pixel(vec2u(idx % w, idx / w), false);
 }

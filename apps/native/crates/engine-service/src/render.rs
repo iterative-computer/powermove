@@ -1986,6 +1986,12 @@ impl Engine {
             self.renderer.definitions(), self.fonts.as_ref(),wake,
         ).map_err(anyhow::Error::msg)
     }
+    pub(crate) fn focus_grid(&mut self, request: &crate::studio::SceneRequest, view: &crate::studio::ViewCamera)
+        -> Option<pm_render::scene3d::provider::FocusGrid>
+    {
+        if &self.studio_view != view { return None; }
+        self.renderer.studio_focus_grid(request)
+    }
     pub(crate) fn pick_surface(
         &mut self,
         scene: &Scene,
@@ -2001,6 +2007,11 @@ impl Engine {
             .map_err(anyhow::Error::msg)
     }
     fn sync_studio(&mut self, scene: &Scene, time: Ticks) -> Result<()> {
+        let trace_open = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("PM_OPEN_TRACE").is_some())
+        };
+        let t_sync = Instant::now();
         self.renderer.set_plane_camera(crate::studio::plane_camera(
             &self.studio_view,
             &scene.doc,
@@ -2059,6 +2070,7 @@ impl Engine {
             // A bad contribution draws nothing and is reported; frames carry on.
             // A compiler slot that was busy is retried, never reported as broken.
             let busy = |e: &str| e.contains("compiler-busy");
+            let t_fx = Instant::now();
             let failures = self
                 .renderer
                 .set_document_effects(&scene.doc, &self.resources.definitions)
@@ -2069,6 +2081,9 @@ impl Engine {
                         anyhow::Error::msg(e)
                     }
                 })?;
+            if trace_open {
+                eprintln!("OPEN_TRACE set_document_effects={:.1}ms", t_fx.elapsed().as_secs_f64() * 1e3);
+            }
             if failures.iter().any(|failure| busy(&failure.message)) {
                 return Err(anyhow::Error::new(CompilerBusy));
             }
@@ -2104,6 +2119,7 @@ impl Engine {
             #[cfg(feature = "kernel")]
             {
                 if studio {
+                    let t_st = Instant::now();
                     // Select a stable preview policy for this composition. The
                     // compositor provides the actual drawable size per frame.
                     let size = composition_size(scene).unwrap_or(Size::new(1, 1));
@@ -2128,6 +2144,9 @@ impl Engine {
                     if let Some(source) = &self.studio_source {
                         source.attach(&mut self.renderer);
                     }
+                    if trace_open {
+                        eprintln!("OPEN_TRACE studio_source_new={:.1}ms", t_st.elapsed().as_secs_f64() * 1e3);
+                    }
                 } else if self.studio_source.take().is_some() {
                     self.renderer.set_studio_source(None, Default::default());
                 }
@@ -2135,6 +2154,7 @@ impl Engine {
                 self.studio_source_preview = self.studio_source.as_ref().map(|_| self.studio_preview);
             }
             if need_prewarm && !self.drag_frame {
+                let t_pw = Instant::now();
                 // Background program compilation (effects + custom GLSL shader
                 // layers) runs off the frame thread, so large scenes benefit
                 // from priming them ahead of playback without blocking the
@@ -2143,7 +2163,11 @@ impl Engine {
                 if self.frame_interrupt.is_none() || !large_scene(scene) {
                     self.renderer.prewarm(&scene.doc);
                 }
+                let t_pw2 = Instant::now();
                 self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
+                if trace_open {
+                    eprintln!("OPEN_TRACE prewarm={:.1}ms prewarm_programs={:.1}ms sync_total={:.1}ms", (t_pw2 - t_pw).as_secs_f64() * 1e3, t_pw2.elapsed().as_secs_f64() * 1e3, t_sync.elapsed().as_secs_f64() * 1e3);
+                }
                 self.prewarm_key = Some(prewarm_key);
             }
             self.studio_content = Some(key);

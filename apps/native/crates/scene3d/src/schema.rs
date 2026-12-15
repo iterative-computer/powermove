@@ -340,7 +340,13 @@ fn check(v: &Value, k: Kind) -> Result<()> {
     Ok(())
 }
 pub fn channel(v: Value) -> Value {
-    json!({"v":v,"kf":[],"expr":null})
+    // Move the evaluated value directly into its channel. The JSON macro
+    // would serialize it again, once for every field of every visible model.
+    let mut fields = serde_json::Map::with_capacity(3);
+    fields.insert("v".into(), v);
+    fields.insert("kf".into(), Value::Array(Vec::new()));
+    fields.insert("expr".into(), Value::Null);
+    Value::Object(fields)
 }
 fn normalize_channel(v: Value, k: Kind) -> Result<Value> {
     if !v.is_object() {
@@ -370,7 +376,7 @@ pub fn properties(group: &str, raw: Option<&Value>) -> Result<Value> {
     let raw = raw.unwrap_or(&empty);
     let fs = fields(group);
     strict(raw, &fs.iter().map(|f| f.name).collect::<Vec<_>>())?;
-    let mut out = json!({});
+    let mut out = serde_json::Map::with_capacity(fs.len());
     for f in fs {
         // Preserve the old document's normalized shape when new optional
         // camera controls are absent; rendering supplies their defaults.
@@ -382,9 +388,9 @@ pub fn properties(group: &str, raw: Option<&Value>) -> Result<Value> {
         }
         let mut value=raw.get(f.name).cloned().unwrap_or(f.default);
         if matches!(group,"extrusion"|"surface") && value.is_object() && value.get("kf").is_none(){value["kf"]=json!([]);}
-        out[f.name] = normalize_channel(value, f.kind)?;
+        out.insert(f.name.into(), normalize_channel(value, f.kind)?);
     }
-    Ok(out)
+    Ok(Value::Object(out))
 }
 fn default(v: &mut Value, k: &str, fallback: Value) {
     if v.get(k).is_none() {
@@ -620,7 +626,8 @@ pub fn object(mut v: Value) -> Result<Value> {
     crate::contract::normalize_object(&mut v)?;
     source(&v["source"])?;
     v["p"] = properties("object", v.get("p"))?;
-    v["material"] = material(v.get("material").cloned().unwrap_or(json!({})))?;
+    let raw = v.get_mut("material").map(Value::take).unwrap_or_else(|| json!({}));
+    v["material"] = material(raw)?;
     for (k, b) in [
         ("useSourceMaterials", false),
         ("castShadow", true),
@@ -697,16 +704,14 @@ pub fn parse_scene(mut v: Value) -> Result<Value> {
     }
     for (k, max) in [("objects", 512), ("lights", 4096)] {
         default(&mut v, k, json!([]));
-        let a = v[k]
-            .as_array()
+        let entries = v[k]
+            .as_array_mut()
             .filter(|a| a.len() <= max)
-            .ok_or_else(|| Error(format!("Too many or invalid {k}")))?
-            .clone();
-        v[k] = Value::Array(
-            a.into_iter()
-                .map(|n| if k == "objects" { object(n) } else { light(n) })
-                .collect::<Result<_>>()?,
-        );
+            .ok_or_else(|| Error(format!("Too many or invalid {k}")))?;
+        let normalize = if k == "objects" { object } else { light };
+        for entry in entries {
+            *entry = normalize(entry.take())?;
+        }
     }
     v["camera"] = camera(v.get("camera").cloned().unwrap_or(json!({})))?;
     v["environment"] = environment(v.get("environment").cloned().unwrap_or(json!({})))?;
