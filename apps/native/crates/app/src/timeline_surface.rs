@@ -2152,6 +2152,7 @@ impl TimelineSurface {
             .scene
             .as_ref()
             .map(|scene| (scene.clone(), self.model.clone()));
+        let pending_model = self.pending_scene.as_ref().map(|(b, _)| b.model.clone());
         let previous_mode = self.model.mode;
         let can_reuse_scene = self.pending_scene.is_none() && !self.viewer_previewing
             && self.key_preview.is_none() && !matches!(self.gesture, Gesture::Transition(_));
@@ -2197,6 +2198,18 @@ impl TimelineSurface {
                                 && model.rebuilds == client.model.rebuilds
                                 && model.selection == client.model.selection
                         }) {
+                        None
+                    } else if sync
+                        && preview.is_none()
+                        && pending_model.as_ref().is_some_and(|pending| {
+                            same_timeline_layout(pending, &client.model)
+                                && pending.selection == client.model.selection
+                                && pending.key_selection_active == client.model.key_selection_active
+                                && pending.transition == client.model.transition
+                        })
+                    {
+                        // A command/disclosure already built this exact revision
+                        // and is waiting for its outline; skip duplicate rebuild.
                         None
                     } else if let Some(frame) = preview
                         .as_ref()
@@ -2262,7 +2275,10 @@ impl TimelineSurface {
                             })
                         }
                     } else {
-                        let outline = outline.as_deref().map(|runtime| (runtime, previous_mode, disclosure));
+                        let previous_model = previous_scene.as_ref().map(|(_, old)| old.as_ref());
+                        let outline = outline.as_deref().map(|runtime| {
+                            (runtime, previous_mode, disclosure, previous_model)
+                        });
                         let previous = previous_scene.as_ref()
                             .filter(|(_, old)| disclosure && can_reuse_scene
                                 && old.mode == TimelineMode::Layers
@@ -7802,7 +7818,7 @@ fn build_with(
     offline: Arc<BTreeSet<String>>,
     sources: Sources,
     preview: Option<&pm_kernel::Snapshot>,
-    outline: Option<(&pm_builtins::Builtins, TimelineMode, bool)>,
+    outline: Option<(&pm_builtins::Builtins, TimelineMode, bool, Option<&TimelineModel>)>,
     previous: Option<&Scene>,
 ) -> Option<Built> {
     let mut published = client.kernel.published(&client.project)?;
@@ -7812,10 +7828,12 @@ fn build_with(
     }
     model.sync(&published);
     let model = Arc::new(model);
-    // Disclosure and mode switches change the row window. Start fetching
-    // its outline while the scene is built, then swap after checking row IDs.
-    let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure)| {
-        (disclosure || model.mode != previous_mode)
+    // Disclosure, mode switches, and row-changing commands (e.g. revealing a
+    // property via keyProperty:s) change the row window. Start fetching its
+    // outline while the scene is built, then swap after checking row IDs.
+    let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure, previous_model)| {
+        let rows_changed = previous_model.is_some_and(|old| old.rows() != model.rows());
+        (disclosure || model.mode != previous_mode || rows_changed)
             && runtime.update_timeline_outline(model.clone(), true)
     });
     let layers = published.snapshot.root()

@@ -4237,8 +4237,10 @@ impl Window {
                 .hitboxes
                 .extend(self.rendered_frame.hitboxes[at..start].iter().cloned());
             let begin = self.next_frame.hitboxes.len();
-            if layer.shiftable {
+            let current = layer.current();
+            if layer.shiftable && layer.replayed_hitboxes != Some(current) {
                 self.next_frame.hitboxes.extend(layer.shifted_hitboxes());
+                layer.replayed_hitboxes = Some(current);
             } else {
                 self.next_frame.hitboxes.extend(
                     self.rendered_frame.hitboxes[start..layer.hitbox_range.end]
@@ -4304,6 +4306,8 @@ impl Window {
                 generation: 0,
                 recorded_at: 0,
                 idle_records: 0,
+                replayed: None,
+                replayed_hitboxes: None,
             });
         layer.view = view;
         layer.offset = offset.clone();
@@ -4314,6 +4318,8 @@ impl Window {
         layer.hitbox_range = start..start;
         layer.frame = frame;
         layer.recorded_at = layer.generation;
+        layer.replayed = None;
+        layer.replayed_hitboxes = Some(layer.recorded);
         // A layer recorded inside another's recording: the outer replays its
         // content as recorded (its markers are dropped there), so its own
         // offset-only steps would show nothing; they draw the view again.
@@ -4390,11 +4396,10 @@ impl Window {
             layer.why = "transformed glyph";
         }
         layer.ops = ops;
+        layer.replayed = Some((layer.current(), scale_factor));
         let scene = &mut self.next_frame.scene;
         scene.insert_operation(crate::scene::PaintOperation::ScrollLayerStart(key));
-        for op in layer.shifted_ops(scale_factor) {
-            scene.insert_operation(op);
-        }
+        layer.replay_into(scene, scale_factor);
         scene.insert_operation(crate::scene::PaintOperation::ScrollLayerEnd);
     }
 
@@ -4550,14 +4555,22 @@ impl Window {
         self.next_frame.scene.replay_layers(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
-            |key| {
-                let layer = layers.get_mut(&key)?;
+            |key, scene| {
+                let Some(layer) = layers.get_mut(&key) else {
+                    return false;
+                };
                 layer.frame = frame;
-                // One that can't shift keeps what the last frame drew (its
-                // offset hasn't moved: its steps draw the view again).
-                layer
-                    .shiftable
-                    .then(|| layer.shifted_ops(scale_factor).collect())
+                let current = layer.current();
+                // Keep what the last frame drew when the layer can't shift or
+                // its offset and scale factor haven't changed since last frame.
+                if !layer.shiftable || layer.replayed == Some((current, scale_factor)) {
+                    return false;
+                }
+                if let Some(scene) = scene {
+                    layer.replay_into(scene, scale_factor);
+                    layer.replayed = Some((current, scale_factor));
+                }
+                true
             },
         );
     }

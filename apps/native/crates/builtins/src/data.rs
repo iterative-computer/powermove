@@ -102,6 +102,10 @@ pub(crate) struct Backend {
     pub(crate) service_revision: u64,
     last_effects_hash: Option<u64>,
     pub(crate) last_publication: Option<super::publication::Inputs>,
+    /// When a panel skipped republishing across unchanged revisions, this
+    /// temporarily records the panel's last published revision while an
+    /// incoming command/edit is validated against the current revision.
+    pub(crate) promoted_from_revision: Option<u64>,
     pub(crate) properties_reads_time: bool,
     effects_read_time: bool,
     pub(crate) presets: Vec<Value>,
@@ -191,6 +195,7 @@ impl Backend {
             service_revision: 0,
             last_effects_hash: None,
             last_publication: None,
+            promoted_from_revision: None,
             properties_reads_time: true,
             effects_read_time: true,
             presets: Vec::new(),
@@ -1014,12 +1019,17 @@ impl KernelData for Data {
     }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
-        if matches!(
+        let skipped_last = if matches!(
             &request.operation,
-            HostOperation::Command { .. } | HostOperation::Edit { .. } | HostOperation::Gesture { .. }
+            HostOperation::Command { .. }
+                | HostOperation::Edit { .. }
+                | HostOperation::Gesture { .. }
+                | HostOperation::SetSetting { .. }
         ) {
-            b.last_publication = None;
-        }
+            b.last_publication.take()
+        } else {
+            None
+        };
         if b.retired {
             return Err("built-in retired".into());
         }
@@ -1030,6 +1040,20 @@ impl KernelData for Data {
             );
         }
         let revision = b.published().as_ref().map_or(0, |p| p.revision());
+        let state_revision = b.kernel.state().revision;
+        let unchanged_from_last = skipped_last
+            .as_ref()
+            .filter(|last| {
+                (last.revision() != revision || last.state_revision() != state_revision)
+                    && super::publication::Inputs::read(&b)
+                        .is_some_and(|current| last.unchanged(&current, &b.panel_id, b.reads_time()))
+            })
+            .map(|last| (last.revision(), last.state_revision()));
+        let effective_revision = if unchanged_from_last.map(|(r, _)| r) == Some(request.expected_revision) {
+            revision
+        } else {
+            request.expected_revision
+        };
         let needs_current = match &request.operation {
             HostOperation::Edit { .. } => true,
             // The Export sheet's commands edit no document (Cancel, above
@@ -1048,13 +1072,14 @@ impl KernelData for Data {
             }
             _ => false,
         };
-        if needs_current && request.expected_revision != revision {
+        if needs_current && effective_revision != revision {
             return b.reply(
                 request,
                 reply,
                 Err("Kernel changed; retry from its latest publication".into()),
             );
         }
+        b.promoted_from_revision = unchanged_from_last.map(|(r, _)| r);
         let mut plan = None;
         let mut kernel = None;
         let mut asynchronous = false;
@@ -1102,7 +1127,10 @@ impl KernelData for Data {
                 }
                 HostOperation::SetSetting { key, value } => {
                     let state = b.kernel.state();
-                    if request.expected_state_revision != Some(state.revision) {
+                    let promoted_state = unchanged_from_last
+                        .map(|(_, s)| s)
+                        .is_some_and(|s| request.expected_state_revision == Some(s));
+                    if request.expected_state_revision != Some(state.revision) && !promoted_state {
                         return Err("Kernel settings changed".into());
                     }
                     let mut storage = state
@@ -1234,7 +1262,7 @@ impl KernelData for Data {
                         pm_kernel::Call::Transact {
                             label: Some(label.clone()),
                             body: pm_kernel::WriteBody::Commands(all),
-                            expected_revision: Some(request.expected_revision),
+                            expected_revision: Some(effective_revision),
                         },
                     ));
                 }
@@ -1242,6 +1270,20 @@ impl KernelData for Data {
                     let caller = b.caller;
                     let time = b.time();
                     b.ensure_model()?;
+                    let promoted_args;
+                    let plan_args = if unchanged_from_last
+                        .map(|(r, _)| r)
+                        .is_some_and(|r| args.get("revision").and_then(Value::as_u64) == Some(r))
+                    {
+                        let mut updated = args.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("revision".into(), json!(revision));
+                        }
+                        promoted_args = updated;
+                        &promoted_args
+                    } else {
+                        args
+                    };
                     let Backend {
                         panel, model: m, ..
                     } = &mut *b;
@@ -1249,7 +1291,7 @@ impl KernelData for Data {
                         .plan(
                             m.as_mut().ok_or("No open project")?,
                             caller,
-                            &model(args)?,
+                            &model(plan_args)?,
                             time,
                         )
                         .map_err(|e| e.to_string())?;
@@ -1349,6 +1391,7 @@ impl KernelData for Data {
             }
             Ok(Value::Null)
         })();
+        b.promoted_from_revision = None;
         if let Some(mut next) = kernel {
             if let Some(published) = b.published() {
                 let view = b.native.timeline_view.shared().clone();
