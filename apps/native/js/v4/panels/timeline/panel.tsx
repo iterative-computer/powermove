@@ -166,9 +166,6 @@ function refusal(value: Announcement): boolean {
     value.kind === "locked"
   );
 }
-/** The graph view the switch returns to: the last one shown (v1 keeps "Show
- * Layer Bars with Graph" apart from the switch itself). */
-let lastGraphView: "Graph" | "Combined" = "Graph";
 /** One stable pill; the reserved close slot never changes the label width. */
 function CompositionTab({
   tab,
@@ -408,10 +405,9 @@ function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
   );
 }
 /** v1's head: the corner over the layer column, beside the ruler. Play and
- * the time lead; the graph switch (its options while shown) and the magnet
+ * the time lead; graph options (when open) and the magnet
  * (snapping, in both modes) sit at the column's edge. */
 function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; banded?: boolean }) {
-  if (f.view !== "DopeSheet") lastGraphView = f.view;
   const graph = f.view !== "DopeSheet";
   return (
     <div
@@ -485,17 +481,6 @@ function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; ba
             intent={{ type: "graphOptions" }}
           />
         )}
-        <Icon
-          id="timeline:graph"
-          label="Graph Editor"
-          title={graph ? "Hide Graph Editor (⇧F3)" : "Show Graph Editor (⇧F3)"}
-          symbol="point.topleft.down.to.point.bottomright.curvepath"
-          active={graph}
-          primary
-          square
-          send={send}
-          intent={{ type: "view", view: graph ? "DopeSheet" : lastGraphView }}
-        />
         <Icon
           id="timeline:snap"
           label="Snapping"

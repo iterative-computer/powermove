@@ -243,6 +243,11 @@ impl Outline {
             .as_ref()
             .is_none_or(|layout| layout.covers(model, scene, visible))
     }
+    pub(crate) fn mode_switch_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let view = self.view.borrow().as_ref()?.upgrade()?;
+        let view = view.read(cx);
+        view.anchor_bounds(*view.prepared.semantics.get("timeline:mode")?)
+    }
     pub(crate) fn reconcile_timeline(&self, cx: &mut App) {
         if let Some(view) = self.view.borrow().as_ref().and_then(WeakEntity::upgrade) {
             cx.defer(move |cx| {
@@ -3174,7 +3179,7 @@ impl SurfaceView {
         // The timeline surface's own slot (its change bar), when its cached
         // paint was replayed.
         if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
-            surface.read(cx).keep_native_slots(cx);
+            surface.read(cx).keep_native_slots(window, cx);
         }
         if let Some((_, picker, _)) = &self.colour {
             if let Some(bounds) = self.colour_bounds.get() {
@@ -6069,7 +6074,7 @@ impl SurfaceView {
                     MouseButton::Left,
                     cx.listener(move |v, event: &MouseDownEvent, window, cx| {
                         window.prevent_default();
-                        v.grade_press(id, event, cx);
+                        v.grade_press(id, event, window, cx);
                         cx.stop_propagation();
                     }),
                 );
@@ -7297,7 +7302,9 @@ impl SurfaceView {
                 }
             }, |_, _, _, _| {}).absolute().inset_0());
         }
-        if self.prepared.anchors.contains(&node.id) || self.prepared.quotes.is_message(node.id) {
+        if self.prepared.anchors.contains(&node.id) || self.prepared.quotes.is_message(node.id)
+            || node.semantic.as_deref() == Some("timeline:mode")
+        {
             let (id, anchors) = (node.id, self.anchors.clone());
             let wake = self
                 .prepared

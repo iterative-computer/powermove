@@ -4,6 +4,8 @@
 //! No sample waits on V8, and the main thread never waits on the kernel.
 #[path = "timeline_audio.rs"]
 mod audio;
+#[path = "timeline_easing.rs"]
+mod easing;
 use crate::v4_view::{Outline, TimelineOutline};
 use gpui::{prelude::*, *};
 use pm_design::{ControlStyleRegistry, ResolvedControlStyle, Tokens};
@@ -377,6 +379,12 @@ struct Built {
 }
 /// Audio originals by asset id, for waveforms.
 type Sources = Arc<BTreeMap<String, PathBuf>>;
+struct ActiveGraphHandle {
+    key: String,
+    side: pm_kernel::commands::keyframes::EaseSide,
+    motion: crate::infinite_drag::HandleMotion,
+}
+
 struct Press {
     origin: Point<Pixels>,
     spec: Option<Spec>,
@@ -663,8 +671,9 @@ pub struct TimelineSurface {
     graph_axis: bool,
     /// Graph element currently hovered under an idle pointer.
     graph_hover: Option<graph_render::GraphHit>,
+    quick_ease: easing::QuickEase,
     /// Graph Bézier handle currently pressed or being dragged.
-    graph_active_handle: Option<(String, pm_kernel::commands::keyframes::EaseSide)>,
+    graph_active_handle: Option<ActiveGraphHandle>,
     /// The drag readout's text and where the pointer is (surface points).
     readout: Option<(String, f64, f64)>,
     frame: Option<Arc<Frame>>,
@@ -918,6 +927,7 @@ impl TimelineSurface {
             transform: None,
             graph_axis: false,
             graph_hover: None,
+            quick_ease: Default::default(),
             graph_active_handle: None,
             readout: None,
             frame: None,
@@ -1462,12 +1472,13 @@ impl TimelineSurface {
         self.pointer_timeout = None;
         self.row_scroll = None;
         self.track_pill = None;
+        let cancelled_easing = self.close_easing(cx);
         let cancelled_audio = self.audio_cancel(cx);
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         let before_view = self.gesture_view.take();
         let drag_scene = self.drag_scene.take();
         if matches!(gesture, Gesture::Idle) {
-            return cancelled_audio;
+            return cancelled_audio || cancelled_easing;
         }
         let restore_saved_view = matches!(
             gesture,
@@ -1936,6 +1947,9 @@ impl TimelineSurface {
         if !self.record_scroll_layers()
             || !matches!(self.gesture, Gesture::Idle)
             || self.graph_region().is_some()
+            // The first scroll hides the button. Further steps can replay
+            // the scroll layers until the keys settle into their new places.
+            || self.quick_ease.visible()
             || self.media_over.is_some()
             || self.effect_over.is_some()
             || self.tip.is_some()
@@ -3021,8 +3035,8 @@ impl TimelineSurface {
     /// loop, or playing backwards) it goes to four fifths. Paging rather than
     /// pinning the head keeps everything else still between pages.
     pub fn follow_playhead(&mut self, time: f64, cx: &mut Context<Self>) {
-        // A scrub or drag of the person's own leads the view.
-        if !matches!(self.gesture, Gesture::Idle) {
+        // Paging scrolls the selected keys and their popup away from the pointer.
+        if self.quick_ease.open() || !matches!(self.gesture, Gesture::Idle) {
             return;
         }
         let Some(width) = self.time_width() else {
@@ -4537,7 +4551,11 @@ impl TimelineSurface {
                 }
             }
             Some(graph_render::GraphHit::Handle { key, side, .. }) => {
-                self.graph_active_handle = Some((key.clone(), side));
+                self.graph_active_handle = Some(ActiveGraphHandle {
+                    key: key.clone(),
+                    side,
+                    motion: crate::infinite_drag::HandleMotion::begin(event.position),
+                });
                 self.cursor = CursorStyle::ClosedHand;
                 self.gesture = Gesture::Pressed(Press {
                     origin: event.position,
@@ -4627,7 +4645,7 @@ impl TimelineSurface {
     fn graph_ops(&self, playhead: Option<f64>) -> Option<Vec<Op>> {
         let decor = graph_render::GraphDecor {
             hover: self.graph_hover.clone(),
-            active_handle: self.graph_active_handle.clone(),
+            active_handle: self.graph_active_handle.as_ref().map(|h| (h.key.clone(), h.side)),
         };
         self.graph
             .as_ref()?
@@ -4964,6 +4982,18 @@ impl TimelineSurface {
             cx.notify();
             return true;
         }
+        // Both the threshold and the graph mapping use the virtual pointer.
+        // Keyframe and ordinary timeline drags keep their absolute coordinates.
+        let relative;
+        let event = if let Some(handle) = &mut self.graph_active_handle {
+            relative = MouseMoveEvent {
+                position: handle.motion.sample(event.position),
+                ..event.clone()
+            };
+            &relative
+        } else {
+            event
+        };
         let mut just_began_property = false;
         match &mut self.gesture {
             Gesture::Transition(_) => return true,
@@ -8866,7 +8896,7 @@ impl Render for TimelineSurface {
                         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = moved.update(cx, |s, cx| {
-                                    if s.on_move(e, window, cx) {
+                                    if s.easing_move(e, window, cx) || s.on_move(e, window, cx) {
                                         cx.stop_propagation();
                                         return;
                                     }
@@ -8888,6 +8918,7 @@ impl Render for TimelineSurface {
                         window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = exited.update(cx, |s, cx| {
+                                    if !s.quick_ease.dragging() { s.close_easing(cx); }
                                     s.pointer = None;
                                     if s.tool.get() == EditTool::Split { cx.notify(); }
                                     s.set_skimmer(None, cx);
@@ -8896,10 +8927,16 @@ impl Render for TimelineSurface {
                             }
                         });
                         let pressed = this.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = pressed.update(cx, |s, cx| match event.button {
-                                    MouseButton::Left => s.suppress_left_up = false,
+                                    MouseButton::Left => {
+                                        s.suppress_left_up = false;
+                                        if s.easing_down(event, window, cx) { cx.stop_propagation(); }
+                                    }
+                                    MouseButton::Right if !s.quick_ease.dragging() && s.quick_ease.popup_hovered(window) => {
+                                        cx.stop_propagation();
+                                    }
                                     MouseButton::Right if s.cancel_pointer_gesture(cx) => {
                                         s.suppress_left_up = true;
                                         cx.stop_propagation();
@@ -8915,6 +8952,10 @@ impl Render for TimelineSurface {
                                     if event.button == MouseButton::Left
                                         && std::mem::take(&mut s.suppress_left_up)
                                     {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    if event.button == MouseButton::Left && s.easing_up(event, cx) {
                                         cx.stop_propagation();
                                         return;
                                     }
@@ -9074,6 +9115,7 @@ impl Render for TimelineSurface {
             .child(self.audio_overlay(cx))
             .children(self.ghost_card(window, cx))
             .children(self.change_bar(window, cx))
+            .children(self.easing_overlay(cx))
     }
 }
 /// One line of a card's text that fades out at its end rather than ending
@@ -9102,9 +9144,9 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 }
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
-    /// Re-stages the change bar's glass slot when this surface's cached
-    /// paint is replayed (the panel calls it every frame).
-    pub(crate) fn keep_native_slots(&self, cx: &App) {
+    /// Replay both the glass slots and any popup covering native controls.
+    pub(crate) fn keep_native_slots(&self, window: &Window, cx: &App) {
+        self.quick_ease.occlude_controls(window);
         if let Some((bar, _, _)) = &self.glass_bar {
             bar.read(cx).keep();
         }

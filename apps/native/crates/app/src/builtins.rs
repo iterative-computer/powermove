@@ -6586,7 +6586,6 @@ impl Controller {
             hide(&mut out, "timeline:time");
         }
         if tl.show_graph_toggle == Some(false) {
-            hide(&mut out, "timeline:graph");
             hide(&mut out, "timeline:graph-options");
         }
         if tl.show_mode_switch == Some(false) {
@@ -6608,7 +6607,6 @@ impl Controller {
             hide(&mut out, "timeline:play");
         }
         if hide_header_col {
-            hide(&mut out, "timeline:graph");
             hide(&mut out, "timeline:graph-options");
             hide(&mut out, "timeline:outline");
             hide(&mut out, "timeline:tracks");

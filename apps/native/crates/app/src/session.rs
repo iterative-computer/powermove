@@ -6487,6 +6487,18 @@ impl Controller {
                     self.host.borrow().send_command("play", vec![]);
                 }
             }
+            // The popup button and Space use the same temporary, key-bounded
+            // playback. Pause still goes through the normal transport below.
+            "play" if self.viewer.is_some() && self.easing_preview_range(cx).is_some() => {
+                if self.running() {
+                    self.transport(TransportCommand::Pause);
+                } else if let Some(range) = self.easing_preview_range(cx) {
+                    self.skim(None, Self::event_time());
+                    pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
+                    self.start_easing_preview(range);
+                }
+                self.tick_builtins(cx);
+            }
             // Space on a Project item a click left with the keyboard is the
             // item's (Quick Look, as in Finder): Play declines and the key
             // reaches it. Everywhere else Space plays.

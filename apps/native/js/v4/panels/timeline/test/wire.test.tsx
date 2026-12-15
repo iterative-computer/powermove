@@ -98,13 +98,12 @@ test("one track-area focus stop, non-focusable rows, conditional graph menu and 
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
   // The tab row has tabs and their menus, then Layers / Tracks; the head over
-  // the layer column (play, time, graph switch, magnet), then the tracks.
+  // the layer column (play, time, magnet), then the tracks.
   expect(focusIds(root, replay(commits).at(-1).focusOrder)).toEqual([
     "timeline:tab:launch",
     "P0-0:Layers",
     "timeline:play",
     "timeline:time",
-    "timeline:graph",
     "timeline:snap",
     "timeline:tracks",
   ]);
@@ -211,39 +210,25 @@ test("Layers / Tracks shows a choice in the tree its click draws and never goes 
   await root.dispose();
 });
 
-test("header keeps the graph switch and only shows options when the graph is open", async () => {
+test("the header only shows graph options while the full editor is open", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];
-  const send = (a: Intent) => actions.push(a);
-  // The switch returns to the graph view last shown: start from Graph.
-  await root.render(
-    <TimelinePanel frame={{ ...frame(), view: "Graph" }} send={send} />,
-  );
-  await root.render(<TimelinePanel frame={frame()} send={send} />);
-  // Layers mode, dope sheet: no graph options.
-  expect(byId(root, "timeline:graph-options")).toBeUndefined();
-  expect(byId(root, "timeline:view")).toBeUndefined();
-  await drive(root, "timeline:graph");
-  // Shown: the switch is lit and turns it off; the options appear.
-  await root.render(
-    <TimelinePanel frame={{ ...frame(), view: "Combined" }} send={send} />,
-  );
-  expect(byId(root, "timeline:graph-options")).toBeDefined();
-  await drive(root, "timeline:graph");
-  // Off again, it comes back to the view last shown (layer bars kept).
-  await root.render(
-    <TimelinePanel frame={{ ...frame(), view: "DopeSheet" }} send={send} />,
-  );
-  await drive(root, "timeline:graph");
-  expect(actions).toEqual([
-    { type: "view", view: "Graph" },
-    { type: "view", view: "DopeSheet" },
-    { type: "view", view: "Combined" },
-  ]);
+  for (const view of ["DopeSheet", "Graph", "Combined"] as const) {
+    await root.render(
+      <TimelinePanel frame={{ ...frame(), view }} send={(a) => actions.push(a)} />,
+    );
+    expect(byId(root, "timeline:graph")).toBeUndefined();
+    if (view === "DopeSheet") {
+      expect(byId(root, "timeline:graph-options")).toBeUndefined();
+    } else {
+      await drive(root, "timeline:graph-options");
+    }
+  }
+  expect(actions).toEqual([{ type: "graphOptions" }, { type: "graphOptions" }]);
   await root.dispose();
 });
 
-test("the magnet sits beside the graph switch in both modes, lit while snapping", async () => {
+test("the magnet stays available in both modes, lit while snapping", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];
   for (const mode of ["Layers", "Tracks"] as const)
@@ -254,9 +239,8 @@ test("the magnet sits beside the graph switch in both modes, lit while snapping"
           send={(a) => actions.push(a)}
         />,
       );
-      const controls = byId(root, "timeline:graph").parent!;
+      const controls = byId(root, "timeline:snap").parent!;
       expect(controls.children.map((node) => node.props.id)).toEqual([
-        "timeline:graph",
         "timeline:snap",
         "timeline:hide-shy",
       ]);
@@ -674,20 +658,6 @@ test("joined property values expose separate native axis scrub targets", async (
   const native = replay(commits).at(-1);
   expect(native.accepted).toBe(true);
   expect(native.diagnostics).toEqual([]);
-  await root.dispose();
-});
-
-test("graph switch is icon-only and retains its accessible toggle", async () => {
-  const { root } = recorder();
-  await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
-  const graph = byId(root, "timeline:graph");
-  expect(graph.props.label).toBe("Graph Editor");
-  expect(graph.props.title).toBe("Show Graph Editor (⇧F3)");
-  expect(graph.children.length).toBe(0);
-  await root.render(
-    <TimelinePanel frame={states["graph-empty"]()} send={() => {}} />,
-  );
-  expect(byId(root, "timeline:graph").props["aria-pressed"]).toBe(true);
   await root.dispose();
 });
 

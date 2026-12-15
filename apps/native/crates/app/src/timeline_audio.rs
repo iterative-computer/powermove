@@ -680,9 +680,7 @@ impl TimelineSurface {
                 let _ = meter.step(0., 0., dt);
             }
         }
-        // The meter stays between the transport controls and the column's
-        // routing button. Preserve the column width at which the meter
-        // appears, even though Play and Time now sit farther to the left.
+        // Keep the meter clear of the transport and timecode on the left.
         let m = &self.tokens.metrics;
         let size = self.tokens.typography.timecode;
         if self.audio.clock_width.is_none_or(|(previous, _)| previous != size) {
@@ -691,25 +689,23 @@ impl TimelineSurface {
         }
         let clock_width = self.audio.clock_width.unwrap().1 + m.border;
         let minimum_meter_left = m.inset + 3. * m.control + m.hit + 3. * m.gap + clock_width;
-        // Account for conditional trailing buttons beside `timeline:graph`:
-        // `timeline:graph-options` (•••) when the Graph Editor is open, and
-        // `timeline:hide-shy` when shy layers exist or Hide Shy is active.
+        // Snapping is always present. Reserve another
+        // slot for each optional button in the timeline toolbar.
         let graph_open =
             self.model.graph_display != pm_panel_timeline::GraphDisplay::DopeSheet;
         let shy_shown = self.model.hide_shy
             || self.model.index.layers.iter().any(|layer| layer.shy);
         let trailing_count = 1 + usize::from(graph_open) + usize::from(shy_shown);
-        let x = if trailing_count > 1 {
-            let buttons_left = frame.viewport.layer_column
-                - f64::from(m.inset)
-                - (trailing_count as f64) * f64::from(m.hit)
-                - ((trailing_count - 1) as f64) * f64::from(m.gap);
-            // Meter panel spans `[x - 4, x + 88]`; leave a full `m.gap` clearance
-            // left of `timeline:graph-options` / `timeline:hide-shy`.
-            (buttons_left - f64::from(m.gap) - 88.).min(frame.viewport.layer_column - 120.)
-        } else {
-            frame.viewport.layer_column - 120.
+        let gap = match self.model.chrome.toolbar_density {
+            pm_panel_timeline::ToolbarDensity::Comfortable => self.tokens.space.md,
+            _ => m.gap,
         };
+        let buttons_left = frame.viewport.layer_column
+            - f64::from(m.inset.max(gap))
+            - trailing_count as f64 * f64::from(m.hit)
+            - (trailing_count - 1) as f64 * f64::from(gap);
+        // The meter panel spans [x - 4, x + 88], including the clip indicators.
+        let x = buttons_left - f64::from(gap) - 88.;
         let meter_visible = x - 4. >= f64::from(minimum_meter_left);
         if meter_visible {
             let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
@@ -1672,6 +1668,12 @@ mod gesture_tests {
 
             let closed = measure(surface, cx).expect("meter visible with graph closed");
 
+            let snap_left = column - f64::from(m.inset.max(m.gap) + m.hit);
+            assert!(
+                closed.x + closed.width <= snap_left - f64::from(m.gap),
+                "the clip indicators must clear Snapping"
+            );
+
             let mut model = (*surface.model).clone();
             model.graph_display = pm_panel_timeline::GraphDisplay::Graph;
             surface.model = Arc::new(model);
@@ -1684,8 +1686,7 @@ mod gesture_tests {
             );
             // The right edge of the meter panel must clear `timeline:graph-options`
             // (2nd button from right edge) by a full `m.gap`.
-            let graph_options_left =
-                column - f64::from(m.inset) - 2. * f64::from(m.hit) - f64::from(m.gap);
+            let graph_options_left = snap_left - stride;
             assert!(
                 with_graph.x + with_graph.width <= graph_options_left - f64::from(m.gap) + 0.01,
                 "meter right edge {} did not leave gap before Graph Options left {}",

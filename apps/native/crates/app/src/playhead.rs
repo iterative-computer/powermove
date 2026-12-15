@@ -8,7 +8,7 @@
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
-use objc2_quartz_core::{CAGradientLayer, CAShapeLayer, CATransaction};
+use objc2_quartz_core::{CAGradientLayer, CALayer, CAShapeLayer, CATransaction};
 use std::time::Instant;
 
 /// v1's trail: width per point/second of head speed, spring response (s),
@@ -57,7 +57,26 @@ impl Trail {
     }
 }
 
+type Rect = gpui::Bounds<gpui::Pixels>;
+
+pub(crate) struct EasingOverlay {
+    pub popup: Rect,
+    pub button: Option<Rect>,
+    pub line: Option<Rect>,
+}
+
+// GPUI reports window points down from the top. Core Animation counts up.
+fn layer_rect(rect: Rect, height: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(rect.left()), height - f64::from(rect.bottom())),
+        NSSize::new(f64::from(rect.size.width), f64::from(rect.size.height)),
+    )
+}
+
 pub struct Playhead {
+    tracks: Retained<CALayer>,
+    easing: Retained<CALayer>,
+    cutout: Option<(Rect, Option<Rect>, NSRect)>,
     line: Retained<AnyObject>,
     head: Retained<CAShapeLayer>,
     trail: Retained<CAGradientLayer>,
@@ -71,9 +90,15 @@ impl Playhead {
     pub fn new(parent: &AnyObject, line: Retained<AnyObject>) -> Self {
         let head = CAShapeLayer::new();
         let trail = CAGradientLayer::new();
+        let tracks = CALayer::new();
+        let easing = CALayer::new();
+        easing.setHidden(true);
         unsafe {
-            let _: () = objc2::msg_send![parent, insertSublayer: &*trail, below: &*line];
+            let _: () = objc2::msg_send![parent, addSublayer: &*tracks];
+            tracks.addSublayer(&trail);
+            let _: () = objc2::msg_send![&*tracks, addSublayer: &*line];
             let _: () = objc2::msg_send![&*line, addSublayer: &*head];
+            let _: () = objc2::msg_send![parent, addSublayer: &*easing];
         }
         trail.setStartPoint(NSPoint::new(0., 0.5));
         trail.setEndPoint(NSPoint::new(1., 0.5));
@@ -86,6 +111,9 @@ impl Playhead {
         head.setPath(Some(&*path));
         head.setLineWidth(1.);
         Self {
+            tracks,
+            easing,
+            cutout: None,
             line,
             head,
             trail,
@@ -97,6 +125,8 @@ impl Playhead {
     /// Colours and the pin follow the timeline's tokens (a theme, a look's
     /// `materials.playhead` or an appearance change), as the paused head.
     pub fn style(&self, t: &pm_design::Tokens, scale: f64) {
+        self.easing.setBackgroundColor(Some(&colour(t.colors.accent, 1.)));
+        self.easing.setContentsScale(scale);
         let p = t.playhead();
         self.head.setPath(Some(&*pin_path(p.head as f64)));
         let accent = colour(p.color, 1.);
@@ -116,6 +146,41 @@ impl Playhead {
         let colours: [&AnyObject; 2] = [cf_object(&clear), cf_object(&glow)];
         let array = NSArray::from_slice(&colours);
         unsafe { self.trail.setColors(Some(&array)) };
+    }
+
+    /// The normal timeline needle and its trail live above GPUI. Cut the
+    /// popup out of both so the graph shows only its own, differently scaled
+    /// needle. The mask is static between changes in popup geometry.
+    pub(crate) fn place_easing(&mut self, overlay: Option<EasingOverlay>, window: NSRect) {
+        let Some(overlay) = overlay else {
+            if self.cutout.take().is_some() {
+                unsafe { self.tracks.setMask(None) };
+                self.easing.setHidden(true);
+            }
+            return;
+        };
+        let height = window.size.height;
+        let key = (overlay.popup, overlay.button, window);
+        if self.cutout != Some(key) {
+            let mask = CAShapeLayer::new();
+            self.tracks.setFrame(window);
+            mask.setFrame(self.tracks.bounds());
+            let path = CGMutablePath::new();
+            unsafe {
+                CGMutablePath::add_rect(Some(&path), std::ptr::null(), self.tracks.bounds());
+                for rect in [Some(overlay.popup), overlay.button].into_iter().flatten() {
+                    CGMutablePath::add_rect(Some(&path), std::ptr::null(), layer_rect(rect, height));
+                }
+                mask.setFillRule(objc2_quartz_core::kCAFillRuleEvenOdd);
+                mask.setPath(Some(&path));
+                self.tracks.setMask(Some(&mask));
+            }
+            self.cutout = Some(key);
+        }
+        if let Some(line) = overlay.line {
+            self.easing.setFrame(layer_rect(line, height));
+        }
+        self.easing.setHidden(overlay.line.is_none());
     }
     /// Place the line (`tall` pt from `bottom` up, at `x` in the parent) and
     /// its pin where the paused timeline draws them ([`pm_design::Playhead::geometry`]
@@ -283,6 +348,8 @@ impl Playhead {
 }
 impl Drop for Playhead {
     fn drop(&mut self) {
+        self.tracks.removeFromSuperlayer();
+        self.easing.removeFromSuperlayer();
         self.trail.removeFromSuperlayer();
         self.head.removeFromSuperlayer();
         for (dot, text) in &self.marks {
@@ -582,6 +649,29 @@ fn cf_object(c: &CGColor) -> &AnyObject {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn easing_needle_uses_window_coordinates_and_clears_with_the_popup() {
+        use gpui::{point, px, size};
+        let parent = CALayer::new();
+        let window = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.));
+        parent.setFrame(window);
+        let mut head = Playhead::new(&parent, CALayer::new().into_super().into_super());
+        let popup = Rect::new(point(px(100.), px(200.)), size(px(300.), px(150.)));
+        let overlay = |line| Some(EasingOverlay { popup, button: None, line });
+        for x in [200., 260.] {
+            let line = Rect::new(point(px(x), px(210.)), size(px(1.5), px(130.)));
+            head.place_easing(overlay(Some(line)), window);
+            assert_eq!(head.easing.frame().origin, NSPoint::new(x as f64, 260.));
+            assert!(!head.easing.isHidden());
+            assert!(head.tracks.mask().is_some());
+        }
+        head.place_easing(overlay(None), window);
+        assert!(head.easing.isHidden());
+        assert!(head.tracks.mask().is_some());
+        head.place_easing(None, window);
+        assert!(head.tracks.mask().is_none());
+    }
+
     #[test]
     fn the_trail_follows_speed_then_settles_to_nothing() {
         let mut trail = Trail::default();

@@ -6541,3 +6541,432 @@ fn keyframe_at_zero_drags_keyframe_instead_of_column_splitter(cx: &mut TestAppCo
 // Headless measurements through mounted app objects and their kernel workers.
 #[path = "drag_latency_timeline_tests.rs"]
 mod drag_latency_metrics;
+
+#[gpui::test]
+fn quick_easing_opens_on_hover_and_commits_one_edit(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let ids = keyed(&mut s, cx, &[0.5, 0.8, 1., 1.2, 1.7]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    s.vcx.simulate_click(key, Modifiers::none());
+    s.idle(cx);
+    assert!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_button().is_none())
+    );
+    let start = point(s.at(0, 1.45).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    assert_eq!(
+        s.rig
+            .kernel
+            .published(PROJECT)
+            .unwrap()
+            .selection
+            .keys()
+            .len(),
+        4
+    );
+    let button = s.surface.read_with(&s.vcx, |t, _| {
+        assert!(t.easing_graph().is_none());
+        t.easing_button()
+            .expect("curve button beside the selected keys")
+    });
+    let origin = s.origin();
+    let frame = s.surface.read_with(&s.vcx, |t, _| t.frame().unwrap());
+    for op in frame
+        .ops
+        .iter()
+        .filter(|op| op.id.starts_with("key:") || op.id.starts_with("toggle:"))
+    {
+        let b = op.bounds;
+        let target = gpui::Bounds::centered_at(
+            origin
+                + point(
+                    px((b.x + b.width / 2.) as f32),
+                    px((b.y + b.height / 2.) as f32),
+                ),
+            gpui::size(px(12.), px(24.)),
+        );
+        assert!(!target.intersects(&button), "button covered {}", op.id);
+    }
+    let graph = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_graph());
+    s.vcx
+        .simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(200));
+    s.idle(cx);
+    assert!(
+        graph(&s).is_none(),
+        "passing over the button should not open it"
+    );
+    s.vcx.simulate_mouse_move(origin, None, Modifiers::none());
+    s.vcx.executor().advance_clock(Duration::from_millis(400));
+    s.idle(cx);
+    assert!(graph(&s).is_none(), "leaving cancels the hover delay");
+    s.vcx
+        .simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(300));
+    s.idle(cx);
+    let initial = graph(&s).expect("hover opens easing").0.area;
+    s.vcx.executor().advance_clock(Duration::from_millis(200));
+    s.idle(cx);
+    let (g, _) = graph(&s).unwrap();
+    let spans = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_spans());
+    let shown = spans(&s);
+    assert_eq!(
+        shown.len(),
+        3,
+        "four keyframes have three distinct transitions"
+    );
+    assert_eq!(shown[0].0[1], shown[1].0[0]);
+    assert_eq!(shown[1].0[1], shown[2].0[0]);
+    let curve = shown[1].1;
+    assert!(g.area.size.width > initial.size.width);
+    let from = g.to_point((curve[0], curve[1]));
+    let to = g.to_point((0.58, 0.4));
+    s.vcx.simulate_mouse_move(from, None, Modifiers::none());
+    s.idle(cx);
+    assert!(graph(&s).is_some());
+    let read =
+        |s: &Stage| pm_builtins::selected_easing_curve(&s.rig.kernel.published(PROJECT).unwrap());
+    let handles = |s: &Stage| {
+        s.surface.read_with(&s.vcx, |t, _| {
+            let model = t.model();
+            ids.iter()
+                .map(|id| {
+                    let (_, _, key) = model.index.key(id).unwrap();
+                    let influence = |field| match key.stored.get(field)?.get("influence")?.kind() {
+                        pm_model::NodeKind::Number(n) => Some(*n),
+                        _ => None,
+                    };
+                    (influence("inEase"), influence("outEase"))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = read(&s);
+    let original = handles(&s);
+    // Hardware moves while the pointer stays exactly on the press location.
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    let delta = to - from;
+    for _ in 0..2 {
+        s.surface.read_with(&s.vcx, |t, _| {
+            t.move_easing_handle(f64::from(delta.x) / 2., f64::from(delta.y) / 2.)
+        });
+        s.vcx
+            .simulate_mouse_move(from, MouseButton::Left, Modifiers::none());
+        s.idle(cx);
+    }
+    let preview = spans(&s)[1].1;
+    assert!((preview[0] - 0.58).abs() < 0.002);
+    assert!((preview[1] - 0.4).abs() < 0.002);
+    s.vcx
+        .simulate_mouse_move(from, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(spans(&s)[1].1, preview, "a redraw cannot replay motion");
+    s.vcx
+        .simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let changed = handles(&s);
+    assert_ne!(changed[1].1, original[1].1);
+    assert_eq!(changed[1].0, original[1].0);
+    assert_eq!(changed[0], original[0]);
+    assert_eq!(changed[2..], original[2..]);
+    let after = spans(&s);
+    assert_eq!(after[0], shown[0]);
+    assert_eq!(after[2], shown[2]);
+    assert!((after[1].1[0] - preview[0]).abs() < 0.002);
+    assert!((after[1].1[1] - preview[1]).abs() < 0.002);
+    s.vcx.simulate_mouse_move(origin, None, Modifiers::none());
+    s.idle(cx);
+    assert!(graph(&s).is_none());
+    s.undo(cx);
+    assert_eq!(read(&s), before);
+    assert_eq!(handles(&s), original);
+    s.vcx
+        .simulate_click(key + point(px(150.), px(0.)), Modifiers::none());
+    s.idle(cx);
+    assert!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_button().is_none())
+    );
+}
+
+#[gpui::test]
+fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let ids = keyed(&mut s, cx, &[0.5, 0.75, 1.5]);
+    // At 30 fps the requested middle time lies between frames.
+    let middle = key_time(&s, &ids[1]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 3.).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let button = s.surface.read_with(&s.vcx, |t, _| t.easing_button().unwrap());
+    s.vcx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(200));
+    s.idle(cx);
+    let (graph, spans) = s.surface.read_with(&s.vcx, |t, _| {
+        assert_eq!(t.easing_range(), Some([0.5, 1.5]));
+        (t.easing_graph().unwrap().0, t.easing_spans())
+    });
+    let before = s.rig.kernel.published(PROJECT).unwrap();
+    let sample = |s: &mut Stage, seconds, playing| {
+        s.surface.update(&mut s.vcx, |t, cx| {
+            if playing {
+                t.follow_playhead(seconds, cx);
+            }
+            t.easing_playback(seconds, playing, cx).unwrap().line
+        })
+    };
+    assert!(sample(&mut s, 0.5, false).is_none());
+    s.vcx.simulate_click(button.center(), Modifiers::none());
+    s.idle(cx);
+    assert_eq!(s.recorder.commands.borrow().last().unwrap(), "play");
+    // The keys are unevenly spaced. The line must cross each at its real
+    // time, including on a loop or when playing backwards.
+    for (time, key) in [
+        (0.5, spans[0].0[0]),
+        (middle, spans[0].0[1]),
+        (1.5, spans[1].0[1]),
+        (middle, spans[0].0[1]),
+    ] {
+        let line = sample(&mut s, time, true).unwrap();
+        let expected = graph.to_point(key).x;
+        assert!((line.center().x - expected).abs() < px(0.01), "{time}: {line:?}, expected {expected:?}");
+        assert_eq!(line.size.height, graph.area.size.height);
+        s.idle(cx);
+    }
+    assert!(sample(&mut s, 20., true).is_none());
+    s.idle(cx);
+    s.vcx.simulate_click(button.center(), Modifiers::none());
+    s.idle(cx);
+    assert_eq!(s.recorder.commands.borrow().iter().filter(|c| *c == "play").count(), 2);
+    assert!(sample(&mut s, 0.75, false).is_none());
+    s.idle(cx);
+    let area = s.surface.read_with(&s.vcx, |t, _| t.easing_graph().unwrap().0.area);
+    assert_eq!(area, graph.area);
+    let after = s.rig.kernel.published(PROJECT).unwrap();
+    assert_eq!(before.revision(), after.revision());
+    assert_eq!(before.selection, after.selection);
+    let origin = s.origin();
+    s.vcx.simulate_mouse_move(origin, None, Modifiers::none());
+    s.idle(cx);
+    assert!(s.surface.update(&mut s.vcx, |t, cx| {
+        t.easing_range().is_none() && t.easing_playback(0.75, true, cx).is_none()
+    }));
+}
+
+#[gpui::test]
+fn quick_easing_blank_clicks_stay_in_the_popup(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    keyed(&mut s, cx, &[0.5, 1.]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 3.).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let before = s.rig.kernel.published(PROJECT).unwrap();
+    let button = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.easing_button().unwrap());
+    let graph = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_graph());
+    s.vcx
+        .simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(200));
+    s.idle(cx);
+    let (g, curve) = graph(&s).unwrap();
+    let blank = g.to_point((0.18, 0.9));
+    s.vcx.simulate_mouse_move(blank, None, Modifiers::none());
+    s.vcx.simulate_click(blank, Modifiers::none());
+    s.idle(cx);
+    assert!(graph(&s).is_some());
+    // A click can include slight motion while the button is still down.
+    let near = blank + point(px(2.), px(1.));
+    for button in [MouseButton::Left, MouseButton::Right] {
+        s.vcx.simulate_mouse_down(blank, button, Modifiers::none());
+        s.vcx.simulate_mouse_move(near, button, Modifiers::none());
+        s.idle(cx);
+        assert!(graph(&s).is_some(), "closed during {button:?} press");
+        s.vcx.simulate_mouse_up(near, button, Modifiers::none());
+        s.vcx.executor().advance_clock(Duration::from_millis(200));
+        s.idle(cx);
+        let (still_open, unchanged) = graph(&s).unwrap();
+        assert_eq!(still_open.area, g.area);
+        assert_eq!(unchanged, curve);
+    }
+    let after = s.rig.kernel.published(PROJECT).unwrap();
+    assert_eq!(after.revision(), before.revision());
+    assert_eq!(after.selection, before.selection);
+    let outside = s.origin();
+    s.vcx.simulate_click(outside, Modifiers::none());
+    s.idle(cx);
+    assert!(graph(&s).is_none());
+}
+
+#[gpui::test]
+fn quick_easing_marquee_and_escape_leave_keys_untouched(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    keyed(&mut s, cx, &[0.5, 1.]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 3.).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let button = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.easing_button().unwrap());
+    let before = s.rig.kernel.published(PROJECT).unwrap();
+    assert_eq!(before.selection.keys().len(), 2);
+    s.vcx
+        .simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(300));
+    s.idle(cx);
+    let (g, curve) = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.easing_graph().unwrap());
+    let handle = g.to_point((curve[2], curve[3]));
+    let outside = g.area.origin - point(px(40.), px(40.));
+    s.vcx
+        .simulate_mouse_down(handle, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    assert!(s.surface.update(&mut s.vcx, |t, cx| t.cancel(cx)));
+    s.vcx
+        .simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    assert!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_graph().is_none())
+    );
+    let after = s.rig.kernel.published(PROJECT).unwrap();
+    assert_eq!(before.revision(), after.revision());
+    assert_eq!(before.selection, after.selection);
+}
+
+#[gpui::test]
+fn quick_easing_moves_a_key_without_refitting_until_reopened(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let ids = keyed(&mut s, cx, &[0.5, 1., 1.5]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 3.).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let graph = |s: &Stage| {
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_graph().unwrap().0)
+    };
+    let spans = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_spans());
+    let open = |s: &mut Stage, cx: &mut TestAppContext| {
+        let button = s
+            .surface
+            .read_with(&s.vcx, |t, _| t.easing_button().unwrap());
+        s.vcx
+            .simulate_mouse_move(button.center(), None, Modifiers::none());
+        s.idle(cx);
+        s.vcx.executor().advance_clock(Duration::from_millis(310));
+        s.idle(cx);
+        s.vcx.executor().advance_clock(Duration::from_millis(200));
+        s.idle(cx);
+    };
+    open(&mut s, cx);
+    let g = graph(&s);
+    let from = g.to_point(spans(&s)[0].0[1]);
+    let to = g.to_point((0.62, 0.75));
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let live = spans(&s);
+    assert_eq!(live[0].0[1], live[1].0[0]);
+    assert!((live[0].0[1].1 - 0.75).abs() < 0.002);
+    assert_eq!(key_time(&s, &ids[1]), 1.);
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    assert!((key_time(&s, &ids[1]) - 1.144).abs() < 0.024);
+    assert_eq!(key_time(&s, &ids[0]), 0.5);
+    assert_eq!(key_time(&s, &ids[2]), 1.5);
+    let middle_value = |s: &Stage| {
+        s.surface.read_with(&s.vcx, |t, _| {
+            t.model().index.key(&ids[1]).unwrap().2.value_f64().unwrap()
+        })
+    };
+    assert_eq!(middle_value(&s), 51.5);
+    assert_eq!(graph(&s).area, g.area);
+    assert!((spans(&s)[0].0[1].0 - live[0].0[1].0).abs() < 1e-6);
+    let last = g.to_point(live[1].0[1]);
+    let dest = g.to_point((0.79, 0.64));
+    s.drag(cx, last, dest, Modifiers::none());
+    assert!(key_time(&s, &ids[2]) < 1.45);
+    let last_time = key_time(&s, &ids[2]);
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |t, _| t.easing_range()),
+        Some([0.5, last_time])
+    );
+    let dropped = spans(&s)[1].0[1];
+    assert!((dropped.1 - 0.64).abs() < 0.002);
+    assert_eq!(graph(&s).area, g.area);
+    assert_eq!(graph(&s).max, g.max);
+    let away = s.origin();
+    s.vcx.simulate_mouse_move(away, None, Modifiers::none());
+    s.idle(cx);
+    open(&mut s, cx);
+    let refitted = spans(&s);
+    assert!(refitted[1].0[1].0 > dropped.0 + 0.06);
+    assert_eq!(refitted[0].0[1].1, 1.);
+    s.undo(cx);
+    s.undo(cx);
+    assert_eq!(key_time(&s, &ids[1]), 1.);
+    assert_eq!(key_time(&s, &ids[2]), 1.5);
+    assert_eq!(middle_value(&s), 51.);
+}
+
+#[gpui::test]
+fn quick_easing_pair_stops_at_neighbour_and_escape_cancels(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let ids = keyed(&mut s, cx, &[0.5, 1.]);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 3.).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let button = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.easing_button().unwrap());
+    s.vcx
+        .simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(200));
+    s.idle(cx);
+    let graph = |s: &Stage| {
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_graph().unwrap().0)
+    };
+    let spans = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_spans());
+    let g = graph(&s);
+    let from = g.to_point(spans(&s)[0].0[0]);
+    let to = g.to_point((1., 0.4));
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let [a, b] = spans(&s)[0].0;
+    assert!(a.0 < b.0 && a.0 > 0.7);
+    assert!((a.1 - 0.4).abs() < 0.002);
+    assert!(s.surface.update(&mut s.vcx, |t, cx| t.cancel(cx)));
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(key_time(&s, &ids[0]), 0.5);
+    assert_eq!(key_time(&s, &ids[1]), 1.);
+    assert!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.easing_graph().is_none())
+    );
+}

@@ -40,11 +40,14 @@ fn main() {
                     "id":id.0,"role":format!("{:?}", node.role()),"label":node.label(),"value":node.value(),
                     "selected":node.is_selected(),"disabled":node.is_disabled(),"expanded":node.is_expanded(),
                 })).collect::<Vec<_>>();
+                let nodes: std::collections::BTreeMap<_, _> = surface.nodes().iter()
+                    .map(|(id, node)| (id, node.as_ref()))
+                    .collect();
                 println!(
                     "{}",
                     json!({"accepted":true,"revision":panel.revision,"diagnostics":panel.diagnostics,
                     "wireDiagnostics":wire,"accessibilityNodes":accessibility.len(),"accessibility":accessibility,
-                    "focusOrder":pm_surface::kit::focus_order(&surface),"nodes":surface.nodes()})
+                    "focusOrder":pm_surface::kit::focus_order(&surface),"nodes":nodes})
                 );
             }
             Err(error) => println!(

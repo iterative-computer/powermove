@@ -61,6 +61,12 @@ mod publication;
 mod settings;
 pub mod speech;
 mod timeline_easing;
+
+/// The same handle pair the Easing panel shows for the current selection.
+pub fn selected_easing_curve(project: &pm_kernel::Published) -> Option<[f64; 4]> {
+    timeline_easing::selected_ease(project.snapshot.root()?, &project.selection).curve
+}
+
 mod ui_surfaces;
 mod toolbar_declaration;
 pub use ui_surfaces::{BUILTIN_SLOTS, is_protected_surface, is_valid_slot};
