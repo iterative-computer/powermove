@@ -182,6 +182,11 @@ pub trait EngineHook: Send + Sync {
     fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
         Err(Error::unavailable("engine beat reading"))
     }
+    /// What a span sounds like, mono at the rate asked, with where it holds
+    /// speech, music and silence and how loud it is (`pm.watch`).
+    fn sound(&self, _: &crate::media_tools::SoundRequest) -> Result<crate::media_tools::Sound> {
+        Err(Error::unavailable("engine span sound"))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the

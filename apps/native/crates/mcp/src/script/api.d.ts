@@ -81,6 +81,9 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
   /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). */
   function show(...frames: readonly FrameHandle[]): ShowResult;
+  /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't gets what was said (`transcript`, kept per media file, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
+  /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 (48) frames and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
+  function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
   /** A video or audio clip (the same as pm.layers.isClip): `(await pm.layers.list()).filter(pm.isClip)`, or `pm.layers.list({ clips: true })`. */
@@ -861,6 +864,39 @@ declare namespace pm {
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
 interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
 interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
+interface WatchOptions {
+  /** where it starts and ends (seconds: composition time for the composition and a clip, source time for media); default the whole of it */
+  start?: Seconds; end?: Seconds;
+  /** frames a second, at most 8 (default: the fastest that fits the cap) */
+  fps?: number;
+  /** a frame's width in pixels, 160–1536 (default 768 on the long side) */
+  width?: number;
+  /** listen too (default true); false hands back frames only */
+  sound?: boolean;
+}
+/** What a watch handed back: frames and sound reach you with the script's result; this is what the script reads. Times are `span.timeBase` seconds. */
+interface Watch {
+  /** the line it is known by: "IMG_6476.MOV 0:00–0:09 · 27 frames · with sound" */
+  watched: string;
+  of: { kind: "composition" | "clip" | "media"; id: string; name: string };
+  span: { start: Seconds; end: Seconds; timeBase: "composition" | "source" };
+  /** frames handed back and their times; fps and a frame's (a sheet cell's) size, null without frames */
+  frames: number; times: Seconds[]; fps: number | null; size: { width: number; height: number } | null;
+  /** one image a frame, or four frames to a contact sheet */
+  layout: "frames" | "sheets";
+  /** what reached you of its sound: the sound itself, what was said, or nothing; `why` says why */
+  heard: "sound" | "transcript" | "nothing"; why: string;
+  /** what was said in the span (also beside the sound when it was already transcribed) */
+  transcript: { start: Seconds; end: Seconds; text: string; speaker?: number }[];
+  /** why the transcript is empty or partial (still being read, no speech heard, transcription failed) */
+  transcriptNote?: string;
+  /** where it holds speech, music and silence ([start, end]) and how loud it is; null when it wasn't listened to */
+  sound: { speech: [Seconds, Seconds][]; music: [Seconds, Seconds][]; silence: [Seconds, Seconds][]; loudness: { integratedLufs: number | null; peakDb: number | null }; notes?: string[] } | null;
+  /** the sound handed back, when `heard` is "sound" */
+  audio?: { seconds: Seconds; rate: number; format: "wav" };
+  /** what was left out and why (a cap, a file with no picture) */
+  left?: string[];
+}
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };

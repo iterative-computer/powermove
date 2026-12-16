@@ -456,6 +456,9 @@ struct AdaptiveSession {
     profile: PathBuf,
     exports: PathBuf,
     agent_run: Option<String>,
+    /// The client's name and version (`initialize`), handed to each host
+    /// this session attaches to.
+    client: Option<(String, String)>,
     fonts: pm_render::text::host::RenderFonts,
     mode: Arc<Mutex<HeadlessMode>>,
     /// Kept on the stdio thread (never dropped inside a LoopbackServer handoff
@@ -474,6 +477,7 @@ impl AdaptiveSession {
             profile,
             exports,
             agent_run,
+            client: None,
             fonts,
             mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
             owned_servers: Vec::new(),
@@ -536,6 +540,9 @@ impl AdaptiveSession {
                 if let Some(run) = self.agent_run.as_deref() {
                     pm_mcp::transport::ToolConnection::bind_agent_run(&mut connection, run);
                 }
+                if let Some((name, version)) = &self.client {
+                    pm_mcp::transport::ToolConnection::bind_client(&mut connection, name, version);
+                }
                 Ok((
                     HeadlessRuntime {
                         actor,
@@ -554,6 +561,14 @@ impl AdaptiveSession {
                 Err(error)
             }
         }
+    }
+
+    /// A bridge to the running host, told who the client is.
+    fn introduce(&self, mut bridge: pm_mcp::transport::Bridge) -> pm_mcp::transport::Bridge {
+        if let Some((name, version)) = &self.client {
+            pm_mcp::transport::ToolConnection::bind_client(&mut bridge, name, version);
+        }
+        bridge
     }
 
     fn start_eager(&mut self, launch: Option<PathBuf>) -> anyhow::Result<()> {
@@ -582,7 +597,7 @@ impl AdaptiveSession {
         }
         if pm_mcp::transport::has_running_host(&self.profile)? {
             let bridge = pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-            *mode = HeadlessMode::Proxy(bridge);
+            *mode = HeadlessMode::Proxy(self.introduce(bridge));
             return Ok(());
         }
         match self.start_headless(None) {
@@ -595,7 +610,7 @@ impl AdaptiveSession {
                 if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
                     let bridge =
                         pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-                    *mode = HeadlessMode::Proxy(bridge);
+                    *mode = HeadlessMode::Proxy(self.introduce(bridge));
                     return Ok(());
                 }
                 Err(Error::unavailable(error.to_string()))
@@ -605,6 +620,14 @@ impl AdaptiveSession {
 }
 
 impl pm_mcp::transport::ToolConnection for AdaptiveSession {
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.client = Some((name.to_owned(), version.to_owned()));
+        match &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            HeadlessMode::Headless(runtime) => runtime.connection.bind_client(name, version),
+            HeadlessMode::Proxy(bridge) => bridge.bind_client(name, version),
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {}
+        }
+    }
     fn bind_agent_run(&mut self, token: &str) {
         self.agent_run = Some(token.to_owned());
         if let HeadlessMode::Headless(runtime) =
@@ -3768,6 +3791,209 @@ impl EngineHook for EngineJobs {
         let published = self.published(&request.request.snapshot)?;
         measure_mix(&published, &self.profile, request.start, request.end, &request.spans)
     }
+    /// What a span sounds like (`pm.watch`): the composition's mix as the
+    /// person hears it, one clip's own sound as it plays there, or a media
+    /// file's own sound; 16 kHz mono, with where it holds speech, music and
+    /// silence and how loud it is.
+    fn sound(&self, request: &pm_mcp::media_tools::SoundRequest) -> Result<pm_mcp::media_tools::Sound> {
+        span_sound(self, request)
+    }
+}
+
+/// [`EngineHook::sound`]: the span rendered through the app's own offline
+/// mixer (the composition, or one clip's voices with the master off) or read
+/// from the file's heard streams, made mono 16 kHz by the speech path's
+/// resampler and read by its voice check and music detector. Loudness is
+/// BS.1770 on the span at its own rate.
+fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Result<pm_mcp::media_tools::Sound> {
+    use pm_transcribe::pipeline::Resampler;
+    const MIX_RATE: u32 = 48_000;
+    const CHUNK: usize = 1 << 14;
+    let rate = pm_transcribe::runtime::SAMPLE_RATE as u32;
+    if r.rate != rate {
+        return Err(Error::invalid(format!("A span's sound is read at {rate} Hz.")));
+    }
+    let (start, end) = (r.start.max(0.), r.end.max(r.start));
+    if end - start < 0.0125 {
+        return Err(Error::invalid("The span is too short to hear (under 12.5 ms)."));
+    }
+    let mut mono: Vec<f32> = vec![];
+    let mut peak = 0f32;
+    let mut notes: Vec<String> = vec![];
+    let blocks = if r.request.arguments["target"] == "composition" || r.request.layer.is_some() {
+        let published = jobs.published(&r.request.snapshot)?;
+        let comp_id = published.snapshot.render_comp();
+        let media = crate::media::for_session(
+            &published.snapshot,
+            &published.media,
+            published.path.as_deref(),
+            &crate::media::cache_root(&jobs.profile),
+        )
+        .map_err(failed)?;
+        let originals = media.catalog.originals;
+        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let read = (|| -> Result<pm_audio::loudness::Blocks> {
+            let mut graph = pm_audio::MixGraph::build(
+                &published.snapshot.document,
+                &comp_id,
+                &mut pm_eval::Evaluator::new(),
+                &cache,
+                &resolver,
+            )
+            .map_err(failed)?;
+            let clip = r.request.layer.as_ref().and_then(|l| l["id"].as_str());
+            let asset = r.request.asset.as_ref().and_then(|a| a["id"].as_str());
+            notes.extend(
+                graph
+                    .problems
+                    .iter()
+                    .filter(|(_, problem_asset, _)| clip.is_none() || asset == Some(problem_asset.as_str()))
+                    .map(|(layer, _, why)| format!("{layer} is silent here: {why}")),
+            );
+            // One clip: its own voices as they play (gain, fades, its own
+            // effects), the master fader, limiter and bus effects off.
+            if let Some(clip) = clip {
+                graph.voices.retain(|v| {
+                    v.strip == clip || v.id.split('/').any(|part| part.trim_end_matches(":embedded-audio") == clip)
+                });
+                graph.master = 1.;
+                graph.limit = None;
+                graph.master_fx = None;
+            }
+            let mut mixer = pm_audio::Mixer::new(
+                pm_audio::MixFormat::stereo(MIX_RATE),
+                published.snapshot.document.clone(),
+                Arc::new(graph),
+                pm_eval::Evaluator::new(),
+                cache.clone(),
+            );
+            let first = (start * f64::from(MIX_RATE)).round() as i64;
+            let last = (end * f64::from(MIX_RATE)).round() as i64;
+            let mut resampler = Resampler::new(MIX_RATE);
+            let mut meter = pm_audio::loudness::Meter::new(MIX_RATE, 2);
+            let mut planar = vec![Vec::new(), Vec::new()];
+            let summary = pm_audio::offline::render(&mut mixer, first, last, 4096, |_, interleaved| {
+                let n = interleaved.len() / 2;
+                for (c, channel) in planar.iter_mut().enumerate() {
+                    channel.clear();
+                    channel.extend(interleaved.iter().skip(c).step_by(2).copied());
+                }
+                peak = interleaved.iter().fold(peak, |p, v| p.max(v.abs()));
+                let channels: Vec<&[f32]> = planar.iter().map(|c| &c[..n]).collect();
+                meter.push(&channels, n);
+                resampler.push(&planar, &mut mono);
+                Ok(())
+            })
+            .map_err(failed)?;
+            resampler.finish(&mut mono);
+            notes.extend(summary.errors.iter().map(|(voice, why)| format!("{voice} could not be heard: {why}")));
+            Ok(meter.finish())
+        })();
+        cache.shutdown();
+        read?
+    } else {
+        let (path, streams, timing) = heard(jobs, &r.request)?;
+        let cache = pm_audio::SourceCache::new(16 << 20, 0);
+        let read = (|| -> Result<pm_audio::loudness::Blocks> {
+            let mut total = pm_audio::loudness::Blocks::default();
+            for (_, source) in cache.open_heard(&path, &streams, timing).map_err(failed)? {
+                let (source_rate, channels) = (source.sample_rate(), source.channels().max(1));
+                let mut resampler = Resampler::new(source_rate);
+                let mut meter = pm_audio::loudness::Meter::new(source_rate, channels);
+                let mut heard = vec![];
+                let first = (start * f64::from(source_rate)).round() as i64;
+                let last = (end * f64::from(source_rate)).round() as i64;
+                let mut scratch = vec![vec![0f32; CHUNK]; channels];
+                let mut at = first;
+                while at < last {
+                    let len = CHUNK.min((last - at) as usize);
+                    for channel in scratch.iter_mut() {
+                        channel.resize(len, 0.);
+                    }
+                    let mut out: Vec<&mut [f32]> = scratch.iter_mut().map(|c| &mut c[..]).collect();
+                    cache.read(&source, at, len, &mut out, true).map_err(failed)?;
+                    peak = scratch.iter().flatten().fold(peak, |p, v| p.max(v.abs()));
+                    let channels: Vec<&[f32]> = scratch.iter().map(|c| &c[..]).collect();
+                    meter.push(&channels, len);
+                    resampler.push(&scratch, &mut heard);
+                    at += len as i64;
+                }
+                resampler.finish(&mut heard);
+                if mono.len() < heard.len() {
+                    mono.resize(heard.len(), 0.);
+                }
+                for (sum, v) in mono.iter_mut().zip(heard) {
+                    *sum += v;
+                }
+                let blocks = meter.finish();
+                if total.energy.len() < blocks.energy.len() {
+                    total.energy.resize(blocks.energy.len(), 0.);
+                }
+                for (sum, e) in total.energy.iter_mut().zip(blocks.energy) {
+                    *sum += e;
+                }
+            }
+            Ok(total)
+        })();
+        cache.shutdown();
+        read?
+    };
+    // Exactly the span: the resampler's tail flush adds a few samples.
+    mono.resize(((end - start) * f64::from(rate)).round() as usize, 0.);
+    let seconds = |samples: usize| samples as f64 / f64::from(rate);
+    // Where someone speaks: the voice check's 1.6 s windows, 0.8 s apart.
+    let mut speech: Vec<[f64; 2]> = vec![];
+    let windows = pm_transcribe::vad::windows(&mono);
+    let length = seconds(mono.len());
+    for (i, window) in windows.iter().enumerate() {
+        if !window.speechlike() {
+            continue;
+        }
+        let (a, b) = (i as f64 * 0.8, (i as f64 * 0.8 + 1.6).min(length));
+        match speech.last_mut() {
+            Some(last) if a <= last[1] => last[1] = last[1].max(b),
+            _ => speech.push([a, b]),
+        }
+    }
+    let said: Vec<(f64, f64)> = speech.iter().map(|[a, b]| (*a, *b)).collect();
+    let music: Vec<[f64; 2]> = pm_transcribe::music::runs(&mono, f64::from(rate), &said)
+        .iter()
+        .map(|run| [run.start, run.end])
+        .collect();
+    // Where nothing sounds: 10 ms steps under −50 dBFS for half a second.
+    let quiet = 10f32.powf(-50. / 20.);
+    let step = rate as usize / 100;
+    let mut silence: Vec<[f64; 2]> = vec![];
+    let mut from: Option<usize> = None;
+    let steps = mono.len().div_ceil(step.max(1));
+    for k in 0..=steps {
+        let loud = mono
+            .get(k * step..((k + 1) * step).min(mono.len()))
+            .is_some_and(|s| s.iter().any(|v| v.abs() >= quiet));
+        match (from, k == steps || loud) {
+            (None, false) => from = Some(k),
+            (Some(a), true) => {
+                if (k - a) * step >= rate as usize / 2 {
+                    silence.push([seconds(a * step), seconds((k * step).min(mono.len()))]);
+                }
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    let shift = |spans: Vec<[f64; 2]>| spans.into_iter().map(|[a, b]| [start + a, start + b]).collect::<Vec<_>>();
+    let measured = blocks.loudness(0, blocks.energy.len());
+    Ok(pm_mcp::media_tools::Sound {
+        samples: mono,
+        rate,
+        speech: shift(speech),
+        music: shift(music),
+        silence: shift(silence),
+        integrated_lufs: measured.integrated,
+        peak_db: (peak > 1e-6).then(|| 20. * f64::from(peak).log10()),
+        notes,
+    })
 }
 
 /// Measures the composition's rendered audio mix through the app's own

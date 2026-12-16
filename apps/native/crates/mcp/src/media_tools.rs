@@ -24,7 +24,7 @@ pub struct MediaSource {
     pub layer: Option<LayerTiming>,
 }
 /// Evaluate the frozen clip through the same core timing used by all media tools.
-fn evaluated_layer(r: &MediaRequest, duration: Option<f64>) -> Result<Option<LayerTiming>> {
+pub(crate) fn evaluated_layer(r: &MediaRequest, duration: Option<f64>) -> Result<Option<LayerTiming>> {
     if let Some(layer) = &r.layer {
         let index = r.snapshot.project["layers"]
             .as_array()
@@ -253,6 +253,38 @@ pub struct MixLoudness {
     /// `{spans, groups}` when spans were asked for (Null otherwise).
     pub spans: Value,
 }
+/// What a span sounds like (`pm.watch`): the composition's mix
+/// (`request.arguments.target == "composition"`), one clip as it plays in it
+/// (`request.layer`: its own sound, with its gain, fades and effects; master
+/// off), or a media file's own sound. `start`/`end` are composition seconds
+/// for the mix and a clip, source seconds for media.
+#[derive(Clone, Debug)]
+pub struct SoundRequest {
+    pub request: MediaRequest,
+    pub start: f64,
+    pub end: f64,
+    /// The sample rate to hand back (Hz).
+    pub rate: u32,
+}
+/// A span's sound, mono at `rate` Hz from `start`, and what it holds. The
+/// spans are `[start, end]` in the request's seconds.
+#[derive(Clone, Debug, Default)]
+pub struct Sound {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    /// Where someone speaks (a speech-band voice check, 1.6 s windows).
+    pub speech: Vec<[f64; 2]>,
+    /// Music or other designed sound where nobody speaks.
+    pub music: Vec<[f64; 2]>,
+    /// Where nothing sounds (under −50 dBFS for half a second or more).
+    pub silence: Vec<[f64; 2]>,
+    /// BS.1770 integrated loudness (LUFS; none when gated out as silence).
+    pub integrated_lufs: Option<f64>,
+    /// The loudest sample (dBFS; none when silent).
+    pub peak_db: Option<f64>,
+    /// What the listener should know (a voice that couldn't be opened).
+    pub notes: Vec<String>,
+}
 /// `spans: [[start, end, group?], …]` from the arguments.
 fn spans_of(a: &Value) -> Result<Vec<(f64, f64, Option<String>)>> {
     let Some(list) = a["spans"].as_array() else { return Ok(vec![]) };
@@ -296,14 +328,14 @@ fn asset(source: &MediaSource) -> Value {
 fn layer(source: &MediaSource) -> Option<Value> {
     source.layer.as_ref().map(|l|{let mut out=json!({"id":l.id,"name":l.name,"from":round(l.from,3),"duration":round(l.duration,3),"sourceStart":round(l.source_start,3),"sourceEnd":round(l.source_end,3)});if !l.constant{out["retimed"]=json!(true);}out})
 }
-fn duration(source: &MediaSource, probe: &Probe) -> Result<f64> {
+pub(crate) fn duration(source: &MediaSource, probe: &Probe) -> Result<f64> {
     probe
         .duration
         .or(source.duration)
         .filter(|v| v.is_finite() && *v > 0.)
         .ok_or_else(|| Error::invalid("This media has no measurable duration."))
 }
-fn rate(probe: &Probe) -> f64 {
+pub(crate) fn rate(probe: &Probe) -> f64 {
     probe
         .video
         .first()
@@ -311,7 +343,7 @@ fn rate(probe: &Probe) -> f64 {
         .filter(|v| *v > 0. && *v < 1000.)
         .unwrap_or(30.)
 }
-fn size(probe: &Probe) -> Result<(f64, f64)> {
+pub(crate) fn size(probe: &Probe) -> Result<(f64, f64)> {
     let v = probe.video.first().ok_or_else(|| {
         Error::invalid("This media has no video stream. Use media_waveform for audio.")
     })?;
@@ -329,7 +361,7 @@ fn size(probe: &Probe) -> Result<(f64, f64)> {
         Ok((w, h))
     }
 }
-fn to_source(samples: &[[f64; 2]], time: f64) -> Option<f64> {
+pub(crate) fn to_source(samples: &[[f64; 2]], time: f64) -> Option<f64> {
     let first = samples.first()?;
     if time <= first[0] {
         return Some(first[1]);
@@ -346,7 +378,7 @@ fn to_source(samples: &[[f64; 2]], time: f64) -> Option<f64> {
     }
     samples.last().map(|v| v[1])
 }
-fn to_comp(samples: &[[f64; 2]], time: f64) -> Option<f64> {
+pub(crate) fn to_comp(samples: &[[f64; 2]], time: f64) -> Option<f64> {
     for pair in samples.windows(2) {
         let ([c0, s0], [c1, s1]) = (pair[0], pair[1]);
         if time < s0.min(s1) - 0.001 || time > s0.max(s1) + 0.001 {

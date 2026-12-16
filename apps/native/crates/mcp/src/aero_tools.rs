@@ -647,6 +647,7 @@ impl Tools {
         let script_doc = script.document;
         self.session.script_shown.clear();
         self.session.script_not_shown = 0;
+        self.session.forget_watched();
         self.script_baselines.clear();
         self.script_written = None;
         self.script_interleaved = false;
@@ -681,6 +682,7 @@ impl Tools {
         if result["ok"] == false {
             self.session.script_shown.clear();
             self.session.script_not_shown = 0;
+            self.session.forget_watched();
             return Err(Error::invalid(result.to_string()));
         }
         // Another writer between the script's writes and now: the findings
@@ -766,6 +768,7 @@ impl Tools {
                 }
                 self.session.script_shown.clear();
                 self.session.script_not_shown = 0;
+                self.session.forget_watched();
                 return Err(Error::invalid(format!(
                     "Project check failed. Fix these issues before retrying: {}",
                     json!(commit_errors)
@@ -780,9 +783,9 @@ impl Tools {
                 result[key] = value;
             }
         }
-        // Images the script showed come back as images (Aero stores each as
-        // a handle the model views).
-        if !self.session.script_shown.is_empty() {
+        // Images the script showed or watched come back as images (Aero
+        // stores each as a handle the model views).
+        if !self.session.script_shown.is_empty() || !self.session.script_watched.is_empty() {
             return Ok(Value::Array(self.session.with_shown(&result)));
         }
         Ok(result)
@@ -1762,7 +1765,7 @@ impl pm_agents::aero::Session for Tools {
         let value = Tools::call(self, tool, input, approve).map_err(|e| e.to_string())?;
         let mut result = pm_agents::aero::ToolResult::text(value.to_string());
         if let Some(parts) = value.as_array()
-            && parts.iter().any(|part| part["type"] == "image")
+            && parts.iter().any(|part| part["type"] == "image" || part["type"] == "audio")
         {
             let mut text = Vec::new();
             for part in parts {
@@ -1772,6 +1775,9 @@ impl pm_agents::aero::Session for Tools {
                         .decode(data)
                         .map_err(|e| format!("The renderer returned an unreadable image: {e}"))?;
                     result.images.push((mime.into(), bytes));
+                } else if part["type"] == "audio" {
+                    // Aero's models take no sound (pm_agents::hearing::AERO_SOUND).
+                    text.push(json!({"type":"text","text":"(sound left out: Aero passes no sound to its models yet)"}));
                 } else {
                     text.push(part.clone());
                 }

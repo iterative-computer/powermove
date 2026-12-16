@@ -22,7 +22,7 @@
   // this list may change the document and clears them (w247: three reels
   // read the timeline 739 times).
   const read = new Map();
-  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
   const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
@@ -7617,6 +7617,15 @@
         if (r?.warning) console.warn(r.warning);
         return r;
       },
+      watch: async (of, options) => {
+        const o = options ?? {};
+        if (!isObj(o)) fail(`pm.watch(of, options): options is an object, got ${shape(o)}.`);
+        const known = ["start", "end", "fps", "width", "sound"];
+        const unknown = Object.keys(o).filter((k) => !known.includes(k));
+        if (unknown.length) fail(`pm.watch(of, options): no option ${unknown.map((k) => JSON.stringify(k)).join(", ")}; options are ${known.join(", ")}.`);
+        const target = of === "composition" ? { target: "composition" } : source(of);
+        return JSON.parse(raw("script.watch", JSON.stringify({ ...target, ...o, ...(compId !== null ? { compositionId: compId } : {}) })));
+      },
       review: (o) => review(o ?? {}),
       // Where agents look for it first (w242): the same as pm.layers.isClip.
       isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
@@ -10043,7 +10052,7 @@
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"], "audio.align": ["a:source", "b:source"], "audio.beats": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "cuts.record": [{ cut: { clip: "layer" } }],
-    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"], "captions.sentences": ["layer:layer"], "captions.translate": ["layer:layer"], "captions.segment": ["layer:layer"],
+    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"], "watch": ["of:sourceOrComposition"], "captions.sentences": ["layer:layer"], "captions.translate": ["layer:layer"], "captions.segment": ["layer:layer"],
     "extensions.updateSvg": ["layer:layer"],
     "reels.make": ["asset:media"],
     "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.remove": ["id:composition"],

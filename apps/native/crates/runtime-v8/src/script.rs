@@ -187,6 +187,14 @@ fn summarize_at(value: &Value, depth: usize) -> Value {
 /// Specific operation name and short human-readable label for a host call.
 /// A cut that held ranges (left them in, an edge would split a word) says
 /// so in its trace line, so a held head cut never reads as done (w221).
+/// A watch says what it watched once it has (`pm.watch`): "Watched
+/// IMG_6476.MOV 0:00–0:09 · 27 frames · with sound".
+fn settled_label(tool: &str, label: String, value: &Value) -> String {
+    match value["watched"].as_str() {
+        Some(watched) if tool == "script.watch" => format!("Watched {watched}"),
+        _ => held_label(label, value),
+    }
+}
 fn held_label(label: String, value: &Value) -> String {
     let held = [&value["held"], &value["clip"]["held"]]
         .into_iter()
@@ -352,6 +360,16 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
             (format!("script.state.{sub}"), format!("Session state ({sub})"))
         }
         "script.card" => ("script.card".into(), "Draw a join card".into()),
+        "script.watch" => {
+            let of = if args["target"] == "composition" {
+                "the composition"
+            } else if args["layerId"].is_string() {
+                "a clip"
+            } else {
+                "media"
+            };
+            ("script.watch".into(), format!("Watch {of}"))
+        }
         "script.progress" => ("script.progress".into(), "Report progress".into()),
         "script.result" => {
             let sub = args["op"].as_str().unwrap_or("last");
@@ -1868,7 +1886,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     let started_at = Instant::now();
     let result = (state.call)(Ask::Call(name.clone(), args));
     let label = match &result {
-        Ok(value) => held_label(label, value),
+        Ok(value) => settled_label(&name, label, value),
         Err(_) => label,
     };
     let duration_ms = started_at.elapsed().as_millis() as u64;

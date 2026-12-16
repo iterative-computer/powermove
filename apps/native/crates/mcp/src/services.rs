@@ -350,7 +350,7 @@ impl ExportChild for NativeExportChild {
 }
 /// The media a media tool reads: an asset or a layer of the project, or a
 /// file by absolute path (not imported).
-fn media_target(p: &Value, args: &Value) -> Result<(Option<Value>, Option<Value>)> {
+pub(crate) fn media_target(p: &Value, args: &Value) -> Result<(Option<Value>, Option<Value>)> {
     // A file by path, read without importing it (an export, any media).
     let file = args["path"].as_str().filter(|s| !s.trim().is_empty());
     Ok(if let Some(path) = file {
