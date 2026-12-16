@@ -55,9 +55,11 @@ pub struct Board {
     saved: u64,
     saving: Option<Task<()>>,
     failed: Option<String>,
-    /// Held while the file is written. False once the board has let go of
-    /// its file ([`Board::release`]): nothing writes it again.
-    writes: Arc<Mutex<bool>>,
+    /// Held while the file is written or renamed, and says where it is: a
+    /// write meant for anywhere else (the file was renamed since its save
+    /// took the board) writes nothing, and once the board has let go of its
+    /// file ([`Board::release`]) nothing writes it again.
+    writes: Arc<Mutex<Option<PathBuf>>>,
     /// Whole copies of the document made so far: an edit while something
     /// else still held it. Dragging on a big board must make none (the
     /// bench reports it).
@@ -101,6 +103,7 @@ impl Board {
         {
             doc.name = shown;
         }
+        let writes = Arc::new(Mutex::new(Some(path.clone())));
         Self {
             path,
             doc: Arc::new(doc),
@@ -109,7 +112,7 @@ impl Board {
             saved: 1,
             saving: None,
             failed: None,
-            writes: Arc::new(Mutex::new(true)),
+            writes,
             copies: 0,
             stamp: None,
         }
@@ -257,15 +260,27 @@ impl Board {
         if path == self.path && name == self.doc.name {
             return Ok(());
         }
-        if path != self.path {
-            std::fs::rename(&self.path, &path)?;
-        }
-        self.path = path;
+        self.move_file(path)?;
         self.doc_mut().name = name;
         self.version += 1;
         self.schedule_save(cx);
         cx.emit(Event::Renamed);
         cx.notify();
+        Ok(())
+    }
+
+    /// The file's part of [`Board::rename`]: moved to `path` once no write
+    /// is under way, and written only there from then on, so no save brings
+    /// the old name back.
+    fn move_file(&mut self, path: PathBuf) -> Result<(), Error> {
+        if path != self.path {
+            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            std::fs::rename(&self.path, &path)?;
+            if let Some(file) = writes.as_mut() {
+                *file = path.clone();
+            }
+        }
+        self.path = path;
         Ok(())
     }
 
@@ -277,7 +292,7 @@ impl Board {
         }
         let lock = self.writes.clone();
         let writes = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*writes {
+        if writes.is_none() {
             return Ok(());
         }
         let (modified, text) = self.doc.to_json_now();
@@ -294,7 +309,7 @@ impl Board {
     /// then nothing writes the file again. Later edits stay in memory.
     pub fn release(&mut self) -> Result<(), Error> {
         self.flush()?;
-        *self.writes.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        *self.writes.lock().unwrap_or_else(PoisonError::into_inner) = None;
         Ok(())
     }
 
@@ -321,17 +336,7 @@ impl Board {
             }) else {
                 return;
             };
-            let result = cx
-                .background_spawn(async move {
-                    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !*writes {
-                        return (Ok(None), path);
-                    }
-                    let (modified, text) = doc.to_json_now();
-                    drop(doc);
-                    (Document::write_text(&path, &text).map(|()| Some(modified)), path)
-                })
-                .await;
+            let result = cx.background_spawn(async move { (write(doc, &path, &writes), path) }).await;
             let _ = this.update(cx, |b, cx| match result {
                 (Ok(Some(modified)), path) if path == b.path => {
                     b.saved = b.saved.max(version);
@@ -390,6 +395,21 @@ impl Drop for Board {
             eprintln!("A storyboard couldn’t be written as it closed: {e}");
         }
     }
+}
+
+/// A save's write, off the main thread: `doc` as the file's text, written
+/// to `path` once no other write or rename is under way. The stamp it was
+/// written with, or nothing when the file is no longer there to write: it
+/// was renamed meanwhile (the rename saves the board again), or let go of.
+fn write(doc: Arc<Document>, path: &Path, writes: &Mutex<Option<PathBuf>>) -> Result<Option<String>, Error> {
+    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
+    if writes.as_deref() != Some(path) {
+        return Ok(None);
+    }
+    let (modified, text) = doc.to_json_now();
+    drop(doc);
+    Document::write_text(path, &text)?;
+    Ok(Some(modified))
 }
 
 /// `name` in `folder` as a storyboard file, numbered past any file of
@@ -517,6 +537,46 @@ mod tests {
         board.flush().unwrap();
         drop(board);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_storyboard_renamed_while_it_saves_leaves_no_copy_under_its_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::create(dir.path(), "Opening").unwrap();
+        let id = board.doc().id;
+        let files = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        // A save took the board to write, and its write gets its turn only
+        // after the board is renamed: it writes nothing.
+        let (doc, path, writes) = (board.shared(), board.path().to_owned(), board.writes.clone());
+        board.move_file(dir.path().join("Middle.pmstoryboard")).unwrap();
+        let written = write(doc, &path, &writes).unwrap();
+        assert_eq!(files(), ["Middle.pmstoryboard"]);
+        assert_eq!(written, None);
+        // A write under way as the board is renamed finishes first, and the
+        // file it wrote is the one that moves.
+        let (doc, path, writes) = (board.shared(), board.path().to_owned(), board.writes.clone());
+        let (writing, started) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _turn = writes.lock().unwrap_or_else(PoisonError::into_inner);
+            writing.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            doc.write(&path).unwrap();
+        });
+        started.recv().unwrap();
+        board.move_file(dir.path().join("Ending.pmstoryboard")).unwrap();
+        writer.join().unwrap();
+        assert_eq!(files(), ["Ending.pmstoryboard"]);
+        assert_eq!(Document::load(board.path()).unwrap().id, id);
+        // Later writes go to the new name.
+        Arc::make_mut(&mut board.doc).name = "Ending".into();
+        board.version += 1;
+        board.flush().unwrap();
+        assert_eq!(files(), ["Ending.pmstoryboard"]);
+        assert_eq!(Document::load(board.path()).unwrap().name, "Ending");
     }
 
     #[test]
