@@ -1169,6 +1169,8 @@ impl MacWindowState {
                 let screen = self.native_window.screen();
                 let hz: isize = msg_send![screen, maximumFramesPerSecond];
                 self.frame_budget_seconds = 0.5 / hz.max(1) as f64;
+                #[cfg(not(feature = "wgpu"))]
+                self.renderer.set_refresh_hz(hz.max(1) as f64);
                 let link = self.ca_display_link.as_ref().unwrap();
                 let range = objc2_quartz_core::CAFrameRateRange::new(
                     24.0_f32.min(hz as f32),
