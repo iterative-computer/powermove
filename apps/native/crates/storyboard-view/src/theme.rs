@@ -76,6 +76,14 @@ pub fn ui() -> Ui {
 
 /// Selection outline, screen points.
 pub const SELECTION_WIDTH: f32 = 1.;
+/// A dark stroke this wide (screen) under an outline's outside edge, at
+/// this black alpha, parts the outline from bright pictures under it.
+pub const HALO_WIDTH: f32 = 1.;
+pub const HALO_ALPHA: f32 = 0.45;
+/// With several selected, each member's own outline at this alpha, and the
+/// box round them all, which only carries the handles, quieter.
+pub const MEMBER_ALPHA: f32 = 0.88;
+pub const GROUP_ALPHA: f32 = 0.5;
 /// How far outside a text, note or shape its outline stands (screen).
 pub const SELECTION_PAD: f32 = 4.;
 /// Corner handles, screen points.

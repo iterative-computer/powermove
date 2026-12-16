@@ -1320,6 +1320,13 @@ fn ring(o: Outline, color: Hsla, width: f32, window: &mut Window) {
     window.paint_quad(PaintQuad::new(o.bounds).corner_radii(o.radii).border_widths(px(width)).border_color(color));
 }
 
+/// An outline over a dark stroke just outside it, so it holds over pale
+/// pictures as well as the dark stage.
+fn haloed(o: Outline, color: Hsla, window: &mut Window) {
+    ring(o.around(theme::HALO_WIDTH), hsla(0., 0., 0., theme::HALO_ALPHA * color.alpha), theme::HALO_WIDTH, window);
+    ring(o, color, theme::SELECTION_WIDTH, window);
+}
+
 /// The corner an element's own surface is drawn with, on screen: a
 /// frame's, a card's or a note's (scene radii, so they zoom), a rectangle
 /// shape's, an ellipse's round end; square for pictures, clips, text and
@@ -1378,24 +1385,24 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window
             continue;
         }
         if let Kind::Arrow(_) = e.kind {
-            if let Some(path) = model::arrow_path(doc, e) {
+            if !many && let Some(path) = model::arrow_path(doc, e) {
                 for end in [path.from.point, path.to.point] {
                     end_handle(scene.kpoint(end), window);
                 }
             }
             continue;
         }
-        let alpha = if many { 0.5 } else { 1. };
+        let alpha = if many { theme::MEMBER_ALPHA } else { 1. };
         // A page in use covers its element: its outline stands outside it,
         // as a note's does, and it has no handles until it closes.
         let own = outline(scene, e, &painted.cards);
         let own = if look.live == Some(e.id) { own.around(theme::SELECTION_PAD) } else { own };
-        ring(own, theme::accent(alpha), theme::SELECTION_WIDTH, window);
+        haloed(own, theme::accent(alpha), window);
     }
     let boxed: Vec<&&Element> = selected.iter().filter(|e| !e.is_arrow()).collect();
     if let Some(o) = selection_box(scene, &selected, &painted.cards) {
         if many {
-            ring(o, theme::accent(1.), theme::SELECTION_WIDTH, window);
+            haloed(o, theme::accent(theme::GROUP_ALPHA), window);
         }
         let locked = boxed.iter().all(|e| e.locked);
         let live = boxed.iter().any(|e| look.live == Some(e.id));
