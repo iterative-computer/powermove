@@ -1170,6 +1170,9 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
         if let Some(subject) = trace::subject(&name, &item["arguments"]) {
             v["subject"] = subject;
         }
+        if let Some(intent) = trace::script_intent(&name, &item["arguments"]) {
+            v["scriptIntent"] = json!(intent);
+        }
         return Some(v);
     }
     let failed = matches!(
@@ -1335,6 +1338,20 @@ fn another_servers_tool_is_never_read_as_powermoves() {
     assert!(tool_trace(&other, true).unwrap().get("effects").is_none());
     let own = call("powermove");
     assert_eq!(tool_trace(&own, false).unwrap()["toolName"], "run_script");
+    let mut watching = own.clone();
+    watching["arguments"] = json!({"script": "return await pm.watch({ clip: 'c1' });"});
+    assert_eq!(
+        tool_trace(&watching, false).unwrap()["scriptIntent"],
+        "watch"
+    );
+    let mut foreign = other.clone();
+    foreign["arguments"] = watching["arguments"].clone();
+    assert!(
+        tool_trace(&foreign, false)
+            .unwrap()
+            .get("scriptIntent")
+            .is_none()
+    );
     assert!(tool_trace(&own, true).unwrap()["effects"]["memory"].is_array());
 }
 

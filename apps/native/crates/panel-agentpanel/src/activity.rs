@@ -264,6 +264,9 @@ impl Trace {
                         if let Some(detail) = event.get("detail") {
                             v["detail"] = detail.clone();
                         }
+                        if let Some(intent) = event.get("scriptIntent") {
+                            v["scriptIntent"] = intent.clone();
+                        }
                         if let Some(output) = event.get("output") {
                             v["output"] = output.clone();
                         }

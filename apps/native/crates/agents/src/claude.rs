@@ -634,6 +634,9 @@ impl Client {
                 if let Some(subject) = crate::trace::subject(&name, &b["input"]) {
                     trace["subject"] = subject;
                 }
+                if let Some(intent) = crate::trace::script_intent(&name, &b["input"]) {
+                    trace["scriptIntent"] = json!(intent);
+                }
                 e.trace(&self.run, trace);
                 e.progress(&self.run, format!("Using {label}…"));
             }

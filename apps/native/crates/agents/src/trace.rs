@@ -331,6 +331,39 @@ pub fn excerpt(v: &Value) -> String {
         600,
     )
 }
+/// What a Powermove script still running is doing, read from its source:
+/// `watch` when it watches footage, `note` when its only calls keep project
+/// notes. Its row says so before the script answers. Another server's
+/// script is never Powermove's (`effects`).
+pub fn script_intent(tool: &str, input: &Value) -> Option<&'static str> {
+    let tool = tool.trim();
+    let short = match tool.strip_prefix("mcp__powermove__") {
+        Some(short) => short.to_lowercase(),
+        None if tool.to_lowercase().starts_with("mcp__") => return None,
+        None => tool.to_lowercase(),
+    };
+    let script = match short.as_str() {
+        "run_script" => input["script"].as_str()?,
+        "script" => input["script"]
+            .as_str()
+            .or(input["args"]["script"].as_str())?,
+        _ => return None,
+    };
+    if script.contains("pm.watch(") {
+        return Some("watch");
+    }
+    let mut calls = script
+        .match_indices("pm.")
+        .filter(|(at, _)| !script[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .map(|(at, _)| &script[at..])
+        .peekable();
+    calls.peek()?;
+    calls
+        .all(|call| {
+            call.starts_with("pm.project.remember(") || call.starts_with("pm.project.memory")
+        })
+        .then_some("note")
+}
 pub fn subject(tool: &str, input: &Value) -> Option<Value> {
     let tool = tool.trim().to_lowercase();
     let tool = tool.split("__").last().unwrap_or(&tool);
@@ -407,8 +440,33 @@ pub fn subject(tool: &str, input: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod effects_tests {
-    use super::{effects, excerpt};
+    use super::{effects, excerpt, script_intent};
     use serde_json::json;
+
+    /// Design review: a watch still running read "Editing the composition".
+    #[test]
+    fn a_running_script_says_whether_it_watches_or_keeps_a_note() {
+        let script = |s: &str| json!({ "script": s });
+        let watch = script("const seen = await pm.watch({ clip: 'c1' }); return seen;");
+        let note = script("await pm.project.remember({ kind: 'fact', text: 'Acme' });");
+        let edit = script(
+            "await pm.project.remember({ kind: 'fact', text: 'Acme' }); await pm.timeline.trim('c1', 1);",
+        );
+        for own in ["run_script", "mcp__powermove__run_script"] {
+            assert_eq!(script_intent(own, &watch), Some("watch"), "{own}");
+            assert_eq!(script_intent(own, &note), Some("note"), "{own}");
+            assert_eq!(script_intent(own, &edit), None, "{own}");
+        }
+        let aero =
+            json!({"op": "run", "args": {"script": "return await pm.watch({ clip: 'c1' });"}});
+        assert_eq!(script_intent("script", &aero), Some("watch"));
+        assert_eq!(script_intent("mcp__other__run_script", &watch), None);
+        assert_eq!(script_intent("run_script", &script("return 1;")), None);
+        assert_eq!(
+            script_intent("run_script", &script("npm.project.remember(1)")),
+            None
+        );
+    }
 
     /// Subagent 3, round four: a server named Powermove's name in another
     /// case passed for Powermove's own, its script's notes read as kept.
