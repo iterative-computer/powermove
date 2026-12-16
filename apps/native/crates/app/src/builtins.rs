@@ -454,6 +454,9 @@ pub struct Host {
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
     settings_kept_notes: Vec<String>,
+    /// A section Settings asked to scroll to while its window still opened:
+    /// the form takes it once made.
+    pub(crate) settings_reveal: Option<String>,
     /// The Settings window's AppKit chrome while this editor hosts it, and
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
@@ -3673,6 +3676,11 @@ impl Controller {
         if id == "settings" {
             let notes_changed = self.builtins.settings_kept_notes != kept_notes;
             self.builtins.settings_kept_notes = kept_notes;
+            // Settings republishes with the notes to mark, and the project's
+            // notes as they are now, open or not (its window outlives a close).
+            if notes_changed {
+                self.update_builtins(cx);
+            }
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -5052,10 +5060,11 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.scroll" => {
-                    if let Some(section) = request.input["section"].as_str()
-                        && let Some(form) = &mut self.builtins.settings_form
-                    {
-                        form.reveal(section);
+                    if let Some(section) = request.input["section"].as_str() {
+                        match &mut self.builtins.settings_form {
+                            Some(form) => form.reveal(section),
+                            None => self.builtins.settings_reveal = Some(section.into()),
+                        }
                     }
                     Ok(Value::Null)
                 }
