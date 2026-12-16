@@ -1477,6 +1477,8 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["storageSettings"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.
     facts["skimming"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Reduce Interface Motion.
+    facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.

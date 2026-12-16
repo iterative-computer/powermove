@@ -68,6 +68,7 @@ mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
+mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
@@ -822,6 +823,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |c, cx| {
                     c.apply_skimming(cx);
                     c.load_skimming(cx);
+                    crate::interface_motion::follow(cx);
                     c.load_playback(cx);
                 });
                 // Each window owns its project: MCP's slot for this window, and

@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Settings follows the user's appearance and accessibility preferences.
 pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
-    pm_design::Tokens::new(editor.scheme, editor.accessibility)
+    pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
 }
 
 thread_local! {

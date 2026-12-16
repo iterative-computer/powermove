@@ -35,7 +35,12 @@ impl Spring {
     /// A critically damped spring that has visibly arrived (within 0.3 %)
     /// after `seconds`.
     pub fn settling(seconds: f64) -> Self {
-        let omega = 8. / seconds.max(1e-3);
+        // Core Animation uses 1 ms for an instant transition. Integrating
+        // a spring that stiff at display frame rates would be unstable.
+        if seconds <= 0.001 {
+            return Self::SNAP;
+        }
+        let omega = 8. / seconds;
         Self::new((omega * omega) as f32, (2. * omega) as f32)
     }
     pub fn snaps(self) -> bool {

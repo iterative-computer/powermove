@@ -14,7 +14,6 @@ pub(super) struct QuickEase {
 }
 
 struct Editor {
-    opened: Option<std::time::Instant>,
     selection: pm_kernel::Selection,
     document: u64,
     revision: u64,
@@ -27,7 +26,6 @@ struct Editor {
     // Unlike the fixed grid, the playback bounds follow retimed keys.
     key_range: [f64; 2],
     playing: bool,
-    // Keep the pointer aligned as the opening animation changes the graph bounds.
     hover_x: Option<Pixels>,
     transport_pressed: bool,
     range: (f64, f64),
@@ -563,24 +561,6 @@ fn popup_bounds(
     })
 }
 
-// Scale towards the button even when the popup is clamped against a window edge.
-// The same rectangle drives both painting and pointer input.
-fn opening_bounds(bounds: Bounds<Pixels>, button: Bounds<Pixels>, progress: f32) -> Bounds<Pixels> {
-    let scale = 1. - 0.14 * (1. - progress.clamp(0., 1.)).powi(3);
-    let anchor = point(
-        button.center().x,
-        if bounds.top() >= button.bottom() {
-            bounds.top()
-        } else {
-            bounds.bottom()
-        },
-    );
-    Bounds::new(
-        anchor + (bounds.origin - anchor) * scale,
-        size(bounds.size.width * scale, bounds.size.height * scale),
-    )
-}
-
 impl Editor {
     fn graph(&self, bounds: Bounds<Pixels>, t: &Tokens) -> ease::Graph {
         let m = t.metrics;
@@ -753,8 +733,6 @@ impl TimelineSurface {
             .map(|s| ease::range(&s.curve))
             .fold((0_f64, 1_f64), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
         self.quick_ease.editor = Some(Editor {
-            opened: (!self.tokens.accessibility.reduce_motion && !cx.reduce_motion())
-                .then(|| cx.background_executor().now()),
             selection: p.selection.clone(),
             document: p.snapshot.doc_id,
             revision: p.revision(),
@@ -888,7 +866,6 @@ impl TimelineSurface {
                     }
                 };
                 editor.pinned = Some(popup.bounds);
-                editor.opened = None;
                 editor.drag = Some(Drag {
                     span,
                     side,
@@ -1058,7 +1035,7 @@ impl TimelineSurface {
             q.editor = None;
             return;
         };
-        if let Some(mut bounds) = popup_bounds(
+        if let Some(bounds) = popup_bounds(
             button,
             window.viewport_size(),
             self.bounds,
@@ -1066,21 +1043,6 @@ impl TimelineSurface {
             editor.spans.len(),
             &self.tokens,
         ) {
-            if let Some(opened) = editor.opened {
-                let duration = self.tokens.motion.interaction * 2.;
-                let progress = cx
-                    .background_executor()
-                    .now()
-                    .saturating_duration_since(opened)
-                    .as_secs_f64()
-                    / duration.max(0.001);
-                if progress < 1. {
-                    bounds = opening_bounds(bounds, button, progress as f32);
-                    window.request_animation_frame();
-                } else {
-                    editor.opened = None;
-                }
-            }
             q.popup = Some(window.insert_hitbox(bounds, HitboxBehavior::BlockMouse));
         }
     }

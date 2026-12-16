@@ -745,7 +745,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
-                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,playing,timeline_tokens);
+                                    p.place(r.x as f64+offset,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
                                     let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);

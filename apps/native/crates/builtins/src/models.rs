@@ -1156,9 +1156,11 @@ impl Backend {
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
         let timeline_rows = self.timeline_rows();
+        let interface_rows = self.interface_rows();
         let storage_rows = self.storage_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
+            rows.extend(interface_rows);
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()

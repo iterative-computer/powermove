@@ -2764,7 +2764,10 @@ impl Editor {
                     self.save();
                 }
             }
-            "shellAppearanceChanged" => self.rebuild_tokens(),
+            "shellAppearanceChanged" => {
+                self.rebuild_tokens();
+                cx.set_reduce_motion(crate::native::motion_reduced());
+            }
             // This window was brought forward in its tab group: draw again,
             // which publishes the strip for the new selection.
             "shellTabShown" => {}
@@ -6063,25 +6066,20 @@ impl Editor {
                 let mut row = div().flex().items_center().gap(px(TAB_SPACING));
                 let mut span_x = p.rect.x + if multi { -offset } else { m.inset };
                 let mut spans = vec![];
-                // Room the strip has past its tabs: a hovered tab grows into it
-                // to show its close button beside its title, never over it.
-                let spare = if scrolling {
-                    0.
-                } else {
-                    viewport - track.widths.iter().sum::<f32>() - gaps
-                };
-                let close_room =
-                    pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE + pm_design::tab::GAP
-                        - TAB_PADDING;
+                // Share spare space before hover so showing a close button
+                // never moves adjacent labels or their click targets.
+                let close_inset = pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE
+                    + pm_design::tab::GAP;
+                let reserve = ((viewport - content).max(0.) / tabs.len().max(1) as f32)
+                    .min(close_inset - TAB_PADDING);
                 for (ti, tab) in tabs.iter().enumerate() {
                     let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
                     // 0 at rest, 1 under the pointer, on the wash springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
                     let reveal = if closable && !dragging { hovered } else { 0. };
-                    let grows = spare >= close_room;
                     let drawn = if multi {
-                        track.widths[ti] + if grows { close_room * reveal } else { 0. }
+                        track.widths[ti] + reserve
                     } else {
                         single_width
                     };
@@ -6245,19 +6243,8 @@ impl Editor {
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
-                    // A closable tab's close button slides in at its trailing
-                    // end with the hover while the title's end fades out under
-                    // it (the window's tabs); the title itself never moves.
-                    // Grown, the title keeps its whole room. Only in a full
-                    // strip does the button stand over the title's end, which
-                    // fades out under it (the window's tabs); the title itself
-                    // is never cut again.
-                    let close_lead = pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE;
-                    let label_right = if grows {
-                        TAB_PADDING
-                    } else {
-                        TAB_PADDING + (close_lead - TAB_PADDING) * reveal
-                    };
+                    // In crowded strips only the end of this title fades under the button.
+                    let label_right = TAB_PADDING + (close_inset - TAB_PADDING) * reveal;
                     cell = cell
                         .when(multi, |s| s.w(px(drawn)))
                         .when(!multi, |s| s.max_w(px(drawn)))
@@ -6319,7 +6306,6 @@ impl Editor {
                     // Always there for the keyboard (Tab reaches it, and it
                     // shows while focused); seen only with the hover.
                     if closable && !dragging {
-                        let slide = pm_design::tab::CLOSE_SLIDE * (1. - reveal);
                         cell = cell.child(
                             div()
                                 .id(format!("close-{tab}"))
@@ -6328,7 +6314,7 @@ impl Editor {
                                 .tab_index(0)
                                 .absolute()
                                 .top(px((m.control - pm_design::tab::CLOSE) / 2.))
-                                .right(px(pm_design::tab::CLOSE_PAD - slide))
+                                .right(px(pm_design::tab::CLOSE_PAD))
                                 .size(px(pm_design::tab::CLOSE))
                                 .rounded(px(t
                                     .radius
@@ -6348,8 +6334,15 @@ impl Editor {
                                     c.secondary,
                                     w,
                                 ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if reveal >= 0.5 {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if reveal < 0.5 && !event.is_keyboard() {
+                                        return;
+                                    }
                                     cx.stop_propagation();
                                     this.shell_command(&format!("panel:close:{close_id}"), cx);
                                 })),
@@ -6748,7 +6741,7 @@ impl Editor {
                 );
             }
             if !dragging && let Some((highlighted, start)) = &self.header_wash {
-                let progress = start.elapsed().as_secs_f32() / 1.2;
+                let progress = start.elapsed().as_secs_f32() / 0.2;
                 if highlighted == &id && progress < 1. && !t.accessibility.reduce_motion {
                     header = header.bg(rgb(pm_design::color::mix(
                         c.selected_fill,
@@ -11352,6 +11345,37 @@ mod tests {
     fn at(p: (f32, f32)) -> gpui::Point<gpui::Pixels> {
         gpui::point(gpui::px(p.0), gpui::px(p.1))
     }
+    #[gpui::test]
+    fn revealing_a_close_button_keeps_neighbouring_tabs_fixed(cx: &mut TestAppContext) {
+        let mut tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        tokens.motion.reduced = 0.001;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens, None, cx);
+            let right = editor.layout.docks.iter_mut().find(|d| d.id == "right").unwrap();
+            right.size = Some(420.);
+            right.groups = vec![crate::layout::Group {
+                tabs: vec!["inspector".into(), "easing".into()],
+                active: 0,
+                size: None,
+                collapsed: false,
+            }];
+            editor
+        });
+        cx.run_until_parked();
+        let (target, before) = view.read_with(cx, |v, _| {
+            (tab_middle(v, "inspector"), v.tab_rect("easing").unwrap())
+        });
+        cx.simulate_mouse_move(at(target), None, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.motion.hovers.amount(crate::kit::key("tab-inspector")), 1.);
+            assert_eq!(v.tab_rect("easing").unwrap(), before);
+        });
+    }
+
     /// The middle of `id`'s tab (or lone title).
     fn tab_middle(v: &Editor, id: &str) -> (f32, f32) {
         let r = v.tab_rect(id).unwrap_or_else(|| panic!("{id} has a tab"));

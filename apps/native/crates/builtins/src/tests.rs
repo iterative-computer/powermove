@@ -5319,6 +5319,61 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
 }
+/// Settings › General › Interface › Reduce Interface Motion: off until
+/// turned on, shown without a project, written through the app.
+#[test]
+fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let row = |p: &Value| {
+        p["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "interface.reduceMotion")
+            .cloned()
+            .unwrap()
+    };
+    let first = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&first)["section"], "general");
+    assert_eq!(row(&first)["label"], "Reduce Interface Motion");
+    assert_eq!(row(&first)["control"], "switch");
+    assert_eq!(row(&first)["value"], false);
+    assert!(row(&first)["binding"].as_str().is_some_and(|b| !b.is_empty()));
+    let mut latest = first;
+    for (on, command) in [(true, "reduceMotionOn"), (false, "reduceMotionOff")] {
+        backend.native.platform.clear();
+        let models::NativeCommand::Value(after) = backend
+            .native_command(
+                "panel.settings",
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":on}}),
+            )
+            .unwrap()
+        else {
+            panic!("the new publication")
+        };
+        assert_eq!(
+            backend.native.platform,
+            [("command".to_owned(), json!({ "name": command }))]
+        );
+        assert_eq!(row(&after)["value"], on);
+        assert_ne!(after["revision"], latest["revision"]);
+        latest = after;
+    }
+    assert!(
+        backend
+            .native_command(
+                "panel.settings",
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":"yes"}}),
+            )
+            .is_err()
+    );
+}
 /// A press from an older Settings publication acts only on the account or
 /// provider that publication showed: provider B replacing A, or another
 /// account signing in, refuses a stale Disconnect / Sign Out / Delete.

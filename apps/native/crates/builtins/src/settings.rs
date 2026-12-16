@@ -11,6 +11,8 @@ use pm_kernel::{
 };
 use serde_json::{Value, json};
 
+const REDUCE_MOTION: &str = "interface.reduceMotion";
+
 /// The shipped composition size presets (v1.2.0 `RESOLUTION_PRESETS`).
 /// Settings ▸ Project ▸ Export defaults: (row id, field, label, detail).
 const EXPORT_ROWS: [(&str, &str, &str, &str); 8] = [
@@ -417,6 +419,18 @@ impl Backend {
             "detail":"Show the frame under the pointer as it moves over the timeline. The playhead stays put until you click."});
         if let Ok(fields) = self.fields(&json!(["timeline.skimming"])) {
             row["binding"] = fields["timeline.skimming"].clone();
+        }
+        vec![row]
+    }
+    /// Settings › General › Interface: this Mac's choice, shown with or
+    /// without a project. Off until turned on.
+    pub(crate) fn interface_rows(&mut self) -> Vec<Value> {
+        let on = self.native.facts["reduceInterfaceMotion"] == true;
+        let mut row = json!({"id":REDUCE_MOTION,"section":"general","group":"Interface",
+            "label":"Reduce Interface Motion","control":"switch","value":on,
+            "detail":"Turn off animations in Powermove’s interface. Your projects and their playback don’t change."});
+        if let Ok(fields) = self.fields(&json!([REDUCE_MOTION])) {
+            row["binding"] = fields[REDUCE_MOTION].clone();
         }
         vec![row]
     }
@@ -1014,6 +1028,19 @@ impl Backend {
                 // The row shows the choice at once; the app saves it.
                 std::sync::Arc::make_mut(&mut self.native.facts)["skimming"] = json!(on);
                 let name = if on { "skimmingOn" } else { "skimmingOff" };
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": name })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == REDUCE_MOTION => {
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Reduce Interface Motion must be on or off")?;
+                // The row shows the choice at once; the app saves it.
+                std::sync::Arc::make_mut(&mut self.native.facts)["reduceInterfaceMotion"] =
+                    json!(on);
+                let name = if on { "reduceMotionOn" } else { "reduceMotionOff" };
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));

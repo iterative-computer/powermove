@@ -174,8 +174,6 @@ pub struct ProjectLibrary {
     /// Every shown card's title (`fit_title` tells apart those a cut makes alike).
     titles: Vec<String>,
     search: Option<Entity<NativeControl>>,
-    section_label: pm_shell::motion::RollingLabel,
-    count_label: pm_shell::motion::RollingLabel,
     /// Open File and New Project, the system's plain push buttons (no
     /// glass). The rest of the header is drawn.
     open_file: Option<Entity<NativeControl>>,
@@ -289,8 +287,6 @@ impl ProjectLibrary {
             repeated: Default::default(),
             titles: Vec::new(),
             search: None,
-            section_label: Default::default(),
-            count_label: Default::default(),
             open_file: None,
             new_project: None,
             active: None,
@@ -2075,14 +2071,6 @@ impl Render for ProjectLibrary {
             "{shown} {}",
             if shown == 1 { "project" } else { "projects" }
         );
-        let section_label = self.section_label.render(
-            section.title(),
-            &t,
-            Text::Headline,
-            c.text,
-            window,
-        );
-        let count_label = self.count_label.render(&count, &t, Text::Body, c.muted, window);
         let sort = self.controller.query.sort;
         let opening = self
             .controller
@@ -2165,7 +2153,7 @@ impl Render for ProjectLibrary {
                             .role(Role::Heading)
                             .aria_label(format!("{}, {count}", section.title()))
                             .text_role(&t, Text::Headline)
-                            .child(section_label),
+                            .child(section.title()),
                     ),
                 )
                 .child(search)
@@ -2260,8 +2248,8 @@ impl Render for ProjectLibrary {
                     .font_features(kit::tabular())
                     .text_color(rgb(c.muted))
                     .id("home-count")
-                    .aria_label(count)
-                    .child(count_label),
+                    .aria_label(count.clone())
+                    .child(count),
             )
             // A real project can take seconds to read: say so here until it
             // shows in the window.

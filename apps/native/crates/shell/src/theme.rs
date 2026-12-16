@@ -313,7 +313,21 @@ fn apply_runtime_override(mut t: Tokens, scheme: Scheme) -> Tokens {
             let _ = t.apply_patch(p.iter().map(|(k, v)| (k.as_str(), *v)));
         }
     });
+    hold_still(t)
+}
+
+/// Reduce Interface Motion turns animations off, so the short fades the
+/// system's Reduce Motion leaves in place are over at once too.
+pub fn hold_still(mut t: Tokens) -> Tokens {
+    if crate::native::reduce_interface_motion() {
+        still(&mut t.motion);
+    }
     t
+}
+/// One millisecond, not zero: Core Animation reads zero as its default.
+fn still(motion: &mut pm_design::Motion) {
+    motion.reduced = 0.001;
+    motion.menu_fade = 0.001;
 }
 
 /// Tokens for `look` using the active override's `mode` (`"dark"`/`"light"`),

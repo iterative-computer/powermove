@@ -35,7 +35,7 @@ fn main() {
     let gpui = NSView::new(mtm);
     host.addSubview(&gpui);
     window.setContentView(Some(&host));
-    let (tx, _rx) = async_channel::unbounded();
+    let (tx, rx) = async_channel::unbounded();
     let chrome = SettingsChrome::install(gpui.clone(), tx).expect("framed as Settings");
 
     assert!(!window.isOpaque(), "an opaque window shows nothing behind the sidebar");
@@ -189,6 +189,47 @@ fn main() {
     );
     assert_eq!(report["header"], "General", "{report}");
     println!("settings_chrome report: {report}");
+    // Press distant rows in quick succession, as well as navigating from the host.
+    fn find_table(view: &NSView) -> Option<objc2::rc::Retained<objc2_app_kit::NSTableView>> {
+        for child in view.subviews().iter() {
+            if let Ok(table) = child.clone().downcast::<objc2_app_kit::NSTableView>() {
+                return Some(table);
+            }
+            if let Some(table) = find_table(&child) {
+                return Some(table);
+            }
+        }
+        None
+    }
+    let table = find_table(&sidebar_view).expect("Settings sidebar");
+    let sections = [
+        section("account", "Account"),
+        section("general", "General"),
+        section("project", "Project"),
+        section("media", "Media"),
+        section("shortcuts", "Shortcuts"),
+        section("storage", "Storage"),
+    ];
+    chrome.show(&sections, "general");
+    for (row, id) in [(5, "shortcuts"), (3, "project"), (6, "storage"), (2, "general")] {
+        table.selectRowIndexes_byExtendingSelection(
+            &objc2_foundation::NSIndexSet::indexSetWithIndex(row),
+            false,
+        );
+        assert_eq!(rx.try_recv().unwrap(), pm_shell::settings_window::Event::Select(id.into()));
+        chrome.show(&sections, id);
+        let highlight = table.subviews().iter().find(|v| {
+            v.class().name().to_bytes() == b"PMSettingsSelection"
+                && v.layer().is_some_and(|layer| layer.opacity() == 1.)
+        }).expect("selected row highlight");
+        let frame = highlight.frame();
+        let target = table.rectOfRow(row as isize);
+        let center = |r: NSRect| r.origin.y + r.size.height / 2.;
+        assert!((center(frame) - center(target)).abs() < 1.);
+        let layer = highlight.layer().unwrap();
+        assert!(layer.animationKeys().is_none_or(|keys| keys.is_empty()),
+            "the selected row must be highlighted in the input frame");
+    }
     drop(chrome);
     window.close();
     println!("settings_chrome: ok");

@@ -611,7 +611,6 @@ pub struct TimelineSurface {
     agent_ink: pm_panel_timeline::agent_ink::AgentInk,
     agent_drag_touch: Option<String>,
     agent_ink_clock: std::time::Instant,
-    agent_ink_task: Option<Task<()>>,
     agent_ink_frames: u64,
     agent_ink_samples: [f64; 64],
     agent_ink_sample_count: usize,
@@ -888,7 +887,6 @@ impl TimelineSurface {
             agent_ink: Default::default(),
             agent_drag_touch: None,
             agent_ink_clock: std::time::Instant::now(),
-            agent_ink_task: None,
             agent_ink_frames: 0,
             agent_ink_samples: [0.; 64],
             agent_ink_sample_count: 0,
@@ -1124,36 +1122,7 @@ impl TimelineSurface {
                 now,
             );
         }
-        if self.agent_ink_task.is_none()
-            && self
-                .agent_ink
-                .moving_with_motion(now, self.tokens.accessibility.reduce_motion)
-        {
-            self.agent_ink_task = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(50))
-                        .await;
-                    let moving = this
-                        .update(cx, |s, cx| {
-                            let now = s.agent_ink_clock.elapsed().as_millis() as u64;
-                            let moving = s
-                                .agent_ink
-                                .moving_with_motion(now, s.tokens.accessibility.reduce_motion);
-                            if !moving {
-                                s.agent_ink_task = None;
-                            }
-                            s.agent_ink_frames += 1;
-                            cx.notify();
-                            moving
-                        })
-                        .unwrap_or(false);
-                    if !moving {
-                        break;
-                    }
-                }
-            }));
-        }
+        // These edits have already landed. Only a held marker needs an overlay.
         self.agent_ink_frames += 1;
         cx.notify();
     }

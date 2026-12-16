@@ -6621,7 +6621,7 @@ fn quick_easing_opens_on_hover_and_commits_one_edit(cx: &mut TestAppContext) {
     assert_eq!(shown[0].0[1], shown[1].0[0]);
     assert_eq!(shown[1].0[1], shown[2].0[0]);
     let curve = shown[1].1;
-    assert!(g.area.size.width > initial.size.width);
+    assert_eq!(g.area, initial, "graph targets stay fixed from the first frame");
     let from = g.to_point((curve[0], curve[1]));
     let to = g.to_point((0.58, 0.4));
     s.vcx.simulate_mouse_move(from, None, Modifiers::none());

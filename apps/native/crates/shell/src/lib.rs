@@ -115,7 +115,7 @@ pub use macos::capture_app;
 pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
 #[cfg(target_os = "macos")]
 pub use native::{
-    AgentStatus, viewer_preference, set_viewer_preference, apply_tabs_mode, editor_window_tabbing, front_window_id,
+    AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
     ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
     capture_agent_picker, check_palette_typing, check_view3d, document_subtitle, flush_typing, history_titles, native_color, popover_frame, popover_frame_with_controls, request_close, resize_from_top,
