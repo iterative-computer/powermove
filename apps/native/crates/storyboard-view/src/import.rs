@@ -168,7 +168,12 @@ impl Canvas {
     }
 
     pub(crate) fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.canvas_point(window.mouse_position());
+        self.drop_files(paths, window.mouse_position(), window, cx);
+    }
+
+    /// Files dropped at `at` (window points), as a drop from Finder lands them.
+    pub fn drop_files(&mut self, paths: &[PathBuf], at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.canvas_point(at);
         window.focus(&self.focus, cx);
         self.import_paths(paths, at, cx);
     }

@@ -346,7 +346,16 @@ mod pictures {
 ///   key cmd+shift+z     keydown space        keyup space      type some text
 ///   wait ms             shot file.png [sheet|panel]           state          windows
 ///   insert files|youtube                     press Insert     sync token     quit
-///   picture file.ppm [width]
+///   picture file.ppm [width]                 drop x y file…
+///   glide x1 y1 x2 y2 ms [mods]              scroll x y dx dy ms
+///   camera x y zoom
+///
+/// `drop` lands files (paths without spaces) at a point as a drop from
+/// Finder does. `glide` drags with the pointer moving every 4 ms (a 240 Hz
+/// trackpad, so every frame the display shows has an input to answer) and
+/// `scroll` pans with two-finger scrolls at the same rate, `dx` and `dy`
+/// over `ms`: what P-FEEL times while the board is dragged or panned.
+/// `camera` puts the view's centre at canvas point (`x`, `y`) at `zoom`.
 ///
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
@@ -544,6 +553,7 @@ mod control {
             "composing": c.composing(),
             "undo": board.can_undo(),
             "redo": board.can_redo(),
+            "copies": board.copies(),
             "saved": board.save_error().is_none(),
             "playing": c.playing().iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "heard": c.heard().map(|id| id.to_string()),
@@ -630,6 +640,71 @@ mod control {
                     mouse(&window, NSEventType::LeftMouseUp, n(1), n(2), flags(&rest(3)), 1);
                     pause(cx, 60).await;
                     Ok("ok".into())
+                }
+                "glide" => {
+                    let f = flags(&rest(6));
+                    let (x1, y1, x2, y2, ms) = (n(1), n(2), n(3), n(4), n(5).max(1.));
+                    mouse(&window, NSEventType::LeftMouseDown, x1, y1, f, 1);
+                    pause(cx, 30).await;
+                    let start = now();
+                    let mut moves = 0;
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        mouse(&window, NSEventType::LeftMouseDragged, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, f, 1);
+                        moves += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 30).await;
+                    mouse(&window, NSEventType::LeftMouseUp, x2, y2, f, 1);
+                    pause(cx, 80).await;
+                    Ok(format!("{moves} moves"))
+                }
+                "scroll" => {
+                    let (x, y, dx, dy, ms) = (n(1), n(2), n(3), n(4), n(5).max(1.));
+                    let start = now();
+                    let (mut done, mut events) = (0., 0);
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        let step = t - done;
+                        done = t;
+                        let event = ScrollWheelEvent {
+                            position: point(px(x as f32), px(y as f32)),
+                            delta: ScrollDelta::Pixels(point(px((dx * step) as f32), px((dy * step) as f32))),
+                            touch_phase: if events == 0 { TouchPhase::Started } else { TouchPhase::Moved },
+                            ..Default::default()
+                        };
+                        gpui_apple::feel::note_now("scroll");
+                        let _ = cx.update_window(handle, |_, window, cx| window.dispatch_event(PlatformInput::ScrollWheel(event), cx));
+                        events += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 60).await;
+                    Ok(format!("{events} scrolls"))
+                }
+                "camera" => {
+                    let canvas = canvas.clone();
+                    let (x, y, zoom) = (n(1), n(2), n(3).max(0.01));
+                    let done = cx.update_window(handle, |_, window, cx| {
+                        let size = window.viewport_size();
+                        let (w, h) = (f64::from(f32::from(size.width)), f64::from(f32::from(size.height)));
+                        canvas.update(cx, |c, cx| c.set_camera(pm_storyboard_view::camera::Camera { x: x - w / 2. / zoom, y: y - h / 2. / zoom, zoom }, cx))
+                    });
+                    pause(cx, 50).await;
+                    done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                }
+                "drop" => {
+                    let paths: Vec<std::path::PathBuf> = rest(3).iter().map(std::path::PathBuf::from).collect();
+                    let at = point(px(n(1) as f32), px(n(2) as f32));
+                    let canvas = canvas.clone();
+                    let done = cx.update_window(handle, |_, window, cx| canvas.update(cx, |c, cx| c.drop_files(&paths, at, window, cx)));
+                    pause(cx, 100).await;
+                    done.map(|()| format!("{} files", paths.len())).map_err(|e| e.to_string())
                 }
                 "drag" => {
                     let f = flags(&rest(5));
