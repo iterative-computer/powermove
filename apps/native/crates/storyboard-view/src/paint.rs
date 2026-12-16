@@ -273,13 +273,16 @@ pub fn board(
                 }
             },
             Kind::Html(k) => {
+                let viewport = (k.viewport.w.round().max(1.) as u32, k.viewport.h.round().max(1.) as u32);
+                let source = Source::Page(PathBuf::from(&k.media.path), viewport);
+                let shown = media.still(e.id, &source, drawn);
                 if look.live == Some(e.id) {
+                    // The page in use lies over its picture, which is all
+                    // its edges can show and is there when it closes.
                     painted.live = Some(b);
-                    window.paint_quad(PaintQuad::new(b).background(theme::white(1.)));
+                    tile(b, shown.as_ref(), window);
                 } else {
-                    let viewport = (k.viewport.w.round().max(1.) as u32, k.viewport.h.round().max(1.) as u32);
-                    let source = Source::Page(PathBuf::from(&k.media.path), viewport);
-                    match media.still(e.id, &source, drawn) {
+                    match shown {
                         Some(shown) => tile(b, Some(&shown), window),
                         None => {
                             card(scene, b, "globe", k.media.file_name(), "Web page", None, window, cx);
