@@ -9,7 +9,7 @@ use crate::{
     edit::TextEditor,
     geometry::{self, P},
     input::Gesture,
-    media::MediaCache,
+    media::{MAX_PLAYERS, MediaCache},
     paint::{self, Draft, Fix, Look, Painted, Scene, Sketches, Titles},
     theme,
     tool::Tool,
@@ -45,8 +45,6 @@ const ZOOM_SECONDS: f64 = 0.18;
 /// The furthest out and in the board zooms (the brief's 5 % to 1600 %).
 pub const MIN_ZOOM: f64 = Camera::MIN_ZOOM;
 pub const MAX_ZOOM: f64 = Camera::MAX_ZOOM;
-/// The most clips that play at once (the largest on screen).
-const MAX_PLAYING: usize = 8;
 
 pub(crate) struct Hover {
     pub id: Id,
@@ -610,7 +608,7 @@ impl Canvas {
     /// use, starts the downloads the board waits on and lets go of pictures
     /// no longer drawn. The clips that play are those not paused by the
     /// person that are wide enough on screen, and the one listened to at any
-    /// size: that one first, then the largest, at most [`MAX_PLAYING`]; the
+    /// size: that one first, then the largest, at most [`MAX_PLAYERS`]; the
     /// rest show their posters.
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
@@ -626,7 +624,7 @@ impl Canvas {
             (c.wide || heard == Some(c.id)) && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id)
         });
         clips.sort_by(|a, b| (Some(b.id) == heard).cmp(&(Some(a.id) == heard)).then(b.area.total_cmp(&a.area)));
-        clips.truncate(MAX_PLAYING);
+        clips.truncate(MAX_PLAYERS);
         let wanted: Vec<Id> = clips.iter().map(|c| c.id).collect();
         for id in &self.playing {
             if !wanted.contains(id) {

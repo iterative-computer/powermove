@@ -411,7 +411,7 @@ fn clip(
     let skim = look.skim.filter(|(s, _)| *s == id).map(|(_, f)| f);
     let shown = skim
         .and_then(|f| media.skim(path, f, drawn))
-        .or_else(|| media.frame(id, at))
+        .or_else(|| media.frame(id, path, at))
         .or_else(|| media.still(id, rest, drawn));
     tile(b, shown.as_ref(), window);
     let failure = shown.is_none().then(|| media.failure(id)).flatten();
