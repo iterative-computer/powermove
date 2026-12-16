@@ -640,6 +640,7 @@ type WorkerAnswer = (
     Result<ToolResult, String>,
     Option<(Option<String>, String)>,
     Option<i64>,
+    Option<Value>,
 );
 
 enum Work {
@@ -1100,6 +1101,7 @@ fn drive(
                     && rx.recv().unwrap_or(false)
             };
             let mut exit_code = None;
+            let mut effects = None;
             let result = if halted.load(Ordering::Acquire) {
                 // Stop came after the call was dispatched: it never starts.
                 Err("The turn was stopped before this tool ran.".into())
@@ -1170,6 +1172,12 @@ fn drive(
             } else {
                 let mut approve = |title: &str| approve_with_detail(title, "");
                 session.call(name, input, &mut approve).and_then(|result| {
+                    let args = serde_json::from_str(tool.input_json()).unwrap_or(Value::Null);
+                    let output = serde_json::from_str::<Value>(&result.text)
+                        .ok()
+                        .filter(Value::is_array)
+                        .unwrap_or_else(|| json!(result.text));
+                    effects = crate::trace::effects(name, &args, &output);
                     // The review takes a capture by its handle.
                     for (mime, bytes) in &result.images {
                         if captures.len() < 16 {
@@ -1189,7 +1197,10 @@ fn drive(
                     )
                 })
             };
-            if answer_tx.send((tool, result, routed, exit_code)).is_err() {
+            if answer_tx
+                .send((tool, result, routed, exit_code, effects))
+                .is_err()
+            {
                 break;
             }
         }
@@ -1498,7 +1509,7 @@ fn drive(
             }
             trace(ev)?;
         }
-        for (call, result, routed, exit_code) in answers.try_iter() {
+        for (call, result, routed, exit_code, done) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
             if let Some((label, name)) = routed {
@@ -1522,8 +1533,7 @@ fn drive(
                 tool_outputs.insert(id.clone(), parsed);
             }
             outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
-            let input = serde_json::from_str::<Value>(call.input_json()).unwrap_or(Value::Null);
-            if let Some(done) = crate::trace::effects(call.name(), &input, &json!(result.text)) {
+            if let Some(done) = done {
                 effects.insert(id.clone(), done);
             }
             if let Some(code) = exit_code {
@@ -2601,6 +2611,87 @@ mod limits_tests {
         fn finish(&mut self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_rich_script_reports_both_the_watch_and_the_note() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Watch;
+        impl Session for Watch {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn call(
+                &mut self,
+                tool: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                assert_eq!(tool, "script");
+                let reply = json!({"ok":true, "changed":false, "trace":[
+                    {"op":"script.watch","label":"Watched intro"},
+                    {"op":"project_memory.add","memory":{"operation":"add","id":"m1","text":"Blue"}}
+                ]});
+                Ok(ToolResult {
+                    text: json!([{"type":"text","text":reply.to_string()},
+                        {"type":"text","text":"Frame at 0 s"}])
+                    .to_string(),
+                    images: vec![("image/png".into(), synthetic_png(1, 256))],
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-rich-{}", crate::runtime::unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = AtomicUsize::new(0);
+        let options = Options {
+            model: Model::fake(move |body| {
+                if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Reply::Tool {
+                        name: "script".into(),
+                        args: json!({"op":"run","args":{"script":"await pm.watch('intro'); await pm.project.remember({kind:'fact',text:'Blue'})"}}),
+                    };
+                }
+                assert!(String::from_utf8_lossy(body).contains("img-"));
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(
+            aero_request("rich", "Watch the intro", dir.clone()),
+            "sess-rich".into(),
+            dir.join("session"),
+            options,
+            |_| Ok(Box::new(Watch)),
+        );
+        let mut effects = Value::Null;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline);
+            match run.try_event() {
+                Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    effects = value["effects"].clone();
+                }
+                Ok(Event::Completed { result, .. }) => {
+                    assert!(matches!(result, RunResult::Success { .. }));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("missing result"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(effects["trace"][0]["label"], "Watched intro");
+        assert_eq!(effects["memory"][0]["text"], "Blue");
     }
 
     /// The handles a request's tool results named, oldest first.
